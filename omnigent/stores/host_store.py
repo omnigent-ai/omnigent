@@ -288,13 +288,28 @@ def delete_host_in_session(session: Session, row: SqlHost) -> Host:
     """Delete an already locked host while retaining pending provider cleanup."""
     host_id = row.host_id
     deleted = _row_to_host(row)
+    unbound: dict[str, None] = {"host_id": None}
+    if row.sandbox_provider is None:
+        # The machine is gone, so clear what ConversationStore.clear_host_binding
+        # clears: a surviving runner_id blocks every later bind, and the workspace
+        # and branch are paths on that machine. A managed sandbox can be replaced
+        # under its session, so its teardown keeps them.
+        unbound |= dict.fromkeys(
+            (
+                "runner_id",
+                "workspace",
+                "git_branch",
+                "background_work_running",
+                "background_work_reported_at",
+            )
+        )
     session.execute(
         update(SqlConversationMetadata)
         .where(
             SqlConversationMetadata.workspace_id == current_workspace_id(),
             SqlConversationMetadata.host_id == host_id,
         )
-        .values(host_id=None)
+        .values(**unbound)
     )
     if row.sandbox_provider is None or (
         row.sandbox_id is None and row.terminating_sandbox_id is None
