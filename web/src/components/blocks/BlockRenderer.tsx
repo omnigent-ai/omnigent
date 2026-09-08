@@ -957,6 +957,7 @@ function renderItem(
         >
           <FilePathAwareMessageResponse
             className="chat-markdown text-message"
+            breaks
             allowWorkspaceImages
             allowShellCommands
             allowCharts
