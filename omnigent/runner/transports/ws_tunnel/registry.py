@@ -108,6 +108,13 @@ def caller_workspace_id() -> int | None:
     return None if workspace_id == DEFAULT_WORKSPACE_ID else workspace_id
 
 
+# Tunnel frames cannot be dropped or coalesced without stranding an RPC, so a
+# full sender queue waits briefly for drain and then fails the send loudly.
+_OUTBOUND_QUEUE_MAX_FRAMES = 1024
+_OUTBOUND_SEND_STALL_S = 10.0
+_OUTBOUND_SEND_POLL_S = 0.05
+
+
 class WebSocketLike(Protocol):
     """Minimal WebSocket protocol used by the registry + transport.
 
@@ -399,7 +406,7 @@ class TunnelRegistry:
             ws=ws,
             hello=hello,
             loop=loop,
-            outbound_queue=asyncio.Queue(),
+            outbound_queue=asyncio.Queue(maxsize=_OUTBOUND_QUEUE_MAX_FRAMES),
             connected_at=now,
             last_frame_at=now,
             owner=owner,
@@ -806,7 +813,11 @@ class TunnelRegistry:
                 if self._sessions.get(session.runner_id) is not session:
                     return
                 frame = OutboundFrame(data, queued_at=session.diagnostics.timestamp())
-                session.outbound_queue.put_nowait(frame)
+                try:
+                    session.outbound_queue.put_nowait(frame)
+                except asyncio.QueueFull:
+                    # A full bounded queue is stalled: skip the best-effort cancel.
+                    return
                 with contextlib.suppress(Exception):
                     session.diagnostics.enqueued(
                         frame, session.outbound_queue.qsize(), frame.queued_at
@@ -1080,9 +1091,10 @@ class TunnelRegistry:
 
         def _finalize_enqueue(task: asyncio.Task[None]) -> None:
             """Settle sends whose enqueue task was cancelled before starting."""
-            if not task.cancelled():
+            if task.cancelled():
+                _resolve(_replaced_error())
+            else:
                 _ = task.exception()
-            _resolve(_replaced_error())
 
         def _start_enqueue() -> None:
             task = asyncio.get_running_loop().create_task(_enqueue())
@@ -1128,8 +1140,10 @@ class TunnelRegistry:
         :param request_id: In-flight request this frame opens, if any.
         :param body_chunks: Body chunks queued right after the frame.
         :returns: None once the frame is on the outbound queue.
-        :raises ConnectionError: If ``session`` was replaced or ``request_id``
-            was already closed.
+        :raises ConnectionError: If ``session`` was replaced, ``request_id``
+            was already closed, or *body_chunks* can never fit the bounded queue.
+        :raises asyncio.QueueFull: While the bounded queue lacks room for the frame
+            and all of its body chunks.
         """
         with self._lock:
             if self._sessions.get(session.runner_id) is not session:
@@ -1147,6 +1161,18 @@ class TunnelRegistry:
                     raise ConnectionError(f"request {request_id!r} already closed")
                 request.request_frame = frame
                 request.body_frames = body_frames
+            queue = session.outbound_queue
+            if body_frames and queue.maxsize > 0:
+                # A request and its body chunks are queued whole or not at all, each
+                # chunk counting against the bound, so the runner never gets part of
+                # a body; a full queue waits for room for all of them.
+                if 1 + len(body_frames) > queue.maxsize:
+                    raise ConnectionError(
+                        f"request body of {len(body_frames)} chunks cannot fit runner "
+                        f"{session.runner_id!r} outbound queue of {queue.maxsize} frames"
+                    )
+                if queue.maxsize - queue.qsize() < 1 + len(body_frames):
+                    raise asyncio.QueueFull
             session.outbound_queue.put_nowait(frame)
             for body_frame in body_frames:
                 session.outbound_queue.put_nowait(body_frame)
@@ -1242,7 +1268,11 @@ def _retire_session_writer(session: RunnerSession, *, code: int, reason: str) ->
 
     def _retire() -> None:
         """Run on the WebSocket owner loop."""
-        session.outbound_queue.put_nowait(None)
+        try:
+            session.outbound_queue.put_nowait(None)
+        except asyncio.QueueFull:
+            session.outbound_queue.get_nowait()
+            session.outbound_queue.put_nowait(None)
         close = getattr(session.ws, "close", None)
         if close is not None:
             with contextlib.suppress(Exception):
