@@ -120,6 +120,7 @@ export function CommandPalette({
     loadingSessions,
     loadError,
     loadMoreError,
+    searchTimedOut,
     searchFetching,
     retrying,
     retryLoad,
@@ -359,9 +360,11 @@ export function CommandPalette({
             {(loadError || loadingSessions) && (
               <p role="status" className="px-3 py-2 text-xs text-muted-foreground">
                 {loadError
-                  ? loadMoreError
-                    ? "Couldn't load more sessions."
-                    : "Couldn't load sessions."
+                  ? searchTimedOut
+                    ? "Search timed out. Try a more specific search."
+                    : loadMoreError
+                      ? "Couldn't load more sessions."
+                      : "Couldn't load sessions."
                   : "Loading sessions…"}
                 {loadError && (
                   <button
