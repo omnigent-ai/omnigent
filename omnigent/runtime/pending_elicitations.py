@@ -92,6 +92,27 @@ def observer_revision() -> int:
     return _observer_revision.get()
 
 
+_additional_observers: tuple[Callable[[str, dict[str, Any]], None], ...] = ()
+
+
+def add_elicitation_observer(
+    observer: Callable[[str, dict[str, Any]], None],
+) -> Callable[[], None]:
+    """Compose an event-aware observer without replacing the existing consumer."""
+    global _additional_observers
+    with _lock:
+        _additional_observers = (*_additional_observers, observer)
+
+    def remove() -> None:
+        global _additional_observers
+        with _lock:
+            _additional_observers = tuple(
+                item for item in _additional_observers if item is not observer
+            )
+
+    return remove
+
+
 def set_elicitation_observer(
     observer: Callable[[str, dict[str, Any]], None] | None,
 ) -> Callable[[str, dict[str, Any]], None] | None:
@@ -252,6 +273,12 @@ def _notify_observer(conversation_id: str, event: dict[str, Any], revision: int)
         token = _observer_revision.set(revision)
         try:
             observer(conversation_id, event)
+        finally:
+            _observer_revision.reset(token)
+    for additional_observer in _additional_observers:
+        token = _observer_revision.set(revision)
+        try:
+            additional_observer(conversation_id, event)
         finally:
             _observer_revision.reset(token)
 
@@ -584,10 +611,11 @@ def reset_for_tests() -> None:
     production callers — there is no legitimate use case for
     wiping the index at runtime.
     """
-    global _observer
+    global _observer, _additional_observers
     with _lock:
         _pending.clear()
         _roots.clear()
         _native_resolutions.clear()
         _revisions.clear()
+        _additional_observers = ()
     _observer = None

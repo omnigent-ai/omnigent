@@ -51,6 +51,7 @@ class Feature(StrEnum):
     MCP_DISABLED_SERVERS_CODEX = "mcp_disabled_servers_codex"
     CANVAS = "canvas"
     IMPORT_REVIEW = "import_review"
+    MOBILE_PUSH = "mobile_push"
     SIDEBAR_GROUPING_UI = "sidebar_grouping_ui"
     CLAUDE_OSC_STATUS = "claude_osc_status"
     CLAUDE_EMPTY_STDIN_SHELL = "claude_empty_stdin_shell"
@@ -471,6 +472,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.27.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.MOBILE_PUSH,
+        description="Opt-in FCM notifications for white-label mobile builds",
+        owner="server",
+        review_by_release="0.15.0",
         frontend_visible=False,
     ),
     FeatureDefinition(
