@@ -3134,6 +3134,38 @@
         "title": "DailyCost",
         "type": "object"
       },
+      "DeviceRegistration": {
+        "properties": {
+          "fcm_token": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9:_-]+$",
+            "title": "Fcm Token",
+            "type": "string"
+          },
+          "firebase_project_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Firebase Project Id",
+            "type": "string"
+          },
+          "platform": {
+            "enum": [
+              "android",
+              "ios"
+            ],
+            "title": "Platform",
+            "type": "string"
+          }
+        },
+        "required": [
+          "platform",
+          "fcm_token",
+          "firebase_project_id"
+        ],
+        "title": "DeviceRegistration",
+        "type": "object"
+      },
       "DiskStatus": {
         "properties": {
           "checked_at": {
@@ -4210,6 +4242,30 @@
           "status"
         ],
         "title": "FailedResponseObject",
+        "type": "object"
+      },
+      "FcmInfo": {
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "title": "FcmInfo",
         "type": "object"
       },
       "FilesystemAttachmentsInfo": {
@@ -7578,6 +7634,23 @@
         "title": "PullRequestCommentAnchor",
         "type": "object"
       },
+      "PushInfo": {
+        "properties": {
+          "fcm": {
+            "$ref": "#/components/schemas/FcmInfo"
+          },
+          "preview": {
+            "default": false,
+            "title": "Preview",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "fcm"
+        ],
+        "title": "PushInfo",
+        "type": "object"
+      },
       "QueuedEvent": {
         "description": "Optional event emitted between `created` and `in_progress`\nfor background tasks that are queued before they start.\n\nForeground streaming responses skip this event.",
         "properties": {
@@ -8855,6 +8928,16 @@
             ],
             "title": "Public Sharing Max Level",
             "type": "string"
+          },
+          "push": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PushInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "request_managed_sandbox_host_id": {
             "default": true,
@@ -21703,6 +21786,90 @@
         "summary": "Search Entries",
         "tags": [
           "memory"
+        ]
+      }
+    },
+    "/v1/mobile-push/devices/{installation_id}": {
+      "delete": {
+        "operationId": "unregister_v1_mobile_push_devices__installation_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "installation_id",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9_-]+$",
+              "title": "Installation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Unregister",
+        "tags": [
+          "mobile-push"
+        ]
+      },
+      "put": {
+        "operationId": "register_v1_mobile_push_devices__installation_id__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "installation_id",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9_-]+$",
+              "title": "Installation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceRegistration"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Register",
+        "tags": [
+          "mobile-push"
         ]
       }
     },
