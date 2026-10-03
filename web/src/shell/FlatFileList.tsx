@@ -14,7 +14,7 @@ import {
 } from "./fileStatusUtils";
 import { CopyPathButton } from "./CopyPathButton";
 import { FileDownloadButton } from "./FileDownloadButton";
-import { FileRowActions, ROW_MENU_SLOT_CLASS, type FileRowInfo } from "./FileRowActions";
+import { FileRowActions, ROW_MENU_SIZE_SLOT_CLASS, type FileRowInfo } from "./FileRowActions";
 import { FileEditedTime } from "./FileEditedTime";
 import { FileRowTooltip } from "./FileRowTooltip";
 import {
@@ -219,17 +219,23 @@ function FileListItem({
               className={cn(
                 "relative flex shrink-0 items-center justify-end",
                 ROW_META_SLOT_CLASS,
-                ROW_MENU_SLOT_CLASS,
+                ROW_MENU_SIZE_SLOT_CLASS,
+                "pointer-coarse:justify-start",
               )}
             >
               {showModifiedAt && file.modified_at !== null ? (
-                <span className={cn("group-focus-within:invisible", actionsOpen && "invisible")}>
+                <span
+                  className={cn(
+                    "w-14 shrink-0 text-right group-focus-within:invisible",
+                    actionsOpen && "invisible",
+                  )}
+                >
                   <FileEditedTime modifiedAt={file.modified_at} />
                 </span>
               ) : file.bytes !== null && !isDeleted ? (
                 <span
                   className={cn(
-                    "text-muted-foreground text-sm group-hover:invisible group-focus-within:invisible",
+                    "w-14 shrink-0 text-right text-muted-foreground text-sm group-hover:invisible group-focus-within:invisible",
                     actionsOpen && "invisible",
                   )}
                 >
