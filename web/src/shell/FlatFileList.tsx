@@ -14,7 +14,7 @@ import {
 } from "./fileStatusUtils";
 import { CopyPathButton } from "./CopyPathButton";
 import { FileDownloadButton } from "./FileDownloadButton";
-import { useRevealMenu } from "./RevealInFileManager";
+import { FileRowActions, ROW_MENU_SLOT_CLASS, type FileRowInfo } from "./FileRowActions";
 import { FileEditedTime } from "./FileEditedTime";
 import { FileRowTooltip } from "./FileRowTooltip";
 import {
@@ -101,6 +101,7 @@ function FileListItem({
   onFileSelect,
   conversationId,
   showModifiedAt,
+  onOpenInfo,
 }: {
   file: WorkspaceChangedFile;
   placement: VirtualRowPlacement;
@@ -108,8 +109,8 @@ function FileListItem({
   onFileSelect: (path: string) => void;
   conversationId: string | undefined;
   showModifiedAt: boolean;
+  onOpenInfo?: (info: FileRowInfo, returnFocus: HTMLElement | null) => void;
 }) {
-  const reveal = useRevealMenu(isDeleted ? null : file.path);
   const displayPath =
     file.repository_root && file.path.startsWith(`${file.repository_root}/`)
       ? file.path.slice(file.repository_root.length + 1)
@@ -124,94 +125,121 @@ function FileListItem({
       data-index={placement.index}
       style={virtualRowStyle(placement.top)}
     >
-      <div
-        onContextMenu={reveal.onContextMenu}
-        className={cn(
-          "group flex w-full min-w-0 items-center gap-2 rounded-md py-0.5 pr-1 pl-2",
-          isDeleted ? "opacity-50" : "hover:bg-muted",
-        )}
+      <FileRowActions
+        name={file.name}
+        path={file.path}
+        revealPath={isDeleted ? null : file.path}
+        kind="file"
+        conversationId={conversationId}
+        downloadable={hasDownload}
+        isDeleted={isDeleted}
+        bytes={file.bytes}
+        modifiedAt={file.modified_at}
+        status={file.status}
+        linesAdded={file.lines_added}
+        linesRemoved={file.lines_removed}
+        onOpenInfo={onOpenInfo ?? (() => {})}
       >
-        <FileRowTooltip
-          path={file.path}
-          status={file.status}
-          linesAdded={file.lines_added}
-          linesRemoved={file.lines_removed}
-          modifiedAt={file.modified_at}
-          bytes={file.bytes}
-        >
-          <button
-            type="button"
-            className="flex min-w-0 flex-1 cursor-pointer items-baseline gap-1.5 text-left"
-            onClick={() => onFileSelect(file.path)}
-            aria-label={file.path}
+        {(moreActions, rowRef) => (
+          <div
+            ref={rowRef}
+            tabIndex={-1}
+            className={cn(
+              "group flex w-full min-w-0 select-none items-center gap-2 rounded-md py-0.5 pr-1 pl-2 [-webkit-touch-callout:none]",
+              isDeleted ? "opacity-50" : "hover:bg-muted",
+            )}
           >
-            <WorkspaceFileIcon path={file.path} className="self-center" />
-            <span className={cn("truncate text-ui", isDeleted && "line-through")}>{file.name}</span>
-            {dir && <span className="truncate text-muted-foreground text-sm">{dir}</span>}
-          </button>
-        </FileRowTooltip>
-        {/* Fixed-width and always rendered: a variable diffstat ("+7 −1" vs
+            <FileRowTooltip
+              path={file.path}
+              status={file.status}
+              linesAdded={file.lines_added}
+              linesRemoved={file.lines_removed}
+              modifiedAt={file.modified_at}
+              bytes={file.bytes}
+            >
+              <button
+                type="button"
+                className="flex min-w-0 flex-1 cursor-pointer items-baseline gap-1.5 text-left"
+                onClick={() => onFileSelect(file.path)}
+                aria-label={file.path}
+              >
+                <WorkspaceFileIcon path={file.path} className="self-center" />
+                <span className={cn("truncate text-ui", isDeleted && "line-through")}>
+                  {file.name}
+                </span>
+                {dir && <span className="truncate text-muted-foreground text-sm">{dir}</span>}
+              </button>
+            </FileRowTooltip>
+            {/* Fixed-width and always rendered: a variable diffstat ("+7 −1" vs
             "+1204 −318") would otherwise shift the copy button and status
             letter to a different x on every row. */}
-        <span className={cn("flex shrink-0 items-center justify-end", ROW_META_SLOT_CLASS)}>
-          {((file.lines_added ?? 0) !== 0 || (file.lines_removed ?? 0) !== 0) && (
+            <span className={cn("flex shrink-0 items-center justify-end", ROW_META_SLOT_CLASS)}>
+              {((file.lines_added ?? 0) !== 0 || (file.lines_removed ?? 0) !== 0) && (
+                <span
+                  className="font-mono text-[10px]"
+                  aria-label={[
+                    file.lines_added !== null && `${file.lines_added} lines added`,
+                    file.lines_removed !== null && `${file.lines_removed} removed`,
+                  ]
+                    .filter(Boolean)
+                    .join(", ")}
+                >
+                  {file.lines_added !== null && (
+                    <span className="text-green-600 dark:text-green-400">+{file.lines_added}</span>
+                  )}
+                  {file.lines_added !== null && file.lines_removed !== null && " "}
+                  {file.lines_removed !== null && (
+                    <span className="text-destructive">&minus;{file.lines_removed}</span>
+                  )}
+                </span>
+              )}
+            </span>
             <span
-              className="font-mono text-[10px]"
-              aria-label={[
-                file.lines_added !== null && `${file.lines_added} lines added`,
-                file.lines_removed !== null && `${file.lines_removed} removed`,
-              ]
-                .filter(Boolean)
-                .join(", ")}
+              className={cn("flex shrink-0 items-center justify-center", ROW_STATUS_SLOT_CLASS)}
             >
-              {file.lines_added !== null && (
-                <span className="text-green-600 dark:text-green-400">+{file.lines_added}</span>
-              )}
-              {file.lines_added !== null && file.lines_removed !== null && " "}
-              {file.lines_removed !== null && (
-                <span className="text-destructive">&minus;{file.lines_removed}</span>
-              )}
+              <span
+                className={cn(
+                  "rounded px-1 py-0.5 font-mono text-[10px]",
+                  isDeleted
+                    ? "bg-destructive/10 text-destructive"
+                    : file.status === "created"
+                      ? "bg-green-500/10 text-green-600 dark:text-green-400"
+                      : "bg-amber-500/10 text-amber-600 dark:text-amber-400",
+                )}
+                title={gitStatusLabel(file.status)}
+              >
+                {gitStatusLetter(file.status)}
+              </span>
             </span>
-          )}
-        </span>
-        <span className={cn("flex shrink-0 items-center justify-center", ROW_STATUS_SLOT_CLASS)}>
-          <span
-            className={cn(
-              "rounded px-1 py-0.5 font-mono text-[10px]",
-              isDeleted
-                ? "bg-destructive/10 text-destructive"
-                : file.status === "created"
-                  ? "bg-green-500/10 text-green-600 dark:text-green-400"
-                  : "bg-amber-500/10 text-amber-600 dark:text-amber-400",
-            )}
-            title={gitStatusLabel(file.status)}
-          >
-            {gitStatusLetter(file.status)}
-          </span>
-        </span>
-        {/* File size at rest, replaced by copy/download actions on hover — the
+            {/* File size at rest, replaced by copy/download actions on hover — the
             same far-right slot used by the Files tree. */}
-        <span
-          className={cn("relative flex shrink-0 items-center justify-end", ROW_META_SLOT_CLASS)}
-        >
-          {showModifiedAt && file.modified_at !== null ? (
-            <FileEditedTime modifiedAt={file.modified_at} />
-          ) : file.bytes !== null && !isDeleted ? (
-            <span className="text-muted-foreground text-sm group-hover:invisible">
-              {formatBytes(file.bytes)}
+            <span
+              className={cn(
+                "relative flex shrink-0 items-center justify-end",
+                ROW_META_SLOT_CLASS,
+                ROW_MENU_SLOT_CLASS,
+              )}
+            >
+              {showModifiedAt && file.modified_at !== null ? (
+                <FileEditedTime modifiedAt={file.modified_at} />
+              ) : file.bytes !== null && !isDeleted ? (
+                <span className="text-muted-foreground text-sm group-hover:invisible">
+                  {formatBytes(file.bytes)}
+                </span>
+              ) : null}
+              <span className="absolute inset-0 flex items-center justify-end gap-px">
+                {hasDownload && conversationId ? (
+                  <FileDownloadButton conversationId={conversationId} path={file.path} />
+                ) : (
+                  <span className={cn("shrink-0", ROW_ACTION_SIZE_CLASS)} aria-hidden />
+                )}
+                <CopyPathButton path={file.path} revealOnHover />
+                {moreActions}
+              </span>
             </span>
-          ) : null}
-          <span className="absolute inset-0 flex items-center justify-end gap-1">
-            {hasDownload && conversationId ? (
-              <FileDownloadButton conversationId={conversationId} path={file.path} />
-            ) : (
-              <span className={cn("shrink-0", ROW_ACTION_SIZE_CLASS)} aria-hidden />
-            )}
-            <CopyPathButton path={file.path} revealOnHover />
-          </span>
-        </span>
-        {reveal.menu}
-      </div>
+          </div>
+        )}
+      </FileRowActions>
     </li>
   );
 }
@@ -256,12 +284,14 @@ function ChangedFileRows({
   onFileSelect,
   conversationId,
   showModifiedAt,
+  onOpenInfo,
 }: {
   files: WorkspaceChangedFile[];
   scrollElementRef: RefObject<HTMLElement | null>;
   onFileSelect: (path: string) => void;
   conversationId: string | undefined;
   showModifiedAt: boolean;
+  onOpenInfo?: (info: FileRowInfo, returnFocus: HTMLElement | null) => void;
 }) {
   const rows = useMemo(() => files.map((file) => ({ id: file.path, file })), [files]);
   return (
@@ -279,6 +309,7 @@ function ChangedFileRows({
           onFileSelect={onFileSelect}
           conversationId={conversationId}
           showModifiedAt={showModifiedAt}
+          onOpenInfo={onOpenInfo}
         />
       )}
     />
@@ -298,6 +329,7 @@ export function FlatFileList({
   conversationId,
   runnerWentOffline = false,
   scrollParentRef,
+  onOpenInfo,
 }: {
   files: WorkspaceChangedFile[] | undefined;
   isLoading: boolean;
@@ -323,6 +355,7 @@ export function FlatFileList({
    * provides its own scroll container.
    */
   scrollParentRef?: RefObject<HTMLElement | null>;
+  onOpenInfo?: (info: FileRowInfo, returnFocus: HTMLElement | null) => void;
 }) {
   const ownScrollRef = useRef<HTMLDivElement>(null);
   const scrollElementRef = scrollParentRef ?? ownScrollRef;
@@ -427,6 +460,7 @@ export function FlatFileList({
                   onFileSelect={onFileSelect}
                   conversationId={conversationId}
                   showModifiedAt={sort === "recent"}
+                  onOpenInfo={onOpenInfo}
                 />
               </RepositoryFileGroup>
             ))}
@@ -438,6 +472,7 @@ export function FlatFileList({
             onFileSelect={onFileSelect}
             conversationId={conversationId}
             showModifiedAt={sort === "recent"}
+            onOpenInfo={onOpenInfo}
           />
         )}
       </TooltipProvider>
