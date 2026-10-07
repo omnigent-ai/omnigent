@@ -35,6 +35,10 @@ WORKTREE_CREATE_BUDGET_S: float = 3600.0
 # failed pinned checkout, so even the failure reply arrives within the budget.
 _ROLLBACK_RESERVE_FRACTION: float = 0.25
 
+# Share of the remaining create budget (at most _GIT_TIMEOUT_S) that refreshing an
+# already resolvable base may take, so a stalled remote leaves time for the create.
+_BASE_REFRESH_FRACTION: float = 0.25
+
 # ``(deadline, budget_s)`` of the create running in this context. Every git
 # command it runs, metadata included, is cut off at that time.monotonic() deadline.
 _CREATE_DEADLINE: ContextVar[tuple[float, float] | None] = ContextVar(
@@ -469,22 +473,79 @@ def _resolve_worktree_path(repo_root: str, branch_name: str) -> Path:
     )
 
 
+def _refresh_remote_tracking_base(
+    repo_root: str, base_branch: str, *, deadline: float, budget_s: float
+) -> None:
+    """Fetch ``base_branch`` from its remote when it is a remote-tracking ref.
+
+    A locally resolvable ``origin/main`` is only as fresh as the last
+    fetch, so a new worktree would otherwise start from a stale commit.
+    Best-effort: a failed fetch (offline), or one that outlasts its share
+    of the create budget, leaves the existing ref in place.
+
+    :param repo_root: Absolute repo work-tree root, e.g.
+        ``"/Users/alice/myrepo"``.
+    :param base_branch: Base ref the user requested, e.g.
+        ``"origin/main"``. Local branches and other refs are left alone.
+    :param deadline: :func:`time.monotonic` end of the create budget.
+    :param budget_s: The whole create budget, named in a timeout error.
+    :raises WorktreeError: If the create budget is already spent, or a
+        metadata command fails to run.
+    """
+    full_name = _run_git(
+        [
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--symbolic-full-name",
+            "--end-of-options",
+            base_branch,
+        ],
+        cwd=repo_root,
+    )
+    tracking_ref = full_name.stdout.strip()
+    if full_name.returncode != 0 or not tracking_ref.startswith("refs/remotes/"):
+        return
+    remote_and_branch = tracking_ref[len("refs/remotes/") :]
+    remotes = _run_git(["remote"], cwd=repo_root).stdout.split()
+    # Remote names may contain '/', so match the longest remote prefix.
+    for remote in sorted(remotes, key=len, reverse=True):
+        if remote_and_branch.startswith(f"{remote}/"):
+            branch = remote_and_branch[len(remote) + 1 :]
+            refresh_s = min(
+                _GIT_TIMEOUT_S, _time_left(deadline, budget_s) * _BASE_REFRESH_FRACTION
+            )
+            try:
+                _run_git(
+                    ["fetch", "--end-of-options", remote, f"+refs/heads/{branch}:{tracking_ref}"],
+                    cwd=repo_root,
+                    timeout=refresh_s,
+                )
+            except WorktreeError as exc:
+                _logger.warning(
+                    "Could not refresh %s, using the local ref: %s", tracking_ref, exc.message
+                )
+            return
+
+
 def _ensure_base_resolvable(
     repo_root: str, base_branch: str, *, deadline: float, budget_s: float
 ) -> None:
-    """Make ``base_branch`` resolvable, fetching once if needed.
+    """Make ``base_branch`` resolvable and current, fetching if needed.
 
-    If the base ref doesn't resolve locally (e.g. a remote-tracking
-    branch not yet fetched), attempt a single ``git fetch`` and
-    re-check. A fetch failure (offline) is not fatal on its own — the
-    subsequent re-check produces the user-facing error.
+    A remote-tracking base (e.g. ``origin/main``) that resolves locally is
+    refreshed so the worktree starts from the remote's tip. If the base ref
+    doesn't resolve locally (e.g. a remote-tracking branch not yet fetched),
+    attempt a single ``git fetch`` and re-check. A fetch failure (offline)
+    is not fatal on its own — the existing ref is used, or the subsequent
+    re-check produces the user-facing error.
 
     :param repo_root: Absolute repo work-tree root, e.g.
         ``"/Users/alice/myrepo"``.
     :param base_branch: Base ref the user requested, e.g. ``"main"``
         or ``"origin/main"``.
     :param deadline: :func:`time.monotonic` end of the create budget,
-        which bounds the size-scaling ``git fetch``.
+        which bounds either ``git fetch``.
     :param budget_s: The whole create budget, named in a timeout error.
     :raises WorktreeError: If the base ref cannot be resolved even
         after a fetch attempt.
@@ -499,6 +560,7 @@ def _ensure_base_resolvable(
         ).returncode
         == 0
     ):
+        _refresh_remote_tracking_base(repo_root, base_branch, deadline=deadline, budget_s=budget_s)
         return
     # Best-effort fetch from the default remote, then re-verify.
     _run_git_within_budget(["fetch"], cwd=repo_root, deadline=deadline, budget_s=budget_s)
@@ -539,9 +601,10 @@ def create_worktree(
     """Create a git worktree with a new — or existing — branch checked out.
 
     Resolves the repo root, picks a collision-free sibling directory,
-    and runs ``git worktree add -b`` (fetching once if ``base_branch``
-    isn't locally resolvable). With ``existing_branch`` the branch must
-    already exist and not be checked out in any live worktree; stale
+    and runs ``git worktree add -b`` (fetching first if ``base_branch``
+    is a remote-tracking ref or isn't locally resolvable). With
+    ``existing_branch`` the branch must already exist and not be checked
+    out in any live worktree; stale
     registrations (a worktree whose directory was deleted from disk)
     are pruned first, and the branch is checked out without ``-b`` —
     the recreate path for a deleted worktree.
