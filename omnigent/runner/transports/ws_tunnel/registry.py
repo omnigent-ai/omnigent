@@ -1076,6 +1076,9 @@ class TunnelRegistry:
                             )
                         except asyncio.QueueFull:
                             pass
+                        except Exception as error:  # noqa: BLE001 — forward owner-loop failures
+                            _resolve(error)
+                            return
                         else:
                             enqueued = True
                             _resolve(None)
