@@ -193,12 +193,16 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
             state = self._registry.open_request(
                 self._runner_id,
                 req_id,
-                generation=session.generation if generation is None else generation,
+                generation=session.generation if use_binary and generation is None else generation,
                 binary_body=use_binary,
                 cancel_on_abandon=cancel_on_abandon,
             )
         except KeyError as exc:
             raise httpx.ConnectError(f"runner {self._runner_id!r} is offline") from exc
+        except ConnectionError as exc:
+            if use_binary:
+                raise httpx.ConnectError(str(exc), request=request) from exc
+            raise
         try:
             # Read the request body up front. A small one rides inside the request frame;
             # a large one follows it as binary chunks when the runner accepts them.
@@ -264,6 +268,8 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
                     self._registry.cancel_request(self._runner_id, req_id, state.session)
                 else:
                     self._registry.close_request(self._runner_id, req_id, session=state.session)
+            if use_binary and isinstance(exc, ConnectionError):
+                raise httpx.ConnectError(str(exc), request=request) from exc
             raise
 
         # Wrap the body queue as an httpx AsyncByteStream. The stream
