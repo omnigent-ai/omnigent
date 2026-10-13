@@ -79,6 +79,7 @@ class Feature(StrEnum):
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
+    HOST_STATS = "host_stats"
 
 
 class FeatureIntent(StrEnum):
@@ -322,6 +323,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         # On by default; remove the flag and its off path in 0.23.0.
         review_by_release="0.23.0",
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.HOST_STATS,
+        description="Host CPU, memory, disk and network stats in the sidebar session tooltip",
+        owner="hosts",
+        review_by_release="0.19.0",
     ),
     FeatureDefinition(
         feature=Feature.CLAUDE_OSC_STATUS,
