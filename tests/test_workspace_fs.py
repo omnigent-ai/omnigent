@@ -1033,3 +1033,26 @@ def test_branch_lookup_does_not_block_on_non_regular_head(tmp_path: Path) -> Non
     threading.Thread(target=read, daemon=True).start()
     assert finished.wait(10)
     assert results == [None]
+
+
+@pytest.mark.parametrize("view", ["filesystem", "search", "changes"])
+def test_upload_staging_hidden(tmp_path: Path, view: str) -> None:
+    """Offline reads hide staging from each file discovery path."""
+    _git_repo(tmp_path)
+    hidden = "model.3mf.omnigent-upload-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.part"
+    (tmp_path / hidden).write_bytes(b"partial")
+    (tmp_path / "model.3mf").write_bytes(b"visible")
+    visible = ["notes.part", "x.omnigent-upload-notanid.part", ".x.omnigent-upload-notanid.part"]
+    for name in visible:
+        (tmp_path / name).write_bytes(b"visible")
+    reader = WorkspaceReader(tmp_path)
+    if view == "filesystem":
+        result = reader.list_or_read("", limit=1000)
+    elif view == "search":
+        result = reader.search(".")
+    else:
+        result = reader.changes("session")
+    names = {e["name"] for e in result["data"]}
+    assert "model.3mf" in names
+    assert hidden not in names
+    assert set(visible) <= names
