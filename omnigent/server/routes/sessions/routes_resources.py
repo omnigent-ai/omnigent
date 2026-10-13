@@ -1557,6 +1557,17 @@ def register_resources_routes(
             )
         return result
 
+    from omnigent.server.routes.routes_uploads import register_upload_routes
+
+    register_upload_routes(
+        router,
+        validate_session=_validate_session,
+        browse_level=_browse_level,
+        conversation_store=conversation_store,
+        runner_router=runner_router,
+        auth_provider=auth_provider,
+    )
+
     async def _authorize_browse_read(
         session_id: str,
         request: Request | None,
