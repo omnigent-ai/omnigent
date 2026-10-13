@@ -50,6 +50,11 @@ from omnigent.runner.identity import (
     mark_sign_in_pending,
     touch_connect_marker,
 )
+from omnigent.runner.transports.ws_tunnel.binary_requests import (
+    BINARY_REQUEST_BODY_CAPABILITY,
+    BinaryRequestError,
+    decode_binary_request,
+)
 from omnigent.runner.transports.ws_tunnel.diagnostics import TunnelDiagnostics
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.runner.transports.ws_tunnel.frames import (
@@ -336,6 +341,8 @@ async def dispatch_via_asgi(
     frame: RequestFrame,
     send_text: Callable[[str], Awaitable[None]],
     body: bytes | None = None,
+    *,
+    raw_body: bytes | None = None,
 ) -> None:
     """Run a tunneled ``request`` frame through the runner's ASGI app
     and stream the response back as frames via ``send_text``.
@@ -346,11 +353,14 @@ async def dispatch_via_asgi(
         WebSocket back to the server (typically ``ws.send_text``).
     :param body: The request body reassembled from its chunks, for a frame
         whose body didn't ride inside it.
+    :param raw_body: Raw envelope bytes, bypassing JSON body decoding when present.
     """
     if body is not None:
         body_bytes = body
     else:
-        body_bytes = decode_body(frame.body, frame.encoding) if frame.body is not None else b""
+        body_bytes = raw_body
+        if body_bytes is None:
+            body_bytes = decode_body(frame.body, frame.encoding) if frame.body is not None else b""
     from omnigent.runner.session_instructions_refresh import refresh_only
 
     app = refresh_only(app)
@@ -1926,7 +1936,7 @@ async def _send_hello(
                     CAP_REQUEST_BODY_CHUNKS,
                     CAP_FILESYSTEM_ATTACHMENTS,
                     CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
-                    CAP_MCP_REGISTRY,
+                    BINARY_REQUEST_BODY_CAPABILITY,
                     CAP_TCP_EGRESS,
                     CAP_SIDE_CHAT_SETTINGS,
                     CAP_CODEX_SIDE_CHAT_RESUME,
@@ -1969,8 +1979,8 @@ async def _handle_tunnel_frame(
 ) -> None:
     """Handle one server-to-runner tunnel frame.
 
-    Malformed frames (bad JSON, unknown ``kind``, missing required
-    fields, non-utf8 bytes) are logged and skipped.
+    Malformed frames are logged; binary envelopes with a recoverable
+    request id also receive an HTTP 400 response.
 
     :param app: Runner ASGI application.
     :param raw: Raw WebSocket message from the server.
@@ -1995,9 +2005,24 @@ async def _handle_tunnel_frame(
         if chunk is not None:
             await _receive_body_chunk(app, chunk, send_text, dispatch_tasks, pending_bodies)
             return
+    raw_body = None
     try:
-        text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-        frame = decode_frame(text)
+        if isinstance(raw, bytes) and not raw.startswith(b"{"):
+            frame, raw_body = decode_binary_request(raw)
+        else:
+            # A JSON frame sent as a binary message still decodes as text, as before.
+            text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+            frame = decode_frame(text)
+    except BinaryRequestError as exc:
+        _logger.warning(
+            "runner received malformed binary request: %s",
+            exc,
+            extra={"session_id": runner_primary_session_id()},
+        )
+        if exc.request_id is not None:
+            await send_text(encode_frame(ResponseHeadFrame(id=exc.request_id, status=400)))
+            await send_text(encode_frame(ResponseEndFrame(id=exc.request_id)))
+        return
     except ValueError as exc:
         _logger.warning(
             "runner received malformed tunnel frame; dropping: %s",
@@ -2024,7 +2049,7 @@ async def _handle_tunnel_frame(
         if frame.encoding == CHUNKED_BODY_ENCODING:
             await _expect_body_chunks(app, frame, send_text, dispatch_tasks, pending_bodies)
             return
-        task = _start_dispatch(app, frame, send_text, dispatch_tasks)
+        task = _start_dispatch(app, frame, send_text, dispatch_tasks, raw_body=raw_body)
         path = frame.path.split("?", 1)[0].split("/")
         if (
             passive_dispatch_tasks is not None
@@ -2322,6 +2347,8 @@ def _start_dispatch(
     send_text: Callable[[str], Awaitable[None]],
     dispatch_tasks: dict[str, asyncio.Task[None]],
     body: bytes | None = None,
+    *,
+    raw_body: bytes | None = None,
 ) -> asyncio.Task[None]:
     """Dispatch a request frame on its own task, tracked until it completes.
 
@@ -2330,12 +2357,13 @@ def _start_dispatch(
     :param send_text: Async WebSocket text sender.
     :param dispatch_tasks: Mutable request-id-to-task map.
     :param body: A body reassembled from chunks, if the frame didn't carry it.
+    :param raw_body: Raw envelope bytes of a binary request, bypassing JSON body decoding.
     :returns: The dispatch task.
     """
     # Pass ``body`` only for a chunked request, so an ordinary frame keeps the
     # three-argument call that existing wrappers of ``dispatch_via_asgi`` expect.
     coro = (
-        dispatch_via_asgi(app, frame, send_text)
+        dispatch_via_asgi(app, frame, send_text, raw_body=raw_body)
         if body is None
         else dispatch_via_asgi(app, frame, send_text, body=body)
     )
