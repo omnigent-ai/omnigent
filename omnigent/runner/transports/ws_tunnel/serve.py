@@ -39,6 +39,7 @@ from websockets.exceptions import (
     InvalidURI,
     WebSocketException,
 )
+from websockets.protocol import State
 
 from omnigent.cli_invocation import cli_invocation
 from omnigent.debug_logging import debug_event, runner_primary_session_id
@@ -49,6 +50,12 @@ from omnigent.runner.identity import (
     RUNNER_TUNNEL_TOKEN_HEADER,
     mark_sign_in_pending,
     touch_connect_marker,
+)
+from omnigent.runner.transports.ws_tunnel.binary_requests import (
+    BINARY_REQUEST_BODY_CAPABILITY,
+    BINARY_REQUEST_DISPATCH_TIMEOUT_S,
+    BinaryRequestError,
+    decode_binary_request,
 )
 from omnigent.runner.transports.ws_tunnel.diagnostics import TunnelDiagnostics
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
@@ -191,6 +198,8 @@ _GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT_S = 5.0
 _DEFAULT_TUNNEL_RENEWAL_S = 23 * 3600.0 + 50 * 60.0
 _TUNNEL_RENEWAL_RETRY_S = 60.0
 _TUNNEL_RENEWAL_REASON = "scheduled tunnel renewal"
+# A cancellation acknowledgement must not delay cancellation on a stalled socket.
+_CANCELLED_RESPONSE_END_TIMEOUT_S = 1.0
 RUNNER_TUNNEL_REJECTION_PREFIX = "runner tunnel rejected by server "
 # Cap on the rejected-upgrade body quoted in logs: an edge or proxy
 # can answer with a multi-KB HTML page. Matches the host tunnel's cap.
@@ -336,6 +345,9 @@ async def dispatch_via_asgi(
     frame: RequestFrame,
     send_text: Callable[[str], Awaitable[None]],
     body: bytes | None = None,
+    *,
+    raw_body: bytes | None = None,
+    is_tunnel_open: Callable[[], bool] | None = None,
 ) -> None:
     """Run a tunneled ``request`` frame through the runner's ASGI app
     and stream the response back as frames via ``send_text``.
@@ -346,11 +358,15 @@ async def dispatch_via_asgi(
         WebSocket back to the server (typically ``ws.send_text``).
     :param body: The request body reassembled from its chunks, for a frame
         whose body didn't ride inside it.
+    :param raw_body: Raw envelope bytes, bypassing JSON body decoding when present.
+    :param is_tunnel_open: Optional socket-state check to skip cancellation ends after close.
     """
     if body is not None:
         body_bytes = body
     else:
-        body_bytes = decode_body(frame.body, frame.encoding) if frame.body is not None else b""
+        body_bytes = raw_body
+        if body_bytes is None:
+            body_bytes = decode_body(frame.body, frame.encoding) if frame.body is not None else b""
     from omnigent.runner.session_instructions_refresh import refresh_only
 
     app = refresh_only(app)
@@ -376,6 +392,13 @@ async def dispatch_via_asgi(
     head_sent_to_ws: bool = False
     end_sent_to_ws: bool = False
 
+    async def send_end(error: str | None = None) -> None:
+        nonlocal end_sent_to_ws
+        if not end_sent_to_ws:
+            # Record the terminal attempt before its await so cancellation cannot duplicate it.
+            end_sent_to_ws = True
+            await send_text(encode_frame(ResponseEndFrame(id=frame.id, error=error)))
+
     async def receive() -> Message:
         nonlocal body_sent
         if not body_sent:
@@ -396,7 +419,7 @@ async def dispatch_via_asgi(
         return await disconnect
 
     async def send(event: Message) -> None:
-        nonlocal head_sent_to_ws, end_sent_to_ws
+        nonlocal head_sent_to_ws
         ev_type = event.get("type")
         if ev_type == "http.response.start":
             response_status.append(event["status"])
@@ -436,11 +459,20 @@ async def dispatch_via_asgi(
                     )
                 )
             if not event.get("more_body", False):
-                await send_text(encode_frame(ResponseEndFrame(id=frame.id)))
-                end_sent_to_ws = True
+                await send_end()
 
+    deadline = asyncio.timeout(BINARY_REQUEST_DISPATCH_TIMEOUT_S if raw_body is not None else None)
     try:
-        await app(scope, receive, send)
+        async with deadline:
+            await app(scope, receive, send)
+    except asyncio.CancelledError as cancellation:
+        try:
+            with contextlib.suppress(Exception):
+                async with asyncio.timeout(_CANCELLED_RESPONSE_END_TIMEOUT_S):
+                    if is_tunnel_open is None or is_tunnel_open():
+                        await send_end("runner_request_cancelled")
+        finally:
+            raise cancellation
     except Exception:
         # If the app crashed BEFORE sending head, surface a 500 so
         # the server's request-side awaiter doesn't hang. If it
@@ -452,7 +484,7 @@ async def dispatch_via_asgi(
                 encode_frame(
                     ResponseHeadFrame(
                         id=frame.id,
-                        status=500,
+                        status=504 if deadline.expired() else 500,
                         headers=[["content-type", "application/json"]],
                     )
                 )
@@ -461,7 +493,11 @@ async def dispatch_via_asgi(
                 encode_frame(
                     ResponseBodyFrame(
                         id=frame.id,
-                        body='{"error": "runner_dispatch_failed"}',
+                        body=(
+                            '{"error": "runner_dispatch_timeout"}'
+                            if deadline.expired()
+                            else '{"error": "runner_dispatch_failed"}'
+                        ),
                         encoding="utf-8",
                     )
                 )
@@ -472,9 +508,13 @@ async def dispatch_via_asgi(
         # at most one end frame per request.
         if not end_sent_to_ws:
             # Only flag the end frame as an error when head was already sent;
-            # the pre-head path delivers a well-formed 500 that closes cleanly.
-            end_error = "runner_stream_error" if head_sent_to_ws else None
-            await send_text(encode_frame(ResponseEndFrame(id=frame.id, error=end_error)))
+            # the pre-head error response closes cleanly.
+            end_error = (
+                ("runner_request_timeout" if deadline.expired() else "runner_stream_error")
+                if head_sent_to_ws
+                else None
+            )
+            await send_end(end_error)
         raise
 
 
@@ -1526,6 +1566,9 @@ async def _serve_tunnel_once(
         async def send_text(data: str) -> None:
             await diagnostics.send(ws.send, data)
 
+        def is_tunnel_open() -> bool:
+            return ws.state is State.OPEN
+
         async def receive_and_handle_frame() -> None:
             raw = await ws.recv()
             if shutdown_event is not None and shutdown_event.is_set():
@@ -1541,6 +1584,7 @@ async def _serve_tunnel_once(
                 event_dispatcher=event_dispatcher,
                 diagnostics=diagnostics,
                 passive_dispatch_tasks=passive_dispatch_tasks,
+                is_tunnel_open=is_tunnel_open,
                 pending_bodies=pending_bodies,
             )
 
@@ -1932,6 +1976,7 @@ async def _send_hello(
                     CAP_CODEX_SIDE_CHAT_RESUME,
                     CAP_LONG_BACKGROUND_TITLE_INSTRUCTIONS,
                     CAP_PROJECT_INSTRUCTION_REFRESH,
+                    BINARY_REQUEST_BODY_CAPABILITY,
                     *([EVENT_INGEST_CAPABILITY] if event_dispatcher is not None else []),
                 ],
                 telemetry_opt_out=_tel_opt_out,
@@ -1964,13 +2009,14 @@ async def _handle_tunnel_frame(
     report_keep_warm: Callable[[], bool] | None = None,
     event_dispatcher: RunnerEventDispatcher | None = None,
     diagnostics: TunnelDiagnostics | None = None,
+    is_tunnel_open: Callable[[], bool] | None = None,
     passive_dispatch_tasks: set[asyncio.Task[None]] | None = None,
     pending_bodies: dict[str, PendingRequestBody] | None = None,
 ) -> None:
     """Handle one server-to-runner tunnel frame.
 
-    Malformed frames (bad JSON, unknown ``kind``, missing required
-    fields, non-utf8 bytes) are logged and skipped.
+    Malformed frames are logged; binary envelopes with a recoverable
+    request id also receive an HTTP 400 response.
 
     :param app: Runner ASGI application.
     :param raw: Raw WebSocket message from the server.
@@ -1983,6 +2029,7 @@ async def _handle_tunnel_frame(
     :param report_keep_warm: Optional keep-warm report attached to each pong;
         see :func:`serve_tunnel`.
     :param diagnostics: Connection-local application frame and heartbeat observations.
+    :param is_tunnel_open: Optional live socket-state check for cancellation acknowledgements.
     :param passive_dispatch_tasks: Connection-owned subscriptions that can safely reconnect.
     :param pending_bodies: Connection-owned requests waiting for their body chunks;
         ``None`` when this connection doesn't accept chunked bodies.
@@ -1995,9 +2042,24 @@ async def _handle_tunnel_frame(
         if chunk is not None:
             await _receive_body_chunk(app, chunk, send_text, dispatch_tasks, pending_bodies)
             return
+    raw_body = None
     try:
-        text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-        frame = decode_frame(text)
+        if isinstance(raw, bytes) and not raw.startswith(b"{"):
+            frame, raw_body = decode_binary_request(raw)
+        else:
+            # A JSON frame sent as a binary message still decodes as text, as before.
+            text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+            frame = decode_frame(text)
+    except BinaryRequestError as exc:
+        _logger.warning(
+            "runner received malformed binary request: %s",
+            exc,
+            extra={"session_id": runner_primary_session_id()},
+        )
+        if exc.request_id is not None:
+            await send_text(encode_frame(ResponseHeadFrame(id=exc.request_id, status=400)))
+            await send_text(encode_frame(ResponseEndFrame(id=exc.request_id)))
+        return
     except ValueError as exc:
         _logger.warning(
             "runner received malformed tunnel frame; dropping: %s",
@@ -2024,7 +2086,9 @@ async def _handle_tunnel_frame(
         if frame.encoding == CHUNKED_BODY_ENCODING:
             await _expect_body_chunks(app, frame, send_text, dispatch_tasks, pending_bodies)
             return
-        task = _start_dispatch(app, frame, send_text, dispatch_tasks)
+        task = _start_dispatch(
+            app, frame, send_text, dispatch_tasks, raw_body=raw_body, is_tunnel_open=is_tunnel_open
+        )
         path = frame.path.split("?", 1)[0].split("/")
         if (
             passive_dispatch_tasks is not None
@@ -2044,7 +2108,8 @@ async def _handle_tunnel_frame(
             pending_bodies.pop(frame.id, None)
         dispatch_task = dispatch_tasks.get(frame.id)
         if dispatch_task is not None:
-            dispatch_task.cancel()
+            # Let a newly queued dispatch enter its cancellation/terminal handler first.
+            asyncio.get_running_loop().call_soon(_cancel_request_dispatch, dispatch_task)
     elif isinstance(frame, WSOpenFrame):
         if on_activity is not None:
             on_activity()
@@ -2322,6 +2387,9 @@ def _start_dispatch(
     send_text: Callable[[str], Awaitable[None]],
     dispatch_tasks: dict[str, asyncio.Task[None]],
     body: bytes | None = None,
+    *,
+    raw_body: bytes | None = None,
+    is_tunnel_open: Callable[[], bool] | None = None,
 ) -> asyncio.Task[None]:
     """Dispatch a request frame on its own task, tracked until it completes.
 
@@ -2330,12 +2398,14 @@ def _start_dispatch(
     :param send_text: Async WebSocket text sender.
     :param dispatch_tasks: Mutable request-id-to-task map.
     :param body: A body reassembled from chunks, if the frame didn't carry it.
+    :param raw_body: Raw envelope bytes of a binary request, bypassing JSON body decoding.
+    :param is_tunnel_open: Optional live socket-state check for cancellation acknowledgements.
     :returns: The dispatch task.
     """
     # Pass ``body`` only for a chunked request, so an ordinary frame keeps the
     # three-argument call that existing wrappers of ``dispatch_via_asgi`` expect.
     coro = (
-        dispatch_via_asgi(app, frame, send_text)
+        dispatch_via_asgi(app, frame, send_text, raw_body=raw_body, is_tunnel_open=is_tunnel_open)
         if body is None
         else dispatch_via_asgi(app, frame, send_text, body=body)
     )
@@ -2428,6 +2498,12 @@ async def _send_invalid_body_response(
     )
     await send_text(encode_frame(ResponseBodyFrame(id=request_id, body=body, encoding="utf-8")))
     await send_text(encode_frame(ResponseEndFrame(id=request_id)))
+
+
+def _cancel_request_dispatch(task: asyncio.Task[None]) -> None:
+    """Cancel once, after the dispatch has had its first event-loop turn."""
+    if not task.done() and not task.cancelling():
+        task.cancel()
 
 
 def _forget_dispatch_task(

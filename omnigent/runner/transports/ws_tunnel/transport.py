@@ -22,12 +22,18 @@ abort propagates as a ``ConnectionError`` from the body iterator.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import re
 import uuid
 from collections.abc import AsyncIterator
 
 import httpx
 
+from omnigent.runner.transports.ws_tunnel.binary_requests import (
+    BINARY_REQUEST_BODY_CAPABILITY,
+    encode_binary_request,
+)
 from omnigent.runner.transports.ws_tunnel.frames import (
     BODY_CHUNK_MAX_BYTES,
     CAP_REQUEST_BODY_CHUNKS,
@@ -42,6 +48,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     encode_frame,
 )
 from omnigent.runner.transports.ws_tunnel.registry import RequestState, TunnelRegistry
+from omnigent.server.server_config import runner_tunnel_binary_request_body
 
 # A session event sent to the runner: a user message, approval, or other input
 # that can start work there.
@@ -89,24 +96,21 @@ class _TunneledByteStream(httpx.AsyncByteStream):
         # client disconnect). The transport translates this into a
         # request.cancel frame so the runner aborts.
         state = self._state
-        if self._registry.request_is_open(state.session, self._req_id):
-            try:  # noqa: SIM105 — contextlib.suppress doesn't work with await
-                await self._registry.send_text(
-                    state.session,
-                    encode_frame(
-                        RequestCancelFrame(
-                            id=self._req_id,
-                            reason="client_disconnected",
-                        )
-                    ),
-                )
-            except Exception:  # noqa: BLE001 — best-effort cleanup
-                pass
-        self._registry.close_request(
-            self._runner_id,
-            self._req_id,
-            session=state.session,
-        )
+        try:
+            if self._registry.request_is_open(state.session, self._req_id):
+                with contextlib.suppress(Exception):
+                    await self._registry.send_text(
+                        state.session,
+                        encode_frame(
+                            RequestCancelFrame(id=self._req_id, reason="client_disconnected")
+                        ),
+                    )
+        finally:
+            self._registry.close_request(
+                self._runner_id,
+                self._req_id,
+                session=state.session,
+            )
 
 
 # A request extension: a caller that gives up before the head wants the request dropped
@@ -124,6 +128,24 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
     :param registry: The :class:`TunnelRegistry` that owns the runner's
         live WebSocket and reassembly state.
     :param runner_id: Which runner this transport routes to.
+
+    Set ``extensions={"runner_tunnel_binary_request_body": True}`` on an
+    httpx request to opt in. Capable runners receive raw bytes when the server
+    kill switch is enabled; otherwise the existing JSON encoding is used.
+    At most two binary envelopes are admitted per connection; JSON fallbacks
+    do not consume slots. Excess binary callers get ``httpx.PoolTimeout`` and
+    may retry after an earlier runner response ends. Admission lasts until the runner's terminal
+    response or session retirement, even if the caller cancels or closes early.
+    Caller cancellation/timeouts before headers also send ``request.cancel``
+    for enqueued opted-in requests. Writing cancel does not release admission.
+    ``BINARY_REQUEST_DISPATCH_TIMEOUT_S`` bounds binary runner work to 150s.
+    This exceeds the upload relay's longest deadline (finalize: 120s), allowing
+    the relay to return 504 first. An ASGI handler that suppresses
+    ``CancelledError`` keeps its slot until tunnel teardown. The existing ping
+    keepalive retires an unresponsive runner; healthy pongs alone do not detect
+    a stuck handler.
+    An over-limit binary envelope raises ``httpx.LocalProtocolError`` with the
+    request attached; upload relays can map this error to HTTP 413.
     """
 
     def __init__(self, registry: TunnelRegistry, runner_id: str) -> None:
@@ -160,63 +182,94 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
 
         req_id = uuid.uuid4().hex
         cancel_on_abandon = request.extensions.get(CANCEL_ON_ABANDON) is True
-        # Read the request body up front. A small one rides inside the request frame;
-        # a large one follows it as binary chunks when the runner accepts them.
-        body = await request.aread() if request.content else b""
-
+        opted_in = request.extensions.get("runner_tunnel_binary_request_body") is True
+        use_binary = (
+            opted_in
+            and BINARY_REQUEST_BODY_CAPABILITY in session.hello.capabilities
+            and runner_tunnel_binary_request_body()
+        )
+        generation = request.extensions.get("runner_tunnel_generation")
         try:
             state = self._registry.open_request(
                 self._runner_id,
                 req_id,
-                generation=request.extensions.get("runner_tunnel_generation"),
+                generation=session.generation if use_binary and generation is None else generation,
+                binary_body=use_binary,
+                cancel_on_abandon=cancel_on_abandon,
             )
         except KeyError as exc:
             raise httpx.ConnectError(f"runner {self._runner_id!r} is offline") from exc
+        except ConnectionError as exc:
+            if use_binary:
+                raise httpx.ConnectError(str(exc), request=request) from exc
+            raise
         try:
+            # Read the request body up front. A small one rides inside the request frame;
+            # a large one follows it as binary chunks when the runner accepts them.
+            body = await request.aread()
             frame = RequestFrame(
                 id=req_id,
                 method=request.method,
                 path=request.url.path,
                 query_string=request.url.query.decode("utf-8"),
                 headers=[[k, v] for k, v in request.headers.items()],
-                # Best-effort hint for streaming responses;
-                # not load-bearing on the runner side.
                 stream=True,
             )
             body_chunks: list[PendingBodyChunk] = []
-            if (
-                len(body) > BODY_CHUNK_MAX_BYTES
-                and CAP_REQUEST_BODY_CHUNKS in state.session.hello.capabilities
-            ):
-                # Raw bytes in bounded messages: no JSON or base64 copy of the body, and
-                # compressing each message holds the loop only briefly.
-                frame.encoding = CHUNKED_BODY_ENCODING
-                frame.body_length = len(body)
-                body_chunks = body_chunk_slices(req_id, body)
-            elif body:
-                content_type = request.headers.get("content-type", "application/json")
-                frame.body, frame.encoding = encode_body(body, content_type)
-            tracked_id = req_id if cancel_on_abandon else None
+            if use_binary:
+                try:
+                    wire: str | bytes = encode_binary_request(frame, body)
+                except ValueError as exc:
+                    raise httpx.LocalProtocolError(str(exc), request=request) from exc
+            else:
+                if (
+                    len(body) > BODY_CHUNK_MAX_BYTES
+                    and CAP_REQUEST_BODY_CHUNKS in state.session.hello.capabilities
+                ):
+                    # Raw bytes in bounded messages: no JSON or base64 copy of the body, and
+                    # compressing each message holds the loop only briefly.
+                    frame.encoding = CHUNKED_BODY_ENCODING
+                    frame.body_length = len(body)
+                    body_chunks = body_chunk_slices(req_id, body)
+                elif body:
+                    content_type = request.headers.get("content-type", "application/json")
+                    frame.body, frame.encoding = encode_body(body, content_type)
+                wire = encode_frame(frame)
             if body_chunks:
                 await self._registry.send_request(
-                    state.session, encode_frame(frame), body_chunks, request_id=tracked_id
+                    state.session, wire, body_chunks, request_id=req_id
                 )
             else:
-                await self._registry.send_text(
-                    state.session, encode_frame(frame), request_id=tracked_id
-                )
+                await self._registry.send_request(state.session, wire, request_id=req_id)
             if request.method == "POST" and _SESSION_EVENTS_PATH.match(request.url.path):
                 self._registry.note_work_dispatched(self._runner_id)
             # Block until the response head arrives (or the tunnel
             # aborts the request).
             head = await state.head_future
-        except BaseException:
-            # Failed or given up before its head: free the slot. A caller that asked is
-            # also spared delivery: its frame is dropped if queued, else the runner stops.
-            if cancel_on_abandon:
-                self._registry.cancel_request(self._runner_id, req_id, state.session)
-            else:
-                self._registry.close_request(self._runner_id, req_id, session=state.session)
+        except BaseException as exc:
+            try:
+                if (
+                    opted_in
+                    and not cancel_on_abandon
+                    and isinstance(
+                        exc, (asyncio.CancelledError, TimeoutError, httpx.TimeoutException)
+                    )
+                    and state.enqueued
+                ):
+                    with contextlib.suppress(Exception):
+                        await self._registry.send_text(
+                            state.session,
+                            encode_frame(RequestCancelFrame(id=req_id, reason="client_cancelled")),
+                        )
+            finally:
+                # Failed or given up before its head: free the slot. A caller that asked is
+                # also spared delivery: its frame is dropped if queued, else the runner stops.
+                if cancel_on_abandon:
+                    self._registry.cancel_request(self._runner_id, req_id, state.session)
+                else:
+                    self._registry.close_request(self._runner_id, req_id, session=state.session)
+            if use_binary and isinstance(exc, ConnectionError):
+                raise httpx.ConnectError(str(exc), request=request) from exc
             raise
 
         # Wrap the body queue as an httpx AsyncByteStream. The stream
