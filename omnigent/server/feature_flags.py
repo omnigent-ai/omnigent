@@ -129,6 +129,7 @@ class Feature(StrEnum):
     COMMENT_SHARING = "comment_sharing"
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
     MANAGED_RESUME_SINGLE_FLIGHT = "managed_resume_single_flight"
+    HOST_STATS = "host_stats"
 
 
 class FeatureIntent(StrEnum):
@@ -526,6 +527,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         # On by default; remove the flag and its off path in 0.23.0.
         review_by_release="0.23.0",
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.HOST_STATS,
+        description="Host CPU, memory, disk and network stats in the sidebar session tooltip",
+        owner="hosts",
+        review_by_release="0.19.0",
     ),
     FeatureDefinition(
         feature=Feature.CLAUDE_OSC_STATUS,
