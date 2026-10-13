@@ -195,6 +195,8 @@ class RunnerSession:
     generation: int = field(default_factory=lambda: next(_connection_generations))
     superseded: bool = field(default=False, init=False)
     in_flight: dict[str, RequestState] = field(default_factory=dict)
+    binary_requests: set[str] = field(default_factory=set)
+    binary_pending_sends: set[str] = field(default_factory=set)
     # Per-channel state for tunneled WebSocket attaches.  Keys are
     # 8-char hex channel ids; values hold the inbound queue consumed
     # by whichever side terminated the attach.
@@ -228,6 +230,8 @@ class RequestState:
     :param end_event: Event set when the response end frame arrives.
     :param aborted_with: Error to raise from the body iterator after
         a tunnel disconnect or registry abort.
+    :param cancel_on_abandon: Whether closing it before its frame is written drops the
+        frame (``CANCEL_ON_ABANDON``), so ``request_frame`` is kept for it.
     """
 
     loop: asyncio.AbstractEventLoop
@@ -240,6 +244,7 @@ class RequestState:
     request_frame: OutboundFrame | None = None
     # Its body chunks while they may still be queued, emptied with it.
     body_frames: list[OutboundFrame] = field(default_factory=list)
+    cancel_on_abandon: bool = False
 
 
 # Inbound channel-queue item shape:
@@ -517,6 +522,8 @@ class TunnelRegistry:
         for state in list(session.in_flight.values()):
             _call_soon_threadsafe(state, partial(_abort_request_state, state, error))
         session.in_flight.clear()
+        session.binary_requests.clear()
+        session.binary_pending_sends.clear()
         for channel in list(session.ws_channels.values()):
             _call_channel_soon_threadsafe(channel, partial(channel.inbound_queue.put_nowait, None))
         session.ws_channels.clear()
@@ -729,7 +736,13 @@ class TunnelRegistry:
     # ── Per-request lifecycle ────────────────────────────
 
     def open_request(
-        self, runner_id: str, req_id: str, *, generation: int | None = None
+        self,
+        runner_id: str,
+        req_id: str,
+        *,
+        generation: int | None = None,
+        binary_body: bool = False,
+        cancel_on_abandon: bool = False,
     ) -> RequestState:
         """Allocate reassembly state for a new outgoing request.
 
@@ -738,6 +751,9 @@ class TunnelRegistry:
         :raises ValueError: If a request with this ``req_id`` is
             already in flight on this runner. req_ids must be unique
             per session.
+        :param binary_body: Reserve one of two opted-in body slots before buffering.
+        :param cancel_on_abandon: Drop its frame if it closes while still queued.
+        :raises httpx.PoolTimeout: If both opted-in body slots are occupied.
         """
         loop = asyncio.get_running_loop()
         with self._lock:
@@ -748,13 +764,18 @@ class TunnelRegistry:
                 raise ConnectionError("runner tunnel changed before request was sent")
             if req_id in session.in_flight:
                 raise ValueError(f"req_id {req_id!r} already in flight on runner {runner_id!r}")
+            if binary_body and len(session.binary_requests) >= 2:
+                raise httpx.PoolTimeout("runner tunnel binary request capacity exhausted (2)")
             state = RequestState(
                 loop=loop,
                 session=session,
                 head_future=loop.create_future(),
                 body_queue=asyncio.Queue(),
+                cancel_on_abandon=cancel_on_abandon,
             )
             session.in_flight[req_id] = state
+            if binary_body:
+                session.binary_requests.add(req_id)
             return state
 
     def close_request(
@@ -783,10 +804,15 @@ class TunnelRegistry:
                 # Still queued, it is skipped unsent; already written, this frees nothing.
                 state.request_frame.data = ""
                 state.request_frame = None
+                if req_id in target.binary_pending_sends:
+                    # Not yet written: no runner response will come to end its admission.
+                    target.binary_pending_sends.discard(req_id)
             if state is not None:
                 for body_frame in state.body_frames:
                     body_frame.data = ""
                 state.body_frames.clear()
+            if req_id not in target.binary_pending_sends:
+                target.binary_requests.discard(req_id)
 
     def cancel_request(self, runner_id: str, req_id: str, session: RunnerSession) -> None:
         """Close a request abandoned before its response head, and tell the runner.
@@ -932,9 +958,44 @@ class TunnelRegistry:
         )
 
     async def send_text(
+        self, session: RunnerSession, data: str, *, app_ping_ts: int | None = None
+    ) -> None:
+        """Enqueue a JSON frame, preserving heartbeat diagnostics."""
+        await self._send(session, data, app_ping_ts=app_ping_ts)
+
+    async def send_request(
         self,
         session: RunnerSession,
-        data: str,
+        data: str | bytes,
+        body_chunks: Sequence[PendingBodyChunk] = (),
+        *,
+        request_id: str,
+    ) -> None:
+        """Enqueue one request; retain its admission slot until the writer has sent it.
+
+        A request frame and the binary body chunks that follow it go on the queue
+        together and in order, so the runner always sees the request frame before its chunks.
+
+        :param session: Current session generation that should send the frames.
+        :param data: Encoded request frame JSON, or a binary request envelope.
+        :param body_chunks: Body chunks from :func:`body_chunk_slices`.
+        :param request_id: The in-flight request they open; if it was opened with
+            ``cancel_on_abandon``, closing it before they are written drops all of them.
+        :raises ConnectionError: As :meth:`_send`.
+        """
+        await self._send(session, data, body_chunks, request_id=request_id)
+
+    def _request_sent(self, session: RunnerSession, req_id: str) -> None:
+        with self._lock:
+            session.binary_pending_sends.discard(req_id)
+            if req_id not in session.in_flight:
+                session.binary_requests.discard(req_id)
+
+    async def _send(
+        self,
+        session: RunnerSession,
+        data: str | bytes,
+        body_chunks: Sequence[PendingBodyChunk] = (),
         *,
         app_ping_ts: int | None = None,
         request_id: str | None = None,
@@ -944,9 +1005,10 @@ class TunnelRegistry:
         :param session: Current session generation that should send
             the frame.
         :param data: Encoded tunnel frame JSON.
+        :param body_chunks: Binary body chunks queued right after the frame, in order.
         :param app_ping_ts: Application ping token, only for heartbeat diagnostics.
-        :param request_id: The in-flight request this frame opens, so closing that
-            request before the frame is written drops it.
+        :param request_id: The in-flight request this frame opens; if it was opened
+            with ``cancel_on_abandon``, closing it before the frame is written drops it.
         :returns: None after the frame has been accepted into the
             route-loop outbound queue.
         :raises ConnectionError: If ``session`` is no longer the
@@ -954,40 +1016,6 @@ class TunnelRegistry:
         :raises Exception: Preparation or queue failures before frame acceptance
             are forwarded from the owner loop.
         """
-        await self._send(session, data, (), app_ping_ts=app_ping_ts, request_id=request_id)
-
-    async def send_request(
-        self,
-        session: RunnerSession,
-        data: str,
-        body_chunks: Sequence[PendingBodyChunk],
-        *,
-        request_id: str | None = None,
-    ) -> None:
-        """Enqueue a request frame and the binary body chunks that follow it.
-
-        They go on the queue together and in order, so the runner always sees the
-        request frame before its chunks.
-
-        :param session: Current session generation that should send the frames.
-        :param data: Encoded request frame JSON.
-        :param body_chunks: Body chunks from :func:`body_chunk_slices`.
-        :param request_id: The in-flight request they open, so closing that request
-            before they are written drops all of them.
-        :raises ConnectionError: As :meth:`send_text`.
-        """
-        await self._send(session, data, body_chunks, app_ping_ts=None, request_id=request_id)
-
-    async def _send(
-        self,
-        session: RunnerSession,
-        data: str,
-        body_chunks: Sequence[PendingBodyChunk],
-        *,
-        app_ping_ts: int | None,
-        request_id: str | None,
-    ) -> None:
-        """Enqueue *data* and any *body_chunks* on the session's owner loop."""
         requested_at = session.diagnostics.timestamp()
         if asyncio.get_running_loop() is session.loop:
             # Same-loop callers enqueue inline: no Future, no loop wakeup.
@@ -1027,7 +1055,7 @@ class TunnelRegistry:
     def _enqueue_outbound_frame(
         self,
         session: RunnerSession,
-        data: str,
+        data: str | bytes,
         *,
         requested_at: float,
         app_ping_ts: int | None,
@@ -1049,19 +1077,27 @@ class TunnelRegistry:
         with self._lock:
             if self._sessions.get(session.runner_id) is not session:
                 raise ConnectionError(f"runner {session.runner_id!r} tunnel was replaced")
+            if request_id is not None and request_id not in session.in_flight:
+                # Closed before it was queued: nothing is left to send it for.
+                raise ConnectionError("request closed before tunnel enqueue")
+            on_sent = None
+            if request_id is not None and request_id in session.binary_requests:
+                session.binary_pending_sends.add(request_id)
+                on_sent = partial(self._request_sent, session, request_id)
             frame = OutboundFrame(
-                data, queued_at=session.diagnostics.timestamp(), app_ping_ts=app_ping_ts
+                data,
+                queued_at=session.diagnostics.timestamp(),
+                app_ping_ts=app_ping_ts,
+                on_sent=on_sent,
             )
             body_frames = [
                 OutboundFrame(chunk, queued_at=frame.queued_at) for chunk in body_chunks
             ]
             if request_id is not None:
-                request = session.in_flight.get(request_id)
-                if request is None:
-                    # Closed before it was queued: nothing is left to send it for.
-                    raise ConnectionError(f"request {request_id!r} already closed")
-                request.request_frame = frame
-                request.body_frames = body_frames
+                request = session.in_flight[request_id]
+                if request.cancel_on_abandon:
+                    request.request_frame = frame
+                    request.body_frames = body_frames
             session.outbound_queue.put_nowait(frame)
             for body_frame in body_frames:
                 session.outbound_queue.put_nowait(body_frame)

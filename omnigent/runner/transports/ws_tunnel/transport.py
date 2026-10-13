@@ -28,6 +28,10 @@ from collections.abc import AsyncIterator
 
 import httpx
 
+from omnigent.runner.transports.ws_tunnel.binary_requests import (
+    BINARY_REQUEST_BODY_CAPABILITY,
+    encode_binary_request,
+)
 from omnigent.runner.transports.ws_tunnel.frames import (
     BODY_CHUNK_MAX_BYTES,
     CAP_REQUEST_BODY_CHUNKS,
@@ -42,6 +46,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     encode_frame,
 )
 from omnigent.runner.transports.ws_tunnel.registry import RequestState, TunnelRegistry
+from omnigent.server.server_config import runner_tunnel_binary_request_body
 
 # A session event sent to the runner: a user message, approval, or other input
 # that can start work there.
@@ -124,6 +129,13 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
     :param registry: The :class:`TunnelRegistry` that owns the runner's
         live WebSocket and reassembly state.
     :param runner_id: Which runner this transport routes to.
+
+    Set ``extensions={"runner_tunnel_binary_request_body": True}`` on an
+    httpx request to opt in. Capable runners receive raw bytes when the server
+    kill switch is enabled; otherwise the existing JSON encoding is used.
+    At most two opted-in requests are admitted per connection, including JSON
+    fallbacks. Excess callers get ``httpx.PoolTimeout`` and may retry after an
+    earlier response closes. Close every response to release its slot.
     """
 
     def __init__(self, registry: TunnelRegistry, runner_id: str) -> None:
@@ -160,51 +172,56 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
 
         req_id = uuid.uuid4().hex
         cancel_on_abandon = request.extensions.get(CANCEL_ON_ABANDON) is True
-        # Read the request body up front. A small one rides inside the request frame;
-        # a large one follows it as binary chunks when the runner accepts them.
-        body = await request.aread() if request.content else b""
-
+        opted_in = request.extensions.get("runner_tunnel_binary_request_body") is True
         try:
             state = self._registry.open_request(
                 self._runner_id,
                 req_id,
                 generation=request.extensions.get("runner_tunnel_generation"),
+                binary_body=opted_in,
+                cancel_on_abandon=cancel_on_abandon,
             )
         except KeyError as exc:
             raise httpx.ConnectError(f"runner {self._runner_id!r} is offline") from exc
         try:
+            # Read the request body up front. A small one rides inside the request frame;
+            # a large one follows it as binary chunks when the runner accepts them.
+            body = await request.aread()
             frame = RequestFrame(
                 id=req_id,
                 method=request.method,
                 path=request.url.path,
                 query_string=request.url.query.decode("utf-8"),
                 headers=[[k, v] for k, v in request.headers.items()],
-                # Best-effort hint for streaming responses;
-                # not load-bearing on the runner side.
                 stream=True,
             )
             body_chunks: list[PendingBodyChunk] = []
             if (
-                len(body) > BODY_CHUNK_MAX_BYTES
-                and CAP_REQUEST_BODY_CHUNKS in state.session.hello.capabilities
+                opted_in
+                and BINARY_REQUEST_BODY_CAPABILITY in state.session.hello.capabilities
+                and runner_tunnel_binary_request_body()
             ):
-                # Raw bytes in bounded messages: no JSON or base64 copy of the body, and
-                # compressing each message holds the loop only briefly.
-                frame.encoding = CHUNKED_BODY_ENCODING
-                frame.body_length = len(body)
-                body_chunks = body_chunk_slices(req_id, body)
-            elif body:
-                content_type = request.headers.get("content-type", "application/json")
-                frame.body, frame.encoding = encode_body(body, content_type)
-            tracked_id = req_id if cancel_on_abandon else None
+                wire: str | bytes = encode_binary_request(frame, body)
+            else:
+                if (
+                    len(body) > BODY_CHUNK_MAX_BYTES
+                    and CAP_REQUEST_BODY_CHUNKS in state.session.hello.capabilities
+                ):
+                    # Raw bytes in bounded messages: no JSON or base64 copy of the body, and
+                    # compressing each message holds the loop only briefly.
+                    frame.encoding = CHUNKED_BODY_ENCODING
+                    frame.body_length = len(body)
+                    body_chunks = body_chunk_slices(req_id, body)
+                elif body:
+                    content_type = request.headers.get("content-type", "application/json")
+                    frame.body, frame.encoding = encode_body(body, content_type)
+                wire = encode_frame(frame)
             if body_chunks:
                 await self._registry.send_request(
-                    state.session, encode_frame(frame), body_chunks, request_id=tracked_id
+                    state.session, wire, body_chunks, request_id=req_id
                 )
             else:
-                await self._registry.send_text(
-                    state.session, encode_frame(frame), request_id=tracked_id
-                )
+                await self._registry.send_request(state.session, wire, request_id=req_id)
             if request.method == "POST" and _SESSION_EVENTS_PATH.match(request.url.path):
                 self._registry.note_work_dispatched(self._runner_id)
             # Block until the response head arrives (or the tunnel
