@@ -36,6 +36,7 @@ from websockets.exceptions import (
     InvalidURI,
     WebSocketException,
 )
+from websockets.protocol import State
 
 from omnigent.cli_invocation import cli_invocation
 from omnigent.debug_logging import debug_event, runner_primary_session_id
@@ -185,6 +186,8 @@ _GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT_S = 5.0
 _DEFAULT_TUNNEL_RENEWAL_S = 23 * 3600.0 + 50 * 60.0
 _TUNNEL_RENEWAL_RETRY_S = 60.0
 _TUNNEL_RENEWAL_REASON = "scheduled tunnel renewal"
+# A cancellation acknowledgement must not delay cancellation on a stalled socket.
+_CANCELLED_RESPONSE_END_TIMEOUT_S = 1.0
 RUNNER_TUNNEL_REJECTION_PREFIX = "runner tunnel rejected by server "
 # Cap on the rejected-upgrade body quoted in logs: an edge or proxy
 # can answer with a multi-KB HTML page. Matches the host tunnel's cap.
@@ -280,6 +283,7 @@ async def dispatch_via_asgi(
     body: bytes | None = None,
     *,
     raw_body: bytes | None = None,
+    is_tunnel_open: Callable[[], bool] | None = None,
 ) -> None:
     """Run a tunneled ``request`` frame through the runner's ASGI app
     and stream the response back as frames via ``send_text``.
@@ -291,6 +295,7 @@ async def dispatch_via_asgi(
     :param body: The request body reassembled from its chunks, for a frame
         whose body didn't ride inside it.
     :param raw_body: Raw envelope bytes, bypassing JSON body decoding when present.
+    :param is_tunnel_open: Optional socket-state check to skip cancellation ends after close.
     """
     if body is not None:
         body_bytes = body
@@ -396,9 +401,14 @@ async def dispatch_via_asgi(
     try:
         async with deadline:
             await app(scope, receive, send)
-    except asyncio.CancelledError:
-        await send_end("runner_request_cancelled")
-        raise
+    except asyncio.CancelledError as cancellation:
+        try:
+            with contextlib.suppress(Exception):
+                async with asyncio.timeout(_CANCELLED_RESPONSE_END_TIMEOUT_S):
+                    if is_tunnel_open is None or is_tunnel_open():
+                        await send_end("runner_request_cancelled")
+        finally:
+            raise cancellation
     except Exception:
         # If the app crashed BEFORE sending head, surface a 500 so
         # the server's request-side awaiter doesn't hang. If it
@@ -1432,6 +1442,9 @@ async def _serve_tunnel_once(
         async def send_text(data: str) -> None:
             await diagnostics.send(ws.send, data)
 
+        def is_tunnel_open() -> bool:
+            return ws.state is State.OPEN
+
         async def receive_and_handle_frame() -> None:
             raw = await ws.recv()
             if shutdown_event is not None and shutdown_event.is_set():
@@ -1447,6 +1460,7 @@ async def _serve_tunnel_once(
                 event_dispatcher=event_dispatcher,
                 diagnostics=diagnostics,
                 passive_dispatch_tasks=passive_dispatch_tasks,
+                is_tunnel_open=is_tunnel_open,
                 pending_bodies=pending_bodies,
             )
 
@@ -1869,6 +1883,7 @@ async def _handle_tunnel_frame(
     report_keep_warm: Callable[[], bool] | None = None,
     event_dispatcher: RunnerEventDispatcher | None = None,
     diagnostics: TunnelDiagnostics | None = None,
+    is_tunnel_open: Callable[[], bool] | None = None,
     passive_dispatch_tasks: set[asyncio.Task[None]] | None = None,
     pending_bodies: dict[str, PendingRequestBody] | None = None,
 ) -> None:
@@ -1888,6 +1903,7 @@ async def _handle_tunnel_frame(
     :param report_keep_warm: Optional keep-warm report attached to each pong;
         see :func:`serve_tunnel`.
     :param diagnostics: Connection-local application frame and heartbeat observations.
+    :param is_tunnel_open: Optional live socket-state check for cancellation acknowledgements.
     :param passive_dispatch_tasks: Connection-owned subscriptions that can safely reconnect.
     :param pending_bodies: Connection-owned requests waiting for their body chunks;
         ``None`` when this connection doesn't accept chunked bodies.
@@ -1944,7 +1960,9 @@ async def _handle_tunnel_frame(
         if frame.encoding == CHUNKED_BODY_ENCODING:
             await _expect_body_chunks(app, frame, send_text, dispatch_tasks, pending_bodies)
             return
-        task = _start_dispatch(app, frame, send_text, dispatch_tasks, raw_body=raw_body)
+        task = _start_dispatch(
+            app, frame, send_text, dispatch_tasks, raw_body=raw_body, is_tunnel_open=is_tunnel_open
+        )
         path = frame.path.split("?", 1)[0].split("/")
         if (
             passive_dispatch_tasks is not None
@@ -2245,6 +2263,7 @@ def _start_dispatch(
     body: bytes | None = None,
     *,
     raw_body: bytes | None = None,
+    is_tunnel_open: Callable[[], bool] | None = None,
 ) -> asyncio.Task[None]:
     """Dispatch a request frame on its own task, tracked until it completes.
 
@@ -2254,12 +2273,13 @@ def _start_dispatch(
     :param dispatch_tasks: Mutable request-id-to-task map.
     :param body: A body reassembled from chunks, if the frame didn't carry it.
     :param raw_body: Raw envelope bytes of a binary request, bypassing JSON body decoding.
+    :param is_tunnel_open: Optional live socket-state check for cancellation acknowledgements.
     :returns: The dispatch task.
     """
     # Pass ``body`` only for a chunked request, so an ordinary frame keeps the
     # three-argument call that existing wrappers of ``dispatch_via_asgi`` expect.
     coro = (
-        dispatch_via_asgi(app, frame, send_text, raw_body=raw_body)
+        dispatch_via_asgi(app, frame, send_text, raw_body=raw_body, is_tunnel_open=is_tunnel_open)
         if body is None
         else dispatch_via_asgi(app, frame, send_text, body=body)
     )
