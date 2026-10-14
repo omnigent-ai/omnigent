@@ -17,7 +17,7 @@ import { QueueFlushProvider } from "./hooks/QueueFlushProvider";
 import { prefetchSessionHostChain } from "./hooks/useSession";
 import { SessionUpdatesProvider } from "./hooks/SessionUpdatesProvider";
 import { getBasePath, withBasePath } from "./lib/basePath";
-import { resolveServerInfo, type ServerInfo } from "./lib/capabilities";
+import { isFeatureEnabled, resolveServerInfo, type ServerInfo } from "./lib/capabilities";
 import { CapabilitiesProvider } from "./lib/CapabilitiesContext";
 import { followPullRequestMetadataGate } from "./lib/pullRequestMetadata/lifecycle";
 import { ExtensionProvider } from "./extensions/ExtensionProvider";
@@ -31,6 +31,7 @@ import { applyMobileAppTargetAttribute } from "./lib/mobileAppTargets";
 import { initNativeInsets } from "./lib/nativeInsets";
 import { initBrowserTelemetry } from "./lib/telemetry";
 import { restoreFontPreferences } from "./lib/restoreFontPreferences";
+import { setWebFontsEnabled } from "./lib/webFontLoader";
 import { migrateLegacyProjectFolderPagination } from "./lib/projectFolderPaginationPreferences";
 import { applyThemePalette, readThemePalette } from "./lib/themePalette";
 import { applyCustomTheme, readCustomTheme } from "./lib/customTheme";
@@ -102,9 +103,8 @@ markMissingHighlightInheritance(document.documentElement);
 // can never float it — on any route, chat or auth. No-op off the iOS shell.
 hideNativeChatTerminalBar();
 
-// Apply the saved UI + code font preferences before first paint so there's no
-// flash, and kick off the catalog webfont loads so a chosen font is fetched on
-// boot rather than only on the next Settings change.
+// Apply saved font CSS before first paint. Downloadable fonts wait for the
+// server capability probe below.
 restoreFontPreferences();
 
 // The standalone sidebar font size control was removed. Clear its legacy value
@@ -142,7 +142,16 @@ const bootIdentityGate = withBootTimeout<string | null>(bootIdentity, null);
 function RootApp({ initialInfo }: { initialInfo: ServerInfo | "loading" }) {
   const [info, setInfo] = useState<ServerInfo | "loading">(initialInfo);
   // A throttled boot read renders on the fallback until a retry answers.
-  useEffect(() => followServerInfo(bootServerInfo.settled, setInfo), []);
+  useEffect(
+    () =>
+      followServerInfo(bootServerInfo.settled, (resolved) => {
+        const webfontsEnabled = isFeatureEnabled(resolved, "webfonts");
+        setWebFontsEnabled(webfontsEnabled);
+        if (webfontsEnabled) restoreFontPreferences();
+        setInfo(resolved);
+      }),
+    [],
+  );
   // While the pull request metadata catalog is off, its database is deleted.
   useEffect(() => followPullRequestMetadataGate(info), [info]);
   useEffect(() => {
