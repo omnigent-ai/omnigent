@@ -28,8 +28,7 @@ import { applyMacElectronShellAttribute } from "./lib/nativeBridge";
 import { applyMobileAppTargetAttribute } from "./lib/mobileAppTargets";
 import { initNativeInsets } from "./lib/nativeInsets";
 import { initBrowserTelemetry } from "./lib/telemetry";
-import { restoreFontPreferences } from "./lib/restoreFontPreferences";
-import { setWebFontsEnabled } from "./lib/webFontLoader";
+import { applyWebFontCapability, restoreFontPreferences } from "./lib/restoreFontPreferences";
 import { migrateLegacyProjectFolderPagination } from "./lib/projectFolderPaginationPreferences";
 import { applyThemePalette, readThemePalette } from "./lib/themePalette";
 import { applyCustomTheme, readCustomTheme } from "./lib/customTheme";
@@ -139,9 +138,7 @@ function RootApp({ initialInfo }: { initialInfo: ServerInfo | "loading" }) {
   useEffect(
     () =>
       followServerInfo(bootServerInfo.settled, (resolved) => {
-        const webfontsEnabled = isFeatureEnabled(resolved, "webfonts");
-        setWebFontsEnabled(webfontsEnabled);
-        if (webfontsEnabled) restoreFontPreferences();
+        applyWebFontCapability(isFeatureEnabled(resolved, "webfonts"));
         setInfo(resolved);
       }),
     [],
