@@ -49,6 +49,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
 )
 from omnigent.runner.transports.ws_tunnel.registry import RequestState, TunnelRegistry
 from omnigent.server.server_config import runner_tunnel_binary_request_body
+from omnigent.util.tunnel_limits import RUNNER_TUNNEL_MAX_MESSAGE_BYTES
 
 # A session event sent to the runner: a user message, approval, or other input
 # that can start work there.
@@ -204,9 +205,6 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
                 raise httpx.ConnectError(str(exc), request=request) from exc
             raise
         try:
-            # Read the request body up front. A small one rides inside the request frame;
-            # a large one follows it as binary chunks when the runner accepts them.
-            body = await request.aread()
             frame = RequestFrame(
                 id=req_id,
                 method=request.method,
@@ -218,10 +216,23 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
             body_chunks: list[PendingBodyChunk] = []
             if use_binary:
                 try:
-                    wire: str | bytes = encode_binary_request(frame, body)
+                    wire_buffer = bytearray(encode_binary_request(frame, b""))
+                    body_budget = RUNNER_TUNNEL_MAX_MESSAGE_BYTES - len(wire_buffer)
+                    body_size = 0
+                    stream = request.stream
+                    assert isinstance(stream, httpx.AsyncByteStream)
+                    async for chunk in stream:
+                        if body_size + len(chunk) > body_budget:
+                            raise ValueError("binary request exceeds tunnel message limit")
+                        wire_buffer.extend(chunk)
+                        body_size += len(chunk)
+                    wire: str | bytes = bytes(wire_buffer)
                 except ValueError as exc:
                     raise httpx.LocalProtocolError(str(exc), request=request) from exc
             else:
+                # Read the request body up front. A small one rides inside the request frame;
+                # a large one follows it as binary chunks when the runner accepts them.
+                body = await request.aread()
                 if (
                     len(body) > BODY_CHUNK_MAX_BYTES
                     and CAP_REQUEST_BODY_CHUNKS in state.session.hello.capabilities
