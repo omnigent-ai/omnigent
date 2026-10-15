@@ -35,7 +35,12 @@ export interface FileDropTargetOptions {
 export function useFileDropTarget(
   target: HTMLElement | null,
   onFiles: (files: File[], event: DragEvent) => void,
-  options: FileDropTargetOptions & { ignore?: (event: DragEvent) => boolean } = {},
+  options: FileDropTargetOptions & {
+    ignore?: (event: DragEvent) => boolean;
+    onOver?: (event: DragEvent) => void;
+    onClear?: () => void;
+    clearOnScroll?: boolean;
+  } = {},
 ): boolean {
   const { exclusive = false } = options;
   const owner = useSyncExternalStore(
@@ -46,8 +51,8 @@ export function useFileDropTarget(
   // A rebind between dragenter and drop would lose the depth count.
   const onFilesRef = useRef(onFiles);
   onFilesRef.current = onFiles;
-  const ignoreRef = useRef(options.ignore);
-  ignoreRef.current = options.ignore;
+  const optionsRef = useRef(options);
+  optionsRef.current = options;
 
   useEffect(() => {
     if (!target) return;
@@ -58,11 +63,13 @@ export function useFileDropTarget(
     };
     const setIsDragActive = (active: boolean) => {
       if (active) setActiveTarget(target);
-      else if (activeTarget === target) setActiveTarget(null);
+      else {
+        if (activeTarget === target) setActiveTarget(null);
+        optionsRef.current.onClear?.();
+      }
     };
     const ignored = (event: DragEvent) => {
-      if (!ignoreRef.current?.(event)) return false;
-      depth = 0;
+      if (!optionsRef.current.ignore?.(event)) return false;
       setIsDragActive(false);
       return true;
     };
@@ -73,11 +80,13 @@ export function useFileDropTarget(
       if (ignored(e)) return;
       depth += 1;
       setIsDragActive(true);
+      optionsRef.current.onOver?.(e);
     };
 
     const leave = (e: DragEvent): void => {
       if (!carriesFiles(e.dataTransfer)) return;
       claim(e);
+      if (optionsRef.current.ignore?.(e)) return;
       depth = Math.max(0, depth - 1);
       if (depth === 0) setIsDragActive(false);
     };
@@ -90,6 +99,7 @@ export function useFileDropTarget(
       e.preventDefault();
       // A drag entering from another window can arrive without a dragenter.
       setIsDragActive(true);
+      optionsRef.current.onOver?.(e);
     };
 
     const drop = (e: DragEvent): void => {
@@ -109,6 +119,10 @@ export function useFileDropTarget(
       setIsDragActive(false);
     };
 
+    const scroll = () => {
+      if (optionsRef.current.clearOnScroll) setIsDragActive(false);
+    };
+    target.addEventListener("scroll", scroll);
     target.addEventListener("dragenter", enter);
     target.addEventListener("dragleave", leave);
     target.addEventListener("dragover", over);
@@ -126,6 +140,7 @@ export function useFileDropTarget(
     document.addEventListener("drop", end);
     document.addEventListener("dragend", end);
     return () => {
+      target.removeEventListener("scroll", scroll);
       target.removeEventListener("dragenter", enter);
       target.removeEventListener("dragleave", leave);
       target.removeEventListener("dragover", over);
