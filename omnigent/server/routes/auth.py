@@ -1157,12 +1157,13 @@ def create_auth_router(
         # browser when the session expires. Best-effort, as for CLI logins.
         if device_grant_store is not None:
             try:
-                content["refresh_token"] = await to_thread_joined(
+                login_grant = await to_thread_joined(
                     issue_login_grant,
                     device_grant_store,
                     user_id=pending.user_id,
                     cookie_secret=config.cookie_secret,
                 )
+                content["refresh_token"] = login_grant.refresh_token
             except Exception:
                 _logger.exception("native sign-in: refresh grant issuance failed")
         return JSONResponse(status_code=200, content=content, headers=NO_STORE_HEADERS)
