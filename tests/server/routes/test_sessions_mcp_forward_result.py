@@ -91,6 +91,7 @@ class _Call:
         )
         self.policy_store = SqlAlchemyPolicyStore(db_uri)
         self.parses = 0
+        self.phases: list[Phase] = []
         self.tool_results: list[tuple[type, dict[str, Any]]] = []
         self.during_runner_call: Callable[[], None] = lambda: None
         monkeypatch.setattr(_globals, "_caps", RuntimeCaps())
@@ -101,6 +102,7 @@ class _Call:
         async def snapshot(
             engine: PolicyEngine, ctx: EvaluationContext, **kwargs: Any
         ) -> PolicyResult:
+            self.phases.append(ctx.phase)
             if ctx.phase == Phase.TOOL_RESULT:
                 content = cast("dict[str, Any]", ctx.content)
                 self.tool_results.append((type(content), dict(content)))
@@ -128,7 +130,7 @@ class _Call:
             transport=httpx.MockTransport(runner), base_url="http://runner.test"
         ) as client:
 
-            async def get_runner(*args: object) -> httpx.AsyncClient:
+            async def get_runner(*args: object, **_kwargs: Any) -> httpx.AsyncClient:
                 return client
 
             self.monkeypatch.setattr(sessions_mod, "_get_runner_client", get_runner)
@@ -208,7 +210,7 @@ async def test_parses_when_a_tool_result_policy_can_see_the_result(
 async def test_parses_when_content_capture_is_on(
     monkeypatch: pytest.MonkeyPatch, db_uri: str
 ) -> None:
-    """With content capture on, the TOOL_RESULT evaluation gets the parsed result."""
+    """With content capture on, both phases are evaluated on the parsed content."""
     monkeypatch.setattr(telemetry, "_capture_content", True)
     call = _Call(monkeypatch, db_uri, _spec())
 
@@ -216,6 +218,7 @@ async def test_parses_when_content_capture_is_on(
 
     assert payload == _EXPECTED
     assert call.parses == 1
+    assert call.phases == [Phase.TOOL_CALL, Phase.TOOL_RESULT]
     assert [content for _, content in call.tool_results] == [{"result": _OUTPUT}]
 
 
@@ -225,8 +228,8 @@ async def test_a_tool_result_policy_added_during_the_call_sees_the_result(
     """A session policy added while the tool ran reads the parsed result.
 
     The decision is re-made on the fresh TOOL_RESULT engine, which then parses
-    and evaluates the result itself: two engine builds and two tree listings,
-    exactly as when the policy existed from the start. ``detect_thrashing``
+    and evaluates the result itself. That is the call's only engine build and tree
+    listing: no policy applied at TOOL_CALL, so none was built then. ``detect_thrashing``
     records each result it sees as an error (1) or not (0), so the recorded
     window shows it read the real, error-looking text.
     """
@@ -254,7 +257,7 @@ async def test_a_tool_result_policy_added_during_the_call_sees_the_result(
     conversation = call.store.get_conversation(call.session_id)
     assert conversation is not None
     assert conversation.session_state["_thrashing_results"] == [1]
-    assert len([s for s in statements if _TREE_LISTING.search(s)]) == 2, statements
+    assert len([s for s in statements if _TREE_LISTING.search(s)]) == 1, statements
 
 
 @pytest.mark.parametrize(
