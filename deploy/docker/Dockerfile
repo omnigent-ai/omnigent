@@ -183,6 +183,8 @@ RUN test -f ./omnigent/server/static/web-ui/index.html \
 # shared builder: a host that has the workspace API always opens its
 # workspace socket.
 ARG OMNIGENT_EXTRAS=
+COPY integrations/slack/README.md integrations/slack/pyproject.toml ./integrations/slack/
+COPY integrations/slack/src/ ./integrations/slack/src/
 RUN set -f; \
     extras="${OMNIGENT_EXTRAS},"; \
     set --; \
