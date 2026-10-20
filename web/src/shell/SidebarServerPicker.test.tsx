@@ -20,6 +20,7 @@ const signOutOfBrowserSession = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/accountsApi", () => ({
   signOutOfBrowserSession: (accountsEnabled: boolean) => signOutOfBrowserSession(accountsEnabled),
 }));
+const runAuthDebugAction = vi.fn();
 
 vi.mock("@/lib/nativeBridge", () => ({
   getServerPicker: () => getServerPicker(),
@@ -31,6 +32,7 @@ vi.mock("@/lib/nativeBridge", () => ({
   isNativeShell: () => false,
   supportsDesktopCommands: () => false,
   shellRoutesDesktopCommands: () => false,
+  runAuthDebugAction: (id: number) => runAuthDebugAction(id),
 }));
 
 vi.mock("@/hooks/useViewerId", () => ({
@@ -94,6 +96,7 @@ beforeEach(() => {
   supportsNativeServerPicker.mockReset();
   supportsNativeServerPicker.mockReturnValue(true);
   viewer.id = "alice.smith@example.com";
+  runAuthDebugAction.mockReset();
 });
 
 afterEach(() => {
@@ -604,8 +607,9 @@ describe("SidebarServerPicker", () => {
     await openMenu();
     expect(await screen.findByText("Connect to new server…")).toBeInTheDocument();
     expect(screen.queryByTestId("sidebar-server-sign-out")).toBeNull();
-    // Shells that don't offer it get no Reload.
+    // Shells that don't ask for them get neither Reload nor debug faults.
     expect(screen.queryByTestId("sidebar-server-reload")).toBeNull();
+    expect(screen.queryByText("Debug authentication")).toBeNull();
   });
 
   it("reloads the page when the shell offers Reload", async () => {
@@ -620,6 +624,24 @@ describe("SidebarServerPicker", () => {
     await openMenu();
     fireEvent.click(await screen.findByTestId("sidebar-server-reload"));
     expect(reload).toHaveBeenCalledOnce();
+  });
+
+  it("lists the shell's debug faults and runs the picked one", async () => {
+    getServerPicker.mockResolvedValue({
+      currentOrigin: "https://omni.example",
+      recentServers: [],
+      canSignOut: true,
+      debugActions: [
+        { id: 20_101, label: "Clear Session Cookie" },
+        { id: 20_102, label: "Clear Refresh Token" },
+      ],
+    });
+    renderPicker();
+    await openMenu();
+    expect(await screen.findByText("Debug authentication")).toBeInTheDocument();
+    expect(screen.getByText("Clear Session Cookie")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Clear Refresh Token"));
+    expect(runAuthDebugAction).toHaveBeenCalledExactlyOnceWith(20_102);
   });
 
   it("doesn't offer the workspace host it moved to as another server", async () => {
