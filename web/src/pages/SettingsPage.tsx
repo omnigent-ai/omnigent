@@ -112,6 +112,7 @@ import {
   useSettingsOwnership,
   settingsOverlayProps,
   settingsRowOverlayProps,
+  settingsRuntimeChoiceProps,
 } from "@/pages/settings/search/settingsOwnership";
 import {
   ADMIN_VIEW_ENTRY,
@@ -181,6 +182,8 @@ import { Switch } from "@/components/ui/switch";
 import { BrowserAgentToolsSettingsGroup } from "@/components/BrowserPane/agentTools/BrowserAgentToolsSettingsGroup";
 import { TrustedRemoteHostsSettingsGroup } from "@/components/BrowserPane/agentTools/TrustedRemoteHostsSettingsGroup";
 import { ManagedMemorySettingsGroup } from "@/pages/settings/ManagedMemorySettingsGroup";
+import { Command, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
   Select,
   SelectContent,
@@ -3669,11 +3672,6 @@ function projectToSelectValue(project: string | undefined): string {
   return project === undefined ? ALL_PROJECTS_VALUE : PROJECT_VALUE_PREFIX + project;
 }
 
-function selectValueToProject(value: string): string | undefined {
-  if (value === ALL_PROJECTS_VALUE) return undefined;
-  return value.slice(PROJECT_VALUE_PREFIX.length);
-}
-
 function dateGroupLabel(timestampSec: number, now: Date = new Date()): string {
   const date = new Date(timestampSec * 1000);
   const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
@@ -3778,6 +3776,8 @@ function ArchivedSection() {
   const [searchInput, setSearchInput] = useState("");
   const searchQuery = useDebouncedValue(searchInput.trim(), ARCHIVED_SEARCH_DEBOUNCE_MS);
   const locationCheckpoint = useLocationCheckpoint();
+  const [projectFilterOpen, setProjectFilterOpen] = useState(false);
+  const [projectSearch, setProjectSearch] = useState("");
   const [retentionDays, setRetentionDays] = useState<number | null>(() => readRetentionDays());
   const [deleteExpiredOpen, setDeleteExpiredOpen] = useState(false);
   const bulkDelete = useBulkDeleteConversations();
@@ -3864,6 +3864,20 @@ function ArchivedSection() {
   // blank, orphaned value while the refetch settles.
   const items =
     project && !projectNames.includes(project) ? [project, ...projectNames] : projectNames;
+  const normalizedProjectSearch = projectSearch.trim().toLowerCase();
+  const filteredProjectNames = normalizedProjectSearch
+    ? items.filter((name) => name.toLowerCase().includes(normalizedProjectSearch))
+    : items;
+
+  function handleProjectFilterOpenChange(open: boolean) {
+    setProjectFilterOpen(open);
+    if (!open) setProjectSearch("");
+  }
+
+  function selectArchivedProject(nextProject: string | undefined) {
+    setProject(nextProject);
+    handleProjectFilterOpenChange(false);
+  }
 
   // ── Bulk selection ──
   const [selectionMode, setSelectionMode] = useState(false);
@@ -3984,27 +3998,79 @@ function ArchivedSection() {
               <label htmlFor="archived-project-filter" className="text-ui text-muted-foreground">
                 Project
               </label>
-              <SettingsOwner entry={ARCHIVED_SESSIONS_ENTRY} part="projectFilter">
-                <SettingsSelect
-                  value={projectToSelectValue(project)}
-                  onValueChange={(value) => setProject(selectValueToProject(value))}
-                  options={[
-                    { value: ALL_PROJECTS_VALUE, label: "All projects" },
-                    ...items.map((name) => ({
-                      value: projectToSelectValue(name),
-                      label: name,
-                      testId: `archived-project-option-${name}`,
-                      runtimeChoice: true,
-                    })),
-                  ]}
-                  id="archived-project-filter"
-                  data-testid="archived-project-filter"
-                  className="w-56"
-                  leadingContent={
-                    project ? <ProjectRowIcon icon={projectIcons.get(project)} /> : undefined
-                  }
-                />
-              </SettingsOwner>
+              <Popover open={projectFilterOpen} onOpenChange={handleProjectFilterOpenChange}>
+                <PopoverTrigger asChild>
+                  <Button
+                    {...settingsControlProps(ARCHIVED_SESSIONS_ENTRY, "projectFilter")}
+                    type="button"
+                    variant="outline"
+                    role="combobox"
+                    aria-expanded={projectFilterOpen}
+                    id="archived-project-filter"
+                    data-testid="archived-project-filter"
+                    className="w-56 justify-between gap-1.5 px-2.5"
+                  >
+                    <span className="flex min-w-0 flex-1 items-center gap-1.5 truncate">
+                      {project && <ProjectRowIcon icon={projectIcons.get(project)} />}
+                      <span className="truncate">{project ?? "All projects"}</span>
+                    </span>
+                    <ChevronDownIcon
+                      aria-hidden="true"
+                      className="size-4 shrink-0 text-muted-foreground"
+                    />
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent
+                  {...settingsOverlayProps(ARCHIVED_SESSIONS_ENTRY, "projectFilter")}
+                  align="start"
+                  className="w-80 max-w-(--radix-popover-content-available-width) gap-0 p-0"
+                >
+                  <Command
+                    shouldFilter={false}
+                    label="Search projects"
+                    defaultValue={projectToSelectValue(project)}
+                  >
+                    <CommandInput
+                      autoFocus
+                      aria-label="Search projects"
+                      placeholder="Search projects…"
+                      value={projectSearch}
+                      onValueChange={setProjectSearch}
+                    />
+                    <CommandList>
+                      <CommandItem
+                        value={ALL_PROJECTS_VALUE}
+                        data-checked={project === undefined}
+                        onSelect={() => selectArchivedProject(undefined)}
+                      >
+                        All projects
+                      </CommandItem>
+                      {filteredProjectNames.map((name) => (
+                        <CommandItem
+                          {...settingsRuntimeChoiceProps(ARCHIVED_SESSIONS_ENTRY, "projectFilter")}
+                          key={name}
+                          value={projectToSelectValue(name)}
+                          data-testid={`archived-project-option-${name}`}
+                          data-checked={project === name}
+                          onSelect={() => selectArchivedProject(name)}
+                        >
+                          <ProjectRowIcon icon={projectIcons.get(name)} />
+                          <span className="min-w-0 flex-1 truncate">{name}</span>
+                        </CommandItem>
+                      ))}
+                    </CommandList>
+                    <p
+                      role="status"
+                      className={cn(
+                        "text-center text-ui",
+                        filteredProjectNames.length === 0 && "px-2 py-6",
+                      )}
+                    >
+                      {filteredProjectNames.length === 0 ? "No projects found" : ""}
+                    </p>
+                  </Command>
+                </PopoverContent>
+              </Popover>
             </div>
           )}
           {!selectionMode && archived.length > 0 && (

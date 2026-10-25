@@ -257,6 +257,7 @@ vi.mock("@/hooks/useConversations", async () => {
   };
 });
 // Stub remaining Radix selects for jsdom, forwarding each trigger's test ID to the native select.
+// The archived project picker uses its real searchable popover below.
 vi.mock("@/components/ui/select", async () => {
   const { Children, isValidElement } = await import("react");
   const SelectTrigger = ({ children }: { children?: ReactNode }) => children;
@@ -2655,20 +2656,23 @@ describe("SettingsPage", () => {
       project: undefined,
       visibility: "archived",
     });
-    const select = screen.getByTestId("archived-project-filter");
-    expect(within(select).getByRole("option", { name: "All projects" })).toBeInTheDocument();
-    expect(within(select).getByRole("option", { name: "Alpha" })).toBeInTheDocument();
-    expect(within(select).getByRole("option", { name: "Beta" })).toBeInTheDocument();
-    // Native <select> renders leadingContent beside the selected value (upstream #19554).
-    const wrapper = select.parentElement!;
-    expect(wrapper.querySelector('[data-testid="project-icon"]')).toBeNull();
-
-    // Picking a project narrows the list to that project's archived sessions and shows its icon.
-    // Select values are discriminated (`project:<name>`), never the raw name.
-    fireEvent.change(select, { target: { value: "project:Alpha" } });
-    const alphaIcon = wrapper.querySelector('[data-testid="project-icon"]');
+    const trigger = screen.getByTestId("archived-project-filter");
+    fireEvent.click(trigger);
+    expect(screen.getByRole("option", { name: "All projects" })).toBeInTheDocument();
+    const alphaOption = screen.getByRole("option", { name: "Alpha" });
+    const alphaIcon = alphaOption.querySelector('[data-testid="project-icon"]');
     expect(alphaIcon).toHaveTextContent("🚀");
     expect(alphaIcon).toHaveAttribute("aria-hidden", "true");
+    expect(alphaIcon?.nextElementSibling).toHaveTextContent("Alpha");
+
+    const betaOption = screen.getByRole("option", { name: "Beta" });
+    const betaIcon = betaOption.querySelector('svg[aria-hidden="true"]');
+    expect(betaIcon).toBeInTheDocument();
+    expect(betaIcon?.nextElementSibling).toHaveTextContent("Beta");
+
+    // Picking a project narrows the list to that project's archived sessions.
+    // Select values are discriminated (`project:<name>`), never the raw name.
+    fireEvent.click(alphaOption);
     const rows = screen.getAllByTestId("archived-row");
     expect(rows).toHaveLength(1);
     expect(within(rows[0]).getByText("Alpha chat")).toBeInTheDocument();
@@ -2680,7 +2684,8 @@ describe("SettingsPage", () => {
     });
 
     // Back to "All projects" restores the full list.
-    fireEvent.change(select, { target: { value: "all" } });
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole("option", { name: "All projects" }));
     expect(screen.getAllByTestId("archived-row")).toHaveLength(2);
     expect(mocks.conversationQuery).toHaveBeenLastCalledWith({
       includeArchived: true,
@@ -2691,6 +2696,49 @@ describe("SettingsPage", () => {
     // The project filter reports nothing, so no project's name reaches the host's analytics.
     expect(events.filter((event) => event.type === "value_change")).toEqual([]);
     expect(JSON.stringify(events)).not.toMatch(/Alpha|Beta/);
+  });
+
+  it("searches archived project options and filters rows to a match", () => {
+    mocks.projectNames = ["Alpha", "Beta", "Gamma"];
+    mocks.conversations = [
+      conv("conv_a", {
+        archived: true,
+        title: "Alpha chat",
+        project_id: "project-Alpha",
+        labels: {},
+      }),
+      conv("conv_b", {
+        archived: true,
+        title: "Beta chat",
+        project_id: "project-Beta",
+        labels: {},
+      }),
+    ];
+    renderPage("/settings/archived");
+
+    const trigger = screen.getByTestId("archived-project-filter");
+    fireEvent.click(trigger);
+    const search = screen.getByRole("combobox", { name: "Search projects" });
+    expect(document.activeElement).toBe(search);
+    fireEvent.change(search, { target: { value: "missing" } });
+    expect(screen.getByText("No projects found")).toBeVisible();
+    expect(screen.getByRole("option", { name: "All projects" })).toBeVisible();
+
+    fireEvent.change(search, { target: { value: "bEt" } });
+
+    expect(
+      within(screen.getByRole("listbox"))
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual(["All projects", "Beta"]);
+
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(screen.getAllByTestId("archived-row")).toHaveLength(1);
+    expect(screen.getByText("Beta chat")).toBeInTheDocument();
+
+    fireEvent.click(trigger);
+    expect(screen.getByRole("combobox", { name: "Search projects" })).toHaveValue("");
   });
 
   it("hides the project filter when no archived session belongs to a project", () => {
@@ -2721,11 +2769,12 @@ describe("SettingsPage", () => {
     ];
     renderPage("/settings/archived");
 
-    const select = screen.getByTestId("archived-project-filter");
+    const trigger = screen.getByTestId("archived-project-filter");
     // Drop Alpha's only session so the filtered fetch returns nothing, then
     // pick Alpha (still an option because it's in the scanned name set).
     mocks.conversations = [];
-    fireEvent.change(select, { target: { value: "project:Alpha" } });
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByTestId("archived-project-option-Alpha"));
     expect(screen.getByText("No archived sessions in this project.")).toBeInTheDocument();
   });
 
@@ -2737,9 +2786,10 @@ describe("SettingsPage", () => {
     mocks.conversations = [conv("p1", { archived: true, title: "Page-one chat" })];
     renderPage("/settings/archived");
 
-    const select = screen.getByTestId("archived-project-filter");
+    const trigger = screen.getByTestId("archived-project-filter");
     // Gamma is offered even though no Gamma row is in the loaded page.
-    expect(within(select).getByRole("option", { name: "Gamma" })).toBeInTheDocument();
+    fireEvent.click(trigger);
+    expect(screen.getByRole("option", { name: "Gamma" })).toBeInTheDocument();
   });
 
   it("treats a project literally named __all__ as a real project, not the clear-filter sentinel", () => {
@@ -2750,10 +2800,11 @@ describe("SettingsPage", () => {
     ];
     renderPage("/settings/archived");
 
-    const select = screen.getByTestId("archived-project-filter");
+    const trigger = screen.getByTestId("archived-project-filter");
     // Picking the "__all__" project must FILTER to it (discriminated value
     // `project:__all__`), not clear the filter.
-    fireEvent.change(select, { target: { value: "project:__all__" } });
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByTestId("archived-project-option-__all__"));
     const rows = screen.getAllByTestId("archived-row");
     expect(rows).toHaveLength(1);
     expect(within(rows[0]).getByText("Edge chat")).toBeInTheDocument();
@@ -2840,9 +2891,8 @@ describe("SettingsPage", () => {
     expect(screen.queryByTestId("archived-row")).toBeNull();
 
     // The search narrows within a picked project, and the message says so.
-    fireEvent.change(screen.getByTestId("archived-project-filter"), {
-      target: { value: "project:Alpha" },
-    });
+    fireEvent.click(screen.getByTestId("archived-project-filter"));
+    fireEvent.click(screen.getByTestId("archived-project-option-Alpha"));
     expect(
       screen.getByText("No archived sessions in this project match “zebra”."),
     ).toBeInTheDocument();
@@ -2856,7 +2906,8 @@ describe("SettingsPage", () => {
     expect(screen.getAllByTestId("archived-row")).toHaveLength(1);
 
     // Clearing applies at once, without waiting on the debounce.
-    fireEvent.change(screen.getByTestId("archived-project-filter"), { target: { value: "all" } });
+    fireEvent.click(screen.getByTestId("archived-project-filter"));
+    fireEvent.click(screen.getByRole("option", { name: "All projects" }));
     fireEvent.change(search, { target: { value: "" } });
     expect(mocks.conversationSearch).toHaveBeenLastCalledWith("");
     expect(screen.getAllByTestId("archived-row")).toHaveLength(2);
