@@ -262,6 +262,7 @@ export function CreateScheduledTaskDialog({
   initialTemplateId,
   initialSchedule,
   sessionLink = "",
+  initialProject,
   editingTask: editingTaskProp = null,
   sourceSession = null,
   lockedWorkflow = null,
@@ -279,6 +280,8 @@ export function CreateScheduledTaskDialog({
   initialSchedule?: string;
   /** Shareable session URL the trigger prompt links back with; see `SESSION_LINK_ID_PLACEHOLDER`. */
   sessionLink?: string;
+  /** Project a new automation starts filed into (e.g. the Automations page's filter). */
+  initialProject?: { id: string; name: string };
   editingTask?: ScheduledTask | null;
   /** Create the automation from this session: every run starts from a copy of it. */
   sourceSession?: AutomationSourceSession | null;
@@ -766,8 +769,9 @@ export function CreateScheduledTaskDialog({
         setBaseBranch(null);
         setNotifications(true);
         setSandboxMode(false);
-        setProjectChoice(null);
-        setPickedProjectId(null);
+        const seededProject = projectsSupported ? initialProject : undefined;
+        setProjectChoice(seededProject?.name ?? null);
+        setPickedProjectId(seededProject?.id ?? null);
         setMcpServices([]);
       }
       setError(null);
@@ -780,6 +784,8 @@ export function CreateScheduledTaskDialog({
     initialTrigger,
     initialSchedule,
     defaultTriggerSchedule,
+    initialProject,
+    projectsSupported,
     editingTask,
     editingTriggerConfig,
     savedSchedule,
