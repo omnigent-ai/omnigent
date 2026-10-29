@@ -132,6 +132,7 @@ import {
   CODE_FONT_SIZE_ENTRY,
   CODE_FONT_WEIGHT_ENTRY,
   COLOR_THEME_ENTRY,
+  FULL_WIDTH_CHAT_ENTRY,
   HIDE_UNCONFIGURED_HARNESSES_ENTRY,
   PEER_SESSION_MESSAGES_ENTRY,
   SHOW_FINAL_ANSWER_ENTRY,
@@ -387,6 +388,13 @@ import {
   HIDDEN_PICKER_AGENTS_STORAGE_KEY,
   notifyHiddenPickerAgentsChanged,
 } from "@/lib/pickerEntryVisibility";
+import {
+  applyFullWidthChat,
+  DEFAULT_FULL_WIDTH_CHAT,
+  FULL_WIDTH_CHAT_STORAGE_KEY,
+  readFullWidthChat,
+  writeFullWidthChat,
+} from "@/lib/fullWidthChatPreferences";
 import {
   DEFAULT_PALETTE,
   isThemeSelection,
@@ -1327,6 +1335,29 @@ function NestedAgentsPlacementControl() {
   );
 }
 
+/** Let the chat column and assistant prose span the full pane width. */
+function FullWidthChatControl() {
+  const [value, setValue] = useState(() => readFullWidthChat());
+  const toggle = useCallback((next: boolean) => {
+    setValue(next);
+    writeFullWidthChat(next);
+    applyFullWidthChat(next);
+  }, []);
+  return (
+    <SettingsItem entry={FULL_WIDTH_CHAT_ENTRY} className="flex items-start justify-between gap-6">
+      <SettingsEntryLabel entry={FULL_WIDTH_CHAT_ENTRY} />
+      <Switch
+        {...settingsControlProps(FULL_WIDTH_CHAT_ENTRY)}
+        checked={value}
+        onCheckedChange={toggle}
+        data-testid="full-width-chat-toggle"
+        className="mt-0.5 shrink-0"
+        componentId="settings.appearance.full_width_chat"
+      />
+    </SettingsItem>
+  );
+}
+
 function AppearanceSection() {
   const { setTheme } = useTheme();
   const [resetKey, setResetKey] = useState(0);
@@ -1359,6 +1390,9 @@ function AppearanceSection() {
     writeProjectFolderPageSize(PROJECT_FOLDER_PAGE_SIZE);
     writeSessionRowQuickActions(DEFAULT_SESSION_ROW_QUICK_ACTIONS);
     writeNestedAgentsPlacement(DEFAULT_NESTED_AGENTS_PLACEMENT);
+
+    writeFullWidthChat(DEFAULT_FULL_WIDTH_CHAT);
+    applyFullWidthChat(DEFAULT_FULL_WIDTH_CHAT);
 
     applyUiFontFamily(UI_FONT_FAMILY_DEFAULT);
 
@@ -1394,6 +1428,7 @@ function AppearanceSection() {
           SESSION_ROW_QUICK_ACTIONS_STORAGE_KEY,
           NESTED_AGENTS_PLACEMENT_STORAGE_KEY,
           HIDDEN_PICKER_AGENTS_STORAGE_KEY,
+          FULL_WIDTH_CHAT_STORAGE_KEY,
         ]) {
           window.localStorage.removeItem(key);
         }
@@ -1434,6 +1469,7 @@ function AppearanceSection() {
       applyUiFontFamily(readUiFontFamily());
       reloadThemePalette();
       applyCustomTheme(readCustomTheme());
+      applyFullWidthChat(readFullWidthChat());
 
       setIsImportDialogOpen(false);
       setResetKey((k) => k + 1);
@@ -1469,6 +1505,9 @@ function AppearanceSection() {
             </div>
             <div className="mt-4 border-t border-border pt-4">
               <PeerSessionMessageDisplayControl />
+            </div>
+            <div className="mt-4 border-t border-border pt-4">
+              <FullWidthChatControl />
             </div>
           </SettingsGroup>
 
