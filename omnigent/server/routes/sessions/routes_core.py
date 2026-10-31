@@ -3316,11 +3316,13 @@ def register_core_routes(
                     )
                 for proj in projects:
                     icon = proj.config.get("icon")
+                    color = proj.config.get("color")
                     by_name[proj.name] = SessionProjectSummary(
                         id=proj.id,
                         name=proj.name,
                         icon=icon if isinstance(icon, str) else None,
                         muted=proj.config.get("muted") is True,
+                        color=color if isinstance(color, str) else None,
                     )
             # Legacy path: label-derived projects (id=None unless already first-class).
             legacy_names = (
