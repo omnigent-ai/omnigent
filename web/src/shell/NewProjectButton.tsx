@@ -42,7 +42,7 @@ import {
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { setFactoryEnabled } from "@/lib/factoryApi";
 import { FactoryOptInControl } from "@/projectHome/FactoryOptInField";
-import type { ProjectAppearance } from "@/lib/projectColors";
+import { type ProjectAppearance, withProjectAppearance } from "@/lib/projectColors";
 import type { Project, ProjectConfig } from "@/lib/projectsApi";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
 import { deriveRepoName, sandboxRepoProblem } from "@/lib/sandboxRepositories";
@@ -447,9 +447,7 @@ export const NewProjectButton = memo(function NewProjectButton({
       }
     }
 
-    const config: ProjectConfig = {};
-    if (appearance.icon) config.icon = appearance.icon;
-    else if (appearance.color) config.color = appearance.color;
+    const config: ProjectConfig = withProjectAppearance({}, appearance);
     if (runsOnSandbox) {
       config.host_id = SANDBOX_HOST_CHOICE;
       if (sandboxProvider) config.sandbox_provider = sandboxProvider;
