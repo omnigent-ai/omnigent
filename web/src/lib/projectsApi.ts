@@ -41,8 +41,10 @@ export interface ProjectConfig {
   permission_mode?: string;
   /** Default per-turn model routing for Factory role sessions. */
   cost_control?: "on" | "off";
-  /** Chosen emoji icon (a unicode grapheme, e.g. "🔥"). Unset → default folder. */
+  /** Chosen emoji icon (a unicode grapheme, e.g. "🔥"). Wins over `color`. */
   icon?: string;
+  /** Chosen color: a theme palette id (see lib/projectColors). Unset → muted folder. */
+  color?: string;
   /**
    * The owner muted every session in the project: no notifications, unread
    * dots, or badge counts, as if each were muted. Unset = not muted.
@@ -133,8 +135,10 @@ export async function getProject(id: string, signal?: AbortSignal): Promise<Proj
 }
 
 /**
- * Create a project, optionally with initial `config` defaults. Rejects with the
- * server's message on a duplicate name (409) so callers can surface it inline.
+ * Create a project, optionally with initial `config` defaults. The server
+ * assigns a color when the config carries neither an emoji nor a color.
+ * Rejects with the server's message on a duplicate name (409) so callers can
+ * surface it inline.
  *
  * Only the New project button retries a create the rate limiter refused. A
  * create made on demand inside another action, like a move to a new project,
@@ -167,6 +171,22 @@ export async function projectAfterCreateConflict(name: string, error: unknown): 
   const existing = (await listProjects()).find((project) => project.name === name);
   if (!existing) throw error;
   return existing;
+}
+
+/**
+ * The color the server would auto-assign to a new project: the one most
+ * different from the caller's other projects' colors. `excludeProjectId`
+ * leaves that project's own color out, to recommend a replacement for it.
+ */
+export async function getRecommendedProjectColor(
+  excludeProjectId?: string | null,
+): Promise<string> {
+  const query = excludeProjectId
+    ? `?exclude_project_id=${encodeURIComponent(excludeProjectId)}`
+    : "";
+  const res = await authenticatedFetch(`/v1/projects/recommended-color${query}`);
+  if (!res.ok) throw new Error(await readError(res));
+  return ((await res.json()) as { color: string }).color;
 }
 
 /** Rename a project (O(1) — members reference the id, not the name string). */

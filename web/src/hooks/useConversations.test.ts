@@ -3743,22 +3743,19 @@ describe("useUpdateProjectConfig cache seeding", () => {
     queryClient.setQueryData(["project-config", "p_new"], {});
     const wrapper = ({ children }: { children: ReactNode }) =>
       createElement(QueryClientProvider, { client: queryClient }, children);
-    fetchMock.mockResolvedValueOnce(
-      mockResponse({ id: "p_new", name: "Work", config: { agent_id: "ag_x", muted: true } }),
-    );
+    const created = { agent_id: "ag_x", muted: true, color: "omni" };
+    fetchMock.mockResolvedValueOnce(mockResponse({ id: "p_new", name: "Work", config: created }));
 
     const { result } = renderHook(() => useUpdateProjectConfig(), { wrapper });
     result.current.mutate({ id: "p_new", name: "Work", config: { agent_id: "ag_x", muted: true } });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
 
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     // The config cache holds the fresh value keyed by the NEW id.
-    expect(queryClient.getQueryData(["project-config", "p_new"])).toEqual({
-      agent_id: "ag_x",
-      muted: true,
-    });
+    expect(queryClient.getQueryData(["project-config", "p_new"])).toEqual(created);
     // The cached project reflects its newly saved mute setting.
     expect(queryClient.getQueryData(["projects"])).toEqual([
-      { id: "p_new", name: "Work", muted: true },
+      { id: "p_new", name: "Work", icon: undefined, color: "omni", muted: true },
     ]);
   });
 });

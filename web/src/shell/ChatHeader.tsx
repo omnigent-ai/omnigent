@@ -213,6 +213,8 @@ interface ChatHeaderProps {
   leadPortrait?: ReactNode;
   /** Hide project controls for the currently gated role row. */
   projectReadOnly?: boolean;
+  /** The filed project's palette color, or ``null`` for a muted folder. */
+  projectColor?: string | null;
   /**
    * Route the title links to (the parent session, when inside a sub-agent),
    * making the title a way back out. ``undefined`` renders it as plain text.
@@ -400,6 +402,7 @@ export function ChatHeader({
   projectLinkTo,
   leadPortrait,
   projectReadOnly = false,
+  projectColor,
   titleLinkTo,
   pageTitle,
   pageActions,
@@ -640,6 +643,7 @@ export function ChatHeader({
         conversationId={actionConversation.id}
         projectName={projectName}
         projectIcon={projectIcon}
+        projectColor={projectColor}
       />
     ) : null;
   // Click-to-rename on the breadcrumb title, same gating as the folder tag:
@@ -749,6 +753,7 @@ export function ChatHeader({
             projectName={projectName}
             projectIcon={projectIcon}
             projectLinkTo={projectLinkTo}
+            projectColor={projectColor}
             projectTag={projectTag ?? undefined}
             titleSlot={titleSlot ?? undefined}
             titleLinkTo={titleLinkTo}
