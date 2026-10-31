@@ -27,7 +27,7 @@ from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import factory_enabled, project_config_view
 from omnigent.factory.session_overlay import auto_compact_window_value
-from omnigent.project_colors import recommended_project_color, with_project_color
+from omnigent.project_colors import with_project_color
 from omnigent.server.auth import AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._session_create_validation import (
@@ -40,7 +40,6 @@ from omnigent.server.schemas import (
     ProjectList,
     ProjectOrderRequest,
     ProjectOrderResponse,
-    RecommendedProjectColorResponse,
     UpdateProjectRequest,
 )
 from omnigent.server.session_orchestration import require_named_source_private
@@ -335,13 +334,6 @@ def create_projects_router(
         )
         announce_projects_changed(user_id)
         return preference
-
-    @router.get("/projects/recommended-color")
-    async def get_recommended_project_color(request: Request) -> RecommendedProjectColorResponse:
-        """Return the color a new project would be auto-assigned."""
-        user_id = require_user(request, auth_provider)
-        color = await asyncio.to_thread(recommended_project_color, project_store, user_id)
-        return RecommendedProjectColorResponse(color=color)
 
     @router.get("/projects/{project_id}")
     async def get_project(request: Request, project_id: str) -> dict[str, Any]:
