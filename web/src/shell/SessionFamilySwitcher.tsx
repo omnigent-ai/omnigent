@@ -21,8 +21,9 @@ import type { SidebarShowField } from "@/lib/sidebarViewPreferences";
 import { Link } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import {
-  SessionEnvironmentLabel,
   SessionHarnessIcon,
+  sessionLocationIcon,
+  sessionLocationLabel,
   SessionMetaLine,
   SessionUpdatedLabel,
   sessionRepoName,
@@ -164,9 +165,12 @@ function SessionFamilyMenuItem({
   branch?: FamilyBranch;
 }) {
   const branchName = useSessionBranch(member, show.includes("branch"));
-  const environment = show.includes("environment") ? (
-    <SessionEnvironmentLabel conversation={member} hostsById={hostsById} />
-  ) : null;
+  const environment = show.includes("environment")
+    ? {
+        icon: sessionLocationIcon(member, hostsById),
+        label: sessionLocationLabel(member, hostsById),
+      }
+    : null;
   const repo = show.includes("repo") ? sessionRepoName(member) : null;
   return (
     <DropdownMenuItem asChild>
