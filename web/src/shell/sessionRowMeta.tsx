@@ -1,7 +1,13 @@
 import AntigravityColor from "@lobehub/icons/es/Antigravity/components/Color";
 import DevinColor from "@lobehub/icons/es/Devin/components/Color";
 import KiroColor from "@lobehub/icons/es/Kiro/components/Color";
-import { FolderGit2Icon, GitBranchIcon, LaptopIcon, type LucideIcon } from "lucide-react";
+import {
+  FolderGit2Icon,
+  GitBranchIcon,
+  LaptopIcon,
+  MonitorCloudIcon,
+  type LucideIcon,
+} from "lucide-react";
 import { Fragment, type ComponentType, type ReactNode } from "react";
 
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
@@ -40,6 +46,15 @@ export function sessionLocationLabel(
   return host?.sandbox_provider
     ? sandboxOptionLabel(host.sandbox_provider)
     : (host?.name ?? conversation.host_id);
+}
+
+/** The host picker's icon for where a session runs: a cloud monitor for a sandbox, else a laptop. */
+export function sessionLocationIcon(
+  conversation: Conversation,
+  hostsById: ReadonlyMap<string, Host>,
+): LucideIcon {
+  const host = conversation.host_id ? hostsById.get(conversation.host_id) : undefined;
+  return host?.sandbox_provider ? MonitorCloudIcon : LaptopIcon;
 }
 
 /** A row's short environment: the sandbox type, this device, or "Remote"; the tooltip names the host. */
@@ -158,7 +173,7 @@ export function SessionMetaLine({
   branch,
 }: {
   project: { name: string; icon: string | null } | null;
-  environment: ReactNode;
+  environment: { icon: LucideIcon; label: string } | null;
   repo: string | null;
   branch: string | null;
 }) {
@@ -170,8 +185,9 @@ export function SessionMetaLine({
       icon: <ProjectRowIcon icon={project.icon} />,
       value: project.name,
     });
-  if (environment != null)
-    parts.push({ key: "environment", icon: metaIcon(LaptopIcon), value: environment });
+  if (environment !== null) {
+    parts.push({ key: "environment", icon: metaIcon(environment.icon), value: environment.label });
+  }
   if (repo !== null) parts.push({ key: "repo", icon: metaIcon(FolderGit2Icon), value: repo });
   if (branch !== null) parts.push({ key: "branch", icon: metaIcon(GitBranchIcon), value: branch });
   if (parts.length === 0) return null;
@@ -185,7 +201,7 @@ export function SessionMetaLine({
           {i > 0 && <span aria-hidden>·</span>}
           <span className="flex min-w-0 items-center gap-1">
             {icon}
-            <span className={key === "environment" ? "sr-only" : "truncate"}>{value}</span>
+            <span className="truncate">{value}</span>
           </span>
         </Fragment>
       ))}
