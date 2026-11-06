@@ -6884,6 +6884,9 @@ class SessionProjectSummary(BaseModel):
     :param icon: Chosen emoji icon from ``config``, or ``None`` when unset.
     :param muted: Whether the owner muted the project's notifications.
     :param factory_enabled: Whether the project's config enables Factory.
+    :param lucide_icon: The project's chosen lucide-react icon name (e.g.
+        ``"FlaskConical"``), read from its ``config``; ``None`` when unset.
+        The web UI draws it in ``color``.
     :param color: The project's chosen color (a web theme palette id), read
         from its ``config``; ``None`` when unset.
     """
@@ -6893,6 +6896,7 @@ class SessionProjectSummary(BaseModel):
     icon: str | None = None
     muted: bool = False
     factory_enabled: bool = False
+    lucide_icon: str | None = None
     color: str | None = None
 
 

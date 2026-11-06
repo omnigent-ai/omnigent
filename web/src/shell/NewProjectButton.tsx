@@ -162,7 +162,7 @@ function friendlyCloneError(error: unknown): string {
 
 const NO_COMMANDS: PaletteCommand[] = [];
 
-const UNMARKED: ProjectAppearance = { icon: null, color: null };
+const UNMARKED: ProjectAppearance = { icon: null, lucideIcon: null, color: null };
 
 export interface CreatedProject {
   id: string;

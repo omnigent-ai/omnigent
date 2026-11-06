@@ -329,13 +329,18 @@ async def test_rename_missing_project_404(project_client: httpx.AsyncClient) -> 
 async def test_create_assigns_the_least_used_color_unless_marked(
     project_client: httpx.AsyncClient,
 ) -> None:
-    """Unmarked projects get the least-used color; an emoji is kept."""
+    """Unmarked projects get the least-used color; an emoji is kept, and a
+    lucide icon gets a color to tint it."""
     first = (await project_client.post("/v1/projects", json={"name": "A"})).json()
     second = (await project_client.post("/v1/projects", json={"name": "B"})).json()
     emoji = await project_client.post("/v1/projects", json={"name": "E", "config": {"icon": "🔥"}})
+    lucide = await project_client.post(
+        "/v1/projects", json={"name": "L", "config": {"lucide_icon": "FlaskConical"}}
+    )
     assert first["config"] == {"color": "omni"}
     assert second["config"] == {"color": "dracula"}
     assert emoji.json()["config"] == {"icon": "🔥"}
+    assert lucide.json()["config"] == {"lucide_icon": "FlaskConical", "color": "github"}
 
 
 async def test_create_and_get_roundtrips_config(project_client: httpx.AsyncClient) -> None:
@@ -452,6 +457,7 @@ async def test_session_projects_ignores_retired_labels(
             "id": both["id"],
             "name": "Both",
             "icon": None,
+            "lucide_icon": None,
             "color": both["config"]["color"],
             "muted": False,
             "factory_enabled": False,
@@ -460,6 +466,7 @@ async def test_session_projects_ignores_retired_labels(
             "id": empty["id"],
             "name": "Empty FC",
             "icon": None,
+            "lucide_icon": None,
             "color": "omni",
             "muted": False,
             "factory_enabled": False,
@@ -477,17 +484,25 @@ async def test_session_projects_ignores_retired_labels(
 async def test_session_projects_surfaces_config_icon_and_color(
     project_client: httpx.AsyncClient,
 ) -> None:
-    """A first-class project's ``config.icon`` and ``config.color`` surface in
-    the sidebar listing; non-string/absent values stay None."""
+    """A first-class project's ``config.icon``, ``config.lucide_icon`` and
+    ``config.color`` surface in the sidebar listing; non-string/absent values
+    stay None."""
     fire = (
         await project_client.post(
             "/v1/projects", json={"name": "Fire", "config": {"icon": "🔥", "color": "nord"}}
         )
     ).json()
-    # Absent icon and non-string color both surface None (default folder glyph).
+    lab = (
+        await project_client.post(
+            "/v1/projects",
+            json={"name": "Lab", "config": {"lucide_icon": "FlaskConical", "color": "nord"}},
+        )
+    ).json()
+    # Absent icon and non-string values surface None (default folder glyph).
     plain = (await project_client.post("/v1/projects", json={"name": "Plain"})).json()
     await project_client.patch(
-        f"/v1/projects/{plain['id']}", json={"config": {"host_id": "h", "color": 3}}
+        f"/v1/projects/{plain['id']}",
+        json={"config": {"host_id": "h", "lucide_icon": 7, "color": 3}},
     )
 
     resp = await project_client.get("/v1/sessions/projects")
@@ -497,6 +512,16 @@ async def test_session_projects_surfaces_config_icon_and_color(
             "id": fire["id"],
             "name": "Fire",
             "icon": "🔥",
+            "lucide_icon": None,
+            "color": "nord",
+            "muted": False,
+            "factory_enabled": False,
+        },
+        {
+            "id": lab["id"],
+            "name": "Lab",
+            "icon": None,
+            "lucide_icon": "FlaskConical",
             "color": "nord",
             "muted": False,
             "factory_enabled": False,
@@ -505,6 +530,7 @@ async def test_session_projects_surfaces_config_icon_and_color(
             "id": plain["id"],
             "name": "Plain",
             "icon": None,
+            "lucide_icon": None,
             "color": None,
             "muted": False,
             "factory_enabled": False,
@@ -531,6 +557,7 @@ async def test_session_projects_surfaces_config_muted(
             "id": muted["id"],
             "name": "A",
             "icon": None,
+            "lucide_icon": None,
             "color": "omni",
             "muted": True,
             "factory_enabled": False,
@@ -539,6 +566,7 @@ async def test_session_projects_surfaces_config_muted(
             "id": truthy["id"],
             "name": "B",
             "icon": None,
+            "lucide_icon": None,
             "color": "dracula",
             "muted": False,
             "factory_enabled": False,

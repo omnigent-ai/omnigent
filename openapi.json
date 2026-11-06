@@ -13602,6 +13602,18 @@
             "title": "Id",
             "type": "string"
           },
+          "lucide_icon": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The project's chosen lucide-react icon name (e.g. `\"FlaskConical\"`), read from its `config`; `None` when unset. The web UI draws it in `color`.",
+            "title": "Lucide Icon"
+          },
           "muted": {
             "default": false,
             "description": "Whether the owner muted the project's notifications.",

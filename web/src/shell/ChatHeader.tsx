@@ -213,6 +213,8 @@ interface ChatHeaderProps {
   leadPortrait?: ReactNode;
   /** Hide project controls for the currently gated role row. */
   projectReadOnly?: boolean;
+  /** The filed project's lucide icon name, or ``null`` for the folder glyph. */
+  projectLucideIcon?: string | null;
   /** The filed project's palette color, or ``null`` for a muted folder. */
   projectColor?: string | null;
   /**
@@ -402,6 +404,7 @@ export function ChatHeader({
   projectLinkTo,
   leadPortrait,
   projectReadOnly = false,
+  projectLucideIcon,
   projectColor,
   titleLinkTo,
   pageTitle,
@@ -643,6 +646,7 @@ export function ChatHeader({
         conversationId={actionConversation.id}
         projectName={projectName}
         projectIcon={projectIcon}
+        projectLucideIcon={projectLucideIcon}
         projectColor={projectColor}
       />
     ) : null;
@@ -753,6 +757,7 @@ export function ChatHeader({
             projectName={projectName}
             projectIcon={projectIcon}
             projectLinkTo={projectLinkTo}
+            projectLucideIcon={projectLucideIcon}
             projectColor={projectColor}
             projectTag={projectTag ?? undefined}
             titleSlot={titleSlot ?? undefined}

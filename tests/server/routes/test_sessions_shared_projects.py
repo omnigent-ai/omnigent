@@ -103,6 +103,7 @@ def test_shared_project_not_listed_as_recipients_own_project(db_uri: str) -> Non
             "id": "b" * 32,
             "name": "Bob Project",
             "icon": None,
+            "lucide_icon": None,
             "color": None,
             "muted": False,
             "factory_enabled": False,
