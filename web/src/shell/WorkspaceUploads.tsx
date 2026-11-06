@@ -133,10 +133,12 @@ export function WorkspaceUploadProvider({
     queryFn: () => getUploadCapability(owner),
     enabled: canProbe,
     staleTime: 30_000,
+    // custom-lint: disable-next=web-transient-retry -- the probe retries the upload API's own UploadError (429/5xx)
     retry: (attempt, error) =>
       (error instanceof TypeError ||
         (error instanceof UploadError && (error.status === 429 || error.status >= 500))) &&
       attempt < 5,
+    // custom-lint: disable-next=web-transient-retry -- the upload controller's delay already honors Retry-After
     retryDelay: (attempt, error) =>
       error instanceof UploadError && error.headers.has("Retry-After")
         ? retryDelay(error, attempt)

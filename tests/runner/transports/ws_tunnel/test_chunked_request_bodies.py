@@ -222,7 +222,7 @@ async def test_closing_a_request_before_it_is_written_drops_its_queued_chunks() 
     )
     session = registry.register(_RUNNER_ID, _ServerSocket(asyncio.Queue()), hello)  # type: ignore[arg-type]
     request_id = "a" * 32
-    state = registry.open_request(_RUNNER_ID, request_id)
+    state = registry.open_request(_RUNNER_ID, request_id, cancel_on_abandon=True)
     chunks = body_chunk_slices(request_id, _body(_LARGE))
     frame = encode_frame(
         RequestFrame(
