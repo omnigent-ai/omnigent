@@ -1531,7 +1531,9 @@ def harness_owns_its_credential(harness: str) -> bool:
     True for ACP-backed harnesses whose spawn wires no Omnigent provider
     (``acp``/``acp:<slug>``, goose, and unmapped community ACP plugins):
     the external agent authenticates itself, so describing an Omnigent
-    provider for one would name a credential the session never uses.
+    provider for one would name a credential the session never uses. Also
+    true for ``genie``, which runs on the workspace and model its own
+    onboarding configured.
 
     A harness mapped in :data:`_HARNESS_FAMILY` is provider-routed at spawn
     (e.g. qwen consumes the openai family via its gateway env) even when its
@@ -1547,6 +1549,9 @@ def harness_owns_its_credential(harness: str) -> bool:
     canonical = canonicalize_harness(harness) or harness
     if canonical in _HARNESS_FAMILY:
         return False
+    if canonical == "genie":
+        # Genie Code CLI reads its workspace credential and model from its own config.
+        return True
     caps = harness_capabilities().get(canonical)
     if caps is None:
         return False

@@ -266,6 +266,13 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
         return _installer_only_availability(HERMES_KEY)
     if canonical in _DEVIN_NATIVE_HARNESSES:
         return _installer_only_availability(DEVIN_KEY)
+    if canonical == "genie":
+        # Must agree with the picker map's genie branch: the host's quick probe
+        # uses this function, and a True here against a "binary-missing" map
+        # entry makes every readiness tick look like a new install.
+        from omnigent.onboarding.harness_install import GENIE_KEY
+
+        return _installer_only_availability(GENIE_KEY)
     if canonical == CURSOR_KEY:
         # Cursor runs in-process via ``cursor-sdk`` and authenticates with a
         # ``CURSOR_API_KEY`` (a ``cursor-agent login`` does not apply). So,
@@ -969,6 +976,15 @@ def _harness_availability(canonical: str) -> HarnessAvailability:
     """Return picker-facing availability for one canonical harness spelling."""
     if IS_WINDOWS and canonical in NATIVE_HARNESSES:
         return False
+    if canonical == "genie":
+        # Genie Code CLI signs in through its own onboarding (`genie`), which
+        # writes the provider to its config; Omnigent supplies no credential.
+        from omnigent.onboarding.harness_install import GENIE_KEY, genie_onboarded
+
+        binary_state = _binary_availability_reason(GENIE_KEY)
+        if binary_state is not True:
+            return binary_state
+        return True if genie_onboarded() else HARNESS_NEEDS_AUTH
     if _is_codex_family_harness(canonical):
         from omnigent.harnesses.codex_native.main import _codex_auth_unavailable_reason
 

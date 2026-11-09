@@ -83,6 +83,7 @@ def _load_effective_config() -> dict[str, Any]:  # type: ignore[explicit-any]
 # Node it surfaces as the opaque
 # ``TypeError: webidl.util.markAsUncloneable is not a function``.
 _NODE_MIN_VERSION_HINT = "Node.js 22 LTS or newer (a 22.10+ API is required)"
+_GENIE_SIGN_IN_HINT = "Run `genie` once in a terminal and finish its sign-in."
 
 
 def _node_version(node_path: str) -> str | None:
@@ -2716,6 +2717,35 @@ def _manage_kiro_harness() -> None:
                 status = "✗ kiro-cli binary not found"
 
 
+def _manage_genie_harness() -> None:
+    """Show how to install or sign in to Genie Code CLI.
+
+    Genie signs in through its own interactive onboarding (``genie``), which
+    Omnigent cannot drive or store, so this names the next step and returns.
+
+    :returns: None. Side effects: prints the install or sign-in step.
+    """
+    from omnigent.onboarding.harness_install import (
+        GENIE_KEY,
+        genie_onboarded,
+        harness_cli_installed,
+        harness_install_spec,
+    )
+    from omnigent.onboarding.interactive import console
+
+    if not harness_cli_installed(GENIE_KEY):
+        spec = harness_install_spec(GENIE_KEY)
+        hint = (spec.install_hint if spec else None) or "see the Genie Code CLI docs"
+        console.print(
+            "\n  [bold]Genie CLI not found.[/bold] Install it, then re-open this menu:\n"
+            f"    {hint}\n"
+        )
+    elif genie_onboarded():
+        console.print("\n  Genie is signed in. Run `genie` to change its workspace.\n")
+    else:
+        console.print(f"\n  {_GENIE_SIGN_IN_HINT}\n")
+
+
 def _manage_devin_harness() -> None:
     """Run the level-2 loop for Devin: install the CLI and drive ``devin auth login``.
 
@@ -3829,12 +3859,14 @@ def _run_configure_harnesses_interactive() -> None:
         COPILOT_KEY,
         CURSOR_KEY,
         DEVIN_KEY,
+        GENIE_KEY,
         GOOSE_KEY,
         HERMES_KEY,
         KIMI_KEY,
         KIRO_KEY,
         OPENCODE_KEY,
         QWEN_KEY,
+        genie_onboarded,
         harness_cli_installed,
         harness_cli_logged_in,
         harness_install_command,
@@ -3903,6 +3935,9 @@ def _run_configure_harnesses_interactive() -> None:
     # / ``kimi provider add`` → ~/.kimi-code/config.toml), so it dispatches to its
     # own drill-in rather than ``_manage_harness_providers``.
     _KIMI = "\x00kimi"
+    # Sentinel marking the Genie row. Genie Code CLI owns its auth and model
+    # (its own ``genie`` onboarding), so it is not a provider family.
+    _GENIE = "\x00genie"
     # Sentinels for the generic-ACP rows. Each configured agent gets its own row
     # (``_ACP_AGENT_PREFIX + slug`` → per-agent remove drill-in); import/add rows
     # jump straight into those flows. Not a provider family — each ACP agent owns
@@ -4091,7 +4126,6 @@ def _run_configure_harnesses_interactive() -> None:
 
         # Native providers resolve independently of the SDK's legacy API key.
         from omnigent.harnesses.antigravity_native.credentials import antigravity_credentials_ready
-        from omnigent.onboarding.provider_config import surface_default_provider
 
         agy_provider = surface_default_provider(config, GEMINI_FAMILY)
         if agy_provider is not None:
@@ -4357,6 +4391,23 @@ def _run_configure_harnesses_interactive() -> None:
                 )
             )
 
+        # Genie Code CLI signs in through its own onboarding, so the row reports
+        # the binary and whether that onboarding has run.
+        if not harness_cli_installed(GENIE_KEY):
+            rows.append(
+                (
+                    _GENIE,
+                    "Genie",
+                    "CLI not installed",
+                    "missing",
+                    _install_hint(harness_install_display(GENIE_KEY)),
+                )
+            )
+        elif genie_onboarded():
+            rows.append((_GENIE, "Genie", "Signed in", "ready", ""))
+        else:
+            rows.append((_GENIE, "Genie", "Not signed in", "warn", _GENIE_SIGN_IN_HINT))
+
         # Custom ACP agents — the generic `acp` harness driving any user-configured
         # ACP-agent command. Each configured agent gets its own overview row
         # (select → per-agent remove drill-in) so it sits alongside the built-in
@@ -4459,6 +4510,8 @@ def _run_configure_harnesses_interactive() -> None:
             _manage_copilot_harness()
         elif isinstance(selected_target, str) and selected_target in families:
             _manage_harness_providers(selected_target)
+        elif selected_target == _GENIE:
+            _manage_genie_harness()
         elif selected_target == _ANTIGRAVITY:
             _manage_antigravity_harness()
         elif selected_target == _QWEN:
