@@ -190,6 +190,38 @@ DEVIN_KEY = "devin"
 
 _DEVIN_INSTALL_HINT = "curl -fsSL https://cli.devin.ai/install.sh | bash"
 
+# Genie Code CLI (``genie``) signs in by running the binary itself: its
+# onboarding picks a Databricks CLI profile and writes the provider to
+# ``~/.genie/config.toml``. Ships via a shell installer; no npm package.
+GENIE_KEY = "genie"
+
+_GENIE_INSTALL_HINT = (
+    "curl -fsSL https://github.com/databricks/genie-code-cli/releases/latest/download/install.sh"
+    " | bash"
+)
+
+
+def genie_onboarded() -> bool:
+    """Whether Genie Code CLI's onboarding wrote a provider to its config.
+
+    Genie has no sign-in status command; onboarding records the chosen
+    workspace as ``model_provider`` in ``$GENIE_HOME/config.toml`` (default
+    ``~/.genie``), and a headless genie has no workspace to call without it.
+    Never raises.
+
+    :returns: ``True`` when the config names a model provider.
+    """
+    import tomllib
+
+    home = Path(os.environ.get("GENIE_HOME") or Path.home() / ".genie")
+    try:
+        config = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    provider = config.get("model_provider")
+    return isinstance(provider, str) and bool(provider.strip())
+
+
 # Anthropic recommends its native installer over ``npm install -g``: it writes
 # to a user-writable ``~/.local/bin`` and self-updates, so it sidesteps the
 # EACCES failure on a root-owned npm global prefix.
@@ -356,6 +388,15 @@ _HARNESS_INSTALL: dict[str, HarnessInstallSpec] = {
         install_command=("bash", "-c", _DEVIN_INSTALL_HINT),
         auth_hint="run `devin auth login` (Omnigent stores no Devin credential)",
     ),
+    GENIE_KEY: HarnessInstallSpec(
+        "Genie",
+        "genie",
+        package=None,
+        login_args=(),
+        install_hint=_GENIE_INSTALL_HINT,
+        install_command=("bash", "-c", _GENIE_INSTALL_HINT),
+        auth_hint="run `genie` and finish its sign-in (Omnigent stores no Genie credential)",
+    ),
 }
 
 
@@ -427,6 +468,7 @@ _HARNESS_NAME_TO_KEY: dict[str, str] = {
     # gates on the same binary through the catalog.
     "devin-native": DEVIN_KEY,
     "native-devin": DEVIN_KEY,
+    GENIE_KEY: GENIE_KEY,
 }
 
 
