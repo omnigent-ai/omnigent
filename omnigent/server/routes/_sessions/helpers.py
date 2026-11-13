@@ -43,6 +43,7 @@ from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError, StatementError
 from starlette.datastructures import UploadFile
 
+from omnigent._wrapper_labels import OMP_NATIVE_WRAPPER_VALUE
 from omnigent.codex_approval_modes import CODEX_NATIVE_PERMISSION_VALUES
 from omnigent.db.utils import generate_task_id
 from omnigent.db.workspace_cache import WorkspaceScopedCache
@@ -2799,6 +2800,7 @@ async def _persist_external_model_change(
             prefixes = {
                 "opencode-native": ("omnigent/",),
                 "pi-native": ("omnigent/", "omnigent-openai/", "omnigent-completions/"),
+                "omp-native": ("omnigent/", "omnigent-openai/", "omnigent-completions/"),
             }.get(snapshot["harness"], ())
             model = next(
                 (
@@ -2935,9 +2937,13 @@ def _persist_external_model_options(
     :raises OmnigentError: If the session is not pi-native, or ``data.models``
         is missing or malformed.
     """
-    if conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY) != _PI_NATIVE_WRAPPER_LABEL_VALUE:
+    if conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY) not in {
+        _PI_NATIVE_WRAPPER_LABEL_VALUE,
+        OMP_NATIVE_WRAPPER_VALUE,
+        "omp-native-ui-subagent",
+    }:
         raise OmnigentError(
-            "external_model_options is only accepted for pi-native sessions",
+            "external_model_options is only accepted for Pi or OMP native sessions",
             code=ErrorCode.INVALID_INPUT,
         )
     raw_models = body.data.get("models")

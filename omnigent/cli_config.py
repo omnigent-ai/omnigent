@@ -51,7 +51,7 @@ if TYPE_CHECKING:
 # the product the login authenticates, not the CLI name (the codex CLI logs in
 # a ChatGPT subscription). Keyed by the ambient detection name; these are the
 # only two subscription CLIs ambient detection emits.
-_CLI_LOGIN_BRAND: dict[str, str] = {"claude": "Claude", "codex": "ChatGPT"}
+_CLI_LOGIN_BRAND: dict[str, str] = {"claude": "Claude", "codex": "ChatGPT", "omp": "OMP"}
 
 
 def _load_global_config() -> dict[str, Any]:  # type: ignore[explicit-any]
@@ -491,12 +491,13 @@ def _credential_source_hint(entry: ProviderEntry, family: str) -> str | None:
     """
     from omnigent.onboarding.provider_config import (
         ANTHROPIC_FAMILY,
+        OMP_SURFACE,
         OPENAI_FAMILY,
         PI_SURFACE,
     )
 
     raw = entry.families.get(family)
-    if raw is None and family == PI_SURFACE:
+    if raw is None and family in {PI_SURFACE, OMP_SURFACE}:
         # The pi surface carries no family block of its own — pi consumes
         # the credential of whichever family it routes through (anthropic
         # preferred), so describe that family's source instead.
@@ -575,6 +576,36 @@ def _family_credential_label(  # type: ignore[explicit-any]  # config is a yaml-
     return f"{base} ({hint})" if hint else base
 
 
+def _add_omp_databricks_provider() -> tuple[str, dict[str, Any]] | None:  # type: ignore[explicit-any]
+    """Add a Databricks provider for OMP, which needs only the workspace login."""
+    from rich.markup import escape
+
+    from omnigent.onboarding.configure_models import build_databricks_provider_entry
+    from omnigent.onboarding.databricks_config import (
+        DATABRICKS_EXTRA_INSTALL_HINT,
+        databricks_sdk_installed,
+        normalize_workspace_url,
+    )
+    from omnigent.onboarding.interactive import clear_screen, console, prompt_text
+    from omnigent.onboarding.setup import login_databricks_workspace
+
+    if not databricks_sdk_installed():
+        console.print(f"  [red]{escape(DATABRICKS_EXTRA_INSTALL_HINT)}[/red]")
+        return None
+    console.print(
+        "  [dim]Routes OMP through this workspace's native model gateway "
+        "using your Databricks login, without changing another CLI's config.[/dim]"
+    )
+    workspace_url = prompt_text("Databricks workspace URL").strip()
+    if not workspace_url:
+        return None
+    if not workspace_url.startswith(("http://", "https://")):
+        workspace_url = f"https://{workspace_url}"
+    profile = login_databricks_workspace(normalize_workspace_url(workspace_url), console=console)
+    clear_screen()
+    return "databricks", build_databricks_provider_entry(profile)
+
+
 def _configure_harness_add(family: str | None = None) -> str | None:
     """Run the interactive ``add a provider`` flow and persist the entry.
 
@@ -618,6 +649,7 @@ def _configure_harness_add(family: str | None = None) -> str | None:
         CLI_CONFIG_KIND,
         DATABRICKS_KIND,
         GEMINI_FAMILY,
+        OMP_SURFACE,
         OPENAI_FAMILY,
         PI_SURFACE,
         RESPONSES_WIRE_API,
@@ -847,6 +879,8 @@ def _configure_harness_add(family: str | None = None) -> str | None:
             from omnigent.onboarding.harness_install import harness_install_spec, harness_login
 
             login_family = {agent: fam for fam, agent in _FAMILY_UCODE_AGENT.items()}.get(cli_name)
+            if login_family is None and cli_name == "omp":
+                login_family = "omp"
             if login_family is None:
                 raise click.ClickException(f"internal: no login family for cli {cli_name!r}")
             spec = harness_install_spec(login_family)
@@ -1042,6 +1076,12 @@ def _configure_harness_add(family: str | None = None) -> str | None:
         name = f"databricks-gemini-{profile}"
         entry = {**build_databricks_provider_entry(profile), "native_gemini": True}
         console.print("  Gemini model availability is checked when agy starts.")
+
+    elif kind == DATABRICKS_KIND and family == OMP_SURFACE:
+        added = _add_omp_databricks_provider()
+        if added is None:
+            return None
+        name, entry = added
 
     else:  # databricks
         # Gate on the `databricks` extra: a `kind: databricks` provider mints
@@ -1441,6 +1481,8 @@ def _credential_label(name: str, entry: ProviderEntry) -> str:
             return gateway
     if entry.kind == SUBSCRIPTION_KIND and entry.cli == "pi":
         return "Pi original auth"
+    if entry.kind == SUBSCRIPTION_KIND and entry.cli == "omp":
+        return "OMP original auth"
     return credential_label(
         entry.kind, name, profile=entry.profile, display_name=entry.display_name
     )
@@ -3845,6 +3887,7 @@ def _run_configure_harnesses_interactive() -> None:
     from omnigent.onboarding.provider_config import (
         ANTHROPIC_FAMILY,
         GEMINI_FAMILY,
+        OMP_SURFACE,
         OPENAI_FAMILY,
         PI_SURFACE,
         surface_default_provider,
@@ -3911,7 +3954,7 @@ def _run_configure_harnesses_interactive() -> None:
     _ACP_ADD = "\x00acp-add"
     _ACP_AGENT_PREFIX = "\x00acp-agent:"
     _ACP_CLI_PREFIX = "\x00acp-cli:"
-    families = [ANTHROPIC_FAMILY, OPENAI_FAMILY, PI_SURFACE]
+    families = [ANTHROPIC_FAMILY, OPENAI_FAMILY, PI_SURFACE, OMP_SURFACE]
 
     # Status glyph + Rich color per readiness kind: "ready" is a configured,
     # launchable harness (green ✓); "missing" is an absent CLI/SDK (red ✗);
@@ -3977,6 +4020,11 @@ def _run_configure_harnesses_interactive() -> None:
             )
         default = surface_default_provider(config, fam)
         if default is None:
+            if fam == OMP_SURFACE:
+                from omnigent.harnesses.omp_native.credentials import omp_native_model_options
+
+                if omp_native_model_options():
+                    return (fam, name, "OMP CLI login", "ready", "")
             return (fam, name, "Not configured", "warn", "Open to add a credential.")
         label = _family_credential_label(config, fam, default.name, default)
         return (fam, name, label, "ready", "")
@@ -4088,6 +4136,7 @@ def _run_configure_harnesses_interactive() -> None:
             )
 
         rows.append(_family_row(PI_SURFACE))
+        rows.append(_family_row(OMP_SURFACE))
 
         # Native providers resolve independently of the SDK's legacy API key.
         from omnigent.harnesses.antigravity_native.credentials import antigravity_credentials_ready
