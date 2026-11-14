@@ -39,6 +39,7 @@ import {
   findCachedListRow,
   lastIdAfterFiltering,
   insertNewRowsIntoPages,
+  LIST_ROW_QUERY_ROOTS,
   markRecentlyCreated,
   mergeItemsIntoPages,
   overlayArchivedIntoCaches,
@@ -2504,12 +2505,12 @@ export function useReorderPinnedConversations() {
  * Set or clear one label on every cached copy of a session row, leaving its
  * other labels as each cache has them.
  */
-function overlayLabelIntoCaches(
+export function overlayLabelIntoCaches(
   queryClient: QueryClient,
   id: string,
   key: string,
   value: string | undefined,
-) {
+): void {
   const withLabel = (labels: Record<string, string> | undefined) => {
     const rest = Object.fromEntries(Object.entries(labels ?? {}).filter(([k]) => k !== key));
     return value === undefined ? rest : { ...rest, [key]: value };
@@ -2532,7 +2533,7 @@ function overlayLabelIntoCaches(
     }
   }
   queryClient.setQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY, (old) =>
-    old
+    old?.conversations.some((c) => c.id === id)
       ? {
           ...old,
           conversations: old.conversations.map((c) =>
