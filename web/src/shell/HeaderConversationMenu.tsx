@@ -6,6 +6,7 @@ import {
   ChevronLeftIcon,
   ClockPlusIcon,
   DownloadIcon,
+  NotebookIcon,
   EllipsisIcon,
   FolderInputIcon,
   GitBranchIcon,
@@ -53,7 +54,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isIndentedSibling, isSessionPinned } from "@/lib/sessionFamilies";
 import { PIN_WRITE_MUTATION_KEY } from "@/lib/sessionListCache";
 import { canFlagUnread } from "@/lib/sessionMute";
-import { exportSessionTranscript } from "@/lib/sessionsApi";
+import { exportSessionNotebook, exportSessionTranscript } from "@/lib/sessionsApi";
 import { triggerBrowserDownload } from "@/hooks/useFileContent";
 import {
   type Conversation,
@@ -82,7 +83,8 @@ import { useRevealSpaceInSession, useSessionSpaceChoices } from "@/spaces/ui/spa
 import { isOwnSessionWindow } from "@/lib/sessionWindow";
 import { useDesktopCommand } from "@/lib/desktopCommands";
 import { supportsDesktopCommands } from "@/lib/nativeBridge";
-import { useNavigate } from "@/lib/routing";
+import { useNavigate, useRebasePath } from "@/lib/routing";
+import { getShareableSessionLink } from "@/lib/shareLink";
 import { showArchiveUndoToast } from "./archiveUndoToast";
 import { leaveSessionView } from "./sessionCommands/archiveNavigation";
 import { unpinWithUndo } from "./unpinUndoToast";
@@ -134,6 +136,7 @@ export function HeaderConversationMenu({
   workspaceItems = null,
 }: HeaderConversationMenuProps) {
   const navigate = useNavigate();
+  const rebasePath = useRebasePath();
   const info = useServerInfo();
   const queryClient = useQueryClient();
   const isMobile = useIsMobileViewport();
@@ -231,6 +234,20 @@ export function HeaderConversationMenu({
       );
     } catch {
       toast.error("Export failed");
+    }
+  };
+
+  const exportNotebook = async () => {
+    try {
+      triggerBrowserDownload(
+        await exportSessionNotebook(
+          conversation.id,
+          getShareableSessionLink(conversation.id, rebasePath),
+        ),
+        `${conversation.id}.ipynb`,
+      );
+    } catch {
+      toast.error("Notebook export failed");
     }
   };
 
@@ -435,6 +452,14 @@ export function HeaderConversationMenu({
       >
         <DownloadIcon className="size-3.5" />
         Export
+      </DropdownMenuItem>
+      <DropdownMenuItem
+        data-testid="header-export-notebook"
+        className={itemClass}
+        onSelect={() => void exportNotebook()}
+      >
+        <NotebookIcon className="size-3.5" />
+        Export as notebook (.ipynb)
       </DropdownMenuItem>
       {hasAgentInfo && onAgentInfo && (
         <DropdownMenuItem
