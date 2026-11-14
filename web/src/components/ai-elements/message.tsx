@@ -8,12 +8,13 @@ import { toggleCodeBlockWordWrap, useCodeBlockWordWrap } from "@/lib/codeWrapPre
 import { getEmbedRoot } from "@/lib/host";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
 import { cn } from "@/lib/utils";
+import { CellRunContext } from "@/shell/CellRunContext";
 import { ShellCommandContext } from "@/shell/ShellCommandContext";
 import type { Comment } from "@/hooks/useComments";
 import { useMarkFullscreenOverlayOpen } from "@/hooks/useMarkFullscreenOverlayOpen";
 import { LOCAL_REVIEW_COMMENT_LANGUAGE, parseLocalReviewComment } from "@/lib/localReviewComments";
 import type { UIMessage } from "ai";
-import { ChevronLeftIcon, ChevronRightIcon, PlayIcon, XIcon } from "lucide-react";
+import { ChevronLeftIcon, ChevronRightIcon, LoaderCircleIcon, PlayIcon, XIcon } from "lucide-react";
 import type { ComponentProps, HTMLAttributes, ReactElement, ReactNode } from "react";
 import {
   cloneElement,
@@ -52,6 +53,7 @@ import {
 } from "@/components/charts/unclosedFences";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { CodeCellOutput, isRunnableCellLanguage, useCodeCellRun } from "./CodeCellRun";
 import { MarkdownErrorBoundary } from "./MarkdownErrorBoundary";
 import { mermaidOptionsForTheme } from "./MermaidError";
 import { FullscreenIcon, isMermaidPre, MermaidBlock, MERMAID_NO_FULLSCREEN } from "./MermaidBlock";
@@ -351,6 +353,8 @@ export type MessageResponseProps = Omit<StreamdownProps, "rehypePlugins" | "merm
   allowShellCommands?: boolean;
   /** Draw `vega-lite` fences as charts when the `vega_lite_charts` feature is on. */
   allowCharts?: boolean;
+  /** Allow running Python blocks in assistant chat when cell runs are available. */
+  allowCellRuns?: boolean;
   /** The text is still growing, so its last code fence may be open. */
   isStreaming?: boolean;
   /** Render sent review snapshots as cards; nested comment bodies remain ordinary Markdown. */
@@ -690,6 +694,9 @@ export function ChatCodeBlockPre({
   const showShellAction = shellCommands && /^(bash|sh|zsh|fish|shell)$/.test(language);
   const chartFences = useContext(ChartFenceContext);
   const isChart = chartFences && isVegaLiteLanguage(language);
+  const cellRuns = useContext(CellRunContext);
+  const showRunAction = cellRuns !== null && isRunnableCellLanguage(language);
+  const cellRun = useCodeCellRun(showRunAction ? cellRuns : null, code);
   // Soft-wrap long lines by default so users don't have to scroll horizontally
   // to read code blocks. The toggle restores Streamdown's native
   // horizontal-scroll view for every block, and the choice persists.
@@ -717,10 +724,11 @@ export function ChatCodeBlockPre({
       className={cn(
         "chat-code-block relative",
         wrap && "chat-code-wrap",
-        showShellAction && "[&_[data-streamdown=code-block-header]]:pr-32",
+        (showShellAction || showRunAction) && "[&_[data-streamdown=code-block-header]]:pr-32",
       )}
     >
       {body}
+      {showRunAction && <CodeCellOutput onDismiss={cellRun.dismiss} state={cellRun.state} />}
       {/* Match Streamdown's action-pill height and reserve its rightmost slot
           for download. All controls stay anchored to the header. */}
       <div className="absolute top-2 right-12 z-10 -mr-1.5 flex items-center gap-0.5 border-y border-transparent py-1">
@@ -737,6 +745,24 @@ export function ChatCodeBlockPre({
             variant="ghost"
           >
             <PlayIcon aria-hidden="true" />
+          </Button>
+        )}
+        {showRunAction && (
+          <Button
+            aria-label="Run cell"
+            className={CODE_BLOCK_OVERLAY_BUTTON_CLASS}
+            disabled={cellRun.state.phase === "running" || isStreaming || fenceOpen || !code.trim()}
+            onClick={cellRun.start}
+            size="icon-sm"
+            title="Run cell in the session workspace"
+            type="button"
+            variant="ghost"
+          >
+            {cellRun.state.phase === "running" ? (
+              <LoaderCircleIcon aria-hidden="true" className="animate-spin" />
+            ) : (
+              <PlayIcon aria-hidden="true" />
+            )}
           </Button>
         )}
         <ChatCodeBlockCopyButton getCode={getCode} />
@@ -802,6 +828,7 @@ export const MessageResponse = memo(
     allowWorkspaceImages = false,
     allowShellCommands = false,
     allowCharts = false,
+    allowCellRuns = false,
     isStreaming = false,
     renderLocalReviewComment,
     rehypePluginsAfterSanitizing,
@@ -810,6 +837,8 @@ export const MessageResponse = memo(
     const themeMode = useResolvedThemeMode();
     const serverInfo = useServerInfo();
     const renderCharts = allowCharts && isFeatureEnabled(serverInfo, "vega_lite_charts");
+    const cellRuns = useContext(CellRunContext);
+    const cellRunAction = allowCellRuns ? cellRuns : null;
     const shellCommands = useContext(ShellCommandContext);
     const shellAction = useMemo(
       () =>
@@ -859,34 +888,36 @@ export const MessageResponse = memo(
     return (
       <MarkdownErrorBoundary source={props.children}>
         <ShellCommandContext.Provider value={shellAction}>
-          <LocalReviewCommentRendererContext.Provider value={renderLocalReviewComment}>
-            <StreamingTextContext.Provider value={isStreaming}>
-              <ChartFenceContext.Provider value={renderCharts}>
-                {/* Streamdown is memoized and its comparator ignores the mermaid prop,
+          <CellRunContext.Provider value={cellRunAction}>
+            <LocalReviewCommentRendererContext.Provider value={renderLocalReviewComment}>
+              <StreamingTextContext.Provider value={isStreaming}>
+                <ChartFenceContext.Provider value={renderCharts}>
+                  {/* Streamdown is memoized and its comparator ignores the mermaid prop,
               so remount on theme change to recolor already-rendered diagrams. */}
-                <Streamdown
-                  key={themeMode}
-                  // wrap-anywhere is inherited, giving every prose descendant (including inline code) a break opportunity.
-                  className={cn(
-                    "message-markdown size-full wrap-anywhere [&>*:first-child]:mt-0 [&>*:last-child]:mb-0",
-                    className,
-                  )}
-                  plugins={STREAMDOWN_PLUGINS}
-                  // Let links open on a plain click (and cmd/ctrl-click in a new tab)
-                  // instead of Streamdown's default "Open external link?" modal.
-                  linkSafety={CHAT_LINK_SAFETY}
-                  {...props}
-                  BlockComponent={StreamingTextBlock}
-                  components={messageComponents}
-                  controls={messageControls}
-                  mermaid={mermaidOptions}
-                  remarkPlugins={remarkPlugins}
-                  // Block remote image fetches that can exfiltrate data through URLs.
-                  rehypePlugins={rehypePlugins}
-                />
-              </ChartFenceContext.Provider>
-            </StreamingTextContext.Provider>
-          </LocalReviewCommentRendererContext.Provider>
+                  <Streamdown
+                    key={themeMode}
+                    // wrap-anywhere is inherited, giving every prose descendant (including inline code) a break opportunity.
+                    className={cn(
+                      "message-markdown size-full wrap-anywhere [&>*:first-child]:mt-0 [&>*:last-child]:mb-0",
+                      className,
+                    )}
+                    plugins={STREAMDOWN_PLUGINS}
+                    // Let links open on a plain click (and cmd/ctrl-click in a new tab)
+                    // instead of Streamdown's default "Open external link?" modal.
+                    linkSafety={CHAT_LINK_SAFETY}
+                    {...props}
+                    BlockComponent={StreamingTextBlock}
+                    components={messageComponents}
+                    controls={messageControls}
+                    mermaid={mermaidOptions}
+                    remarkPlugins={remarkPlugins}
+                    // Block remote image fetches that can exfiltrate data through URLs.
+                    rehypePlugins={rehypePlugins}
+                  />
+                </ChartFenceContext.Provider>
+              </StreamingTextContext.Provider>
+            </LocalReviewCommentRendererContext.Provider>
+          </CellRunContext.Provider>
         </ShellCommandContext.Provider>
       </MarkdownErrorBoundary>
     );

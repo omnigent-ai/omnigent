@@ -158,6 +158,9 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
 - [Vega-Lite charts](./vega-lite-charts.md) covers agent chart fences in chat,
   chart file previews, downloads, safety limits and the release flag.
 
+- [Code cell runs](./code-cell-runs.md) covers running Python blocks from chat,
+  inline output, policy approvals and its release flag.
+
 - [Harness acceptance](./harness-acceptance.md) standardizes the SDK/native
   checklist, connects existing bench probes to user journeys, and records
   per-harness coverage gaps separately from observed results. Its

@@ -960,6 +960,7 @@ function renderItem(
             allowWorkspaceImages
             allowShellCommands
             allowCharts
+            allowCellRuns
             mode={isTextStreaming || keepsStreamingMode(item) ? "streaming" : "static"}
             isStreaming={isTextStreaming}
             linkPullRequestRefs

@@ -38,6 +38,7 @@ import {
 } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
+import { CellRunContext } from "./CellRunContext";
 import { ShellCommandContext, ShellCommandDraftContext } from "./ShellCommandContext";
 import { useSplitOnScreen } from "./chatPaneToolbarHost";
 import { ChatPaneStrip } from "./ChatPaneStrip";
@@ -93,7 +94,8 @@ import {
 import { useReportLocalTimezone } from "@/hooks/useReportLocalTimezone";
 import { readFilesPanelPreferences, writeFilesPanelPreferences } from "@/lib/filesPanelPreferences";
 import { useOptimisticTitle } from "@/lib/optimisticTitles";
-import { derivePermissionLevel, isOwnerLevel } from "@/lib/permissionsApi";
+import { derivePermissionLevel, isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
+import { runSessionCell } from "@/lib/cellRunsApi";
 import {
   closeDesktopWindow,
   confirmDesktopQuit,
@@ -2912,6 +2914,17 @@ function AppShellImpl() {
     openTerminalTab,
   ]);
 
+  // Grid panes show several sessions, so a run bound to this one stays off there.
+  const cellRunsEnabled = isFeatureEnabled(serverInfo, "code_cell_runs");
+  const cellRunAction = useMemo(() => {
+    if (!cellRunsEnabled || !serverConversationId || gridRoute) return null;
+    if (!isEditorLevel(permissionLevel)) return null;
+    return {
+      sessionId: serverConversationId,
+      run: (code: string) => runSessionCell(serverConversationId, code),
+    };
+  }, [cellRunsEnabled, serverConversationId, gridRoute, permissionLevel]);
+
   // Desktop Close (⌘W / Ctrl+W), once the workspace rail has passed on it:
   // leave the open session or page for the new-session page; from the
   // new-session page itself, confirm, then close the window.
@@ -3909,10 +3922,12 @@ function AppShellImpl() {
                   <SubagentPanelOpenerContext.Provider value={openSubagentInPanel}>
                     <RenderErrorBoundary name="this page" resetKey={location.pathname}>
                       <ShellCommandContext.Provider value={shellCommandAction}>
-                        {/* A lazy page loading its chunk must not suspend the whole shell. */}
-                        <Suspense fallback={<PaneLoading />}>
-                          <Outlet />
-                        </Suspense>
+                        <CellRunContext.Provider value={cellRunAction}>
+                          {/* A lazy page loading its chunk must not suspend the whole shell. */}
+                          <Suspense fallback={<PaneLoading />}>
+                            <Outlet />
+                          </Suspense>
+                        </CellRunContext.Provider>
                       </ShellCommandContext.Provider>
                     </RenderErrorBoundary>
                   </SubagentPanelOpenerContext.Provider>
