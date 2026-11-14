@@ -91,6 +91,7 @@ class Feature(StrEnum):
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
+    BEST_OF_N = "best_of_n"
 
 
 class FeatureIntent(StrEnum):
@@ -308,6 +309,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         # On by default; remove the flag and its off path in 0.25.0.
         review_by_release="0.25.0",
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.BEST_OF_N,
+        description="Run one task on several agents side by side and keep one attempt",
+        owner="web",
+        review_by_release="0.27.0",
     ),
     FeatureDefinition(
         feature=Feature.SPLITTABLE_TERMINAL_VIEW_UI,
