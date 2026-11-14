@@ -156,6 +156,8 @@ export interface ServerInfo {
   durable_initial_input?: boolean;
   /** The events API can page backwards with newest_first, including shared projects. */
   factory_ticket_events_newest_first?: boolean;
+  /** The server exports a session as a notebook; absent on older servers. */
+  session_notebook_export?: boolean;
   /**
    * Short name of the backing sandbox provider (e.g. ``"modal"``,
    * ``"lakebox"``) used to label the new-session sandbox option per
@@ -836,6 +838,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           durable_initial_input: data.durable_initial_input === true,
           factory_ticket_events_newest_first: data.factory_ticket_events_newest_first === true,
           ticket_activity_push: data.ticket_activity_push === true,
+          session_notebook_export: data.session_notebook_export === true,
           sandbox_provider:
             typeof data.sandbox_provider === "string" ? data.sandbox_provider : null,
           sandbox_providers: Array.isArray(data.sandbox_providers)
