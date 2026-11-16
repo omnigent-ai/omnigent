@@ -40,11 +40,16 @@ import {
   type BlockProps,
   type ControlsConfig,
   type StreamdownProps,
+  defaultRemarkPlugins,
 } from "streamdown";
 
 import { VegaLiteChart } from "@/components/charts/VegaLiteChart";
 import { isVegaLiteLanguage } from "@/components/charts/vegaLiteSpec";
-import { rehypeMarkUnclosedFences, UNCLOSED_FENCE_PROP } from "@/components/charts/unclosedFences";
+import {
+  rehypeMarkUnclosedFences,
+  remarkFindUnclosedFences,
+  UNCLOSED_FENCE_PROP,
+} from "@/components/charts/unclosedFences";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { MarkdownErrorBoundary } from "./MarkdownErrorBoundary";
@@ -678,9 +683,8 @@ export function ChatCodeBlockPre({
     ""
   ).toLowerCase();
   const showShellAction = shellCommands && /^(bash|sh|zsh|fish|shell)$/.test(language);
-  const chartsEnabled = isFeatureEnabled(useServerInfo(), "vega_lite_charts");
   const chartFences = useContext(ChartFenceContext);
-  const isChart = chartFences && chartsEnabled && isVegaLiteLanguage(language);
+  const isChart = chartFences && isVegaLiteLanguage(language);
   // Soft-wrap long lines by default so users don't have to scroll horizontally
   // to read code blocks. The toggle restores Streamdown's native
   // horizontal-scroll view for every block, and the choice persists.
@@ -799,6 +803,8 @@ export const MessageResponse = memo(
     ...props
   }: MessageResponseProps) => {
     const themeMode = useResolvedThemeMode();
+    const serverInfo = useServerInfo();
+    const renderCharts = allowCharts && isFeatureEnabled(serverInfo, "vega_lite_charts");
     const shellCommands = useContext(ShellCommandContext);
     const shellAction = useMemo(
       () =>
@@ -822,22 +828,35 @@ export const MessageResponse = memo(
       if (allowWorkspaceImages) secured = WORKSPACE_IMAGE_STREAMDOWN_REHYPE_PLUGINS;
       else if (markFileLinks) secured = FILE_LINK_STREAMDOWN_REHYPE_PLUGINS;
       else if (allowGitHubAttachmentImages) secured = GITHUB_ATTACHMENT_STREAMDOWN_REHYPE_PLUGINS;
-      if (rehypePluginsAfterSanitizing?.length) secured = [...secured, ...rehypePluginsAfterSanitizing];
-      return allowCharts ? [...secured, rehypeMarkUnclosedFences] : secured;
+      const plugins = rehypePluginsAfterSanitizing?.length
+        ? [...secured, ...rehypePluginsAfterSanitizing]
+        : secured;
+      return renderCharts ? [...plugins, rehypeMarkUnclosedFences] : plugins;
     }, [
-      allowCharts,
+      renderCharts,
       allowWorkspaceImages,
       markFileLinks,
       allowGitHubAttachmentImages,
       rehypePluginsAfterSanitizing,
     ]);
+    const requestedRemarkPlugins = props.remarkPlugins;
+    const remarkPlugins = useMemo(
+      () =>
+        renderCharts
+          ? [
+              ...(requestedRemarkPlugins ?? Object.values(defaultRemarkPlugins)),
+              remarkFindUnclosedFences,
+            ]
+          : requestedRemarkPlugins,
+      [renderCharts, requestedRemarkPlugins],
+    );
 
     return (
       <MarkdownErrorBoundary source={props.children}>
         <ShellCommandContext.Provider value={shellAction}>
           <LocalReviewCommentRendererContext.Provider value={renderLocalReviewComment}>
             <StreamingTextContext.Provider value={isStreaming}>
-              <ChartFenceContext.Provider value={allowCharts}>
+              <ChartFenceContext.Provider value={renderCharts}>
                 {/* Streamdown is memoized and its comparator ignores the mermaid prop,
               so remount on theme change to recolor already-rendered diagrams. */}
                 <Streamdown
@@ -856,6 +875,7 @@ export const MessageResponse = memo(
                   components={messageComponents}
                   controls={messageControls}
                   mermaid={mermaidOptions}
+                  remarkPlugins={remarkPlugins}
                   // Block remote image fetches that can exfiltrate data through URLs.
                   rehypePlugins={rehypePlugins}
                 />
