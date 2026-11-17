@@ -9,6 +9,7 @@ import {
   type ConversationsPage,
   type ProjectSummary,
   useProjects,
+  isAbortTimeout,
   useConversations,
   useSessionSearch,
 } from "@/hooks/useConversations";
@@ -381,7 +382,10 @@ export function usePaletteSessionSearch({
     sessionsOnly || pullRequestLookup ? sessions.slice(0, SESSION_SEARCH_RESULT_LIMIT) : sessions;
   const searchGroups = [titleSearch, contentSearch];
   const listError = (!searching || bareNumber) && (isError || isFetchNextPageError);
-  const loadError = listError || (searching && searchGroups.some((group) => group.isError));
+  const loadError =
+    (sessionsOnly || query === debouncedQuery) &&
+    (listError || (searching && searchGroups.some((group) => group.isError)));
+  const searchTimedOut = searchGroups.some((group) => isAbortTimeout(group.error));
   const loadMoreError =
     (listError && isFetchNextPageError) ||
     (searching && searchGroups.some((group) => group.isFetchNextPageError));
@@ -434,6 +438,7 @@ export function usePaletteSessionSearch({
     loadingSessions: (sessionsOnly || matchPullRequests) && isFetching,
     loadError,
     loadMoreError,
+    searchTimedOut,
     searchFetching,
     retrying,
     retryLoad,
