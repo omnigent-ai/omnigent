@@ -38,6 +38,7 @@ session.previous | Previous session | group=navigation | chords=ctrl+shift+key:T
 sessions.recent | Switch recent sessions | group=navigation | chords=ctrl+key:Tab+exact ctrl+shift+key:Tab+exact | keys=⌃ Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Shift-Tab | matches=true true
 history.back | Go back | group=navigation | chords=mod+code:BracketLeft+altgr | keys=⌘ [ | aria=Meta+[ | editor=Mod-[ | matches=true
 history.forward | Go forward | group=navigation | chords=mod+code:BracketRight+altgr | keys=⌘ ] | aria=Meta+] | editor=Mod-] | matches=true
+browser.openPage | Open in browser | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
 session.number | Jump to a sidebar session (1–9) | group=navigation | chords=mod+key:1+exact+altgr mod+key:2+exact+altgr mod+key:3+exact+altgr mod+key:4+exact+altgr mod+key:5+exact+altgr mod+key:6+exact+altgr mod+key:7+exact+altgr mod+key:8+exact+altgr mod+key:9+exact+altgr | keys=⌘ 1 | aria=Meta+1 | editor=Mod-1 Mod-2 Mod-3 Mod-4 Mod-5 Mod-6 Mod-7 Mod-8 Mod-9 | matches=true true true true true true true true true
 session.recent | Switch to recent session | group=navigation | chords=ctrl+code:BracketRight | keys=⌃ ] | aria=Control+] | editor=Ctrl-] | matches=true
 session.recentReverse | Switch to recent session (reverse) | group=navigation | chords=ctrl+code:BracketLeft | keys=⌃ [ | aria=Control+[ | editor=Ctrl-[ | matches=true
@@ -150,6 +151,7 @@ session.previous | search=session.previous,sessions.recent session.previous
 sessions.recent | search=session.next,sessions.recent session.previous,sessions.recent
 history.back | search=history.back
 history.forward | search=history.forward
+browser.openPage | search=browser.openPage
 session.number | search=session.number session.number session.number session.number session.number session.number session.number session.number session.number
 session.recent | search=-
 session.recentReverse | search=-
@@ -214,6 +216,7 @@ session.previous | Previous session | group=navigation | chords=ctrl+shift+key:T
 sessions.recent | Switch recent sessions | group=navigation | chords=ctrl+key:Tab+exact ctrl+shift+key:Tab+exact | keys=⌃ Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Shift-Tab | matches=true true
 history.back | Go back | group=navigation | chords=mod+code:BracketLeft+altgr | keys=⌘ [ | aria=Meta+[ | editor=Mod-[ | matches=true
 history.forward | Go forward | group=navigation | chords=mod+code:BracketRight+altgr | keys=⌘ ] | aria=Meta+] | editor=Mod-] | matches=true
+browser.openPage | Open in browser | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
 session.number | Jump to a sidebar session (1–9) | group=navigation | chords=mod+key:1+exact+altgr mod+key:2+exact+altgr mod+key:3+exact+altgr mod+key:4+exact+altgr mod+key:5+exact+altgr mod+key:6+exact+altgr mod+key:7+exact+altgr mod+key:8+exact+altgr mod+key:9+exact+altgr | keys=⌘ 1 | aria=Meta+1 | editor=Mod-1 Mod-2 Mod-3 Mod-4 Mod-5 Mod-6 Mod-7 Mod-8 Mod-9 | matches=true true true true true true true true true
 session.recent | Switch to recent session | group=navigation | chords=ctrl+code:BracketRight | keys=⌃ ] | aria=Control+] | editor=Ctrl-] | matches=true
 session.recentReverse | Switch to recent session (reverse) | group=navigation | chords=ctrl+code:BracketLeft | keys=⌃ [ | aria=Control+[ | editor=Ctrl-[ | matches=true
@@ -326,6 +329,7 @@ session.previous | search=session.previous,sessions.recent session.previous
 sessions.recent | search=session.next,sessions.recent session.previous,sessions.recent
 history.back | search=history.back
 history.forward | search=history.forward
+browser.openPage | search=browser.openPage
 session.number | search=session.number session.number session.number session.number session.number session.number session.number session.number session.number
 session.recent | search=-
 session.recentReverse | search=-
@@ -390,6 +394,7 @@ session.previous | Previous session | group=navigation | chords=ctrl+shift+key:T
 sessions.recent | Switch recent sessions | group=navigation | chords=ctrl+key:Tab+exact ctrl+shift+key:Tab+exact | keys=⌃ Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Shift-Tab | matches=true true
 history.back | Go back | group=navigation | chords=mod+code:BracketLeft+altgr | keys=⌘ [ | aria=Meta+[ | editor=Mod-[ | matches=true
 history.forward | Go forward | group=navigation | chords=mod+code:BracketRight+altgr | keys=⌘ ] | aria=Meta+] | editor=Mod-] | matches=true
+browser.openPage | Open in browser | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
 session.number | Jump to a sidebar session (1–9) | group=navigation | chords=mod+key:1+exact+altgr mod+key:2+exact+altgr mod+key:3+exact+altgr mod+key:4+exact+altgr mod+key:5+exact+altgr mod+key:6+exact+altgr mod+key:7+exact+altgr mod+key:8+exact+altgr mod+key:9+exact+altgr | keys=⌘ 1 | aria=Meta+1 | editor=Mod-1 Mod-2 Mod-3 Mod-4 Mod-5 Mod-6 Mod-7 Mod-8 Mod-9 | matches=true true true true true true true true true
 session.recent | Switch to recent session | group=navigation | chords=ctrl+code:BracketRight | keys=⌃ ] | aria=Control+] | editor=Ctrl-] | matches=true
 session.recentReverse | Switch to recent session (reverse) | group=navigation | chords=ctrl+code:BracketLeft | keys=⌃ [ | aria=Control+[ | editor=Ctrl-[ | matches=true
@@ -502,6 +507,7 @@ session.previous | search=session.previous,sessions.recent session.previous
 sessions.recent | search=session.next,sessions.recent session.previous,sessions.recent
 history.back | search=history.back
 history.forward | search=history.forward
+browser.openPage | search=browser.openPage
 session.number | search=session.number session.number session.number session.number session.number session.number session.number session.number session.number
 session.recent | search=-
 session.recentReverse | search=-
@@ -566,6 +572,7 @@ session.previous | Previous session | group=navigation | chords=ctrl+shift+key:T
 sessions.recent | Switch recent sessions | group=navigation | chords=ctrl+key:Tab+exact ctrl+shift+key:Tab+exact | keys=⌃ Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Shift-Tab | matches=true true
 history.back | Go back | group=navigation | chords=mod+code:BracketLeft+altgr | keys=⌘ [ | aria=Meta+[ | editor=Mod-[ | matches=true
 history.forward | Go forward | group=navigation | chords=mod+code:BracketRight+altgr | keys=⌘ ] | aria=Meta+] | editor=Mod-] | matches=true
+browser.openPage | Open in browser | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
 session.number | Jump to a sidebar session (1–9) | group=navigation | chords=mod+key:1+exact+altgr mod+key:2+exact+altgr mod+key:3+exact+altgr mod+key:4+exact+altgr mod+key:5+exact+altgr mod+key:6+exact+altgr mod+key:7+exact+altgr mod+key:8+exact+altgr mod+key:9+exact+altgr | keys=⌘ 1 | aria=Meta+1 | editor=Mod-1 Mod-2 Mod-3 Mod-4 Mod-5 Mod-6 Mod-7 Mod-8 Mod-9 | matches=true true true true true true true true true
 session.recent | Switch to recent session | group=navigation | chords=ctrl+code:BracketRight | keys=⌃ ] | aria=Control+] | editor=Ctrl-] | matches=true
 session.recentReverse | Switch to recent session (reverse) | group=navigation | chords=ctrl+code:BracketLeft | keys=⌃ [ | aria=Control+[ | editor=Ctrl-[ | matches=true
@@ -678,6 +685,7 @@ session.previous | search=session.previous,sessions.recent session.previous
 sessions.recent | search=session.next,sessions.recent session.previous,sessions.recent
 history.back | search=history.back
 history.forward | search=history.forward
+browser.openPage | search=browser.openPage
 session.number | search=session.number session.number session.number session.number session.number session.number session.number session.number session.number
 session.recent | search=-
 session.recentReverse | search=-
@@ -742,6 +750,7 @@ session.previous | Previous session | group=navigation | chords=ctrl+alt+shift+k
 sessions.recent | Switch recent sessions | group=navigation | chords=ctrl+key:Tab+exact ctrl+shift+key:Tab+exact | keys=⌃ Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Shift-Tab | matches=true true
 history.back | Go back | group=navigation | chords=mod+code:BracketLeft+altgr | keys=⌘ [ | aria=Meta+[ | editor=Mod-[ | matches=true
 history.forward | Go forward | group=navigation | chords=mod+code:BracketRight+altgr | keys=⌘ ] | aria=Meta+] | editor=Mod-] | matches=true
+browser.openPage | Open in browser | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
 session.number | Jump to a sidebar session (1–9) | group=navigation | chords=mod+alt+code:Digit1 mod+alt+code:Digit2 mod+alt+code:Digit3 mod+alt+code:Digit4 mod+alt+code:Digit5 mod+alt+code:Digit6 mod+alt+code:Digit7 mod+alt+code:Digit8 mod+alt+code:Digit9 | keys=⌘ ⌥ 1 | aria=Meta+Alt+1 | editor=Mod-Alt-1 Mod-Alt-2 Mod-Alt-3 Mod-Alt-4 Mod-Alt-5 Mod-Alt-6 Mod-Alt-7 Mod-Alt-8 Mod-Alt-9 | matches=true true true true true true true true true
 session.recent | Switch to recent session | group=navigation | chords=ctrl+code:BracketRight | keys=⌃ ] | aria=Control+] | editor=Ctrl-] | matches=true
 session.recentReverse | Switch to recent session (reverse) | group=navigation | chords=ctrl+code:BracketLeft | keys=⌃ [ | aria=Control+[ | editor=Ctrl-[ | matches=true
@@ -854,6 +863,7 @@ session.previous | search=session.previous session.previous,sessions.recent
 sessions.recent | search=session.next,sessions.recent session.previous,sessions.recent
 history.back | search=history.back
 history.forward | search=history.forward
+browser.openPage | search=browser.openPage
 session.number | search=session.number session.number session.number session.number session.number session.number session.number session.number session.number
 session.recent | search=-
 session.recentReverse | search=-
@@ -918,6 +928,7 @@ session.previous | Previous session | group=navigation | chords=ctrl+alt+shift+k
 sessions.recent | Switch recent sessions | group=navigation | chords=ctrl+key:Tab+exact ctrl+shift+key:Tab+exact | keys=⌃ Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Shift-Tab | matches=true true
 history.back | Go back | group=navigation | chords=mod+code:BracketLeft+altgr | keys=⌘ [ | aria=Meta+[ | editor=Mod-[ | matches=true
 history.forward | Go forward | group=navigation | chords=mod+code:BracketRight+altgr | keys=⌘ ] | aria=Meta+] | editor=Mod-] | matches=true
+browser.openPage | Open in browser | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
 session.number | Jump to a sidebar session (1–9) | group=navigation | chords=mod+alt+code:Digit1 mod+alt+code:Digit2 mod+alt+code:Digit3 mod+alt+code:Digit4 mod+alt+code:Digit5 mod+alt+code:Digit6 mod+alt+code:Digit7 mod+alt+code:Digit8 mod+alt+code:Digit9 | keys=⌘ ⌥ 1 | aria=Meta+Alt+1 | editor=Mod-Alt-1 Mod-Alt-2 Mod-Alt-3 Mod-Alt-4 Mod-Alt-5 Mod-Alt-6 Mod-Alt-7 Mod-Alt-8 Mod-Alt-9 | matches=true true true true true true true true true
 session.recent | Switch to recent session | group=navigation | chords=ctrl+code:BracketRight | keys=⌃ ] | aria=Control+] | editor=Ctrl-] | matches=true
 session.recentReverse | Switch to recent session (reverse) | group=navigation | chords=ctrl+code:BracketLeft | keys=⌃ [ | aria=Control+[ | editor=Ctrl-[ | matches=true
@@ -1030,6 +1041,7 @@ session.previous | search=session.previous session.previous,sessions.recent
 sessions.recent | search=session.next,sessions.recent session.previous,sessions.recent
 history.back | search=history.back
 history.forward | search=history.forward
+browser.openPage | search=browser.openPage
 session.number | search=session.number session.number session.number session.number session.number session.number session.number session.number session.number
 session.recent | search=-
 session.recentReverse | search=-
@@ -1094,6 +1106,7 @@ session.previous | Previous session | group=navigation | chords=ctrl+alt+shift+k
 sessions.recent | Switch recent sessions | group=navigation | chords=ctrl+key:Tab+exact ctrl+shift+key:Tab+exact | keys=⌃ Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Shift-Tab | matches=true true
 history.back | Go back | group=navigation | chords=mod+code:BracketLeft+altgr | keys=⌘ [ | aria=Meta+[ | editor=Mod-[ | matches=true
 history.forward | Go forward | group=navigation | chords=mod+code:BracketRight+altgr | keys=⌘ ] | aria=Meta+] | editor=Mod-] | matches=true
+browser.openPage | Open in browser | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
 session.number | Jump to a sidebar session (1–9) | group=navigation | chords=mod+alt+code:Digit1 mod+alt+code:Digit2 mod+alt+code:Digit3 mod+alt+code:Digit4 mod+alt+code:Digit5 mod+alt+code:Digit6 mod+alt+code:Digit7 mod+alt+code:Digit8 mod+alt+code:Digit9 | keys=⌘ ⌥ 1 | aria=Meta+Alt+1 | editor=Mod-Alt-1 Mod-Alt-2 Mod-Alt-3 Mod-Alt-4 Mod-Alt-5 Mod-Alt-6 Mod-Alt-7 Mod-Alt-8 Mod-Alt-9 | matches=true true true true true true true true true
 session.recent | Switch to recent session | group=navigation | chords=ctrl+code:BracketRight | keys=⌃ ] | aria=Control+] | editor=Ctrl-] | matches=true
 session.recentReverse | Switch to recent session (reverse) | group=navigation | chords=ctrl+code:BracketLeft | keys=⌃ [ | aria=Control+[ | editor=Ctrl-[ | matches=true
@@ -1206,6 +1219,7 @@ session.previous | search=session.previous session.previous,sessions.recent
 sessions.recent | search=session.next,sessions.recent session.previous,sessions.recent
 history.back | search=history.back
 history.forward | search=history.forward
+browser.openPage | search=browser.openPage
 session.number | search=session.number session.number session.number session.number session.number session.number session.number session.number session.number
 session.recent | search=-
 session.recentReverse | search=-
@@ -1270,6 +1284,7 @@ session.previous | Previous session | group=navigation | chords=ctrl+alt+shift+k
 sessions.recent | Switch recent sessions | group=navigation | chords=ctrl+key:Tab+exact ctrl+shift+key:Tab+exact | keys=⌃ Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Shift-Tab | matches=true true
 history.back | Go back | group=navigation | chords=mod+code:BracketLeft+altgr | keys=⌘ [ | aria=Meta+[ | editor=Mod-[ | matches=true
 history.forward | Go forward | group=navigation | chords=mod+code:BracketRight+altgr | keys=⌘ ] | aria=Meta+] | editor=Mod-] | matches=true
+browser.openPage | Open in browser | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
 session.number | Jump to a sidebar session (1–9) | group=navigation | chords=mod+alt+code:Digit1 mod+alt+code:Digit2 mod+alt+code:Digit3 mod+alt+code:Digit4 mod+alt+code:Digit5 mod+alt+code:Digit6 mod+alt+code:Digit7 mod+alt+code:Digit8 mod+alt+code:Digit9 | keys=⌘ ⌥ 1 | aria=Meta+Alt+1 | editor=Mod-Alt-1 Mod-Alt-2 Mod-Alt-3 Mod-Alt-4 Mod-Alt-5 Mod-Alt-6 Mod-Alt-7 Mod-Alt-8 Mod-Alt-9 | matches=true true true true true true true true true
 session.recent | Switch to recent session | group=navigation | chords=ctrl+code:BracketRight | keys=⌃ ] | aria=Control+] | editor=Ctrl-] | matches=true
 session.recentReverse | Switch to recent session (reverse) | group=navigation | chords=ctrl+code:BracketLeft | keys=⌃ [ | aria=Control+[ | editor=Ctrl-[ | matches=true
@@ -1382,6 +1397,7 @@ session.previous | search=session.previous session.previous,sessions.recent
 sessions.recent | search=session.next,sessions.recent session.previous,sessions.recent
 history.back | search=history.back
 history.forward | search=history.forward
+browser.openPage | search=browser.openPage
 session.number | search=session.number session.number session.number session.number session.number session.number session.number session.number session.number
 session.recent | search=-
 session.recentReverse | search=-
@@ -1446,6 +1462,7 @@ session.previous | Previous session | group=navigation | chords=ctrl+shift+key:T
 sessions.recent | Switch recent sessions | group=navigation | chords=ctrl+key:Tab+exact ctrl+shift+key:Tab+exact | keys=Ctrl Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Shift-Tab | matches=true true
 history.back | Go back | group=navigation | chords=mod+code:BracketLeft+altgr | keys=Ctrl [ | aria=Control+[ | editor=Mod-[ | matches=true
 history.forward | Go forward | group=navigation | chords=mod+code:BracketRight+altgr | keys=Ctrl ] | aria=Control+] | editor=Mod-] | matches=true
+browser.openPage | Open in browser | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
 session.number | Jump to a sidebar session (1–9) | group=navigation | chords=mod+key:1+exact+altgr mod+key:2+exact+altgr mod+key:3+exact+altgr mod+key:4+exact+altgr mod+key:5+exact+altgr mod+key:6+exact+altgr mod+key:7+exact+altgr mod+key:8+exact+altgr mod+key:9+exact+altgr | keys=Ctrl 1 | aria=Control+1 | editor=Mod-1 Mod-2 Mod-3 Mod-4 Mod-5 Mod-6 Mod-7 Mod-8 Mod-9 | matches=true true true true true true true true true
 session.recent | Switch to recent session | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
 session.recentReverse | Switch to recent session (reverse) | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
@@ -1558,6 +1575,7 @@ session.previous | search=session.previous,sessions.recent session.previous
 sessions.recent | search=session.next,sessions.recent session.previous,sessions.recent
 history.back | search=history.back
 history.forward | search=history.forward
+browser.openPage | search=browser.openPage
 session.number | search=session.number session.number session.number session.number session.number session.number session.number session.number session.number
 session.recent | search=-
 session.recentReverse | search=-
@@ -1622,6 +1640,7 @@ session.previous | Previous session | group=navigation | chords=ctrl+shift+key:T
 sessions.recent | Switch recent sessions | group=navigation | chords=ctrl+key:Tab+exact ctrl+shift+key:Tab+exact | keys=Ctrl Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Shift-Tab | matches=true true
 history.back | Go back | group=navigation | chords=mod+code:BracketLeft+altgr | keys=Ctrl [ | aria=Control+[ | editor=Mod-[ | matches=true
 history.forward | Go forward | group=navigation | chords=mod+code:BracketRight+altgr | keys=Ctrl ] | aria=Control+] | editor=Mod-] | matches=true
+browser.openPage | Open in browser | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
 session.number | Jump to a sidebar session (1–9) | group=navigation | chords=mod+key:1+exact+altgr mod+key:2+exact+altgr mod+key:3+exact+altgr mod+key:4+exact+altgr mod+key:5+exact+altgr mod+key:6+exact+altgr mod+key:7+exact+altgr mod+key:8+exact+altgr mod+key:9+exact+altgr | keys=Ctrl 1 | aria=Control+1 | editor=Mod-1 Mod-2 Mod-3 Mod-4 Mod-5 Mod-6 Mod-7 Mod-8 Mod-9 | matches=true true true true true true true true true
 session.recent | Switch to recent session | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
 session.recentReverse | Switch to recent session (reverse) | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
@@ -1734,6 +1753,7 @@ session.previous | search=session.previous,sessions.recent session.previous
 sessions.recent | search=session.next,sessions.recent session.previous,sessions.recent
 history.back | search=history.back
 history.forward | search=history.forward
+browser.openPage | search=browser.openPage
 session.number | search=session.number session.number session.number session.number session.number session.number session.number session.number session.number
 session.recent | search=-
 session.recentReverse | search=-
@@ -1798,6 +1818,7 @@ session.previous | Previous session | group=navigation | chords=ctrl+shift+key:T
 sessions.recent | Switch recent sessions | group=navigation | chords=ctrl+key:Tab+exact ctrl+shift+key:Tab+exact | keys=Ctrl Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Shift-Tab | matches=true true
 history.back | Go back | group=navigation | chords=mod+code:BracketLeft+altgr | keys=Ctrl [ | aria=Control+[ | editor=Mod-[ | matches=true
 history.forward | Go forward | group=navigation | chords=mod+code:BracketRight+altgr | keys=Ctrl ] | aria=Control+] | editor=Mod-] | matches=true
+browser.openPage | Open in browser | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
 session.number | Jump to a sidebar session (1–9) | group=navigation | chords=mod+key:1+exact+altgr mod+key:2+exact+altgr mod+key:3+exact+altgr mod+key:4+exact+altgr mod+key:5+exact+altgr mod+key:6+exact+altgr mod+key:7+exact+altgr mod+key:8+exact+altgr mod+key:9+exact+altgr | keys=Ctrl 1 | aria=Control+1 | editor=Mod-1 Mod-2 Mod-3 Mod-4 Mod-5 Mod-6 Mod-7 Mod-8 Mod-9 | matches=true true true true true true true true true
 session.recent | Switch to recent session | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
 session.recentReverse | Switch to recent session (reverse) | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
@@ -1910,6 +1931,7 @@ session.previous | search=session.previous,sessions.recent session.previous
 sessions.recent | search=session.next,sessions.recent session.previous,sessions.recent
 history.back | search=history.back
 history.forward | search=history.forward
+browser.openPage | search=browser.openPage
 session.number | search=session.number session.number session.number session.number session.number session.number session.number session.number session.number
 session.recent | search=-
 session.recentReverse | search=-
@@ -1974,6 +1996,7 @@ session.previous | Previous session | group=navigation | chords=ctrl+shift+key:T
 sessions.recent | Switch recent sessions | group=navigation | chords=ctrl+key:Tab+exact ctrl+shift+key:Tab+exact | keys=Ctrl Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Shift-Tab | matches=true true
 history.back | Go back | group=navigation | chords=mod+code:BracketLeft+altgr | keys=Ctrl [ | aria=Control+[ | editor=Mod-[ | matches=true
 history.forward | Go forward | group=navigation | chords=mod+code:BracketRight+altgr | keys=Ctrl ] | aria=Control+] | editor=Mod-] | matches=true
+browser.openPage | Open in browser | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
 session.number | Jump to a sidebar session (1–9) | group=navigation | chords=mod+key:1+exact+altgr mod+key:2+exact+altgr mod+key:3+exact+altgr mod+key:4+exact+altgr mod+key:5+exact+altgr mod+key:6+exact+altgr mod+key:7+exact+altgr mod+key:8+exact+altgr mod+key:9+exact+altgr | keys=Ctrl 1 | aria=Control+1 | editor=Mod-1 Mod-2 Mod-3 Mod-4 Mod-5 Mod-6 Mod-7 Mod-8 Mod-9 | matches=true true true true true true true true true
 session.recent | Switch to recent session | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
 session.recentReverse | Switch to recent session (reverse) | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
@@ -2086,6 +2109,7 @@ session.previous | search=session.previous,sessions.recent session.previous
 sessions.recent | search=session.next,sessions.recent session.previous,sessions.recent
 history.back | search=history.back
 history.forward | search=history.forward
+browser.openPage | search=browser.openPage
 session.number | search=session.number session.number session.number session.number session.number session.number session.number session.number session.number
 session.recent | search=-
 session.recentReverse | search=-
@@ -2150,6 +2174,7 @@ session.previous | Previous session | group=navigation | chords=ctrl+alt+shift+k
 sessions.recent | Switch recent sessions | group=navigation | chords=ctrl+key:Tab+exact ctrl+shift+key:Tab+exact | keys=Ctrl Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Shift-Tab | matches=true true
 history.back | Go back | group=navigation | chords=mod+code:BracketLeft+altgr | keys=Ctrl [ | aria=Control+[ | editor=Mod-[ | matches=true
 history.forward | Go forward | group=navigation | chords=mod+code:BracketRight+altgr | keys=Ctrl ] | aria=Control+] | editor=Mod-] | matches=true
+browser.openPage | Open in browser | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
 session.number | Jump to a sidebar session (1–9) | group=navigation | chords=mod+alt+code:Digit1 mod+alt+code:Digit2 mod+alt+code:Digit3 mod+alt+code:Digit4 mod+alt+code:Digit5 mod+alt+code:Digit6 mod+alt+code:Digit7 mod+alt+code:Digit8 mod+alt+code:Digit9 | keys=Ctrl Alt 1 | aria=Control+Alt+1 | editor=Mod-Alt-1 Mod-Alt-2 Mod-Alt-3 Mod-Alt-4 Mod-Alt-5 Mod-Alt-6 Mod-Alt-7 Mod-Alt-8 Mod-Alt-9 | matches=true true true true true true true true true
 session.recent | Switch to recent session | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
 session.recentReverse | Switch to recent session (reverse) | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
@@ -2262,6 +2287,7 @@ session.previous | search=session.previous session.previous,sessions.recent
 sessions.recent | search=session.next,sessions.recent session.previous,sessions.recent
 history.back | search=history.back
 history.forward | search=history.forward
+browser.openPage | search=browser.openPage
 session.number | search=session.number session.number session.number session.number session.number session.number session.number session.number session.number
 session.recent | search=-
 session.recentReverse | search=-
@@ -2326,6 +2352,7 @@ session.previous | Previous session | group=navigation | chords=ctrl+alt+shift+k
 sessions.recent | Switch recent sessions | group=navigation | chords=ctrl+key:Tab+exact ctrl+shift+key:Tab+exact | keys=Ctrl Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Shift-Tab | matches=true true
 history.back | Go back | group=navigation | chords=mod+code:BracketLeft+altgr | keys=Ctrl [ | aria=Control+[ | editor=Mod-[ | matches=true
 history.forward | Go forward | group=navigation | chords=mod+code:BracketRight+altgr | keys=Ctrl ] | aria=Control+] | editor=Mod-] | matches=true
+browser.openPage | Open in browser | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
 session.number | Jump to a sidebar session (1–9) | group=navigation | chords=mod+alt+code:Digit1 mod+alt+code:Digit2 mod+alt+code:Digit3 mod+alt+code:Digit4 mod+alt+code:Digit5 mod+alt+code:Digit6 mod+alt+code:Digit7 mod+alt+code:Digit8 mod+alt+code:Digit9 | keys=Ctrl Alt 1 | aria=Control+Alt+1 | editor=Mod-Alt-1 Mod-Alt-2 Mod-Alt-3 Mod-Alt-4 Mod-Alt-5 Mod-Alt-6 Mod-Alt-7 Mod-Alt-8 Mod-Alt-9 | matches=true true true true true true true true true
 session.recent | Switch to recent session | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
 session.recentReverse | Switch to recent session (reverse) | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
@@ -2438,6 +2465,7 @@ session.previous | search=session.previous session.previous,sessions.recent
 sessions.recent | search=session.next,sessions.recent session.previous,sessions.recent
 history.back | search=history.back
 history.forward | search=history.forward
+browser.openPage | search=browser.openPage
 session.number | search=session.number session.number session.number session.number session.number session.number session.number session.number session.number
 session.recent | search=-
 session.recentReverse | search=-
@@ -2502,6 +2530,7 @@ session.previous | Previous session | group=navigation | chords=ctrl+alt+shift+k
 sessions.recent | Switch recent sessions | group=navigation | chords=ctrl+key:Tab+exact ctrl+shift+key:Tab+exact | keys=Ctrl Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Shift-Tab | matches=true true
 history.back | Go back | group=navigation | chords=mod+code:BracketLeft+altgr | keys=Ctrl [ | aria=Control+[ | editor=Mod-[ | matches=true
 history.forward | Go forward | group=navigation | chords=mod+code:BracketRight+altgr | keys=Ctrl ] | aria=Control+] | editor=Mod-] | matches=true
+browser.openPage | Open in browser | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
 session.number | Jump to a sidebar session (1–9) | group=navigation | chords=mod+alt+code:Digit1 mod+alt+code:Digit2 mod+alt+code:Digit3 mod+alt+code:Digit4 mod+alt+code:Digit5 mod+alt+code:Digit6 mod+alt+code:Digit7 mod+alt+code:Digit8 mod+alt+code:Digit9 | keys=Ctrl Alt 1 | aria=Control+Alt+1 | editor=Mod-Alt-1 Mod-Alt-2 Mod-Alt-3 Mod-Alt-4 Mod-Alt-5 Mod-Alt-6 Mod-Alt-7 Mod-Alt-8 Mod-Alt-9 | matches=true true true true true true true true true
 session.recent | Switch to recent session | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
 session.recentReverse | Switch to recent session (reverse) | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
@@ -2614,6 +2643,7 @@ session.previous | search=session.previous session.previous,sessions.recent
 sessions.recent | search=session.next,sessions.recent session.previous,sessions.recent
 history.back | search=history.back
 history.forward | search=history.forward
+browser.openPage | search=browser.openPage
 session.number | search=session.number session.number session.number session.number session.number session.number session.number session.number session.number
 session.recent | search=-
 session.recentReverse | search=-
@@ -2678,6 +2708,7 @@ session.previous | Previous session | group=navigation | chords=ctrl+alt+shift+k
 sessions.recent | Switch recent sessions | group=navigation | chords=ctrl+key:Tab+exact ctrl+shift+key:Tab+exact | keys=Ctrl Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Shift-Tab | matches=true true
 history.back | Go back | group=navigation | chords=mod+code:BracketLeft+altgr | keys=Ctrl [ | aria=Control+[ | editor=Mod-[ | matches=true
 history.forward | Go forward | group=navigation | chords=mod+code:BracketRight+altgr | keys=Ctrl ] | aria=Control+] | editor=Mod-] | matches=true
+browser.openPage | Open in browser | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
 session.number | Jump to a sidebar session (1–9) | group=navigation | chords=mod+alt+code:Digit1 mod+alt+code:Digit2 mod+alt+code:Digit3 mod+alt+code:Digit4 mod+alt+code:Digit5 mod+alt+code:Digit6 mod+alt+code:Digit7 mod+alt+code:Digit8 mod+alt+code:Digit9 | keys=Ctrl Alt 1 | aria=Control+Alt+1 | editor=Mod-Alt-1 Mod-Alt-2 Mod-Alt-3 Mod-Alt-4 Mod-Alt-5 Mod-Alt-6 Mod-Alt-7 Mod-Alt-8 Mod-Alt-9 | matches=true true true true true true true true true
 session.recent | Switch to recent session | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
 session.recentReverse | Switch to recent session (reverse) | group=navigation | chords=- | keys=- | aria=- | editor=- | matches=-
@@ -2790,6 +2821,7 @@ session.previous | search=session.previous session.previous,sessions.recent
 sessions.recent | search=session.next,sessions.recent session.previous,sessions.recent
 history.back | search=history.back
 history.forward | search=history.forward
+browser.openPage | search=browser.openPage
 session.number | search=session.number session.number session.number session.number session.number session.number session.number session.number session.number
 session.recent | search=-
 session.recentReverse | search=-

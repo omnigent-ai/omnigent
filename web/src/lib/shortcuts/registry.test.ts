@@ -70,6 +70,7 @@ describe("shortcut registry", () => {
       "sessions.recent",
       "history.back",
       "history.forward",
+      "browser.openPage",
       "session.number",
       "view.mode",
       "sidebar.left",
