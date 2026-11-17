@@ -39,24 +39,34 @@ export function contextUsedPercent(
  * @param turnActive - Whether a turn is running. An open breakdown refreshes
  *   when a turn starts and when it ends, since history can change while the
  *   measured total stays the same. It also refreshes on a new total or window.
+ * @param openNonce - Opens the breakdown each time it changes to a new non-zero
+ *   value, e.g. from the `/context` command.
  */
 export function ComposerContextRing({
   contextWindow,
   tokensUsed,
   sessionId = null,
   turnActive = false,
+  openNonce = 0,
   className,
 }: {
   contextWindow: number | null;
   tokensUsed: number | null;
   sessionId?: string | null;
   turnActive?: boolean;
+  openNonce?: number;
   className?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [tooltipOpen, setTooltipOpen] = useState(false);
   // The breakdown is session-local: a conversation switch starts closed.
   useEffect(() => setOpen(false), [sessionId]);
+  const appliedOpenNonce = useRef(openNonce);
+  useEffect(() => {
+    if (!openNonce || openNonce === appliedOpenNonce.current) return;
+    appliedOpenNonce.current = openNonce;
+    if (sessionId != null) setOpen(true);
+  }, [openNonce, sessionId]);
 
   const usedPct = contextUsedPercent(contextWindow, tokensUsed);
   if (contextWindow == null || tokensUsed == null || usedPct === null) return null;
