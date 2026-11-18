@@ -407,7 +407,7 @@ class ToolManager:
                     "Unknown built-in tool %r — skipping. "
                     "Available: web_search, web_read, web_fetch, "
                     "search_conversations, export_agent. "
-                    "Note: list_comments and update_comment are "
+                    "Note: list_comments, update_comment and reply_to_comment are "
                     "framework-owned and auto-registered, and "
                     "sys_files_upload, sys_files_list and "
                     "sys_files_download come from tool_groups.files: true; "
