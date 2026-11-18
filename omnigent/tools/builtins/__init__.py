@@ -63,6 +63,7 @@ from omnigent.tools.builtins.nimble_research import NimbleResearchTool
 from omnigent.tools.builtins.read_skill_file import (
     ReadSkillFileTool,
 )
+from omnigent.tools.builtins.reply_to_comment import ReplyToCommentTool
 from omnigent.tools.builtins.scheduled_tasks import (
     SysReminderSetTool,
     SysScheduledTaskCreateTool,
@@ -110,6 +111,7 @@ __all__ = [
     "NimbleExtractTool",
     "NimbleResearchTool",
     "ReadSkillFileTool",
+    "ReplyToCommentTool",
     "SysAdviseModelsTool",
     "SysAgentDownloadTool",
     "SysAgentGetTool",
@@ -271,6 +273,7 @@ _BUILTIN_REGISTRY: dict[str, _BuiltinFactory | None] = {
     "web_fetch": None,
     "list_comments": None,
     "update_comment": None,
+    "reply_to_comment": None,
     # Session file tools: registered by ``ToolManager._register_file_tools``
     # only when the spec sets ``tool_groups.files: true``.
     "sys_files_upload": None,
