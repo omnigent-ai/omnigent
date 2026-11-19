@@ -97,4 +97,16 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason:
       "Session import panel's skipped-sessions disclosure; not in the upstream Settings catalog.",
   },
+  "src/pages/SettingsPage.tsx › TerminalExtraKeysControl › SelectContent": {
+    count: 1,
+    reason: "added after the Settings catalog; no section entry yet",
+  },
+  "src/pages/SettingsPage.tsx › TerminalExtraKeysControl › SelectItem": {
+    count: 1,
+    reason: "added after the Settings catalog; no section entry yet",
+  },
+  "src/pages/SettingsPage.tsx › TerminalExtraKeysControl › SelectTrigger": {
+    count: 1,
+    reason: "added after the Settings catalog; no section entry yet",
+  },
 };
