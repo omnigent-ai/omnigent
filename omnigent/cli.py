@@ -1650,11 +1650,11 @@ def _create_memory_store(
             api_url: https://api.hindsight.vectorize.io   # optional
             api_key: env:HINDSIGHT_API_KEY
 
-    :param backend: ``"sqlalchemy"``, ``"hindsight"`` or ``None`` for the config file's choice.
+    :param backend: ``"sqlalchemy"``, ``"hindsight"``, ``"databricks"`` or ``None``.
     :param db_uri: The server database, used by the SQLAlchemy backend.
     :param memory_config: The config file's ``memory`` block, or ``None``.
     :returns: A :class:`omnigent.stores.memory_store.MemoryStore`.
-    :raises click.ClickException: On an unknown backend or an incomplete Hindsight config.
+    :raises click.ClickException: On an unknown backend or incomplete backend configuration.
     """
     from omnigent.errors import OmnigentError
     from omnigent.stores.memory_store import create_memory_store
@@ -4805,10 +4805,11 @@ def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
 )
 @click.option(
     "--memory-backend",
-    type=click.Choice(["sqlalchemy", "hindsight"]),
+    type=click.Choice(["sqlalchemy", "hindsight", "databricks"]),
     default=None,
     help="Long-term memory backend.  sqlalchemy stores memory in --database-uri; "
-    "hindsight needs `omnigent[hindsight]` and a `memory.hindsight` config block.  "
+    "hindsight needs `omnigent[hindsight]` and a `memory.hindsight` config block; "
+    "databricks needs `omnigent[databricks]` and a `memory.databricks` config block.  "
     "[default: sqlalchemy]",
 )
 @click.option(
