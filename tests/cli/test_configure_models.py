@@ -872,7 +872,9 @@ def _write_databricks_provider(config_home) -> None:
         yaml.safe_dump({"providers": {"databricks": {"kind": "databricks", "profile": "myws"}}}, f)
 
 
-def test_remove_databricks_cleans_ucode_wiring_without_asking(isolated_config) -> None:
+def test_remove_databricks_cleans_gateway_wiring_without_asking(
+    harness_input, isolated_config
+) -> None:
     """Remove on a databricks provider strips ucode's wiring as part of removal.
 
     A databricks provider was wired by `ucode configure`, which (for codex
@@ -904,9 +906,9 @@ def test_remove_databricks_cleans_ucode_wiring_without_asking(isolated_config) -
     (codex_dir / "ucode.config.toml").write_text(
         'model_provider = "ucode-databricks"\n', encoding="utf-8"
     )
-    # L1 1=Claude → L2 1=select databricks → L3 2=Remove (acts immediately)
+    # L1 Claude → L2 1=select databricks → L3 2=Remove (acts immediately)
     # → L2 q → L1 q.
-    stdin = "\n".join(["1", "1", "2", "q", "q"]) + "\n"
+    stdin = harness_input("Claude", "1", "2", "q", "q")
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
     cfg = _config_yaml(isolated_config)
@@ -950,7 +952,9 @@ def test_remove_databricks_gemini_preserves_other_harness_wiring(
     assert wiring.read_text() == 'model_provider = "ucode-databricks"\n'
 
 
-def test_remove_databricks_without_ucode_wiring_still_removes(isolated_config) -> None:
+def test_remove_databricks_without_gateway_wiring_still_removes(
+    harness_input, isolated_config
+) -> None:
     """Remove works when no ucode wiring exists on the machine.
 
     The cleanup steps must all no-op gracefully (missing ~/.codex,
@@ -958,8 +962,8 @@ def test_remove_databricks_without_ucode_wiring_still_removes(isolated_config) -
     entry removal.
     """
     _write_databricks_provider(isolated_config)
-    # L1 1=Claude → L2 1=select databricks → L3 2=Remove → L2 q → L1 q.
-    stdin = "\n".join(["1", "1", "2", "q", "q"]) + "\n"
+    # L1 Claude → L2 1=select databricks → L3 2=Remove → L2 q → L1 q.
+    stdin = harness_input("Claude", "1", "2", "q", "q")
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
     cfg = _config_yaml(isolated_config)
@@ -1449,25 +1453,28 @@ def _databricks_add_menu_index() -> int:
     return next(i for i, o in enumerate(opts) if o.kind == DATABRICKS_KIND) + 1
 
 
+@pytest.mark.parametrize(
+    ("harness", "family", "workspace_input", "configured_agent"),
+    [
+        ("Claude", ANTHROPIC_FAMILY, "workspace.example/", "claude"),
+        ("OMP", "omp", "workspace.example/browse", None),
+    ],
+)
 def test_configure_harnesses_add_databricks_normalizes_url_and_persists(
-    databricks_sdk_present, harness_input, isolated_config, monkeypatch
+    databricks_sdk_present,
+    harness_input,
+    isolated_config,
+    monkeypatch,
+    harness,
+    family,
+    workspace_input,
+    configured_agent,
 ) -> None:
-    """The Databricks add branch normalizes the workspace URL, logs in + runs
-    ucode against that same URL, and persists a default ``databricks`` provider.
+    """Normalize and sign into the workspace; only configure tools that need it."""
+    from omnigent.onboarding.provider_config import default_provider_for_harness
 
-    Drives the real ``_configure_harness_add`` databricks branch through the CLI
-    (numbered fallback), stubbing only the two boundary helpers that shell out
-    (``login_databricks_workspace`` → returns a profile; ``configure_ucode_for_workspace``)
-    and ``ucode_workspace_exists`` (→ True). Asserts the user-entered
-    ``"example.cloud.databricks.com/"`` (no scheme, trailing slash) is normalized to
-    ``"https://example.cloud.databricks.com"`` for BOTH the login and the ucode call,
-    and that ``providers.databricks`` is written as the default. Added under the
-    Claude harness, so ucode is scoped to ``--agents claude`` (NOT codex/pi) and
-    the provider defaults only the Claude (anthropic) family. A regression in URL
-    handling, the per-harness scoping, or persistence surfaces here.
-    """
     login_calls: list[str] = []
-    ucode_calls: list[tuple[str, list[str] | None]] = []
+    configure_calls: list[tuple[str, list[str] | None]] = []
     exists_calls: list[str] = []
 
     def _fake_login(url: str, *, console: object | None = None) -> str:
@@ -1475,7 +1482,7 @@ def test_configure_harnesses_add_databricks_normalizes_url_and_persists(
         return "my-ws"
 
     def _fake_configure_ucode(url: str, *, agents: list[str] | None = None) -> None:
-        ucode_calls.append((url, agents))
+        configure_calls.append((url, agents))
 
     def _fake_exists(url: str) -> bool:
         exists_calls.append(url)
@@ -1489,37 +1496,36 @@ def test_configure_harnesses_add_databricks_normalizes_url_and_persists(
     )
     monkeypatch.setattr("omnigent.onboarding.ucode_setup.ucode_workspace_exists", _fake_exists)
 
-    db = _databricks_add_menu_index()
-    # L1 Claude → L2 1=+Add → add menu <db>=Databricks → workspace URL (no
-    # scheme + trailing slash, to exercise normalization) → L2 q=back → L1 q=exit.
-    stdin = "\n".join(["1", "1", str(db), "example.cloud.databricks.com/", "q", "q"]) + "\n"
+    db = next(
+        i
+        for i, option in enumerate(add_menu_options_for_family(family), start=1)
+        if option.kind == "databricks"
+    )
+    stdin = harness_input(harness, "1", str(db), workspace_input, "q", "q")
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
 
-    normalized = "https://example.cloud.databricks.com"
-    # Login + ucode each ran exactly once, against the normalized URL — if the
-    # branch dropped the scheme-prefixing or trailing-slash strip, these fail.
+    normalized = "https://workspace.example"
     assert login_calls == [normalized]
-    assert exists_calls == [normalized]
-    # ucode is scoped to the drilled-in harness only: added under Claude →
-    # `--agents claude`, NOT the legacy claude,codex,pi. A regression to the
-    # hardcoded agent set (configuring/installing harnesses the user didn't
-    # pick) changes this and fails here.
-    assert ucode_calls == [(normalized, ["claude"])]
+    if configured_agent is None:
+        assert not exists_calls
+        assert not configure_calls
+    else:
+        assert exists_calls == [normalized]
+        assert configure_calls == [(normalized, [configured_agent])]
 
     cfg = _config_yaml(isolated_config)
-    # Persisted as a kind=databricks provider keyed on the returned profile, and
-    # made the default for ONLY the Claude (anthropic) family it was added under
-    # — `default: "anthropic"`, not `True` (which would claim both families).
+    # Persist the returned workspace profile and default only the selected harness.
     assert cfg["providers"]["databricks"] == {
         "kind": "databricks",
         "profile": "my-ws",
-        "default": "anthropic",
+        "default": family,
     }
-    assert get_default_provider(cfg, "anthropic").name == "databricks"
-    # Codex was NOT configured in ucode, so it must NOT be defaulted to
-    # Databricks (that would route Codex through a workspace ucode never set up
-    # for it). It stays unset here — add Databricks under Codex to wire it.
+    assert get_default_provider(cfg, family).name == "databricks"
+    if family == "omp":
+        assert default_provider_for_harness(cfg, "omp").name == "databricks"
+        assert default_provider_for_harness(cfg, "pi") is None
+        assert get_default_provider(cfg, ANTHROPIC_FAMILY) is None
     assert get_default_provider(cfg, "openai") is None
 
 
@@ -1547,7 +1553,7 @@ def test_configure_harnesses_add_databricks_fails_loud_when_ucode_records_no_sta
     )
 
     db = _databricks_add_menu_index()
-    stdin = "\n".join(["1", "1", str(db), "https://example.cloud.databricks.com", "q", "q"]) + "\n"
+    stdin = harness_input("Claude", "1", str(db), "https://workspace.example", "q", "q")
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
 
     # The branch raised ClickException → non-zero exit with an explanatory message.
@@ -1571,14 +1577,14 @@ def test_configure_harnesses_add_databricks_under_codex_scopes_to_codex(
     from omnigent.onboarding.configure_models import add_menu_options_for_family
     from omnigent.onboarding.provider_config import DATABRICKS_KIND, OPENAI_FAMILY
 
-    ucode_calls: list[tuple[str, list[str] | None]] = []
+    configure_calls: list[tuple[str, list[str] | None]] = []
     monkeypatch.setattr(
         "omnigent.onboarding.setup.login_databricks_workspace",
         lambda url, *, console=None: "my-ws",
     )
     monkeypatch.setattr(
         "omnigent.onboarding.ucode_setup.configure_ucode_for_workspace",
-        lambda url, *, agents=None: ucode_calls.append((url, agents)),
+        lambda url, *, agents=None: configure_calls.append((url, agents)),
     )
     monkeypatch.setattr("omnigent.onboarding.ucode_setup.ucode_workspace_exists", lambda url: True)
 
@@ -1586,11 +1592,11 @@ def test_configure_harnesses_add_databricks_under_codex_scopes_to_codex(
     codex_opts = add_menu_options_for_family(OPENAI_FAMILY)
     db = next(i for i, o in enumerate(codex_opts) if o.kind == DATABRICKS_KIND) + 1
     # L1 Codex → L2 1=+Add → add menu <db>=Databricks → URL → q → q.
-    stdin = "\n".join(["2", "1", str(db), "https://example.cloud.databricks.com", "q", "q"]) + "\n"
+    stdin = harness_input("Codex", "1", str(db), "https://workspace.example", "q", "q")
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
 
-    assert ucode_calls == [("https://example.cloud.databricks.com", ["codex"])]
+    assert configure_calls == [("https://workspace.example", ["codex"])]
     cfg = _config_yaml(isolated_config)
     assert get_default_provider(cfg, "openai").name == "databricks"
     assert get_default_provider(cfg, "anthropic") is None
@@ -2409,42 +2415,6 @@ def test_omp_add_key_stores_secret_without_changing_pi_original_auth(
     assert "omp-secret-key" not in result.output
 
 
-def test_omp_add_databricks_defaults_only_omp_without_configuring_other_clis(
-    harness_input, isolated_config, monkeypatch, databricks_sdk_present
-) -> None:
-    from omnigent.onboarding.provider_config import default_provider_for_harness
-
-    login = Mock(return_value="omp-workspace")
-    # OMP needs only the workspace login; any CLI subprocess would configure another harness.
-    other_cli = Mock(side_effect=AssertionError("OMP must not configure another CLI"))
-    monkeypatch.setattr("omnigent.onboarding.setup.login_databricks_workspace", login)
-    monkeypatch.setattr("subprocess.run", other_cli)
-    db = next(
-        i
-        for i, option in enumerate(add_menu_options_for_family("omp"), start=1)
-        if option.kind == "databricks"
-    )
-    result = CliRunner().invoke(
-        cli,
-        ["setup"],
-        input=harness_input("OMP", "1", str(db), "workspace.example/browse", "q", "q"),
-    )
-    assert result.exit_code == 0, result.output
-    assert login.call_args.args == ("https://workspace.example",)
-    assert login.call_count == 1
-    other_cli.assert_not_called()
-    config = _config_yaml(isolated_config)
-    assert config["providers"]["databricks"] == {
-        "kind": "databricks",
-        "profile": "omp-workspace",
-        "default": "omp",
-    }
-    assert default_provider_for_harness(config, "omp").name == "databricks"
-    assert default_provider_for_harness(config, "pi") is None
-    assert get_default_provider(config, OPENAI_FAMILY) is None
-    assert get_default_provider(config, ANTHROPIC_FAMILY) is None
-
-
 def test_configure_harnesses_pi_page_excludes_subscription_rows(
     harness_input, isolated_config
 ) -> None:
@@ -2513,14 +2483,14 @@ def test_configure_harnesses_add_databricks_under_pi_scopes_to_pi(
         default_provider_for_harness,
     )
 
-    ucode_calls: list[tuple[str, list[str] | None]] = []
+    configure_calls: list[tuple[str, list[str] | None]] = []
     monkeypatch.setattr(
         "omnigent.onboarding.setup.login_databricks_workspace",
         lambda url, *, console=None: "my-ws",
     )
     monkeypatch.setattr(
         "omnigent.onboarding.ucode_setup.configure_ucode_for_workspace",
-        lambda url, *, agents=None: ucode_calls.append((url, agents)),
+        lambda url, *, agents=None: configure_calls.append((url, agents)),
     )
     monkeypatch.setattr("omnigent.onboarding.ucode_setup.ucode_workspace_exists", lambda url: True)
 
@@ -2528,12 +2498,12 @@ def test_configure_harnesses_add_databricks_under_pi_scopes_to_pi(
     pi_opts = add_menu_options_for_family(PI_SURFACE)
     db = next(i for i, o in enumerate(pi_opts) if o.kind == DATABRICKS_KIND) + 1
     # L1 Pi → L2 1=+Add → add menu <db>=Databricks → URL → q → q.
-    stdin = "\n".join(["6", "1", str(db), "https://example.cloud.databricks.com", "q", "q"]) + "\n"
+    stdin = harness_input("Pi", "1", str(db), "https://workspace.example", "q", "q")
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
 
     # ucode ran once, for the pi agent only — not the legacy claude,codex,pi.
-    assert ucode_calls == [("https://example.cloud.databricks.com", ["pi"])]
+    assert configure_calls == [("https://workspace.example", ["pi"])]
     cfg = _config_yaml(isolated_config)
     # The provider claims only the explicit pi scope it was added under.
     assert cfg["providers"]["databricks"] == {
