@@ -503,6 +503,7 @@ def _render_startup_banner_ansi(
     *,
     server_url: str | None = None,
     server_version: str | None = None,
+    server_name: str | None = None,
     header: _StartupHeader | None = None,
 ) -> str:
     """
@@ -580,20 +581,19 @@ def _render_startup_banner_ansi(
     elif header.model_label:
         info_lines.append(BannerLine(header.model_label, dim=True))
     info_lines.append(BannerLine(header.folder, dim=True))
-    # Server URL + installed version on one row: "<url>  ·  server <ver>".
+    # Server row: "[<server_name>  ·  ]<url>[  ·  server <ver>]".
     # The URL is shown for ANY server target, loopback included — a local
     # dev server (``http://127.0.0.1:<port>``) is meaningful context here,
-    # so "which server am I on / what version is it" reads as one line. The
-    # version comes from a best-effort ``GET /v1/info`` probe; when it's
-    # unresolved (slow / old server) only the URL shows, and when there's no
-    # URL at all the version stands on its own row.
+    # so "which server am I on / what version is it" reads as one line.
+    server_parts: list[str] = []
+    if server_name:
+        server_parts.append(server_name)
     if display_url is not None:
-        url_row = display_url
-        if version:
-            url_row = f"{display_url}  ·  server {version}"
-        info_lines.append(BannerLine(url_row, dim=True))
-    elif version:
-        info_lines.append(BannerLine(f"server {server_version}", dim=True))
+        server_parts.append(display_url)
+    if version:
+        server_parts.append(f"server {version}")
+    if server_parts:
+        info_lines.append(BannerLine("  ·  ".join(server_parts), dim=True))
 
     banner = startup_banner_strings(ui_name, info_lines=info_lines, art_color="#F43BA6")
     if header.creds_line:
@@ -610,58 +610,50 @@ def _render_startup_banner_ansi(
     return banner.ansi
 
 
-async def _fetch_server_version(client: OmnigentClient) -> str | None:
-    """Best-effort server version for the header row, with a legacy fallback.
+async def _fetch_server_banner_info(
+    client: OmnigentClient,
+) -> tuple[str | None, str | None]:
+    """Best-effort ``(server_version, server_name)`` for the header row.
 
-    Tries ``GET /v1/info`` → ``server_version`` first, then falls back to
-    the long-standing ``GET /api/version`` → ``version`` endpoint. The
-    fallback matters for older servers (e.g. a staging deployment that
-    predates ``server_version`` landing in ``/v1/info``): ``/api/version``
-    has reported the same installed version for far longer, so the row
-    still fills in instead of waiting for that server to redeploy. Both
-    return the identical ``importlib.metadata`` version, so the fallback is
-    not a different value, just an older surface.
-
-    Routed through the REPL's already-connected :class:`OmnigentClient` so
-    the probe carries the SAME auth (bearer / cookie), base URL, and TLS /
-    custom-CA configuration the REPL is already using. These endpoints are
-    NOT universally unauthed — a hosted deployment (behind OIDC / accounts /
-    a Databricks front door) gates them like any other route, so a bare
-    credential-less GET would 401 and the version would silently never show
-    on exactly the remote servers where the URL row is displayed. Reusing
-    the authenticated client makes the probe answer there.
-
-    Because the client's ``httpx.AsyncClient`` is awaited directly (not run
-    on a thread), this never blocks the event loop. Each request is bounded
-    *per phase* (connect / read / write each 1.0s) so the worst case a
-    healthy-but-slow or unreachable server can add to the previously-instant
-    banner stays small — the connect phase, the dominant cost for an
-    unreachable host, fails within a second (and a dead host fails the first
-    request, so the fallback adds no latency there). Any failure —
-    unreachable, slow, 401/4xx/5xx, non-JSON, or a server too old to report
-    either field — returns ``None`` and the banner simply omits the version
-    row. A welcome-banner detail must never block or fail REPL boot, so this
-    swallows every error.
-
-    :param client: The connected client the REPL drives; its authenticated
-        ``_http`` and ``_base_url`` are reused for the probe.
-    :returns: The installed server version string (e.g. ``"0.3.0.dev0"``),
-        or ``None`` when it can't be resolved.
+    Reads ``GET /v1/info`` first to get both ``server_version`` and
+    ``server_name`` in one round-trip, falling back to ``GET /api/version``
+    when ``server_version`` is absent (older servers). Swallows every error
+    so REPL boot never stalls or fails on a banner detail.
     """
     import httpx
 
     timeout = httpx.Timeout(1.0)
-    # (endpoint, response key) pairs tried in order: the richer capabilities
-    # probe first, then the legacy version endpoint older servers still have.
-    for path, key in (("/v1/info", "server_version"), ("/api/version", "version")):
+    version: str | None = None
+    name: str | None = None
+    try:
+        resp = await client._http.get(f"{client._base_url}/v1/info", timeout=timeout)
+        body = resp.json()
+    except Exception:  # noqa: BLE001 — startup-UI boundary: never block boot on a banner detail
+        return None, None
+    if isinstance(body, dict):
+        raw_version = body.get("server_version")
+        if isinstance(raw_version, str) and raw_version:
+            version = raw_version
+        raw_name = body.get("server_name")
+        if isinstance(raw_name, str) and raw_name.strip():
+            name = raw_name.strip()
+    if version is None:
         try:
-            resp = await client._http.get(f"{client._base_url}{path}", timeout=timeout)
-            version = resp.json().get(key)
+            resp = await client._http.get(f"{client._base_url}/api/version", timeout=timeout)
+            body = resp.json()
         except Exception:  # noqa: BLE001 — startup-UI boundary: never block boot on a banner detail
-            return None
-        if isinstance(version, str) and version:
-            return version
-    return None
+            return None, name
+        if isinstance(body, dict):
+            raw_version = body.get("version")
+            if isinstance(raw_version, str) and raw_version:
+                version = raw_version
+    return version, name
+
+
+async def _fetch_server_version(client: OmnigentClient) -> str | None:
+    """Best-effort server version for the header row, with a legacy fallback."""
+    version, _ = await _fetch_server_banner_info(client)
+    return version
 
 
 def _is_remote_server_url(url: str | None) -> bool:
@@ -4844,12 +4836,15 @@ async def run_repl(
         _show_version = _header is not None and not (
             server_url is not None and is_workspace_hosted_url(server_url)
         )
-        server_version = await _fetch_server_version(client) if _show_version else None
+        server_version, server_name = (
+            await _fetch_server_banner_info(client) if _show_version else (None, None)
+        )
         _sys.stdout.write(
             _render_startup_banner_ansi(
                 ui_name,
                 server_url=server_url,
                 server_version=server_version,
+                server_name=server_name,
                 header=_header,
             )
         )

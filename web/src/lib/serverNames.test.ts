@@ -1,5 +1,24 @@
 import { describe, expect, it } from "vitest";
-import { ownServerName } from "./serverNames";
+import { formatTabTitle, ownServerName, sanitizeServerName } from "./serverNames";
+
+describe("sanitizeServerName", () => {
+  it("strips control/bidi chars, collapses whitespace, and caps length", () => {
+    expect(sanitizeServerName("  Acme\t\nEngineering\u202e  ")).toBe("Acme Engineering");
+    expect(sanitizeServerName("   ")).toBeNull();
+    expect(sanitizeServerName(42)).toBeNull();
+    expect(sanitizeServerName("a".repeat(100))).toHaveLength(80);
+  });
+});
+
+describe("formatTabTitle", () => {
+  it("appends the server name when distinct from the title", () => {
+    expect(formatTabTitle("Fix login bug", "Acme Staging")).toBe("Fix login bug · Acme Staging");
+    expect(formatTabTitle("Omnigent", "Acme Staging")).toBe("Omnigent · Acme Staging");
+    expect(formatTabTitle("Acme Staging", "Acme Staging")).toBe("Acme Staging");
+    expect(formatTabTitle("Omnigent", null)).toBe("Omnigent");
+    expect(formatTabTitle("Omnigent", "   ")).toBe("Omnigent");
+  });
+});
 
 describe("ownServerName", () => {
   const names = { "https://omni.example": "Acme" };

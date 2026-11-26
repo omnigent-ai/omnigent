@@ -847,21 +847,56 @@ async def test_branding_snapshot_performs_no_request_time_io_or_decode(
 async def test_well_known_manifest_server_name(
     db_uri: str,
     runtime_init: None,
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     branding: dict[str, object],
     expected: str | None,
 ) -> None:
+    monkeypatch.delenv("OMNIGENT_SERVER_NAME", raising=False)
     app = _build_branding_app(
         db_uri, tmp_path, "server-name", server_config={"branding": branding}
     )
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         manifest = (await client.get("/.well-known/omnigent.json")).json()
-        info_branding = (await client.get("/v1/info")).json()["branding"]
+        info = (await client.get("/v1/info")).json()
 
     assert manifest["server_name"] == expected
-    # The /v1/info branding block is unchanged; the name lives in the manifest.
-    assert "server_name" not in info_branding
+    assert info["server_name"] == expected
+    # The /v1/info branding block stays product branding only; server_name is top-level.
+    assert "server_name" not in info["branding"]
+
+
+@pytest.mark.asyncio
+async def test_server_name_from_env_and_yaml_precedence(
+    db_uri: str,
+    runtime_init: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_SERVER_NAME", "  Staging Env  ")
+    env_app = _build_branding_app(db_uri, tmp_path, "server-name-env", server_config={})
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=env_app), base_url="http://test"
+    ) as client:
+        assert (await client.get("/.well-known/omnigent.json")).json()["server_name"] == (
+            "Staging Env"
+        )
+        assert (await client.get("/v1/info")).json()["server_name"] == "Staging Env"
+
+    yaml_app = _build_branding_app(
+        db_uri,
+        tmp_path,
+        "server-name-yaml",
+        server_config={"branding": {"server_name": "Acme Production"}},
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=yaml_app), base_url="http://test"
+    ) as client:
+        assert (await client.get("/.well-known/omnigent.json")).json()["server_name"] == (
+            "Acme Production"
+        )
+        assert (await client.get("/v1/info")).json()["server_name"] == "Acme Production"
 
 
 @pytest.mark.asyncio

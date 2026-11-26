@@ -339,6 +339,9 @@ class ServerInfoResponse(BaseModel):
         "current_host", "current_host_or_new_sandbox", "any_host"
     ] = "any_host"
     server_version: str
+    # Operator-chosen display name for this deployment (branding.server_name
+    # or OMNIGENT_SERVER_NAME). Display-only; null when unset.
+    server_name: str | None = None
     smart_routing_enabled: bool
     smart_routing_sources: SmartRoutingSourcesInfo
     features: dict[str, bool]
@@ -4498,6 +4501,7 @@ def create_app(
                 "public_sharing_max_level": app.state.public_sharing_max_level().value,
                 "sibling_session_destinations": app.state.sibling_session_destinations().value,
                 "server_version": _server_version(),
+                "server_name": branding_snapshot.server_name,
                 "smart_routing_enabled": smart_routing_enabled,
                 "smart_routing_sources": smart_routing_sources,
                 "features": frontend_features,

@@ -548,6 +548,19 @@ describe("resolveServerInfo branding", () => {
     const malformed = await probe({ branding: "Acme" });
     expect(malformed.branding).toBeNull();
   });
+
+  it("parses and sanitizes top-level server_name", async () => {
+    const named = await probe({ server_name: "  Acme Staging\u202e  " });
+    expect(named.server_name).toBe("Acme Staging");
+
+    vi.resetModules();
+    const blank = await probe({ server_name: "   " });
+    expect(blank.server_name).toBeNull();
+
+    vi.resetModules();
+    const missing = await probe({});
+    expect(missing.server_name).toBeNull();
+  });
 });
 
 describe("custom agents settings capability", () => {

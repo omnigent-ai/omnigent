@@ -57,6 +57,9 @@ RESTRICT_TO_AGENT_NAMES_KEY = "restrict_to_agent_names"
 #: Agent name a fresh New Chat starts on, e.g. ``"polly"``.
 DEFAULT_AGENT_NAME_KEY = "default_agent_name"
 SESSION_TITLE_INSTRUCTIONS_MAX_CHARS = 4_000
+#: Environment variable that names this deployment when ``branding.server_name``
+#: is not set in the YAML config (pure-env Docker / PaaS deployments).
+SERVER_NAME_ENV_VAR = "OMNIGENT_SERVER_NAME"
 
 
 def resolve_config_path() -> Path | None:
@@ -493,10 +496,10 @@ class BrandingAsset:
 class BrandingSnapshot:
     """Immutable branding metadata and validated assets for one app instance.
 
-    ``server_name`` names this deployment for clients that list several
-    servers (the desktop's server list). It is published in the
-    ``/.well-known/omnigent.json`` manifest, not in the ``/v1/info``
-    branding block, and has no fallback to ``app_name``.
+    ``server_name`` names this deployment for clients (the desktop server list,
+    browser UI, REPL banner, and CLI). It is published at the top level of
+    ``/.well-known/omnigent.json`` and ``GET /v1/info`` — not inside
+    ``/v1/info.branding`` — and never falls back to ``app_name``.
     """
 
     app_name: str | None
@@ -855,6 +858,20 @@ def _branding_logo_names(section: Mapping[str, Any]) -> dict[str, str]:
     return {}
 
 
+def _resolve_server_name(section: Mapping[str, Any]) -> str | None:
+    """Resolve the operator-chosen server name from YAML or ``OMNIGENT_SERVER_NAME``.
+
+    ``branding.server_name`` in the server config takes precedence over
+    ``OMNIGENT_SERVER_NAME`` so an explicit config file wins while pure-env
+    deployments can set the name without creating a YAML file.
+    """
+    from_config = _branding_str(section, "server_name")
+    if from_config is not None:
+        return from_config
+    from_env = os.environ.get(SERVER_NAME_ENV_VAR, "").strip()
+    return from_env or None
+
+
 def load_branding_snapshot(config: Mapping[str, Any] | None = None) -> BrandingSnapshot:
     """Load and validate branding once for a single application instance."""
     loaded_config = load_server_config() if config is None else config
@@ -875,7 +892,7 @@ def load_branding_snapshot(config: Mapping[str, Any] | None = None) -> BrandingS
         heading=_branding_heading(section),
         logo_assets=MappingProxyType(logo_assets),
         powered_by=_branding_powered_by(section),
-        server_name=_branding_str(section, "server_name"),
+        server_name=_resolve_server_name(section),
     )
 
 

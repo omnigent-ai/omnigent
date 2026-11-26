@@ -11019,6 +11019,7 @@ def _base_daemon_status_payload(record: _HostDaemonRecord) -> _HostPayload:
         "target": record.target,
         "mode": record.mode,
         "server_url": base_url,
+        "server_name": None,
         "pid": record.pid,
         "process": "online" if _pid_is_recorded_daemon(record) else "offline",
         "log_path": record.log_path,
@@ -11027,6 +11028,25 @@ def _base_daemon_status_payload(record: _HostDaemonRecord) -> _HostPayload:
         "sessions": [],
         "error": None,
     }
+
+
+def _add_daemon_server_name(payload: _HostPayload) -> None:
+    """Best-effort ``server_name`` from ``GET /v1/info`` for a live daemon."""
+    if payload.get("process") != "online" or payload.get("error") is not None:
+        return
+    base_url = payload.get("server_url")
+    if not isinstance(base_url, str):
+        return
+    info_result = _host_http_json(
+        base_url=base_url,
+        method="GET",
+        path="/v1/info",
+        timeout_s=2.0,
+    )
+    if info_result.status_code == 200 and isinstance(info_result.body, dict):
+        raw_name = info_result.body.get("server_name")
+        if isinstance(raw_name, str) and raw_name.strip():
+            payload["server_name"] = raw_name.strip()
 
 
 def _add_daemon_host_status(
@@ -11114,6 +11134,7 @@ def _daemon_status_payload(
     """
     payload = _base_daemon_status_payload(record)
     _add_daemon_host_status(payload)
+    _add_daemon_server_name(payload)
     if include_sessions:
         _add_daemon_sessions(
             payload,
@@ -11477,6 +11498,13 @@ def _echo_daemon_payloads(payloads: list[_HostPayload]) -> None:
             max_chars=max(24, console.width - 11),
         )
         console.print(f"  server={_host_linked(server_text, target=server_link)}")
+        raw_server_name = payload.get("server_name")
+        if isinstance(raw_server_name, str) and raw_server_name.strip():
+            name_text = _host_truncate(
+                raw_server_name.strip(),
+                max_chars=max(24, console.width - 16),
+            )
+            console.print(f"  server_name={_host_markup(name_text)}")
         console.print(f"  host_id={_host_markup(payload.get('host_id'))}")
         if payload.get("log_path"):
             log_text = _host_shorten(

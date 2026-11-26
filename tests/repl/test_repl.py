@@ -27,6 +27,7 @@ from omnigent.repl._repl import (
     _build_startup_header,
     _consume_pending_local_skill_slash_command,
     _decode_terminal_target_key,
+    _fetch_server_banner_info,
     _fetch_server_version,
     _is_recoverable_sse_transport_error,
     _parse_sub_agent_handle,
@@ -1712,6 +1713,43 @@ def test_fetch_server_version_never_raises() -> None:
         _http = _BoomHttp()
 
     assert _run(_fetch_server_version(_FakeClient())) is None
+
+
+def test_fetch_server_banner_info_reads_version_and_name() -> None:
+    """``_fetch_server_banner_info`` extracts both version and server_name in one call."""
+    client, targets = _fake_version_client(
+        {
+            "/v1/info": {"server_version": "0.19.0", "server_name": "  Acme Staging  "},
+            "/api/version": {},
+        }
+    )
+    assert _run(_fetch_server_banner_info(client)) == ("0.19.0", "Acme Staging")
+    assert targets == ["https://omnigent.example.com/v1/info"]
+
+
+def test_startup_header_includes_server_name_beside_url() -> None:
+    """When configured, ``server_name`` leads the server row ahead of URL and version."""
+    import re
+
+    header = _StartupHeader(
+        folder="~/omnigent",
+        description=None,
+        model_label=None,
+        credential=None,
+        creds_line=None,
+    )
+    plain = re.sub(
+        r"\x1b\[[0-9;]*m",
+        "",
+        _render_startup_banner_ansi(
+            "polly",
+            server_url="https://omni.example.com",
+            server_version="0.19.0",
+            server_name="Acme Staging",
+            header=header,
+        ),
+    )
+    assert "Acme Staging  ·  https://omni.example.com  ·  server 0.19.0" in plain
 
 
 @pytest.mark.parametrize(

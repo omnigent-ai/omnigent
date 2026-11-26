@@ -153,6 +153,21 @@ describe("SidebarServerPicker", () => {
     expect(signOutOfBrowserSession).toHaveBeenCalledWith(accountsEnabled);
   });
 
+  it("shows server_name from /v1/info in a browser while keeping the host visible", async () => {
+    supportsNativeServerPicker.mockReturnValue(false);
+    renderPicker(["/"], browserServer({ server_name: "Acme Staging" }));
+
+    const trigger = await openMenu();
+    expect(trigger).toHaveAttribute(
+      "aria-label",
+      `alice.smith@example.com. Server: Acme Staging (${window.location.host}). Open profile menu`,
+    );
+    expect(trigger).toHaveAttribute("title", `Acme Staging (${window.location.host})`);
+    expect(screen.getByTestId("sidebar-server-picker-host")).toHaveTextContent("Acme Staging");
+    expect(screen.getAllByText("Acme Staging").length).toBeGreaterThan(1);
+    expect(screen.getByText(window.location.host)).toBeInTheDocument();
+  });
+
   it("hides Sign out in a browser whose server has no sign-in", async () => {
     supportsNativeServerPicker.mockReturnValue(false);
     renderPicker(["/"], browserServer({ login_url: null }));

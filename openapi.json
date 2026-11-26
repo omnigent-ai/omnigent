@@ -8618,6 +8618,17 @@
             "title": "Scripted Sessions",
             "type": "boolean"
           },
+          "server_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Server Name"
+          },
           "server_version": {
             "title": "Server Version",
             "type": "string"

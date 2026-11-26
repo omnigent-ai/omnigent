@@ -39,3 +39,9 @@ export function usePoweredBy(): boolean {
   const branding = info !== "loading" ? info.branding : null;
   return branding != null && branding.powered_by;
 }
+
+/** Operator-chosen display name for this deployment, or null when unset. */
+export function useServerName(): string | null {
+  const info = useServerInfo();
+  return info !== "loading" ? (info.server_name ?? null) : null;
+}

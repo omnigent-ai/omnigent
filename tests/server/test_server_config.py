@@ -785,3 +785,20 @@ def test_a_default_without_any_restriction_is_kept() -> None:
 
     assert curation.restrict_to_agent_names == ()
     assert curation.default_agent_name == "polly"
+
+
+def test_branding_snapshot_reads_server_name_from_env_when_unset_in_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``OMNIGENT_SERVER_NAME`` names pure-env deploys without a config YAML."""
+    monkeypatch.setenv("OMNIGENT_SERVER_NAME", "  Dev Cluster  ")
+
+    assert load_branding_snapshot({}).server_name == "Dev Cluster"
+    # YAML branding.server_name takes precedence over the environment variable.
+    assert (
+        load_branding_snapshot({"branding": {"server_name": "Prod Cluster"}}).server_name
+        == "Prod Cluster"
+    )
+    # Whitespace-only env var resolves to None.
+    monkeypatch.setenv("OMNIGENT_SERVER_NAME", "   ")
+    assert load_branding_snapshot({}).server_name is None
