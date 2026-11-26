@@ -52,7 +52,8 @@ no Chat/Terminal switcher. Open the parent session to use its terminal. Children
 with their own terminal retain the switcher.
 
 - Use the Chat/Terminal switcher in the session header. With `floating_panes` on, a
-  terminal-first session's chat card shows it in the card's top row instead.
+  terminal-first session's chat card shows it in the card's top row instead. While a
+  split floats beside the chat as separate cards, it sits in the agent pane's row.
 - Press ⌘/Ctrl+Alt+\ to toggle between Chat and Terminal view. The chord is
   off while a rail-opened shell owns the main view.
 - On a phone, use the view mode choice in the header menu.
@@ -74,6 +75,13 @@ with their own terminal retain the switcher.
   pane's title strip has a menu with Close Pane. While a split shows, Chat keeps
   the panes on screen with the web chat as the agent's pane, and ⌘D from its
   composer splits again. With the flag off, the classic Terminal view above stays.
+- With `floating_panes` on as well (off by default), a split's panes float as cards. Drag a
+  pane by the band around its title strip's handle; a double-click elsewhere on the strip
+  maximizes it, and a strip too narrow for both zones moves and maximizes from anywhere. A
+  pane whose shell exits closes at once, and the pane beside it takes the keyboard. Close Pane
+  closes a shell its runner reads as idle without asking; a busy one asks and names its job,
+  such as "vim is running in zsh". When the runner can't answer within half a second, or the
+  shell was typed into meanwhile, it asks as before.
 
 **User shells:**
 
