@@ -162,9 +162,13 @@ export const SidebarServerPicker = memo(function SidebarServerPicker() {
     );
   });
   const currentManaged = managed.find(isCurrent);
+  const browserServerInfo = serverInfo === "loading" ? null : serverInfo;
   // Name and host come from the same URL, so they always describe one server.
+  // In a browser (or an older native shell that has no cached serverNames),
+  // fall back to the server_name reported by GET /v1/info.
   const currentAddress = hostOf(currentServer ?? info.currentOrigin);
-  const ownCurrent = ownName(currentServer ?? info.currentOrigin);
+  const ownCurrent =
+    ownName(currentServer ?? info.currentOrigin) ?? browserServerInfo?.server_name ?? null;
   // A name that only repeats the host adds nothing.
   const currentOwnName = ownCurrent === currentAddress ? null : ownCurrent;
   const currentManagedName =
@@ -175,7 +179,6 @@ export const SidebarServerPicker = memo(function SidebarServerPicker() {
       ? `${currentOwnName} (${currentAddress})`
       : currentHost;
   const userName = viewerId === "local" ? "Local user" : (viewerId ?? "User");
-  const browserServerInfo = serverInfo === "loading" ? null : serverInfo;
   const canSignOut = nativeServerPicker
     ? info.canSignOut === true
     : browserServerInfo !== null && browserServerInfo.login_url !== null;

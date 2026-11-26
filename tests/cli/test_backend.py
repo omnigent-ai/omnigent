@@ -2070,6 +2070,21 @@ def test_host_status_plain_output_has_no_escape_sequences() -> None:
     assert _LONG_SERVER_URL in rendered
 
 
+def test_host_status_renders_server_name_when_present() -> None:
+    """``host status`` prints ``server_name=`` when the server advertises one."""
+    rendered = _ANSI_RE.sub(
+        "",
+        _render_host_status(width=100, payload=_daemon_payload(server_name="Acme Production")),
+    )
+    assert "server_name=Acme Production" in rendered
+
+    without_name = _ANSI_RE.sub(
+        "",
+        _render_host_status(width=100, payload=_daemon_payload(server_name=None)),
+    )
+    assert "server_name=" not in without_name
+
+
 def test_host_sessions_subcommand_is_removed() -> None:
     """``host sessions`` is not a separate inspection surface."""
     result = CliRunner().invoke(cli_group, ["host", "sessions"])
