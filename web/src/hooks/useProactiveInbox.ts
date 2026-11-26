@@ -69,10 +69,11 @@ interface ScopeState {
    */
   started: Map<string, Map<string, number>>;
   /**
-   * Where a Mark all as read left off, keyed by its agent filter ("" for every
-   * agent), when it stopped before the end. An agent's run skips other agents'
-   * unread items without marking them, so restarting from the newest would read
-   * the same batches again on every click.
+   * Where one agent's Mark all as read left off, keyed by agent id, when it
+   * stopped before the oldest item. That run skips other agents' unread items
+   * without marking them, so restarting from the newest would read the same
+   * batches again on every click. A run for every agent marks all it reads, so
+   * it always starts from the newest and keeps no cursor.
    */
   markAllCursors: Map<string, string>;
   /** Instances to re-render when the overlay changes. */
@@ -279,8 +280,10 @@ export function useProactiveInbox(
    * batch at a time. It waits behind any update in flight, like they wait for
    * each other. Resolves to `"done"`, `"partial"` when it stopped after
    * {@link MARK_ALL_READ_BATCHES} batches, or `"failed"`; the caller reports it.
-   * A run that stops early leaves its cursor for the next run with the same
-   * filter to pick up from.
+   * An agent's run that stops early leaves its cursor for that agent's next run.
+   * A run picked up that way still has to start over from the newest once it
+   * reaches the oldest, since items above the cursor may have turned unread
+   * since; only a pass from the newest to the oldest reports `"done"`.
    */
   const markAllRead = useCallback(
     (agentId: string | null): Promise<MarkAllReadOutcome> => {
@@ -302,8 +305,8 @@ export function useProactiveInbox(
       };
       const request: Promise<MarkAllReadOutcome> = scope.chain
         .then(async () => {
-          const resumeKey = agentId ?? "";
-          let cursor = scope.markAllCursors.get(resumeKey) ?? null;
+          let cursor = agentId === null ? null : (scope.markAllCursors.get(agentId) ?? null);
+          let resumed = cursor !== null;
           for (let batch = 0; batch < MARK_ALL_READ_BATCHES; batch += 1) {
             let reply: MarkReadBatchResult;
             try {
@@ -317,11 +320,14 @@ export function useProactiveInbox(
             await queryClient.cancelQueries({ queryKey: key });
             applyBatch(reply);
             cursor = reply.nextCursor;
-            if (cursor === null) {
-              scope.markAllCursors.delete(resumeKey);
-              return "done";
+            if (agentId !== null) {
+              if (cursor === null) scope.markAllCursors.delete(agentId);
+              else scope.markAllCursors.set(agentId, cursor);
             }
-            scope.markAllCursors.set(resumeKey, cursor);
+            if (cursor === null) {
+              if (!resumed) return "done";
+              resumed = false;
+            }
           }
           return "partial";
         })

@@ -481,7 +481,11 @@ export function InboxPage() {
       );
       if (outcome === "failed") showToast("Couldn’t mark every suggestion as read. Try again.");
       else if (outcome === "partial") {
-        showToast("Some suggestions are still unread. Click Mark all as read again.");
+        // On the advisor tab a capped run may have passed only other agents' items,
+        // so say where it stopped, not that the agent's own are still unread.
+        showToast(
+          "Stopped partway through your suggestions. Click Mark all as read again to continue.",
+        );
       }
       return;
     }

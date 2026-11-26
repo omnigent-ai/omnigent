@@ -277,41 +277,67 @@ it("stops after the batch cap and reports it as partial", async () => {
   expect(markAllSuggestionsRead).toHaveBeenCalledTimes(MARK_ALL_READ_BATCHES);
 });
 
-it("picks a capped run up where it stopped on the next run with the same filter", async () => {
-  // WHY: an agent's run leaves other agents' unread items unread, so restarting
-  // from the newest would read the same batches on every click and never get past them.
+/** Start a mark-all inside act, and hand back its outcome. */
+function startMarkAll(
+  result: { current: ReturnType<typeof useProactiveInbox> },
+  agentId: string | null,
+): Promise<string> {
+  let outcome: Promise<string> = Promise.resolve("");
+  act(() => {
+    outcome = result.current.markAllRead(agentId);
+  });
+  return outcome;
+}
+
+it("resumes a capped agent run where it stopped, then starts over before it reports done", async () => {
+  // WHY: an agent's run leaves other agents' unread items unread, so restarting from
+  // the newest would read the same batches on every click and never get past them;
+  // but items above where it stopped may have turned unread since.
+  markAllAvailable = true;
+  const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
+  await waitFor(() => expect(result.current.unreadCount).toBe(1));
+  // Hold the recovery fetches, so what shows is the batches' own write.
+  vi.mocked(listSuggestions).mockImplementation(() => new Promise(() => {}));
+  const mark = vi.mocked(markAllSuggestionsRead);
+  let served = 0;
+  mark.mockImplementation(async () => batch([], `c${(served += 1)}`, 1));
+
+  await expect(startMarkAll(result, "agent")).resolves.toBe("partial");
+  expect(mark).toHaveBeenCalledTimes(MARK_ALL_READ_BATCHES);
+  expect(mark.mock.calls[0]).toEqual(["agent", null]);
+
+  // "sug" is newer than where that run stopped and was posted, or marked unread
+  // again, before the next click.
+  mark.mockClear();
+  mark.mockResolvedValueOnce(batch([], null, 1)).mockResolvedValueOnce(batch(["sug"], null, 0));
+  await expect(startMarkAll(result, "agent")).resolves.toBe("done");
+  expect(mark.mock.calls).toEqual([
+    ["agent", `c${MARK_ALL_READ_BATCHES}`],
+    ["agent", null],
+  ]);
+  await waitFor(() => expect(result.current.items.map((entry) => entry.status)).toEqual(["read"]));
+
+  // That pass reached the oldest, so the next run starts from the newest.
+  mark.mockClear();
+  mark.mockResolvedValueOnce(batch([], null, 0));
+  await expect(startMarkAll(result, "agent")).resolves.toBe("done");
+  expect(mark.mock.calls).toEqual([["agent", null]]);
+});
+
+it("starts a run for every agent from the newest each time, even after a capped one", async () => {
+  // WHY: each of its batches marks all it reads, so nothing above where it stopped is left.
   markAllAvailable = true;
   const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
   await waitFor(() => expect(result.current.unreadCount).toBe(1));
   const mark = vi.mocked(markAllSuggestionsRead);
   let served = 0;
-  mark.mockImplementation(async () => batch([], `c${(served += 1)}`, 1));
-  const run = (agentId: string | null) => {
-    let outcome: Promise<string> = Promise.resolve("");
-    act(() => {
-      outcome = result.current.markAllRead(agentId);
-    });
-    return outcome;
-  };
+  mark.mockImplementation(async () => batch([`s${served}`], `c${(served += 1)}`, 1));
 
-  await expect(run("agent")).resolves.toBe("partial");
-  expect(mark.mock.calls[0]).toEqual(["agent", null]);
-  // A run for every agent has its own place.
-  mark.mockClear();
-  mark.mockResolvedValueOnce(batch([], null, 1));
-  await expect(run(null)).resolves.toBe("done");
-  expect(mark.mock.calls).toEqual([[null, null]]);
-
-  mark.mockClear();
-  mark.mockResolvedValueOnce(batch(["sug"], null, 0));
-  await expect(run("agent")).resolves.toBe("done");
-  expect(mark.mock.calls).toEqual([["agent", `c${MARK_ALL_READ_BATCHES}`]]);
-
-  // A run that reached the end starts from the newest again.
+  await expect(startMarkAll(result, null)).resolves.toBe("partial");
   mark.mockClear();
   mark.mockResolvedValueOnce(batch([], null, 0));
-  await expect(run("agent")).resolves.toBe("done");
-  expect(mark.mock.calls).toEqual([["agent", null]]);
+  await expect(startMarkAll(result, null)).resolves.toBe("done");
+  expect(mark.mock.calls).toEqual([[null, null]]);
 });
 
 it("leaves a failed mark-all to the caller and reloads the list", async () => {

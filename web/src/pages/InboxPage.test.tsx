@@ -2358,7 +2358,10 @@ describe("InboxPage mark all as read", () => {
 
   it.each([
     ["failed", "Couldn’t mark every suggestion as read. Try again."],
-    ["partial", "Some suggestions are still unread. Click Mark all as read again."],
+    [
+      "partial",
+      "Stopped partway through your suggestions. Click Mark all as read again to continue.",
+    ],
   ])("reports a %s mark-all in one toast", async (outcome, message) => {
     const toasts: unknown[] = [];
     const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
