@@ -26,6 +26,7 @@ def test_snapshot_reports_only_known_keys() -> None:
     assert set(snap) == {
         "cli_version",
         "server_version",
+        "server_name",
         "server_url",
         "auth_source",
         "auth_source_origin",
@@ -42,14 +43,19 @@ def test_local_auth_source_reflects_env(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 def test_server_info_populates_version_and_auth(monkeypatch: pytest.MonkeyPatch) -> None:
-    # A reachable server supplies BOTH version and the real auth mode.
+    # A reachable server supplies version, name, and the real auth mode.
     monkeypatch.setattr(
         diagnostics,
         "_fetch_server_info",
-        lambda url, *, timeout: {"server_version": "9.9.9", "accounts_enabled": True},
+        lambda url, *, timeout: {
+            "server_version": "9.9.9",
+            "server_name": "Acme Staging",
+            "accounts_enabled": True,
+        },
     )
     snap = collect_snapshot(server_url="http://example:6767")
     assert snap["server_version"] == "9.9.9"
+    assert snap["server_name"] == "Acme Staging"
     assert snap["server_url"] == "http://example:6767"
     assert snap["auth_source"] == "accounts"
     assert snap["auth_source_origin"] == "server"

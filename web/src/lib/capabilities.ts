@@ -17,6 +17,7 @@
 
 import { ApiError, parseRetryAfterMs } from "./apiError";
 import { hostFetch } from "./host";
+import { sanitizeServerName } from "./serverNames";
 import { isRetryableRequestError, queryRetryDelay } from "./queryRetry";
 import { isNetworkFailure, observeServerResponse } from "./serverRestart";
 import {
@@ -545,6 +546,8 @@ export interface ServerInfo {
   scheduled_task_approval_skipping_modes?: boolean;
   /** Operator branding, or null when the built-in identity should be used. */
   branding?: Branding | null;
+  /** Operator-chosen display name, independent of product branding. */
+  server_name?: string | null;
   /**
    * How the deployment curates the New Chat picker. Display only: it narrows
    * what the picker offers, never what exists, so a session already bound to
@@ -702,6 +705,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   move_to_managed_sandbox: false,
   comment_anchor_metadata: false,
   branding: null,
+  server_name: null,
   picker: UNRESTRICTED_PICKER,
 };
 
@@ -1044,6 +1048,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         scheduled_task_approval_skipping_modes:
           data.scheduled_task_approval_skipping_modes === true,
         branding: parseBranding(data.branding),
+        server_name: sanitizeServerName(data.server_name),
         picker: parsePicker(data.picker),
       };
       serverInfoUpdatedAt = Date.now();
