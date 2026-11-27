@@ -2,10 +2,12 @@ import { measureElement, useVirtualizer } from "@tanstack/react-virtual";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { MemoryRouter } from "react-router-dom";
 import userEvent from "@testing-library/user-event";
 import type { Bubble } from "@/lib/renderItems";
 import { Conversation, ConversationContent } from "@/components/ai-elements/conversation";
 import { useChatStore } from "@/store/chatStore";
+import type * as StickToBottomModule from "use-stick-to-bottom";
 import {
   isNativeFindShortcut,
   type TranscriptGeometry,
@@ -13,7 +15,25 @@ import {
   visibleTranscriptBubbles,
 } from "./Transcript";
 
-afterEach(cleanup);
+const scrollContext = vi.hoisted(() => ({
+  current: null as null | {
+    state: { isAtBottom: boolean; escapedFromLock: boolean; scrollTop: number };
+    stopScroll: () => void;
+    scrollToBottom: () => void;
+  },
+}));
+vi.mock("use-stick-to-bottom", async (importOriginal) => {
+  const original = await importOriginal<typeof StickToBottomModule>();
+  return {
+    ...original,
+    useStickToBottomContext: () => scrollContext.current ?? original.useStickToBottomContext(),
+  };
+});
+
+afterEach(() => {
+  cleanup();
+  scrollContext.current = null;
+});
 
 const bubble: Extract<Bubble, { kind: "user" }> = {
   kind: "user",
@@ -85,6 +105,7 @@ function list(
   disableVirtualization = false,
   bubbles: Bubble[] = [bubble],
   conversationId?: string,
+  loadingMoreHistory = false,
 ) {
   return (
     <Conversation>
@@ -97,6 +118,7 @@ function list(
           sessionIdle
           conversationId={conversationId}
           hasTasks={hasTasks}
+          loadingMoreHistory={loadingMoreHistory}
           disableVirtualization={disableVirtualization}
           onGeometryChange={onGeometryChange}
         />
@@ -172,6 +194,7 @@ function messageList(bubbles: Bubble[], showsWorking: boolean, sessionIdle: bool
           sessionIdle={sessionIdle}
           conversationId="conv-1"
           hasTasks={false}
+          loadingMoreHistory={false}
           disableVirtualization
           onGeometryChange={vi.fn()}
         />
@@ -463,6 +486,102 @@ it("toggles mobile message actions on tap and shows the latest assistant's actio
   }
 });
 
+it.each([false, true])(
+  "holds the visible row when a leading undelivered copy stays first (copy visible: %s)",
+  (copyVisible) => {
+    const scrollEl = document.createElement("div");
+    Object.defineProperties(scrollEl, {
+      scrollTop: { configurable: true, writable: true, value: 100 },
+      clientHeight: { configurable: true, value: 500 },
+      scrollHeight: { configurable: true, value: 1_000 },
+    });
+    scrollEl.getBoundingClientRect = () => ({ top: 0 }) as DOMRect;
+    const state = { isAtBottom: false, escapedFromLock: true, scrollTop: 100 };
+    const stopScroll = vi.fn();
+    scrollContext.current = { state, stopScroll, scrollToBottom: vi.fn() };
+    const passThrough = vi.mocked(useVirtualizer).getMockImplementation()!;
+    vi.mocked(useVirtualizer).mockImplementation((options) => {
+      const instance = passThrough(options);
+      return {
+        ...instance,
+        getVirtualItems: () =>
+          copyVisible
+            ? [instance.measurementsCache[0]!, instance.measurementsCache.at(-1)!]
+            : [instance.measurementsCache.at(-1)!],
+      } as never;
+    });
+    const lost: Bubble = { ...bubble, itemId: "lost", pending: true, undelivered: true };
+    try {
+      const view = render(
+        <MemoryRouter>
+          {list(false, scrollEl, vi.fn(), false, [lost, assistantBubble])}
+        </MemoryRouter>,
+      );
+      const row = view.container.querySelector<HTMLElement>('[data-index="1"]')!;
+      expect(row).toHaveAttribute("data-bubble-key", "assistant:response-1");
+      const renamed: Bubble = { ...assistantBubble, stableId: "assistant-0" };
+      view.rerender(
+        <MemoryRouter>
+          {list(false, scrollEl, vi.fn(), false, [lost, bubble, renamed])}
+        </MemoryRouter>,
+      );
+      expect(stopScroll).toHaveBeenCalled();
+      expect(state.scrollTop).toBe(300);
+      expect(view.container.querySelector('[data-index="2"]')).toBe(row);
+    } finally {
+      vi.mocked(useVirtualizer).mockImplementation(passThrough);
+    }
+  },
+);
+
+it("holds an undelivered-only viewport when older history loads above it", () => {
+  const scrollEl = document.createElement("div");
+  Object.defineProperties(scrollEl, {
+    scrollTop: { configurable: true, writable: true, value: 100 },
+    clientHeight: { configurable: true, value: 500 },
+    scrollHeight: { configurable: true, value: 1_000 },
+  });
+  scrollEl.getBoundingClientRect = () => ({ top: 0 }) as DOMRect;
+  const state = { isAtBottom: false, escapedFromLock: true, scrollTop: 100 };
+  const stopScroll = vi.fn();
+  scrollContext.current = { state, stopScroll, scrollToBottom: vi.fn() };
+  const lost: Bubble = { ...bubble, itemId: "lost", pending: true, undelivered: true };
+  const view = render(<MemoryRouter>{list(false, scrollEl, vi.fn(), false, [lost])}</MemoryRouter>);
+  view.rerender(<MemoryRouter>{list(false, scrollEl, vi.fn(), false, [lost], undefined, true)}</MemoryRouter>);
+  view.rerender(
+    <MemoryRouter>{list(false, scrollEl, vi.fn(), false, [bubble, lost], undefined, false)}</MemoryRouter>,
+  );
+  expect(stopScroll).toHaveBeenCalled();
+  expect(state.scrollTop).toBe(300);
+});
+
+it.each([
+  { scenario: "the first snapshot", loadingPage: false },
+  { scenario: "a page leaving the copy first", loadingPage: true },
+])("does not hold an undelivered-only viewport for $scenario", ({ loadingPage }) => {
+  const scrollEl = document.createElement("div");
+  Object.defineProperties(scrollEl, {
+    scrollTop: { configurable: true, writable: true, value: 100 },
+    clientHeight: { configurable: true, value: 500 },
+    scrollHeight: { configurable: true, value: 1_000 },
+  });
+  scrollEl.getBoundingClientRect = () => ({ top: 0 }) as DOMRect;
+  const state = { isAtBottom: true, escapedFromLock: false, scrollTop: 100 };
+  const stopScroll = vi.fn();
+  scrollContext.current = { state, stopScroll, scrollToBottom: vi.fn() };
+  const lost: Bubble = { ...bubble, itemId: "lost", pending: true, undelivered: true };
+  const view = render(<MemoryRouter>{list(false, scrollEl, vi.fn(), false, [lost])}</MemoryRouter>);
+  if (loadingPage) {
+    view.rerender(
+      <MemoryRouter>{list(false, scrollEl, vi.fn(), false, [lost], undefined, true)}</MemoryRouter>,
+    );
+  }
+  const next = loadingPage ? [lost, bubble] : [bubble, lost];
+  view.rerender(<MemoryRouter>{list(false, scrollEl, vi.fn(), false, next)}</MemoryRouter>);
+  expect(stopScroll).not.toHaveBeenCalled();
+  expect(state).toEqual({ isAtBottom: true, escapedFromLock: false, scrollTop: 100 });
+});
+
 it("keeps a renamed top bubble's row across a history prepend", () => {
   // An assistant bubble is keyed by its first item, so a page that continues
   // the top turn renames it. The row must keep its node: a remount replays the
@@ -485,6 +604,7 @@ it("keeps a renamed top bubble's row across a history prepend", () => {
           sessionIdle
           conversationId={conversationId}
           hasTasks={false}
+          loadingMoreHistory={false}
           disableVirtualization={false}
           onGeometryChange={vi.fn()}
         />
