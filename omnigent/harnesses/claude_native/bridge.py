@@ -3475,7 +3475,7 @@ def record_hook_event(bridge_dir: Path, payload: _JsonObject) -> None:
                 state["seen_claude_session_ids"] = sorted(seen)
             if event_name == "Stop":
                 turn_end = _turn_end(payload)
-                state["turn_end"] = turn_end
+                state["turn_end"] = None if _leaves_unsettled_work(payload) else turn_end
                 state["background_agents_after_turn"] = _background_agent_hold(payload, turn_end)
             elif event_name in {"UserPromptSubmit", "StopFailure", "SessionStart"}:
                 state["turn_end"] = None
@@ -3599,9 +3599,11 @@ class TurnEndReader:
     Read whether the main session's last ``Stop`` still ends its turn.
 
     Claude can keep reporting itself busy after that ``Stop`` with nothing left
-    to finish. Set by the main session's ``Stop`` hook and cleared by its next
-    ``UserPromptSubmit``, ``StopFailure`` or ``SessionStart``, or by the
-    conversation continuing (see :class:`_TurnContinuationScanner`).
+    to finish. Set by the main session's ``Stop`` hook unless it left a workflow
+    running (see :func:`_leaves_unsettled_work`), and
+    cleared by its next ``UserPromptSubmit``, ``StopFailure`` or ``SessionStart``,
+    or by the conversation continuing (see
+    :class:`_TurnContinuationScanner`).
 
     :param bridge_dir: Bridge directory path.
     """
@@ -4581,6 +4583,12 @@ _BACKGROUND_TASK_FORWARD_LIMIT = 100
 _BACKGROUND_TASK_FIELD_MAX_CHARS = 512
 _BACKGROUND_TASK_FIELDS: tuple[str, ...] = ("id", "type", "status", "description", "command")
 _BACKGROUND_AGENT_TASK_TYPES: frozenset[str] = frozenset({"agent", "local_agent", "subagent"})
+# Claude reports itself busy while delegated work runs: agents (held as waiting),
+# workflows, active teammates and short cloud sessions. A live workflow always counts,
+# so a Stop that leaves one does not end the turn. The Stop payload cannot tell an
+# idle teammate or a long-running cloud session, which do not count, from active ones,
+# so those settle like every other background task. Both type spellings are accepted.
+_WORKFLOW_TASK_TYPES: frozenset[str] = frozenset({"workflow", "local_workflow"})
 _TURN_END_SCAN_BYTES = 256 * 1024
 # Claude can append its tool definitions after a turn's reply, so the scan widens up to this.
 _TURN_END_SCAN_LIMIT_BYTES = 8 * 1024 * 1024
@@ -4602,6 +4610,24 @@ def _turn_end(payload: _JsonObject) -> _JsonObject | None:
     if offset is None:
         return None
     return {"transcript_path": transcript_path, "transcript_offset": offset}
+
+
+def _leaves_unsettled_work(payload: _JsonObject) -> bool:
+    """Whether a ``Stop`` left a live workflow, which keeps Claude genuinely busy."""
+    raw_tasks = payload.get("background_tasks")
+    if not isinstance(raw_tasks, list):
+        return False
+    for task in raw_tasks:
+        if not isinstance(task, dict):
+            continue
+        task_type, status = task.get("type"), task.get("status")
+        if (
+            isinstance(task_type, str)
+            and task_type in _WORKFLOW_TASK_TYPES
+            and not (isinstance(status, str) and status in _TERMINAL_BACKGROUND_TASK_STATUSES)
+        ):
+            return True
+    return False
 
 
 def _background_agent_hold(

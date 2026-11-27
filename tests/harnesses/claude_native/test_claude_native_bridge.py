@@ -756,20 +756,36 @@ def _append_entries(transcript_path: Path, *entries: dict[str, Any]) -> None:
 
 
 @pytest.mark.parametrize(
-    ("background_tasks", "agent_running"),
+    ("background_tasks", "agent_running", "turn_ended"),
     [
-        ([{"id": "a1", "type": "subagent", "status": "running"}], True),
-        ([{"id": "a1", "type": "local_agent"}], True),
-        ([{"id": "a1", "type": "agent", "status": "completed"}], False),
-        ([{"id": "b1", "type": "local_bash", "status": "running"}], False),
-        (None, False),
+        ([{"id": "a1", "type": "subagent", "status": "running"}], True, True),
+        ([{"id": "a1", "type": "local_agent"}], True, True),
+        ([{"id": "a1", "type": "agent", "status": "completed"}], False, True),
+        ([{"id": "b1", "type": "local_bash", "status": "running"}], False, True),
+        ([{"id": "b1", "type": "shell", "status": "running"}], False, True),
+        # A live workflow always keeps Claude busy, so its Stop does not end the turn.
+        ([{"id": "w1", "type": "workflow", "status": "running"}], False, False),
+        ([{"id": "w1", "type": "local_workflow", "status": "pending"}], False, False),
+        ([{"id": "w1", "type": "workflow", "status": ["running"]}], False, False),
+        ([{"id": "w1", "type": "workflow", "status": "completed"}], False, True),
+        # The payload can't tell an idle teammate or a long-running cloud session, which
+        # don't keep Claude busy, from active ones, so they settle like the rest.
+        ([{"id": "t1", "type": "teammate", "status": "running"}], False, True),
+        ([{"id": "c1", "type": "cloud session", "status": "running"}], False, True),
+        ([{"id": "m1", "type": "monitor", "status": "running"}], False, True),
+        ([{"id": "s1", "type": "auto-mode scan", "status": "running"}], False, True),
+        (None, False, True),
     ],
 )
 def test_record_hook_event_marks_a_stop_that_leaves_a_background_agent(
-    tmp_path: Path, background_tasks: list[dict[str, str]] | None, agent_running: bool
+    tmp_path: Path,
+    background_tasks: list[dict[str, str]] | None,
+    agent_running: bool,
+    turn_ended: bool,
 ) -> None:
-    """Each main-session Stop records its turn end and whether it left a background agent.
+    """Each main-session Stop records whether it left a background agent, and its turn end.
 
+    The turn end is not recorded while the Stop leaves a workflow running.
     Claude can append its tool definitions after the reply, before the Stop hook runs.
     """
     bridge_dir = tmp_path / "bridge"
@@ -794,7 +810,7 @@ def test_record_hook_event_marks_a_stop_that_leaves_a_background_agent(
     record_hook_event(bridge_dir, stop)
 
     assert reader.read() is agent_running
-    assert TurnEndReader(bridge_dir).read() is True
+    assert TurnEndReader(bridge_dir).read() is turn_ended
 
 
 def test_background_agent_mark_names_only_the_running_agents(tmp_path: Path) -> None:
@@ -854,6 +870,29 @@ def test_record_hook_event_clears_the_background_agent_mark_on_the_next_turn(
 
     assert reader.read() is False
     assert turn_end.read() is False
+
+
+@pytest.mark.parametrize("trigger", ["manual", "auto", None])
+def test_compaction_keeps_the_marks(tmp_path: Path, trigger: str | None) -> None:
+    """A ``PreCompact`` after a Stop does not reopen the turn.
+
+    Claude compacts in the background after a turn, and a manual ``/compact`` can be
+    blocked by a hook, interrupted or fail without any later hook, so clearing the marks
+    here could strand the session running. A completed compaction's ``SessionStart``
+    clears them.
+    """
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "transcript.jsonl"
+    _write_turn(transcript_path)
+    record_hook_event(bridge_dir, _stop_leaving_agent_running(transcript_path))
+    precompact: dict[str, Any] = {"hook_event_name": "PreCompact", "session_id": "claude-session"}
+    if trigger is not None:
+        precompact["trigger"] = trigger
+
+    record_hook_event(bridge_dir, precompact)
+
+    assert BackgroundAgentsAfterTurnReader(bridge_dir).read() is True
+    assert TurnEndReader(bridge_dir).read() is True
 
 
 @pytest.mark.parametrize(

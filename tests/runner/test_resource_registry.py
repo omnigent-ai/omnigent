@@ -1945,6 +1945,85 @@ async def test_stop_settles_a_session_claude_still_reports_busy(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stale_claude_id", [False, True], ids=["same-id", "stale-id"])
+@pytest.mark.parametrize("status_source", ["status_file", "osc"])
+@pytest.mark.parametrize("left_running", ["background_agent", "nothing"])
+async def test_stop_settles_busy_for_a_bridge_id_other_than_the_session_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status_source: str,
+    left_running: str,
+    stale_claude_id: bool,
+) -> None:
+    """The hooks write to the terminal's own bridge, which the launch's settings path names.
+
+    ``omnigent claude`` gives a new session a random bridge id, and a session that
+    replaces another after ``/clear`` keeps the old one; neither matches the session id.
+    Just after ``/clear`` that bridge still names the old Claude session while Claude's
+    status file names the new one; the status file must still resolve.
+    """
+    from omnigent.harnesses.claude_native import bridge as claude_bridge
+
+    monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", tmp_path / "bridges")
+    session_id = "conv_cli_session"
+    bridge_dir = claude_bridge.bridge_dir_for_bridge_id("cli-bridge-id")
+    assert bridge_dir != claude_bridge.bridge_dir_for_conversation_id(session_id)
+    instance = make_test_terminal_instance("claude", "main", tmp_path)
+    instance.args = ["--settings", str(bridge_dir / "claude-settings.json")]
+    report: Path | None = None
+    if status_source == "osc":
+        report = tmp_path / "program-status.json"
+        report.write_text(
+            json.dumps(
+                {
+                    "relay_pid": os.getpid(),
+                    "pid": 123,
+                    "status": {"state": "working", "app": "claude-code"},
+                }
+            )
+        )
+    on_tick, statuses, registry, status_file = await _observe_native_with_real_poller(
+        tmp_path, monkeypatch, session_id, program_status_path=report, instance=instance
+    )
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text(
+        '{"type": "user", "message": {"content": "go"}}\n'
+        '{"type": "assistant", "message": {"content": []}}\n',
+        encoding="utf-8",
+    )
+    record = {"pid": 123, "sessionId": "claude-cli", "kind": "interactive", "status": "busy"}
+    status_file.write_text(json.dumps(record), encoding="utf-8")
+
+    async def tick() -> None:
+        on_tick()
+        await asyncio.sleep(0)
+
+    hooked_claude_id = "claude-before-clear" if stale_claude_id else "claude-cli"
+
+    def hook(event_name: str, **fields: object) -> None:
+        claude_bridge.record_hook_event(
+            bridge_dir, {"hook_event_name": event_name, "session_id": hooked_claude_id, **fields}
+        )
+
+    hook("UserPromptSubmit")
+    await tick()
+    assert statuses == ["running"]
+    agent = {"id": "a1", "type": "subagent", "status": "running", "description": "Audit"}
+    tasks = {"background_tasks": [agent]} if left_running == "background_agent" else {}
+    hook("Stop", transcript_path=str(transcript), **tasks)
+    registry.note_external_session_status(session_id, "idle")
+    await tick()
+    await tick()
+
+    settled_status = "waiting" if tasks else "idle"
+    assert statuses == (["running", "waiting"] if tasks else ["running"])
+    assert not registry.session_turn_is_active(session_id)
+    registry.resync_session_statuses()
+    await tick()
+    assert statuses[-1] == settled_status
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("claude_status", "waiting_for", "expected_reason"),
     [

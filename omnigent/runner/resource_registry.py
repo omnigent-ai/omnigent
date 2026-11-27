@@ -2323,13 +2323,20 @@ class SessionResourceRegistry:
             BackgroundAgentsAfterTurnReader,
             TurnEndReader,
             bridge_dir_for_conversation_id,
+            bridge_dir_from_launch_args,
             read_claude_session_id,
         )
         from omnigent.harnesses.claude_native.status_file import SessionStatusPoller
 
         bridge_dir = bridge_dir_for_conversation_id(session_id)
-        background_agents = BackgroundAgentsAfterTurnReader(bridge_dir)
-        turn_end = TurnEndReader(bridge_dir)
+        # The Stop marks live in the terminal's own bridge, whose id differs from the
+        # session id for ``omnigent claude`` sessions and for one that replaced another
+        # on /clear. The Claude id cross-check keeps the session path: after /clear the
+        # bridge gets the new id only once the terminal has moved, and a stale id there
+        # would stop the status file from ever resolving.
+        marks_dir = bridge_dir_from_launch_args(instance.args) or bridge_dir
+        background_agents = BackgroundAgentsAfterTurnReader(marks_dir)
+        turn_end = TurnEndReader(marks_dir)
         with self._lock:
             self._background_agent_readers[session_id] = background_agents
 
