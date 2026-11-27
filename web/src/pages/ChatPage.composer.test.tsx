@@ -318,7 +318,13 @@ vi.mock("@/lib/goalApi", async (importOriginal) => ({
 import type { ElicitationBlock, UserMessageBlock } from "@/lib/blocks";
 import { getGoal } from "@/lib/goalApi";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { Composer, computeIsWorking, takeSpaceComposerQuote } from "./ChatPage";
+import {
+  Composer,
+  computeIsWorking,
+  INTERRUPT_AFTER_SEND_GUARD_MS,
+  INTERRUPT_HELD_TITLE,
+  takeSpaceComposerQuote,
+} from "./ChatPage";
 import {
   queueSpaceComposerQuote,
   resetSpaceComposerQuotes,
@@ -842,6 +848,78 @@ describe("Composer Escape interrupt", () => {
     expect(props.onStop).not.toHaveBeenCalled();
     fireEvent.compositionEnd(textarea());
     fireEvent.keyDown(textarea(), { key: "Escape" });
+    expect(props.onStop).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Interrupt right after a send", () => {
+  beforeEach(() => {
+    clearSessionDrafts();
+    useChatStore.setState({ conversationId: "conv_guard", blocks: [] });
+  });
+
+  afterEach(() => {
+    cleanup();
+    clearSessionDrafts();
+    vi.useRealTimers();
+  });
+
+  it("holds Interrupt, visibly, just after sending, then enables it", () => {
+    vi.useFakeTimers();
+    const props = composerProps();
+    const { rerender } = render(<Composer {...props} />);
+    fireEvent.change(textarea(), { target: { value: "Are you there?" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(props.onSend).toHaveBeenCalledTimes(1);
+    // The turn starts and the same button becomes Interrupt.
+    rerender(<Composer {...props} isWorking />);
+    const button = screen.getByRole("button", { name: "Interrupt" });
+    expect(button).toBeDisabled();
+    expect(button).toHaveAttribute("title", INTERRUPT_HELD_TITLE);
+    fireEvent.click(button);
+    fireEvent.submit(textarea().closest("form")!);
+    act(() => vi.advanceTimersByTime(INTERRUPT_AFTER_SEND_GUARD_MS - 1));
+    expect(screen.getByRole("button", { name: "Interrupt" })).toBeDisabled();
+    expect(props.onStop).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(1));
+    expect(screen.getByRole("button", { name: "Interrupt" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Interrupt" })).not.toHaveAttribute("title");
+    fireEvent.click(screen.getByRole("button", { name: "Interrupt" }));
+    expect(props.onStop).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives a second send its own full hold", () => {
+    vi.useFakeTimers();
+    const props = composerProps();
+    const { rerender } = render(<Composer {...props} />);
+    fireEvent.change(textarea(), { target: { value: "First" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    act(() => vi.advanceTimersByTime(1000));
+    // A follow-up typed while the turn runs is sent, not an interrupt.
+    rerender(<Composer {...props} isWorking />);
+    fireEvent.change(textarea(), { target: { value: "Second" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(props.onSend).toHaveBeenCalledTimes(2);
+    act(() => vi.advanceTimersByTime(INTERRUPT_AFTER_SEND_GUARD_MS - 1));
+    expect(screen.getByRole("button", { name: "Interrupt" })).toBeDisabled();
+    act(() => vi.advanceTimersByTime(1));
+    expect(screen.getByRole("button", { name: "Interrupt" })).toBeEnabled();
+  });
+
+  it("still interrupts at once with Esc", () => {
+    const props = composerProps();
+    const { rerender } = render(<Composer {...props} />);
+    fireEvent.change(textarea(), { target: { value: "Go" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    rerender(<Composer {...props} isWorking />);
+    fireEvent.keyDown(textarea(), { key: "Escape" });
+    expect(props.onStop).toHaveBeenCalledTimes(1);
+  });
+
+  it("interrupts at once when nothing was sent from here", () => {
+    const props = composerProps({ isWorking: true });
+    render(<Composer {...props} />);
+    fireEvent.click(screen.getByRole("button", { name: "Interrupt" }));
     expect(props.onStop).toHaveBeenCalledTimes(1);
   });
 });
