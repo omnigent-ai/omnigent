@@ -27,6 +27,15 @@ def project_memory_actor(project_id: str) -> MemoryActor:
     return MemoryActor(ACTOR_TYPE_PROJECT, project_id)
 
 
+# One document per role: its current focus, open threads and decisions in flight.
+WORKING_STATE = "working-state"
+
+
+def working_state_path(identity_id: str) -> str:
+    """Where a role keeps its working-state document."""
+    return f"{identity_area(identity_id)}/{WORKING_STATE}"
+
+
 def identity_area(identity_id: str) -> str:
     """The area one role writes, e.g. ``/identities/orchestrator`` for the Lead."""
     return f"{IDENTITIES_AREA}/{identity_id}"
@@ -41,12 +50,15 @@ class ProjectMemoryCaller:
     :param identity_id: The role the calling session holds, or ``None`` for a person
         or an agent session that holds no role.
     :param may_edit: Whether a person caller may change the project.
+    :param main_session: Whether an agent call came from the role's own session rather
+        than a sub-agent acting for it; only that session updates the working state.
     """
 
     project_id: str
     is_agent: bool
     identity_id: str | None
     may_edit: bool
+    main_session: bool = True
 
     @property
     def actor(self) -> MemoryActor:
@@ -96,6 +108,15 @@ def require_project_memory_write(caller: ProjectMemoryCaller, path: str) -> None
         raise OmnigentError(
             f"Project memory paths start with {SHARED_AREA}/ or {IDENTITIES_AREA}/<role>/",
             code=ErrorCode.INVALID_INPUT,
+        )
+    if (
+        caller.is_agent
+        and caller.identity_id is not None
+        and not caller.main_session
+        and path == working_state_path(caller.identity_id)
+    ):
+        raise OmnigentError(
+            "Only the role's own session updates its working state", code=ErrorCode.FORBIDDEN
         )
     areas = caller.writable_areas()
     if any(path_in_prefix(path, area) for area in areas):

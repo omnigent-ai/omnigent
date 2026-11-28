@@ -279,3 +279,35 @@ async def test_a_runner_call_without_its_session_never_reaches_personal_memory(c
     assert (await client.get("/v1/memory/entries", headers=token_only)).status_code == 403
     # A person's own call, with no runner involved, still reaches their memory.
     assert (await client.get("/v1/memory/entries", headers=_as_user(ALICE))).status_code == 200
+
+
+async def test_only_the_roles_own_session_updates_its_working_state(client, db_uri):
+    project = (
+        await client.post("/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE))
+    ).json()
+    pm = (
+        await client.post(
+            f"/v1/projects/{project['id']}/identities",
+            json={"name": "PM", "instructions": "Plan."},
+            headers=_as_user(ALICE),
+        )
+    ).json()
+    pm_agent = _session_headers(db_uri, pm["active_session_id"], ALICE)
+    child = SqlAlchemyConversationStore(db_uri).create_conversation(
+        parent_conversation_id=pm["active_session_id"]
+    )
+    SqlAlchemyPermissionStore(db_uri).grant(ALICE, child.id, LEVEL_OWNER)
+    sub_agent = _session_headers(db_uri, child.id, ALICE)
+    state = f"/identities/{pm['id']}/working-state"
+
+    def put(headers, path):
+        return client.put(
+            "/v1/memory/entry", json={"path": path, "content": "Focus: launch"}, headers=headers
+        )
+
+    assert (await put(pm_agent, "/working-state")).json()["path"] == state
+    # A sub-agent reads it and writes the role's other notes, but doesn't rewrite it.
+    assert (await put(sub_agent, state)).status_code == 403
+    assert (await put(sub_agent, "/notes/x")).status_code == 200
+    got = await client.get("/v1/memory/entry", params={"path": state}, headers=sub_agent)
+    assert got.json()["content"] == "Focus: launch"

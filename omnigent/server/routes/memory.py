@@ -235,7 +235,11 @@ def create_memory_router(
         # The role is the project session's, which its sub-agents act for.
         role = project_role_of_session(project, root.id, conversation_store, project_store)
         return ProjectMemoryCaller(
-            project.id, is_agent=True, identity_id=role["id"] if role else None, may_edit=False
+            project.id,
+            is_agent=True,
+            identity_id=role["id"] if role else None,
+            may_edit=False,
+            main_session=root.id == source.id,
         )
 
     def resolve_scope(request: Request) -> MemoryActor | ProjectMemoryCaller:
@@ -323,7 +327,11 @@ def create_memory_router(
             raise missing
         role = project_role_of_session(project, root.id, conversation_store, project_store)
         return ProjectMemoryCaller(
-            project.id, is_agent=True, identity_id=role["id"] if role else None, may_edit=False
+            project.id,
+            is_agent=True,
+            identity_id=role["id"] if role else None,
+            may_edit=False,
+            main_session=root.id == source.id,
         )
 
     def scoped(request: Request) -> tuple[MemoryActor, ProjectMemoryCaller | None]:
