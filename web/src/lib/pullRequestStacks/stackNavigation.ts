@@ -204,9 +204,15 @@ export interface StackFoldState {
 
 export const STACK_FOLDED: StackFoldState = { expandedAll: false, revealed: new Set() };
 
-/** A row's identity across reads: its PR, or its branch where it has none yet. */
-export function stackRowKey(node: Pick<StackNode, "ref" | "branch">): string {
-  return node.ref ? node.ref.url : `branch:${node.branch}`;
+/**
+ * A row's identity across reads: its PR, or its branch where it has none yet. A member in
+ * another repository with no link has neither, so its place in the stack stands for it.
+ */
+export function stackRowKey(
+  node: Pick<StackNode, "ref" | "branch"> & Partial<Pick<StackNode, "external" | "depth">>,
+): string {
+  if (node.ref) return node.ref.url;
+  return node.external ? `elsewhere:${node.depth}` : `branch:${node.branch}`;
 }
 
 export type StackFoldSegment<Row> =

@@ -207,6 +207,23 @@ describe("readNativeStack", () => {
     expect(read.entries.map((entry) => entry.ref.number)).toEqual([102]);
   });
 
+  it("keeps no member in another repository that GitHub lists twice", () => {
+    const elsewhere = member(101, { url: url(101, "other/app") });
+    const read = readNativeStack(
+      answer([101, 101, 102], {
+        nodes: [
+          { position: 1, pullRequest: elsewhere },
+          { position: 2, pullRequest: elsewhere },
+          { position: 3, pullRequest: member(102) },
+        ],
+      }),
+      SELF,
+    );
+    expect(read.kind).toBe("stacked-partial");
+    if (read.kind !== "stacked-partial") return;
+    expect(read.gaps).toContain("duplicate-member");
+  });
+
   it("keeps a member the host left out as outside the repository as external, with no link", () => {
     const outside = answer([101, 102], {
       nodes: [

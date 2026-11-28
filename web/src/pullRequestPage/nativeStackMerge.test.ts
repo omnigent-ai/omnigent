@@ -85,6 +85,13 @@ describe("nativeStackMergeHandoff", () => {
     expect(nativeStackAnswerHandoff(outside, SELF.url)?.unmergedBelow).toBeNull();
   });
 
+  it("still counts the PRs below when the one in another repository is above", () => {
+    const above = answer(["MERGED", "OPEN", "OPEN", "OPEN"], 3);
+    above.stack!.entries.nodes[3] = { position: 4, pullRequest: null, outsideRepository: true };
+    expect(nativeStackMergeHandoff(stackOf(above), SELF.url)?.unmergedBelow).toBe(1);
+    expect(nativeStackAnswerHandoff(above, SELF.url)?.unmergedBelow).toBe(1);
+  });
+
   it("can't count the PRs below when one is in another repository, even with its link", () => {
     const linked = answer(["OPEN", "OPEN", "OPEN"], 3);
     const elsewhere = "https://github.com/other/lib/pull/101";

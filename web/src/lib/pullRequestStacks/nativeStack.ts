@@ -200,12 +200,16 @@ export function readNativeStack(
   }
   // A PR listed twice can't say which place is its own: neither is kept.
   const listed = new Map<string, number>();
-  for (const entry of candidates) {
-    const key = stackRefKey(entry.ref);
+  for (const { ref } of [...candidates, ...outside]) {
+    if (!ref) continue;
+    const key = stackRefKey(ref);
     listed.set(key, (listed.get(key) ?? 0) + 1);
   }
-  const entries = candidates.filter((entry) => listed.get(stackRefKey(entry.ref)) === 1);
-  if (entries.length !== candidates.length) gaps.add("duplicate-member");
+  const once = (ref: StackPullRequestRef | null) => !ref || listed.get(stackRefKey(ref)) === 1;
+  const entries = candidates.filter((entry) => once(entry.ref));
+  if (entries.length !== candidates.length || !outside.every((entry) => once(entry.ref))) {
+    gaps.add("duplicate-member");
+  }
   const selfPosition =
     entries.find((entry) => entry.ref.number === self.number && sameRepository(entry.ref, self))
       ?.position ?? null;

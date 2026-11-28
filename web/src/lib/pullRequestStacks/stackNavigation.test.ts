@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { EXAMPLE_STACK_FORMAT, withPullRequestIntegrations } from "@/test/pullRequestIntegrations";
 import { parseStack } from "@/lib/pullRequestStacks/stackFormats";
-import type { StackParse } from "@/lib/pullRequestStacks/stackModel";
+import type { StackNode, StackParse } from "@/lib/pullRequestStacks/stackModel";
 import {
   AT_STACK_BASE,
   AT_STACK_TOP,
@@ -355,6 +355,27 @@ describe("foldStackRows", () => {
     segments.map((segment) =>
       segment.kind === "row" ? segment.row : [segment.rows[0], segment.rows.at(-1)],
     );
+
+  it("keeps two folded gaps of members elsewhere with no link apart", () => {
+    // GitHub's stack of 20, this PR 10th, every other member in another repository unnamed.
+    const nodes: StackNode[] = Array.from({ length: 20 }, (_, index) => ({
+      depth: index,
+      parentIndex: index === 0 ? null : index - 1,
+      branch: "",
+      ref:
+        index === 9
+          ? { url: prUrl(110), host: "github.com", repository: "acme/app", number: 110 }
+          : null,
+      external: index !== 9,
+      markers: { current: index === 9, merged: false },
+    }));
+    const gaps = foldStackRows(nodes, 9, stackRowKey, STACK_FOLDED).filter(
+      (segment) => segment.kind === "gap",
+    );
+    expect(gaps).toHaveLength(2);
+    const keys = gaps.flatMap((gap) => gap.keys);
+    expect(new Set(keys).size).toBe(keys.length);
+  });
 
   it("shows a stack of up to twelve rows whole, and folds a longer one", () => {
     expect(shape(foldStackRows(rows(12), 5, keyOf, STACK_FOLDED))).toEqual(rows(12));
