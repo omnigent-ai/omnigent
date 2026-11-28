@@ -1,5 +1,5 @@
-// A session-free pull request view reads a PR only through the session that links it, and with
-// none known asks nothing at all, so the view can say so plainly instead of failing.
+// A session-free pull request view reads a PR, its files and its diff only through the session
+// that links it, and with none known asks nothing at all, so the view can say so plainly.
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, renderHook, waitFor } from "@testing-library/react";
@@ -28,7 +28,11 @@ import {
   SessionFreePullRequestScopeContext,
 } from "@/hooks/sessionFreePullRequestScope";
 
-import { usePullRequestInfo } from "./usePullRequests";
+import {
+  usePullRequestChangedFiles,
+  usePullRequestDiff,
+  usePullRequestInfo,
+} from "./usePullRequests";
 
 const SCOPE = "pull-requests-page";
 const PR = "https://github.com/acme/app/pull/7";
@@ -44,8 +48,12 @@ const INFO = {
 };
 
 function read(scope: SessionFreePullRequestScope) {
+  return readWith(scope, () => usePullRequestInfo(SCOPE, { prUrl: PR }));
+}
+
+function readWith<Result>(scope: SessionFreePullRequestScope, hook: () => Result) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return renderHook(() => usePullRequestInfo(SCOPE, { prUrl: PR }), {
+  return renderHook(hook, {
     wrapper: ({ children }: { children: ReactNode }) => (
       <QueryClientProvider client={client}>
         <SessionFreePullRequestScopeContext.Provider value={scope}>
@@ -88,4 +96,38 @@ it("reads a PR through the host of the session that links it", async () => {
   });
   await waitFor(() => expect(result.current.data?.pr?.title).toBe("Linked elsewhere"));
   expect(requestedSessions()).toEqual(["conv_auth"]);
+});
+
+it("reads a PR's files and diff through the session that links it", async () => {
+  fetchMock.mockImplementation(async (input: RequestInfo | URL) =>
+    String(input).includes("/diff")
+      ? new Response(JSON.stringify({ object: "session.github.pr_diff", patch: "" }))
+      : new Response(JSON.stringify({ object: "list", data: [], has_more: false })),
+  );
+  const { result } = readWith(
+    {
+      id: SCOPE,
+      linkingSessionOf: (url) => (url === PR ? { id: "conv_auth", name: "auth" } : undefined),
+    },
+    () => ({
+      files: usePullRequestChangedFiles(SCOPE, true, PR),
+      diff: usePullRequestDiff(SCOPE, true, PR),
+    }),
+  );
+  await waitFor(() => expect(result.current.files.isSuccess).toBe(true));
+  await waitFor(() => expect(result.current.diff.isSuccess).toBe(true));
+  expect(new Set(requestedSessions())).toEqual(new Set(["conv_auth"]));
+});
+
+it("asks nothing for a PR's files or diff when no known session links it", async () => {
+  const { result } = readWith({ id: SCOPE }, () => ({
+    files: usePullRequestChangedFiles(SCOPE, true, PR),
+    diff: usePullRequestDiff(SCOPE, true, PR),
+  }));
+  await new Promise((resolve) => {
+    setTimeout(resolve, 20);
+  });
+  expect(fetchMock).not.toHaveBeenCalled();
+  expect(result.current.files.fetchStatus).toBe("idle");
+  expect(result.current.diff.fetchStatus).toBe("idle");
 });

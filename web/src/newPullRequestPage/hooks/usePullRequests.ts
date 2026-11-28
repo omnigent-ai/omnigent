@@ -39,6 +39,7 @@ import type { TimedThreadsPage } from "@/lib/reviewThreadsReadAt";
 import { withWrittenThread } from "@/lib/reviewThreadsHistory";
 import { useSessionFreePullRequestScope } from "@/hooks/sessionFreePullRequestScope";
 import { usePullRequestViewServeable } from "@/hooks/usePullRequestViewServeable";
+import { usePullRequestReadSession } from "./pullRequestReadSession";
 import type { AuthorProfile } from "@/lib/authorProfile";
 import type { CommentReaction, ReactionContent } from "@/lib/pullRequestCommentReactions";
 import { PULL_REQUEST_LIST_POLL_MS, pacedPollInterval } from "@/lib/pullRequestPolling";
@@ -1495,13 +1496,13 @@ export function usePullRequestChangedFiles(
   prUrl?: string,
   revision?: string,
 ) {
-  const serveable = usePullRequestViewServeable(conversationId);
+  const { readSession, serveable } = usePullRequestReadSession(conversationId, prUrl);
   const retry = useRunnerOfflineRetry(serveable !== false);
   return useQuery({
-    ...pullRequestChangedFilesQueryOptions(conversationId, prUrl, revision),
+    ...pullRequestChangedFilesQueryOptions(readSession, prUrl, revision),
     // Only a PR has files to show — skip the call in every no-PR / unavailable
     // / unauthenticated state (the panel shows an empty state instead).
-    enabled: !!conversationId && hasPr && serveable !== false,
+    enabled: !!readSession && hasPr && serveable !== false,
     retry,
     retryDelay: runnerOfflineRetryDelay,
   });
@@ -1633,11 +1634,11 @@ export function usePullRequestDiff(
   prUrl?: string,
   revision?: string,
 ) {
-  const serveable = usePullRequestViewServeable(conversationId);
+  const { readSession, serveable } = usePullRequestReadSession(conversationId, prUrl);
   const retry = useRunnerOfflineRetry(serveable !== false);
   return useQuery({
-    ...pullRequestDiffQueryOptions(conversationId, prUrl, revision),
-    enabled: !!conversationId && hasPr && serveable !== false,
+    ...pullRequestDiffQueryOptions(readSession, prUrl, revision),
+    enabled: !!readSession && hasPr && serveable !== false,
     retry,
     retryDelay: runnerOfflineRetryDelay,
   });
