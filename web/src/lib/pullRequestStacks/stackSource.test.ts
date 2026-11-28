@@ -138,6 +138,22 @@ describe("registering stack sources", () => {
     expect(mergeStackSources([], [sourceNamed(GITHUB_NATIVE_SOURCE_ID)], report)).toEqual([]);
     expect(report).toHaveBeenCalledWith(expect.stringMatching(/reserved/));
   });
+
+  it("refuses GitHub's id on a later registration too, and replaces only the source re-registered", () => {
+    const first = sourceNamed("example");
+    const other = sourceNamed("other");
+    const reloaded = sourceNamed("example", { fromWire: () => undefined });
+    const spoof = sourceNamed(GITHUB_NATIVE_SOURCE_ID, { fromWire: () => answerFor(true) });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      registerPullRequestIntegrations({ stackSources: [first, other] });
+      registerPullRequestIntegrations({ stackSources: [spoof, reloaded] });
+      expect(stackSources()).toEqual([GITHUB_NATIVE_STACK_SOURCE, reloaded, other]);
+      expect(error).toHaveBeenCalledWith(expect.stringMatching(/reserved/));
+    } finally {
+      error.mockRestore();
+    }
+  });
 });
 
 describe("readPullRequestStack", () => {
