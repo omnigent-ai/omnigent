@@ -317,6 +317,22 @@ describe("firstInStack and lastInStack", () => {
     });
   });
 
+  it("says a neighbor in another repository with no link is there, not that it isn't pushed", () => {
+    const parse = stackOf(
+      [
+        [0, "stack/below"],
+        [1, 101],
+        [2, "stack/above"],
+      ],
+      101,
+    );
+    // GitHub's stack names members elsewhere with no link, which reads like an unpushed branch.
+    parse.nodes[0] = { ...parse.nodes[0], branch: "", external: true };
+    parse.nodes[2] = { ...parse.nodes[2], branch: "", external: true };
+    expect(previousInStack(parse)).toEqual({ kind: "unavailable", reason: IN_OTHER_REPOSITORY });
+    expect(nextInStack(parse)).toEqual({ kind: "unavailable", reason: IN_OTHER_REPOSITORY });
+  });
+
   it("can't open an end that isn't pushed or is in another repository", () => {
     const parse = stackOf(
       [

@@ -45,10 +45,10 @@ function countUnmergedBelow(stack: PullRequestStackView): number | null {
   return countUnmergedNodesBelow(stack.parse);
 }
 
-/** The unmerged PRs below this one; null where one in another repository has no known state. */
+/** The unmerged PRs below this one; null where one is in another repository, whose state is unknown. */
 function countUnmergedNodesBelow(parse: StackParse): number | null {
   const below = parse.nodes.slice(0, parse.selfIndex);
-  if (below.some((node) => node.external && !node.ref)) return null;
+  if (below.some((node) => node.external)) return null;
   return below.filter((node) => !node.markers.merged).length;
 }
 

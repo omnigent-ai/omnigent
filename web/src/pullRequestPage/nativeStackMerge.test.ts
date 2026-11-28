@@ -85,6 +85,14 @@ describe("nativeStackMergeHandoff", () => {
     expect(nativeStackAnswerHandoff(outside, SELF.url)?.unmergedBelow).toBeNull();
   });
 
+  it("can't count the PRs below when one is in another repository, even with its link", () => {
+    const linked = answer(["OPEN", "OPEN", "OPEN"], 3);
+    const elsewhere = "https://github.com/other/lib/pull/101";
+    linked.stack!.entries.nodes[0]!.pullRequest!.url = elsewhere;
+    expect(nativeStackMergeHandoff(stackOf(linked), SELF.url)?.unmergedBelow).toBeNull();
+    expect(nativeStackAnswerHandoff(linked, SELF.url)?.unmergedBelow).toBeNull();
+  });
+
   it("counts none below only where a partial read shows this PR at the base", () => {
     const middle = stackOf(answer(["OPEN", "OPEN", "OPEN"], 3, { size: 9, hasNextPage: true }));
     expect(nativeStackMergeHandoff(middle, SELF.url)).toEqual({

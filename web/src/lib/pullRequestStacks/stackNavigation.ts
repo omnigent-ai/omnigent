@@ -64,8 +64,10 @@ export function previousInStack(parse: StackParse): StackStep {
   const parentIndex = parse.nodes[parse.selfIndex].parentIndex;
   if (parentIndex === null) return { kind: "unavailable", reason: AT_STACK_BASE };
   const parent = destination(parse, parentIndex);
-  if (!parent.node.ref) return { kind: "unavailable", reason: PARENT_NOT_PUSHED };
-  if (!parent.url) return { kind: "unavailable", reason: IN_OTHER_REPOSITORY };
+  if (!parent.url) {
+    const reason = parent.node.external ? IN_OTHER_REPOSITORY : PARENT_NOT_PUSHED;
+    return { kind: "unavailable", reason };
+  }
   return { kind: "go", destination: parent };
 }
 
@@ -85,7 +87,7 @@ export function nextInStack(parse: StackParse): StackStep {
   if (child.url) return { kind: "go", destination: child };
   return {
     kind: "unavailable",
-    reason: child.node.ref ? IN_OTHER_REPOSITORY : CHILD_NOT_PUSHED,
+    reason: child.node.external ? IN_OTHER_REPOSITORY : CHILD_NOT_PUSHED,
   };
 }
 
