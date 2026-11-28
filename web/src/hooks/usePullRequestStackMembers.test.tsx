@@ -333,16 +333,25 @@ describe("usePullRequestStackMembers", () => {
       pullRequestStackMembersQueryKey("s1", "id", [100], "u2"),
     );
     useShell({});
-    answerWith(ANSWER);
+    const pending = heldReads();
     const { result } = renderHook(
       () => usePullRequestStackMembers("s1", URL_102, STACK, REVISION),
       { wrapper: wrapper() },
     );
-    await waitFor(() => expect(result.current.kind).toBe("loaded"));
+    await act(async () => pending[0]!(answerWithParent("OPEN")));
+    await waitFor(() =>
+      expect(result.current).toEqual({ kind: "loaded", answer: answerWithParent("OPEN") }),
+    );
     await act(async () => {
       identity.user = "u2";
       identity.listeners.forEach((listener) => listener());
     });
-    await waitFor(() => expect(reads.calls).toHaveLength(2));
+    // While the second user's read is pending, the first user's members are gone.
+    expect(reads.calls).toHaveLength(2);
+    expect(result.current).toEqual({ kind: "loading" });
+    await act(async () => pending[1]!(answerWithParent("MERGED")));
+    await waitFor(() =>
+      expect(result.current).toEqual({ kind: "loaded", answer: answerWithParent("MERGED") }),
+    );
   });
 });
