@@ -319,8 +319,17 @@ function TextFile({
     () => ({
       comments,
       activeSelection: null,
+      // A click on a mark reports the comment's range; the comment it marks is the one to open.
       onSetActiveSelection: (selection: ActiveSelection | null) => {
-        if (selection?.comment_id) onOpenComment?.(selection.comment_id);
+        const clicked =
+          selection &&
+          comments.find(
+            (comment) =>
+              comment.id === selection.comment_id ||
+              (comment.start_index === selection.start_index &&
+                comment.end_index === selection.end_index),
+          );
+        if (clicked) onOpenComment?.(clicked.id);
       },
       canComment: false,
     }),

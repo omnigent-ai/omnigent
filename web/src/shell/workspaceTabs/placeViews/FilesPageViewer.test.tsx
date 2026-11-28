@@ -373,7 +373,9 @@ describe("FilesPageViewer", () => {
     const options = captured.editor!.commentOptions!;
     expect(options.comments.map((each) => each.id)).toEqual(["open"]);
     expect(options.canComment).toBe(false);
-    act(() => options.onSetActiveSelection({ start_index: 6, end_index: 7, anchor_content: "a" }));
+    act(() =>
+      options.onSetActiveSelection({ start_index: 0, end_index: 5, anchor_content: "const" }),
+    );
     expect(onOpenComment).not.toHaveBeenCalled();
     act(() =>
       options.onSetActiveSelection({
