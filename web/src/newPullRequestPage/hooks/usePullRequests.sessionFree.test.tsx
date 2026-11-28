@@ -28,7 +28,9 @@ import {
   SessionFreePullRequestScopeContext,
 } from "@/hooks/sessionFreePullRequestScope";
 
+import { usePullRequestReadSession } from "./pullRequestReadSession";
 import {
+  fetchPullRequestFileContents,
   usePullRequestChangedFiles,
   usePullRequestDiff,
   usePullRequestInfo,
@@ -130,4 +132,35 @@ it("asks nothing for a PR's files or diff when no known session links it", async
   expect(fetchMock).not.toHaveBeenCalled();
   expect(result.current.files.fetchStatus).toBe("idle");
   expect(result.current.diff.fetchStatus).toBe("idle");
+});
+
+/** Expand a file's unchanged lines as the panel does: through the PR's read session. */
+async function expandLines(scope: SessionFreePullRequestScope) {
+  const { result } = readWith(scope, () => usePullRequestReadSession(SCOPE, PR).readSession);
+  return fetchPullRequestFileContents(result.current, "src/app.ts", "main", { pr_url: PR });
+}
+
+it("expands a file's unchanged lines through the session that links the PR", async () => {
+  fetchMock.mockResolvedValue(
+    new Response(
+      JSON.stringify({
+        object: "session.github.file_diff",
+        path: "src/app.ts",
+        before: "a",
+        after: "b",
+      }),
+    ),
+  );
+  const contents = await expandLines({
+    id: SCOPE,
+    linkingSessionOf: (url) => (url === PR ? { id: "conv_auth", name: "auth" } : undefined),
+  });
+  expect(contents).toMatchObject({ before: "a", after: "b" });
+  expect(requestedSessions()).toEqual(["conv_auth"]);
+});
+
+it("expands nothing, and asks nothing, when no known session links the PR", async () => {
+  const contents = await expandLines({ id: SCOPE });
+  expect(contents).toMatchObject({ before: null, after: null });
+  expect(fetchMock).not.toHaveBeenCalled();
 });

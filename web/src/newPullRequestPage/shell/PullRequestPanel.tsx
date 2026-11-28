@@ -2932,7 +2932,7 @@ export function PullRequestPanelDetails({
   const serveable = usePullRequestViewServeable(conversationId);
   const sessionFree = useSessionFreePullRequestScope(conversationId);
   // A session-free view reads the PR's files through the session that links it.
-  const fileReadSession = usePullRequestReadSession(conversationId, prUrl).readSession ?? "";
+  const fileReadSession = usePullRequestReadSession(conversationId, prUrl).readSession;
   const changes = usePullRequestChangedFiles(conversationId, hasPr, prUrl, revision);
   // Only the new page shows stacks; the classic panel keeps its description as it is.
   const {

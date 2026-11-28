@@ -1514,11 +1514,15 @@ export function usePullRequestChangedFiles(
  * as a hook. Returns `""` sides normalized by the caller.
  */
 export async function fetchPullRequestFileContents(
-  conversationId: string,
+  conversationId: string | undefined,
   path: string,
   base: string | undefined,
   selected?: { pr_url: string; previous_path?: string; head_sha?: string; base_sha?: string },
 ): Promise<PullRequestFileDiffResponse> {
+  // With no session to read through, such as a session-free PR no session links, ask nothing.
+  if (!conversationId) {
+    return { object: "session.github.file_diff", path, before: null, after: null };
+  }
   return readPullRequestRpc<PullRequestFileDiffResponse>(
     conversationId,
     "getPullRequestDiff",
