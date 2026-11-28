@@ -1,8 +1,10 @@
 # Pull request page
 
 The new pull request page shows one pull request in a tab of the tabs sidebar,
-with Summary, Comments, Changes and Commits tabs. It reads and changes the pull
-request through the session's host. It is behind `pull_requests_v2`, which is
+with Overview, Commits and Changes tabs. Overview shows the description, checks,
+reviewers, labels and the merge area, then Activity, which holds the
+conversation and its comment box. Commits shows only where the commits can be
+read. It reads and changes the pull request through the session's host. It is behind `pull_requests_v2`, which is
 off by default. This file maps how the page recovers from a host that doesn't
 answer, how a pending review is finished or discarded, and the commit history.
 
@@ -13,8 +15,8 @@ answer, how a pending review is finished or discarded, and the commit history.
   shows **Can’t reach this session’s machine** and a **Check again** button.
   After the machine comes back online, the page shows **Checking this
   repository** until the machine can reach GitHub.
-- `comment-recovery`: A comment box whose review was started, but whose comment
-  wasn't added, says **Your review was started, but this comment wasn’t
+- `comment-recovery`: A comment box, in Overview's Activity or on a line in
+  Changes, whose review was started but whose comment wasn't added, says **Your review was started, but this comment wasn’t
   added.** Its **Add to review** button sends the comment again. If the review
   is no longer pending, the box says so and offers **Use for a new comment**,
   which keeps the text.
