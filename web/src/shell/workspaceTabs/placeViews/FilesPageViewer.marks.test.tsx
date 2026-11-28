@@ -51,7 +51,8 @@ function Providers({ children }: { children: ReactNode }) {
 
 afterEach(cleanup);
 
-it("opens a comment's thread from a click on its mark in the editor", async () => {
+/** The greeting file with one comment on `ANCHOR`, in the page's real editor. */
+function renderCommentedFile() {
   const start = SOURCE.indexOf(ANCHOR);
   comments.list = [
     {
@@ -91,14 +92,40 @@ it("opens a comment's thread from a click on its mark in the editor", async () =
     { wrapper: Providers },
   );
 
+  return { container, onOpenComment };
+}
+
+/** Click at document position `position`, through the editor's own mouse handling. */
+function clickAt(view: EditorView, target: HTMLElement, position: number) {
+  // jsdom has no layout, so the pointer's position is stubbed.
+  vi.spyOn(view, "posAtCoords").mockReturnValue(position);
+  act(() => view.dispatch({ selection: { anchor: position } }));
+  fireEvent.mouseUp(target);
+}
+
+it("opens a comment's thread from a click on its mark in the editor", async () => {
+  const { container, onOpenComment } = renderCommentedFile();
   await waitFor(() => expect(container.querySelector(".cm-comment")).not.toBeNull());
   const mark = container.querySelector<HTMLElement>(".cm-comment")!;
   expect(mark).toHaveTextContent(ANCHOR);
   const view = EditorView.findFromDOM(mark)!;
-  // jsdom has no layout: the pointer lands where the mark's text starts, plus a character.
-  const inside = view.posAtDOM(mark) + 1;
-  vi.spyOn(view, "posAtCoords").mockReturnValue(inside);
-  act(() => view.dispatch({ selection: { anchor: inside } }));
-  fireEvent.mouseUp(mark);
+  clickAt(view, mark, view.posAtDOM(mark) + 1);
   expect(onOpenComment).toHaveBeenCalledWith("c1");
+});
+
+it("neither marks nor opens a comment while the file has unsaved edits", async () => {
+  const { container, onOpenComment } = renderCommentedFile();
+  await waitFor(() => expect(container.querySelector(".cm-comment")).not.toBeNull());
+  const mark = container.querySelector<HTMLElement>(".cm-comment")!;
+  const view = EditorView.findFromDOM(mark)!;
+  const markStart = view.posAtDOM(mark);
+  // An unsaved edit above the mark; saving is stubbed out, so it stays unsaved.
+  const inserted = "# moved\n";
+  act(() => view.dispatch({ changes: { from: 0, insert: inserted } }));
+  await waitFor(() => expect(container.querySelector(".cm-comment")).toBeNull());
+  // Neither where the mark was nor where it moved to opens the thread, which would leave the edit.
+  clickAt(view, view.contentDOM, markStart + 1);
+  clickAt(view, view.contentDOM, markStart + inserted.length + 1);
+  expect(onOpenComment).not.toHaveBeenCalled();
+  expect(view.state.doc.toString()).toBe(inserted + SOURCE);
 });

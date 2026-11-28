@@ -23,7 +23,7 @@ import {
 } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { useComments } from "@/hooks/useComments";
+import { type Comment, useComments } from "@/hooks/useComments";
 import { useComparisonFileDiff } from "@/hooks/useComparisonFileDiff";
 import { useFileContent } from "@/hooks/useFileContent";
 import { useStickyScroll } from "@/lib/fileViewPreferences";
@@ -313,7 +313,10 @@ function TextFile({
   onOpenComment?: (commentId: string) => void;
 }) {
   const [dirty, setDirty] = useState(false);
-  const comments = useOpenFileComments(conversationId, path, content);
+  const openComments = useOpenFileComments(conversationId, path, content);
+  // Comments anchor to the saved file, and opening one leaves the editor, so unsaved edits
+  // show no marks and a click opens nothing.
+  const comments = dirty ? NO_COMMENTS : openComments;
   // Marks only: a click on one opens its thread; new comments start in the app's viewer.
   const commentOptions = useMemo(
     () => ({
@@ -364,6 +367,8 @@ function TextFile({
     </>
   );
 }
+
+const NO_COMMENTS: readonly Comment[] = [];
 
 /** The file's open comments, anchored in `content` as the Diffs review anchors them. */
 function useOpenFileComments(conversationId: string, path: string, content: string) {
