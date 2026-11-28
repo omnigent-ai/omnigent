@@ -46,10 +46,13 @@ import { resetCommentChangeRetirementForTests } from "@/pullRequestComments/comm
 import { resetCommentEditsForTests } from "@/pullRequestComments/commentEditStore";
 import { usePullRequestCommentEditing } from "@/pullRequestComments/usePullRequestCommentEditing";
 
+import { hostPendingRoute } from "./hostPendingRoute";
 import { resetHostReviewsForTests } from "./hostReviews";
 import {
+  PENDING_DRAFTS_UNRESOLVED,
   PENDING_REVIEW_END_UNRESOLVED,
   resetPendingReviewChangesForTests,
+  sendPendingReviewChange,
 } from "./pendingReviewChanges";
 import { resetPendingSummariesForTests } from "./pendingReviewSummary";
 import { invalidatePendingReview } from "./usePendingReview";
@@ -417,6 +420,32 @@ describe("finishing a pending review through the session's host", () => {
     act(() => view.result.current.draft.confirmDelete());
     expect(methodsSent()).toEqual(["submitPendingReview"]);
     expect(view.result.current.draft.entry.message).toBe(PENDING_REVIEW_END_UNRESOLVED);
+  });
+
+  it("sends no draft's delete while another draft's add isn't confirmed", async () => {
+    const view = await renderPendingMenu(DRAFT_CHANGES);
+    host.write.mockRejectedValueOnce(new PullRequestMaybeSentError("lost"));
+    const added = await sendPendingReviewChange(PR, hostPendingRoute(SESSION, PR)!, {
+      kind: "draft_add",
+      body: "And here?",
+      place: {
+        kind: "lines",
+        path: "src/parser.py",
+        side: "RIGHT",
+        line: 9,
+        startLine: null,
+        headSha: HEAD,
+        baseSha: HEAD,
+      },
+      pendingReviewId: REVIEW_ID,
+      expectedHead: HEAD,
+    });
+    expect(added.kind).toBe("held");
+
+    act(() => view.result.current.draft.setDeleteAsked(true));
+    act(() => view.result.current.draft.confirmDelete());
+    expect(methodsSent()).toEqual(["addPendingReviewComment"]);
+    expect(view.result.current.draft.entry.message).toBe(PENDING_DRAFTS_UNRESOLVED);
   });
 
   it("tells an editor the submit is the owner's and sends nothing", async () => {

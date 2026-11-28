@@ -25,6 +25,8 @@ import { HOST_ACTOR } from "@/pullRequestPage/usePullRequestStateAction";
 import { hostPendingIdentity } from "@/pullRequestReviews/hostPendingRoute";
 import {
   PENDING_REVIEW_END_UNRESOLVED,
+  PENDING_DRAFTS_UNRESOLVED,
+  pendingDraftChangeUnresolved,
   pendingReviewEndUnresolved,
 } from "@/pullRequestReviews/pendingReviewChanges";
 import type { CommentEditActions } from "./commentActions";
@@ -211,6 +213,11 @@ export function usePullRequestCommentEditing(
     // A draft's review being submitted or discarded, or left unconfirmed, takes no change to it.
     if (pendingReviewId && pendingReviewEndUnresolved(owner, prUrl, hostPendingIdentity(host))) {
       updateCommentEdit(key, (stored) => ({ ...stored, message: PENDING_REVIEW_END_UNRESOLVED }));
+      return;
+    }
+    // Nor while another draft change in the review is out or unconfirmed.
+    if (pendingReviewId && pendingDraftChangeUnresolved(owner, prUrl, hostPendingIdentity(host))) {
+      updateCommentEdit(key, (stored) => ({ ...stored, message: PENDING_DRAFTS_UNRESOLVED }));
       return;
     }
     const requestId = newRequestId();

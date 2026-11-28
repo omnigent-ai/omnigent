@@ -300,12 +300,13 @@ export async function sendPendingReviewChange(
     return { kind: "refused", code: "busy", message: PENDING_CHANGE_BUSY };
   }
   const owner = draftOwner();
-  // No draft goes into a review being ended, and no review is discarded over a draft change.
+  // No draft goes into a review being ended. While any draft change in the review is out or
+  // unconfirmed, no other change goes: neither another draft's nor the review's discard.
   const identity = hostPendingIdentity(route);
   if (pendingReviewEndUnresolved(owner, prUrl, identity)) {
     return { kind: "refused", code: "review_unresolved", message: PENDING_REVIEW_END_UNRESOLVED };
   }
-  if (change.kind === "discard" && pendingDraftChangeUnresolved(owner, prUrl, identity)) {
+  if (pendingDraftChangeUnresolved(owner, prUrl, identity)) {
     return { kind: "refused", code: "drafts_unresolved", message: PENDING_DRAFTS_UNRESOLVED };
   }
   const sentAs: PendingSentAs = {
