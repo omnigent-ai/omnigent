@@ -41,6 +41,7 @@ import { personLabel, RequesterName } from "./TicketActor";
 import { markdownPlainText } from "@/lib/markdownPlainText";
 import { cn } from "@/lib/utils";
 import { shownLoadError, TicketError, TicketLabels, TicketLoadError } from "./TicketControls";
+import { TicketApprovalBadge } from "./TicketApprovals";
 import { TicketShipBlocker } from "./TicketShipBlocker";
 import { TicketStageBadge } from "./TicketStageAppearance";
 import { TicketAgentIcons, TicketAgentIconsSpace } from "./TicketAgentIcons";
@@ -720,6 +721,7 @@ function TicketCardContent({
         )}
       </div>
       <TicketShipBlocker projectId={ticket.project_id} ticketId={ticket.id} variant="card" />
+      <TicketApprovalBadge ticket={ticket} />
       {ticket.labels.length > 0 && (
         <TicketLabels labels={ticket.labels} compact waitingOn={ticket.waiting_on} />
       )}

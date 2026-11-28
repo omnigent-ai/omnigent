@@ -78,6 +78,7 @@ import { TicketCostBadge } from "./ProjectCost";
 import { PersonaAvatar } from "@/components/PersonaAvatar";
 import { SessionImage } from "@/components/SessionImage";
 import { MentionTextarea } from "./MentionTextarea";
+import { TicketApprovalBox } from "./TicketApprovals";
 import { TicketDecisionBox } from "./TicketDecisionBox";
 import { needsWhom } from "./ticketWaitingOn";
 import { TicketAnswerReceipt } from "./TicketAnswerReceipt";
@@ -692,6 +693,10 @@ function TicketDetails({
                 />
               </div>
               <TicketError error={configuration.error} />
+              <TicketApprovalBox
+                ticket={ticket}
+                sessionName={(sessionId) => personaLookup(sessionId)}
+              />
               {ticket.my_answer &&
                 !(ticket.waiting_on && needsWhom(ticket.waiting_on, viewerId)?.kind === "you") && (
                   <TicketAnswerReceipt

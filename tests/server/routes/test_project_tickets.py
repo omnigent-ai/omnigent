@@ -875,6 +875,7 @@ async def test_board_api_lifecycle_and_no_deletion(project_client):
         "agents": [],
         "agents_has_more": False,
         "has_running_agents": False,
+        "pending_approvals": [],
         "final_update": None,
         "needs_final_update": True,
         "product_approvers": [],
@@ -959,6 +960,7 @@ async def test_custom_stage_api_and_ticket_tools_share_real_project_definitions(
         "agents": [],
         "agents_has_more": False,
         "has_running_agents": False,
+        "pending_approvals": [],
         "final_update": None,
         "needs_final_update": False,
         "product_approvers": [],
@@ -2152,3 +2154,51 @@ async def test_agent_files_someone_elses_work_under_their_name(multi_user_client
         path, json={"title": "Feature", "requested_by": BOB}, headers=member_agent
     )
     assert member_own.status_code == 201 and member_own.json()["requested_by"] == BOB
+
+
+async def test_a_linked_sessions_pending_approval_shows_on_its_ticket(multi_user_client, db_uri):
+    from omnigent.runtime import pending_elicitations
+
+    client = multi_user_client
+    headers = _as_user(ALICE)
+    project = (
+        await client.post("/v1/projects", json={"name": "Approvals"}, headers=headers)
+    ).json()
+    base = f"/v1/projects/{project['id']}/tickets"
+    asking = (await client.post(base, json={"title": "Weekly task"}, headers=headers)).json()
+    quiet = (await client.post(base, json={"title": "Nothing to approve"}, headers=headers)).json()
+    worker = SqlAlchemyConversationStore(db_uri).create_conversation(project_id=project["id"])
+    SqlAlchemyPermissionStore(db_uri).grant(ALICE, worker.id, LEVEL_OWNER)
+    linked = await client.post(
+        f"{base}/{asking['id']}/sessions", json={"session_id": worker.id}, headers=headers
+    )
+    assert linked.status_code == 200
+    event = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "elicit_weekly",
+        "method": "elicitation/create",
+        "params": {
+            "mode": "url",
+            "message": "Agent wants to create scheduled task 'Weekly'. Approve?",
+            "requestedSchema": {},
+            "phase": "tool_call",
+            "policy_name": "__ask_on_scheduled_task_change",
+        },
+    }
+    pending_elicitations.record_publish(worker.id, event)
+    try:
+        rows = {row["id"]: row for row in (await client.get(base, headers=headers)).json()["data"]}
+        assert rows[asking["id"]]["pending_approvals"] == [
+            {"session_id": worker.id, "event": event}
+        ]
+        assert rows[quiet["id"]]["pending_approvals"] == []
+        one = (await client.get(f"{base}/{asking['id']}", headers=headers)).json()
+        assert [item["event"]["elicitation_id"] for item in one["pending_approvals"]] == [
+            "elicit_weekly"
+        ]
+        # Answered, it leaves the ticket.
+        pending_elicitations.resolve(worker.id, "elicit_weekly")
+        rows = {row["id"]: row for row in (await client.get(base, headers=headers)).json()["data"]}
+        assert rows[asking["id"]]["pending_approvals"] == []
+    finally:
+        pending_elicitations.resolve(worker.id, "elicit_weekly")

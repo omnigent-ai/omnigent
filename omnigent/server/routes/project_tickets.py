@@ -212,6 +212,26 @@ def _has_running_agents(
 
 _logger = logging.getLogger(__name__)
 
+# Approval prompts shown on one ticket; more stay in the Inbox.
+TICKET_APPROVALS_MAX = 5
+
+
+def _pending_approvals(session_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+    """Each session's parked approval prompts, from the in-process index.
+
+    A sub-agent's prompt is mirrored into its parent's list, so a role's Task
+    agents' prompts show under the role's session too.
+    """
+    from omnigent.runtime import pending_elicitations
+
+    counts = pending_elicitations.counts_for(list(dict.fromkeys(session_ids)))
+    return {
+        session_id: pending_elicitations.snapshot_for(session_id)
+        for session_id, count in counts.items()
+        if count
+    }
+
+
 # Intake tickets one project may file on another project's board per rolling hour.
 INTAKE_TICKETS_PER_HOUR = 10
 INTAKE_REQUESTER_PREFIX = "project:"
@@ -751,12 +771,24 @@ def create_project_tickets_router(
             if who.session_id is None
             else {}
         )
+        # Approvals parked on a ticket's linked sessions, so the ticket and its card
+        # show them; a person looking at the ticket never has to find the role's chat.
+        approvals = (
+            _pending_approvals([sid for linked in links.values() for sid in linked.session_ids])
+            if who.session_id is None
+            else {}
+        )
         for ticket in tickets:
             ticket.update(unseen.get(ticket["id"], {}))
             linked = links[ticket["id"]]
             ticket["has_running_agents"] = _has_running_agents(
                 linked.session_ids, sessions, has_more=linked.has_more
             )
+            ticket["pending_approvals"] = [
+                {"session_id": sid, "event": event}
+                for sid in linked.session_ids
+                for event in approvals.get(sid, ())
+            ][:TICKET_APPROVALS_MAX]
             distinct = dict.fromkeys(
                 metadata[sid] for sid in linked.session_ids if sid in metadata
             )

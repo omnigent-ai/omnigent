@@ -80,6 +80,11 @@ export interface ProjectTicket {
     persona?: string | null;
   }[];
   agents_has_more?: boolean;
+  /**
+   * Approval prompts parked on the ticket's linked sessions, as raw
+   * `response.elicitation_request` events; for people, absent on older servers.
+   */
+  pending_approvals?: { session_id: string; event: Record<string, unknown> }[];
   latest_update: string;
   /**
    * Newest comment by a person or for the human; stage moves and label edits don't
