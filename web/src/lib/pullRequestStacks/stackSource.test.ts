@@ -162,7 +162,8 @@ describe("readPullRequestStack", () => {
       SELF,
     );
     expect(asked).toEqual(["first", "malformed", "second"]);
-    expect(transport).toHaveBeenCalledTimes(3);
+    // Every source names the same method, so the host is asked once.
+    expect(transport).toHaveBeenCalledTimes(1);
     expect(read?.sourceId).toBe("second");
   });
 
@@ -172,12 +173,31 @@ describe("readPullRequestStack", () => {
     expect(read?.sourceId).toBe("a");
   });
 
-  it("fails as a whole when a source's read fails, so no later source decides", async () => {
+  it("fails when the first source can't answer, so no later source decides", async () => {
     transport.mockRejectedValueOnce(new Error("deadline")).mockResolvedValue(answerFor(true));
     await expect(
       readPullRequestStack([sourceNamed("a"), sourceNamed("b")], "s1", SELF),
     ).rejects.toThrow("deadline");
     expect(transport).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps an earlier source's answer when a later source fails", async () => {
+    transport.mockResolvedValue(answerFor(false));
+    const failing = sourceNamed("b", {
+      fromWire: () => {
+        throw new Error("malformed");
+      },
+    });
+    const read = await readPullRequestStack([sourceNamed("a"), failing], "s1", SELF);
+    expect(read?.sourceId).toBe("a");
+    // A host without stacks is an answer too, which a later failure leaves standing.
+    transport.mockResolvedValue({ supported: false });
+    await expect(readPullRequestStack([sourceNamed("a"), failing], "s1", SELF)).resolves.toBe(
+      undefined,
+    );
+    await expect(readPullRequestStack([failing, sourceNamed("a")], "s1", SELF)).rejects.toThrow(
+      "malformed",
+    );
   });
 
   it("reads no source whose method the session's route doesn't serve", () => {

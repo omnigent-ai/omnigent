@@ -100,26 +100,30 @@ export function setNativeStackHostReadForTests(
 /**
  * `source`'s stack for `prUrl` as `sessionId`'s host reads it, or undefined when it can't say.
  * The method is checked again here, so a source that names any other is never called.
+ * `wireFor` gives the host's answer for a method; one read passes it to share each call.
  */
 export async function readStackSource(
   source: PullRequestStackSource,
   sessionId: string,
   prUrl: string,
   signal?: AbortSignal,
+  wireFor: (method: StackSourceMethod) => Promise<unknown> = (method) =>
+    sourceRead(sessionId, method, prUrl, signal),
 ): Promise<NativeStackReadAnswer | undefined> {
   const method: unknown = source.hostMethod;
   if (!isStackSourceMethod(method)) {
     throw new Error(`Pull request stack source ${source.id} names a method it may not call`);
   }
   const readAt = Date.now();
-  const read = source.fromWire(await sourceRead(sessionId, method, prUrl, signal));
+  const read = source.fromWire(await wireFor(method));
   return read && { viewer: read.viewer, answer: read.answer, readAt, sourceId: source.id };
 }
 
 /**
  * The stack `self` is in, read from `sources` in order through `sessionId`'s host, stopping at
- * the first that says it's stacked; else the first source's answer, or undefined. A failed read
- * fails the whole read, so no later source decides for a PR an earlier one couldn't answer for.
+ * the first that says it's stacked; else the first answer a source gave, or undefined. Each method is
+ * called once, whichever sources share it. A failure before any source answers fails the read,
+ * so no later source decides for a PR the first couldn't answer for; after one, it keeps that.
  */
 export async function readPullRequestStack(
   sources: readonly PullRequestStackSource[],
@@ -127,13 +131,30 @@ export async function readPullRequestStack(
   self: StackPullRequestRef,
   signal?: AbortSignal,
 ): Promise<NativeStackReadAnswer | undefined> {
+  const calls = new Map<StackSourceMethod, Promise<unknown>>();
+  const wireFor = (method: StackSourceMethod) => {
+    let call = calls.get(method);
+    if (!call) {
+      call = sourceRead(sessionId, method, self.url, signal);
+      calls.set(method, call);
+    }
+    return call;
+  };
+  let answered = false;
   let first: NativeStackReadAnswer | undefined;
   for (const source of sources) {
-    // oxlint-disable-next-line no-await-in-loop -- A later source is read only if no earlier one stacks the PR.
-    const read = await readStackSource(source, sessionId, self.url, signal);
+    let read: NativeStackReadAnswer | undefined;
+    try {
+      // oxlint-disable-next-line no-await-in-loop -- A later source is read only if no earlier one stacks the PR.
+      read = await readStackSource(source, sessionId, self.url, signal, wireFor);
+    } catch (error) {
+      if (!answered) throw error;
+      return first;
+    }
     const kind = read ? readNativeStack(read.answer, self).kind : null;
     if (kind === "stacked" || kind === "stacked-partial") return read;
     first ??= read;
+    answered = true;
   }
   return first;
 }
