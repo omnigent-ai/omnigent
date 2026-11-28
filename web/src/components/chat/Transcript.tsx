@@ -911,52 +911,6 @@ export function VirtualBubbleList({
     prevFirstKeyRef.current = undefined;
   }
 
-  const virtualizer = useVirtualizer({
-    enabled: !disableVirtualization,
-    count: bubbles.length,
-    getScrollElement: () => scrollEl,
-    // Corrected per row by measureElement; a middling bubble keeps the initial
-    // total close enough that the first paint doesn't jump.
-    estimateSize: () => 280,
-    getItemKey: (index) => {
-      const key = bubbleKey(bubbles[index]!);
-      return rowKeyAliasRef.current.get(key) ?? key;
-    },
-    gap: ROW_GAP_PX,
-    overscan: 6,
-    scrollMargin,
-    // Unrounded, unlike the library default: in-flow rows sit at their exact
-    // heights, so rounded sizes would drift each row off its virtual offset.
-    measureElement: (element, entry, instance) => {
-      const observed = entry?.borderBoxSize?.[0]?.blockSize;
-      if (observed !== undefined) return observed;
-      // On mount the library falls back to a cached size, else the rounded offsetHeight.
-      const key = instance.options.getItemKey(instance.indexFromElement(element));
-      return instance.itemSizeCache.has(key)
-        ? measureElement(element, entry, instance)
-        : element.getBoundingClientRect().height;
-    },
-  });
-
-  // A row mounted mid-scroll is only measured by its ResizeObserver, after the layout
-  // has recorded its shift. Measuring it right after the commit corrects the scroll first.
-  const measureRow = useCallback(
-    (node: HTMLDivElement | null) => {
-      virtualizer.measureElement(node);
-      if (node === null) return;
-      queueMicrotask(() => {
-        const key = node.dataset.bubbleKey;
-        if (!node.isConnected || key === undefined || virtualizer.itemSizeCache.has(key)) return;
-        // The cached offset lags scroll writes until the next scroll event, and the
-        // correction below writes an absolute position built from it.
-        const scroller = virtualizer.scrollElement;
-        if (scroller) virtualizer.scrollOffset = scroller.scrollTop;
-        virtualizer.resizeItem(Number(node.dataset.index), node.getBoundingClientRect().height);
-      });
-    },
-    [virtualizer],
-  );
-
   // An assistant bubble is keyed by its first item, so a history page that
   // continues the top turn renames it. Keep rendering it under the key its row
   // already has: React keeps the node (a remount replays the action row's hover
@@ -972,7 +926,6 @@ export function VirtualBubbleList({
     // Flagged in render so the mount-time measurements of this commit's rows
     // (which run before the layout effect below) already see it.
     prependCommitRef.current = true;
-    virtualizer.shouldAdjustScrollPositionOnItemSizeChange = () => false;
     const aliases = rowKeyAliasRef.current;
     const renamed = renamedRowKeysRef.current;
     renamed.clear();
@@ -1006,6 +959,80 @@ export function VirtualBubbleList({
     const key = bubbleKey(bubble);
     return rowKeyAliasRef.current.get(key) ?? key;
   };
+
+  // Finalized bubbles retain their references; only replaced objects need key checks.
+  const previousKeyBubblesRef = useRef(bubbles);
+  const keyTopologyRef = useRef({ conversationId, bubbles });
+  const previousKeyBubbles = previousKeyBubblesRef.current;
+  if (
+    keyTopologyRef.current.conversationId !== conversationId ||
+    previousKeyBubbles.length !== bubbles.length ||
+    (previousKeyBubbles !== bubbles &&
+      bubbles.some(
+        (bubble, index) =>
+          bubble !== previousKeyBubbles[index] &&
+          bubbleKey(bubble) !== bubbleKey(previousKeyBubbles[index]!),
+      ))
+  ) {
+    keyTopologyRef.current = { conversationId, bubbles };
+  }
+  previousKeyBubblesRef.current = bubbles;
+  const keyTopology = keyTopologyRef.current;
+  // Alias changes accompany a prepend/rename or conversation switch, which invalidate this too.
+  const getItemKey = useCallback(
+    (index: number) => {
+      const key = bubbleKey(keyTopology.bubbles[index]!);
+      return rowKeyAliasRef.current.get(key) ?? key;
+    },
+    [keyTopology],
+  );
+
+  const virtualizer = useVirtualizer({
+    enabled: !disableVirtualization,
+    count: bubbles.length,
+    getScrollElement: () => scrollEl,
+    // Corrected per row by measureElement; a middling bubble keeps the initial
+    // total close enough that the first paint doesn't jump.
+    estimateSize: () => 280,
+    getItemKey,
+    gap: ROW_GAP_PX,
+    overscan: 6,
+    scrollMargin,
+    // Unrounded, unlike the library default: in-flow rows sit at their exact
+    // heights, so rounded sizes would drift each row off its virtual offset.
+    measureElement: (element, entry, instance) => {
+      const observed = entry?.borderBoxSize?.[0]?.blockSize;
+      if (observed !== undefined) return observed;
+      // On mount the library falls back to a cached size, else the rounded offsetHeight.
+      const key = instance.options.getItemKey(instance.indexFromElement(element));
+      return instance.itemSizeCache.has(key)
+        ? measureElement(element, entry, instance)
+        : element.getBoundingClientRect().height;
+    },
+  });
+
+  if (prependCommitRef.current) {
+    virtualizer.shouldAdjustScrollPositionOnItemSizeChange = () => false;
+  }
+
+  // A row mounted mid-scroll is only measured by its ResizeObserver, after the layout
+  // has recorded its shift. Measuring it right after the commit corrects the scroll first.
+  const measureRow = useCallback(
+    (node: HTMLDivElement | null) => {
+      virtualizer.measureElement(node);
+      if (node === null) return;
+      queueMicrotask(() => {
+        const key = node.dataset.bubbleKey;
+        if (!node.isConnected || key === undefined || virtualizer.itemSizeCache.has(key)) return;
+        // The cached offset lags scroll writes until the next scroll event, and the
+        // correction below writes an absolute position built from it.
+        const scroller = virtualizer.scrollElement;
+        if (scroller) virtualizer.scrollOffset = scroller.scrollTop;
+        virtualizer.resizeItem(Number(node.dataset.index), node.getBoundingClientRect().height);
+      });
+    },
+    [virtualizer],
+  );
 
   // Latest bubbles/virtualizer read through refs so published callbacks keep a
   // stable identity across renders.
