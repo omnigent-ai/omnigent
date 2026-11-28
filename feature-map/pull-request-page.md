@@ -10,14 +10,16 @@ answer, how a pending review is finished or discarded, and the commit history.
 
 ## Sub-features
 
-- `host-recovery`: While the session's machine reconnects, the page shows
-  **Reconnecting to this session’s machine…**. When it doesn't answer, the page
-  shows **Can’t reach this session’s machine** and a **Check again** button.
-  After the machine comes back online, the page shows **Checking this
-  repository** until the machine can reach GitHub.
+- `host-recovery`: Before the pull request has loaded, a session's machine
+  that reconnects shows **Reconnecting to this session’s machine…**. One that
+  doesn't answer shows **Can’t reach this session’s machine** and a **Check
+  again** button. After the machine comes back online, the page shows
+  **Checking this repository** until the machine can reach GitHub. After the
+  pull request has loaded, the page keeps showing it, with the notice **Can’t
+  reach this session’s machine right now. Showing what was loaded before.**
 - `comment-recovery`: A comment box, in Overview's Activity or on a line in
-  Changes, whose review was started but whose comment wasn't added, says **Your review was started, but this comment wasn’t
-  added.** Its **Add to review** button sends the comment again. If the review
+  Changes, whose review was started but whose comment wasn't added, says
+  **Your review was started, but this comment wasn’t added.** Its **Add to review** button sends the comment again. If the review
   is no longer pending, the box says so and offers **Use for a new comment**,
   which keeps the text.
 - `finish-review`: With a pending review, the **Review** button reads **Finish
@@ -25,11 +27,12 @@ answer, how a pending review is finished or discarded, and the commit history.
   that submits the review. ⌘K lists **Finish Review…**. While a change to the
   review isn't confirmed, the button reads **Review unconfirmed**, and the
   review can't be submitted.
-- `discard-review`: The Review menu and ⌘K offer **Discard Pending Review…**.
-  It asks **Discard your pending review?**, with the number of comments to
-  delete, before **Discard Review** deletes them. The button reads
-  **Discarding review…** until GitHub answers. Where the number of comments is
-  unknown, Discard is off with the reason **Discard it on GitHub.**
+- `discard-review`: The Review menu offers **Discard Review…**, and ⌘K offers
+  **Discard Pending Review…**. Both ask **Discard your pending review?**, with
+  the number of comments to delete, before **Discard Review** deletes them. The
+  Review button reads **Discarding review…** until GitHub answers. Where the
+  number of comments is unknown, both are off. Only ⌘K gives the reason
+  **Discard it on GitHub.**
 - `commit-history`: The Commits tab shows a History header with the number of
   commits, and names the limit when the read reached it. **Find commits**
   filters by title, author or commit SHA. Each commit shows as a card on a
@@ -62,20 +65,26 @@ Preconditions: Build this checkout and launch the isolated instance with
 comment recovery need a disposable GitHub pull request and a signed-in host
 account.
 
-No E2E test drives the page yet. Component tests cover each sub-feature:
+No E2E test drives the page yet. For each sub-feature, the tests named first
+cover its logic, but not every label in this file or the Discard dialog. The
+manual steps after them check the labels.
 
 - `host-recovery`: `web/src/newPullRequestPage/shell/PullRequestPanel.test.tsx`.
-  Manually, stop the session's host while the page is open. Confirm the
+  Manually, stop the session's host, then open or reload the page. Confirm the
   reconnecting and **Can’t reach this session’s machine** states. Start the
-  host again and choose **Check again**. The pull request shows again.
+  host again and choose **Check again**. The pull request shows. Then stop the
+  host while the pull request shows: it stays, with the **Showing what was
+  loaded before** notice.
 - `comment-recovery`: `web/src/pullRequestReviews/pendingComposer.test.ts` and
   `web/src/pullRequestReviews/usePendingReview.host.test.tsx`.
 - `finish-review`: `web/src/pullRequestReviews/usePendingFinish.hosts.test.tsx`
   and `web/src/pullRequestReviews/useReviewSubmit.host.test.tsx`. Manually,
   choose **Start a review** on a line comment, then add a second comment.
   Confirm **Finish review · 2**. Submit it and confirm one review on GitHub.
-- `discard-review`: `web/src/pullRequestReviews/usePendingFinish.hosts.test.tsx`.
-  Manually, start a review with one comment and choose **Discard Pending
+- `discard-review`: `web/src/pullRequestReviews/pendingReviewChanges.host.test.tsx`
+  (“lets the owner delete a draft and discard the review”) and
+  `web/src/pullRequestReviews/usePendingFinish.hosts.test.tsx`. Manually, start
+  a review with one comment, open the **Review** menu and choose **Discard
   Review…**. Confirm the dialog names one comment. Choose **Discard Review** and
   confirm that GitHub shows no pending review.
 - `commit-history`:
