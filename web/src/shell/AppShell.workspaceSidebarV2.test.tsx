@@ -26,7 +26,7 @@ import { writeOpenLinksInApp } from "@/lib/linkOpenPreferences";
 import { maybeOpenLinkInApp } from "@/lib/openLinkInApp";
 import { registeredPaletteCommands } from "@/test/paletteCommands";
 import { isMacPlatform } from "@/lib/hotkeys";
-import { writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import type { TabsRecord } from "@/components/BrowserPane/agentTools/tabStore";
 import { type BrowserActionOutcome, emitBrowserActionSettled } from "@/lib/browserActionBus";
 import type { AgentBrowserTabRequest } from "@/components/BrowserPane/agentTools/useRevealBrowserOnAgentTabs";
@@ -231,7 +231,7 @@ import { useChatStore } from "@/store/chatStore";
 import { openTasksTab, showTasksTabBesideChat } from "@/store/sessionTasksActions";
 import { AppShell } from "./AppShell";
 import { setSplitOnScreen } from "./chatPaneToolbarHost";
-import { FileViewerContext, useOpenGithubTab } from "./FileViewerContext";
+import { FileViewerContext, useOpenGithubTab, useShowPullRequests } from "./FileViewerContext";
 import { isMobileViewport } from "./Sidebar";
 import * as workspaceTabsSessions from "./workspaceTabs/workspaceTabsSessions";
 
@@ -308,6 +308,7 @@ function resizeTo(width: number) {
 
 function ChatProbe() {
   const openGithubTab = useOpenGithubTab();
+  const showPullRequests = useShowPullRequests();
   const openFile = useContext(FileViewerContext)?.openFile;
   const location = useLocation();
   const navigate = useNavigate();
@@ -338,6 +339,31 @@ function ChatProbe() {
       </button>
       <button type="button" onClick={() => openFile?.("src/app.ts", { line: 3 })}>
         Open cited file
+      </button>
+      <button
+        type="button"
+        onClick={() =>
+          showPullRequests?.({ kind: "pull", url: LINKED_PR, list: true }, { classic: "open" })
+        }
+      >
+        Show linked PR
+      </button>
+      <button
+        type="button"
+        onClick={() =>
+          showPullRequests?.(
+            { kind: "pull", url: LINKED_PR, list: true },
+            { classic: "open", background: true },
+          )
+        }
+      >
+        Show linked PR behind
+      </button>
+      <button
+        type="button"
+        onClick={() => showPullRequests?.({ kind: "overview" }, { classic: "stay" })}
+      >
+        Show all PRs in place
       </button>
     </>
   );
@@ -1212,5 +1238,63 @@ describe("⇧⌘F and ⌘K's full screen row", () => {
     });
     expect(pressFullScreen().defaultPrevented).toBe(false);
     expect(fullScreenRow()).toBeUndefined();
+  });
+});
+
+describe("showPullRequests", () => {
+  const SHOWN_PR = { kind: "pull", url: LINKED_PR, list: true } as const;
+
+  beforeEach(() => {
+    writeWorkspacePanelDefault("collapsed");
+    writeSessionWorkspaceState("conv_ws", { open: false });
+    setViewport(DESKTOP);
+  });
+
+  it("shows the target in its tab, and reveals and remembers the sidebar", async () => {
+    renderShell(withFlag(true));
+    await screen.findByTestId("tabs-host");
+
+    fireEvent.click(screen.getByRole("button", { name: "Show linked PR" }));
+    await waitFor(() =>
+      expect(workspaceTabsSessions.showWorkspacePullRequests).toHaveBeenCalledWith(
+        "conv_ws",
+        SHOWN_PR,
+        { background: undefined },
+      ),
+    );
+    expect(await screen.findByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
+    expect(readSessionWorkspaceState("conv_ws").open).toBe(true);
+  });
+
+  it("opens a background target behind the current tab, and leaves the sidebar as it is", async () => {
+    renderShell(withFlag(true));
+    await screen.findByTestId("tabs-host");
+
+    fireEvent.click(screen.getByRole("button", { name: "Show linked PR behind" }));
+    await waitFor(() =>
+      expect(workspaceTabsSessions.showWorkspacePullRequests).toHaveBeenCalledWith(
+        "conv_ws",
+        SHOWN_PR,
+        { background: true },
+      ),
+    );
+    await settleRoutes();
+    expect(screen.getByRole("button", { name: "Expand right panel" })).toBeInTheDocument();
+    expect(readSessionWorkspaceState("conv_ws").open).toBe(false);
+  });
+
+  it("opens the classic sidebar's Pull Requests for classic: open, and leaves it for stay", async () => {
+    renderShell(withFlag(false));
+    expect(await screen.findByRole("button", { name: "Expand right panel" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Show all PRs in place" }));
+    await settleRoutes();
+    expect(screen.getByRole("button", { name: "Expand right panel" })).toBeInTheDocument();
+    expect(readSessionWorkspaceState("conv_ws").open).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Show linked PR" }));
+    expect(await screen.findByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
+    expect(readSessionWorkspaceState("conv_ws").open).toBe(true);
+    expect(workspaceTabsSessions.showWorkspacePullRequests).not.toHaveBeenCalled();
   });
 });

@@ -69,8 +69,8 @@ vi.mock("@/pullRequestPage/pullRequestPageRoute", () => ({
     return pageRoute.value;
   },
 }));
-// Pull Requests v2: on unless a test turns it off.
-const pullRequestsV2 = vi.hoisted(() => ({ on: true }));
+// Pull Requests v2: off unless a test turns it on.
+const pullRequestsV2 = vi.hoisted(() => ({ on: false }));
 vi.mock("@/lib/workspaceSurfaces", () => ({ usePullRequestsV2: () => pullRequestsV2.on }));
 const newPage = vi.hoisted(() => ({ props: null as Record<string, unknown> | null, loads: 0 }));
 // The factory runs when the page's module is first imported, which `loads` counts.
@@ -201,7 +201,7 @@ beforeEach(() => {
   pageWidth.value = null;
   pageRoute.value = null;
   pageRoute.asked = 0;
-  pullRequestsV2.on = true;
+  pullRequestsV2.on = false;
   newPage.props = null;
   window.localStorage.clear();
   for (const key of Object.keys(captured) as (keyof typeof captured)[]) captured[key] = null;
@@ -212,7 +212,6 @@ afterEach(cleanup);
 // First in the file, before any test could import the page.
 describe("with Pull Requests v2 off", () => {
   it("loads none of the new pull request page", () => {
-    pullRequestsV2.on = false;
     renderView({ kind: "pulls" });
     expect(screen.getByTestId("pull-request-list")).toBeInTheDocument();
     expect(newPage.loads).toBe(0);
@@ -492,6 +491,10 @@ describe("which pull request page a tab shows", () => {
     url: "https://github.com/acme/app/pull/7",
     view: "summary",
   } as const;
+
+  beforeEach(() => {
+    pullRequestsV2.on = true;
+  });
 
   it.each([
     ["the session's pull requests", { kind: "pulls" } as const],
