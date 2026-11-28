@@ -37,7 +37,7 @@ import { PullRequestWriteError } from "@/lib/pullRequestWriteAnswers";
 import type { MergeQueueState } from "@/lib/hostMergeQueue";
 import { useMergeQueue, useMergeQueueChanges } from "@/newPullRequestPage/hooks/useMergeQueue";
 import { currentWorkspaceAuthGeneration } from "@/lib/workspaceDraftOwner";
-import { useUnconfirmedMerge } from "@/lib/pullRequestStateHolds";
+import { useUnconfirmedMergeRevision } from "@/lib/pullRequestStateHolds";
 import { readFreshPullRequest } from "@/pullRequestPage/freshPullRequestRead";
 import { LifecycleNoticeView } from "@/pullRequestPage/LifecycleNoticeView";
 import {
@@ -325,7 +325,7 @@ function DirectMergeDialog({
   const accountUnknown = accountBound && !mergeAccount;
   const busy = merge.isPending || setPref.isPending;
   // GitHub may have merged an earlier send: nothing merges until a read says where it stands.
-  const mergeUnconfirmed = useUnconfirmedMerge(prUrl);
+  const mergeUnconfirmed = useUnconfirmedMergeRevision(prUrl) !== null;
   const [chosen, setChosen] = useState<PullRequestMergeMethod | null>(null);
   const methods = options.data?.methods ?? [];
   const method = chosen && methods.includes(chosen) ? chosen : (options.data?.default ?? null);
@@ -426,27 +426,31 @@ function UnconfirmedMergeCheck({
   prUrl: string;
 }) {
   const queryClient = useQueryClient();
-  const unconfirmed = useUnconfirmedMerge(prUrl);
-  const [check, setCheck] = useState<"idle" | "checking" | "failed">("idle");
-  if (!unconfirmed) return null;
+  const revision = useUnconfirmedMergeRevision(prUrl);
+  // A check speaks only for the hold it checked: a later hold, or another user's, starts fresh.
+  const [check, setCheck] = useState<{ revision: number; failed: boolean } | null>(null);
+  if (revision === null) return null;
+  const shown = check?.revision === revision ? check : null;
+  const checking = shown !== null && !shown.failed;
   const checkAgain = async () => {
-    setCheck("checking");
+    setCheck({ revision, failed: false });
     const { result } = await readFreshPullRequest(queryClient, conversationId, prUrl);
-    setCheck(result === "failed" ? "failed" : "idle");
+    setCheck((current) =>
+      current?.revision === revision && !current.failed
+        ? result === "failed"
+          ? { revision, failed: true }
+          : null
+        : current,
+    );
   };
   return (
     <div role="status" className="flex flex-wrap items-center gap-2 text-ui text-muted-foreground">
       <p className="min-w-0 flex-1">
         The app couldn’t tell whether GitHub merged this pull request.
-        {check === "failed" && " Couldn’t read the pull request just now."}
+        {shown?.failed && " Couldn’t read the pull request just now."}
       </p>
-      <Button
-        size="sm"
-        variant="outline"
-        disabled={check === "checking"}
-        onClick={() => void checkAgain()}
-      >
-        {check === "checking" && <Spinner aria-hidden />}
+      <Button size="sm" variant="outline" disabled={checking} onClick={() => void checkAgain()}>
+        {checking && <Spinner aria-hidden />}
         Check Again
       </Button>
     </div>

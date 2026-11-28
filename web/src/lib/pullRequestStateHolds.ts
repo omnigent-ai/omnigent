@@ -295,13 +295,16 @@ export function markMergeUnconfirmed(owner: string, prUrl: string): number {
   return unconfirmedMergeRevision;
 }
 
-/** Whether the current workspace user's merge of `prUrl` lost its answer, re-read as holds change. */
-export function useUnconfirmedMerge(prUrl: string): boolean {
+/**
+ * The revision of the current workspace user's held merge of `prUrl`, whose answer was lost, or
+ * null; re-read as holds change. Each hold has its own revision, whichever user made it.
+ */
+export function useUnconfirmedMergeRevision(prUrl: string): number | null {
   const owner = useWorkspaceDraftOwner();
   return useSyncExternalStore(
     subscribePullRequestStateHolds,
-    () => unconfirmedMerges.has(unconfirmedMergeKey(owner, prUrl)),
-    () => false,
+    () => unconfirmedMerges.get(unconfirmedMergeKey(owner, prUrl))?.revision ?? null,
+    () => null,
   );
 }
 

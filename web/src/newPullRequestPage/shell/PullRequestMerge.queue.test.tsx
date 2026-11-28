@@ -1,7 +1,6 @@
-// The Merge section's merge queue through the session's host: a base that merges through a
-// queue offers Add to Merge Queue, pinned to the shown head; a queued PR shows where it stands
-// and offers Remove from Queue. Where the host doesn't serve the queue, the section merges.
-// A merge whose answer was lost offers Check Again, and nothing merges until a read answers.
+// The Merge section through the session's host: a queue's base offers Add to Merge Queue at the
+// shown head, a queued PR offers Remove from Queue, and a host without the queue merges. A merge
+// whose answer was lost offers Check Again, and nothing merges until a read answers.
 
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -38,6 +37,7 @@ vi.mock("@/lib/pullRequestRpc", async (importOriginal) => ({
 import { PullRequestMaybeSentError } from "@/lib/workspaceApi";
 import {
   holdPullRequestStateChanges,
+  readSettlingMerge,
   resetPullRequestStateHoldsForTests,
   sendStateChange,
   unconfirmedStateChangeHolds,
@@ -371,6 +371,55 @@ describe("a merge whose answer was lost", () => {
     );
     expect(within(dialog).queryByRole("button", { name: "Check Again" })).toBeNull();
     expect(host.write).toHaveBeenCalledTimes(1);
+  });
+
+  /** Merge again from the open dialog; this answer is lost too. */
+  async function mergeAgainAndLoseAnswer(dialog: HTMLElement) {
+    host.write.mockRejectedValueOnce(new PullRequestMaybeSentError(new TypeError("dropped")));
+    const merge = within(dialog).getByRole("button", { name: "Squash and merge" });
+    await waitFor(() => expect(merge).toBeEnabled());
+    fireEvent.click(merge);
+    await waitFor(() =>
+      expect(unconfirmedStateChangeHolds(PR_URL, "pull_request_close")).toBe(true),
+    );
+  }
+
+  it("starts the next lost merge's Check Again fresh, after a page read settled the last", async () => {
+    renderMerge();
+    const dialog = await mergeAndLoseAnswer();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Check Again" }));
+    await within(dialog).findByText(/Couldn’t read the pull request just now/);
+
+    // The page's own read settles the hold, without Check Again.
+    await act(async () => {
+      await readSettlingMerge(PR_URL, openPullRequest);
+    });
+    expect(within(dialog).queryByRole("button", { name: "Check Again" })).toBeNull();
+
+    await mergeAgainAndLoseAnswer(dialog);
+    expect(within(dialog).getByRole("button", { name: "Check Again" })).toBeEnabled();
+    expect(within(dialog).queryByText(/Couldn’t read the pull request just now/)).toBeNull();
+  });
+
+  it("keeps a Check Again that answers after its hold settled off the next hold", async () => {
+    renderMerge();
+    const dialog = await mergeAndLoseAnswer();
+    let failRead: (error: Error) => void = () => {};
+    readPullRequest = () =>
+      new Promise((_resolve, reject) => {
+        failRead = reject;
+      });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Check Again" }));
+
+    // The page's read settles the hold, and the next merge's answer is lost, while that check runs.
+    await act(async () => {
+      await readSettlingMerge(PR_URL, openPullRequest);
+    });
+    await mergeAgainAndLoseAnswer(dialog);
+    await act(async () => failRead(new Error("offline")));
+
+    expect(within(dialog).getByRole("button", { name: "Check Again" })).toBeEnabled();
+    expect(within(dialog).queryByText(/Couldn’t read the pull request just now/)).toBeNull();
   });
 
   it("keeps Check Again in the Merge section once the dialog is closed", async () => {
