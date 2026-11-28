@@ -1,4 +1,13 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  startTransition,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { flushSync } from "react-dom";
 import { measureElement, useVirtualizer } from "@tanstack/react-virtual";
 import { useStickToBottomContext } from "use-stick-to-bottom";
@@ -410,14 +419,6 @@ function TranscriptImpl({
     rangeNonce: spacerMeasureNonce,
   });
 
-  // One rail tick per real user turn, paired with a preview of the reply that
-  // followed. Mirrors the transcript's loaded window and grows lazily.
-  const turnsRef = useRef<readonly Turn[]>([]);
-  const turns = useMemo(() => {
-    turnsRef.current = buildTranscriptTurns(display.bubbles, turnsRef.current, hideSessionMessages);
-    return turnsRef.current;
-  }, [display.bubbles, hideSessionMessages]);
-
   const lastAssistantIndex = useMemo(
     () => liveCandidateAssistantIndex(display.streamBubbles),
     [display.streamBubbles],
@@ -594,8 +595,10 @@ function TranscriptImpl({
         </FloatingBannerStack>
         {/* Left-edge minimap: one tick per turn. Desktop-only. */}
         {!isMobileViewport && (
-          <TurnRail
-            turns={turns}
+          <TranscriptTurnRail
+            conversationId={display.conversationId}
+            bubbles={display.bubbles}
+            hideSessionMessages={hideSessionMessages}
             hasMoreHistory={display.hasMoreHistory}
             loadingMoreHistory={display.loadingMoreHistory}
             ensureItemVisible={ensureItemVisible}
@@ -604,6 +607,56 @@ function TranscriptImpl({
         )}
       </div>
     </TaskMarkersProvider>
+  );
+}
+
+interface TranscriptTurnRailProps {
+  conversationId: string | null;
+  bubbles: readonly Bubble[];
+  hideSessionMessages: boolean;
+  hasMoreHistory: boolean;
+  loadingMoreHistory: boolean;
+  ensureItemVisible: (id: string) => boolean;
+  activeTurnId: string | null;
+}
+
+export function TranscriptTurnRail(props: TranscriptTurnRailProps) {
+  return <DeferredTranscriptTurnRail key={props.conversationId ?? "landing"} {...props} />;
+}
+
+function DeferredTranscriptTurnRail(props: TranscriptTurnRailProps) {
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => startTransition(() => setReady(true)));
+    });
+    return () => cancelAnimationFrame(frame);
+  }, []);
+
+  return ready ? <TranscriptTurnRailContent {...props} /> : null;
+}
+
+function TranscriptTurnRailContent({
+  bubbles,
+  hideSessionMessages,
+  hasMoreHistory,
+  loadingMoreHistory,
+  ensureItemVisible,
+  activeTurnId,
+}: TranscriptTurnRailProps) {
+  const turnsRef = useRef<readonly Turn[]>([]);
+  const turns = useMemo(() => {
+    turnsRef.current = buildTranscriptTurns(bubbles, turnsRef.current, hideSessionMessages);
+    return turnsRef.current;
+  }, [bubbles, hideSessionMessages]);
+  return (
+    <TurnRail
+      turns={turns}
+      hasMoreHistory={hasMoreHistory}
+      loadingMoreHistory={loadingMoreHistory}
+      ensureItemVisible={ensureItemVisible}
+      activeTurnId={activeTurnId}
+    />
   );
 }
 
