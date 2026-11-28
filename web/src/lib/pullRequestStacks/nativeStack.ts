@@ -34,7 +34,12 @@ export interface NativeStackAnswer {
     baseRefName: string;
     entries: {
       hasNextPage: boolean;
-      nodes: { position: number; pullRequest: NativeStackMember | null }[];
+      /** `outsideRepository` where the host left out a member in another repository. */
+      nodes: {
+        position: number;
+        pullRequest: NativeStackMember | null;
+        outsideRepository?: true;
+      }[];
     };
   } | null;
 }
@@ -61,6 +66,13 @@ export interface NativeStackEntry {
   position: number;
   ref: StackPullRequestRef;
   member: NativeStackMember;
+}
+
+/** A member in another repository, with its link and PR where the answer gave them. */
+interface NativeStackOutsideEntry {
+  position: number;
+  ref: StackPullRequestRef | null;
+  member: NativeStackMember | null;
 }
 
 export type NativeStackRead =
@@ -115,10 +127,10 @@ export function nativeStackFingerprint(answer: NativeStackAnswer | undefined): s
     return ref ? stackRefKey(ref).replaceAll("\n", "/") : `unparsed:${member.url}`;
   };
   const entries = (stack?.entries.nodes ?? [])
-    .map(({ position, pullRequest }) =>
+    .map(({ position, pullRequest, outsideRepository }) =>
       pullRequest
         ? `${position}:${pullRequest.number}:${identity(pullRequest)}:${pullRequest.state}:${pullRequest.isDraft ? "draft" : "ready"}`
-        : `${position}:-`,
+        : `${position}:${outsideRepository ? "outside" : "-"}`,
     )
     .sort();
   return [
@@ -165,15 +177,23 @@ export function readNativeStack(
   if (nodes.some((node) => !certain(node.position))) gaps.add("positions");
 
   const candidates: NativeStackEntry[] = [];
+  // Members in another repository: shown in place, never standing for a member's status.
+  const outside: NativeStackOutsideEntry[] = [];
   for (const node of nodes) {
     if (!certain(node.position)) continue;
     if (!node.pullRequest) {
-      gaps.add("invisible-member");
+      if (node.outsideRepository)
+        outside.push({ position: node.position, ref: null, member: null });
+      else gaps.add("invisible-member");
       continue;
     }
     const ref = stackPullRequestRef(node.pullRequest.url);
-    if (!ref || !sameRepository(ref, self) || ref.number !== node.pullRequest.number) {
+    if (!ref || ref.number !== node.pullRequest.number) {
       gaps.add("member-link");
+      continue;
+    }
+    if (!sameRepository(ref, self)) {
+      outside.push({ position: node.position, ref, member: node.pullRequest });
       continue;
     }
     candidates.push({ position: node.position, ref, member: node.pullRequest });
@@ -211,7 +231,7 @@ export function readNativeStack(
       : null;
 
   const key = nativeStackKey(self.host, stack.id);
-  if (gaps.size > 0 || entries.length !== stack.size) {
+  if (gaps.size > 0 || entries.length + outside.length !== stack.size) {
     return {
       kind: "stacked-partial",
       key,
@@ -224,15 +244,19 @@ export function readNativeStack(
     };
   }
   // Complete: positions 1..size each once, so each entry stacks on the one before it.
-  const stackNodes: StackNode[] = entries.map((entry, index) => ({
+  const placed = [
+    ...entries.map((entry) => ({ ...entry, external: false })),
+    ...outside.map((entry) => ({ ...entry, external: true })),
+  ].sort((left, right) => left.position - right.position);
+  const stackNodes: StackNode[] = placed.map((entry, index) => ({
     depth: index,
     parentIndex: index === 0 ? null : index - 1,
-    branch: entry.member.headRefName,
+    branch: entry.member?.headRefName ?? "",
     ref: entry.ref,
-    external: false,
+    external: entry.external,
     markers: {
-      current: entry.ref.number === self.number,
-      merged: entry.member.state === "MERGED",
+      current: !entry.external && entry.ref?.number === self.number,
+      merged: entry.member?.state === "MERGED",
     },
   }));
   return {

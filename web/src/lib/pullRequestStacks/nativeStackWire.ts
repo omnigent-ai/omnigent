@@ -83,7 +83,15 @@ export function nativeStackFromWire(
         hasNextPage,
         nodes: (nodes as unknown[]).flatMap((node) =>
           isObject(node) && isInteger(node.position)
-            ? [{ position: node.position, pullRequest: member(node.pullRequest) }]
+            ? [
+                {
+                  position: node.position,
+                  pullRequest: member(node.pullRequest),
+                  ...(node.pullRequest === null && node.outside_repository === true
+                    ? { outsideRepository: true as const }
+                    : {}),
+                },
+              ]
             : [],
         ),
       },

@@ -54,8 +54,8 @@ export const NOT_PUSHED = "Not pushed yet";
 
 function destination(parse: StackParse, index: number): StackDestination {
   const node = parse.nodes[index];
-  if (!node.ref) return { index, node, url: null, unavailableReason: NOT_PUSHED };
   if (node.external) return { index, node, url: null, unavailableReason: IN_OTHER_REPOSITORY };
+  if (!node.ref) return { index, node, url: null, unavailableReason: NOT_PUSHED };
   return { index, node, url: node.ref.url, unavailableReason: null };
 }
 

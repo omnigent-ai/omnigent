@@ -176,8 +176,8 @@ export function stackMemberStatuses(
   let loaded = 0;
   let total = 0;
   const statusOf = (node: StackNode): StackMemberStatus => {
-    if (!node.ref) return { kind: "unpushed" };
     if (node.external) return { kind: "external" };
+    if (!node.ref) return { kind: "unpushed" };
     const number = node.ref.number;
     const member = found.get(number);
     if (member) return { kind: "member", member };

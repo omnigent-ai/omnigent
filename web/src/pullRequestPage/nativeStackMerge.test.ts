@@ -78,6 +78,13 @@ describe("nativeStackMergeHandoff", () => {
     expect(nativeStackMergeHandoff(atBase, SELF.url)?.unmergedBelow).toBe(0);
   });
 
+  it("can't count the PRs below when one is in another repository and its state is unknown", () => {
+    const outside = answer(["OPEN", "OPEN", "OPEN"], 3);
+    outside.stack!.entries.nodes[0] = { position: 1, pullRequest: null, outsideRepository: true };
+    expect(nativeStackMergeHandoff(stackOf(outside), SELF.url)?.unmergedBelow).toBeNull();
+    expect(nativeStackAnswerHandoff(outside, SELF.url)?.unmergedBelow).toBeNull();
+  });
+
   it("counts none below only where a partial read shows this PR at the base", () => {
     const middle = stackOf(answer(["OPEN", "OPEN", "OPEN"], 3, { size: 9, hasNextPage: true }));
     expect(nativeStackMergeHandoff(middle, SELF.url)).toEqual({

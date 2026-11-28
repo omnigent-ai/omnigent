@@ -61,6 +61,16 @@ const member = (over: Partial<StackMember>): StackMemberStatus => ({
 });
 
 describe("stackEntryView", () => {
+  it("names a member the host left out of another repository, with no link", () => {
+    const outside = { ...node(null), branch: "", external: true };
+    expect(stackEntryView(outside, { kind: "external" }, SELF)).toMatchObject({
+      title: "Pull request",
+      number: null,
+      status: "In another repository",
+    });
+    expect(stackEntryLink(outside)).toBeNull();
+  });
+
   it.each([
     [{}, "Open", "open", "muted"],
     [{ review_decision: "REVIEW_REQUIRED" as const }, "Review required", "open", "muted"],
