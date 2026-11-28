@@ -1,6 +1,7 @@
 import { createElement } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import userEvent from "@testing-library/user-event";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import type { RenderItem } from "@/lib/renderItems";
@@ -117,6 +118,83 @@ describe("getOutputPreview", () => {
     expect(expanded.text).toBe(output);
     expect(expanded.isTruncated).toBe(false);
   });
+});
+
+describe("Tool collapsible presence", () => {
+  it.each(["card", "summary"])(
+    "mounts %s content on keyboard open and retains it through the exit animation",
+    async (kind) => {
+      const computedStyle = window.getComputedStyle.bind(window);
+      const styleSpy = vi.spyOn(window, "getComputedStyle").mockImplementation((element) => {
+        const styles = computedStyle(element);
+        if (element.getAttribute("data-slot") !== "collapsible-content") return styles;
+        // jsdom needs live animation names to model Radix's exit retention.
+        return new Proxy(styles, {
+          get(target, property) {
+            if (property === "animationName")
+              return element.getAttribute("data-state") === "closed" ? "exit" : "enter";
+            const value = Reflect.get(target, property);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      });
+      onTestFinished(() => styleSpy.mockRestore());
+      const tool = createElement(ToolCard, {
+        name: "custom_tool",
+        arguments: {},
+        output: "tool result",
+        state: "output-available",
+      });
+      const summary = createElement(ToolGroupSummary, {
+        tools: [
+          {
+            kind: "native_tool",
+            itemId: "tool_1",
+            toolType: "custom_tool",
+            label: "Custom tool",
+            data: {},
+          },
+        ],
+      });
+      const { container } = render(
+        createElement(TooltipProvider, null, kind === "card" ? tool : summary),
+      );
+      const trigger = container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!;
+      expect(trigger).not.toHaveAttribute("aria-controls");
+      expect(trigger).toHaveAttribute("aria-expanded", "false");
+      expect(container.querySelector('[data-slot="collapsible-content"]')).toBeNull();
+
+      const user = userEvent.setup();
+      await user.tab();
+      expect(trigger).toHaveFocus();
+      await user.keyboard("{Enter}");
+      const contentId = trigger.getAttribute("aria-controls")!;
+      expect(contentId).toBeTruthy();
+      const body = document.getElementById(contentId)!;
+      expect(body).toBeVisible();
+      expect(body).not.toBeEmptyDOMElement();
+      expect(trigger).toHaveAttribute("aria-expanded", "true");
+
+      await user.keyboard(" ");
+      expect(trigger).toHaveFocus();
+      expect(trigger).toHaveAttribute("aria-expanded", "false");
+      expect(body).toHaveAttribute("data-state", "closed");
+      expect(body).not.toHaveAttribute("hidden");
+      expect(body).not.toBeEmptyDOMElement();
+      fireEvent(
+        body,
+        Object.assign(new Event("animationend", { bubbles: true }), { animationName: "exit" }),
+      );
+      expect(document.getElementById(contentId)).toBe(body);
+      expect(body).toHaveAttribute("hidden");
+      expect(body).toBeEmptyDOMElement();
+
+      await user.keyboard("{Enter}");
+      expect(document.getElementById(contentId)).toBe(body);
+      expect(body).toBeVisible();
+      expect(trigger).toHaveAttribute("aria-controls", contentId);
+    },
+  );
 });
 
 describe("ToolCard rendering", () => {
