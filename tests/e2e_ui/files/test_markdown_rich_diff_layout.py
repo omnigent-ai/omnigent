@@ -8,8 +8,10 @@ its width changes through its own container.
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
+import pytest
 from playwright.sync_api import Locator, Page, expect
 
 from tests.e2e_ui.files._diffs_review import (
@@ -880,3 +882,73 @@ def test_the_end_of_the_scroll_shows_the_real_last_section(
     # The edited first paragraph is two sections, removed and added: 2,001 in all.
     assert last["index"] == "2001" and last["text"].startswith("Paragraph 1999 says"), last
     assert last["inView"], last
+
+
+# --- Near the rich diff's limits --------------------------------------------------------------
+
+_FILLER = "words " * 30
+# Each case is near or past the rich diff's limits for one document or one block.
+_LARGE_MARKDOWN: dict[str, str] = {
+    # About 1 MB of paragraphs, near the document limit.
+    "paragraphs": "".join(f"Paragraph {index} says {_FILLER}old.\n\n" for index in range(4_800)),
+    # One 8,000-row table, past the document's node limit.
+    "table": "| Row | Name | Value |\n| --- | --- | --- |\n"
+    + "".join(f"| {index} | name {index} | value {index} old |\n" for index in range(8_000)),
+    # One paragraph of about 170 KB, heavy with inline formatting.
+    "inline_paragraph": " ".join(
+        f"**bold {index}** _em {index}_ `code {index}` [link](https://example.com/{index})"
+        for index in range(2_400)
+    )
+    + " old.\n",
+}
+# The cases past a limit, which say so instead of showing the rich diff.
+_PAST_THE_LIMITS = {"table"}
+
+
+@pytest.mark.parametrize("case", list(_LARGE_MARKDOWN))
+def test_a_large_rich_diff_keeps_the_page_responsive_near_its_limits(
+    page: Page,
+    git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
+    tmp_path: Path,
+    case: str,
+) -> None:
+    """A Markdown file near or past the rich diff's limits: the page answers while the diff is
+    prepared, the file shows its rich diff or says it's too large, and the review wheels to its
+    end."""
+    before = _LARGE_MARKDOWN[case]
+    after = before.replace(" old", " new")
+    review = _open_review(page, git_session, tmp_path, {"docs/large.md": (before, after)})
+    toggle = review.get_by_role("button", name="Rich diff of docs/large.md")
+    expect(toggle).to_be_visible(timeout=60_000)
+    toggle.click()
+    # While the rich diff is prepared, the page still answers at once.
+    probe = time.monotonic()
+    page.evaluate("() => 1")
+    assert time.monotonic() - probe < 1, f"{case}: the page froze while the diff was prepared"
+
+    preview = review.get_by_test_id("markdown-diff-preview")
+    complete = preview.locator("[data-markdown-diff-complete]")
+    # Matched within the status alone: a text match over the whole diff re-reads every node.
+    too_large = preview.locator(
+        "[role=status]", has_text="This file is too large for a rich diff."
+    )
+    expect(complete.or_(too_large)).to_have_count(1, timeout=60_000)
+    outcome = "too large" if too_large.count() else "complete"
+    expected = "too large" if case in _PAST_THE_LIMITS else "complete"
+    assert outcome == expected, f"{case}: expected the rich diff {expected}, got {outcome}"
+
+    # The wheel takes the review to its end, every block laid out on the way.
+    page.locator("[data-perf-scroller]").hover()
+    at_end = """() => {
+      const scroller = document.querySelector("[data-perf-scroller]");
+      return scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1;
+    }"""
+    for _ in range(2_000):
+        if page.evaluate(at_end):
+            break
+        page.mouse.wheel(0, 5_000)
+        page.wait_for_timeout(30)
+    page.wait_for_function(at_end, timeout=10_000)
+    probe = time.monotonic()
+    page.evaluate("() => 1")
+    assert time.monotonic() - probe < 1, f"{case}: the page froze after scrolling the review"
