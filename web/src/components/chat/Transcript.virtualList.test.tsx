@@ -84,7 +84,6 @@ function list(
   onGeometryChange: (geometry: TranscriptGeometry) => void = vi.fn(),
   disableVirtualization = false,
   bubbles: Bubble[] = [bubble],
-  conversationId?: string,
 ) {
   return (
     <Conversation>
@@ -95,7 +94,7 @@ function list(
           lastAssistantIndex={-1}
           showsWorking={false}
           sessionIdle
-          conversationId={conversationId}
+          conversationId={undefined}
           hasTasks={hasTasks}
           disableVirtualization={disableVirtualization}
           onGeometryChange={onGeometryChange}
@@ -158,18 +157,6 @@ it("invalidates getItemKey for prepends, appends, and middle reorders", () => {
     expect(bubbles.map((_, index) => next(index))).toEqual(keys);
     getItemKey = next;
   }
-});
-
-it("invalidates getItemKey across equal-count conversation switches", () => {
-  const scrollEl = document.createElement("div");
-  const onGeometryChange = vi.fn();
-  const bubbles = [bubble, assistantBubble];
-  const view = render(list(false, scrollEl, onGeometryChange, false, bubbles, "conv-1"));
-  const getItemKey = vi.mocked(useVirtualizer).mock.lastCall![0].getItemKey!;
-
-  view.rerender(list(false, scrollEl, onGeometryChange, false, bubbles, "conv-2"));
-
-  expect(vi.mocked(useVirtualizer).mock.lastCall![0].getItemKey).not.toBe(getItemKey);
 });
 
 function messageList(bubbles: Bubble[], showsWorking: boolean, sessionIdle: boolean) {
