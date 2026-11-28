@@ -1224,6 +1224,35 @@ async def test_a_malformed_review_change_is_refused_as_invalid_input_before_gith
     assert github_changes == []
 
 
+# The review and comment changes that carry Markdown, which GitHub caps at 65,536 characters.
+_BODY_METHODS = (
+    "AddPendingReviewComment",
+    "EditComment",
+    "SubmitPendingReview",
+    "SubmitReview",
+    "SubmitReviewVerdict",
+    "UpdatePendingReviewComment",
+)
+
+
+@pytest.mark.parametrize("method", _BODY_METHODS)
+async def test_a_body_over_githubs_limit_is_refused_as_invalid_input_before_github(
+    tmp_path: Path, method: str, github_changes: list[tuple[str, str, str, dict[str, Any]]]
+) -> None:
+    """The host checks the length (``pr_resource._comment_body``) before it reads or sends."""
+    valid, _function, _kwargs = _GITHUB_CHANGE_CALLS[method]
+    request = type(valid)()
+    request.CopyFrom(valid)
+    request.body = "x" * 65_537
+
+    code, reason = await _reason(
+        _frame(tmp_path, method, request.SerializeToString(), vouch=_VOUCHED)
+    )
+
+    assert (code, reason) == (Code.INVALID_ARGUMENT.value, "invalid_input")
+    assert github_changes == []
+
+
 @pytest.mark.parametrize(
     ("failure", "code", "reason"),
     [
