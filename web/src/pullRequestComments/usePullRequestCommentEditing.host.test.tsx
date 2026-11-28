@@ -1,7 +1,6 @@
-// Editing and deleting a published comment through the session's host: where the host
-// lists the method for this caller, the card offers it and sends it through the host by the
-// comment's number, once. Delete is the owner's alone; an editor's host lists only Edit.
-// Reacting needs both reaction changes served.
+// A published comment's changes through the session's host: the card offers each method the host
+// lists for this caller and sends it once, by the comment's number. Delete is the owner's alone
+// (an editor's host lists only Edit), and reacting needs both reaction changes served.
 
 import { createHash } from "node:crypto";
 import type * as SonnerModule from "sonner";
@@ -287,7 +286,7 @@ describe("reacting through the host", () => {
     ["neither", []],
   ])("shows the counts with no way to react where the host serves %s", (_label, served) => {
     const { result } = renderCard(served, REACTABLE);
-    expect(result.current.reactions.model?.shown).toBeTruthy();
+    expect(result.current.reactions.model?.shown.reactions).toEqual(REACTABLE.reactions);
     expect(result.current.reactions.model?.canReact).toBe(false);
     expect(rowLabels(result.current)).not.toContain("Add Reaction…");
   });
