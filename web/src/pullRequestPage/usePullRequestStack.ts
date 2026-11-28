@@ -1,9 +1,9 @@
 // The stack the PR on screen belongs to, with where each member stands and the ways to move
 // through it. GitHub's own stack, where it says the PR has one, is the only source; else the
-// description's. Off where the desktop flag is, and in browsers.
+// description's. On wherever the new page shows, unless the desktop shell turns the flag off.
 
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useSyncExternalStore } from "react";
 
 import { useDesktopFeatureFlag } from "@/hooks/useDesktopFeatureFlag";
 import {
@@ -22,6 +22,7 @@ import {
   partialNativeStack,
   readNativeStack,
 } from "@/lib/pullRequestStacks/nativeStack";
+import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import { stackFormats } from "@/lib/pullRequestStacks/formats";
 import { nativeStackMembers } from "@/lib/pullRequestStacks/nativeStackHost";
 import { parseStack } from "@/lib/pullRequestStacks/stackFormats";
@@ -69,11 +70,16 @@ import {
   type StackTreeRow,
   stackTreeRows,
 } from "@/lib/pullRequestStacks/stackNavigation";
-import { navigableStack } from "@/lib/pullRequestStacks/stackTrust";
+import { navigableStack, withoutGitHubAnswer } from "@/lib/pullRequestStacks/stackTrust";
 import type { StackReadAhead } from "@/lib/pullRequestStacks/stackWarmup";
 import type { PullRequestSubtab } from "@/shell/pullRequestPanelView";
 
 export const PULL_REQUEST_STACKS_FLAG = "pull-request-stacks";
+/**
+ * Stacks show where no desktop shell answers the flag: browsers, and shells built before it.
+ * The new page and list that read it show only with `pull_requests_v2`.
+ */
+export const PULL_REQUEST_STACKS_FALLBACK = true;
 
 export interface PullRequestStackView {
   parse: StackParse;
@@ -249,8 +255,8 @@ export function pullRequestOwnStackView({
   selectInPlace,
 }: {
   pr: StackedPullRequest;
-  /** GitHub's answer for the PR, or null where it wasn't read. */
-  native: NativeStackData | null;
+  /** GitHub's answer for the PR, or null where it wasn't read; `failed` where it didn't answer. */
+  native: (NativeStackData & { failed?: boolean }) | null;
   describedMembers: StackMembersRead;
   selectInPlace: (url: string) => boolean;
 }): PullRequestStackView | null {
@@ -261,7 +267,10 @@ export function pullRequestOwnStackView({
     return nativeStackView(read, self, pr.head_ref ?? null, native.members, selectInPlace);
   }
   const described = parseStack(stackFormats(), pr.body ?? null, self);
-  return described ? pullRequestStackView(described, describedMembers, selectInPlace) : null;
+  if (!described) return null;
+  // GitHub may still stack the PR, so its description's stack only shows.
+  const parse = native?.failed ? withoutGitHubAnswer(described) : described;
+  return pullRequestStackView(parse, describedMembers, selectInPlace);
 }
 
 /** The PR as its own details last said, to tell whether a stack's record still describes it. */
@@ -346,7 +355,10 @@ export function useListedStack(
   url: string,
   selectInPlace: (url: string) => boolean,
 ): PullRequestStackView | null {
-  const enabled = useDesktopFeatureFlag(PULL_REQUEST_STACKS_FLAG, false).value;
+  const enabled = useDesktopFeatureFlag(
+    PULL_REQUEST_STACKS_FLAG,
+    PULL_REQUEST_STACKS_FALLBACK,
+  ).value;
   return useMemo(() => {
     const self = enabled && listed ? stackPullRequestRef(url) : null;
     const view =
@@ -416,8 +428,12 @@ export function usePullRequestStackRead(
   selectInPlace: (url: string) => boolean,
   { subtab, detailsReadAt = 0, listed, conversationId = "" }: PullRequestStackReadOptions = {},
 ): PullRequestStackRead {
-  const enabled = useDesktopFeatureFlag(PULL_REQUEST_STACKS_FLAG, false).value;
+  const enabled = useDesktopFeatureFlag(
+    PULL_REQUEST_STACKS_FLAG,
+    PULL_REQUEST_STACKS_FALLBACK,
+  ).value;
   const queryClient = useQueryClient();
+  const user = useSyncExternalStore(subscribeIdentity, getCurrentUserId);
   const url = pr?.url ?? null;
   const body = pr?.body ?? null;
   const self = useMemo(() => (enabled && url ? stackPullRequestRef(url) : null), [enabled, url]);
@@ -467,6 +483,7 @@ export function usePullRequestStackRead(
       self,
       nativeData?.read,
       nativeData?.members,
+      nativeData?.failed,
       body,
       headRef,
       describedMembers,
@@ -530,6 +547,7 @@ export function usePullRequestStackRead(
               conversationId,
               describedStackIdentity(parse),
               stackMemberLookups(parse),
+              user,
             ),
           ) ?? undefined,
         now: Date.now(),
@@ -541,6 +559,7 @@ export function usePullRequestStackRead(
     self,
     memberRevision,
     conversationId,
+    user,
     body,
     headRef,
     queryClient,

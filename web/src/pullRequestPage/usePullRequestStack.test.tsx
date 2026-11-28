@@ -14,10 +14,18 @@ import {
 import type { NativeStackAnswer } from "@/lib/pullRequestStacks/nativeStack";
 import { type StackMember, stackMemberLookups } from "@/lib/pullRequestStacks/stackMembers";
 import { describedStackIdentity } from "@/lib/pullRequestStacks/stackSnapshot";
+import { stackLandingTool } from "@/lib/pullRequestStacks/stackLanding";
+import {
+  descriptionMetadataEditable,
+  trustedForComparison,
+} from "@/lib/pullRequestStacks/stackTrust";
+
+import { mergeOnGitHubDescription, nativeStackMergeHandoff } from "./nativeStackMerge";
 
 import {
   PULL_REQUEST_STACKS_FLAG,
   type StackedPullRequest,
+  useListedStack,
   usePullRequestStack,
   usePullRequestStackRead,
 } from "./usePullRequestStack";
@@ -69,7 +77,8 @@ afterEach(cleanup);
 describe("usePullRequestStack", () => {
   it("reads a stacked PR's stack, its members read for the PR's head and base", () => {
     const { result } = renderStack(() => usePullRequestStack(PR, SELECT));
-    expect(readFlag).toHaveBeenCalledWith(PULL_REQUEST_STACKS_FLAG, false, "value");
+    // Where no shell answers the flag, as in a browser or an older shell, stacks show.
+    expect(readFlag).toHaveBeenCalledWith(PULL_REQUEST_STACKS_FLAG, true, "value");
     expect(result.current?.position).toEqual({ level: 2, levels: 2 });
     expect(result.current?.previous.kind).toBe("go");
     expect(vi.mocked(usePullRequestStackMembers).mock.lastCall).toEqual([
@@ -87,6 +96,57 @@ describe("usePullRequestStack", () => {
     const plain = { ...PR, body: "Adds the auth API." };
     expect(renderStack(() => usePullRequestStack(plain, SELECT)).result.current).toBeNull();
     expect(renderStack(() => usePullRequestStack(null, SELECT)).result.current).toBeNull();
+  });
+
+  it("shows the list's stack before the PR's details, and none where the shell turns stacks off", () => {
+    const listed = { native: nativeAnswer([100, 101]), member: () => null, viewer: "octo" };
+    const shown = renderStack(() => useListedStack(listed, PR_URL, SELECT)).result.current;
+    expect(shown?.position).toEqual({ level: 2, levels: 2 });
+    expect(readFlag).toHaveBeenCalledWith(PULL_REQUEST_STACKS_FLAG, true, "value");
+    flag = false;
+    expect(renderStack(() => useListedStack(listed, PR_URL, SELECT)).result.current).toBeNull();
+  });
+
+  it("shows no description stack while GitHub's answer, or the route to it, is pending", () => {
+    vi.mocked(usePullRequestNativeStack).mockReturnValue({ kind: "loading" });
+    const { result } = renderStack(() => usePullRequestStackRead(PR, SELECT));
+    expect(result.current.stack).toBeNull();
+    expect(result.current.waiting).toBe(true);
+    expect(nativeStackMergeHandoff(result.current.stack, PR_URL)).toBeNull();
+  });
+
+  it("only shows the description's stack after GitHub's read fails, merging on GitHub", () => {
+    vi.mocked(usePullRequestNativeStack).mockReturnValue({
+      kind: "settled",
+      read: undefined,
+      members: null,
+      readAt: 1,
+      failed: true,
+    });
+    const stack = renderStack(() => usePullRequestStack(PR, SELECT)).result.current;
+    expect(stack?.previous.kind).toBe("go");
+    expect(stack?.parse).toMatchObject({ trust: "tolerated", tolerances: ["unconfirmed"] });
+    // No in-app merge, landing, comparison or description edit goes by it.
+    const handoff = nativeStackMergeHandoff(stack, PR_URL);
+    expect(handoff).toEqual({ url: PR_URL, unmergedBelow: null, unconfirmed: true });
+    expect(mergeOnGitHubDescription(handoff!)).toMatch(/couldn’t say/);
+    expect(stackLandingTool(stack!.parse)).toBeNull();
+    expect(trustedForComparison(stack!.parse)).toBe(false);
+    expect(descriptionMetadataEditable(stack!.parse)).toBe(false);
+  });
+
+  it("lets the description's stack act once GitHub answers it has no stack there", () => {
+    vi.mocked(usePullRequestNativeStack).mockReturnValue({
+      kind: "settled",
+      read: undefined,
+      members: null,
+      readAt: 1,
+      failed: false,
+    });
+    const stack = renderStack(() => usePullRequestStack(PR, SELECT)).result.current;
+    expect(stack?.parse.trust).toBe("verified");
+    expect(nativeStackMergeHandoff(stack, PR_URL)).toBeNull();
+    expect(stackLandingTool(stack!.parse)).not.toBeNull();
   });
 });
 
@@ -149,6 +209,7 @@ function settled(
     read: answer ? { viewer: "octo", answer } : undefined,
     members: answer ? { viewer: "octo", members, missing: [], unread: [] } : null,
     readAt,
+    failed: false,
   });
 }
 
@@ -204,6 +265,7 @@ describe("usePullRequestStack with GitHub's own stack", () => {
       kind: "settled",
       read: { viewer: "octo", answer: { stackEntry: null, stack: null } },
       members: { viewer: "octo", members: [], missing: [], unread: [] },
+      failed: false,
       readAt: Date.now(),
     });
     const { result } = renderStack(() => usePullRequestStack(PR, SELECT));
@@ -415,6 +477,7 @@ describe("usePullRequestStackRead arriving at another member", () => {
           "",
           describedStackIdentity(parse),
           stackMemberLookups(parse),
+          null,
         ),
         { viewer: "octo", members: numbers.map(memberOf), missing: [], unread: [] },
       );

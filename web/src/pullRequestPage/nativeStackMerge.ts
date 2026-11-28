@@ -4,7 +4,7 @@
 import { openLink } from "@/lib/openLinkInApp";
 import { type NativeStackAnswer, readNativeStack } from "@/lib/pullRequestStacks/nativeStack";
 import { stackPullRequestRef } from "@/lib/pullRequestStacks/stackModel";
-import { mergesOnGitHub } from "@/lib/pullRequestStacks/stackTrust";
+import { mergesOnGitHub, unconfirmedStack } from "@/lib/pullRequestStacks/stackTrust";
 
 import type { PullRequestStackView } from "./usePullRequestStack";
 
@@ -14,6 +14,8 @@ export interface NativeStackMergeHandoff {
   url: string;
   /** The unmerged PRs below this one, which merge with it; null where the read can't say. */
   unmergedBelow: number | null;
+  /** GitHub couldn't say whether it stacks the PR, so the merge goes there to be safe. */
+  unconfirmed?: true;
 }
 
 export const MERGE_ON_GITHUB = {
@@ -28,6 +30,7 @@ export function nativeStackMergeHandoff(
   url: string,
 ): NativeStackMergeHandoff | null {
   if (!stack || !mergesOnGitHub(stack.parse)) return null;
+  if (unconfirmedStack(stack.parse)) return { url, unmergedBelow: null, unconfirmed: true };
   return { url, unmergedBelow: countUnmergedBelow(stack) };
 }
 
@@ -64,7 +67,13 @@ export function nativeStackAnswerHandoff(
 }
 
 /** Why the merge happens on GitHub, as the merge bar and ⌘K both say it. */
-export function mergeOnGitHubDescription({ unmergedBelow }: NativeStackMergeHandoff): string {
+export function mergeOnGitHubDescription({
+  unmergedBelow,
+  unconfirmed,
+}: NativeStackMergeHandoff): string {
+  if (unconfirmed) {
+    return "GitHub couldn’t say whether this pull request is in a GitHub stack, so it merges on GitHub.";
+  }
   if (unmergedBelow === 0) return "This pull request is in a GitHub stack, so it merges on GitHub.";
   if (unmergedBelow === null) {
     return "GitHub merges a stack together: merging this pull request also merges any unmerged pull requests below it.";
