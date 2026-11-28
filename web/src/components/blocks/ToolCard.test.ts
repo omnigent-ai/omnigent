@@ -193,6 +193,11 @@ describe("Tool collapsible presence", () => {
       expect(document.getElementById(contentId)).toBe(body);
       expect(body).toBeVisible();
       expect(trigger).toHaveAttribute("aria-controls", contentId);
+      if (kind === "card") {
+        expect(body).toHaveTextContent("tool result");
+      } else {
+        expect(body.querySelector('[data-slot="collapsible-trigger"]')).not.toBeNull();
+      }
     },
   );
 });
