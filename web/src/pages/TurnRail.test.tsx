@@ -15,6 +15,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TurnRail, type Turn } from "./TurnRail";
 import { useChatStore } from "@/store/chatStore";
 
+vi.unmock("@tanstack/react-virtual");
+
 // The rail calls scrollToUserMessage on click; stub it so we assert the call
 // without needing a real scroll container / DOM anchors.
 const scrollSpy = vi.fn();
@@ -58,6 +60,7 @@ beforeEach(() => {
     }
   }
   vi.stubGlobal("IntersectionObserver", MockIntersectionObserver);
+  mockRailGeometry();
 });
 
 function makeTurns(n: number): Turn[] {
@@ -77,6 +80,30 @@ function renderRail(turns: Turn[], activeTurnId: string | null = null) {
       activeTurnId={activeTurnId}
     />,
   );
+}
+
+function mockRailGeometry() {
+  vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (
+    this: HTMLElement,
+  ) {
+    return this.classList.contains("turn-rail-fade") ? 288 : 8;
+  });
+  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(20);
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(288);
+  vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(function (
+    this: HTMLElement,
+  ) {
+    return Number.parseFloat((this.firstElementChild as HTMLElement | null)?.style.height ?? "0");
+  });
+  Object.defineProperty(HTMLElement.prototype, "scrollTo", {
+    configurable: true,
+    value(this: HTMLElement, options: ScrollToOptions) {
+      if (options.top !== undefined) {
+        this.scrollTop = options.top;
+        this.dispatchEvent(new Event("scroll"));
+      }
+    },
+  });
 }
 
 function activeTicks() {
@@ -118,6 +145,7 @@ afterEach(() => {
   cleanup();
   scrollSpy.mockReset();
   vi.restoreAllMocks();
+  Reflect.deleteProperty(HTMLElement.prototype, "scrollTo");
   vi.unstubAllGlobals();
 });
 
@@ -255,6 +283,95 @@ describe("TurnRail", () => {
     // mounts its effects on an empty list; it must render nothing and not throw.
     const { container } = renderRail([]);
     expect(container).toBeEmptyDOMElement();
+  });
+
+  it("windows a long rail while preserving its full scroll height and far-turn interactions", () => {
+    const { container } = renderRail(makeTurns(1000), "turn_999");
+    const rail = container.querySelector<HTMLElement>(".turn-rail-fade")!;
+    expect(screen.getAllByRole("button").length).toBeLessThan(60);
+    expect(rail.firstElementChild).toHaveStyle({ height: "8048px" });
+    const active = screen.getByLabelText("Jump to: prompt number 999");
+    const scrollBy = vi.fn();
+    rail.scrollBy = scrollBy;
+    emitIntersection(observers[0]!, active, {
+      rootTop: 0,
+      rootBottom: 288,
+      targetTop: 8000,
+      targetBottom: 8008,
+    });
+    expect(scrollBy).toHaveBeenCalledWith({ top: 7752, behavior: "smooth" });
+
+    fireEvent.mouseEnter(rail);
+    fireEvent.scroll(rail, { target: { scrollTop: 4000 } });
+    const farTick = screen.getByLabelText("Jump to: prompt number 500");
+    fireEvent.mouseEnter(farTick, { clientX: 10, clientY: 40 });
+    expect(screen.getByText("reply preview 500")).toBeInTheDocument();
+    fireEvent.click(farTick);
+    expect(scrollSpy.mock.calls.at(-1)?.[0]).toBe("turn_500");
+    expect(screen.getAllByRole("button").length).toBeLessThan(60);
+  });
+
+  it("adjusts the scroll height when the tick size changes", () => {
+    let reportTickSize: ((height: number) => void) | undefined;
+    class MockResizeObserver {
+      callback: ResizeObserverCallback;
+      constructor(callback: ResizeObserverCallback) {
+        this.callback = callback;
+      }
+      observe(target: Element) {
+        if (target.hasAttribute("data-turn-tick")) {
+          reportTickSize = (height) =>
+            this.callback(
+              [{ borderBoxSize: [{ blockSize: height }] } as unknown as ResizeObserverEntry],
+              this as unknown as ResizeObserver,
+            );
+        }
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", MockResizeObserver);
+    const { container } = renderRail(makeTurns(1000));
+    const sizer = container.querySelector(".turn-rail-fade")!.firstElementChild;
+    expect(sizer).toHaveStyle({ height: "8048px" });
+    act(() => reportTickSize!(10));
+    expect(sizer).toHaveStyle({ height: "10060px" });
+    expect(screen.getAllByRole("button").length).toBeLessThan(60);
+  });
+
+  it("tabs across a window boundary in either direction and keeps focus mounted while scrolling", () => {
+    const { container } = renderRail(makeTurns(1000));
+    const rail = container.querySelector<HTMLElement>(".turn-rail-fade")!;
+    fireEvent.scroll(rail, { target: { scrollTop: 4000 } });
+    const tick = screen.getByLabelText("Jump to: prompt number 500");
+    act(() => tick.focus());
+    fireEvent.keyDown(tick, { key: "Tab" });
+    expect(screen.getByLabelText("Jump to: prompt number 501")).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "Tab", shiftKey: true });
+    expect(tick).toHaveFocus();
+    fireEvent.scroll(rail, { target: { scrollTop: 6500 } });
+    expect(tick).toHaveFocus();
+    fireEvent.keyDown(tick, { key: "Tab" });
+    expect(screen.getByLabelText("Jump to: prompt number 501")).toHaveFocus();
+    expect(screen.getAllByRole("button").length).toBeLessThan(60);
+  });
+
+  it("retains the active turn when older history is prepended", () => {
+    const original = makeTurns(1000);
+    const { rerender } = renderRail(original, "turn_500");
+    const active = screen.getByLabelText("Jump to: prompt number 500");
+    const earlier = makeTurns(200).map((turn) => ({ ...turn, itemId: `old_${turn.itemId}` }));
+    rerender(
+      <TurnRail
+        turns={[...earlier, ...original]}
+        activeTurnId="turn_500"
+        hasMoreHistory
+        loadingMoreHistory={false}
+      />,
+    );
+    expect(screen.getByLabelText("Jump to: prompt number 500")).toBe(active);
+    expect(activeTicks()).toEqual([active]);
+    expect(screen.getAllByRole("button").length).toBeLessThan(60);
   });
 
   it("renders one tick per turn once there are at least two", () => {
