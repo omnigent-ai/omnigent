@@ -123,12 +123,17 @@ _WORKING_STATE_NOTE = (
 )
 
 
-def working_state_guidance(identity_id: str, content: str | None) -> str:
+# The working-state read failed, so whether a document exists is unknown.
+WORKING_STATE_UNREAD = object()
+
+
+def working_state_guidance(identity_id: str, content: str | object | None) -> str:
     """
     The role's working-state document and how to keep it, for its startup instructions.
 
     :param identity_id: The role the session holds.
-    :param content: The document's current text, or ``None`` when there isn't one yet.
+    :param content: The document's current text, ``None`` when there isn't one yet, or
+        :data:`WORKING_STATE_UNREAD` when it couldn't be read.
     :returns: Markdown to append after the memory guidance.
     """
     path = working_state_path(identity_id)
@@ -142,6 +147,12 @@ def working_state_guidance(identity_id: str, content: str | None) -> str:
         "- Record where things stand and what's next, not a log of what you did. Durable "
         "facts belong in their own memories."
     )
+    if content is WORKING_STATE_UNREAD:
+        # Never "doesn't exist yet": the agent would overwrite a document it hasn't seen.
+        return (
+            rules + f"\n\nIt couldn't be read at startup: read it with memory_get at {path} "
+            "before rewriting it."
+        )
     if content is None:
         return rules + "\n\nIt doesn't exist yet: write it once you know your focus."
     return f"{rules}\n\n{_WORKING_STATE_NOTE}\n{json.dumps(content, ensure_ascii=False)}"
@@ -431,22 +442,29 @@ async def memory_startup_guidance(
         body = response.json()
         return body if isinstance(body, dict) else {"owner": "user"}
 
-    async def working_state(identity: str | None) -> str | None:
-        """The role's working-state document, or ``None`` without one."""
+    async def working_state(identity: str | None) -> str | object | None:
+        """The role's working-state document, ``None`` without one, or unread on failure.
+
+        A failed read drops only this section's contents, never the memory index.
+        """
         if identity is None:
             return None
-        response = await server_client.get(
-            "/v1/memory/entry",
-            params={"path": working_state_path(identity)},
-            headers={ORCHESTRATION_SOURCE_HEADER: session_id},
-            timeout=_FETCH_TIMEOUT_SECONDS,
-        )
-        if response.status_code == 404:
-            return None
-        if response.status_code >= 400:
-            raise ValueError(f"working state read failed with {response.status_code}")
-        content = response.json().get("content")
-        return content if isinstance(content, str) else None
+        try:
+            response = await server_client.get(
+                "/v1/memory/entry",
+                params={"path": working_state_path(identity)},
+                headers={ORCHESTRATION_SOURCE_HEADER: session_id},
+                timeout=_FETCH_TIMEOUT_SECONDS,
+            )
+            if response.status_code == 404:
+                return None
+            if response.status_code >= 400:
+                raise ValueError(f"working state read failed with {response.status_code}")
+            content = response.json().get("content")
+        except Exception:
+            _logger.debug("working state unavailable for %s", session_id, exc_info=True)
+            return WORKING_STATE_UNREAD
+        return content if isinstance(content, str) else WORKING_STATE_UNREAD
 
     async def fetch() -> str | None:
         if not await _server_has_memory(server_client):

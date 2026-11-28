@@ -81,6 +81,8 @@ class _Client:
             self.entry_calls.append(params)
             if self.working_state is None:
                 return _Resp(404)
+            if self.working_state == "<fail>":
+                return _Resp(500)
             return _Resp(body={"path": params["path"], "content": self.working_state})
         assert url == "/v1/memory/entries"
         self.list_calls.append((headers, params))
@@ -482,3 +484,16 @@ async def test_working_state_is_only_for_role_sessions() -> None:
         text = await memory_startup_guidance(client, _SESSION, _spec())
         assert text is not None and "working state" not in text.lower()
         assert client.entry_calls == []
+
+
+async def test_a_failed_working_state_read_keeps_the_index_and_never_says_it_is_missing() -> None:
+    client = _Client(
+        "/project/stack",
+        scope={"owner": "project", "identity_id": "pm"},
+        working_state="<fail>",
+    )
+
+    text = await memory_startup_guidance(client, _SESSION, _spec())
+
+    assert text is not None and _paths(text) == ["/project/stack"]
+    assert "couldn't be read at startup" in text and "doesn't exist yet" not in text
