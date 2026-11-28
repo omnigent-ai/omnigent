@@ -239,6 +239,8 @@ async def execute_ticket_tool(
             return await _retire_identity(body, project_id, request)
         if name == "sys_project_identity_session":
             return await _open_identity_session(body, project_id, request, client, source_id)
+        if name == "sys_project_identity_branch":
+            return await _branch_identity(body, project_id, request, client, source_id)
         if name == "sys_project_ticket_file":
             return await _file_in_other_project(body, project_id, request)
         if name == "sys_project_lead_message":
@@ -590,6 +592,40 @@ async def _open_identity_session(
     if "message" in body:
         delivery = await execute_message_tool(
             {"session_id": opened["session_id"], "message": body["message"]}, client, source_id
+        )
+        result["message_delivery"] = json.loads(delivery)
+    return json.dumps(result, ensure_ascii=False)
+
+
+async def _branch_identity(
+    body: dict[str, Any],
+    project_id: str,
+    request: Any,
+    client: httpx.AsyncClient,
+    source_id: str,
+) -> str:
+    """Start a branch of a role or the Lead, then optionally message it."""
+    from omnigent.runner.session_message import execute_message_tool
+
+    base = f"/v1/projects/{project_id}/identities"
+    if body["identity"].strip().casefold() in ("lead", "orchestrator"):
+        identity = {"id": "orchestrator", "name": "Lead"}
+    else:
+        identity, error = await _resolve_identity(body["identity"], base, request)
+        if identity is None:
+            return error
+    branched = await request(
+        "POST",
+        f"{base}/{identity['id']}/branches",
+        json={key: body[key] for key in ("title",) if body.get(key)},
+    )
+    result: dict[str, Any] = {
+        "identity": {"id": identity["id"], "name": identity["name"]},
+        **branched,
+    }
+    if "message" in body:
+        delivery = await execute_message_tool(
+            {"session_id": branched["session_id"], "message": body["message"]}, client, source_id
         )
         result["message_delivery"] = json.loads(delivery)
     return json.dumps(result, ensure_ascii=False)

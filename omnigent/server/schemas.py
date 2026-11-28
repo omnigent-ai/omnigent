@@ -6796,6 +6796,26 @@ class ProjectIdentityRequest(BaseModel):
     scope: ProjectRoleScope | None = None
 
 
+class ProjectIdentityBranchRequest(BaseModel):
+    """Start a branch of a role: a second session for one thread of its work.
+
+    :param title: The branch session's title, e.g. ``"Lead · Kasey's export"``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str | None = Field(default=None, max_length=200)
+
+
+class ProjectIdentityBranchResponse(BaseModel):
+    """The branch session, the role's main session, and whether working state was copied."""
+
+    session_id: str
+    main_session_id: str
+    identity_id: str
+    working_state_copied: bool
+
+
 class ProjectIdentitySessionRequest(BaseModel):
     """Open an identity's session, starting one when it has none.
 

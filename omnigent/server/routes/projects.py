@@ -75,6 +75,8 @@ from omnigent.server.routes._session_create_validation import agent_owner_id
 from omnigent.server.routes.sessions import announce_projects_changed
 from omnigent.server.schemas import (
     CreateProjectRequest,
+    ProjectIdentityBranchRequest,
+    ProjectIdentityBranchResponse,
     ProjectIdentityRequest,
     ProjectIdentitySessionRequest,
     ProjectOrderRequest,
@@ -1584,6 +1586,76 @@ def create_projects_router(
             request, project, _identity_id(identity_id)
         )
         return {"session_id": identity.active_session_id, "created": created}
+
+    @router.post(
+        "/projects/{project_id}/identities/{identity_id}/branches",
+        response_model=ProjectIdentityBranchResponse,
+    )
+    async def branch_identity(
+        request: Request,
+        project_id: str,
+        identity_id: str,
+        body: ProjectIdentityBranchRequest,
+    ) -> ProjectIdentityBranchResponse:
+        """Start a branch of a role: a second session for one thread of its work.
+
+        The branch is a side chat of the role's main session that copies none of its
+        conversation: it keeps the role's persona but not its authority, and starts
+        from the role's project memory plus a private copy of its working state. The
+        main session keeps running. ``orchestrator`` branches the Lead. Agents may
+        call it (``sys_project_identity_branch``).
+        """
+        from omnigent.server.project_memory import (
+            branch_working_state_path,
+            project_memory_actor,
+            working_state_path,
+        )
+
+        user_id = require_user(request, auth_provider)
+        await _require_private_source(request, user_id)
+        await _refuse_role_side_chat(request, user_id, "Branching roles")
+        project = await _owned_project(project_id, user_id)
+        branch = getattr(request.app.state, "project_session_branch", None)
+        if branch is None:
+            raise OmnigentError("Sessions are unavailable", code=ErrorCode.RUNNER_UNAVAILABLE)
+        if identity_id == ORCHESTRATOR_IDENTITY_ID:
+            if not project.main_session_id:
+                raise OmnigentError("The project has no Lead session", code=ErrorCode.CONFLICT)
+            role_id, main_id, name = ORCHESTRATOR_IDENTITY_ID, project.main_session_id, "Lead"
+        else:
+            identity, _ = await ensure_identity_session(
+                request, project, _identity_id(identity_id)
+            )
+            if identity.active_session_id is None:
+                raise OmnigentError("The role has no session", code=ErrorCode.CONFLICT)
+            role_id, main_id, name = identity.id, identity.active_session_id, identity.name
+        created = await branch(request, main_id, body.title or f"{name} · branch")
+        session_id = getattr(created, "id", None) or getattr(created, "session_id", None)
+        if not isinstance(session_id, str):
+            raise OmnigentError("Branch creation failed", code=ErrorCode.INTERNAL_ERROR)
+        # The branch's private copy of the role's working state; the main one stays put.
+        copied = False
+        memory = getattr(request.app.state, "memory_store", None)
+        available = getattr(request.app.state, "memory_available", lambda: False)
+        if memory is not None and available():
+            actor = project_memory_actor(project.id)
+            state = await asyncio.to_thread(memory.get, actor, working_state_path(role_id))
+            if state is not None:
+                await asyncio.to_thread(
+                    memory.write,
+                    actor,
+                    branch_working_state_path(role_id, session_id),
+                    state.content,
+                    f"Working state for this branch, copied from {working_state_path(role_id)}",
+                )
+                copied = True
+        announce_projects_changed(project.user_id)
+        return ProjectIdentityBranchResponse(
+            session_id=session_id,
+            main_session_id=main_id,
+            identity_id=role_id,
+            working_state_copied=copied,
+        )
 
     # -- Shares: the owner (or a Manager, for ordinary members) gives other users access --
 

@@ -605,6 +605,39 @@ class SysProjectIdentitySessionTool(_TicketTool):
     arguments = OpenIdentitySession
 
 
+class BranchIdentity(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    identity: str = Field(
+        min_length=1,
+        max_length=64,
+        description="The role to branch: its name (case-insensitive), its ID, or 'Lead'.",
+    )
+    title: str | None = Field(
+        default=None,
+        max_length=200,
+        description="The branch session's title, e.g. 'Lead · Kasey's export'.",
+    )
+    message: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=32_000,
+        description="Optional first message for the branch, e.g. the thread it handles.",
+    )
+
+
+class SysProjectIdentityBranchTool(_TicketTool):
+    tool_name = "sys_project_identity_branch"
+    help_text = (
+        "Start a branch of one of this project's roles (or the Lead): a second session for "
+        "one thread of its work, such as one person's request, while the main session keeps "
+        "running. The branch has the role's persona and project memory and a private copy of "
+        "its working state, but none of its conversation and none of its authority (it can't "
+        "coordinate the board). Returns the branch session_id; with message, also delivers "
+        "that message to it. Use sys_project_identity_session to reach the main session."
+    )
+    arguments = BranchIdentity
+
+
 class SaveProjectArtifact(BaseModel):
     model_config = ConfigDict(extra="forbid")
     path: str = Field(
@@ -969,6 +1002,7 @@ TICKET_TOOL_CLASSES = (
     SysProjectIdentityUpdateTool,
     SysProjectIdentityRetireTool,
     SysProjectIdentitySessionTool,
+    SysProjectIdentityBranchTool,
     SysProjectArtifactSaveTool,
     SysProjectArtifactListTool,
     SysProjectFileViewTool,

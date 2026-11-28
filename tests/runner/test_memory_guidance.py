@@ -57,7 +57,7 @@ class _Client:
         more: bool = False,
         delay: float = 0.0,
         scope: dict[str, object] | None = None,
-        working_state: str | None = None,
+        working_state: str | dict[str, str] | None = None,
     ):
         self.memory = memory
         self.scope = scope
@@ -79,11 +79,14 @@ class _Client:
             return _Resp(body=self.scope) if self.scope is not None else _Resp(404)
         if url == "/v1/memory/entry":
             self.entry_calls.append(params)
-            if self.working_state is None:
+            state = self.working_state
+            if isinstance(state, dict):
+                state = state.get(params["path"])
+            if state is None:
                 return _Resp(404)
-            if self.working_state == "<fail>":
+            if state == "<fail>":
                 return _Resp(500)
-            return _Resp(body={"path": params["path"], "content": self.working_state})
+            return _Resp(body={"path": params["path"], "content": state})
         assert url == "/v1/memory/entries"
         self.list_calls.append((headers, params))
         await asyncio.sleep(self.delay)
@@ -497,3 +500,25 @@ async def test_a_failed_working_state_read_keeps_the_index_and_never_says_it_is_
 
     assert text is not None and _paths(text) == ["/project/stack"]
     assert "couldn't be read at startup" in text and "doesn't exist yet" not in text
+
+
+async def test_a_branch_starts_from_the_roles_working_state_and_keeps_its_own_copy() -> None:
+    own = "/identities/pm/branches/b1/working-state"
+    client = _Client(
+        scope={
+            "owner": "project",
+            "identity_id": "pm",
+            "working_state_path": own,
+            "branch_of": "main",
+        },
+        working_state={"/identities/pm/working-state": "Focus: launch plan"},
+    )
+
+    text = await memory_startup_guidance(client, _SESSION, _spec())
+
+    assert text is not None
+    # No copy yet, so it starts from the main document; it writes only its own copy.
+    assert [call["path"] for call in client.entry_calls] == [own, "/identities/pm/working-state"]
+    assert "This session is a branch of the role" in text
+    assert f"rewrite the whole document with memory_write at {own}" in text
+    assert "Focus: launch plan" in text

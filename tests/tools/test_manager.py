@@ -105,6 +105,7 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_project_identity_update",
         "sys_project_identity_retire",
         "sys_project_identity_session",
+        "sys_project_identity_branch",
         "sys_project_artifact_save",
         "sys_project_artifact_list",
         "sys_project_file_view",
@@ -1815,6 +1816,7 @@ _TOOL_GROUP_MEMBERS: dict[str, frozenset[str]] = {
             "sys_project_identity_create",
             "sys_project_identity_update",
             "sys_project_identity_session",
+            "sys_project_identity_branch",
         }
     ),
 }
@@ -1855,7 +1857,7 @@ def test_tool_groups_all_false_keeps_the_load_bearing_tools() -> None:
     """
     names = _tool_names(_grouped_spec(**dict.fromkeys(_TOOL_GROUP_MEMBERS, False)))
     gated = frozenset().union(*_TOOL_GROUP_MEMBERS.values())
-    assert len(gated) == 38
+    assert len(gated) == 39
     assert not (gated & names)
     assert {
         "sys_session_list",

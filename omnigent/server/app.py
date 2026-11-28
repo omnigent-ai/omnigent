@@ -2855,6 +2855,7 @@ def create_app(
     app.state.proactive_agent_available = proactive_agent_available
     app.state.proactive_agent_enabled_for = proactive_agent_enabled_for
 
+    app.state.memory_store = memory_store
     app.state.memory_available = lambda: (
         memory_store is not None and app.state.feature_flags.enabled(Feature.MEMORY)
     )
@@ -4493,6 +4494,9 @@ def create_app(
             ),
             register_project_session_delete=lambda handler: setattr(
                 app.state, "project_session_delete", handler
+            ),
+            register_project_session_branch=lambda handler: setattr(
+                app.state, "project_session_branch", handler
             ),
         ),
         prefix="/v1",

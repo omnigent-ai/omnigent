@@ -628,6 +628,7 @@ def register_core_routes(
     background_title_coordinator: BackgroundSessionTitleCoordinator | None = None,
     pull_request_refresher: server_prs.PullRequestRefresher | None = None,
     register_project_session_create: Callable[..., None] | None = None,
+    register_project_session_branch: Callable[..., None] | None = None,
 ) -> ClearSessionIntoFreshSession:
     """Register the core session routes on router.
 
@@ -6034,6 +6035,22 @@ def register_core_routes(
         return response
 
     # ── POST /sessions/{session_id}/managed-host ────────────────
+
+    async def _branch_session(request: Request, source_id: str, title: str) -> Any:
+        """A side chat of *source_id* that copies none of its history: a role's branch.
+
+        It keeps the role's persona but not its authority, like any side chat, and
+        starts from the role's memory rather than the main session's conversation.
+        """
+        return await _fork_session(
+            request,
+            source_id,
+            SessionForkRequest(title=title, side_chat=True),
+            copy_history=False,
+        )
+
+    if register_project_session_branch is not None:
+        register_project_session_branch(_branch_session)
 
     @router.post(
         "/sessions/{session_id}/managed-host",

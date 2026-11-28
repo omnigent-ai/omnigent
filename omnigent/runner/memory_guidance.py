@@ -127,22 +127,34 @@ _WORKING_STATE_NOTE = (
 WORKING_STATE_UNREAD = object()
 
 
-def working_state_guidance(identity_id: str, content: str | object | None) -> str:
+def working_state_guidance(
+    identity_id: str, content: str | object | None, *, path: str | None = None
+) -> str:
     """
     The role's working-state document and how to keep it, for its startup instructions.
 
     :param identity_id: The role the session holds.
     :param content: The document's current text, ``None`` when there isn't one yet, or
         :data:`WORKING_STATE_UNREAD` when it couldn't be read.
+    :param path: The document this session keeps; a branch's own copy differs from the
+        role's main one.
     :returns: Markdown to append after the memory guidance.
     """
-    path = working_state_path(identity_id)
-    rules = (
-        "## Your working state\n"
+    main = working_state_path(identity_id)
+    path = path or main
+    intro = (
         f"This role keeps one working-state document at {path}: its current focus, open "
         "threads and decisions in flight. It outlives this session, so the next session "
         "for this role starts from it.\n"
-        "- Keep it current as work moves: rewrite the whole document with memory_write "
+        if path == main
+        else f"This session is a branch of the role, for one thread of its work. It keeps "
+        f"its own copy of the role's working state at {path}; the role's main session "
+        f"keeps {main}, which you read but don't change.\n"
+    )
+    rules = (
+        "## Your working state\n"
+        + intro
+        + "- Keep it current as work moves: rewrite the whole document with memory_write "
         f"at {path}; don't append. Keep it under {MAX_CONTENT_BYTES:,} bytes.\n"
         "- Record where things stand and what's next, not a log of what you did. Durable "
         "facts belong in their own memories."
@@ -442,17 +454,15 @@ async def memory_startup_guidance(
         body = response.json()
         return body if isinstance(body, dict) else {"owner": "user"}
 
-    async def working_state(identity: str | None) -> str | object | None:
-        """The role's working-state document, ``None`` without one, or unread on failure.
+    async def read_document(path: str) -> str | object | None:
+        """A memory document's text, ``None`` without one, or unread on failure.
 
-        A failed read drops only this section's contents, never the memory index.
+        A failed read drops only the working-state section, never the memory index.
         """
-        if identity is None:
-            return None
         try:
             response = await server_client.get(
                 "/v1/memory/entry",
-                params={"path": working_state_path(identity)},
+                params={"path": path},
                 headers={ORCHESTRATION_SOURCE_HEADER: session_id},
                 timeout=_FETCH_TIMEOUT_SECONDS,
             )
@@ -466,6 +476,16 @@ async def memory_startup_guidance(
             return WORKING_STATE_UNREAD
         return content if isinstance(content, str) else WORKING_STATE_UNREAD
 
+    async def working_state(identity: str | None, path: str | None) -> str | object | None:
+        """The document this session keeps; a new branch starts from the role's main one."""
+        if identity is None:
+            return None
+        main = working_state_path(identity)
+        content = await read_document(path or main)
+        if content is None and path and path != main:
+            content = await read_document(main)
+        return content
+
     async def fetch() -> str | None:
         if not await _server_has_memory(server_client):
             return None
@@ -473,11 +493,13 @@ async def memory_startup_guidance(
         if owner.get("owner") == "project":
             identity = owner.get("identity_id")
             identity = identity if isinstance(identity, str) else None
+            state_path = owner.get("working_state_path")
+            state_path = state_path if isinstance(state_path, str) else None
             # The role's own notes first, then the shared area, then other roles'.
             prefixes = [*([f"/identities/{identity}"] if identity else []), "/project"]
             results, state = await asyncio.gather(
                 asyncio.gather(*(page(prefix) for prefix in prefixes), page(None)),
-                working_state(identity),
+                working_state(identity, state_path),
             )
             entries = _ordered([entries for entries, _ in results], prefixes)
             text = format_memory_guidance(
@@ -490,7 +512,8 @@ async def memory_startup_guidance(
             )
             if identity is None:
                 return text
-            return f"{text}\n\n{working_state_guidance(identity, state)}"
+            guidance = working_state_guidance(identity, state, path=state_path)
+            return f"{text}\n\n{guidance}"
         project = await project_name(workspace)
         prefixes = [*([f"/projects/{project}"] if project else []), *_PRIORITY_PREFIXES]
         # One bounded page per prefix, so each group is listed even when the

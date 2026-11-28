@@ -5949,6 +5949,17 @@
       "MemoryScopeResponse": {
         "description": "Response of `GET /v1/memory/scope`: whose memory the `/v1/memory` routes serve.\n\n`owner` is `\"user\"` for the caller's own memory, or `\"project\"` when a tool call\ncomes from a session filed in a project, which uses that project's memory instead.",
         "properties": {
+          "branch_of": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Branch Of"
+          },
           "identity_id": {
             "anyOf": [
               {
@@ -5974,6 +5985,17 @@
               }
             ],
             "title": "Project Id"
+          },
+          "working_state_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Working State Path"
           },
           "writable_areas": {
             "items": {
@@ -7158,6 +7180,56 @@
           "enabled"
         ],
         "title": "ProactiveAgentToggle",
+        "type": "object"
+      },
+      "ProjectIdentityBranchRequest": {
+        "additionalProperties": false,
+        "description": "Start a branch of a role: a second session for one thread of its work.",
+        "properties": {
+          "title": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The branch session's title, e.g. `\"Lead \u00b7 Kasey's export\"`.",
+            "title": "Title"
+          }
+        },
+        "title": "ProjectIdentityBranchRequest",
+        "type": "object"
+      },
+      "ProjectIdentityBranchResponse": {
+        "description": "The branch session, the role's main session, and whether working state was copied.",
+        "properties": {
+          "identity_id": {
+            "title": "Identity Id",
+            "type": "string"
+          },
+          "main_session_id": {
+            "title": "Main Session Id",
+            "type": "string"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "working_state_copied": {
+            "title": "Working State Copied",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "session_id",
+          "main_session_id",
+          "identity_id",
+          "working_state_copied"
+        ],
+        "title": "ProjectIdentityBranchResponse",
         "type": "object"
       },
       "ProjectIdentityRequest": {
@@ -26002,6 +26074,68 @@
           }
         },
         "summary": "Update Identity",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/identities/{identity_id}/branches": {
+      "post": {
+        "description": "Start a branch of a role: a second session for one thread of its work.\n\nThe branch is a side chat of the role's main session that copies none of its\nconversation: it keeps the role's persona but not its authority, and starts\nfrom the role's project memory plus a private copy of its working state. The\nmain session keeps running. `orchestrator` branches the Lead. Agents may\ncall it (`sys_project_identity_branch`).",
+        "operationId": "branch_identity_v1_projects__project_id__identities__identity_id__branches_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "identity_id",
+            "required": true,
+            "schema": {
+              "title": "Identity Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectIdentityBranchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectIdentityBranchResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Branch Identity",
         "tags": [
           "projects"
         ]

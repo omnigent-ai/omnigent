@@ -36,6 +36,20 @@ def working_state_path(identity_id: str) -> str:
     return f"{identity_area(identity_id)}/{WORKING_STATE}"
 
 
+# A role's branches each keep a private copy of its working state here.
+BRANCHES = "branches"
+
+
+def branch_area(identity_id: str, session_id: str) -> str:
+    """The area of one branch of a role, keyed by the branch session."""
+    return f"{identity_area(identity_id)}/{BRANCHES}/{session_id}"
+
+
+def branch_working_state_path(identity_id: str, session_id: str) -> str:
+    """Where a branch of a role keeps its copy of the working state."""
+    return f"{branch_area(identity_id, session_id)}/{WORKING_STATE}"
+
+
 def identity_area(identity_id: str) -> str:
     """The area one role writes, e.g. ``/identities/orchestrator`` for the Lead."""
     return f"{IDENTITIES_AREA}/{identity_id}"
@@ -52,6 +66,8 @@ class ProjectMemoryCaller:
     :param may_edit: Whether a person caller may change the project.
     :param main_session: Whether an agent call came from the role's own session rather
         than a sub-agent acting for it; only that session updates the working state.
+    :param branch_session_id: The branch an agent call came from: a side chat of the
+        role's main session, which keeps its own copy of the working state.
     """
 
     project_id: str
@@ -59,6 +75,15 @@ class ProjectMemoryCaller:
     identity_id: str | None
     may_edit: bool
     main_session: bool = True
+    branch_session_id: str | None = None
+
+    def working_state(self) -> str | None:
+        """The working-state document this caller keeps: its branch's copy, or the role's."""
+        if self.identity_id is None:
+            return None
+        if self.branch_session_id is not None:
+            return branch_working_state_path(self.identity_id, self.branch_session_id)
+        return working_state_path(self.identity_id)
 
     @property
     def actor(self) -> MemoryActor:
@@ -88,6 +113,9 @@ def session_path(caller: ProjectMemoryCaller, path: str) -> str:
         path = "/" + path
     if path_in_prefix(path, SHARED_AREA) or path_in_prefix(path, IDENTITIES_AREA):
         return path
+    # A branch's own working state is its copy, so it never overwrites the role's.
+    if path == f"/{WORKING_STATE}":
+        return caller.working_state() or path
     return identity_area(caller.identity_id) + path
 
 
@@ -109,15 +137,23 @@ def require_project_memory_write(caller: ProjectMemoryCaller, path: str) -> None
             f"Project memory paths start with {SHARED_AREA}/ or {IDENTITIES_AREA}/<role>/",
             code=ErrorCode.INVALID_INPUT,
         )
-    if (
-        caller.is_agent
-        and caller.identity_id is not None
-        and not caller.main_session
-        and path == working_state_path(caller.identity_id)
-    ):
-        raise OmnigentError(
-            "Only the role's own session updates its working state", code=ErrorCode.FORBIDDEN
+    if caller.is_agent and caller.identity_id is not None:
+        if not caller.main_session and path == working_state_path(caller.identity_id):
+            raise OmnigentError(
+                "Only the role's own session updates its working state", code=ErrorCode.FORBIDDEN
+            )
+        branches = f"{identity_area(caller.identity_id)}/{BRANCHES}"
+        own = (
+            branch_area(caller.identity_id, caller.branch_session_id)
+            if caller.branch_session_id
+            else None
         )
+        if path_in_prefix(path, branches) and not (own and path_in_prefix(path, own)):
+            raise OmnigentError(
+                "A branch writes only its own copy under "
+                f"{branches}/; the main session leaves branches alone",
+                code=ErrorCode.FORBIDDEN,
+            )
     areas = caller.writable_areas()
     if any(path_in_prefix(path, area) for area in areas):
         return

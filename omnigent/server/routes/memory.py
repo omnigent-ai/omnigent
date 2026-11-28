@@ -34,7 +34,7 @@ from omnigent.server.project_memory import (
     require_project_memory_write,
     session_path,
 )
-from omnigent.server.role_side_chat import project_role_of_session
+from omnigent.server.role_side_chat import project_role_of_session, side_chat_source_id
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.session_orchestration import (
     require_bound_source,
@@ -127,6 +127,9 @@ class MemoryScopeResponse(BaseModel):
     project_id: str | None = None
     identity_id: str | None = None
     writable_areas: list[str] = Field(default_factory=list)
+    # The working-state document this session keeps, and for a branch its main session.
+    working_state_path: str | None = None
+    branch_of: str | None = None
 
 
 class ProjectMemoryAccessResponse(BaseModel):
@@ -224,6 +227,25 @@ def create_memory_router(
             current = conversation_store.get_conversation(parent)
         return None
 
+    def caller_for(project: Any, source: Any, root: Any) -> ProjectMemoryCaller:
+        """The memory caller for *source*, whose lineage reaches project session *root*.
+
+        A side chat of a role's session is a branch of that role: it acts for the role,
+        but keeps its own copy of the working state and isn't the main session.
+        """
+        branch_of = side_chat_source_id(root)
+        role_session = branch_of or root.id
+        role = project_role_of_session(project, role_session, conversation_store, project_store)
+        branch = root.id if branch_of and role else None
+        return ProjectMemoryCaller(
+            project.id,
+            is_agent=True,
+            identity_id=role["id"] if role else None,
+            may_edit=False,
+            main_session=role is not None and branch is None and root.id == source.id,
+            branch_session_id=branch,
+        )
+
     def session_caller(source: Any, user_id: str | None) -> ProjectMemoryCaller | None:
         """A project session's caller for its project's memory, or ``None`` outside one."""
         root = project_root(source)
@@ -232,15 +254,7 @@ def create_memory_router(
         project = project_store.get(root.project_id, user_id=user_id)
         if project is None:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-        # The role is the project session's, which its sub-agents act for.
-        role = project_role_of_session(project, root.id, conversation_store, project_store)
-        return ProjectMemoryCaller(
-            project.id,
-            is_agent=True,
-            identity_id=role["id"] if role else None,
-            may_edit=False,
-            main_session=root.id == source.id,
-        )
+        return caller_for(project, source, root)
 
     def resolve_scope(request: Request) -> MemoryActor | ProjectMemoryCaller:
         """Whose memory a ``/v1/memory`` call reaches.
@@ -325,14 +339,7 @@ def create_memory_router(
         root = project_root(source)
         if root is None or root.project_id != project.id:
             raise missing
-        role = project_role_of_session(project, root.id, conversation_store, project_store)
-        return ProjectMemoryCaller(
-            project.id,
-            is_agent=True,
-            identity_id=role["id"] if role else None,
-            may_edit=False,
-            main_session=root.id == source.id,
-        )
+        return caller_for(project, source, root)
 
     def scoped(request: Request) -> tuple[MemoryActor, ProjectMemoryCaller | None]:
         scope = resolve_scope(request)
@@ -352,11 +359,17 @@ def create_memory_router(
         _, caller = await asyncio.to_thread(scoped, request)
         if caller is None:
             return MemoryScopeResponse(owner="user")
+        branch_of = None
+        if caller.branch_session_id is not None:
+            branch = conversation_store.get_conversation(caller.branch_session_id)
+            branch_of = side_chat_source_id(branch) if branch is not None else None
         return MemoryScopeResponse(
             owner="project",
             project_id=caller.project_id,
             identity_id=caller.identity_id,
             writable_areas=caller.writable_areas(),
+            working_state_path=caller.working_state(),
+            branch_of=branch_of,
         )
 
     @router.put("/memory/entry", response_model=MemoryEntryResponse)

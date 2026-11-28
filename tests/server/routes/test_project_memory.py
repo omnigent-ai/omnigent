@@ -195,6 +195,8 @@ async def test_a_project_sessions_memory_tools_use_the_projects_memory(client, d
         "project_id": project["id"],
         "identity_id": pm["id"],
         "writable_areas": ["/project", f"/identities/{pm['id']}"],
+        "working_state_path": f"/identities/{pm['id']}/working-state",
+        "branch_of": None,
     }
     # A path outside the layout lands in the role's own area; the layout is kept as is.
     written = await put(pm_agent, "/notes/plan")
@@ -311,3 +313,97 @@ async def test_only_the_roles_own_session_updates_its_working_state(client, db_u
     assert (await put(sub_agent, "/notes/x")).status_code == 200
     got = await client.get("/v1/memory/entry", params={"path": state}, headers=sub_agent)
     assert got.json()["content"] == "Focus: launch"
+
+
+async def test_a_roles_branch_keeps_its_own_working_state(client, db_uri):
+    project = (
+        await client.post("/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE))
+    ).json()
+    pm = (
+        await client.post(
+            f"/v1/projects/{project['id']}/identities",
+            json={"name": "PM", "instructions": "Plan."},
+            headers=_as_user(ALICE),
+        )
+    ).json()
+    main = pm["active_session_id"]
+    pm_agent = _session_headers(db_uri, main, ALICE)
+    store = SqlAlchemyConversationStore(db_uri)
+    # A branch: a side chat of the role's main session, filed in the project.
+    branch = store.create_conversation(project_id=project["id"], side_chat_parent_id=main)
+    SqlAlchemyPermissionStore(db_uri).grant(ALICE, branch.id, LEVEL_OWNER)
+    branch_agent = _session_headers(db_uri, branch.id, ALICE)
+    other = store.create_conversation(project_id=project["id"], side_chat_parent_id=main)
+    own = f"/identities/{pm['id']}/branches/{branch.id}/working-state"
+
+    def put(headers, path, content="x"):
+        return client.put(
+            "/v1/memory/entry", json={"path": path, "content": content}, headers=headers
+        )
+
+    assert (await put(pm_agent, "/working-state", "main focus")).status_code == 200
+    scope = (await client.get("/v1/memory/scope", headers=branch_agent)).json()
+    assert (scope["identity_id"], scope["working_state_path"]) == (pm["id"], own)
+    assert scope["branch_of"] == main
+    # The branch's /working-state is its own copy; the role's stays the main session's.
+    assert (await put(branch_agent, "/working-state", "branch focus")).json()["path"] == own
+    main_state = f"/identities/{pm['id']}/working-state"
+    assert (await put(branch_agent, main_state)).status_code == 403
+    assert (
+        await put(branch_agent, f"/identities/{pm['id']}/branches/{other.id}/working-state")
+    ).status_code == 403
+    # It writes the role's other notes and reads the main document.
+    assert (await put(branch_agent, "/notes/thread")).status_code == 200
+    got = await client.get("/v1/memory/entry", params={"path": main_state}, headers=branch_agent)
+    assert got.json()["content"] == "main focus"
+    # The main session leaves branches alone.
+    assert (await put(pm_agent, own)).status_code == 403
+
+
+async def test_branching_a_role_starts_a_side_chat_with_a_copy_of_its_working_state(
+    client, db_uri
+):
+    project = (
+        await client.post("/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE))
+    ).json()
+    identities = f"/v1/projects/{project['id']}/identities"
+    pm = (
+        await client.post(
+            identities, json={"name": "PM", "instructions": "Plan."}, headers=_as_user(ALICE)
+        )
+    ).json()
+    main = pm["active_session_id"]
+    pm_agent = _session_headers(db_uri, main, ALICE)
+    written = await client.put(
+        "/v1/memory/entry",
+        json={"path": "/working-state", "content": "Focus: launch plan"},
+        headers=pm_agent,
+    )
+    assert written.status_code == 200
+
+    branched = await client.post(
+        f"{identities}/{pm['id']}/branches",
+        json={"title": "PM · Kasey's export"},
+        headers=_as_user(ALICE),
+    )
+    assert branched.status_code == 200, branched.text
+    body = branched.json()
+    assert body["main_session_id"] == main and body["identity_id"] == pm["id"]
+    assert body["working_state_copied"] is True
+    session = SqlAlchemyConversationStore(db_uri).get_conversation(body["session_id"])
+    # A side chat of the main session, in the project, with none of its history.
+    assert session.side_chat_parent_id == main and session.project_id == project["id"]
+    copy = await client.get(
+        f"/v1/projects/{project['id']}/memory/entry",
+        params={"path": f"/identities/{pm['id']}/branches/{body['session_id']}/working-state"},
+        headers=_as_user(ALICE),
+    )
+    assert copy.json()["content"] == "Focus: launch plan"
+    # The role stays on its main session.
+    listed = (await client.get(identities, headers=_as_user(ALICE))).json()["data"]
+    assert next(role for role in listed if role["id"] == pm["id"])["active_session_id"] == main
+    # A stranger can't branch someone else's role.
+    stranger = await client.post(
+        f"{identities}/{pm['id']}/branches", json={}, headers=_as_user(CAROL)
+    )
+    assert stranger.status_code == 404
