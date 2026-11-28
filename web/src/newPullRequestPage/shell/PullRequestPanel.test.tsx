@@ -2068,20 +2068,34 @@ describe("PullRequestPanel", () => {
       expect(screen.queryByRole("button", { name: "Edit description" })).not.toBeInTheDocument();
     });
 
-    it("offers title, description and upload editing where the host serves them", () => {
+    /** Open the new page's Overview comment box, which shares the description's uploads. */
+    async function openCommentBox() {
+      fireEvent.click(await screen.findByRole("button", { name: "Add a comment…" }));
+      await screen.findByRole("textbox", { name: "New PR comment" });
+    }
+
+    it("offers title, description and upload editing where the host serves them", async () => {
+      state.info!.data!.capabilities!.comment_posting = true;
+      pageV2.set(true);
       renderPanel();
 
+      await openCommentBox();
+      expect(screen.getByTestId("markdown-composer-file-input")).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Edit title" })).toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: "Edit description" }));
-      expect(screen.getByRole("button", { name: "Attach images or videos" })).toBeInTheDocument();
+      expect(screen.getAllByTestId("markdown-composer-file-input")).toHaveLength(2);
     });
 
-    it("offers no uploads where the host doesn't serve them", () => {
+    it("offers no uploads where the host doesn't serve them", async () => {
+      state.info!.data!.capabilities!.comment_posting = true;
+      pageV2.set(true);
       routeServes.methods.delete("uploadAttachment");
       renderPanel();
 
+      await openCommentBox();
       fireEvent.click(screen.getByRole("button", { name: "Edit description" }));
-      expect(screen.queryByRole("button", { name: "Attach images or videos" })).toBeNull();
+      expect(screen.getByRole("textbox", { name: "New PR comment" })).toBeInTheDocument();
+      expect(screen.queryByTestId("markdown-composer-file-input")).toBeNull();
     });
   });
 
