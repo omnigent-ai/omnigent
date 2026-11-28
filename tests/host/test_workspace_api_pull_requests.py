@@ -465,6 +465,59 @@ async def test_a_non_owners_upload_is_refused_before_any_body_is_read(
     assert host_calls == []
 
 
+_OWNER = "owner@example.com"
+_EDITOR = "editor@example.com"
+_ADMIN = "admin@example.com"
+_ADMIN_NO_GRANT = "admin-no-grant@example.com"
+
+
+def _access() -> dict[str, Any]:
+    """Header sign-in with real grants: the owner, an editor, and admins with read or no grant."""
+    from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
+    from tests.server.routes.test_shell_permission_gate import _StubPermissionStore
+
+    permissions = _StubPermissionStore()
+    permissions.add_grant(_OWNER, _SESSION, LEVEL_OWNER)
+    permissions.add_grant(_EDITOR, _SESSION, LEVEL_EDIT)
+    permissions.add_grant(_ADMIN, _SESSION, LEVEL_READ)
+    for admin in (_ADMIN, _ADMIN_NO_GRANT):
+        permissions.add_admin(admin)
+    provider = UnifiedAuthProvider(source="header", local_single_user=False)
+    return {"auth_provider": provider, "permission_store": permissions}
+
+
+@pytest.mark.parametrize("method", ["SubmitPendingReview", "DeleteComment"])
+@pytest.mark.parametrize(
+    ("caller", "status"),
+    [(_EDITOR, 403), (_ADMIN, 403), (_ADMIN_NO_GRANT, 403), (_OWNER, 200)],
+    ids=["editor", "admin", "admin-without-a-grant", "owner"],
+)
+async def test_only_the_owner_s_review_change_reaches_the_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    host_calls: list[HostWorkspaceCallFrame],
+    method: str,
+    caller: str,
+    status: int,
+) -> None:
+    github_changes = host_tests.record_github_changes(monkeypatch)
+    monkeypatch.setattr(server_prs, "open_store", lambda _conversations: _Store(_linked(_PR)))
+    app = service_tests._server_app(tmp_path, monkeypatch, access=_access())
+    request, function, _kwargs = host_tests._GITHUB_CHANGE_CALLS[method]
+    headers = {"Content-Type": "application/proto", "X-Forwarded-Email": caller}
+
+    response = await _post(app, method, request.SerializeToString(), headers)
+
+    assert response.status_code == status, response.text
+    if status == 403:
+        assert "Only the session's owner" in response.text
+        assert host_calls == []
+        assert github_changes == []
+    else:
+        assert [call.method for call in host_calls] == [method]
+        assert [change[0] for change in github_changes] == [function]
+
+
 async def test_any_other_call_keeps_the_default_read_limit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
