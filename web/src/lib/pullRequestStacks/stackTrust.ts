@@ -3,6 +3,7 @@
 // and merged only on GitHub.
 
 import type { StackParse, ToleratedStackParse, VerifiedStackParse } from "./stackModel";
+import { GITHUB_NATIVE_SOURCE_ID } from "./stackSource";
 
 /** Previous, Next, the stack menu and card: every stack can be moved through. */
 export function navigableStack(parse: StackParse): boolean {
@@ -38,12 +39,13 @@ export function descriptionMetadataEditable(parse: StackParse): parse is Verifie
 
 /**
  * GitHub merges its own stack together, and only on GitHub; a description's PRs merge one by one,
- * unless GitHub couldn't say whether it stacks the PR, which then merges on GitHub too.
+ * unless GitHub couldn't say whether it stacks the PR, which then merges on GitHub too. Another
+ * source's stack merges here: only the built-in GitHub source's id hands off.
  */
 export function mergesOnGitHub(parse: StackParse): boolean {
   switch (parse.trust) {
     case "native":
-      return true;
+      return parse.format === GITHUB_NATIVE_SOURCE_ID;
     case "verified":
       return false;
     case "tolerated":
