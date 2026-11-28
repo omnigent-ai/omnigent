@@ -39,7 +39,7 @@ import type { TimedThreadsPage } from "@/lib/reviewThreadsReadAt";
 import { withWrittenThread } from "@/lib/reviewThreadsHistory";
 import { useSessionFreePullRequestScope } from "@/hooks/sessionFreePullRequestScope";
 import { usePullRequestViewServeable } from "@/hooks/usePullRequestViewServeable";
-import { usePullRequestReadSession } from "./pullRequestReadSession";
+import { pullRequestReadSessionOf, usePullRequestReadSession } from "./pullRequestReadSession";
 import type { AuthorProfile } from "@/lib/authorProfile";
 import type { CommentReaction, ReactionContent } from "@/lib/pullRequestCommentReactions";
 import { PULL_REQUEST_LIST_POLL_MS, pacedPollInterval } from "@/lib/pullRequestPolling";
@@ -880,10 +880,13 @@ export function pullRequestInfoQueryOptions(
 ) {
   const readable = options?.readable ?? true;
   const prUrl = options?.prUrl;
-  const linkingSession =
-    options?.linkingSession ?? (prUrl ? sessionFree?.linkingSessionOf?.(prUrl)?.id : undefined);
   // A session-free view reads a PR only through the session that links it.
-  const readSession = (prUrl && linkingSession) || (sessionFree ? undefined : conversationId);
+  const readSession = pullRequestReadSessionOf({
+    conversationId,
+    prUrl,
+    sessionFree,
+    linkingSession: options?.linkingSession,
+  });
   // That session's host answers for it, whatever the view's own scope serves.
   const mayAskHost = sessionFree !== null || hostServeable;
   const queryKey: QueryKey = options?.prUrl

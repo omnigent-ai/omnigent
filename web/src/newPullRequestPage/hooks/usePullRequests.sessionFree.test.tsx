@@ -28,7 +28,7 @@ import {
   SessionFreePullRequestScopeContext,
 } from "@/hooks/sessionFreePullRequestScope";
 
-import { usePullRequestReadSession } from "./pullRequestReadSession";
+import { pullRequestReadSessionOf, usePullRequestReadSession } from "./pullRequestReadSession";
 import {
   fetchPullRequestFileContents,
   usePullRequestChangedFiles,
@@ -163,4 +163,23 @@ it("expands nothing, and asks nothing, when no known session links the PR", asyn
   const contents = await expandLines({ id: SCOPE });
   expect(contents).toMatchObject({ before: null, after: null });
   expect(fetchMock).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["the view's own session", { sessionFree: null }, "conv_view"],
+  [
+    "a linking session the caller names",
+    { sessionFree: null, linkingSession: "conv_sub" },
+    "conv_sub",
+  ],
+  [
+    "the session a session-free view knows links it",
+    { sessionFree: { id: SCOPE, linkingSessionOf: () => ({ id: "conv_auth", name: "auth" }) } },
+    "conv_auth",
+  ],
+  ["no session, in a session-free view that knows none", { sessionFree: { id: SCOPE } }, undefined],
+])("reads every part of a PR through %s", (_case, input, expected) => {
+  expect(pullRequestReadSessionOf({ conversationId: "conv_view", prUrl: PR, ...input })).toBe(
+    expected,
+  );
 });
