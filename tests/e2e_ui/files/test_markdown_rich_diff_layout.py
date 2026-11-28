@@ -1,8 +1,9 @@
 """Journeys through a Markdown file's rich diff in the tabs sidebar's Diffs review.
 
-The rich diff lays out long documents in groups the browser skips while they're off screen.
-These read what's on screen in a real browser, on a real host's repository, with the review
-full screen.
+The rich diff lays out long documents in groups the browser skips while they're off screen,
+and keeps the reader's place as they lay out and as the review's width changes. These read
+what's on screen in a real browser, on a real host's repository; the review runs full screen,
+so its width follows the window's.
 """
 
 from __future__ import annotations
@@ -22,6 +23,10 @@ from tests.e2e_ui.sessions.test_workspace_sidebar_v2 import (
 )
 
 _WINDOW = {"width": 1280, "height": 800}
+# Width changes stay above the 1181 px breakpoint: below it the sidebar moves into the narrow
+# layout's closed drawer, off screen. ``test_diffs_review.py`` crosses the breakpoint itself.
+_NARROWER = 1200
+_WIDER = 1600
 
 # Marks the element that scrolls the review's files, inside its scroll area.
 _MARK_REVIEW_SCROLLER = """() => {
@@ -34,6 +39,43 @@ _MARK_REVIEW_SCROLLER = """() => {
   scroller.setAttribute("data-perf-scroller", "");
 }"""
 
+# Resolves once `read()` has returned the same value for five frames in a row.
+_HOLDS_STILL = """async (read) => {
+  const value = new Function(`return (${read})`)();
+  const frame = () => new Promise(requestAnimationFrame);
+  let last = JSON.stringify(value());
+  for (let still = 0, frames = 0; still < 5; frames++) {
+    if (frames > 900) throw new Error(`still changing: ${last}`);
+    await frame();
+    const now = JSON.stringify(value());
+    still = now === last ? still + 1 : 0;
+    last = now;
+  }
+}"""
+_SCROLLER_SIZE = """() => {
+  const scroller = document.querySelector("[data-perf-scroller]");
+  return [scroller.clientWidth, scroller.clientHeight];
+}"""
+_SCROLL_TOP = "() => document.querySelector('[data-perf-scroller]').scrollTop"
+
+
+def _hold_still(page: Page, read: str) -> None:
+    page.evaluate(_HOLDS_STILL, read)
+
+
+def _resize(page: Page, width: int, height: int = 800) -> None:
+    """Resize the window, and wait until the review has taken its new size."""
+    before = page.evaluate(_SCROLLER_SIZE)
+    current = page.viewport_size
+    page.set_viewport_size({"width": width, "height": height})
+    if current != {"width": width, "height": height}:
+        page.wait_for_function(
+            f"(before) => JSON.stringify(({_SCROLLER_SIZE})()) !== JSON.stringify(before)",
+            arg=before,
+            timeout=10_000,
+        )
+    _hold_still(page, _SCROLLER_SIZE)
+
 
 def _open_review(
     page: Page,
@@ -43,7 +85,7 @@ def _open_review(
     reveal: str | None = None,
 ) -> Locator:
     """Diffs on ``files``' uncommitted edits, full screen, at ``reveal`` when given, with the
-    changed-files tree hidden and its scroller marked."""
+    changed-files tree hidden so width changes don't dock or undock it, and its scroller marked."""
     base_url, session_id = session
     commit_then_edit(tmp_path / "repository", files)
     sidebar, review = open_diffs(page, base_url, session_id, _WINDOW)
@@ -333,6 +375,369 @@ def test_find_shows_matches_in_groups_never_laid_out(
         query.press(key)
         expect(status).to_have_text(count)
         _wait_for_match_shown_in(page, section)
+
+
+def test_find_shows_a_match_in_a_group_laid_out_at_another_width(
+    page: Page,
+    git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
+    tmp_path: Path,
+) -> None:
+    """Find reveals a match in a group last laid out before the review got narrower."""
+    _open_many_groups(page, git_session, tmp_path)
+    # The target's group and its neighbours lay out at the first width, then the reader leaves.
+    for index in (1500, 1702, 1900, 300):
+        page.evaluate(_PUT_SECTION_AT, [index, 0])
+        _settled_offset(page, index)
+    _resize(page, _NARROWER)
+    query = open_find(page, page.get_by_test_id("diff-review"))
+    query.fill("uniquetarget")
+    expect(page.get_by_test_id("diff-review-find-status")).to_have_text("1 of 1", timeout=15_000)
+    _wait_for_match_shown_in(page, "1702")
+
+
+# --- The reader's place as groups lay out and widths change ---------------------------------
+
+_SECTION_OFFSET = """(index) => {
+  const scroller = document.querySelector("[data-perf-scroller]");
+  const section = document.querySelector(`[data-markdown-diff-section="${index}"]`);
+  return section.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+}"""
+_PUT_SECTION_AT = """([index, offset]) => {
+  const scroller = document.querySelector("[data-perf-scroller]");
+  const section = document.querySelector(`[data-markdown-diff-section="${index}"]`);
+  const top = section.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+  scroller.scrollTop += top - offset;
+}"""
+# Where the first line the reader sees starts: below the file's sticky header.
+_BELOW_THE_STICKY_HEADER = 48
+
+
+def _settled_offset(page: Page, index: int, frames: int = 20) -> list[float]:
+    """The section's offset from the scroller's top over the next ``frames`` frames."""
+    return page.evaluate(
+        """async ([index, frames, offsetOf]) => {
+          const offset = new Function(`return (${offsetOf})`)();
+          const seen = [];
+          for (let frame = 0; frame < frames; frame += 1) {
+            await new Promise((resolve) => requestAnimationFrame(resolve));
+            seen.push(offset(index));
+          }
+          return seen;
+        }""",
+        [index, frames, _SECTION_OFFSET],
+    )
+
+
+def _wait_for_offset(page: Page, index: int, offset: float, tolerance: float = 2) -> None:
+    page.wait_for_function(
+        """([index, offset, tolerance, offsetOf]) =>
+          Math.abs(new Function(`return (${offsetOf})`)()(index) - offset) <= tolerance""",
+        arg=[index, offset, tolerance, _SECTION_OFFSET],
+        timeout=10_000,
+    )
+
+
+def _assert_jumps_land_and_widths_hold(page: Page, forward: int, backward: int) -> None:
+    """Jumps into groups never laid out land on their section, and width changes keep it."""
+    scroller = page.locator("[data-perf-scroller]")
+    # The browser can't anchor on groups it hasn't laid out, so a jump into them settles by how
+    # well their reserved height matched: within one rendered line here, not a group.
+    settling = 24
+
+    def jump_to(index: int) -> float:
+        page.evaluate(_PUT_SECTION_AT, [index, 0])
+        offsets = _settled_offset(page, index)
+        assert all(abs(offset) <= settling for offset in offsets), f"section {index}: {offsets}"
+        last = offsets[-5:]
+        assert max(last) - min(last) <= 1, f"section {index} still moving: {offsets}"
+        return offsets[-1]
+
+    # Forward from the top, and back up from the end, twice each. Coming back is never further
+    # off than the first visit: groups once laid out keep their real height.
+    visits = []
+    for _ in range(2):
+        scroller.evaluate("(element) => { element.scrollTop = 0; }")
+        visits.append(jump_to(forward))
+        scroller.evaluate("(element) => { element.scrollTop = element.scrollHeight; }")
+        _hold_still(page, _SCROLL_TOP)
+        visits.append(jump_to(backward))
+    assert abs(visits[2]) <= abs(visits[0]) + 1 and abs(visits[3]) <= abs(visits[1]) + 1, visits
+
+    # Narrower then wider re-wraps every group; the section at the top of what the reader sees
+    # stays where it was, and a jump at the new width still lands.
+    page.evaluate(_PUT_SECTION_AT, [backward, _BELOW_THE_STICKY_HEADER])
+    before = _settled_offset(page, backward)[-1]
+    for width in (_NARROWER, _WIDER):
+        _resize(page, width)
+        offsets = _settled_offset(page, backward)
+        assert all(abs(offset - before) <= 2 for offset in offsets[-5:]), (width, offsets, before)
+    _resize(page, _NARROWER)
+    scroller.evaluate("(element) => { element.scrollTop = 0; }")
+    jump_to(forward)
+
+
+def test_a_section_stays_in_place_as_groups_lay_out(
+    page: Page,
+    git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
+    tmp_path: Path,
+) -> None:
+    """A section put at the top of the view stays there as groups lay out and widths change."""
+    _open_many_groups(page, git_session, tmp_path)
+    _assert_jumps_land_and_widths_hold(page, forward=1200, backward=600)
+
+
+# A document that opens with a tall table, so the first groups laid out are nothing like the
+# prose, code and lists after them; one tall paragraph splits its text across inline elements.
+_TALL_WORDS = " ".join(
+    f"**word{index}**"
+    if index % 7 == 0
+    else f"*word{index}*"
+    if index % 5 == 0
+    else f"word{index}"
+    for index in range(4_000)
+)
+_MIXED = (
+    "| Row | Name | Value |\n| --- | --- | --- |\n"
+    + "".join(f"| {index} | name {index} | value {index} |\n" for index in range(150))
+    + "\n"
+    + "".join(
+        f"Paragraph {index} says hello there.\n\n"
+        + (f"```\ncode {index}\nmore {index}\nend\n```\n\n" if index % 40 == 0 else "")
+        + (f"- item {index}\n- another {index}\n\n" if index % 25 == 0 else "")
+        + ("---\n\n" if index == 900 else "")
+        + (_TALL_WORDS + "\n\n" if index == 1_100 else "")
+        for index in range(1_500)
+    )
+)
+
+
+def _open_mixed(page: Page, session: tuple[str, str], tmp_path: Path) -> Locator:
+    after = _MIXED.replace("Paragraph 3 says", "Paragraph 3 now says")
+    preview = _open_long_rich_diff(page, session, tmp_path, "docs/mixed.md", _MIXED, after)
+    # The table renders as a table, not as a block too large for the rich diff.
+    expect(preview.locator("[data-markdown-diff-section='1'] table tr")).to_have_count(151)
+    return preview
+
+
+def _section_index(page: Page, find: str) -> int:
+    """The index of the section holding the element the script ``find`` returns."""
+    return int(
+        page.evaluate(
+            f"""() => ({find})
+              .closest("[data-markdown-diff-section]")
+              .getAttribute("data-markdown-diff-section")"""
+        )
+    )
+
+
+def test_a_leading_table_does_not_set_the_height_reserved_for_what_follows(
+    page: Page,
+    git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
+    tmp_path: Path,
+) -> None:
+    """After a tall table, jumps into prose and code never laid out still land."""
+    _open_mixed(page, git_session, tmp_path)
+    sections = page.locator("[data-markdown-diff-section]").count()
+    _assert_jumps_land_and_widths_hold(page, forward=sections - 200, backward=sections - 900)
+
+
+# Saves a Range over the character the reader is at: the first of their line at the view's
+# top, below any sticky header, as the browser places a caret there.
+_SAVE_READING_CHARACTER = """() => {
+  const scroller = document.querySelector("[data-perf-scroller]");
+  const view = scroller.getBoundingClientRect();
+  for (const below of [1, 48, 96]) {
+    const hit = document.elementFromPoint(view.left + view.width / 2, view.top + below);
+    const section = hit && hit.closest("[data-markdown-diff-section]");
+    if (!section) continue;
+    const left = (section.firstElementChild ?? section).getBoundingClientRect().left + 1;
+    const position = document.caretPositionFromPoint(left, view.top + below);
+    const node = position && position.offsetNode;
+    if (!node || node.nodeType !== Node.TEXT_NODE || !section.contains(node)) return null;
+    const start = Math.min(position.offset, node.length - 1);
+    const range = document.createRange();
+    range.setStart(node, start);
+    range.setEnd(node, start + 1);
+    window.__readingCharacter = range;
+    const walker = document.createTreeWalker(section, NodeFilter.SHOW_TEXT);
+    return { first: walker.nextNode() === node, text: range.toString() };
+  }
+  return null;
+}"""
+_READING_CHARACTER_OFFSET = """() => {
+  const scroller = document.querySelector("[data-perf-scroller]");
+  return window.__readingCharacter.getBoundingClientRect().top
+    - scroller.getBoundingClientRect().top;
+}"""
+# The review reads the reader's place a moment after the view is still.
+_LET_THE_PLACE_BE_READ = "() => new Promise((resolve) => setTimeout(resolve, 200))"
+
+
+def test_a_width_change_keeps_the_readers_line_deep_in_a_tall_paragraph(
+    page: Page,
+    git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
+    tmp_path: Path,
+) -> None:
+    """Deep in a tall paragraph, a width change keeps the line the reader was at, not its top."""
+    _open_mixed(page, git_session, tmp_path)
+    tall = _section_index(
+        page,
+        '[...document.querySelectorAll("strong")].find((bold) => bold.textContent === "word2100")',
+    )
+    page.evaluate(_PUT_SECTION_AT, [tall, -3_000])
+    _settled_offset(page, tall)
+    page.mouse.move(10, 10)
+    page.evaluate(_LET_THE_PLACE_BE_READ)
+    saved = page.evaluate(_SAVE_READING_CHARACTER)
+    assert saved is not None, "no text at the view's top"
+    # Its text is split across inline elements, and the reader isn't at the first piece.
+    assert not saved["first"] and saved["text"].strip(), saved
+    before = page.evaluate(_READING_CHARACTER_OFFSET)
+    for width in (_NARROWER, 1400, _WIDER):
+        _resize(page, width)
+        _settled_offset(page, tall)
+        after = page.evaluate(_READING_CHARACTER_OFFSET)
+        assert abs(after - before) <= 2, (width, before, after)
+
+
+def test_a_width_change_keeps_a_section_without_text_in_place(
+    page: Page,
+    git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
+    tmp_path: Path,
+) -> None:
+    """Where no character is at the view's top, a width change keeps the section there."""
+    _open_mixed(page, git_session, tmp_path)
+    rule = _section_index(page, 'document.querySelector("[data-markdown-diff-section] > hr")')
+    page.evaluate(_PUT_SECTION_AT, [rule, _BELOW_THE_STICKY_HEADER])
+    before = _settled_offset(page, rule)[-1]
+    page.evaluate(_LET_THE_PLACE_BE_READ)
+    for width in (_NARROWER, _WIDER):
+        _resize(page, width)
+        offsets = _settled_offset(page, rule)
+        assert all(abs(offset - before) <= 2 for offset in offsets[-5:]), (width, offsets, before)
+
+
+def test_width_changes_restore_once_and_yield_to_the_reader(
+    page: Page,
+    git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
+    tmp_path: Path,
+) -> None:
+    """Quick widths restore once to where the reader was; the reader's wheel afterwards wins."""
+    _open_many_groups(page, git_session, tmp_path)
+    page.evaluate(_PUT_SECTION_AT, [600, _BELOW_THE_STICKY_HEADER])
+    before = _settled_offset(page, 600)[-1]
+
+    # Several widths in a row, faster than layout settles: back to the place before the first.
+    for width in (1500, 1350, _NARROWER):
+        page.set_viewport_size({"width": width, "height": 800})
+    _wait_for_offset(page, 600, before)
+    offsets = _settled_offset(page, 600)
+    assert all(abs(offset - before) <= 2 for offset in offsets[-5:]), (offsets, before)
+
+    # The review's own container narrowing, with the window unchanged, restores the same way.
+    review = "document.querySelector('[data-testid=\"diff-review\"]')"
+    page.evaluate(f"() => {{ {review}.style.maxWidth = '320px'; }}")
+    _wait_for_offset(page, 600, before)
+    offsets = _settled_offset(page, 600)
+    assert all(abs(offset - before) <= 2 for offset in offsets[-5:]), (offsets, before)
+    page.evaluate(f"() => {{ {review}.style.maxWidth = ''; }}")
+    _hold_still(page, _SCROLLER_SIZE)
+
+    # A wheel right after a width change is the reader's: nothing pulls the view back afterwards.
+    page.set_viewport_size(_WINDOW)
+    page.locator("[data-perf-scroller]").hover()
+    top = page.evaluate(_SCROLL_TOP)
+    page.mouse.wheel(0, 2_400)
+    page.wait_for_function(
+        "(top) => document.querySelector('[data-perf-scroller]').scrollTop > top + 1000",
+        arg=top,
+        timeout=10_000,
+    )
+    settled = _settled_offset(page, 600)
+    assert max(settled) - min(settled) <= 1, settled
+    assert settled[-1] < before - 1_000, (settled, before)
+
+
+# Records each group that passes through `content-visibility: hidden`, the style pass that makes
+# the browser forget a skipped group's remembered height; and saves, in a skipped group and in
+# the view, a section, a Range and the selection, to compare after.
+_WATCH_GROUP_RESETS = """() => {
+  window.__groupResets = [];
+  const groups = [...document.querySelectorAll(".markdown-diff-group")];
+  const startOf = (group) => group.firstElementChild.getAttribute("data-markdown-diff-section");
+  new MutationObserver((records) => {
+    for (const record of records) {
+      if ((record.oldValue || "").includes("content-visibility: hidden")) {
+        window.__groupResets.push(startOf(record.target));
+      }
+    }
+  }).observe(document.querySelector("[data-markdown-diff-version]"), {
+    attributes: true, attributeFilter: ["style"], attributeOldValue: true, subtree: true,
+  });
+  const laidOut = (group) =>
+    group.firstElementChild.checkVisibility({ contentVisibilityAuto: true });
+  const skipped = groups.filter((group) => !laidOut(group));
+  const shown = groups.filter(laidOut);
+  const rangeIn = (section) => {
+    const text = section.querySelector("p").firstChild;
+    const range = document.createRange();
+    range.setStart(text, 0);
+    range.setEnd(text, 9);
+    return range;
+  };
+  const far = skipped.at(-1).firstElementChild;
+  const near = shown.at(-1).lastElementChild;
+  window.__kept = { far, near, farRange: rangeIn(far), nearRange: rangeIn(near) };
+  document.getSelection().removeAllRanges();
+  document.getSelection().addRange(rangeIn(near));
+  return { skipped: skipped.map(startOf), shown: shown.map(startOf) };
+}"""
+_KEPT = """() => {
+  const kept = window.__kept;
+  const selection = document.getSelection();
+  return {
+    resets: window.__groupResets,
+    sameNodes: kept.far.isConnected && kept.near.isConnected
+      && document.querySelector(
+        `[data-markdown-diff-section="${kept.far.getAttribute("data-markdown-diff-section")}"]`,
+      ) === kept.far,
+    ranges: [kept.farRange.toString(), kept.nearRange.toString()],
+    selection: selection.rangeCount === 1 ? selection.toString() : null,
+    hidden: [...document.querySelectorAll(".markdown-diff-group")].filter(
+      (group) => getComputedStyle(group).contentVisibility !== "auto",
+    ).length,
+  };
+}"""
+
+
+def test_a_width_change_forgets_only_skipped_groups_heights(
+    page: Page,
+    git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
+    tmp_path: Path,
+) -> None:
+    """A real width change resets skipped groups' remembered heights, and nothing else."""
+    _open_many_groups(page, git_session, tmp_path)
+    page.evaluate(_PUT_SECTION_AT, [600, _BELOW_THE_STICKY_HEADER])
+    _settled_offset(page, 600)
+    groups = page.evaluate(_WATCH_GROUP_RESETS)
+    assert groups["skipped"] and groups["shown"], groups
+
+    # A height-only change, and the same width again, reset nothing.
+    _resize(page, 1280, 700)
+    _resize(page, 1280, 800)
+    assert page.evaluate(_KEPT)["resets"] == []
+
+    # A narrower width resets the groups the browser skips, never the ones on screen, and keeps
+    # every node, Range and the selection; all groups are back to `auto`.
+    page.set_viewport_size({"width": _NARROWER, "height": 800})
+    page.wait_for_function("() => window.__groupResets.length > 0", timeout=10_000)
+    kept = page.evaluate(_KEPT)
+    assert kept["resets"], kept
+    assert not set(kept["resets"]) & set(groups["shown"]), (kept["resets"], groups["shown"])
+    assert kept["sameNodes"], kept
+    assert kept["ranges"] == ["Paragraph", "Paragraph"], kept
+    assert kept["selection"] == "Paragraph", kept
+    assert kept["hidden"] == 0, kept
 
 
 def test_the_end_of_the_scroll_shows_the_real_last_section(
