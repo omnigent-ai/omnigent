@@ -354,7 +354,7 @@ const pageV2 = vi.hoisted(() => {
   };
 });
 // The pair Changes shows runs as it is, unless a test shows a previous push's, kept after a push.
-// The account picker's change and the label, reviewer and merge edits are served as on the
+// The account picker's change and the label, reviewer, details, upload and merge edits are served as on the
 // server's route, unless a case serves fewer; every other method keeps its real answer, which
 // is none without a route.
 const routeServes = vi.hoisted(() => ({ methods: new Set<string>() }));
@@ -364,6 +364,8 @@ const ROUTE_EDIT_METHODS = [
   "updateLabels",
   "listReviewerCandidates",
   "updateReviewers",
+  "updatePullRequestDetails",
+  "uploadAttachment",
   "getMergeOptions",
   "mergePullRequest",
 ];
@@ -2052,12 +2054,34 @@ describe("PullRequestPanel", () => {
           delete state.info!.data!.selected_pr_url;
         },
       ],
+      [
+        "a host that doesn't change details",
+        () => {
+          routeServes.methods.delete("updatePullRequestDetails");
+        },
+      ],
     ])("offers no title or description editing to %s", (_caller, setup) => {
       setup();
       renderPanel();
 
       expect(screen.queryByRole("button", { name: "Edit title" })).not.toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Edit description" })).not.toBeInTheDocument();
+    });
+
+    it("offers title, description and upload editing where the host serves them", () => {
+      renderPanel();
+
+      expect(screen.getByRole("button", { name: "Edit title" })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Edit description" }));
+      expect(screen.getByRole("button", { name: "Attach images or videos" })).toBeInTheDocument();
+    });
+
+    it("offers no uploads where the host doesn't serve them", () => {
+      routeServes.methods.delete("uploadAttachment");
+      renderPanel();
+
+      fireEvent.click(screen.getByRole("button", { name: "Edit description" }));
+      expect(screen.queryByRole("button", { name: "Attach images or videos" })).toBeNull();
     });
   });
 
