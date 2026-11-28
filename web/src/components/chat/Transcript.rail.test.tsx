@@ -4,7 +4,7 @@ import type { Bubble } from "@/lib/renderItems";
 import { TranscriptTurnRail } from "./Transcript";
 
 function session(
-  id: string,
+  id: string | null,
   bubbles: Bubble[] = [0, 1].map((index) => ({
     kind: "user",
     itemId: `${id}-${index}`,
@@ -62,6 +62,22 @@ it("waits for paint and never shows ticks from another session, even on rapid sw
   expect(screen.queryByRole("button")).not.toBeInTheDocument();
   act(() => vi.advanceTimersToNextTimer());
   expect(screen.getByLabelText("Jump to: b message 0")).toBeInTheDocument();
+});
+
+it("distinguishes a session named landing from the landing state", () => {
+  vi.useFakeTimers();
+  const view = render(session("landing"));
+  act(() => vi.advanceTimersToNextFrame());
+  act(() => vi.advanceTimersToNextFrame());
+  act(() => vi.advanceTimersToNextTimer());
+  expect(screen.getByLabelText("Jump to: landing message 0")).toBeInTheDocument();
+  view.rerender(session(null));
+  expect(screen.queryByRole("button")).not.toBeInTheDocument();
+  act(() => vi.advanceTimersToNextFrame());
+  act(() => vi.advanceTimersToNextFrame());
+  act(() => vi.advanceTimersToNextTimer());
+  expect(screen.getByLabelText("Jump to: null message 0")).toBeInTheDocument();
+  expect(screen.queryByLabelText("Jump to: landing message 0")).not.toBeInTheDocument();
 });
 
 it("yields during long derivation and makes progress when bubbles change mid-scan", () => {

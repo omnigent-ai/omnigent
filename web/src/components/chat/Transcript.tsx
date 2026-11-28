@@ -637,7 +637,8 @@ interface TranscriptTurnRailProps {
 }
 
 export function TranscriptTurnRail(props: TranscriptTurnRailProps) {
-  return <DeferredTranscriptTurnRail key={props.conversationId ?? "landing"} {...props} />;
+  const key = props.conversationId === null ? "landing" : `session:${props.conversationId}`;
+  return <DeferredTranscriptTurnRail key={key} {...props} />;
 }
 
 function DeferredTranscriptTurnRail(props: TranscriptTurnRailProps) {
