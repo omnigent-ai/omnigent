@@ -104,6 +104,13 @@ export function formatToolDuration(seconds: number): string {
   return `${hours}h ${remainingMinutes}m`;
 }
 
+// Skip Radix's hidden content and style reads until first open; keep it
+// mounted afterward so close animations still play.
+function useMountOnFirstOpen(): [boolean, (next: boolean) => void] {
+  const [bodyMounted, setBodyMounted] = useState(false);
+  return [bodyMounted, (next) => next && setBodyMounted(true)];
+}
+
 interface ToolCardProps {
   /** Display name for the tool. For native tools, this is the friendly label. */
   name: string;
@@ -154,13 +161,11 @@ export function ToolCard({
       : (resolveChatFilePath(title.filePath, root, home)?.path ?? null);
   const onBodyClick = openFile && linkPath ? () => openFile(linkPath) : undefined;
 
-  // Skip Radix's hidden content and style reads until first open;
-  // keep it mounted afterward so close animations still play.
-  const [bodyMounted, setBodyMounted] = useState(false);
+  const [bodyMounted, handleOpenChange] = useMountOnFirstOpen();
   return (
     <Collapsible
       defaultOpen={false}
-      onOpenChange={(next) => next && setBodyMounted(true)}
+      onOpenChange={handleOpenChange}
       className="group not-prose w-full"
     >
       <ToolTriggerRow
@@ -417,9 +422,7 @@ function RawToggleButton({ pressed, onToggle }: { pressed: boolean; onToggle: ()
  */
 export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
   const label = formatToolRunLabel(tools.map(toolRunCall));
-  // Same first-open gating as ToolCard: skip Radix's hidden content node
-  // until this summary is expanded once.
-  const [bodyMounted, setBodyMounted] = useState(false);
+  const [bodyMounted, handleOpenChange] = useMountOnFirstOpen();
   return (
     // Named `group/tool-summary` so this collapsible only rotates its
     // OWN chevron (line 296 in `ToolTriggerRow` uses an unnamed
@@ -428,7 +431,7 @@ export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
     // chevrons of inner tool cards when this outer group is open).
     <Collapsible
       defaultOpen={false}
-      onOpenChange={(next) => next && setBodyMounted(true)}
+      onOpenChange={handleOpenChange}
       className="group/tool-summary not-prose w-full"
     >
       <CollapsibleTrigger className="flex cursor-pointer items-center gap-1.5 py-0.5 text-left text-muted-foreground text-ui transition-colors hover:text-foreground mobile-touch-target">
