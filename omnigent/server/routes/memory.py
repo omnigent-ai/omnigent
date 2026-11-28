@@ -148,6 +148,10 @@ def _entry_response(entry: MemoryEntry) -> MemoryEntryResponse:
     )
 
 
+# How far up a sub-agent's parents the project lookup walks before refusing.
+_MAX_LINEAGE_DEPTH = 32
+
+
 def actor_for_user(user_id: str | None) -> MemoryActor:
     """
     Memory actor for an authenticated user.
@@ -197,15 +201,39 @@ def create_memory_router(
     """
     router = APIRouter(route_class=_MemoryRoute)
 
+    def project_root(source: Any) -> Any:
+        """The session in *source*'s lineage that is filed in a project, or ``None``.
+
+        Sub-agents are created without a project, so they take their parent's: a role's
+        Task agent uses the role's project memory, never the owner's personal memory.
+        A cycle or a lineage past the depth limit is refused rather than treated as
+        outside a project.
+        """
+        current, seen = source, set()
+        while current is not None:
+            if getattr(current, "project_id", None):
+                return current
+            parent = getattr(current, "parent_conversation_id", None)
+            if not parent:
+                return None
+            if current.id in seen or len(seen) >= _MAX_LINEAGE_DEPTH:
+                raise OmnigentError(
+                    "This session's lineage can't be resolved", code=ErrorCode.FORBIDDEN
+                )
+            seen.add(current.id)
+            current = conversation_store.get_conversation(parent)
+        return None
+
     def session_caller(source: Any, user_id: str | None) -> ProjectMemoryCaller | None:
         """A project session's caller for its project's memory, or ``None`` outside one."""
-        project_id = getattr(source, "project_id", None)
-        if not project_id or project_store is None:
+        root = project_root(source)
+        if root is None or project_store is None:
             return None
-        project = project_store.get(project_id, user_id=user_id)
+        project = project_store.get(root.project_id, user_id=user_id)
         if project is None:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-        role = project_role_of_session(project, source.id, conversation_store, project_store)
+        # The role is the project session's, which its sub-agents act for.
+        role = project_role_of_session(project, root.id, conversation_store, project_store)
         return ProjectMemoryCaller(
             project.id, is_agent=True, identity_id=role["id"] if role else None, may_edit=False
         )
@@ -220,6 +248,13 @@ def create_memory_router(
         user_id = require_user(request, auth_provider)
         source_id = (request.headers.get(ORCHESTRATION_SOURCE_HEADER) or "").strip()
         if not source_id:
+            # A runner's own call (say, an agent's shell curl) must name its session, or
+            # an agent in a project could reach the owner's personal memory.
+            if RUNNER_TUNNEL_TOKEN_HEADER in request.headers:
+                raise OmnigentError(
+                    "An agent's memory call must come from its session's memory tools",
+                    code=ErrorCode.FORBIDDEN,
+                )
             return actor_for_user(user_id)
         if user_id is None:
             try:
@@ -282,10 +317,11 @@ def create_memory_router(
                 source = conversation_store.get_conversation(uuid_to_bytes(source_id).hex())
             except InvalidUuidError:
                 source = None
-        # A session reads and writes only its own project's memory.
-        if source is None or source.project_id != project.id:
+        # A session, or a sub-agent of one, reads and writes only its own project's memory.
+        root = project_root(source)
+        if root is None or root.project_id != project.id:
             raise missing
-        role = project_role_of_session(project, source.id, conversation_store, project_store)
+        role = project_role_of_session(project, root.id, conversation_store, project_store)
         return ProjectMemoryCaller(
             project.id, is_agent=True, identity_id=role["id"] if role else None, may_edit=False
         )

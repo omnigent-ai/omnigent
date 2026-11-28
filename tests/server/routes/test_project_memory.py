@@ -13,7 +13,7 @@ from fastapi import FastAPI
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.auth import LEVEL_EDIT, UnifiedAuthProvider
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -228,3 +228,50 @@ async def test_a_project_sessions_memory_tools_use_the_projects_memory(client, d
     assert (await client.get("/v1/memory/scope", headers=worker)).json()["identity_id"] is None
     assert (await put(worker, "/project/stack")).status_code == 403
     assert len((await client.get("/v1/memory/entries", headers=worker)).json()["entries"]) == 3
+
+
+async def test_a_role_sessions_sub_agent_uses_project_memory_not_personal(client, db_uri):
+    project = (
+        await client.post("/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE))
+    ).json()
+    pm = (
+        await client.post(
+            f"/v1/projects/{project['id']}/identities",
+            json={"name": "PM", "instructions": "Plan."},
+            headers=_as_user(ALICE),
+        )
+    ).json()
+    personal = {"path": "/user/me", "content": "private"}
+    await client.put("/v1/memory/entry", json=personal, headers=_as_user(ALICE))
+    # A Task agent under the PM session: created without a project of its own.
+    child = SqlAlchemyConversationStore(db_uri).create_conversation(
+        parent_conversation_id=pm["active_session_id"]
+    )
+    SqlAlchemyPermissionStore(db_uri).grant(ALICE, child.id, LEVEL_OWNER)
+    sub_agent = _session_headers(db_uri, child.id, ALICE)
+
+    scope = (await client.get("/v1/memory/scope", headers=sub_agent)).json()
+    assert (scope["owner"], scope["identity_id"]) == ("project", pm["id"])
+    assert (
+        await client.get("/v1/memory/entry", params={"path": "/user/me"}, headers=sub_agent)
+    ).status_code == 404
+    written = await client.put(
+        "/v1/memory/entry", json={"path": "/notes/x", "content": "x"}, headers=sub_agent
+    )
+    assert written.json()["path"] == f"/identities/{pm['id']}/notes/x"
+    base = f"/v1/projects/{project['id']}/memory"
+    assert (await client.get(f"{base}/entries", headers=sub_agent)).status_code == 200
+
+
+async def test_a_runner_call_without_its_session_never_reaches_personal_memory(client, db_uri):
+    project = (
+        await client.post("/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE))
+    ).json()
+    token_only = {
+        key: value
+        for key, value in _session_headers(db_uri, project["main_session_id"], ALICE).items()
+        if key != ORCHESTRATION_SOURCE_HEADER
+    }
+    assert (await client.get("/v1/memory/entries", headers=token_only)).status_code == 403
+    # A person's own call, with no runner involved, still reaches their memory.
+    assert (await client.get("/v1/memory/entries", headers=_as_user(ALICE))).status_code == 200
