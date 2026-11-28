@@ -24,7 +24,7 @@ from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime.project_ticket_instructions import PROJECT_TICKET_WORK_INSTRUCTION
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_PUBLIC
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
 from omnigent.server.managed_hosts import parse_sandbox_config
 from omnigent.server.project_ticket_notifications import ProjectTicketNotifications
 from omnigent.server.routes import project_tickets as ticket_routes
@@ -2202,3 +2202,52 @@ async def test_a_linked_sessions_pending_approval_shows_on_its_ticket(multi_user
         assert rows[asking["id"]]["pending_approvals"] == []
     finally:
         pending_elicitations.resolve(worker.id, "elicit_weekly")
+
+
+async def test_a_member_sees_only_approvals_they_can_answer(multi_user_client, db_uri):
+    from omnigent.runtime import pending_elicitations
+
+    client = multi_user_client
+    alice = _as_user(ALICE)
+    project = (await client.post("/v1/projects", json={"name": "Shared"}, headers=alice)).json()
+    await client.post(f"/v1/projects/{project['id']}/shares", json={"user_id": BOB}, headers=alice)
+    base = f"/v1/projects/{project['id']}/tickets"
+    ticket = (await client.post(base, json={"title": "Linked"}, headers=alice)).json()
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    # Two sessions filed in the project; one later leaves it, as Alice's own chat.
+    personal = conversations.create_conversation(project_id=project["id"])
+    worker = conversations.create_conversation(project_id=project["id"])
+    for session in (personal, worker):
+        permissions.grant(ALICE, session.id, LEVEL_OWNER)
+        assert (
+            await client.post(
+                f"{base}/{ticket['id']}/sessions", json={"session_id": session.id}, headers=alice
+            )
+        ).status_code == 200
+
+    def prompt(elicitation_id):
+        return {
+            "type": "response.elicitation_request",
+            "elicitation_id": elicitation_id,
+            "params": {"mode": "url", "message": "Approve?", "requestedSchema": {}},
+        }
+
+    conversations.set_conversation_project(personal.id, None)
+    pending_elicitations.record_publish(personal.id, prompt("elicit_personal"))
+    pending_elicitations.record_publish(worker.id, prompt("elicit_worker"))
+    try:
+
+        async def shown(headers):
+            row = (await client.get(f"{base}/{ticket['id']}", headers=headers)).json()
+            return sorted(item["event"]["elicitation_id"] for item in row["pending_approvals"])
+
+        assert await shown(alice) == ["elicit_personal", "elicit_worker"]
+        # Bob, a member, can answer in the project's session but has no grant on Alice's chat.
+        assert await shown(_as_user(BOB)) == ["elicit_worker"]
+        # Reading a session isn't enough to answer its prompt, so read-only viewers see none.
+        permissions.grant(BOB, personal.id, LEVEL_READ)
+        assert await shown(_as_user(BOB)) == ["elicit_worker"]
+    finally:
+        pending_elicitations.resolve(personal.id, "elicit_personal")
+        pending_elicitations.resolve(worker.id, "elicit_worker")

@@ -53,6 +53,7 @@ from omnigent.server import (
 )
 from omnigent.server.auth import (
     LEVEL_EDIT,
+    LEVEL_OWNER,
     RESERVED_USER_LOCAL,
     RESERVED_USER_PUBLIC,
     AuthProvider,
@@ -679,8 +680,15 @@ def create_project_tickets_router(
     async def visible_sessions(who: TicketActor, session_ids: list[str]) -> list[str]:
         if permissions is None or not session_ids:
             return session_ids
+        levels = await session_levels(who, session_ids)
+        return [sid for sid in session_ids if sid in levels]
+
+    async def session_levels(who: TicketActor, session_ids: list[str]) -> dict[str, int]:
+        """The viewer's level on each session they can see; unseen ones are absent."""
+        if permissions is None or not session_ids:
+            return dict.fromkeys(session_ids, LEVEL_OWNER)
         if who.user_id is None:
-            return []
+            return {}
         grants = await asyncio.to_thread(
             permissions.list_for_sessions, session_ids, user_id=who.user_id
         )
@@ -690,15 +698,15 @@ def create_project_tickets_router(
         is_admin = await asyncio.to_thread(permissions.is_admin, who.user_id)
         # Members of a shared project see every session filed in it.
         via_project = await asyncio.to_thread(permissions.project_levels, who.user_id, session_ids)
-        return [
-            sid
-            for sid in session_ids
-            if sid in via_project
-            or _permission_level_from_grants(
+        levels: dict[str, int] = {}
+        for sid in session_ids:
+            granted = _permission_level_from_grants(
                 who.user_id, grants.get(sid, []) + public_grants.get(sid, []), is_admin
             )
-            is not None
-        ]
+            level = max(via_project.get(sid, 0), granted or 0)
+            if sid in via_project or granted is not None:
+                levels[sid] = level
+        return levels
 
     async def enrich(
         project_id: str,
@@ -716,9 +724,10 @@ def create_project_tickets_router(
             [ticket["id"] for ticket in tickets],
             user_id=who.user_id,
         )
-        session_ids = await visible_sessions(
+        levels = await session_levels(
             who, sorted({sid for link in links.values() for sid in link.session_ids})
         )
+        session_ids = sorted(levels)
         sessions = await asyncio.to_thread(conversations.get_session_activity, session_ids)
 
         def identities() -> dict[str, tuple[str, str | None, str | None]]:
@@ -773,8 +782,10 @@ def create_project_tickets_router(
         )
         # Approvals parked on a ticket's linked sessions, so the ticket and its card
         # show them; a person looking at the ticket never has to find the role's chat.
+        # Only from sessions this person may answer in: a prompt carries the request's
+        # details, and answering needs edit on the session.
         approvals = (
-            _pending_approvals([sid for linked in links.values() for sid in linked.session_ids])
+            _pending_approvals([sid for sid, level in levels.items() if level >= LEVEL_EDIT])
             if who.session_id is None
             else {}
         )
