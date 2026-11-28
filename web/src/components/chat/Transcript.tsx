@@ -138,45 +138,61 @@ function isUserTurnBubble(
   );
 }
 
-/** One rail tick per user turn, reusing records and the array when their previews match. */
-export function buildTranscriptTurns(
+function* transcriptTurnChunks(
   bubbles: readonly Bubble[],
-  previous: readonly Turn[] = [],
-  hideSessionMessages = false,
-): readonly Turn[] {
+  previous: readonly Turn[],
+  hideSessionMessages: boolean,
+  timeExpired: () => boolean,
+): Generator<void, readonly Turn[]> {
   let out: Turn[] | null = null;
   let turnIndex = 0;
-  for (let index = 0; index < bubbles.length; index++) {
-    const bubble = bubbles[index]!;
-    if (!isUserTurnBubble(bubble, hideSessionMessages)) continue;
-    let preview = "";
-    for (let nextIndex = index + 1; nextIndex < bubbles.length; nextIndex++) {
-      const next = bubbles[nextIndex]!;
-      if (isUserTurnBubble(next, hideSessionMessages)) break;
-      if (next.kind === "assistant") {
-        const textItem = next.items.find((item) => item.kind === "text" && item.text.trim());
-        if (textItem && textItem.kind === "text") {
-          preview = textItem.text.trim();
-          break;
-        }
-      }
-    }
-    const userText = extractUserText(bubble.content);
+  let user: Extract<Bubble, { kind: "user" }> | null = null;
+  let preview = "";
+  const finishTurn = () => {
+    if (!user) return;
+    const userText = extractUserText(user.content);
     const responsePreview = preview.slice(0, 240);
     const previousTurn = previous[turnIndex];
     if (
-      previousTurn?.itemId === bubble.itemId &&
+      previousTurn?.itemId === user.itemId &&
       previousTurn.userText === userText &&
       previousTurn.responsePreview === responsePreview
     ) {
       out?.push(previousTurn);
     } else {
       out ??= previous.slice(0, turnIndex);
-      out.push({ itemId: bubble.itemId, userText, responsePreview });
+      out.push({ itemId: user.itemId, userText, responsePreview });
     }
     turnIndex++;
+  };
+  for (let index = 0; index < bubbles.length; index++) {
+    // Yield even in a long run without user turns or assistant text.
+    if (index > 0 && (index % 100 === 0 || (index % 16 === 0 && timeExpired()))) yield;
+    const bubble = bubbles[index]!;
+    if (isUserTurnBubble(bubble, hideSessionMessages)) {
+      finishTurn();
+      user = bubble;
+      preview = "";
+    } else if (user && !preview && bubble.kind === "assistant") {
+      const textItem = bubble.items.find((item) => item.kind === "text" && item.text.trim());
+      if (textItem && textItem.kind === "text") preview = textItem.text.trim();
+    }
   }
+  finishTurn();
   return out ?? (turnIndex === previous.length ? previous : previous.slice(0, turnIndex));
+}
+
+/** One rail tick per user turn, reusing records and the array when their previews match. */
+export function buildTranscriptTurns(
+  bubbles: readonly Bubble[],
+  previous: readonly Turn[] = [],
+  hideSessionMessages = false,
+): readonly Turn[] {
+  const chunks = transcriptTurnChunks(bubbles, previous, hideSessionMessages, () => false);
+  for (;;) {
+    const result = chunks.next();
+    if (result.done) return result.value;
+  }
 }
 
 /**
@@ -645,13 +661,68 @@ function TranscriptTurnRailContent({
   activeTurnId,
 }: TranscriptTurnRailProps) {
   const turnsRef = useRef<readonly Turn[]>([]);
-  const turns = useMemo(() => {
-    turnsRef.current = buildTranscriptTurns(bubbles, turnsRef.current, hideSessionMessages);
-    return turnsRef.current;
+  const inputRef = useRef({ bubbles, hideSessionMessages });
+  const startRef = useRef<(() => void) | null>(null);
+  const [result, setResult] = useState<{
+    turns: readonly Turn[];
+    hideSessionMessages: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    let timer = 0;
+    let running = false;
+    let cancelled = false;
+    const start = () => {
+      if (running) return;
+      running = true;
+      const input = inputRef.current;
+      let deadline = 0;
+      const chunks = transcriptTurnChunks(
+        input.bubbles,
+        turnsRef.current,
+        input.hideSessionMessages,
+        () => performance.now() >= deadline,
+      );
+      const step = () => {
+        if (cancelled) return;
+        deadline = performance.now() + 4;
+        const next = chunks.next();
+        if (!next.done) {
+          timer = window.setTimeout(step, 0);
+          return;
+        }
+        turnsRef.current = next.value;
+        startTransition(() =>
+          setResult({ turns: next.value, hideSessionMessages: input.hideSessionMessages }),
+        );
+        running = false;
+        // Finish a snapshot before taking the newest input so streaming can't starve the rail.
+        if (inputRef.current !== input) start();
+      };
+      timer = window.setTimeout(step, 0);
+    };
+    startRef.current = start;
+    start();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      startRef.current = null;
+    };
+  }, []);
+  useEffect(() => {
+    if (
+      inputRef.current.bubbles === bubbles &&
+      inputRef.current.hideSessionMessages === hideSessionMessages
+    )
+      return;
+    inputRef.current = { bubbles, hideSessionMessages };
+    startRef.current?.();
   }, [bubbles, hideSessionMessages]);
+
+  if (!result || result.hideSessionMessages !== hideSessionMessages) return null;
   return (
     <TurnRail
-      turns={turns}
+      turns={result.turns}
       hasMoreHistory={hasMoreHistory}
       loadingMoreHistory={loadingMoreHistory}
       ensureItemVisible={ensureItemVisible}
