@@ -122,6 +122,60 @@ afterEach(() => {
 });
 
 describe("TurnRail", () => {
+  it("skips rendering unchanged props but responds to active ticks, history flags, and focus", () => {
+    const turns = makeTurns(3);
+    // Mapping the ticks counts render work even when React reuses their DOM nodes.
+    const renderWork = vi.spyOn(turns, "map");
+    const props = {
+      turns,
+      hasMoreHistory: false,
+      loadingMoreHistory: false,
+      ensureItemVisible: vi.fn(() => true),
+      activeTurnId: "turn_0",
+    };
+    const view = render(<TurnRail {...props} />);
+    renderWork.mockClear();
+
+    view.rerender(<TurnRail {...props} />);
+    expect(renderWork).not.toHaveBeenCalled();
+
+    view.rerender(<TurnRail {...props} activeTurnId="turn_1" />);
+    expect(renderWork).toHaveBeenCalled();
+    expect(activeTicks()).toEqual([screen.getByLabelText("Jump to: prompt number 1")]);
+    renderWork.mockClear();
+
+    view.rerender(<TurnRail {...props} activeTurnId="turn_1" hasMoreHistory />);
+    expect(renderWork).toHaveBeenCalled();
+    renderWork.mockClear();
+
+    view.rerender(<TurnRail {...props} activeTurnId="turn_1" hasMoreHistory loadingMoreHistory />);
+    expect(renderWork).toHaveBeenCalled();
+    renderWork.mockClear();
+
+    fireEvent.focus(screen.getByLabelText("Jump to: prompt number 2"));
+    expect(renderWork).toHaveBeenCalled();
+    expect(screen.getByText("reply preview 2")).toBeInTheDocument();
+  });
+
+  it("updates a focused preview and the tick set when turn records change", () => {
+    const turns = makeTurns(3);
+    const view = renderRail(turns);
+    fireEvent.focus(screen.getByLabelText("Jump to: prompt number 0"));
+    const changed = [
+      { ...turns[0]!, userText: "edited prompt", responsePreview: "streamed reply" },
+      ...turns.slice(1),
+      { itemId: "new", userText: "new prompt", responsePreview: "" },
+    ];
+    const renderWork = vi.spyOn(changed, "map");
+
+    view.rerender(<TurnRail turns={changed} hasMoreHistory={false} loadingMoreHistory={false} />);
+
+    expect(renderWork).toHaveBeenCalled();
+    expect(screen.getByText("streamed reply")).toBeInTheDocument();
+    expect(screen.getByLabelText("Jump to: edited prompt")).toBeInTheDocument();
+    expect(screen.getAllByRole("button")).toHaveLength(4);
+  });
+
   it("does not fetch history while automatically aligning the active tick", () => {
     const loadOlder = vi.spyOn(useChatStore.getState(), "loadMoreHistory").mockResolvedValue();
     const { container } = render(
