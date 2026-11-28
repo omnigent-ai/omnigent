@@ -80,6 +80,16 @@ const wire = (viewer: string, id = "PRS_1") => ({
   } satisfies Omit<NativeStackAnswer, "stack"> & { stack: unknown },
 });
 
+/** Waits until the read again has failed, and its state has reached the hook's render. */
+async function settledAfterError(client: QueryClient) {
+  await waitFor(() => expect(client.getQueryCache().getAll()[0]?.state.status).toBe("error"));
+  await act(async () => {
+    await new Promise((resolve) => {
+      setTimeout(resolve, 10);
+    });
+  });
+}
+
 const hostRead = vi.fn<(sessionId: string, prUrl: string) => Promise<unknown>>();
 beforeEach(() => {
   host.served = true;
@@ -207,18 +217,47 @@ describe("usePullRequestNativeStack", () => {
     expect(pullRequestNativeStackQueryKey(PR_URL, SESSION, HEAD, "u1")).not.toEqual(
       pullRequestNativeStackQueryKey(PR_URL, SESSION, HEAD, "u2"),
     );
-    hostRead.mockResolvedValueOnce(wire("alice")).mockResolvedValueOnce(wire("bob"));
+    let answerBob: (answer: unknown) => void = () => {};
+    hostRead.mockResolvedValueOnce(wire("alice")).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answerBob = resolve;
+        }),
+    );
     const view = render();
     await waitFor(() => expect(view.result.current.kind).toBe("settled"));
     await act(async () => {
       identity.user = "u2";
       identity.listeners.forEach((listener) => listener());
     });
+    // While the second user's read is pending, the first user's answer is gone.
+    expect(view.result.current.kind).toBe("loading");
+    expect(hostRead).toHaveBeenCalledTimes(2);
+    await act(async () => answerBob(wire("bob")));
     await waitFor(() =>
       expect(view.result.current.kind === "settled" && view.result.current.read?.viewer).toBe(
         "bob",
       ),
     );
+  });
+
+  it("keeps the last answer when a read again fails, marking failed only without one", async () => {
+    hostRead.mockResolvedValueOnce({ supported: false });
+    const { result, client } = render();
+    await waitFor(() => expect(result.current.kind).toBe("settled"));
+    hostRead.mockRejectedValueOnce(new Error("rate limited"));
+    await act(() => refreshPullRequestStackMembers(client));
     expect(hostRead).toHaveBeenCalledTimes(2);
+    await settledAfterError(client);
+    // GitHub already said the PR isn't stacked; a failed Refresh doesn't take that back.
+    expect(result.current).toMatchObject({ kind: "settled", read: undefined, failed: false });
+
+    hostRead.mockResolvedValueOnce(wire("alice"));
+    const stacked = render("d".repeat(40));
+    await waitFor(() => expect(stacked.result.current.kind).toBe("settled"));
+    hostRead.mockRejectedValueOnce(new Error("rate limited"));
+    await act(() => refreshPullRequestStackMembers(stacked.client));
+    await settledAfterError(stacked.client);
+    expect(stacked.result.current).toMatchObject({ failed: false, read: { viewer: "alice" } });
   });
 });

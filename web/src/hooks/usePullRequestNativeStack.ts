@@ -110,7 +110,8 @@ export function usePullRequestNativeStack(
   if (enabled && routeLoading && !!prUrl && !!sessionId) return { kind: "loading" };
   if (!wanted) return { kind: "off" };
   if (query.isPending) return { kind: "loading" };
-  if (query.isError) {
+  // A read again that fails keeps the last answer; only a read with none can't say.
+  if (query.isError && query.data === undefined) {
     return {
       kind: "settled",
       read: undefined,
@@ -119,5 +120,6 @@ export function usePullRequestNativeStack(
       failed: true,
     };
   }
+  if (query.data === undefined) return { kind: "loading" };
   return { kind: "settled", ...query.data, readAt: query.dataUpdatedAt, failed: false };
 }
