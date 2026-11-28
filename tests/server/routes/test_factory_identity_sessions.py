@@ -3432,6 +3432,29 @@ class DecimalStore(SqlAlchemyConversationStore):
         page.data = [self._public(row) for row in page.data]
         return page
 
+    def get_conversations(self, conversation_ids):
+        rows = super().get_conversations([DECIMAL.to_stored(key) for key in conversation_ids])
+        return {DECIMAL.to_public(key): self._public(row) for key, row in rows.items()}
+
+    def list_spawn_tree_usage(self, root_conversation_id, *, after=None, **kwargs):
+        page = super().list_spawn_tree_usage(
+            DECIMAL.to_stored(root_conversation_id), after=DECIMAL.to_stored(after), **kwargs
+        )
+        page.data = [
+            replace(
+                row,
+                id=DECIMAL.to_public(row.id),
+                parent_conversation_id=(
+                    DECIMAL.to_public(row.parent_conversation_id)
+                    if row.parent_conversation_id
+                    else None
+                ),
+            )
+            for row in page.data
+        ]
+        page.last_id = DECIMAL.to_public(page.last_id) if page.last_id else None
+        return page
+
     def get_labels(self, conversation_id, keys):
         return super().get_labels(DECIMAL.to_stored(conversation_id), keys)
 
