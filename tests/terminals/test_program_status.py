@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from omnigent.terminals import program_status
 from omnigent.terminals.program_status import (
     _REPLY,
     _UNSENT_INPUT_LIMIT,
@@ -398,3 +399,37 @@ def test_query_replies_stop_queueing_at_the_limit_and_resume(tmp_path: Path) -> 
     finally:
         os.close(master)
         os.close(slave)
+
+
+def test_reap_after_kill_returns_the_childs_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    replies = iter([(0, 0), (0, 0), (4321, 15)])
+    monkeypatch.setattr(program_status.os, "waitpid", lambda _pid, _flags: next(replies))
+    assert program_status._reap_after_kill(4321, timeout=5) == 15
+
+
+def test_reap_after_kill_gives_up_on_a_child_stuck_exiting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A child that never becomes reapable must not keep the relay alive."""
+    calls: list[int] = []
+
+    def never_reapable(pid: int, flags: int) -> tuple[int, int]:
+        assert flags == os.WNOHANG, "a blocking wait would hang on a child stuck exiting"
+        calls.append(pid)
+        return (0, 0)
+
+    monkeypatch.setattr(program_status.os, "waitpid", never_reapable)
+    started = time.monotonic()
+    status = program_status._reap_after_kill(4321, timeout=0.2)
+    assert time.monotonic() - started < 2
+    assert os.waitstatus_to_exitcode(status) == -signal.SIGKILL
+    assert len(calls) > 1
+
+
+def test_relay_never_waits_unbounded_for_its_child() -> None:
+    """The relay's last wait goes through the bounded reaper, not a blocking waitpid."""
+    import inspect
+
+    source = inspect.getsource(program_status.relay)
+    assert "_reap_after_kill(pid)" in source
+    assert "waitpid(pid, 0)" not in source
