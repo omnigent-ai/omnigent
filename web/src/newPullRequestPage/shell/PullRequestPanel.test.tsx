@@ -354,7 +354,7 @@ const pageV2 = vi.hoisted(() => {
   };
 });
 // The pair Changes shows runs as it is, unless a test shows a previous push's, kept after a push.
-// The account picker's change and the label, reviewer and merge edits are served as on the
+// The account picker's change and the label, reviewer, details, upload and merge edits are served as on the
 // server's route, unless a case serves fewer; every other method keeps its real answer, which
 // is none without a route.
 const routeServes = vi.hoisted(() => ({ methods: new Set<string>() }));
@@ -364,6 +364,8 @@ const ROUTE_EDIT_METHODS = [
   "updateLabels",
   "listReviewerCandidates",
   "updateReviewers",
+  "updatePullRequestDetails",
+  "uploadAttachment",
   "getMergeOptions",
   "mergePullRequest",
 ];
@@ -2052,12 +2054,48 @@ describe("PullRequestPanel", () => {
           delete state.info!.data!.selected_pr_url;
         },
       ],
+      [
+        "a host that doesn't change details",
+        () => {
+          routeServes.methods.delete("updatePullRequestDetails");
+        },
+      ],
     ])("offers no title or description editing to %s", (_caller, setup) => {
       setup();
       renderPanel();
 
       expect(screen.queryByRole("button", { name: "Edit title" })).not.toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Edit description" })).not.toBeInTheDocument();
+    });
+
+    /** Open the new page's Overview comment box, which shares the description's uploads. */
+    async function openCommentBox() {
+      fireEvent.click(await screen.findByRole("button", { name: "Add a comment…" }));
+      await screen.findByRole("textbox", { name: "New PR comment" });
+    }
+
+    it("offers title, description and upload editing where the host serves them", async () => {
+      state.info!.data!.capabilities!.comment_posting = true;
+      pageV2.set(true);
+      renderPanel();
+
+      await openCommentBox();
+      expect(screen.getByTestId("markdown-composer-file-input")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Edit title" })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Edit description" }));
+      expect(screen.getAllByTestId("markdown-composer-file-input")).toHaveLength(2);
+    });
+
+    it("offers no uploads where the host doesn't serve them", async () => {
+      state.info!.data!.capabilities!.comment_posting = true;
+      pageV2.set(true);
+      routeServes.methods.delete("uploadAttachment");
+      renderPanel();
+
+      await openCommentBox();
+      fireEvent.click(screen.getByRole("button", { name: "Edit description" }));
+      expect(screen.getByRole("textbox", { name: "New PR comment" })).toBeInTheDocument();
+      expect(screen.queryByTestId("markdown-composer-file-input")).toBeNull();
     });
   });
 

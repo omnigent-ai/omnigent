@@ -4078,7 +4078,7 @@ export function PullRequestPanelDetails({
     </>
   );
   const attachmentsAvailability = {
-    available: !!data.capabilities.attachment_uploads,
+    available: !!data.capabilities.attachment_uploads && editsServed.attachments,
     needsHost: false,
   };
   const descriptionSection = (
