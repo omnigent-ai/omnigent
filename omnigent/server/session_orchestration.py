@@ -85,12 +85,27 @@ def require_private_bound_source(
     permissions: PermissionStore,
 ) -> Conversation:
     """Resolve the header's source as a private owned session on the caller's runner."""
+    return require_bound_source(request, user_id, conversations, permissions, private=True)
+
+
+def require_bound_source(
+    request: Request,
+    user_id: str,
+    conversations: ConversationStore,
+    permissions: PermissionStore,
+    *,
+    private: bool,
+) -> Conversation:
+    """Resolve the header's source as an owned session on the caller's runner.
+
+    :param private: Also require that the session isn't shared with editors.
+    """
     source = require_owned_session(
         request.headers.get(ORCHESTRATION_SOURCE_HEADER, ""),
         user_id,
         conversations,
         permissions,
-        private=True,
+        private=private,
     )
     token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
     if not token or not source.runner_id or token_bound_runner_id(token) != source.runner_id:

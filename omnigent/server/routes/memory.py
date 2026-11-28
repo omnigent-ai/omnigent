@@ -29,10 +29,17 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import Feature
-from omnigent.server.project_memory import ProjectMemoryCaller, require_project_memory_write
+from omnigent.server.project_memory import (
+    ProjectMemoryCaller,
+    require_project_memory_write,
+    session_path,
+)
 from omnigent.server.role_side_chat import project_role_of_session
 from omnigent.server.routes._auth_helpers import require_user
-from omnigent.server.session_orchestration import require_private_bound_source
+from omnigent.server.session_orchestration import (
+    require_bound_source,
+    require_private_bound_source,
+)
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.memory_store import (
     ACTOR_TYPE_USER,
@@ -109,6 +116,19 @@ class MemoryDeleteResponse(BaseModel):
     deleted: bool
 
 
+class MemoryScopeResponse(BaseModel):
+    """Response of ``GET /v1/memory/scope``: whose memory the ``/v1/memory`` routes serve.
+
+    ``owner`` is ``"user"`` for the caller's own memory, or ``"project"`` when a tool call
+    comes from a session filed in a project, which uses that project's memory instead.
+    """
+
+    owner: str
+    project_id: str | None = None
+    identity_id: str | None = None
+    writable_areas: list[str] = Field(default_factory=list)
+
+
 class ProjectMemoryAccessResponse(BaseModel):
     """Response of ``GET /v1/projects/{project_id}/memory``: what the caller may do."""
 
@@ -177,19 +197,51 @@ def create_memory_router(
     """
     router = APIRouter(route_class=_MemoryRoute)
 
-    def resolve_actor(request: Request) -> MemoryActor:
+    def session_caller(source: Any, user_id: str | None) -> ProjectMemoryCaller | None:
+        """A project session's caller for its project's memory, or ``None`` outside one."""
+        project_id = getattr(source, "project_id", None)
+        if not project_id or project_store is None:
+            return None
+        project = project_store.get(project_id, user_id=user_id)
+        if project is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        role = project_role_of_session(project, source.id, conversation_store, project_store)
+        return ProjectMemoryCaller(
+            project.id, is_agent=True, identity_id=role["id"] if role else None, may_edit=False
+        )
+
+    def resolve_scope(request: Request) -> MemoryActor | ProjectMemoryCaller:
+        """Whose memory a ``/v1/memory`` call reaches.
+
+        A tool call from a session filed in a project uses that project's memory, never
+        the user's, even when the session is shared: the project owns it. Any other
+        tool call must come from the owner's private session on its bound runner.
+        """
         user_id = require_user(request, auth_provider)
         source_id = (request.headers.get(ORCHESTRATION_SOURCE_HEADER) or "").strip()
-        if source_id and user_id is not None:
-            # A tool call: the session must be the owner's and private, and the
-            # caller must be its bound runner. Without sharing state that cannot
-            # be checked, so the call is refused.
-            if permission_store is None:
-                raise OmnigentError(
-                    "Memory tool calls need session permissions on this server",
-                    code=ErrorCode.FORBIDDEN,
-                )
-            require_private_bound_source(request, user_id, conversation_store, permission_store)
+        if not source_id:
+            return actor_for_user(user_id)
+        if user_id is None:
+            try:
+                source = conversation_store.get_conversation(uuid_to_bytes(source_id).hex())
+            except InvalidUuidError:
+                source = None
+            return session_caller(source, user_id) or actor_for_user(user_id)
+        # A tool call: the session must be the owner's on the caller's bound runner.
+        # Without sharing state that cannot be checked, so the call is refused.
+        if permission_store is None:
+            raise OmnigentError(
+                "Memory tool calls need session permissions on this server",
+                code=ErrorCode.FORBIDDEN,
+            )
+        source = require_bound_source(
+            request, user_id, conversation_store, permission_store, private=False
+        )
+        caller = session_caller(source, user_id)
+        if caller is not None:
+            return caller
+        # The user's own memory: a session shared with editors would run their turns on it.
+        require_private_bound_source(request, user_id, conversation_store, permission_store)
         return actor_for_user(user_id)
 
     def resolve_project_caller(request: Request, project_id: str) -> ProjectMemoryCaller:
@@ -221,8 +273,9 @@ def create_memory_router(
                     "Memory tool calls need session permissions on this server",
                     code=ErrorCode.FORBIDDEN,
                 )
-            source = require_private_bound_source(
-                request, user_id, conversation_store, permission_store
+            # Project memory is the project's, so a shared session may use it too.
+            source = require_bound_source(
+                request, user_id, conversation_store, permission_store, private=False
             )
         else:
             try:
@@ -237,11 +290,39 @@ def create_memory_router(
             project.id, is_agent=True, identity_id=role["id"] if role else None, may_edit=False
         )
 
+    def scoped(request: Request) -> tuple[MemoryActor, ProjectMemoryCaller | None]:
+        scope = resolve_scope(request)
+        if isinstance(scope, ProjectMemoryCaller):
+            return scope.actor, scope
+        return scope, None
+
+    def at(caller: ProjectMemoryCaller | None, path: str) -> str:
+        return session_path(caller, path) if caller is not None else path
+
+    def under(caller: ProjectMemoryCaller | None, prefix: str | None) -> str | None:
+        # A bare "/" or no prefix lists everything the caller can read.
+        return prefix if caller is None or prefix in (None, "/") else at(caller, prefix)
+
+    @router.get("/memory/scope", response_model=MemoryScopeResponse)
+    async def memory_scope(request: Request) -> MemoryScopeResponse:
+        _, caller = await asyncio.to_thread(scoped, request)
+        if caller is None:
+            return MemoryScopeResponse(owner="user")
+        return MemoryScopeResponse(
+            owner="project",
+            project_id=caller.project_id,
+            identity_id=caller.identity_id,
+            writable_areas=caller.writable_areas(),
+        )
+
     @router.put("/memory/entry", response_model=MemoryEntryResponse)
     async def write_entry(request: Request, body: MemoryWriteRequest) -> MemoryEntryResponse:
-        actor = await asyncio.to_thread(resolve_actor, request)
+        actor, caller = await asyncio.to_thread(scoped, request)
+        path = at(caller, body.path)
+        if caller is not None:
+            require_project_memory_write(caller, path)
         entry = await asyncio.to_thread(
-            memory_store.write, actor, body.path, body.content, body.description
+            memory_store.write, actor, path, body.content, body.description
         )
         return _entry_response(entry)
 
@@ -249,8 +330,8 @@ def create_memory_router(
     async def get_entry(
         request: Request, path: Annotated[str, Query(max_length=MAX_PATH_LENGTH)]
     ) -> MemoryEntryResponse:
-        actor = await asyncio.to_thread(resolve_actor, request)
-        entry = await asyncio.to_thread(memory_store.get, actor, path)
+        actor, caller = await asyncio.to_thread(scoped, request)
+        entry = await asyncio.to_thread(memory_store.get, actor, at(caller, path))
         if entry is None:
             raise OmnigentError(f"No memory at {path!r}", code=ErrorCode.NOT_FOUND)
         return _entry_response(entry)
@@ -259,7 +340,10 @@ def create_memory_router(
     async def delete_entry(
         request: Request, path: Annotated[str, Query(max_length=MAX_PATH_LENGTH)]
     ) -> MemoryDeleteResponse:
-        actor = await asyncio.to_thread(resolve_actor, request)
+        actor, caller = await asyncio.to_thread(scoped, request)
+        path = at(caller, path)
+        if caller is not None:
+            require_project_memory_write(caller, path)
         return MemoryDeleteResponse(
             deleted=await asyncio.to_thread(memory_store.delete, actor, path)
         )
@@ -271,8 +355,10 @@ def create_memory_router(
         page_token: Annotated[str | None, Query(max_length=MAX_PATH_LENGTH)] = None,
         page_size: Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)] = DEFAULT_PAGE_SIZE,
     ) -> MemoryEntryList:
-        actor = await asyncio.to_thread(resolve_actor, request)
-        page = await asyncio.to_thread(memory_store.list, actor, prefix, page_token, page_size)
+        actor, caller = await asyncio.to_thread(scoped, request)
+        page = await asyncio.to_thread(
+            memory_store.list, actor, under(caller, prefix), page_token, page_size
+        )
         return MemoryEntryList(
             entries=[_entry_response(entry) for entry in page.entries],
             next_page_token=page.next_page_token,
@@ -280,11 +366,11 @@ def create_memory_router(
 
     @router.post("/memory/search", response_model=MemorySearchResponse)
     async def search_entries(request: Request, body: MemorySearchRequest) -> MemorySearchResponse:
-        actor = await asyncio.to_thread(resolve_actor, request)
+        actor, caller = await asyncio.to_thread(scoped, request)
         if not memory_store.supports_search:
             raise OmnigentError(MEMORY_SEARCH_UNSUPPORTED, code=ErrorCode.NOT_FOUND)
         hits = await asyncio.to_thread(
-            memory_store.search, actor, body.query, body.path_prefix, body.limit
+            memory_store.search, actor, body.query, under(caller, body.path_prefix), body.limit
         )
         return MemorySearchResponse(
             hits=[

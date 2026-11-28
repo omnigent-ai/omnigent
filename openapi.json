@@ -5946,6 +5946,49 @@
         "title": "MemoryHitResponse",
         "type": "object"
       },
+      "MemoryScopeResponse": {
+        "description": "Response of `GET /v1/memory/scope`: whose memory the `/v1/memory` routes serve.\n\n`owner` is `\"user\"` for the caller's own memory, or `\"project\"` when a tool call\ncomes from a session filed in a project, which uses that project's memory instead.",
+        "properties": {
+          "identity_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Identity Id"
+          },
+          "owner": {
+            "title": "Owner",
+            "type": "string"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "writable_areas": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Writable Areas",
+            "type": "array"
+          }
+        },
+        "required": [
+          "owner"
+        ],
+        "title": "MemoryScopeResponse",
+        "type": "object"
+      },
       "MemorySearchRequest": {
         "additionalProperties": false,
         "description": "Body of `POST /v1/memory/search`.",
@@ -23990,6 +24033,27 @@
           }
         },
         "summary": "Write Entry",
+        "tags": [
+          "memory"
+        ]
+      }
+    },
+    "/v1/memory/scope": {
+      "get": {
+        "operationId": "memory_scope_v1_memory_scope_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryScopeResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Memory Scope",
         "tags": [
           "memory"
         ]

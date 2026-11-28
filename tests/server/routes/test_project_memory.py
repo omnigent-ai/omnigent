@@ -13,7 +13,7 @@ from fastapi import FastAPI
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.server.auth import LEVEL_EDIT, UnifiedAuthProvider
 from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -162,3 +162,69 @@ async def test_roles_write_their_own_and_the_shared_area_and_read_everything(cli
     # Personal memory stays apart: the owner's own /v1/memory doesn't see project entries.
     mine = (await client.get("/v1/memory/entries", headers=_as_user(ALICE))).json()
     assert mine["entries"] == []
+
+
+async def test_a_project_sessions_memory_tools_use_the_projects_memory(client, db_uri):
+    project = (
+        await client.post("/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE))
+    ).json()
+    identities = f"/v1/projects/{project['id']}/identities"
+    pm = (
+        await client.post(
+            identities, json={"name": "PM", "instructions": "Plan."}, headers=_as_user(ALICE)
+        )
+    ).json()
+    designer = (
+        await client.post(
+            identities, json={"name": "Designer", "instructions": "Draw."}, headers=_as_user(ALICE)
+        )
+    ).json()
+    pm_agent = _session_headers(db_uri, pm["active_session_id"], ALICE)
+    # The owner's personal memory, which no project session may see.
+    personal = {"path": "/user/me", "content": "private"}
+    assert (
+        await client.put("/v1/memory/entry", json=personal, headers=_as_user(ALICE))
+    ).status_code == 200
+
+    def put(headers, path):
+        return client.put("/v1/memory/entry", json={"path": path, "content": "x"}, headers=headers)
+
+    scope = (await client.get("/v1/memory/scope", headers=pm_agent)).json()
+    assert scope == {
+        "owner": "project",
+        "project_id": project["id"],
+        "identity_id": pm["id"],
+        "writable_areas": ["/project", f"/identities/{pm['id']}"],
+    }
+    # A path outside the layout lands in the role's own area; the layout is kept as is.
+    written = await put(pm_agent, "/notes/plan")
+    assert written.status_code == 200
+    assert written.json()["path"] == f"/identities/{pm['id']}/notes/plan"
+    assert (await put(pm_agent, "/project/stack")).status_code == 200
+    assert (await put(pm_agent, f"/identities/{designer['id']}/x")).status_code == 403
+    got = await client.get("/v1/memory/entry", params={"path": "/notes/plan"}, headers=pm_agent)
+    assert got.status_code == 200 and got.json()["path"].endswith("/notes/plan")
+
+    listed = (await client.get("/v1/memory/entries", headers=pm_agent)).json()["entries"]
+    assert sorted(entry["path"] for entry in listed) == sorted(
+        [f"/identities/{pm['id']}/notes/plan", "/project/stack"]
+    )
+    # It's the same memory people see through the project routes; personal memory stays out.
+    base = f"/v1/projects/{project['id']}/memory"
+    shared = (await client.get(f"{base}/entries", headers=_as_user(ALICE))).json()["entries"]
+    assert len(shared) == 2
+    mine = (await client.get("/v1/memory/entries", headers=_as_user(ALICE))).json()["entries"]
+    assert [entry["path"] for entry in mine] == ["/user/me"]
+
+    # A session shared with an editor still uses project memory: the project owns it.
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(BOB)
+    permissions.grant(BOB, pm["active_session_id"], LEVEL_EDIT)
+    assert (await put(pm_agent, "/project/shared")).status_code == 200
+    assert (await client.get(f"{base}/entries", headers=pm_agent)).status_code == 200
+
+    # A project session without a role reads project memory but doesn't write it.
+    worker = _agent_headers(db_uri, project["id"], ALICE)
+    assert (await client.get("/v1/memory/scope", headers=worker)).json()["identity_id"] is None
+    assert (await put(worker, "/project/stack")).status_code == 403
+    assert len((await client.get("/v1/memory/entries", headers=worker)).json()["entries"]) == 3

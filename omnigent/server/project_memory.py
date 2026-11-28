@@ -61,6 +61,21 @@ class ProjectMemoryCaller:
         return [SHARED_AREA, IDENTITIES_AREA] if self.may_edit else []
 
 
+def session_path(caller: ProjectMemoryCaller, path: str) -> str:
+    """Where a role session's *path* lives: outside the layout, in the role's own area.
+
+    A session holding a role writes its own notes by default, so ``/notes/x`` is
+    ``/identities/<role>/notes/x``. Paths already in the shared area or under
+    ``/identities/`` are left as they are, and so is every path for a caller without
+    a role, which may only read.
+    """
+    if caller.identity_id is None or not caller.is_agent:
+        return path
+    if path_in_prefix(path, SHARED_AREA) or path_in_prefix(path, IDENTITIES_AREA):
+        return path
+    return identity_area(caller.identity_id) + path
+
+
 def _in_layout(path: str) -> bool:
     """Whether *path* is in the shared area or inside one role's area."""
     if path_in_prefix(path, SHARED_AREA):

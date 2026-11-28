@@ -92,6 +92,53 @@ _GUIDANCE_RULES = (
 )
 
 
+_PROJECT_GUIDANCE_RULES = (
+    "- Save what a later session could not work out on its own, with memory_write:\n"
+    "  - /project/<topic>: facts, decisions and constraints about this project that "
+    "everyone on it should know;\n"
+    "  - {own}/<topic>: your own working notes as this role. A path outside /project/ "
+    "and /identities/ is saved here, so /notes/x means {own}/notes/x.\n"
+    "- You read every role's notes under /identities/, but write only /project/ and "
+    "{own}/.\n"
+    "- Don't save what the code, its git history or the repository's instruction files "
+    "already say, and never save secrets, credentials or one-off task details.\n"
+    "- Before saving, check whether a memory already covers it; if one does, read it and "
+    "update it instead of adding a near-duplicate. Give every memory a one-line "
+    "description: it is listed when sessions start. Delete memories that turn out to be "
+    "wrong.\n"
+    "- A memory records what was true when it was saved. Check a fact against the code "
+    "before relying on it, especially an old one."
+)
+_PROJECT_READ_ONLY_RULES = (
+    "- This session holds none of the project's roles, so it reads the project's memory "
+    "but doesn't change it."
+)
+
+
+def project_memory_guidance(*, search: bool, identity_id: str | None) -> str:
+    """
+    The guidance for a session filed in a project, which uses the project's memory.
+
+    :param search: Whether ``memory_search`` is offered.
+    :param identity_id: The role the session holds, or ``None`` for one that reads only.
+    :returns: Markdown naming only the tools the agent has.
+    """
+    rules = (
+        _PROJECT_GUIDANCE_RULES.format(own=f"/identities/{identity_id}")
+        if identity_id is not None
+        else _PROJECT_READ_ONLY_RULES
+    )
+    return (
+        "## Long-term memory\n"
+        "You have long-term memory that belongs to this project and persists across its "
+        "sessions: a shared area, /project/, and one area per role under /identities/. "
+        "Your personal memory isn't used here. Use it through "
+        f"{_SEARCH_TOOLS if search else _PATH_TOOLS}.\n"
+        + (_SEARCH_FIRST if search else _CHECK_FIRST)
+        + rules
+    )
+
+
 def memory_guidance(*, search: bool, project: str | None = None) -> str:
     """
     The guidance text without the index.
@@ -175,6 +222,7 @@ def format_memory_guidance(
     *,
     search: bool,
     project: str | None = None,
+    guidance: str | None = None,
 ) -> str:
     """
     Render the guidance plus the index of saved memories.
@@ -184,9 +232,11 @@ def format_memory_guidance(
     :param truncated: Whether the server listed only part of the memory.
     :param search: Whether ``memory_search`` is offered.
     :param project: The session's repository name, or ``None``.
+    :param guidance: The guidance text to use instead of the user-memory one.
     :returns: Markdown to append to a harness's startup instructions.
     """
-    guidance = memory_guidance(search=search, project=project)
+    if guidance is None:
+        guidance = memory_guidance(search=search, project=project)
     listed: list[dict[str, str]] = []
     seen: set[str] = set()
     used = len("[]")
@@ -335,9 +385,39 @@ async def memory_startup_guidance(
             raise ValueError("memory listing has no entries list")
         return entries, body.get("next_page_token") is not None
 
+    async def scope() -> dict[str, object]:
+        """Whose memory the session uses; servers without the route serve the user's."""
+        response = await server_client.get(
+            "/v1/memory/scope",
+            headers={ORCHESTRATION_SOURCE_HEADER: session_id},
+            timeout=_FETCH_TIMEOUT_SECONDS,
+        )
+        if response.status_code == 404:
+            return {"owner": "user"}
+        if response.status_code >= 400:
+            raise ValueError(f"memory scope failed with {response.status_code}")
+        body = response.json()
+        return body if isinstance(body, dict) else {"owner": "user"}
+
     async def fetch() -> str | None:
         if not await _server_has_memory(server_client):
             return None
+        owner = await scope()
+        if owner.get("owner") == "project":
+            identity = owner.get("identity_id")
+            identity = identity if isinstance(identity, str) else None
+            # The role's own notes first, then the shared area, then other roles'.
+            prefixes = [*([f"/identities/{identity}"] if identity else []), "/project"]
+            results = await asyncio.gather(*(page(prefix) for prefix in prefixes), page(None))
+            entries = _ordered([entries for entries, _ in results], prefixes)
+            return format_memory_guidance(
+                entries,
+                any(more for _, more in results),
+                search=spec.memory_search_available,
+                guidance=project_memory_guidance(
+                    search=spec.memory_search_available, identity_id=identity
+                ),
+            )
         project = await project_name(workspace)
         prefixes = [*([f"/projects/{project}"] if project else []), *_PRIORITY_PREFIXES]
         # One bounded page per prefix, so each group is listed even when the

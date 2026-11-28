@@ -56,8 +56,10 @@ class _Client:
         page: _Resp | None = None,
         more: bool = False,
         delay: float = 0.0,
+        scope: dict[str, object] | None = None,
     ):
         self.memory = memory
+        self.scope = scope
         self.paths = paths
         self.page = page
         self.more = more
@@ -69,6 +71,9 @@ class _Client:
         if url == "/v1/info":
             self.info_calls += 1
             return _Resp(body={"memory": self.memory})
+        if url == "/v1/memory/scope":
+            # Servers from before project memory have no scope route.
+            return _Resp(body=self.scope) if self.scope is not None else _Resp(404)
         assert url == "/v1/memory/entries"
         self.list_calls.append((headers, params))
         await asyncio.sleep(self.delay)
@@ -397,3 +402,35 @@ async def test_a_resolved_spec_is_unwrapped() -> None:
     resolved = ResolvedSpec(spec=_spec(memory=False), workdir=None)
 
     assert await memory_startup_guidance(_Client(), _SESSION, resolved) is None
+
+
+async def test_a_role_session_lists_its_own_notes_then_the_projects_then_other_roles() -> None:
+    client = _Client(
+        "/identities/designer/style",
+        "/project/stack",
+        "/identities/pm/plan",
+        scope={"owner": "project", "project_id": "p", "identity_id": "pm"},
+    )
+
+    text = await memory_startup_guidance(client, _SESSION, _spec())
+
+    assert text is not None
+    assert _paths(text) == ["/identities/pm/plan", "/project/stack", "/identities/designer/style"]
+    assert [params.get("prefix") for _, params in client.list_calls] == [
+        "/identities/pm",
+        "/project",
+        None,
+    ]
+    # Project-shaped guidance: no personal-memory paths, and the role's own area named.
+    assert "/identities/pm/<topic>" in text and "/notes/x means /identities/pm/notes/x" in text
+    assert "/user/<topic>" not in text and "/projects/<repo>" not in text
+    assert "personal memory isn't used here" in text
+
+
+async def test_a_project_session_without_a_role_is_told_it_only_reads() -> None:
+    client = _Client("/project/stack", scope={"owner": "project", "identity_id": None})
+
+    text = await memory_startup_guidance(client, _SESSION, _spec())
+
+    assert text is not None and _paths(text) == ["/project/stack"]
+    assert "reads the project's memory but doesn't change it" in text
