@@ -2935,6 +2935,7 @@ export function PullRequestPanelDetails({
   const {
     stack,
     waiting: stackWaiting,
+    unconfirmed: stackUnconfirmed,
     shown: readStack,
     loading: stackLoading,
   } = usePullRequestStackRead(layout ? (info.data?.pr ?? null) : null, selectStackPullRequest, {
@@ -4040,8 +4041,9 @@ export function PullRequestPanelDetails({
           pr,
           accounts: mergeAccounts(data),
           dialogNotice: landingNotice,
-          // GitHub's own stack merges together, on GitHub; the bar and ⌘K hand off there.
-          handoff: nativeStackMergeHandoff(stack, data.selected_pr_url),
+          // GitHub's own stack merges together, on GitHub; the bar and ⌘K hand off there, as
+          // they do when GitHub couldn't say whether it stacks the PR.
+          handoff: nativeStackMergeHandoff(stack, data.selected_pr_url, stackUnconfirmed),
           stackPending: stackWaiting,
         }
       : null;

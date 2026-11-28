@@ -5,7 +5,9 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+
+import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 
 import { parseSessionPullRequestUrl } from "@/lib/sessionPullRequestUrl";
 import { stackLandingTool } from "@/lib/pullRequestStacks/stackLanding";
@@ -36,18 +38,20 @@ const STACK_MEMBERS_QUERY = "pull-request-stack-members";
 export const STACK_MEMBERS_POLL_MS = 60_000;
 
 /**
- * The members' cache key: the session whose host reads them, and the stack itself, so every
- * member of one description's stack shares one read.
+ * The members' cache key: the session whose host reads them, the signed-in user whose answer
+ * it is, and the stack itself, so every member of one description's stack shares one read.
  */
 export function pullRequestStackMembersQueryKey(
   conversationId: string,
   identity: string,
   numbers: readonly number[],
+  user: string | null,
 ): unknown[] {
   return [
     STACK_MEMBERS_QUERY,
     "host",
     conversationId,
+    user,
     identity,
     ...[...numbers].sort((a, b) => a - b),
   ];
@@ -89,6 +93,7 @@ export function pullRequestStackMembersQueryOptions(
   prUrl: string | null | undefined,
   parse: StackParse | null,
   hostServes: boolean,
+  user: string | null,
 ) {
   const target = prUrl ? parseSessionPullRequestUrl(prUrl) : null;
   const numbers = parse ? stackMemberLookups(parse) : [];
@@ -102,13 +107,16 @@ export function pullRequestStackMembersQueryOptions(
   return {
     wanted,
     options: queryOptions({
-      queryKey: pullRequestStackMembersQueryKey(conversationId, identity, numbers),
+      queryKey: pullRequestStackMembersQueryKey(conversationId, identity, numbers, user),
       queryFn:
         wanted && target && prUrl
           ? () => fetchStackMembersOnHost(conversationId, prUrl, target.repository, numbers)
           : skipToken,
       staleTime: 30_000,
       retry: false,
+      // Read again on its timer, Refresh and a new head only: never on focus or reconnect.
+      refetchOnWindowFocus: false,
+      refetchOnReconnect: false,
     }),
   };
 }
@@ -125,9 +133,10 @@ export function usePullRequestStackMembers(
   revision: MemberRevision | null,
 ): StackMembersRead {
   const hostServes = usePullRequestMethodServed(conversationId, "getPullRequestStack");
+  const user = useSyncExternalStore(subscribeIdentity, getCurrentUserId);
   const { wanted, options } = useMemo(
-    () => pullRequestStackMembersQueryOptions(conversationId, prUrl, parse, hostServes),
-    [conversationId, prUrl, parse, hostServes],
+    () => pullRequestStackMembersQueryOptions(conversationId, prUrl, parse, hostServes, user),
+    [conversationId, prUrl, parse, hostServes, user],
   );
   const query = useQuery({
     ...options,

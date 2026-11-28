@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { EXAMPLE_STACK_FORMAT, withPullRequestIntegrations } from "@/test/pullRequestIntegrations";
 import { parseStack } from "@/lib/pullRequestStacks/stackFormats";
+import { withoutGitHubAnswer } from "@/lib/pullRequestStacks/stackTrust";
 import {
   type StackMember,
   type StackMembersRead,
@@ -39,6 +40,7 @@ import {
   STACK_LOADING,
   STACK_LOADING_REST,
   STACK_PARTIAL,
+  STACK_UNCONFIRMED,
 } from "./PullRequestStack";
 import {
   partialNativeStackView,
@@ -230,6 +232,28 @@ describe("PullRequestStackMenu", () => {
     );
     await userEvent.click(screen.getByRole("button", { name: "Stack: level 2 of 2" }));
     expect(screen.getByText(/Stack info may be out of date/)).toBeTruthy();
+    cleanup();
+
+    // A well-formed description, shown only because GitHub couldn't say, says that instead.
+    const verified = parseStack(
+      STACK_FORMATS,
+      `## Stacked changes\n- [stack/100](${prUrl(100)})\n  - [**stack/101**](${prUrl(101)}) ← _this PR_\n\n---------\n`,
+      { host: "github.com", repository: "acme/app", number: 101 },
+    );
+    expect(verified?.trust).toBe("verified");
+    renderRouted(
+      <PullRequestStackMenu
+        stack={pullRequestStackView(
+          withoutGitHubAnswer(verified!),
+          { kind: "unavailable" },
+          () => true,
+        )}
+        active
+      />,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Stack: level 2 of 2" }));
+    expect(screen.getByText(STACK_UNCONFIRMED)).toBeTruthy();
+    expect(screen.queryByText(/Stack info may be out of date/)).toBeNull();
   });
 });
 

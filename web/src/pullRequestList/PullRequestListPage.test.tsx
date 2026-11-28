@@ -511,7 +511,8 @@ const fixture = vi.hoisted(() => ({
   bodies: new Map<string, string>(),
   /** What other fields the rows' reads brought, by URL, such as labels or the base branch. */
   prs: new Map<string, Record<string, unknown>>(),
-  stacksFlag: false,
+  /** The shell's answer for the stacks flag; undefined where it doesn't answer, as in a browser. */
+  stacksFlag: false as boolean | undefined,
   /** Windowing, on by default; off draws every row as before. */
   windowFlag: true,
   /** What the list asked its rows' reads to follow, render by render. */
@@ -522,7 +523,7 @@ vi.mock("@/hooks/useDesktopFeatureFlag", async () =>
   (await import("@/test/desktopFeatureFlagMock")).desktopFeatureFlagModule((name, fallback) => ({
     value:
       name === "pull-request-stacks"
-        ? fixture.stacksFlag
+        ? (fixture.stacksFlag ?? fallback)
         : name === "pull-request-list-pages"
           ? fixture.windowFlag
           : fallback,
@@ -2807,6 +2808,13 @@ describe("PullRequestListPage with stacks", () => {
     fixture.stacksFlag = false;
     renderList({ stacks: { foldScope: "user-1" } });
     expect(screen.queryByRole("treegrid")).toBeNull();
+  });
+
+  it("nests stacks where no desktop shell answers the flag, as in a browser", () => {
+    stackedRows();
+    fixture.stacksFlag = undefined;
+    renderList({ stacks: { foldScope: "user-1" } });
+    expect(levels()).toEqual(["1", "2", "3", "1"]);
   });
 
   it("folds a stack from its button, keeping the fold on this device", async () => {

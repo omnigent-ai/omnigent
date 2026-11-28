@@ -55,7 +55,10 @@ import {
   type ListStackPlacement,
   withoutCollapsedStacks,
 } from "@/lib/pullRequestStacks/listNesting";
-import { PULL_REQUEST_STACKS_FLAG } from "@/pullRequestPage/usePullRequestStack";
+import {
+  PULL_REQUEST_STACKS_FALLBACK,
+  PULL_REQUEST_STACKS_FLAG,
+} from "@/pullRequestPage/usePullRequestStack";
 import { withExtraRowActions } from "@/shell/rowActionOrder";
 import {
   isCommandListed,
@@ -457,7 +460,8 @@ export function PullRequestListPage(props: PullRequestListPageProps) {
     [visible, display.grouping],
   );
   const stacksShown =
-    useDesktopFeatureFlag(PULL_REQUEST_STACKS_FLAG, false).value && props.stacks !== undefined;
+    useDesktopFeatureFlag(PULL_REQUEST_STACKS_FLAG, PULL_REQUEST_STACKS_FALLBACK).value &&
+    props.stacks !== undefined;
   const nesting = useListStackNesting({
     enabled: stacksShown,
     scope: scopeKey,
