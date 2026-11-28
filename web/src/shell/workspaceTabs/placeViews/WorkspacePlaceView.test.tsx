@@ -295,6 +295,15 @@ describe("Files tab", () => {
     expect(captured.viewer!.commentId).toBe("c1");
   });
 
+  it("opens a comment's thread in the same tab, as a comment link does", () => {
+    const { onNavigate } = renderView({ kind: "files", path: "a.ts" });
+    captured.viewer!.onOpenComment!("c1");
+    expect(onNavigate).toHaveBeenCalledWith(
+      { kind: "files", path: "a.ts", comment: "c1" },
+      { replace: false },
+    );
+  });
+
   it("gives the file's viewer the session's permission level, so a viewer can't edit", () => {
     renderView({ kind: "files", path: "a.ts" }, { permissionLevel: 1 });
     expect(captured.viewer!.permissionLevel).toBe(1);
