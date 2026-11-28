@@ -374,6 +374,17 @@ describe("TurnRail", () => {
     expect(screen.getAllByRole("button").length).toBeLessThan(60);
   });
 
+  it("attaches history handling when a second turn makes the rail visible", () => {
+    const loadMore = vi.spyOn(useChatStore.getState(), "loadMoreHistory").mockResolvedValue();
+    const { container, rerender } = render(
+      <TurnRail turns={makeTurns(1)} hasMoreHistory loadingMoreHistory={false} />,
+    );
+    rerender(<TurnRail turns={makeTurns(2)} hasMoreHistory loadingMoreHistory={false} />);
+    const rail = container.querySelector<HTMLElement>(".turn-rail-fade")!;
+    fireEvent.wheel(rail, { deltaY: -100 });
+    expect(loadMore).toHaveBeenCalledOnce();
+  });
+
   it("renders one tick per turn once there are at least two", () => {
     renderRail(makeTurns(4));
     const ticks = screen.getAllByRole("button");

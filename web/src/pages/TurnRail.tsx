@@ -80,6 +80,7 @@ export const TurnRail = memo(function TurnRail({
   // DOM-anchor scan here would miss). Exactly one tick reads as active (black)
   // when the user isn't hovering.
   const activeId = activeTurnId;
+  const hasRail = turns.length >= 2;
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   // Vertical center of the hovered tick within the rail's own coordinate
   // space, so the (rail-relative) preview box tracks it as the rail scrolls.
@@ -132,7 +133,7 @@ export const TurnRail = memo(function TurnRail({
     });
     observer.observe(tick);
     return () => observer.disconnect();
-  }, [firstTickId]);
+  }, [firstTickId, hasRail]);
 
   useLayoutEffect(() => {
     const id = pendingFocusRef.current;
@@ -176,7 +177,7 @@ export const TurnRail = memo(function TurnRail({
       cancelled = true;
       observer.disconnect();
     };
-  }, [activeId, turnIdsKey, correctionNonce, focusedIndex]);
+  }, [activeId, turnIdsKey, correctionNonce, focusedIndex, hasRail]);
 
   // Page in older history when the rail nears its own top. Two triggers:
   //  - scroll: fires when the ticks overflow the box and the user scrolls up.
@@ -209,7 +210,7 @@ export const TurnRail = memo(function TurnRail({
       rail.removeEventListener("scroll", onScroll);
       rail.removeEventListener("wheel", onWheel);
     };
-  }, [hasMoreHistory, loadingMoreHistory]);
+  }, [hasMoreHistory, loadingMoreHistory, hasRail]);
 
   const handleHover = useCallback((itemId: string) => {
     const rail = railRef.current;
@@ -250,7 +251,7 @@ export const TurnRail = memo(function TurnRail({
     };
     rail.addEventListener("scroll", reposition, { passive: true });
     return () => rail.removeEventListener("scroll", reposition);
-  }, [hoveredId]);
+  }, [hoveredId, hasRail]);
 
   // Once the rail comes to rest after a scroll, adopt the tick now under the
   // cursor as the preview. The mouseenter storm during the scroll is ignored
@@ -284,12 +285,12 @@ export const TurnRail = memo(function TurnRail({
       rail.removeEventListener("scroll", onScroll);
       rail.removeEventListener("pointermove", onPointerMove);
     };
-  }, [handleHover]);
+  }, [handleHover, hasRail]);
 
   const hovered = hoveredId ? turns.find((t) => t.itemId === hoveredId) : undefined;
 
   // A single-turn (or empty) conversation has nothing to navigate.
-  if (turns.length < 2) return null;
+  if (!hasRail) return null;
 
   return (
     <div
