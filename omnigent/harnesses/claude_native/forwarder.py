@@ -3345,6 +3345,10 @@ async def _forward_session_cost(
         model = status_state.get("model")
         if isinstance(model, str) and model:
             payload["model"] = model
+        # Lets the server count a resumed process's total, which restarts at 0, as new spend.
+        started_at = status_state.get("process_started_at")
+        if isinstance(started_at, (int, float)) and not isinstance(started_at, bool):
+            payload["cost_process_started_at"] = float(started_at)
     # Display-only estimates ride a cost post (never alone) so an older server ignores
     # them; one that moves while neither cost advances waits for the next post.
     if subagent_costs and subagent_costs != dedupe.posted_subagent_costs:

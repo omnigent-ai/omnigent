@@ -214,6 +214,20 @@ def test_normalize_status_payload_extracts_record() -> None:
     assert normalize_status_payload({"model": "claude-opus-4-8"}) is None
 
 
+def test_normalize_status_payload_dates_the_claude_process() -> None:
+    """With a capture time, the cost's duration gives the process start; without, none."""
+    from omnigent.harnesses.claude_native.status import normalize_status_payload
+
+    payload = {
+        "context_window": {"context_window_size": 200_000},
+        "cost": {"total_cost_usd": 1.5, "total_duration_ms": 3_600_000},
+    }
+    record = normalize_status_payload(payload, captured_at=1_800_003_600.0)
+    assert record is not None
+    assert record["process_started_at"] == 1_800_000_000.0
+    assert "process_started_at" not in (normalize_status_payload(payload) or {})
+
+
 @pytest.mark.parametrize(
     ("version", "kept"),
     [("2.1.299", True), ("", False), (2.1, False), ("9" * 33, False)],

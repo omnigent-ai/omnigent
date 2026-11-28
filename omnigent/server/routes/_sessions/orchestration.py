@@ -2125,6 +2125,53 @@ async def _persist_relay_reported_model(
 # Estimates kept per session. 200 × (32-hex id + 6-decimal float) stays near 12 KB of
 # JSON, far below the 64 KB usage column, so they never fail the authoritative write.
 _MAX_SUBAGENT_COSTS = 200
+#: The reporting process's start and its highest reported cost, for processes whose
+#: cumulative cost restarts at 0 (claude-native after a resume).
+_NATIVE_PROCESS_STARTED_KEY = "native_cost_process_started_at"
+_NATIVE_PROCESS_COST_KEY = "native_cost_process_reported_usd"
+#: Start times this close are one process (they're derived from a render time).
+_PROCESS_START_TOLERANCE_S = 120.0
+
+
+def _cost_process_started_at(data: dict[str, Any]) -> float | None:
+    """The report's ``cost_process_started_at``, or ``None`` when absent or malformed."""
+    value = data.get("cost_process_started_at")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    started = float(value)
+    return started if math.isfinite(started) and started > 0 else None
+
+
+def _process_cost_growth(
+    current: dict[str, Any], reported: float, started_at: float, old_cost: float
+) -> float:
+    """New spend in a cumulative report from a process started at *started_at*.
+
+    A later process starts its total at 0, so a later start with a lower total is new
+    spend in full. A report from the same process (or a later start with a higher total,
+    a drifted estimate) adds only its growth, and one from an earlier process (a late
+    delivery) adds nothing, so the session total still never goes down. Updates the process
+    fields in *current*. Without a recorded process, a report below the total is
+    a resumed process and one at or above it continues the total.
+    """
+    known_start = current.get(_NATIVE_PROCESS_STARTED_KEY)
+    known_cost = current.get(_NATIVE_PROCESS_COST_KEY)
+    if not isinstance(known_start, (int, float)) or not isinstance(known_cost, (int, float)):
+        current[_NATIVE_PROCESS_STARTED_KEY] = started_at
+        current[_NATIVE_PROCESS_COST_KEY] = reported
+        return reported if reported < old_cost else reported - old_cost
+    if started_at > known_start + _PROCESS_START_TOLERANCE_S and reported < float(known_cost):
+        # A new process restarts near 0; a later start with a higher total is the same
+        # process with a drifted estimate (e.g. a clock step), so only its growth counts.
+        current[_NATIVE_PROCESS_STARTED_KEY] = started_at
+        current[_NATIVE_PROCESS_COST_KEY] = reported
+        return reported
+    if started_at < known_start - _PROCESS_START_TOLERANCE_S:
+        return 0.0
+    current[_NATIVE_PROCESS_COST_KEY] = max(float(known_cost), reported)
+    return max(0.0, reported - float(known_cost))
+
+
 _CONVERSATION_ID_RE = re.compile(r"[0-9a-f]{32}")
 
 
@@ -2333,7 +2380,12 @@ def _persist_native_cumulative_usage(
         if needs_model
         else None
     )
-    if cost is not None:
+    process_started_at = _cost_process_started_at(data) if cost is not None else None
+    if cost is not None and process_started_at is not None:
+        current["total_cost_usd"] = old_cost + _process_cost_growth(
+            current, float(cost), process_started_at, old_cost
+        )
+    elif cost is not None:
         # Monotonic: a reported total below the persisted one is ignored.
         current["total_cost_usd"] = max(old_cost, float(cost))
     elif has_tokens:

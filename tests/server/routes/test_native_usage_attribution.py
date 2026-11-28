@@ -245,6 +245,61 @@ def test_lowered_report_does_not_claw_back_bucket(db_uri: str) -> None:
     assert usage["by_model"]["m1"]["total_cost_usd"] == pytest.approx(10.0)
 
 
+def test_a_resumed_process_total_counts_as_new_spend(db_uri: str) -> None:
+    # claude-native's total restarts at 0 in each process (e.g. a resume after a host
+    # restart); the process start tells a new process from a late report.
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="resumed", agent_id=_AGENT_ID)
+    first, second = 1_800_000_000.0, 1_800_050_000.0
+
+    def report(cost: float, started: float | None) -> None:
+        data: dict = {"cumulative_cost_usd": cost, "model": "m1"}
+        if started is not None:
+            data["cost_process_started_at"] = started
+        _persist_native_cumulative_usage(conv.id, data, store)
+
+    report(4.0, first)
+    report(10.0, first + 30)  # same process, start re-derived a little later
+    assert _usage(store, conv.id)["total_cost_usd"] == pytest.approx(10.0)
+    report(2.0, second)  # resumed process
+    report(6.0, second)
+    assert _usage(store, conv.id)["total_cost_usd"] == pytest.approx(16.0)
+    report(9.0, first)  # a late report from the first process
+    report(5.0, second)  # a late lower report from this one
+    usage = _usage(store, conv.id)
+    assert usage["total_cost_usd"] == pytest.approx(16.0)
+    assert usage["by_model"]["m1"]["total_cost_usd"] == pytest.approx(16.0)
+
+
+def test_a_drifted_start_with_a_higher_total_adds_only_the_growth(db_uri: str) -> None:
+    # The start is derived from a render time, so a clock step can move it within one process.
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="drifted", agent_id=_AGENT_ID)
+    started = 1_800_000_000.0
+    for cost, start in ((300.0, started), (301.0, started + 180), (302.0, started)):
+        _persist_native_cumulative_usage(
+            conv.id, {"cumulative_cost_usd": cost, "cost_process_started_at": start}, store
+        )
+    assert _usage(store, conv.id)["total_cost_usd"] == pytest.approx(302.0)
+
+
+def test_a_first_dated_report_below_the_total_is_a_resumed_process(db_uri: str) -> None:
+    # Spend recorded before reports were dated: a lower dated report is a resumed process.
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="upgraded", agent_id=_AGENT_ID)
+    _persist_native_cumulative_usage(conv.id, {"cumulative_cost_usd": 50.0}, store)
+    _persist_native_cumulative_usage(
+        conv.id, {"cumulative_cost_usd": 12.0, "cost_process_started_at": 1_800_000_000.0}, store
+    )
+    assert _usage(store, conv.id)["total_cost_usd"] == pytest.approx(62.0)
+    other = store.create_conversation(title="continuing", agent_id=_AGENT_ID)
+    _persist_native_cumulative_usage(other.id, {"cumulative_cost_usd": 5.0}, store)
+    _persist_native_cumulative_usage(
+        other.id, {"cumulative_cost_usd": 7.0, "cost_process_started_at": 1_800_000_000.0}, store
+    )
+    assert _usage(store, other.id)["total_cost_usd"] == pytest.approx(7.0)
+
+
 def test_per_model_tokens_accumulate_from_cumulative(db_uri: str) -> None:
     store = SqlAlchemyConversationStore(db_uri)
     conv = store.create_conversation(title="tokens", agent_id=_AGENT_ID)
