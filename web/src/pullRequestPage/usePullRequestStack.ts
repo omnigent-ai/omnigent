@@ -383,6 +383,8 @@ export interface PullRequestStackRead {
   stack: PullRequestStackView | null;
   /** GitHub hasn't said yet whether it stacks this PR, so what merges with it isn't known. */
   waiting: boolean;
+  /** GitHub's read failed, so it may still stack this PR: the merge goes to GitHub. */
+  unconfirmed: boolean;
   /**
    * While GitHub hasn't said, the stack another member's read says this PR is in, for the
    * header and Overview to show; never what merging, comparing or editing rely on.
@@ -437,8 +439,8 @@ export function usePullRequestStackRead(
   const url = pr?.url ?? null;
   const body = pr?.body ?? null;
   const self = useMemo(() => (enabled && url ? stackPullRequestRef(url) : null), [enabled, url]);
-  // Stack records are kept per session, whose host read them.
-  const scopeKey = JSON.stringify(url && conversationId ? ["host", conversationId] : []);
+  // Stack records are kept per session, whose host read them, and per signed-in user.
+  const scopeKey = JSON.stringify(url && conversationId ? ["host", conversationId, user] : [user]);
   const prRevision = pr ? nativeStackRevision(pr) : null;
   const native = usePullRequestNativeStack(conversationId, url, prRevision, enabled && !!self);
   const nativeAnswer = native.kind === "settled" ? native.read?.answer : undefined;
@@ -455,6 +457,7 @@ export function usePullRequestStackRead(
   );
   // Waiting on GitHub shows no stack rather than one the answer might replace.
   const waiting = native.kind === "loading";
+  const unconfirmed = native.kind === "settled" && native.failed;
   const headSha = pr?.head_sha;
   const baseRef = pr?.base_ref;
   const baseSha = pr?.base_sha;
@@ -599,9 +602,20 @@ export function usePullRequestStackRead(
     return {
       stack: withSubtab(own),
       waiting,
+      unconfirmed,
       arrival: withSubtab(arrival),
       shown: withSubtab(shown),
       loading: waiting && !shown && described !== null,
     };
-  }, [own, ownMembersLoading, listedExtends, listedView, waiting, arrival, subtab, described]);
+  }, [
+    own,
+    ownMembersLoading,
+    listedExtends,
+    listedView,
+    waiting,
+    unconfirmed,
+    arrival,
+    subtab,
+    described,
+  ]);
 }

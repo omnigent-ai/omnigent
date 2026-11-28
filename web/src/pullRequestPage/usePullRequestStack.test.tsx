@@ -43,6 +43,12 @@ vi.mock("@/hooks/usePullRequestStackMembers", async (importOriginal) => ({
   usePullRequestStackMembers: vi.fn(),
 }));
 vi.mock("@/hooks/usePullRequestNativeStack", () => ({ usePullRequestNativeStack: vi.fn() }));
+const identity = vi.hoisted(() => ({ user: null as string | null }));
+vi.mock("@/lib/identity", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  getCurrentUserId: () => identity.user,
+  subscribeIdentity: () => () => {},
+}));
 
 let client: QueryClient;
 function renderStack<Result>(hook: () => Result) {
@@ -66,6 +72,7 @@ const SELECT = () => true;
 
 let flag = true;
 beforeEach(() => {
+  identity.user = null;
   client = new QueryClient();
   flag = true;
   readFlag.mockImplementation(() => ({ value: flag, resolved: true }));
@@ -107,14 +114,6 @@ describe("usePullRequestStack", () => {
     expect(renderStack(() => useListedStack(listed, PR_URL, SELECT)).result.current).toBeNull();
   });
 
-  it("shows no description stack while GitHub's answer, or the route to it, is pending", () => {
-    vi.mocked(usePullRequestNativeStack).mockReturnValue({ kind: "loading" });
-    const { result } = renderStack(() => usePullRequestStackRead(PR, SELECT));
-    expect(result.current.stack).toBeNull();
-    expect(result.current.waiting).toBe(true);
-    expect(nativeStackMergeHandoff(result.current.stack, PR_URL)).toBeNull();
-  });
-
   it("only shows the description's stack after GitHub's read fails, merging on GitHub", () => {
     vi.mocked(usePullRequestNativeStack).mockReturnValue({
       kind: "settled",
@@ -135,18 +134,29 @@ describe("usePullRequestStack", () => {
     expect(descriptionMetadataEditable(stack!.parse)).toBe(false);
   });
 
-  it("lets the description's stack act once GitHub answers it has no stack there", () => {
-    vi.mocked(usePullRequestNativeStack).mockReturnValue({
+  it("merges on GitHub after GitHub's read fails, even for a PR whose description lists no stack", () => {
+    const failed = {
       kind: "settled",
       read: undefined,
       members: null,
       readAt: 1,
-      failed: false,
+      failed: true,
+    } as const;
+    vi.mocked(usePullRequestNativeStack).mockReturnValue(failed);
+    const plain = { ...PR, body: "Adds the auth API." };
+    const read = renderStack(() => usePullRequestStackRead(plain, SELECT)).result.current;
+    expect(read.stack).toBeNull();
+    expect(read.unconfirmed).toBe(true);
+    expect(nativeStackMergeHandoff(read.stack, PR_URL, read.unconfirmed)).toEqual({
+      url: PR_URL,
+      unmergedBelow: null,
+      unconfirmed: true,
     });
-    const stack = renderStack(() => usePullRequestStack(PR, SELECT)).result.current;
-    expect(stack?.parse.trust).toBe("verified");
-    expect(nativeStackMergeHandoff(stack, PR_URL)).toBeNull();
-    expect(stackLandingTool(stack!.parse)).not.toBeNull();
+    // An answer, even "no stack here", merges here.
+    vi.mocked(usePullRequestNativeStack).mockReturnValue({ ...failed, failed: false });
+    const answered = renderStack(() => usePullRequestStackRead(plain, SELECT)).result.current;
+    expect(answered.unconfirmed).toBe(false);
+    expect(nativeStackMergeHandoff(answered.stack, PR_URL, answered.unconfirmed)).toBeNull();
   });
 });
 
@@ -246,6 +256,7 @@ describe("usePullRequestStack with GitHub's own stack", () => {
     expect(renderStack(() => usePullRequestStackRead(PR, SELECT)).result.current).toEqual({
       stack: null,
       waiting: true,
+      unconfirmed: false,
       arrival: null,
       shown: null,
       loading: true,
@@ -271,6 +282,9 @@ describe("usePullRequestStack with GitHub's own stack", () => {
     const { result } = renderStack(() => usePullRequestStack(PR, SELECT));
     expect(result.current?.parse.trust).toBe("verified");
     expect(result.current?.position).toEqual({ level: 2, levels: 2 });
+    // An answer lets the description's stack act: it merges here and lands with its tool.
+    expect(nativeStackMergeHandoff(result.current, PR_URL)).toBeNull();
+    expect(stackLandingTool(result.current!.parse)).not.toBeNull();
   });
 
   it("offers only the neighbors it read of a stack read in part, and says how big it is", () => {
@@ -381,11 +395,15 @@ describe("usePullRequestStackRead arriving at another member", () => {
     vi.spyOn(Date, "now").mockReturnValue(start + 10 * 60_000);
     expect(arrive()).toBeNull();
     vi.restoreAllMocks();
-    // Another session's host never opens with this one's record.
+    // Another session's host never opens with this one's record, nor another signed-in user.
     expect(
       renderStack(() => usePullRequestStackRead(memberPr(101), SELECT, { conversationId: "other" }))
         .result.current.arrival,
     ).toBeNull();
+    identity.user = "u2";
+    expect(arrive()).toBeNull();
+    identity.user = null;
+    expect(arrive()).not.toBeNull();
     dropStackSnapshots(client);
     expect(arrive()).toBeNull();
   });

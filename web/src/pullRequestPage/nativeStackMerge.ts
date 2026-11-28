@@ -24,12 +24,17 @@ export const MERGE_ON_GITHUB = {
   keywords: ["merge", "stack", "github", "pull request", "pr"],
 } as const;
 
-/** The merge `stack` hands off to GitHub for the PR at `url`, or null where it merges here. */
+/**
+ * The merge `stack` hands off to GitHub for the PR at `url`, or null where it merges here.
+ * `unconfirmed` says GitHub's stack read failed, so even a PR with no stack merges on GitHub.
+ */
 export function nativeStackMergeHandoff(
   stack: PullRequestStackView | null,
   url: string,
+  unconfirmed = false,
 ): NativeStackMergeHandoff | null {
-  if (!stack || !mergesOnGitHub(stack.parse)) return null;
+  if (!stack) return unconfirmed ? { url, unmergedBelow: null, unconfirmed: true } : null;
+  if (!mergesOnGitHub(stack.parse)) return null;
   if (unconfirmedStack(stack.parse)) return { url, unmergedBelow: null, unconfirmed: true };
   return { url, unmergedBelow: countUnmergedBelow(stack) };
 }
