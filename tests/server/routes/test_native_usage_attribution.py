@@ -271,6 +271,42 @@ def test_a_resumed_process_total_counts_as_new_spend(db_uri: str) -> None:
     assert usage["by_model"]["m1"]["total_cost_usd"] == pytest.approx(16.0)
 
 
+def test_the_budget_gate_counts_a_resumed_process_in_full(db_uri: str) -> None:
+    # The gate reads policy_cost_usd; a resumed process restarts that figure at 0 too.
+    from omnigent.policies.builtins.cost import cost_budget
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="resumed budget", agent_id=_AGENT_ID)
+    first, second = 1_800_000_000.0, 1_800_050_000.0
+
+    def report(cost: float, started: float, policy: float | None = None) -> float:
+        data = {"cumulative_cost_usd": cost, "cost_process_started_at": started}
+        data["policy_cost_usd"] = cost if policy is None else policy
+        _persist_native_cumulative_usage(conv.id, data, store)
+        return load_session_usage(conv.id, store)["policy_cost_usd"]
+
+    def gate(spent: float) -> str:
+        event = {
+            "type": "tool_call",
+            "target": "sys_os_shell",
+            "data": {"name": "sys_os_shell", "arguments": {}},
+            "context": {"actor": {}, "usage": {"total_cost_usd": spent}, "model": "opus"},
+        }
+        return cost_budget(max_cost_usd=10.0)(event)["result"]
+
+    assert report(8.0, first) == pytest.approx(8.0)
+    assert report(1.0, second) == pytest.approx(9.0)  # resumed: 8 + 1, not max(8, 1)
+    assert gate(9.0) == "ALLOW"
+    spent = report(2.5, second)
+    assert spent == pytest.approx(10.5)
+    assert gate(spent) == "DENY"
+    # An in-flight estimate above the total still leads; a late or forged low report
+    # from either process never lowers the figure.
+    assert report(2.5, second, policy=12.0) == pytest.approx(12.0)
+    assert report(0.1, first) == pytest.approx(12.0)
+    assert report(0.2, second, policy=0.2) == pytest.approx(12.0)
+
+
 def test_a_drifted_start_with_a_higher_total_adds_only_the_growth(db_uri: str) -> None:
     # The start is derived from a render time, so a clock step can move it within one process.
     store = SqlAlchemyConversationStore(db_uri)

@@ -2437,8 +2437,14 @@ def _persist_native_cumulative_usage(
     # must never lower it. When an in-flight estimate later resolves below a
     # prior peak the clamp keeps the peak — conservative (the gate errs toward
     # MORE enforcement, never less), which is the safe direction for a budget.
-    if policy_cost is not None:
-        current["policy_cost_usd"] = max(old_policy_cost, float(policy_cost))
+    # A resumed process reports its own spend from 0, so the gate never reads below the
+    # session total, which counts every process.
+    if policy_cost is not None or "policy_cost_usd" in current:
+        current["policy_cost_usd"] = max(
+            old_policy_cost,
+            float(policy_cost or 0.0),
+            float(current.get("total_cost_usd", 0.0) or 0.0),
+        )
     if subagent_costs:
         stored = current.get("subagent_costs_usd")
         merged: dict[str, float] = dict(stored) if isinstance(stored, dict) else {}
