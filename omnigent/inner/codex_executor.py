@@ -73,7 +73,7 @@ from omnigent.models.codex_model_vocabulary import (
 )
 from omnigent.models.model_fallbacks import CODEX_CATALOG_CLONE_SOURCE_SLUG
 from omnigent.native import _native_forwarder_health as native_forwarder_health
-from omnigent.runner.launch_failure import is_rate_limit_error
+from omnigent.runner.launch_failure import CODEX_USAGE_LIMIT_TITLE, is_rate_limit_error
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
 from omnigent.spec.repo_scope import repo_scope_dirs
 from omnigent.spec.types import RetryPolicy
@@ -574,7 +574,6 @@ def _unwrap_provider_error_json(text: str) -> str:
 
 _CODEX_USAGE_LIMIT_ERRORS = frozenset({"usageLimitExceeded", "usage_limit_exceeded"})
 _CODEX_RATE_LIMIT_ERRORS = frozenset({"rateLimitExceeded", "rate_limit_exceeded"})
-_CODEX_USAGE_LIMIT_TITLE = "Codex usage limit reached"
 _RATE_LIMIT_ERROR_CODE = "rate_limit_exceeded"
 _FAILED_TURN_COMPLETION_TIMEOUT_S = 5.0
 
@@ -4789,7 +4788,7 @@ class _CodexAppServerSession:
                         yield ExecutorError(
                             message=detail,
                             code="budget_exhausted",
-                            title=_CODEX_USAGE_LIMIT_TITLE,
+                            title=CODEX_USAGE_LIMIT_TITLE,
                         )
                         return
                     if rate_limited:

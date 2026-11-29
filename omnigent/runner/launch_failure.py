@@ -28,6 +28,7 @@ from omnigent.llms.errors import (
 )
 
 __all__ = [
+    "CODEX_USAGE_LIMIT_TITLE",
     "TERMINAL_CLOSED_OUTSIDE_OMNIGENT",
     "FailureDiagnosis",
     "classify_native_turn_error",
@@ -40,6 +41,7 @@ __all__ = [
     "diagnose_content_policy_refusal",
     "diagnose_model_unavailable",
     "is_codex_provider_auth_failure",
+    "is_codex_usage_limit_error",
     "is_rate_limit_error",
 ]
 
@@ -408,6 +410,18 @@ def is_rate_limit_error(message: str) -> bool:
     if status in _AUTH_REJECTION_STATUSES:
         return False
     return status == "429" or _RATE_LIMIT_ERROR.search(message) is not None
+
+
+CODEX_USAGE_LIMIT_TITLE = "Codex usage limit reached"
+_CODEX_USAGE_LIMIT_ERROR = re.compile(
+    r"\bcodexErrorInfo=(?:usageLimitExceeded|usage_limit_exceeded)\b|\bhit your usage limit\b"
+)
+
+
+def is_codex_usage_limit_error(message: str) -> bool:
+    """Whether turn error text reports an exhausted Codex plan usage limit, which a
+    retry cannot clear, rather than a transient rate limit."""
+    return _CODEX_USAGE_LIMIT_ERROR.search(message) is not None
 
 
 def classify_native_turn_error(code: str, message: str) -> str:

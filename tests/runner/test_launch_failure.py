@@ -17,6 +17,7 @@ from omnigent.runner.launch_failure import (
     diagnose_codex_provider_auth_failure,
     diagnose_content_policy_refusal,
     diagnose_model_unavailable,
+    is_codex_usage_limit_error,
     is_rate_limit_error,
     turn_error_display_message,
 )
@@ -368,6 +369,20 @@ def test_is_rate_limit_error_recognizes_rate_limit_text(message: str) -> None:
 )
 def test_is_rate_limit_error_ignores_other_failures(message: str) -> None:
     assert not is_rate_limit_error(message)
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("You\u2019ve hit your usage limit. Try again later.", True),
+        ("usage exhausted; codexErrorInfo=usageLimitExceeded; stderr: x", True),
+        ("exceeded retry limit, last status: 429 Too Many Requests", False),
+        ("Rate limit reached for requests", False),
+    ],
+    ids=["plan-text", "codex-error-info", "transient-429", "rate-limit-phrase"],
+)
+def test_is_codex_usage_limit_error(message: str, expected: bool) -> None:
+    assert is_codex_usage_limit_error(message) is expected
 
 
 _CONTENT_LENGTH_REJECTION = (

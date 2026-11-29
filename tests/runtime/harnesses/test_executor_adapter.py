@@ -1200,6 +1200,22 @@ def test_codex_transient_429_classifies_as_rate_limit_exceeded() -> None:
     assert "429" in detail.message
 
 
+def test_codex_usage_limit_text_classifies_as_budget_exhausted() -> None:
+    """A usage limit relayed as text is not a retryable throttle, even with a 429 status."""
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    adapter = ExecutorAdapter(executor_factory=lambda: _StubExecutor())
+    detail = adapter._build_error_detail(
+        RuntimeError(
+            "inner executor error: You\u2019ve hit your usage limit. Try again later. "
+            "(last status: 429 Too Many Requests)"
+        )
+    )
+
+    assert detail.code == "budget_exhausted"
+    assert detail.title == "Codex usage limit reached"
+
+
 def test_rate_limit_text_keeps_undelivered_evidence() -> None:
     """An uncoded executor error naming a 429 keeps its delivery evidence with the code."""
     from omnigent.runtime.harnesses._executor_adapter import (
