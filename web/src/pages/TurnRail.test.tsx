@@ -144,12 +144,17 @@ describe("TurnRail", () => {
     expect(activeTicks()).toEqual([screen.getByLabelText("Jump to: prompt number 1")]);
     renderWork.mockClear();
 
+    const loadOlder = vi.spyOn(useChatStore.getState(), "loadMoreHistory").mockResolvedValue();
     view.rerender(<TurnRail {...props} activeTurnId="turn_1" hasMoreHistory />);
-    expect(renderWork).toHaveBeenCalled();
+    const rail = view.container.querySelector<HTMLElement>(".turn-rail-fade")!;
+    fireEvent.wheel(rail, { deltaY: -120 });
+    expect(loadOlder).toHaveBeenCalledTimes(1);
+    loadOlder.mockClear();
     renderWork.mockClear();
 
     view.rerender(<TurnRail {...props} activeTurnId="turn_1" hasMoreHistory loadingMoreHistory />);
-    expect(renderWork).toHaveBeenCalled();
+    fireEvent.wheel(rail, { deltaY: -120 });
+    expect(loadOlder).not.toHaveBeenCalled();
     renderWork.mockClear();
 
     fireEvent.focus(screen.getByLabelText("Jump to: prompt number 2"));
@@ -168,7 +173,14 @@ describe("TurnRail", () => {
     ];
     const renderWork = vi.spyOn(changed, "map");
 
-    view.rerender(<TurnRail turns={changed} hasMoreHistory={false} loadingMoreHistory={false} />);
+    view.rerender(
+      <TurnRail
+        turns={changed}
+        hasMoreHistory={false}
+        loadingMoreHistory={false}
+        activeTurnId={null}
+      />,
+    );
 
     expect(renderWork).toHaveBeenCalled();
     expect(screen.getByText("streamed reply")).toBeInTheDocument();
