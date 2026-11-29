@@ -263,6 +263,35 @@ describe("pending-review changes through the session's host", () => {
     expect(pendingHoldsOf(heldOwner(outcome), PR)).toEqual([]);
   });
 
+  it("holds every draft change in the review while one of them isn't confirmed", async () => {
+    const route = await decide(EDITOR);
+    host.read.mockResolvedValue(pendingAnswer());
+    host.write.mockRejectedValueOnce(lost());
+    const first = await send(route, add(REVIEW_ID, "Why strip?"));
+    expect(first.kind).toBe("held");
+
+    // Another place in the same review waits for it, as a new review would.
+    const elsewhere = { ...add(REVIEW_ID, "And here?"), place: { ...LINES, line: 9 } };
+    expect(await send(route, elsewhere)).toMatchObject({
+      kind: "refused",
+      code: "drafts_unresolved",
+    });
+    expect(await send(route, add(null, "Start over"))).toMatchObject({
+      kind: "refused",
+      code: "drafts_unresolved",
+    });
+    expect(host.write).toHaveBeenCalledTimes(1);
+
+    // Once a check settles it, the next change goes.
+    const [held] = pendingHoldsOf(heldOwner(first), PR);
+    host.read.mockResolvedValueOnce(
+      pendingAnswer({ threads: [lineThread("PRRC_new", "Why strip?")] }),
+    );
+    expect(await checkPendingHold(held!.id)).toEqual({ kind: "landed", commentId: "PRRC_new" });
+    host.write.mockResolvedValueOnce(addedThread("And here?"));
+    expect((await send(route, elsewhere)).kind).toBe("done");
+  });
+
   it("keeps a lost add held while the pending review doesn't show it", async () => {
     const route = await decide(EDITOR);
     host.read.mockResolvedValue(pendingAnswer());

@@ -46,10 +46,14 @@ import { resetCommentChangeRetirementForTests } from "@/pullRequestComments/comm
 import { resetCommentEditsForTests } from "@/pullRequestComments/commentEditStore";
 import { usePullRequestCommentEditing } from "@/pullRequestComments/usePullRequestCommentEditing";
 
+import { hostPendingRoute } from "./hostPendingRoute";
 import { resetHostReviewsForTests } from "./hostReviews";
 import {
+  PENDING_DRAFTS_UNRESOLVED,
   PENDING_REVIEW_END_UNRESOLVED,
+  checkPendingHold,
   resetPendingReviewChangesForTests,
+  sendPendingReviewChange,
 } from "./pendingReviewChanges";
 import { resetPendingSummariesForTests } from "./pendingReviewSummary";
 import { invalidatePendingReview } from "./usePendingReview";
@@ -383,6 +387,24 @@ describe("finishing a pending review through the session's host", () => {
   ];
   const methodsSent = () => host.write.mock.calls.map(([, rpc]) => rpc.method);
 
+  /** A comment box's add at another line of the review, as the composer sends it. */
+  const addElsewhere = () =>
+    sendPendingReviewChange(PR, hostPendingRoute(SESSION, PR)!, {
+      kind: "draft_add",
+      body: "And here?",
+      place: {
+        kind: "lines",
+        path: "src/parser.py",
+        side: "RIGHT",
+        line: 9,
+        startLine: null,
+        headSha: HEAD,
+        baseSha: HEAD,
+      },
+      pendingReviewId: REVIEW_ID,
+      expectedHead: HEAD,
+    });
+
   it("doesn't submit while a draft's delete is out, nor after GitHub didn't confirm it", async () => {
     let failDelete: (error: unknown) => void = () => {};
     host.write.mockImplementation((_session: string, rpc: { method: string }) =>
@@ -400,10 +422,14 @@ describe("finishing a pending review through the session's host", () => {
       expect(view.result.current.review.finish?.unresolved).toEqual({ kind: "drafts" }),
     );
     act(() => view.result.current.review.submit());
+    // Nor does a comment box add to the review while the delete is out.
+    expect(await addElsewhere()).toMatchObject({ kind: "refused", code: "drafts_unresolved" });
     act(() => failDelete(new PullRequestMaybeSentError("lost")));
     await waitFor(() => expect(view.result.current.draft.entry.unknown).not.toBeNull());
     expect(view.result.current.review.finish?.unresolved).toEqual({ kind: "drafts" });
     act(() => view.result.current.review.submit());
+    // Nor once GitHub didn't confirm it.
+    expect(await addElsewhere()).toMatchObject({ kind: "refused", code: "drafts_unresolved" });
     expect(methodsSent()).toEqual(["deletePendingReviewComment"]);
   });
 
@@ -417,6 +443,40 @@ describe("finishing a pending review through the session's host", () => {
     act(() => view.result.current.draft.confirmDelete());
     expect(methodsSent()).toEqual(["submitPendingReview"]);
     expect(view.result.current.draft.entry.message).toBe(PENDING_REVIEW_END_UNRESOLVED);
+  });
+
+  it("sends no draft's delete while another draft's add isn't confirmed", async () => {
+    const view = await renderPendingMenu(DRAFT_CHANGES);
+    host.write.mockRejectedValueOnce(new PullRequestMaybeSentError("lost"));
+    const added = await addElsewhere();
+    expect(added.kind).toBe("held");
+
+    act(() => view.result.current.draft.setDeleteAsked(true));
+    act(() => view.result.current.draft.confirmDelete());
+    expect(methodsSent()).toEqual(["addPendingReviewComment"]);
+    expect(view.result.current.draft.entry.message).toBe(PENDING_DRAFTS_UNRESOLVED);
+
+    // Once a check finds the add landed, the delete goes.
+    host.read.mockImplementation(async (_session: string, method: string) =>
+      method === "getPendingReview"
+        ? pendingAnswer({
+            threads: [
+              draftThread("PRRT_1", [{ id: "PRRC_1", body: "Why strip?" }]),
+              draftThread("PRRT_2", [{ id: "PRRC_2", body: "And here?" }], {
+                path: "src/parser.py",
+                line: 9,
+              }),
+            ],
+          })
+        : reviewers("COMMENTED"),
+    );
+    if (added.kind !== "held") return;
+    expect(await checkPendingHold(added.hold.id)).toEqual({ kind: "landed", commentId: "PRRC_2" });
+    act(() => view.result.current.draft.setDeleteAsked(true));
+    act(() => view.result.current.draft.confirmDelete());
+    await waitFor(() =>
+      expect(methodsSent()).toEqual(["addPendingReviewComment", "deletePendingReviewComment"]),
+    );
   });
 
   it("tells an editor the submit is the owner's and sends nothing", async () => {
