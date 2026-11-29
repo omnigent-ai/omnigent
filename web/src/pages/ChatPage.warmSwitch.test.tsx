@@ -29,6 +29,7 @@ import { AppShell } from "@/shell/AppShell";
 import { useCommandContext } from "@/shell/commandContext";
 import { SubagentPanelOpenerContext } from "@/shell/subagentPanelOpener";
 import { writeWorkspacePanelDefault } from "@/lib/workspacePanelPreferences";
+import { readFileViewPreferences, writeFileViewPreferences } from "@/lib/fileViewPreferences";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { Sidebar } from "@/shell/Sidebar";
 import { conversation } from "@/test/sidebarMockHelpers";
@@ -318,6 +319,9 @@ function headerSnapshot() {
         ?.querySelector("[data-header-menu-target]")
         ?.getAttribute("data-header-menu-target") ?? null,
     transcript: transcriptNode()?.textContent ?? "",
+    railText: rail?.textContent ?? "",
+    railSelectedFile:
+      rail?.querySelector('[aria-current="true"][title]')?.getAttribute("title") ?? null,
     railState: rail?.getAttribute("data-state") ?? null,
     railWidth: rail?.style.getPropertyValue("--omnigent-reserved-width") ?? null,
     railResizeDisabled:
@@ -697,6 +701,185 @@ describe("ChatPage warm switch", () => {
     );
     expect(pending.length).toBeGreaterThan(0);
     expect(pending.every((frame) => frame.railState === "closed")).toBe(true);
+  });
+
+  it.each([undefined, "?file=linked.txt"])(
+    "restores incoming workspace contents before the router catches up (link: %s)",
+    async (search) => {
+      writeSessionWorkspaceState("conv_a", {
+        open: true,
+        rightRailTab: "files",
+        openFiles: ["alpha.txt"],
+        selectedFilePath: "alpha.txt",
+      });
+      writeSessionWorkspaceState("conv_b", {
+        open: true,
+        rightRailTab: "changes",
+        openFiles: ["beta.txt"],
+        selectedFilePath: "beta.txt",
+      });
+      const frames: ReturnType<typeof headerSnapshot>[] = [];
+      renderHeaderPage(false, frames, true, undefined, undefined, search);
+      await screen.findByText("alpha transcript");
+      await waitFor(() => expect(headerSnapshot().railSelectedFile).toBe("alpha.txt"));
+      frames.length = 0;
+      fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+      const pending = frames.filter(
+        (frame) => frame.urlConvId === "conv_a" && frame.activeConversationId === "conv_b",
+      );
+      expect(pending.length).toBeGreaterThan(0);
+      for (const frame of pending) {
+        expect(frame.transcript).toContain("beta transcript");
+        expect(frame.railSelectedFile).toBe(search ? "linked.txt" : "beta.txt");
+        expect(frame.railText).not.toContain("alpha.txt");
+      }
+    },
+  );
+
+  it("renders the incoming session's cached file tree in the pending commit", async () => {
+    for (const id of ["conv_a", "conv_b"]) {
+      writeSessionWorkspaceState(id, { open: true, rightRailTab: "files" });
+    }
+    const frames: ReturnType<typeof headerSnapshot>[] = [];
+    renderHeaderPage(false, frames, true, undefined, (client) => {
+      for (const [id, name] of [
+        ["conv_a", "alpha-tree.txt"],
+        ["conv_b", "beta-tree.txt"],
+      ]) {
+        client.setQueryData(["workspace-environment", id], {
+          available: true,
+          root: "/workspace",
+          home: null,
+        });
+        client.setQueryData(["workspace-all-files", id, ""], {
+          available: true,
+          data: [{ name, path: name, type: "file", bytes: 1, modified_at: null }],
+        });
+      }
+    });
+    await screen.findByText("alpha-tree.txt");
+    frames.length = 0;
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    const pending = frames.filter(
+      (frame) => frame.urlConvId === "conv_a" && frame.activeConversationId === "conv_b",
+    );
+    expect(pending.length).toBeGreaterThan(0);
+    for (const frame of pending) {
+      expect(frame.railText).toContain("beta-tree.txt");
+      expect(frame.railText).not.toContain("alpha-tree.txt");
+    }
+  });
+
+  it("renders the incoming session's cached preview even for the same filename", async () => {
+    writeFileViewPreferences({ ...readFileViewPreferences(), previewableViewMode: "preview" });
+    for (const id of ["conv_a", "conv_b"]) {
+      writeSessionWorkspaceState(id, {
+        open: true,
+        rightRailTab: "files",
+        openFiles: ["shared.md"],
+        selectedFilePath: "shared.md",
+      });
+    }
+    const frames: ReturnType<typeof headerSnapshot>[] = [];
+    renderHeaderPage(false, frames, true, undefined, (client) => {
+      for (const [id, text] of [
+        ["conv_a", "alpha document"],
+        ["conv_b", "beta document"],
+      ]) {
+        client.setQueryData(["file-content", id, "shared.md"], {
+          object: "session.environment.filesystem.file_content",
+          path: "shared.md",
+          content_type: "text/markdown",
+          encoding: "utf-8",
+          content: text,
+          bytes: text.length,
+        });
+      }
+    });
+    await screen.findByText("alpha document");
+    frames.length = 0;
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    const pending = frames.filter(
+      (frame) => frame.urlConvId === "conv_a" && frame.activeConversationId === "conv_b",
+    );
+    expect(pending.length).toBeGreaterThan(0);
+    for (const frame of pending) {
+      expect(frame.railText).toContain("beta document");
+      expect(frame.railText).not.toContain("alpha document");
+    }
+  });
+
+  it("persists a pending file selection to the incoming session", async () => {
+    writeSessionWorkspaceState("conv_a", {
+      open: true,
+      rightRailTab: "files",
+      openFiles: ["alpha.txt"],
+      selectedFilePath: "alpha.txt",
+    });
+    writeSessionWorkspaceState("conv_b", {
+      open: true,
+      rightRailTab: "files",
+      openFiles: ["beta.txt", "next.txt"],
+      selectedFilePath: "beta.txt",
+    });
+    const frames: ReturnType<typeof headerSnapshot>[] = [];
+    renderHeaderPage(false, frames);
+    await screen.findByText("alpha transcript");
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    const rail = screen.getByRole("complementary", { name: "Workspace" });
+    const next = rail.querySelector<HTMLElement>('[title="next.txt"]');
+    expect(next).not.toBeNull();
+    fireEvent.click(next!);
+    expect(headerSnapshot().railSelectedFile).toBe("next.txt");
+    expect(readSessionWorkspaceState("conv_a").selectedFilePath).toBe("alpha.txt");
+    await waitFor(() =>
+      expect(readSessionWorkspaceState("conv_b").selectedFilePath).toBe("next.txt"),
+    );
+    expect(window.location.pathname).toBe("/c/conv_b");
+    fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+    await waitFor(() => expect(headerSnapshot().railSelectedFile).toBe("next.txt"));
+    await waitFor(() => expect(headerSnapshot().search).toContain("file=next.txt"));
+    expect(readSessionWorkspaceState("conv_a").selectedFilePath).toBe("alpha.txt");
+  });
+
+  it.each([false, true])(
+    "keeps a pending selection when the rail is reopened: %s",
+    async (reopen) => {
+      writeSessionWorkspaceState("conv_a", { open: true });
+      writeSessionWorkspaceState("conv_b", {
+        open: true,
+        rightRailTab: "files",
+        openFiles: ["beta.txt", "next.txt"],
+        selectedFilePath: "beta.txt",
+      });
+      const frames: ReturnType<typeof headerSnapshot>[] = [];
+      renderHeaderPage(false, frames);
+      await screen.findByText("alpha transcript");
+      fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+      fireEvent.click(
+        screen
+          .getByRole("complementary", { name: "Workspace" })
+          .querySelector<HTMLElement>('[title="next.txt"]')!,
+      );
+      fireEvent.click(screen.getByRole("button", { name: /collapse right panel/i }));
+      if (reopen) fireEvent.click(screen.getByRole("button", { name: /expand right panel/i }));
+      fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+      await waitFor(() => expect(headerSnapshot().railState).toBe(reopen ? "open" : "closed"));
+      await waitFor(() =>
+        expect(headerSnapshot().search?.includes("file=next.txt") ?? false).toBe(reopen),
+      );
+      expect(readSessionWorkspaceState("conv_b").selectedFilePath).toBe("next.txt");
+    },
+  );
+
+  it("does not apply the outgoing agents link to an incoming collapsed rail", async () => {
+    writeSessionWorkspaceState("conv_a", { open: false });
+    writeSessionWorkspaceState("conv_b", { open: false });
+    const frames: ReturnType<typeof headerSnapshot>[] = [];
+    renderHeaderPage(false, frames, true, "?panel=agents");
+    await screen.findByText("alpha transcript");
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    expect(headerSnapshot().railState).toBe("closed");
   });
 
   it.each(["?file=target.txt&line=3&comment=abc&keep=yes", "?panel=agents&keep=yes"])(

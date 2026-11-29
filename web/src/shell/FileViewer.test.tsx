@@ -272,6 +272,8 @@ function LocationDisplay() {
 }
 
 interface RenderProps {
+  conversationId?: string;
+  urlSearchParams?: URLSearchParams;
   registerLeaveGuard?: ComponentProps<typeof FileViewer>["registerLeaveGuard"];
   syncUrl?: boolean;
   frameless?: boolean;
@@ -317,6 +319,8 @@ interface RenderProps {
  * the current params after state changes.
  */
 function viewerTree({
+  conversationId = "conv_1",
+  urlSearchParams,
   syncUrl,
   frameless,
   besideSidebar,
@@ -350,6 +354,7 @@ function viewerTree({
         <LocationDisplay />
         <FileViewer
           syncUrl={syncUrl}
+          urlSearchParams={urlSearchParams}
           frameless={frameless}
           besideSidebar={besideSidebar}
           toolbarLeading={toolbarLeading}
@@ -359,7 +364,7 @@ function viewerTree({
           open={open}
           mediaActive={mediaActive}
           viewport={viewport}
-          conversationId="conv_1"
+          conversationId={conversationId}
           path={path}
           onClose={onClose}
           onCloseTab={onCloseTab ?? (escapeCloses ? onClose : undefined)}
@@ -1304,6 +1309,49 @@ describe("FileViewer URL sync — diff param", () => {
 });
 
 describe("FileViewer URL sync — comment param", () => {
+  it("applies a new session's comment link without retaining the outgoing selection", () => {
+    useCommentsMock.mockImplementation((id) =>
+      makeCommentsQuery([makeComment(id === "conv_1" ? "c1" : "c2")]),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = renderViewer({
+      open: true,
+      queryClient: qc,
+      urlSearchParams: new URLSearchParams("comment=c1"),
+    });
+    expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-active-comment-id", "c1");
+    view.rerender(
+      viewerTree({
+        open: true,
+        conversationId: "conv_2",
+        queryClient: qc,
+        urlSearchParams: new URLSearchParams("comment=c2"),
+      }),
+    );
+    expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-active-comment-id", "c2");
+    expect(screen.queryByRole("button", { name: "comment c1" })).not.toBeInTheDocument();
+  });
+
+  it("applies the incoming session's diff link in a retained viewer", async () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = renderViewer({
+      open: true,
+      queryClient: qc,
+      urlSearchParams: new URLSearchParams(),
+    });
+    expect(screen.queryByTestId("diff-viewer")).not.toBeInTheDocument();
+    view.rerender(
+      viewerTree({
+        open: true,
+        conversationId: "conv_2",
+        queryClient: qc,
+        urlSearchParams: new URLSearchParams("diff=1"),
+      }),
+    );
+    expect(await screen.findByTestId("diff-viewer")).toBeInTheDocument();
+  });
+
   it("opens the comments panel when ?comment= matches a loaded comment", () => {
     const comment = makeComment("c1");
     useCommentsMock.mockReturnValue(makeCommentsQuery([comment]));

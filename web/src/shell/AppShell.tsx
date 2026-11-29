@@ -28,6 +28,7 @@ import {
   useState,
 } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { createSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { ShellCommandContext, ShellCommandDraftContext } from "./ShellCommandContext";
 import { useSplitOnScreen } from "./chatPaneToolbarHost";
@@ -609,12 +610,16 @@ function AppShellImpl() {
 
   // Read early: the conversationId scopes the per-session workspace state
   // (rail open/width/tab/open files) used throughout this component.
-  const { conversationId, extensionId, gridId } = useParams<{
+  const {
+    conversationId: routeConversationId,
+    extensionId,
+    gridId,
+  } = useParams<{
     conversationId: string;
     extensionId: string;
     gridId: string;
   }>();
-  const headerConversationId = useWarmSwitchConversationId(conversationId);
+  const headerConversationId = useWarmSwitchConversationId(routeConversationId);
   const location = useLocation();
   const navigateTo = useNavigate();
   const rebasePath = useRebasePath();
@@ -623,6 +628,14 @@ function AppShellImpl() {
     extensionId === undefined &&
     isCanvasPathname(location.pathname, rebasePath("/canvas")) &&
     isFeatureEnabled(serverInfo, "canvas");
+  const [rightPanelOpen, setRightPanelOpen] = useState(() =>
+    routeConversationId
+      ? (readSessionWorkspaceState(routeConversationId).open ??
+        (canvasMode ? false : readDefaultWorkspacePanelOpen()))
+      : false,
+  );
+  // A collapsed rail can keep its mounted contents until the route catches up.
+  const conversationId = rightPanelOpen ? headerConversationId : routeConversationId;
   const [canvasReservedWidth, setCanvasReservedWidth] = useState(0);
   // A client-only temp id (`temp:*`, shown while `createSession` is in flight)
   // has no server session behind it. Feed every server-scoped hook this instead
@@ -687,7 +700,81 @@ function AppShellImpl() {
     (rightRailTab === "files" || rightRailTab === "changes") && fileViewerCommentsOpen
       ? 720
       : undefined;
-  const [searchParams, setSearchParams] = useSearchParams();
+  const [routeSearchParams, setRouteSearchParams] = useSearchParams();
+  const pendingSearchRef = useRef<{
+    conversationId: string;
+    sourceSearch: string;
+    params: URLSearchParams;
+    submitted: boolean;
+  } | null>(null);
+  const pendingWorkspace = headerConversationId !== routeConversationId;
+  const pendingSearch = pendingSearchRef.current;
+  const routeSearch = routeSearchParams.toString();
+  const browserSearch = window.location.search;
+  const incomingSearch = useMemo(() => new URLSearchParams(browserSearch), [browserSearch]);
+  const queuedSearch =
+    pendingSearch &&
+    pendingSearch.conversationId === conversationId &&
+    (pendingWorkspace
+      ? pendingSearch.sourceSearch === incomingSearch.toString()
+      : pendingSearch.sourceSearch === routeSearch ||
+        (pendingSearch.submitted && pendingSearch.params.toString() === routeSearch))
+      ? pendingSearch.params
+      : null;
+  const searchParams =
+    queuedSearch ??
+    (pendingWorkspace && conversationId === headerConversationId
+      ? incomingSearch
+      : routeSearchParams);
+  const setSearchParams: typeof setRouteSearchParams = useCallback(
+    (next, options) => {
+      const queued = pendingSearchRef.current;
+      const browser = new URLSearchParams(window.location.search);
+      const sourceSearch = browser.toString();
+      const current =
+        queued &&
+        queued.conversationId === headerConversationId &&
+        (headerConversationId !== routeConversationId
+          ? queued.sourceSearch === sourceSearch
+          : queued.sourceSearch === routeSearch ||
+            (queued.submitted && queued.params.toString() === routeSearch))
+          ? queued
+          : null;
+      if (headerConversationId && (headerConversationId !== routeConversationId || current)) {
+        const previous = current?.params ?? browser;
+        pendingSearchRef.current = {
+          conversationId: headerConversationId,
+          sourceSearch: current?.sourceSearch ?? sourceSearch,
+          params: createSearchParams(typeof next === "function" ? next(previous) : next),
+          submitted: false,
+        };
+        if (headerConversationId !== routeConversationId) return;
+        pendingSearchRef.current.submitted = true;
+        setRouteSearchParams(pendingSearchRef.current.params, options);
+        return;
+      }
+      setRouteSearchParams(next, options);
+    },
+    [headerConversationId, routeConversationId, routeSearch, setRouteSearchParams],
+  );
+  useEffect(() => {
+    const pending = pendingSearchRef.current;
+    if (!pending) return;
+    if (pending.conversationId !== headerConversationId) {
+      pendingSearchRef.current = null;
+      return;
+    }
+    if (pendingWorkspace) {
+      if (pending.sourceSearch !== incomingSearch.toString()) pendingSearchRef.current = null;
+      return;
+    }
+    if (pending.params.toString() === routeSearch || pending.sourceSearch !== routeSearch) {
+      pendingSearchRef.current = null;
+    } else if (!pending.submitted) {
+      pending.submitted = true;
+      setRouteSearchParams(pending.params, { replace: true });
+    }
+  }, [headerConversationId, pendingWorkspace, incomingSearch, routeSearch, setRouteSearchParams]);
   const agentsPanelRequested = searchParams.get("panel") === "agents";
   const [sidebarOpen, setSidebarOpen] = useCanvasSidebar(canvasMode, initialSidebarOpen);
   // Extension pages own their top chrome. The shell header only carries the
@@ -909,16 +996,14 @@ function AppShellImpl() {
   // the sidebar collapse. With no conversation the rail can't render, so the
   // state stays false — leaving it true would let rail-gated side effects fire
   // on non-session routes like the home page.
-  const [rightPanelOpen, setRightPanelOpen] = useState(() =>
-    conversationId
-      ? (readSessionWorkspaceState(conversationId).open ??
-        (canvasMode ? false : readDefaultWorkspacePanelOpen()))
-      : false,
-  );
   const workspaceTabListRef = useRef<HTMLDivElement>(null);
   const focusWorkspaceTabsOnOpenRef = useRef(false);
   const rightPanelOpenRef = useRef(rightPanelOpen);
-  const pendingRailCollapseRef = useRef<{ conversationId: string; search: string } | null>(null);
+  const pendingRailCollapseRef = useRef<{
+    conversationId: string;
+    search: string;
+    previousParams?: URLSearchParams;
+  } | null>(null);
   const localFileUrlRef = useRef<URLSearchParams | null>(null);
   rightPanelOpenRef.current = rightPanelOpen;
   const [rightPanelVisibilityAnimating, setRightPanelVisibilityAnimating] = useState(false);
@@ -933,7 +1018,7 @@ function AppShellImpl() {
     restoredRail.canvasMode !== canvasMode
   ) {
     const params =
-      headerConversationId === conversationId
+      headerConversationId === routeConversationId
         ? searchParams
         : new URLSearchParams(window.location.search);
     setRestoredRail({ conversationId: headerConversationId, canvasMode });
@@ -1326,7 +1411,7 @@ function AppShellImpl() {
     if (rootSessionResolved) stickyRootRef.current = rootSessionId;
   }, [rootSessionId, rootSessionResolved]);
   const warmRailSessionId =
-    headerConversationId !== conversationId ? header.serverConversationId : undefined;
+    headerConversationId !== routeConversationId ? header.serverConversationId : undefined;
   const warmRailRoot = useRootSessionId(
     warmRailSessionId ?? null,
     warmRailSessionId ? header.activeSession?.parentSessionId : undefined,
@@ -1746,6 +1831,8 @@ function AppShellImpl() {
   }
   // Honor incoming links even when the current session is already open.
   useEffect(() => {
+    // The hidden outgoing rail must not apply its URL to the incoming frame.
+    if (pendingWorkspace && conversationId !== headerConversationId) return;
     // The tabs sidebar opens a linked file in its tab instead (see below).
     if (tabsModeRef.current) return;
     const sessionJustRestored = fullscreenRestoreRef.current !== restoredWorkspace;
@@ -1827,7 +1914,15 @@ function AppShellImpl() {
       applyIncomingLink();
     }
     // Sidebar and maximize state are captured only when the URL request changes.
-  }, [conversationId, urlFilePath, urlFileFullscreen, restoredWorkspace]); // eslint-disable-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    conversationId,
+    headerConversationId,
+    pendingWorkspace,
+    urlFilePath,
+    urlFileFullscreen,
+    restoredWorkspace,
+  ]);
 
   // Session metadata can arrive after the restore effect above. Once the
   // terminal-first label is known, apply URL state first, then the per-tab
@@ -1890,6 +1985,7 @@ function AppShellImpl() {
 
   // Selecting the current agent removes the panel query without changing sessions.
   useEffect(() => {
+    if (pendingWorkspace && conversationId !== headerConversationId) return;
     if (!conversationId || !agentsPanelRequested) {
       setSubagentsPanelOpen(false);
       return;
@@ -2070,9 +2166,12 @@ function AppShellImpl() {
   // It opens as it arrived: before the sidebar choice is known, the classic one can rewrite it.
   const arrivedFileLink = useArrivedFileLink();
   useEffect(() => {
+    if (pendingWorkspace && conversationId !== headerConversationId) return;
     const tabsSession = tabsSessionRef.current;
     if (tabsSession === null || !citationPath) return;
-    const link = arrivedFileLink.peek(citationPath) ?? searchParams;
+    const link = pendingWorkspace
+      ? searchParams
+      : (arrivedFileLink.peek(citationPath) ?? searchParams);
     const options = fileLinkOpenOptions(link);
     void routeToWorkspaceTabs((tabs) =>
       tabs.openWorkspaceFileLink(tabsSession, citationPath, options, "link"),
@@ -2099,15 +2198,15 @@ function AppShellImpl() {
       pendingRailCollapseRef.current = null;
       return;
     }
-    if (!conversationId || pending?.conversationId !== conversationId) return;
+    if (!routeConversationId || pending?.conversationId !== routeConversationId) return;
     pendingRailCollapseRef.current = null;
-    if (pending.search !== searchParams.toString()) return;
+    if (pending.search !== routeSearchParams.toString()) return;
     clearFileViewerUrl(true);
     setRightPanelOpenImmediately(false);
   }, [
-    conversationId,
+    routeConversationId,
     headerConversationId,
-    searchParams,
+    routeSearchParams,
     clearFileViewerUrl,
     setRightPanelOpenImmediately,
   ]);
@@ -2157,29 +2256,45 @@ function AppShellImpl() {
       // must not rewrite the remembered state.
       writeDefaultWorkspacePanelOpen(next);
     }
-    if (headerConversationId !== conversationId) {
+    if (headerConversationId !== routeConversationId) {
       const params = new URLSearchParams(window.location.search);
-      pendingRailCollapseRef.current =
-        !next && headerConversationId && hasWorkspaceUrlSignal(params)
-          ? { conversationId: headerConversationId, search: params.toString() }
+      const queued =
+        pendingSearchRef.current?.conversationId === headerConversationId
+          ? pendingSearchRef.current
           : null;
-    } else {
       if (next) {
-        // Reopening lands back on the remembered file, so keep its URL shareable.
-        // URL-only diff/comment state intentionally stays cleared.
-        restoreSelectedFileUrl();
+        const previous = pendingRailCollapseRef.current;
+        if (
+          queued &&
+          previous &&
+          previous.conversationId === headerConversationId &&
+          previous.search === params.toString() &&
+          previous.previousParams
+        ) {
+          queued.params = previous.previousParams;
+        }
+        pendingRailCollapseRef.current = null;
       } else {
-        // Collapsing the rail hides the workspace, so strip the deep-
-        // link params that point into it; otherwise the URL advertises
-        // a workspace view a reload would re-open.
-        clearFileViewerUrl();
+        pendingRailCollapseRef.current =
+          headerConversationId && (hasWorkspaceUrlSignal(params) || queued)
+            ? {
+                conversationId: headerConversationId,
+                search: params.toString(),
+                previousParams: queued?.params,
+              }
+            : null;
+        if (queued) clearFileViewerUrl(true);
       }
+    } else if (next) {
+      restoreSelectedFileUrl();
+    } else {
+      clearFileViewerUrl();
     }
     setRightPanelOpenAnimated(next);
   }, [
     rightPanelOpen,
-    conversationId,
     headerConversationId,
+    routeConversationId,
     clearFileViewerUrl,
     restoreSelectedFileUrl,
     setRightPanelOpenAnimated,
@@ -3967,6 +4082,9 @@ function AppShellImpl() {
                 {conversationId && workspacePanelMounted && !tabsSidebar && (
                   <WorkspacePanel
                     conversationId={conversationId}
+                    syncFileViewerUrl={conversationId === headerConversationId}
+                    urlSearchParams={searchParams}
+                    setUrlSearchParams={setSearchParams}
                     pending={pendingConversation}
                     width={inlinePanelWidth}
                     inert={!workspacePanelVisible || inlinePanelWidth === 0}

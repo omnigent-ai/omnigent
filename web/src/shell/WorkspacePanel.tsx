@@ -14,6 +14,7 @@ import {
   XIcon,
 } from "lucide-react";
 import { toast } from "sonner";
+import type { SetURLSearchParams } from "react-router-dom";
 import {
   type ComponentType,
   type CSSProperties,
@@ -936,6 +937,9 @@ interface WorkspacePanelProps {
 
   /** Active session id — panels read the workspace against it. */
   conversationId: string;
+  syncFileViewerUrl?: boolean;
+  urlSearchParams?: URLSearchParams;
+  setUrlSearchParams?: SetURLSearchParams;
   /** Show inert panel chrome while the server session id is still pending. */
   pending?: boolean;
   /** Current rail width (px), driven by the resize handle. */
@@ -1140,6 +1144,9 @@ interface ReturnPoint {
  */
 function WorkspacePanelImpl({
   conversationId,
+  syncFileViewerUrl = true,
+  urlSearchParams,
+  setUrlSearchParams,
   contained = false,
   keyboardTarget = !contained,
   sessionHarness,
@@ -2529,7 +2536,8 @@ function WorkspacePanelImpl({
                   resetKey={JSON.stringify([conversationId, activeView.flat])}
                 >
                   <FilesPanel
-                    conversationId={contained ? conversationId : undefined}
+                    key={conversationId}
+                    conversationId={conversationId}
                     frameless
                     onFileSelect={openFileViewer}
                     flatView={activeView.flat}
@@ -2560,7 +2568,9 @@ function WorkspacePanelImpl({
             ) : frontFilePath !== null ? (
               <ResponsiveViewerSlot mobile={isMobile} mobileTarget={mobileFileTarget}>
                 <FileViewer
-                  syncUrl={!contained}
+                  syncUrl={!contained && syncFileViewerUrl}
+                  urlSearchParams={urlSearchParams}
+                  setUrlSearchParams={setUrlSearchParams}
                   agentId={agentId}
                   mobileOverlay={isMobile}
                   frameless

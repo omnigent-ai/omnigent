@@ -380,6 +380,8 @@ interface PendingLeave {
 
 interface FileViewerProps {
   syncUrl?: boolean;
+  urlSearchParams?: URLSearchParams;
+  setUrlSearchParams?: ReturnType<typeof useSearchParams>[1];
   /** A comment whose thread opens with the file, as a `?comment=` link asks for. */
   linkedCommentId?: string;
   agentId?: string | null;
@@ -486,6 +488,8 @@ function BesideSidebarContent({ beside, children }: { beside: boolean; children:
 
 function FileViewerBody({
   syncUrl = true,
+  urlSearchParams,
+  setUrlSearchParams,
   linkedCommentId,
   position,
   open,
@@ -519,18 +523,23 @@ function FileViewerBody({
   // shows when the session's agent will open the attached path.
   const sessionHarness = useChatStore((s) => s.sessionHarness);
   const attachToAgent = harnessSupportsFileMentions(sessionHarness, useFileMentionHarnesses());
-  const [searchParams, setSearchParams] = useSearchParams();
+  const [routeSearchParams, setRouteSearchParams] = useSearchParams();
+  const searchParams = urlSearchParams ?? routeSearchParams;
+  const setSearchParams = setUrlSearchParams ?? setRouteSearchParams;
   const rebasePath = useRebasePath();
   const isMobile = useIsMobileViewport();
   const { root: workspaceRoot } = useWorkspacePaths();
   const isActiveViewport = viewport === undefined || (viewport === "mobile") === isMobile;
-  // Capture URL params once on open — we don't want re-renders caused by our own
-  // param writes to re-run the initialization logic.
-  const initialDiffRef = useRef(syncUrl && searchParams.get("diff") === "1");
-  const linkedFileRef = useRef(initialDiffRef.current ? { conversationId, path } : null);
-  const initialCommentIdRef = useRef(
-    linkedCommentId ?? (syncUrl ? searchParams.get("comment") : null),
-  );
+  // URL requests are captured once per session, not on the viewer's own URL writes.
+  const readLink = () => ({
+    conversationId,
+    path,
+    diff: syncUrl && searchParams.get("diff") === "1",
+    comment: linkedCommentId ?? (syncUrl ? searchParams.get("comment") : null),
+  });
+  const [linkVisit, setLinkVisit] = useState(readLink);
+  const currentLink = linkVisit.conversationId === conversationId ? linkVisit : readLink();
+  if (currentLink !== linkVisit) setLinkVisit(currentLink);
   // Seeded from the parent's persisted state on remount (e.g. returning to a
   // tab); defaults closed on a fresh open. The linked-comment / fresh-open
   // effects below only force it open, never closed, so a restored-open value
@@ -648,6 +657,12 @@ function FileViewerBody({
   }, []);
   // TOC panel state (for markdown preview)
   const [tocOpen, setTocOpen] = useState(false);
+  useLayoutEffect(() => {
+    commentsInitializedRef.current = false;
+    linkedCommentAppliedRef.current = false;
+    pendingBodyRef.current = "";
+    isEditorDirtyRef.current = false;
+  }, [conversationId]);
   // Reset selection state whenever the file changes.
   useEffect(() => {
     setActiveSelection(null);
@@ -873,7 +888,7 @@ function FileViewerBody({
   // ensuring activeSelection uses remapped indices that match open comments.
   useEffect(() => {
     if (linkedCommentAppliedRef.current) return;
-    const commentId = initialCommentIdRef.current;
+    const commentId = currentLink.comment;
     if (!commentId || fileQuery.data === undefined) return;
     const comment = openComments.find((c) => c.id === commentId);
     if (!comment) return;
@@ -1058,7 +1073,7 @@ function FileViewerBody({
   // re-run the initializers.
   const persistedPrefsRef = useRef(readFileViewPreferences());
   const [diffActive, setDiffActive] = useState(
-    () => initialDiffRef.current || persistedPrefsRef.current.diffActive,
+    () => currentLink.diff || persistedPrefsRef.current.diffActive,
   );
   // A comment link shows the file its thread is on, this visit only; the saved preference stays.
   const [commentLinkFileView, setCommentLinkFileView] = useState(linkedCommentId !== undefined);
@@ -1068,8 +1083,9 @@ function FileViewerBody({
   // A saved preference also applies to unchanged files; only explicit links skip discovery.
   const linkedDiff =
     requestedDiff &&
-    linkedFileRef.current?.conversationId === conversationId &&
-    linkedFileRef.current?.path === path;
+    currentLink.diff &&
+    currentLink.conversationId === conversationId &&
+    currentLink.path === path;
   const lastCommitDiff = useFileDiff(conversationId, isVideo || comparisonListing ? null : path, {
     requested: linkedDiff,
   });
@@ -1111,15 +1127,31 @@ function FileViewerBody({
   // the deep-linked path (not a boolean) so a navigate-away-and-back doesn't
   // re-trigger the bias on the wrong file.
   const [deepLinkBiasPath, setDeepLinkBiasPath] = useState<string | null>(() =>
-    initialCommentIdRef.current ? path : null,
+    currentLink.comment ? path : null,
   );
   // A data table's pull toward Source (from a picked comment) belongs to one
   // visit: opening another file or conversation ends it, so coming back opens the
   // table again. Other files keep their deep-link bias as before.
   const [biasVisit, setBiasVisit] = useState({ conversationId, path });
+  if (biasVisit.conversationId !== conversationId) {
+    setActiveSelection(null);
+    setCommentsOpen(false);
+    setCommentLinkFileView(!!currentLink.comment);
+    setDeepLinkBiasPath(currentLink.comment ? path : null);
+    if (currentLink.diff) setDiffActive(true);
+    setTocOpen(false);
+    setSearchOpen(false);
+    setIsEditorDirty(false);
+    setSaveStatus("idle");
+  }
   if (biasVisit.conversationId !== conversationId || biasVisit.path !== path) {
     setBiasVisit({ conversationId, path });
-    if (deepLinkBiasPath !== null && isDataTablePath(deepLinkBiasPath)) setDeepLinkBiasPath(null);
+    if (
+      biasVisit.conversationId === conversationId &&
+      deepLinkBiasPath !== null &&
+      isDataTablePath(deepLinkBiasPath)
+    )
+      setDeepLinkBiasPath(null);
   }
 
   // Switch a markdown file to the rich-text editor — the surface where text-

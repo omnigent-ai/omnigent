@@ -20,6 +20,7 @@ import { FilesPanel } from "./FilesPanel";
 import type { ChangedSort } from "./FlatFileList";
 
 interface FilesPanelDrawerProps {
+  conversationId?: string;
   open: boolean;
   onClose: () => void;
   /**
@@ -49,6 +50,7 @@ interface FilesPanelDrawerProps {
 }
 
 export function FilesPanelDrawer({
+  conversationId,
   open,
   onClose,
   onFileSelect,
@@ -110,6 +112,8 @@ export function FilesPanelDrawer({
           folder tree initializes from the latest inline-panel state. */}
       {open && (
         <FilesPanel
+          key={conversationId}
+          conversationId={conversationId}
           onFileSelect={onFileSelect}
           flatView={flatView}
           showHidden={showHidden}

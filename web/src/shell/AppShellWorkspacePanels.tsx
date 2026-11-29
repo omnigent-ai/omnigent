@@ -120,6 +120,7 @@ export function AppShellWorkspacePanels({
       )}
       {conversationId && showFilesPanel && (
         <FilesPanelDrawer
+          conversationId={conversationId}
           open={filesPanelOpen}
           onClose={() => setFilesPanelOpen(false)}
           onFileSelect={openFileViewer}

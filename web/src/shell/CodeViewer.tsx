@@ -638,7 +638,11 @@ export function CodeViewer({
     [comments, addressedComments, activeCommentId],
   );
 
-  const [tokenLines, setTokenLines] = useState<ThemedToken[][] | null>(null);
+  const [highlightedLines, setHighlightedLines] = useState<{
+    content: string;
+    lang: string;
+    tokens: ThemedToken[][];
+  } | null>(null);
 
   // Find-in-file state — hooks must appear before early returns.
   const [searchQuery, setSearchQuery] = useState("");
@@ -679,6 +683,10 @@ export function CodeViewer({
   // must drop to read-only when this is set.
   const truncated = fileQuery.data?.truncated ?? false;
   const lang = detectLang(path);
+  const tokenLines =
+    highlightedLines?.content === content && highlightedLines.lang === lang
+      ? highlightedLines.tokens
+      : null;
   // Large Markdown edits in the virtualized code editor and shares its save/permission rules.
   const showMonaco = viewMode !== "preview" && (markdownSourceFallback || lang !== "markdown");
   // HTML, markdown, and notebook previews render through their own surfaces and
@@ -739,16 +747,16 @@ export function CodeViewer({
     if (isRenderedPreview) {
       // Drop stale tokens so a later switch to source view can't briefly render
       // the previous file's highlighted text.
-      setTokenLines(null);
+      setHighlightedLines(null);
       return;
     }
     let cancelled = false;
-    setTokenLines(null);
+    setHighlightedLines(null);
     if (!content) return;
     const cached = highlightCode(content, lang as BundledLanguage, (result) => {
-      if (!cancelled) setTokenLines(result.tokens);
+      if (!cancelled) setHighlightedLines({ content, lang, tokens: result.tokens });
     });
-    if (cached) setTokenLines(cached.tokens);
+    if (cached) setHighlightedLines({ content, lang, tokens: cached.tokens });
     return () => {
       cancelled = true;
     };
