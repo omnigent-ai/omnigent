@@ -8202,6 +8202,11 @@
             "title": "Gadget Copy",
             "type": "boolean"
           },
+          "gadget_shared_list": {
+            "default": false,
+            "title": "Gadget Shared List",
+            "type": "boolean"
+          },
           "gadget_shared_listing": {
             "default": true,
             "title": "Gadget Shared Listing",

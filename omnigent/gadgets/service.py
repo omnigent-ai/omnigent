@@ -698,7 +698,7 @@ class GadgetService:
         or a group's: ``{"items", "next_cursor"}``.
 
         Where the access rules can't list shares (:attr:`GadgetAccess.lists_shared`), these
-        are the gadgets the viewer has opened, newest first, with ``shared_via`` ``"opened"``;
+        are the gadgets the viewer has opened, newest first, with ``opened_at``;
         ones they can no longer read drop out, and the list forgets them.
         """
         if cursor is not None and not isinstance(cursor, str):
@@ -762,7 +762,7 @@ class GadgetService:
                 item for item in opened if item["gadget_id"] != gadget.id
             ]
             self._save_shelf("opened", "all", current, {"items": entries[:MAX_OPENED_GADGETS]})
-        except StoreError:
+        except (StoreError, OSError):
             _log.warning("could not record an opened gadget on the shelf", exc_info=True)
 
     def _opened_shared(self, limit: Any, cursor: Any) -> dict:
@@ -783,7 +783,7 @@ class GadgetService:
             # Revoked, deleted or now the viewer's own: forget them.
             try:
                 self._save_shelf("opened", "all", current, {"items": readable})
-            except StoreError:
+            except (StoreError, OSError):
                 _log.warning("could not prune the opened gadgets", exc_info=True)
         start = _position_cursor(cursor)
         page = readable[start : start + _page_limit(limit, MAX_SHARED_GADGETS)]
@@ -794,7 +794,9 @@ class GadgetService:
             "items": [
                 {
                     **self._app(found[item["gadget_id"]], permissions[item["gadget_id"]]),
-                    "shared_via": "opened",
+                    # The values clients already know: it reached the viewer through a share
+                    # of theirs; opened_at says it is from the opened list.
+                    "shared_via": "user",
                     "owner_email": names.get(
                         found[item["gadget_id"]].owner_id, found[item["gadget_id"]].owner_id
                     ),

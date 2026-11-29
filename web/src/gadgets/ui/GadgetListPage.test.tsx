@@ -108,7 +108,13 @@ describe("Gadget page", () => {
     vi.mocked(listSharedGadgets).mockResolvedValue([]);
     renderWithGadgets(<GadgetListPage />, {
       path: "/gadget",
-      info: { ...GADGETS_INFO, gadget_shared_listing: false },
+      // A deployment whose own access rules share gadgets, with no grants kept here.
+      info: {
+        ...GADGETS_INFO,
+        gadget_sharing: false,
+        gadget_shared_listing: false,
+        gadget_shared_list: true,
+      },
     });
 
     expect(
