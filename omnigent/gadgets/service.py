@@ -1204,7 +1204,7 @@ class GadgetService:
                 item for item in entries if item["template_id"] != template_id
             ]
             self._save_shelf("templates", "all", current, {"items": entries[:MAX_OPENED_GADGETS]})
-        except StoreError:
+        except (StoreError, OSError):
             _log.warning("could not record an opened template on the shelf", exc_info=True)
 
     def _template_item(self, template_id: str, settings: dict, revision: dict) -> dict:
@@ -1275,7 +1275,7 @@ class GadgetService:
         if len(kept) != len(entries):
             try:
                 self._save_shelf("templates", "all", current, {"items": kept})
-            except StoreError:
+            except (StoreError, OSError):
                 _log.warning("could not prune the opened templates", exc_info=True)
         start = _position_cursor(cursor)
         following = start + limit

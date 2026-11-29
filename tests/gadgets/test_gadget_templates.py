@@ -337,3 +337,27 @@ def test_starter_collections_from_an_earlier_client_are_refused_not_ignored(
                 "starter_collections": ["courses"],
             },
         )
+
+
+def test_a_shelf_that_cant_be_written_never_fails_a_template_read(
+    gadgets: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.gadgets import service as service_module
+    from tests.gadgets.test_gadget_opened import UnlistedAccess
+
+    access = UnlistedAccess(gadgets.store)
+    access.grants = gadgets.access.grants
+    gadgets.access = access
+    kept, revoked = publish_template(gadgets), publish_template(gadgets)
+    user = gadgets.service(2)
+    user.template(kept["template_id"])
+    user.template(revoked["template_id"])
+    gadgets.access.forget(revoked["id"])
+
+    def full_disk(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(service_module.GadgetService, "_save_shelf", full_disk)
+    # Recording fails quietly, and so does pruning, which still leaves the revoked one out.
+    assert user.template(kept["template_id"])["template_id"] == kept["template_id"]
+    assert [item["template_id"] for item in user.templates()["items"]] == [kept["template_id"]]
