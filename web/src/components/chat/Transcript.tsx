@@ -1202,8 +1202,7 @@ export function VirtualBubbleList({
       const pinBottom = () => {
         c.state.isAtBottom = true;
         c.state.escapedFromLock = false;
-        // A pin after rows shrink is our write, not the reader escaping upward.
-        c.state.scrollTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight - 1);
+        scrollEl.scrollTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight - 1);
         void c.scrollToBottom("instant");
       };
       pinBottom();
