@@ -169,7 +169,13 @@ export function PermissionsModal(props: PermissionsModalProps) {
   // A gadget is shared as a gadget (view, edit, manage) or as a template (template use only),
   // where the server supports templates; an older server refuses level 0.
   // Share modes are the new template protocol; an older server offers neither.
-  const templatesSupported = info !== "loading" && info.gadget_template_links === true;
+  // Read-only sharing takes only Can view grants, so a template (every grant template use)
+  // couldn't be shared there.
+  const readOnlySharingPolicy =
+    info !== "loading" &&
+    (info.sharing_mode === "read_only" || info.sharing_mode === "restricted_read_only");
+  const templatesSupported =
+    info !== "loading" && info.gadget_template_links === true && !readOnlySharingPolicy;
   const [shareMode, setShareMode] = useState(gadget?.share_mode ?? "gadget");
   useEffect(() => setShareMode(gadget?.share_mode ?? "gadget"), [gadget?.share_mode]);
   const templateMode = templatesSupported && shareMode === "template";

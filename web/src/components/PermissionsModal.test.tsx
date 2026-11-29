@@ -2168,6 +2168,20 @@ describe("PermissionsModal", () => {
       );
     });
 
+    it.each(["read_only", "restricted_read_only"] as const)(
+      "doesn't offer template mode where sharing is %s",
+      async (mode) => {
+        listGadgetMock.mockResolvedValue(grantList([]));
+        render(<PermissionsModal gadget={gadget} open onOpenChange={() => {}} />, {
+          wrapper: createInfoWrapper({ ...TEMPLATES, sharing_mode: mode }),
+        });
+        expect(
+          await screen.findByRole("heading", { name: "Share this gadget" }),
+        ).toBeInTheDocument();
+        expect(screen.queryByRole("combobox", { name: "Share as" })).toBeNull();
+      },
+    );
+
     it("in gadget mode offers view, edit and manage, not template use", async () => {
       listGadgetMock.mockResolvedValue(grantList([grantee("bob@example.com", 1, "Bob")]));
       render(
