@@ -104,6 +104,61 @@ function list(
   );
 }
 
+it.each([false, true])(
+  "keeps getItemKey stable for text-only updates (virtualization disabled: %s)",
+  (disableVirtualization) => {
+    const scrollEl = document.createElement("div");
+    const onGeometryChange = vi.fn();
+    const view = render(
+      list(false, scrollEl, onGeometryChange, disableVirtualization, [bubble, assistantBubble]),
+    );
+    const getItemKey = vi.mocked(useVirtualizer).mock.lastCall![0].getItemKey!;
+    const updated: Bubble = {
+      ...assistantBubble,
+      items: [{ kind: "text", itemId: "assistant-1", text: "hello back again", final: false }],
+    };
+
+    view.rerender(
+      list(false, scrollEl, onGeometryChange, disableVirtualization, [bubble, updated]),
+    );
+
+    expect(vi.mocked(useVirtualizer).mock.lastCall![0].getItemKey).toBe(getItemKey);
+    expect([getItemKey(0), getItemKey(1)]).toEqual(["user:user-1", "assistant:response-1"]);
+  },
+);
+
+it("invalidates getItemKey for prepends, appends, and middle reorders", () => {
+  const scrollEl = document.createElement("div");
+  const onGeometryChange = vi.fn();
+  const middle = { ...bubble, itemId: "middle" };
+  const end = { ...bubble, itemId: "end" };
+  const view = render(list(false, scrollEl, onGeometryChange, false, [bubble, assistantBubble]));
+  let getItemKey = vi.mocked(useVirtualizer).mock.lastCall![0].getItemKey!;
+
+  for (const [bubbles, keys] of [
+    [
+      [middle, bubble, assistantBubble],
+      ["user:middle", "user:user-1", "assistant:response-1"],
+    ],
+    [
+      [middle, bubble, assistantBubble, end],
+      ["user:middle", "user:user-1", "assistant:response-1", "user:end"],
+    ],
+    [
+      [middle, assistantBubble, bubble, end],
+      ["user:middle", "assistant:response-1", "user:user-1", "user:end"],
+    ],
+    [[middle], ["user:middle"]],
+    [[], []],
+  ] as const) {
+    view.rerender(list(false, scrollEl, onGeometryChange, false, [...bubbles]));
+    const next = vi.mocked(useVirtualizer).mock.lastCall![0].getItemKey!;
+    expect(next).not.toBe(getItemKey);
+    expect(bubbles.map((_, index) => next(index))).toEqual(keys);
+    getItemKey = next;
+  }
+});
+
 function messageList(bubbles: Bubble[], showsWorking: boolean, sessionIdle: boolean) {
   return (
     <Conversation>
@@ -418,7 +473,7 @@ it("keeps a renamed top bubble's row across a history prepend", () => {
     scrollHeight: { configurable: true, value: 1_000 },
   });
   scrollEl.getBoundingClientRect = () => ({ top: 0 }) as DOMRect;
-  const transcript = (bubbles: Bubble[]) => (
+  const transcript = (bubbles: Bubble[], conversationId = "conv-1") => (
     <Conversation>
       <ConversationContent>
         <VirtualBubbleList
@@ -427,7 +482,7 @@ it("keeps a renamed top bubble's row across a history prepend", () => {
           lastAssistantIndex={bubbles.length - 1}
           showsWorking={false}
           sessionIdle
-          conversationId="conv-1"
+          conversationId={conversationId}
           hasTasks={false}
           disableVirtualization={false}
           onGeometryChange={vi.fn()}
@@ -439,6 +494,7 @@ it("keeps a renamed top bubble's row across a history prepend", () => {
   const view = render(transcript([assistantBubble]));
   const row = view.container.querySelector<HTMLElement>('[data-index="0"]')!;
   expect(row).toHaveAttribute("data-bubble-key", "assistant:response-1");
+  const getItemKey = vi.mocked(useVirtualizer).mock.lastCall![0].getItemKey!;
 
   // The page lands an earlier item of the same response: same bubble, new key.
   const renamed: Bubble = {
@@ -451,6 +507,9 @@ it("keeps a renamed top bubble's row across a history prepend", () => {
   };
   view.rerender(transcript([renamed]));
 
+  const renamedGetItemKey = vi.mocked(useVirtualizer).mock.lastCall![0].getItemKey!;
+  expect(renamedGetItemKey).not.toBe(getItemKey);
+  expect(renamedGetItemKey(0)).toBe("assistant:response-1");
   expect(view.container.querySelector('[data-index="0"]')).toBe(row);
   expect(row).toHaveAttribute("data-bubble-key", "assistant:response-1");
 
@@ -461,4 +520,13 @@ it("keeps a renamed top bubble's row across a history prepend", () => {
     "data-bubble-key",
     "user:user-1",
   );
+  const prependedGetItemKey = vi.mocked(useVirtualizer).mock.lastCall![0].getItemKey!;
+  expect(prependedGetItemKey).not.toBe(renamedGetItemKey);
+  expect(prependedGetItemKey(1)).toBe("assistant:response-1");
+
+  // A switch clears aliases even if the new conversation has the same raw keys.
+  view.rerender(transcript([bubble, renamed], "conv-2"));
+  const switchedGetItemKey = vi.mocked(useVirtualizer).mock.lastCall![0].getItemKey!;
+  expect(switchedGetItemKey).not.toBe(prependedGetItemKey);
+  expect(switchedGetItemKey(1)).toBe("assistant:assistant-0");
 });
