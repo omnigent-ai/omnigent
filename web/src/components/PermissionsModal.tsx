@@ -349,7 +349,7 @@ export function PermissionsModal(props: PermissionsModalProps) {
         )
       ) {
         setNewUserId("");
-        setNewLevel("1");
+        setNewLevel(templateMode ? "0" : "1");
       }
     } catch (err) {
       setError((err as Error).message);

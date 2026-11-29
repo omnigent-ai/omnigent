@@ -2157,6 +2157,15 @@ describe("PermissionsModal", () => {
       await waitFor(() =>
         expect(grantShareMock).toHaveBeenCalledWith(gadgetTarget, "carol@example.com", 0, true),
       );
+      // A second grant in the same dialog is template use too.
+      grantShareMock.mockResolvedValue(grantee("dan@example.com", 0));
+      fireEvent.change(screen.getByPlaceholderText("alice@example.com"), {
+        target: { value: "dan@example.com" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: /grant/i }));
+      await waitFor(() =>
+        expect(grantShareMock).toHaveBeenCalledWith(gadgetTarget, "dan@example.com", 0, true),
+      );
     });
 
     it("in gadget mode offers view, edit and manage, not template use", async () => {

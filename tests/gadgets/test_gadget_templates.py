@@ -361,3 +361,29 @@ def test_a_shelf_that_cant_be_written_never_fails_a_template_read(
     # Recording fails quietly, and so does pruning, which still leaves the revoked one out.
     assert user.template(kept["template_id"])["template_id"] == kept["template_id"]
     assert [item["template_id"] for item in user.templates()["items"]] == [kept["template_id"]]
+
+
+def test_a_template_being_published_stays_on_the_recipients_list(
+    gadgets: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Listed while a publish has moved its pointer but not yet copied the revision out of
+    drafts/, a template is skipped for now, not forgotten."""
+    from omnigent.gadgets import service as service_module
+    from tests.gadgets.test_gadget_opened import UnlistedAccess
+
+    access = UnlistedAccess(gadgets.store)
+    access.grants = gadgets.access.grants
+    gadgets.access = access
+    app = publish_template(gadgets)
+    owner, user = gadgets.service(1), gadgets.service(2)
+    user.template(app["template_id"])
+    newer = revision(owner, app, html="<main>v2</main>")
+    real_promote = service_module.GadgetService._promote_draft
+    monkeypatch.setattr(service_module.GadgetService, "_promote_draft", lambda *args: None)
+    owner.publish(app["id"], {"revision_id": newer["id"], "if_version": app["version"]})
+
+    assert user.templates()["items"] == []
+    monkeypatch.setattr(service_module.GadgetService, "_promote_draft", real_promote)
+    # The next read of the gadget finishes the publish; the template is listed again.
+    owner.content(app["id"])
+    assert [item["template_id"] for item in user.templates()["items"]] == [app["template_id"]]

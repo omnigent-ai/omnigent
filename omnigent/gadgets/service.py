@@ -1180,7 +1180,9 @@ class GadgetService:
         try:
             stored = files.read_json(f"revisions/{_revision_id(revision_id)}.json")
         except NotFound:
-            raise CorruptData("Published revision is missing") from None
+            # Published but not yet copied out of drafts/ (the publish is finishing, or the
+            # next read of the gadget finishes it): retryable, not corrupt.
+            raise Conflict("This template is being published; try again", reason="busy") from None
         revision = _logical_revision(stored)
         if revision.get("id") != revision_id or hashlib.sha256(
             canonical_bytes(revision)
@@ -1253,7 +1255,7 @@ class GadgetService:
                     continue
                 try:
                     found = self._template(self.store.template_id(item.gadget.id))
-                except (NotFound, CorruptData):
+                except (NotFound, Conflict, CorruptData):
                     continue
                 items.append({**self._template_item(*found), "shared_via": item.shared_via})
             return {"items": items, "next_cursor": page.next_cursor}
@@ -1268,7 +1270,11 @@ class GadgetService:
         for entry in entries:
             try:
                 found = self._template(entry["template_id"])
-            except (NotFound, CorruptData):
+            except NotFound:
+                continue  # Gone, or no longer shared with the viewer: forgotten.
+            except (Conflict, CorruptData):
+                # Unavailable for now (being published, or unreadable): kept for later.
+                kept.append(entry)
                 continue
             kept.append(entry)
             items.append({**self._template_item(*found), "shared_via": "opened"})
