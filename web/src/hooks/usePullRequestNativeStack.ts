@@ -1,16 +1,18 @@
-// GitHub's own stack for a PR, read through the session's host where it serves the read; off
-// elsewhere, so the description's stack decides.
+// The stack a PR is in, from GitHub's own stacks and any sources a build registers, read through
+// the session's host where it serves a source's read; off elsewhere, so the description decides.
 
 import { queryOptions, skipToken, useQuery } from "@tanstack/react-query";
 import { useSyncExternalStore } from "react";
 
 import {
-  fetchNativeStackOnHost,
   NATIVE_STACK_HOST_METHOD,
   NATIVE_STACK_QUERY,
   nativeStackMembers,
   type NativeStackReadAnswer,
+  readPullRequestStack,
+  stackSources,
 } from "@/lib/pullRequestStacks/nativeStackHost";
+import type { StackSourceMethod } from "@/lib/pullRequestStacks/stackSource";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import type { StackMembersAnswer } from "@/lib/pullRequestStacks/stackMembers";
 import { stackPullRequestRef } from "@/lib/pullRequestStacks/stackModel";
@@ -29,8 +31,9 @@ export function pullRequestNativeStackQueryKey(
   sessionId: string,
   revision: string | null,
   user: string | null,
+  sourceIds: readonly string[] = [],
 ): unknown[] {
-  return [NATIVE_STACK_QUERY, prUrl, "host", sessionId, revision, user];
+  return [NATIVE_STACK_QUERY, prUrl, "host", sessionId, revision, user, ...sourceIds];
 }
 
 /** GitHub's stack and its members, as one read gave both. */
@@ -54,24 +57,29 @@ export type NativeStackState =
    */
   | ({ kind: "settled"; readAt: number; failed: boolean } & NativeStackData);
 
-/** The read of GitHub's own stack for `prUrl` at `revision` through `sessionId`'s host. */
+/** Which of the methods stack sources may name the session's route serves. */
+export type ServedStackMethods = Readonly<Record<StackSourceMethod, boolean>>;
+
+/** The read of `prUrl`'s stack at `revision` through `sessionId`'s host, from its served sources. */
 export function pullRequestNativeStackQueryOptions(
   sessionId: string,
   prUrl: string | null | undefined,
   revision: string | null,
-  served: boolean,
+  served: ServedStackMethods,
   user: string | null,
 ) {
   const self = prUrl ? stackPullRequestRef(prUrl) : null;
-  const readable = served && !!sessionId && !!prUrl && !!self;
+  const sources = stackSources().filter((source) => served[source.hostMethod] === true);
+  const readable = sources.length > 0 && !!sessionId && !!prUrl && !!self;
+  const sourceIds = sources.map((source) => source.id);
   return {
     readable,
     options: queryOptions({
-      queryKey: pullRequestNativeStackQueryKey(prUrl, sessionId, revision, user),
+      queryKey: pullRequestNativeStackQueryKey(prUrl, sessionId, revision, user, sourceIds),
       queryFn:
-        readable && prUrl && self
+        readable && self
           ? async ({ signal }): Promise<NativeStackData> => {
-              const read = await fetchNativeStackOnHost(sessionId, prUrl, signal);
+              const read = await readPullRequestStack(sources, sessionId, self, signal);
               return { read, members: read ? nativeStackMembers(read, self) : null };
             }
           : skipToken,
@@ -91,7 +99,10 @@ export function usePullRequestNativeStack(
   revision: string | null,
   enabled: boolean,
 ): NativeStackState {
-  const served = usePullRequestCapabilityServed(sessionId, NATIVE_STACK_HOST_METHOD);
+  // One entry per method a source may name, so adding a method needs its served check here.
+  const served: ServedStackMethods = {
+    getPullRequestNativeStack: usePullRequestCapabilityServed(sessionId, NATIVE_STACK_HOST_METHOD),
+  } satisfies Record<StackSourceMethod, boolean>;
   // Until the route is decided, whether GitHub stacks the PR is still to come, not "off".
   const routeLoading = usePullRequestPageRoute(sessionId) === "loading";
   const user = useSyncExternalStore(subscribeIdentity, getCurrentUserId);

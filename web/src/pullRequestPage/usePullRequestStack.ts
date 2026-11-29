@@ -70,6 +70,7 @@ import {
   type StackTreeRow,
   stackTreeRows,
 } from "@/lib/pullRequestStacks/stackNavigation";
+import { GITHUB_NATIVE_SOURCE_ID } from "@/lib/pullRequestStacks/stackSource";
 import { navigableStack, withoutGitHubAnswer } from "@/lib/pullRequestStacks/stackTrust";
 import type { StackReadAhead } from "@/lib/pullRequestStacks/stackWarmup";
 import type { PullRequestSubtab } from "@/shell/pullRequestPanelView";
@@ -264,7 +265,10 @@ export function pullRequestOwnStackView({
   if (!self) return null;
   const read = native ? readNativeStack(native.read?.answer, self) : null;
   if (native && (read?.kind === "stacked" || read?.kind === "stacked-partial")) {
-    return nativeStackView(read, self, pr.head_ref ?? null, native.members, selectInPlace);
+    const view = nativeStackView(read, self, pr.head_ref ?? null, native.members, selectInPlace);
+    // The source the page read names the stack, so only GitHub's own merges on GitHub.
+    const sourceId = native.read?.sourceId ?? GITHUB_NATIVE_SOURCE_ID;
+    return { ...view, parse: { ...view.parse, format: sourceId } };
   }
   const described = parseStack(stackFormats(), pr.body ?? null, self);
   if (!described) return null;
@@ -502,6 +506,14 @@ export function usePullRequestStackRead(
     if (waiting || !self || !url) return;
     const readScope = JSON.parse(scopeKey) as unknown[];
     if (nativeStacked) {
+      // Other members open with GitHub's own stacks only, which say where each one stands.
+      const fromGitHub =
+        (nativeReadAnswer?.sourceId ?? GITHUB_NATIVE_SOURCE_ID) === GITHUB_NATIVE_SOURCE_ID;
+      if (!fromGitHub) {
+        // Another source's stack leaves no record, and an older record of this PR stops counting.
+        if (nativeReadAt > 0) forgetStackMembership(queryClient, readScope, url, nativeReadAt);
+        return;
+      }
       const snapshot =
         nativeReadAnswer && nativeReadAt > 0
           ? nativeStackSnapshot(nativeReadAnswer, url, nativeReadAt)

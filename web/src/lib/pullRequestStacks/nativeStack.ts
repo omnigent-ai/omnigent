@@ -3,6 +3,7 @@
 // only what it said, never parents or counts it didn't read.
 
 import type { StackMember } from "./stackMembers";
+import { GITHUB_NATIVE_SOURCE_ID } from "./stackSource";
 import {
   type NativeStackParse,
   type StackNode,
@@ -238,7 +239,7 @@ export function readNativeStack(
     kind: "stacked",
     key,
     parse: {
-      format: "github-native",
+      format: GITHUB_NATIVE_SOURCE_ID,
       trust: "native",
       nodes: stackNodes,
       dependency: null,
@@ -321,7 +322,7 @@ export function partialNativeStack(
   }));
   return {
     parse: {
-      format: "github-native",
+      format: GITHUB_NATIVE_SOURCE_ID,
       trust: "native",
       nodes,
       dependency: null,
