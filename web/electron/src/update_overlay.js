@@ -117,10 +117,6 @@ function createUpdateOverlay({
 
   function position(parent, overlay, height) {
     if (!parent || parent.isDestroyed() || overlay.isDestroyed()) return;
-    // An empty card stores height 0. `??` does not replace 0, so the parent
-    // resize/move handler would otherwise call setBounds with height 0. On
-    // Wayland, Chromium CHECKs a zero-height xdg_toplevel geometry and the
-    // process dies with SIGTRAP. Keep the empty card a 1px click-through sliver.
     const safeHeight = Math.max(1, Math.round(Number(height) || 0));
     const content = parent.getContentBounds();
     overlay.setBounds({
@@ -204,7 +200,6 @@ function createUpdateOverlay({
 
     const reposition = () => {
       const reported = heights.get(overlay);
-      // `??` leaves a stored 0 in place. Pass the 1px sliver until a card exists.
       position(parent, overlay, reported > 0 ? reported : 1);
     };
     parent.on("resize", reposition);
