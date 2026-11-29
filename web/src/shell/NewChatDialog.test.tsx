@@ -6,6 +6,7 @@ import {
 } from "@/components/composer/engine/codeMirrorComposerLoader";
 import { composerTargetOf } from "@/components/composer/engine/composerInput";
 import { insertComposerText } from "@/lib/composerText";
+import { writeProjectLaunchDefaults } from "@/lib/projectLaunchPreferences";
 import { testAgent } from "@/test/agentFixtures";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
 import { fetchSandboxProfiles, SANDBOX_PROFILES_QUERY_KEY } from "@/lib/sandboxProfilesApi";
@@ -13702,6 +13703,96 @@ describe("managed sandbox gateway preview", () => {
     expect(
       screen.getByTestId(`new-chat-landing-agent-model-${CODEX_MODEL_OPTIONS_RESULT.data[0].id}`),
     ).toBeVisible();
+  });
+});
+
+describe("NewChatLandingScreen remembered SDK overrides", () => {
+  beforeEach(() => {
+    setupLandingMocks();
+    mockAgents([
+      testAgent("ag_polly", "polly", { display_name: "Polly", harness: "claude-sdk" }),
+      testAgent("ag_debby", "debby", { display_name: "Debby", harness: "claude-sdk" }),
+      testAgent("ag_native", "native-agent", { harness: "antigravity-native" }),
+    ]);
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_created" }),
+    } as Response);
+  });
+
+  afterEach(() => {
+    cleanup();
+    localStorage.clear();
+  });
+
+  it.each([
+    ["a native agent", "ag_native", "claude-sdk", "ag_native", undefined, false],
+    ["an SDK missing from the catalog", "ag_polly", "removed-sdk", "ag_polly", undefined, false],
+    ["an inherited catalog key", "ag_polly", "toString", "ag_polly", undefined, false],
+    ["a removed agent", "ag_removed", "codex", "ag_polly", undefined, false],
+    [
+      "a removed agent after reselecting the fallback",
+      "ag_removed",
+      "codex",
+      "ag_polly",
+      undefined,
+      true,
+    ],
+    ["Polly's valid SDK", "ag_polly", "codex", "ag_polly", "codex", false],
+  ])(
+    "validates the per-agent preference for %s",
+    async (_case, rememberedAgent, sdk, agent, expected, reselect) => {
+      const saved = JSON.stringify({ [rememberedAgent]: sdk });
+      localStorage.setItem(LAST_AGENT_KEY, rememberedAgent);
+      localStorage.setItem(LAST_HARNESS_KEY, saved);
+      renderLanding({ picker: { restrictToAgentNames: new Set(), defaultAgentName: "polly" } });
+      if (reselect) selectAgent(agent);
+
+      const { body } = await submitAndReadBody();
+      expect(body.agent_id).toBe(agent);
+      expect(body.harness_override).toBe(expected);
+      expect(localStorage.getItem(LAST_HARNESS_KEY)).toBe(saved);
+    },
+  );
+
+  it("does not carry the curated fallback's SDK to a returning agent", async () => {
+    const polly = testAgent("ag_polly", "polly", { display_name: "Polly", harness: "claude-sdk" });
+    const debby = testAgent("ag_debby", "debby", { display_name: "Debby", harness: "claude-sdk" });
+    localStorage.setItem(LAST_AGENT_KEY, debby.id);
+    localStorage.setItem(LAST_HARNESS_KEY, JSON.stringify({ [polly.id]: "codex" }));
+    const info = {
+      picker: { restrictToAgentNames: new Set(["polly", "debby"]), defaultAgentName: "polly" },
+    };
+    mockAgents([polly]);
+    const { rerenderWith } = renderLanding(info);
+    const chip = screen.getByTestId("new-chat-landing-agent-select");
+    expect(chip).toHaveTextContent("Polly");
+
+    mockAgents([polly, debby]);
+    rerenderWith(info);
+    expect(chip).toHaveTextContent("Debby");
+
+    const { body } = await submitAndReadBody();
+    expect(body.agent_id).toBe(debby.id);
+    expect(body).not.toHaveProperty("harness_override");
+  });
+
+  it.each([
+    ["a native agent", "ag_native", "claude-sdk", undefined],
+    ["Debby's valid SDK", "ag_debby", "codex", "codex"],
+  ])("validates the project preference for %s", async (_case, agentId, sdk, expected) => {
+    const config = { agent_id: agentId };
+    useProjectsMock.mockReturnValue({
+      ...SUCCESS_QUERY_STATE,
+      data: [{ id: "proj_alpha", name: "Alpha" }],
+    });
+    useProjectConfigMock.mockReturnValue({ ...SUCCESS_QUERY_STATE, data: config });
+    writeProjectLaunchDefaults("proj_alpha", { agentId, pickedHarness: sdk }, config);
+    renderLanding({}, "/?project=Alpha");
+
+    const { body } = await submitAndReadBody();
+    expect(body.project_id).toBe("proj_alpha");
+    expect(body.harness_override).toBe(expected);
   });
 });
 
