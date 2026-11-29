@@ -1,5 +1,6 @@
 // The Files page's comment marks in the real CodeMirror editor: a click on a mark, through the
-// editor's own mouse handling, opens the comment it marks.
+// editor's own mouse handling, opens the comment it marks; unsaved edits hide the marks until
+// they're saved.
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { EditorView } from "@codemirror/view";
@@ -13,18 +14,33 @@ import { type FileContentResponse, useFileContent } from "@/hooks/useFileContent
 
 import { FilesPageViewer } from "./FilesPageViewer";
 
+// What the host holds, as the editor reads it back before a save.
+const host = vi.hoisted(() => ({ content: "" }));
 vi.mock("@/hooks/useFileContent", () => ({
   useFileContent: vi.fn(),
   downloadWorkspaceFile: vi.fn(),
+  fetchFileContent: vi.fn(async (_conversationId: string, path: string) => ({
+    object: "session.environment.filesystem.file_content",
+    path,
+    content_type: null,
+    encoding: "utf-8",
+    content: host.content,
+    bytes: host.content.length,
+  })),
 }));
 // The editor's session hooks, as its own tests stub them: editable, its host online.
 vi.mock("@/hooks/usePermissions", () => ({ useCanEdit: () => true }));
+// Saving is off unless a case gives it a write.
+const saving = vi.hoisted(() => ({
+  write: undefined as ((...args: unknown[]) => unknown) | undefined,
+}));
 vi.mock("@/hooks/useWriteFileContent", () => ({
   useWriteFileContent: () => ({
     isPending: false,
     isError: false,
     isSuccess: false,
     reset: vi.fn(),
+    mutateAsync: saving.write,
   }),
 }));
 vi.mock("@/hooks/RunnerHealthProvider", () => ({
@@ -49,7 +65,24 @@ function Providers({ children }: { children: ReactNode }) {
   );
 }
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  saving.write = undefined;
+});
+
+function fileResult(content: string) {
+  return {
+    isFetching: false,
+    data: {
+      object: "session.environment.filesystem.file_content",
+      path: "src/greeting.py",
+      content_type: null,
+      encoding: "utf-8",
+      content,
+      bytes: content.length,
+    } satisfies FileContentResponse,
+  } as ReturnType<typeof useFileContent>;
+}
 
 /** The greeting file with one comment on `ANCHOR`, in the page's real editor. */
 function renderCommentedFile() {
@@ -69,30 +102,32 @@ function renderCommentedFile() {
       created_by: null,
     },
   ];
-  vi.mocked(useFileContent).mockReturnValue({
-    isFetching: false,
-    data: {
-      object: "session.environment.filesystem.file_content",
-      path: "src/greeting.py",
-      content_type: null,
-      encoding: "utf-8",
-      content: SOURCE,
-      bytes: SOURCE.length,
-    } satisfies FileContentResponse,
-  } as ReturnType<typeof useFileContent>);
+  host.content = SOURCE;
+  vi.mocked(useFileContent).mockReturnValue(fileResult(SOURCE));
   const onOpenComment = vi.fn();
-  const { container } = render(
+  const onClose = vi.fn();
+  const page = () => (
     <FilesPageViewer
       conversationId="conv_1"
       path="src/greeting.py"
       active
-      onClose={vi.fn()}
+      onClose={onClose}
       onOpenComment={onOpenComment}
-    />,
-    { wrapper: Providers },
+    />
   );
+  const { container, rerender } = render(page(), { wrapper: Providers });
+  /** The host now holds `content`, and the page's file has it, as a save leaves them. */
+  const hostHolds = (content: string) => {
+    host.content = content;
+    vi.mocked(useFileContent).mockReturnValue(fileResult(content));
+    rerender(page());
+  };
+  return { container, onOpenComment, hostHolds };
+}
 
-  return { container, onOpenComment };
+/** The text the marks cover, which syntax highlighting may split across several spans. */
+function markedText(container: HTMLElement): string {
+  return [...container.querySelectorAll(".cm-comment")].map((mark) => mark.textContent).join("");
 }
 
 /** Click at document position `position`, through the editor's own mouse handling. */
@@ -128,4 +163,35 @@ it("neither marks nor opens a comment while the file has unsaved edits", async (
   clickAt(view, view.contentDOM, markStart + inserted.length + 1);
   expect(onOpenComment).not.toHaveBeenCalled();
   expect(view.state.doc.toString()).toBe(inserted + SOURCE);
+});
+
+it("marks the comment again at its new place once the edits are saved", async () => {
+  const write = vi.fn();
+  saving.write = write;
+  const { container, onOpenComment, hostHolds } = renderCommentedFile();
+  // A save puts the saved text in the page's file before the editor counts as saved.
+  write.mockImplementation(async ({ content }: { content: string }) => hostHolds(content));
+  await waitFor(() => expect(container.querySelector(".cm-comment")).not.toBeNull());
+  const view = EditorView.findFromDOM(container.querySelector<HTMLElement>(".cm-editor")!)!;
+  const inserted = "# moved\n";
+  act(() => view.dispatch({ changes: { from: 0, insert: inserted }, userEvent: "input.type" }));
+  await waitFor(() => expect(container.querySelector(".cm-comment")).toBeNull());
+
+  // ⌘S saves the edit.
+  await act(async () => {
+    fireEvent.keyDown(
+      view.contentDOM,
+      /Mac/.test(navigator.platform) ? { key: "s", metaKey: true } : { key: "s", ctrlKey: true },
+    );
+  });
+  await waitFor(() =>
+    expect(write).toHaveBeenCalledWith({ path: "src/greeting.py", content: inserted + SOURCE }),
+  );
+
+  // The mark is back where its text moved to, and a click there opens its thread.
+  await waitFor(() => expect(markedText(container)).toBe(ANCHOR));
+  const mark = container.querySelector<HTMLElement>(".cm-comment")!;
+  expect(view.posAtDOM(mark)).toBe((inserted + SOURCE).indexOf(ANCHOR));
+  clickAt(view, mark, view.posAtDOM(mark) + 1);
+  expect(onOpenComment).toHaveBeenCalledWith("c1");
 });

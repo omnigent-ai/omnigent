@@ -328,9 +328,8 @@ function TextFile({
           selection &&
           comments.find(
             (comment) =>
-              comment.id === selection.comment_id ||
-              (comment.start_index === selection.start_index &&
-                comment.end_index === selection.end_index),
+              comment.start_index === selection.start_index &&
+              comment.end_index === selection.end_index,
           );
         if (clicked) onOpenComment?.(clicked.id);
       },
