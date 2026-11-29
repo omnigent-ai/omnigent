@@ -11998,7 +11998,7 @@ async def _codex_native_session(
     wrapper: str = "codex-native-ui",
 ) -> AsyncIterator[tuple[str, list[tuple[str, dict[str, Any]]]]]:
     """
-    Scope a native session whose runner answers every interrupt with one status.
+    Scope a native session whose runner answers every control event with one status.
 
     Captures the published events, and clears the pending-input index and the
     stop fence on exit.
@@ -12007,7 +12007,7 @@ async def _codex_native_session(
     :param monkeypatch: Used to capture published events and route to the runner.
     :param interrupt_status: The runner's reply; a 2xx lands the interrupt, a
         4xx/5xx is one that did not.
-    :param wrapper: The native wrapper label, e.g. ``"claude-code-native-ui"``.
+    :param wrapper: The ``omnigent.wrapper`` label, e.g. ``"claude-code-native-ui"``.
     :yields: The session id and the list the published events are captured into.
     """
     from omnigent.runtime import pending_inputs
@@ -12158,6 +12158,37 @@ async def test_interrupted_native_message_is_not_reported_undelivered_by_a_later
             assert error_codes == ["native_prompt_not_recorded"]
             assert user_texts == ["cancel me", "go on"]
             assert _consumed_pending_ids(published) == [cancelled, kept]
+
+
+async def test_stop_session_does_not_report_held_claude_message_as_never_recorded(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A message the runner held when the session was stopped is not later blamed on Claude.
+
+    The runner drops messages held behind a Claude prompt on ``stop_session``, so
+    Claude never sees them; the relaunch's first mirror must not persist them as
+    ``native_prompt_not_recorded``.
+    """
+    from omnigent.runtime import pending_inputs
+
+    async with _codex_native_session(
+        client, monkeypatch, interrupt_status=204, wrapper="claude-code-native-ui"
+    ) as (session_id, _published):
+        _queue_web_message(session_id, "held message one")
+        response = await client.post(
+            f"/v1/sessions/{session_id}/events", json={"type": "stop_session", "data": {}}
+        )
+        assert response.status_code == 202, response.text
+        _queue_web_message(session_id, "message after stop")
+        await _mirror_user_message(
+            client, session_id, "message after stop", "claude:message-after-stop:0"
+        )
+
+        user_texts, error_codes = await _persisted_user_texts_and_error_codes(client, session_id)
+        assert "native_prompt_not_recorded" not in error_codes, (user_texts, error_codes)
+        assert pending_inputs.pending_ids(session_id) == []
 
 
 async def test_stop_keeps_each_message_the_runner_discarded_with_a_notice(
