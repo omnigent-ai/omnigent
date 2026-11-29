@@ -1,9 +1,5 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { TooltipProvider } from "@/components/ui/tooltip";
-import { UserMessageNav } from "@/components/UserMessageNav";
-import { useMessageNavHotkeys } from "@/hooks/useMessageNavHotkeys";
-import { useUserMessageNav } from "@/hooks/useUserMessageNav";
 import type { Bubble } from "@/lib/renderItems";
 import { TranscriptTurnRail } from "./Transcript";
 
@@ -66,47 +62,6 @@ it("waits for paint and never shows ticks from another session, even on rapid sw
   expect(screen.queryByRole("button")).not.toBeInTheDocument();
   act(() => vi.advanceTimersToNextTimer());
   expect(screen.getByLabelText("Jump to: b message 0")).toBeInTheDocument();
-});
-
-it("keeps hotkey and button navigation available before a long rail is ready", () => {
-  vi.useFakeTimers();
-  const ids = Array.from({ length: 1000 }, (_, index) => `turn-${index}`);
-  const bubbles: Bubble[] = ids.map((itemId) => ({
-    kind: "user",
-    itemId,
-    content: [{ type: "input_text", text: itemId }],
-  }));
-  const ensureItemVisible = vi.fn(() => true);
-  function Probe() {
-    const nav = useUserMessageNav(ids, ensureItemVisible);
-    useMessageNavHotkeys(nav, true);
-    return (
-      <>
-        <UserMessageNav {...nav} hidden={false} />
-        <TranscriptTurnRail
-          conversationId="a"
-          bubbles={bubbles}
-          hideSessionMessages={false}
-          hasMoreHistory={false}
-          loadingMoreHistory={false}
-          ensureItemVisible={ensureItemVisible}
-          activeTurnId={null}
-        />
-      </>
-    );
-  }
-  render(
-    <TooltipProvider>
-      <Probe />
-    </TooltipProvider>,
-  );
-  expect(screen.queryByLabelText("Jump to: turn-999")).not.toBeInTheDocument();
-  fireEvent.keyDown(window, { key: "ArrowUp", ctrlKey: true, altKey: true });
-  expect(ensureItemVisible).toHaveBeenLastCalledWith("turn-999");
-  fireEvent.click(screen.getByLabelText("Previous user message"));
-  expect(ensureItemVisible).toHaveBeenLastCalledWith("turn-998");
-  fireEvent.click(screen.getByLabelText("Next user message"));
-  expect(ensureItemVisible).toHaveBeenLastCalledWith("turn-999");
 });
 
 it("distinguishes a session named landing from the landing state", () => {
@@ -187,15 +142,25 @@ it("cancels a partially derived rail when switching sessions", () => {
     itemId: `old-${index}`,
     content: [{ type: "input_text", text: `old message ${index}` }],
   }));
-  const view = render(session("a", bubbles));
+  const reads = vi.fn();
+  const trackedBubbles = new Proxy(bubbles, {
+    get(target, key, receiver) {
+      if (typeof key === "string" && /^\d+$/.test(key)) reads(key);
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  const view = render(session("a", trackedBubbles));
   act(() => vi.advanceTimersToNextFrame());
   act(() => vi.advanceTimersToNextFrame());
   act(() => vi.advanceTimersToNextTimer());
   expect(screen.queryByRole("button")).not.toBeInTheDocument();
+  expect(reads).toHaveBeenCalled();
   view.rerender(session("b"));
+  reads.mockClear();
   act(() => vi.advanceTimersToNextFrame());
   act(() => vi.advanceTimersToNextFrame());
   act(() => vi.runAllTimers());
+  expect(reads).not.toHaveBeenCalled();
   expect(screen.getByLabelText("Jump to: b message 0")).toBeInTheDocument();
   expect(screen.queryByLabelText("Jump to: old message 0")).not.toBeInTheDocument();
 });

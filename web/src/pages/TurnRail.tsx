@@ -59,6 +59,7 @@ export const TurnRail = memo(function TurnRail({
 }) {
   const flashUserMessage = useChatStore((s) => s.flashUserMessage);
   const railRef = useRef<HTMLDivElement | null>(null);
+  const tickMeasureRef = useRef<HTMLDivElement | null>(null);
   const tickRefs = useRef(new Map<string, HTMLButtonElement>());
   // True while the pointer is over the rail, i.e. the user is browsing ticks.
   // Suppresses the thumb-tracking auto-scroll so a history fetch (or any other
@@ -118,22 +119,23 @@ export const TurnRail = memo(function TurnRail({
     scrollPaddingEnd: FADE,
     overscan: 8,
     initialRect: { width: 20, height: 288 },
+    anchorTo: "end",
     rangeExtractor,
   });
   const virtualTicks = virtualizer.getVirtualItems();
-  const firstTickId = turns[virtualTicks[0]?.index ?? -1]?.itemId;
+  const visibleRange = virtualizer.range;
 
-  // All ticks have the same CSS height; observe one so the estimate follows font scaling.
+  // Measure the same height as the ticks without pinning an off-screen button.
   useEffect(() => {
-    const tick = firstTickId ? tickRefs.current.get(firstTickId) : null;
-    if (!tick) return;
+    const measure = tickMeasureRef.current;
+    if (!measure) return;
     const observer = new ResizeObserver(([entry]) => {
-      const height = entry?.borderBoxSize?.[0]?.blockSize ?? tick.offsetHeight;
+      const height = entry?.borderBoxSize?.[0]?.blockSize ?? measure.offsetHeight;
       if (height > 0) setTickSize(height);
     });
-    observer.observe(tick);
+    observer.observe(measure);
     return () => observer.disconnect();
-  }, [firstTickId, hasRail]);
+  }, [hasRail]);
 
   useLayoutEffect(() => {
     const id = pendingFocusRef.current;
@@ -152,7 +154,8 @@ export const TurnRail = memo(function TurnRail({
     // Don't fight the user: while they're browsing the rail (pointer over it),
     // a `turns` change from history loading must not snap the
     // rail back to the transcript's active tick.
-    if (interactingRef.current || focusedIndex !== -1) return;
+    const focusedTick = focusedId ? tickRefs.current.get(focusedId) : null;
+    if (interactingRef.current || focusedTick?.matches(":focus-visible")) return;
     const tick = tickRefs.current.get(activeId);
     if (!tick) return;
     let cancelled = false;
@@ -177,7 +180,7 @@ export const TurnRail = memo(function TurnRail({
       cancelled = true;
       observer.disconnect();
     };
-  }, [activeId, turnIdsKey, correctionNonce, focusedIndex, hasRail]);
+  }, [activeId, turnIdsKey, correctionNonce, focusedId, focusedIndex, hasRail]);
 
   // Page in older history when the rail nears its own top. Two triggers:
   //  - scroll: fires when the ticks overflow the box and the user scrolls up.
@@ -235,6 +238,22 @@ export const TurnRail = memo(function TurnRail({
     [handleHover],
   );
 
+  useEffect(() => {
+    if (!hoveredId) return;
+    const index = turnIndices.get(hoveredId);
+    const keyboardFocused =
+      hoveredId === focusedId && tickRefs.current.get(hoveredId)?.matches(":focus-visible");
+    if (
+      !keyboardFocused &&
+      (index === undefined ||
+        !visibleRange ||
+        index < visibleRange.startIndex ||
+        index > visibleRange.endIndex)
+    ) {
+      setHoveredId(null);
+    }
+  }, [hoveredId, focusedId, turnIndices, visibleRange]);
+
   // Keep previewTop glued to the hovered tick while the rail scrolls under a
   // stationary pointer — thumb-tracking can smooth-scroll the rail without a
   // mouseenter, which would otherwise leave the preview box detached until the
@@ -273,6 +292,7 @@ export const TurnRail = memo(function TurnRail({
         const button = el?.closest<HTMLButtonElement>("[data-turn-tick]");
         const itemId = button?.dataset.turnTick;
         if (itemId && tickRefs.current.has(itemId)) handleHover(itemId);
+        else setHoveredId(null);
       }, 120);
     };
     const onPointerMove = (e: PointerEvent) => {
@@ -315,9 +335,14 @@ export const TurnRail = memo(function TurnRail({
         // math share one constant.
         style={{ "--turn-rail-fade": `${FADE}px` } as CSSProperties}
         // The virtualizer's padding preserves the top and bottom breathing room.
-        className="turn-rail-fade pointer-events-auto flex max-h-72 flex-col items-start overflow-y-auto pl-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        className="turn-rail-fade pointer-events-auto flex max-h-72 flex-col items-start overflow-y-auto pl-2 [overflow-anchor:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
         <div className="relative w-5 shrink-0" style={{ height: virtualizer.getTotalSize() }}>
+          <div
+            ref={tickMeasureRef}
+            aria-hidden="true"
+            className="pointer-events-none invisible absolute h-2"
+          />
           {virtualTicks.map((virtualTick) => {
             const turn = turns[virtualTick.index]!;
             const isHovered = turn.itemId === hoveredId;
@@ -334,7 +359,7 @@ export const TurnRail = memo(function TurnRail({
                   if (node) tickRefs.current.set(turn.itemId, node);
                   else tickRefs.current.delete(turn.itemId);
                 }}
-                style={{ position: "absolute", top: virtualTick.start }}
+                style={{ top: virtualTick.start }}
                 onMouseEnter={(e) => handleTickEnter(turn.itemId, e.clientX, e.clientY)}
                 onFocus={() => {
                   setFocusedId(turn.itemId);
@@ -358,12 +383,8 @@ export const TurnRail = memo(function TurnRail({
                   scrollToUserMessage(turn.itemId, flashUserMessage, ensureItemVisible)
                 }
                 aria-label={`Jump to: ${turn.userText.slice(0, 80) || "message"}`}
-                // Full-pitch hit area (h-2, no gap between ticks) so clicking
-                // anywhere in a tick's band — not just the 2px dash — registers.
-                // Matches the hover zone, so any spot that shows the preview also
-                // navigates on click. Dash anchored left (justify-start) so the
-                // hover-widen grows rightward without nudging the button box.
-                className="group flex h-2 w-5 shrink-0 cursor-pointer items-center justify-start"
+                // Full-pitch hit area matches hover; left anchoring widens the dash rightward.
+                className="group absolute flex h-2 w-5 shrink-0 cursor-pointer items-center justify-start"
               >
                 {/* Dash: subtle by default; black for on-screen turns (or the
                   hovered one); wider only on hover. Transitions keep the color

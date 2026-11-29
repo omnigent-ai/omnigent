@@ -145,7 +145,9 @@ afterEach(() => {
   cleanup();
   scrollSpy.mockReset();
   vi.restoreAllMocks();
+  vi.useRealTimers();
   Reflect.deleteProperty(HTMLElement.prototype, "scrollTo");
+  Reflect.deleteProperty(document, "elementFromPoint");
   vi.unstubAllGlobals();
 });
 
@@ -311,15 +313,17 @@ describe("TurnRail", () => {
     expect(screen.getAllByRole("button").length).toBeLessThan(60);
   });
 
-  it("adjusts the scroll height when the tick size changes", () => {
+  it("adjusts the scroll height without reobserving ticks on scroll", () => {
     let reportTickSize: ((height: number) => void) | undefined;
+    const observeTick = vi.fn();
     class MockResizeObserver {
       callback: ResizeObserverCallback;
       constructor(callback: ResizeObserverCallback) {
         this.callback = callback;
       }
       observe(target: Element) {
-        if (target.hasAttribute("data-turn-tick")) {
+        if (target.getAttribute("aria-hidden") === "true") {
+          observeTick(target);
           reportTickSize = (height) =>
             this.callback(
               [{ borderBoxSize: [{ blockSize: height }] } as unknown as ResizeObserverEntry],
@@ -336,6 +340,8 @@ describe("TurnRail", () => {
     expect(sizer).toHaveStyle({ height: "8048px" });
     act(() => reportTickSize!(10));
     expect(sizer).toHaveStyle({ height: "10060px" });
+    fireEvent.scroll(sizer!.parentElement!, { target: { scrollTop: 4000 } });
+    expect(observeTick).toHaveBeenCalledTimes(1);
     expect(screen.getAllByRole("button").length).toBeLessThan(60);
   });
 
@@ -351,14 +357,21 @@ describe("TurnRail", () => {
     expect(tick).toHaveFocus();
     fireEvent.scroll(rail, { target: { scrollTop: 6500 } });
     expect(tick).toHaveFocus();
-    fireEvent.keyDown(tick, { key: "Tab" });
-    expect(screen.getByLabelText("Jump to: prompt number 501")).toHaveFocus();
+    expect(screen.queryByLabelText("Jump to: prompt number 499")).not.toBeInTheDocument();
+    fireEvent.keyDown(tick, { key: "Tab", shiftKey: true });
+    expect(screen.getByLabelText("Jump to: prompt number 499")).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "Tab" });
+    expect(tick).toHaveFocus();
     expect(screen.getAllByRole("button").length).toBeLessThan(60);
   });
 
   it("retains the active turn when older history is prepended", () => {
     const original = makeTurns(1000);
-    const { rerender } = renderRail(original, "turn_500");
+    const loadMore = vi.spyOn(useChatStore.getState(), "loadMoreHistory").mockResolvedValue();
+    const { container, rerender } = renderRail(original, "turn_500");
+    const rail = container.querySelector<HTMLElement>(".turn-rail-fade")!;
+    fireEvent.mouseEnter(rail);
+    fireEvent.scroll(rail, { target: { scrollTop: 20 } });
     const active = screen.getByLabelText("Jump to: prompt number 500");
     const earlier = makeTurns(200).map((turn) => ({ ...turn, itemId: `old_${turn.itemId}` }));
     rerender(
@@ -371,6 +384,18 @@ describe("TurnRail", () => {
     );
     expect(screen.getByLabelText("Jump to: prompt number 500")).toBe(active);
     expect(activeTicks()).toEqual([active]);
+    expect(rail.scrollTop).toBe(1620);
+    fireEvent.wheel(rail, { deltaY: -100 });
+    expect(loadMore).not.toHaveBeenCalled();
+    rerender(
+      <TurnRail
+        turns={[...earlier, ...original, { itemId: "new", userText: "new", responsePreview: "" }]}
+        activeTurnId="turn_500"
+        hasMoreHistory
+        loadingMoreHistory={false}
+      />,
+    );
+    expect(rail.scrollTop).toBe(1620);
     expect(screen.getAllByRole("button").length).toBeLessThan(60);
   });
 
@@ -499,6 +524,37 @@ describe("TurnRail", () => {
     expect(scrollBy).toHaveBeenCalledWith({ top: 22, behavior: "smooth" });
   });
 
+  it.each([false, true])(
+    "only suppresses active tracking for focus-visible ticks: %s",
+    (focusVisible) => {
+      const { container } = renderRail(makeTurns(3), "turn_1");
+      const wrapper = container.firstElementChild as HTMLDivElement;
+      const rail = container.querySelector<HTMLElement>(".turn-rail-fade")!;
+      const focusedTick = screen.getByLabelText("Jump to: prompt number 0");
+      const activeTick = screen.getByLabelText("Jump to: prompt number 1");
+      vi.spyOn(focusedTick, "matches").mockReturnValue(focusVisible);
+      rail.scrollBy = vi.fn();
+
+      fireEvent.mouseEnter(rail);
+      act(() => focusedTick.focus());
+      fireEvent.click(focusedTick);
+      fireEvent.mouseLeave(wrapper);
+      expect(observers).toHaveLength(focusVisible ? 1 : 2);
+      if (!focusVisible) {
+        emitIntersection(observers[1]!, activeTick, {
+          rootTop: 0,
+          rootBottom: 100,
+          targetTop: 80,
+          targetBottom: 90,
+        });
+        expect(rail.scrollBy).toHaveBeenCalledWith({ top: 22, behavior: "smooth" });
+      } else {
+        act(() => focusedTick.blur());
+        expect(observers).toHaveLength(2);
+      }
+    },
+  );
+
   it("moves the highlight to the hovered tick, overriding the active one", () => {
     renderRail(makeTurns(3), "turn_0");
     fireEvent.mouseEnter(screen.getByLabelText("Jump to: prompt number 2"), {
@@ -519,6 +575,31 @@ describe("TurnRail", () => {
     const prompt = screen.getByText("prompt number 1");
     expect(prompt).toBeInTheDocument();
     expect(prompt.parentElement).toHaveClass("menu-surface");
+  });
+
+  it.each([false, true])("clears off-window and padding hover with active tick: %s", (active) => {
+    vi.useFakeTimers();
+    const { container } = renderRail(makeTurns(1000), active ? "turn_20" : null);
+    const rail = container.querySelector<HTMLElement>(".turn-rail-fade")!;
+    Object.defineProperty(document, "elementFromPoint", { configurable: true, value: () => rail });
+    fireEvent.mouseEnter(rail);
+    fireEvent.mouseEnter(screen.getByLabelText("Jump to: prompt number 20"), {
+      clientX: 10,
+      clientY: 20,
+    });
+    expect(screen.getByText("reply preview 20")).toBeInTheDocument();
+    fireEvent.scroll(rail, { target: { scrollTop: 4000 } });
+    expect(!!screen.queryByLabelText("Jump to: prompt number 20")).toBe(active);
+    expect(screen.queryByText("reply preview 20")).not.toBeInTheDocument();
+
+    fireEvent.mouseEnter(screen.getByLabelText("Jump to: prompt number 500"), {
+      clientX: 10,
+      clientY: 30,
+    });
+    expect(screen.getByText("reply preview 500")).toBeInTheDocument();
+    fireEvent.scroll(rail);
+    act(() => vi.advanceTimersByTime(120));
+    expect(screen.queryByText("reply preview 500")).not.toBeInTheDocument();
   });
 
   it("ignores a mouseenter at the same cursor position (scroll under a still cursor)", () => {
