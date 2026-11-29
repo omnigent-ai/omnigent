@@ -428,21 +428,21 @@ wheels = [
 
 [[package]]
 name = "boxlite"
-version = "0.13.0"
+version = "0.14.1"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/2b/51/d159cee9a19cf44d267d4826787535c17bbcd950473dbdb0de078e01b72e/boxlite-0.13.0-cp312-cp312-macosx_14_0_arm64.whl", hash = "sha256:65dda87beff713e291d45b097d97e33b8d4072703db564c3826cb9c24cce6f74", size = 41403096, upload-time = "2026-11-11T17:40:55.736Z" },
-    { url = "https://files.pythonhosted.org/packages/a7/0b/4470e7f90042256177a9c3dc808b8ce626e4d172a0bd0536446885bbec08/boxlite-0.13.0-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:384ca41fe86b87d97c50aaec4b8f637284557a76b24b2faaf243505a938121c1", size = 43704366, upload-time = "2026-11-11T17:40:58.842Z" },
-    { url = "https://files.pythonhosted.org/packages/8c/5e/5ce9c22c54f6075030b3e76adda3d93f0db7b74bd5c30c0f1143debd5f66/boxlite-0.13.0-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:1419a343599df439e8d59904046fda484b7336f0a6177ac34a4be406ea426535", size = 40065112, upload-time = "2026-11-11T17:41:01.764Z" },
-    { url = "https://files.pythonhosted.org/packages/63/b5/8f63cf775447b85aaf29de1ff61582cc56959c3ca673ffa0654774f636c0/boxlite-0.13.0-cp313-cp313-macosx_14_0_arm64.whl", hash = "sha256:c9d5f01af6dc18611db37940534be7f2ea415562c14aff6959a4fe8154e65395", size = 41402772, upload-time = "2026-11-11T17:41:05.126Z" },
-    { url = "https://files.pythonhosted.org/packages/2a/bb/341712f50e78171406017cbad091ccbecef7f4262fcc9b786c65aef7f128/boxlite-0.13.0-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:c050c53ba3a6d28ea8384c6a449847680d4635ba976c37e36e0fbcb472befd83", size = 43702300, upload-time = "2026-11-11T17:41:08.104Z" },
-    { url = "https://files.pythonhosted.org/packages/4a/4b/c0fabc00d2205c839403c519d559a75642e77e48d04a3b9140ef4bc8c32f/boxlite-0.13.0-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:a4441f56bb7d8320f172705a8f76737cbbed1054e262c8b8fc1295c5df6efa60", size = 40063353, upload-time = "2026-11-11T17:41:11.164Z" },
-    { url = "https://files.pythonhosted.org/packages/00/0d/05791dfd40d9c8f46b4e82c57d3afcc9b1de9d6d02c3d955133f72dc80c8/boxlite-0.13.0-cp314-cp314-macosx_14_0_arm64.whl", hash = "sha256:df4ab20d9238228bcf42a9becb2ce44102373aae14312f382d4a759f1548116c", size = 41403127, upload-time = "2026-11-11T17:41:14.523Z" },
-    { url = "https://files.pythonhosted.org/packages/b3/91/ea130a584c38300c5655350e0c4f8f37f6e7ddd8b2be3aac3dd6619b76dc/boxlite-0.13.0-cp314-cp314-manylinux_2_28_aarch64.whl", hash = "sha256:796587b3a8ab0e487f59a12f2a885c9a3bc08effa2859260ebfdf5ede1cf7667", size = 43704339, upload-time = "2026-11-11T17:41:17.697Z" },
-    { url = "https://files.pythonhosted.org/packages/95/da/f349b42cca0901de5c60929f7c6a47e2df46b241f73abd43dcaff4458ea0/boxlite-0.13.0-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:81a16b65f54faffe446062e71f9b04b5187e8705b24898ecd8cff05e94fad585", size = 40061562, upload-time = "2026-11-11T17:41:20.806Z" },
-    { url = "https://files.pythonhosted.org/packages/2e/04/64eba0316a101a213e0c7d59c577865006a83a2410f0ee7784bbeda11418/boxlite-0.13.0-cp314-cp314t-macosx_14_0_arm64.whl", hash = "sha256:b0f4e89148c609d8aff64c51c5f8a3b903258afea0c4f1871f51ba1b83968ca8", size = 41396344, upload-time = "2026-11-11T17:41:23.818Z" },
-    { url = "https://files.pythonhosted.org/packages/27/da/43c0d7098fac4eab1993a2a306ac3283b2908f737586c976b4244f3e75d6/boxlite-0.13.0-cp314-cp314t-manylinux_2_28_aarch64.whl", hash = "sha256:94565fc44cc3ec6e9d951969e39e346672081d023e48739050b6a904005d9cc3", size = 43704600, upload-time = "2026-11-11T17:41:26.813Z" },
-    { url = "https://files.pythonhosted.org/packages/cd/5e/aecf4eeb690dcee748d0eddc820b79947b393e23dae0cc660fec04e66453/boxlite-0.13.0-cp314-cp314t-manylinux_2_28_x86_64.whl", hash = "sha256:2107306ddc0a4be98e787acce2001f2b508b0023896f4cd13c5e8d16318112c2", size = 40064129, upload-time = "2026-11-11T17:41:30.028Z" },
+    { url = "https://files.pythonhosted.org/packages/c4/40/da761870712d86866006629f96266244bb7245f2678bda17a40441d99140/boxlite-0.14.1-cp312-cp312-macosx_14_0_arm64.whl", hash = "sha256:2a5a079f6500d865e1e3b7ae770fe862cd62279e860a688b6a5bbd9ec50ebc66", size = 42255726, upload-time = "2026-11-19T14:32:01.741Z" },
+    { url = "https://files.pythonhosted.org/packages/8b/be/aed2aebd049903c39cf37bd4c9498c9fbfe3dfa22f49518b7ebaedbb49b9/boxlite-0.14.1-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:b6258f03fe4e16c133898ffcfc501cd19b8a6adff72f589e807f3b7863ffcb80", size = 44705514, upload-time = "2026-11-19T14:32:05.845Z" },
+    { url = "https://files.pythonhosted.org/packages/7b/ab/984b28be5d4ca1716ea8b09ba91f46e5dbd94a6a2d930172521f36e68697/boxlite-0.14.1-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:0564d912a0611c7d7c80ab618602c6418673ace2c15a17ee98e3b2ed441d60cc", size = 41100248, upload-time = "2026-11-19T14:32:09.756Z" },
+    { url = "https://files.pythonhosted.org/packages/64/6f/14e8ace86c0e0e1f1ea59bb3f700afd6715774690173706b0b9160bcaa72/boxlite-0.14.1-cp313-cp313-macosx_14_0_arm64.whl", hash = "sha256:0c3a77d8337cb236aef0ba10a4c9fc9284b714ff8a8b3504ceb4ca5e4976f874", size = 42255141, upload-time = "2026-11-19T14:32:13.899Z" },
+    { url = "https://files.pythonhosted.org/packages/ad/5d/91cd162b3820c319f60efe31e6292f91c9f290697cdbd417d2623c53e4fb/boxlite-0.14.1-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:0f8a9f8bdf6d3db0933b293a9705dbd44c0064f63920fe80d453df1f1f930069", size = 44701685, upload-time = "2026-11-19T14:32:17.99Z" },
+    { url = "https://files.pythonhosted.org/packages/eb/5c/00407faa235947fbc45faa91265b12aa0ec5a91676843563c87194f8d155/boxlite-0.14.1-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:36836804ba67d68097027056e613c4825043cd96cc596490be0c81cd02170562", size = 41099763, upload-time = "2026-11-19T14:32:22.127Z" },
+    { url = "https://files.pythonhosted.org/packages/a7/8d/b50854bc66b646c148ff8b6f5c7b7f667c5937884d494b671acefe41ba40/boxlite-0.14.1-cp314-cp314-macosx_14_0_arm64.whl", hash = "sha256:b3914b741fc09847d209690e5ccf842cf08fe19165d2cffd2ad289c287cffc46", size = 42253650, upload-time = "2026-11-19T14:32:27.506Z" },
+    { url = "https://files.pythonhosted.org/packages/dc/ef/63356e3a956844cb2c43f1fc443a4ba3ad8dcf69c13bb76d6a4a71c7ae75/boxlite-0.14.1-cp314-cp314-manylinux_2_28_aarch64.whl", hash = "sha256:a963d62ca333be1ee8c3b79ebeb564226d621d60544b4e717f82cce7166a213d", size = 44713291, upload-time = "2026-11-19T14:32:32.303Z" },
+    { url = "https://files.pythonhosted.org/packages/8d/d0/ad97d7fbd17f9aad4986e55f3a03220a09a62d2ce1a5aa5e03b2396ef13a/boxlite-0.14.1-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:2b8e12e560bea558250e0b64d1512ca294b89d4d2b874b79a338aa9e93033bec", size = 41108908, upload-time = "2026-11-19T14:32:36.627Z" },
+    { url = "https://files.pythonhosted.org/packages/09/f3/8a390b0752a4e1ed84b4bf941b730f52507798f4f27f8876dea7bcf7e7d6/boxlite-0.14.1-cp314-cp314t-macosx_14_0_arm64.whl", hash = "sha256:830c99d8b8987da9751afe3fe32264ec184d23fad5f6e82a7bed4ff37186234c", size = 42249290, upload-time = "2026-11-19T14:32:49.32Z" },
+    { url = "https://files.pythonhosted.org/packages/10/77/512df0adda9b02592ae7f2ff94beea2b4cdb4ad65b8f7f3b3ecd29b8c0d7/boxlite-0.14.1-cp314-cp314t-manylinux_2_28_aarch64.whl", hash = "sha256:1aa915978811cb68b6ec0d0798251bc53a09896df1ecd0a73c384fc49b774a2c", size = 44713614, upload-time = "2026-11-19T14:32:53.74Z" },
+    { url = "https://files.pythonhosted.org/packages/03/9b/7c92f119a6493e6d737a68153474bfee1934633b87f51ce038e392c087ff/boxlite-0.14.1-cp314-cp314t-manylinux_2_28_x86_64.whl", hash = "sha256:593304a0806832549201dfb0f1408336575fe80f3bd69d75f8e1d88058bf5093", size = 41109375, upload-time = "2026-11-19T14:32:57.898Z" },
 ]
 
 [[package]]
@@ -3536,7 +3536,7 @@ requires-dist = [
     { name = "botocore", marker = "extra == 'kms'", specifier = ">=1.30,<2" },
     { name = "botocore", marker = "extra == 'lambda-microvm'", specifier = ">=1.43.35,<2" },
     { name = "botocore", marker = "extra == 's3'", specifier = ">=1.30,<2" },
-    { name = "boxlite", marker = "extra == 'boxlite'", specifier = ">=0.9.5,<1" },
+    { name = "boxlite", marker = "extra == 'boxlite'", specifier = ">=0.14.1,<0.15" },
     { name = "cachetools", specifier = ">=5.0,<8" },
     { name = "cel-python", specifier = ">=0.5" },
     { name = "certifi", specifier = ">=2026.10.19" },
