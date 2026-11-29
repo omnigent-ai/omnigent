@@ -262,7 +262,7 @@ vi.mock("@/newPullRequestPage/hooks/usePullRequests", async (importOriginal) => 
     usePullRequestCommits: () => ({ data: undefined, isLoading: false, error: null }),
     usePullRequestCommitDiff: () => ({ data: undefined, isLoading: false, error: null }),
     usePullRequestCommitsUnsupported: () => false,
-    fetchPullRequestFileContents: async () => ({ before: "old", after: "new" }),
+    fetchPullRequestFileContents: vi.fn(async () => ({ before: "old", after: "new" })),
     // The account selector (shown in the repo-unresolved empty state) calls this;
     // stub the mutation shape it reads.
     useUpdateSessionPr: (id: string) =>
@@ -545,11 +545,16 @@ import { usePullRequestListCounts } from "@/store/pullRequestListCounts";
 import { PullRequestListPage } from "@/pullRequestList/PullRequestListPage";
 import { AttachPullRequestDialog } from "../../shell/AttachPullRequestDialog";
 import {
+  fetchPullRequestFileContents,
   usePullRequestInfo,
   usePullRequestChangedFiles,
   usePullRequestRepoLabels,
   usePullRequestReviewCandidates,
 } from "@/newPullRequestPage/hooks/usePullRequests";
+import {
+  type SessionFreePullRequestScope,
+  SessionFreePullRequestScopeContext,
+} from "@/hooks/sessionFreePullRequestScope";
 
 import {
   PullRequestPanel,
@@ -678,7 +683,13 @@ async function chooseRowSubmenuItem(
   await user.keyboard("{Enter}");
 }
 
-function renderPanel(mobile = false, active?: boolean, prepare?: (client: QueryClient) => void) {
+function renderPanel(
+  mobile = false,
+  active?: boolean,
+  prepare?: (client: QueryClient) => void,
+  /** A session-free view around the panel, whose scope is the panel's session. */
+  sessionFree?: SessionFreePullRequestScope,
+) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   prepare?.(client);
   // No command context: like a grid pane, the panel reads its own session's snapshot.
@@ -692,13 +703,15 @@ function renderPanel(mobile = false, active?: boolean, prepare?: (client: QueryC
     ...render(<PullRequestPanel conversationId="conv_1" active={active} />, {
       wrapper: ({ children }) => (
         <QueryClientProvider client={client}>
-          {mobile ? (
-            <MobilePanelDrawer open title="Pull Requests" onClose={() => {}}>
-              {children}
-            </MobilePanelDrawer>
-          ) : (
-            children
-          )}
+          <SessionFreePullRequestScopeContext.Provider value={sessionFree ?? null}>
+            {mobile ? (
+              <MobilePanelDrawer open title="Pull Requests" onClose={() => {}}>
+                {children}
+              </MobilePanelDrawer>
+            ) : (
+              children
+            )}
+          </SessionFreePullRequestScopeContext.Provider>
           {/* Every "Link a PR" entry point opens the one shared picker. */}
           <AttachPullRequestDialog />
         </QueryClientProvider>
@@ -2567,6 +2580,26 @@ describe("PullRequestPanel", () => {
     expect(screen.getByRole("tab", { name: "Comments 1+" })).toBeInTheDocument();
     expect(screen.getByText("Loaded comment")).toBeInTheDocument();
     expect(screen.getByText(/more comments than Omnigent shows/)).toBeInTheDocument();
+  });
+
+  it("expands a session-free PR's unchanged lines through the session that links it", async () => {
+    pageV2.set(true);
+    const prUrl = "https://github.com/acme/app/pull/6000";
+    state.info!.data!.selected_pr_url = prUrl;
+    renderPanel(false, undefined, undefined, {
+      id: "conv_1",
+      linkingSessionOf: (url) => (url === prUrl ? { id: "conv_auth", name: "auth" } : undefined),
+    });
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /^Changes/ }));
+    await screen.findByTestId("shared-review");
+    const load = sharedReview.props!.loadDiffFiles as (file: { name: string }) => Promise<unknown>;
+    await load({ name: "src/app.ts" });
+    expect(vi.mocked(fetchPullRequestFileContents)).toHaveBeenLastCalledWith(
+      "conv_auth",
+      "src/app.ts",
+      expect.anything(),
+      expect.objectContaining({ pr_url: prUrl }),
+    );
   });
 
   it("shows the Changes tab on the shared review under the Tabs design, and stacked under Classic", async () => {
