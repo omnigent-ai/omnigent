@@ -12079,6 +12079,107 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       expect((state.blocks[0] as UserMessageBlock).ctx.itemId).toBe("msg_hi");
     });
 
+    it.each([
+      ["names no pending entry", null],
+      ["names an entry this client never held", "pending_tick"],
+    ])("a /loop run that %s leaves the user's own pending message alone", (_, cleared) => {
+      // A tick queued behind a busy turn is consumed before the message the user sent
+      // after it. It was never an optimistic bubble here, so the FIFO head is not its.
+      const mine = {
+        tempId: "pend_mine",
+        content: [
+          { type: "input_image" as const, file_id: "file_1", filename: "shot.png" },
+          { type: "input_text" as const, text: "look at this" },
+        ],
+      };
+      useChatStore.setState({ blocks: [], pendingUserMessages: [mine] });
+
+      handleSessionEvent({
+        type: "session_input_consumed",
+        itemId: "msg_tick",
+        itemType: "message",
+        clearedPendingId: cleared,
+        data: { role: "user", origin: "loop", content: [{ type: "input_text", text: "check CI" }] },
+      });
+
+      const state = useChatStore.getState();
+      expect(state.pendingUserMessages).toEqual([mine]);
+      const [tickBlock] = state.blocks as UserMessageBlock[];
+      expect(tickBlock).toMatchObject({ type: "user_message", origin: "loop" });
+      expect(tickBlock?.content).toEqual([{ type: "input_text", text: "check CI" }]);
+    });
+
+    it("a replayed /loop run leaves the user's own pending message alone", () => {
+      // The run is already committed, e.g. its mirrored item beat this event through the
+      // stream. Acknowledging it again must not drop the message the user has pending.
+      const tickEvent: SessionInputConsumedEvent = {
+        type: "session_input_consumed",
+        itemId: "msg_tick",
+        itemType: "message",
+        clearedPendingId: null,
+        data: { role: "user", origin: "loop", content: [{ type: "input_text", text: "check CI" }] },
+      };
+      useChatStore.setState({ blocks: [], pendingUserMessages: [] });
+      handleSessionEvent(tickEvent);
+      const mine = { tempId: "pend_mine", content: [{ type: "input_text" as const, text: "hi" }] };
+      useChatStore.setState({ pendingUserMessages: [mine] });
+
+      handleSessionEvent(tickEvent);
+
+      const state = useChatStore.getState();
+      expect(state.pendingUserMessages).toEqual([mine]);
+      expect(state.blocks).toHaveLength(1);
+    });
+  });
+
+  describe("slash_command (claude-native skill / surfaced command)", () => {
+    it("pops the FIFO head of pendingUserMessages so the optimistic bubble clears", () => {
+      // Claude-native skips `session.input.consumed` for slash invocations;
+      // the slash_command output_item is the only ack, so it must clear
+      // the optimistic bubble that `send` parked in `pendingUserMessages`.
+      useChatStore.setState({
+        blocks: [],
+        pendingUserMessages: [
+          { tempId: "pend_1", content: [{ type: "input_text", text: "/mlflow-bug" }] },
+          { tempId: "pend_2", content: [{ type: "input_text", text: "next" }] },
+        ],
+      });
+
+      const event: StreamEvent = {
+        type: "slash_command",
+        kind: "skill",
+        name: "mlflow-bug",
+        arguments: "",
+        output: null,
+        agentName: "claude-native-ui",
+        itemId: "item_slash_1",
+        responseId: "resp_slash_1",
+      };
+      handleSessionEvent(event);
+
+      expect(useChatStore.getState().pendingUserMessages).toEqual([
+        { tempId: "pend_2", content: [{ type: "input_text", text: "next" }] },
+      ]);
+    });
+
+    it("is a no-op when pendingUserMessages is empty (observing client)", () => {
+      useChatStore.setState({ blocks: [], pendingUserMessages: [] });
+
+      const event: StreamEvent = {
+        type: "slash_command",
+        kind: "command",
+        name: "clear",
+        arguments: "",
+        output: null,
+        agentName: "claude-native-ui",
+        itemId: "item_slash_2",
+        responseId: "resp_slash_2",
+      };
+      handleSessionEvent(event);
+
+      expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+    });
+
     const command = (clearedPendingId: string | null): StreamEvent => ({
       type: "slash_command",
       kind: "skill",
@@ -12158,107 +12259,6 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       resolvePost!();
       await sending;
       expect(useChatStore.getState().pendingUserMessages).toEqual([mine]);
-    });
-  });
-
-  describe("slash_command (claude-native skill / surfaced command)", () => {
-    it("pops the FIFO head of pendingUserMessages so the optimistic bubble clears", () => {
-      // Claude-native skips `session.input.consumed` for slash invocations;
-      // the slash_command output_item is the only ack, so it must clear
-      // the optimistic bubble that `send` parked in `pendingUserMessages`.
-      useChatStore.setState({
-        blocks: [],
-        pendingUserMessages: [
-          { tempId: "pend_1", content: [{ type: "input_text", text: "/mlflow-bug" }] },
-          { tempId: "pend_2", content: [{ type: "input_text", text: "next" }] },
-        ],
-      });
-
-      const event: StreamEvent = {
-        type: "slash_command",
-        kind: "skill",
-        name: "mlflow-bug",
-        arguments: "",
-        output: null,
-        agentName: "claude-native-ui",
-        itemId: "item_slash_1",
-        responseId: "resp_slash_1",
-      };
-      handleSessionEvent(event);
-
-      expect(useChatStore.getState().pendingUserMessages).toEqual([
-        { tempId: "pend_2", content: [{ type: "input_text", text: "next" }] },
-      ]);
-    });
-
-    it("is a no-op when pendingUserMessages is empty (observing client)", () => {
-      useChatStore.setState({ blocks: [], pendingUserMessages: [] });
-
-      const event: StreamEvent = {
-        type: "slash_command",
-        kind: "command",
-        name: "clear",
-        arguments: "",
-        output: null,
-        agentName: "claude-native-ui",
-        itemId: "item_slash_2",
-        responseId: "resp_slash_2",
-      };
-      handleSessionEvent(event);
-
-      expect(useChatStore.getState().pendingUserMessages).toEqual([]);
-    });
-
-    it.each([
-      ["names no pending entry", null],
-      ["names an entry this client never held", "pending_tick"],
-    ])("a /loop run that %s leaves the user's own pending message alone", (_, cleared) => {
-      // A tick queued behind a busy turn is consumed before the message the user sent
-      // after it. It was never an optimistic bubble here, so the FIFO head is not its.
-      const mine = {
-        tempId: "pend_mine",
-        content: [
-          { type: "input_image" as const, file_id: "file_1", filename: "shot.png" },
-          { type: "input_text" as const, text: "look at this" },
-        ],
-      };
-      useChatStore.setState({ blocks: [], pendingUserMessages: [mine] });
-
-      handleSessionEvent({
-        type: "session_input_consumed",
-        itemId: "msg_tick",
-        itemType: "message",
-        clearedPendingId: cleared,
-        data: { role: "user", origin: "loop", content: [{ type: "input_text", text: "check CI" }] },
-      });
-
-      const state = useChatStore.getState();
-      expect(state.pendingUserMessages).toEqual([mine]);
-      const [tickBlock] = state.blocks as UserMessageBlock[];
-      expect(tickBlock).toMatchObject({ type: "user_message", origin: "loop" });
-      expect(tickBlock?.content).toEqual([{ type: "input_text", text: "check CI" }]);
-    });
-
-    it("a replayed /loop run leaves the user's own pending message alone", () => {
-      // The run is already committed, e.g. its mirrored item beat this event through the
-      // stream. Acknowledging it again must not drop the message the user has pending.
-      const tickEvent: SessionInputConsumedEvent = {
-        type: "session_input_consumed",
-        itemId: "msg_tick",
-        itemType: "message",
-        clearedPendingId: null,
-        data: { role: "user", origin: "loop", content: [{ type: "input_text", text: "check CI" }] },
-      };
-      useChatStore.setState({ blocks: [], pendingUserMessages: [] });
-      handleSessionEvent(tickEvent);
-      const mine = { tempId: "pend_mine", content: [{ type: "input_text" as const, text: "hi" }] };
-      useChatStore.setState({ pendingUserMessages: [mine] });
-
-      handleSessionEvent(tickEvent);
-
-      const state = useChatStore.getState();
-      expect(state.pendingUserMessages).toEqual([mine]);
-      expect(state.blocks).toHaveLength(1);
     });
   });
 
