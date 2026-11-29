@@ -7,6 +7,7 @@ tests cover the bookkeeping behind each; these check the rendered result.
 
 from __future__ import annotations
 
+import contextlib
 import re
 from pathlib import Path
 
@@ -21,8 +22,10 @@ from tests.e2e_ui.files._diffs_review import (
     commit_then_edit,
     file_header,
     follow_link,
+    longest_block_ms,
     open_diffs,
     open_find,
+    start_heartbeat,
     workspace_tab,
 )
 from tests.e2e_ui.files._files_page import set_rail_width
@@ -488,7 +491,8 @@ def test_the_header_and_toolbar_fit_a_narrowing_rail(
 ) -> None:
     """As the rail narrows, the review's header and toolbar stay inside it, Commits and
     Changes stay reachable (the tabs fold into a picker at the narrowest), and the toolbar's
-    view options move into its menu."""
+    view options move into its menu. ⌘K offers the review's commands only while the rail
+    shows it."""
     base_url, session_id = git_session
     commit_then_edit(_repository(tmp_path), _MODULES)
     sidebar, review = open_diffs(page, base_url, session_id, WIDE)
@@ -510,6 +514,75 @@ def test_the_header_and_toolbar_fit_a_narrowing_rail(
     for label in ("Skip test files", "Hide whitespace changes", "Collapse all files"):
         expect(menu.get_by_role("menuitem", name=label)).to_be_visible()
     page.keyboard.press("Escape")
+
+    # The review's commands go from ⌘K while the rail is hidden, and come back with it.
+    assert _palette_offers(page, "Search changed files")
+    page.locator("header.chat-header").get_by_role("button", name="Collapse right panel").click()
+    expect(review).to_be_hidden()
+    assert not _palette_offers(page, "Search changed files")
+    open_right_rail(page)
+    expect(review).to_be_visible()
+    assert _palette_offers(page, "Search changed files")
+
+
+def _palette_offers(page: Page, label: str) -> bool:
+    """Whether ⌘K lists a row starting with ``label``; the palette closes again either way."""
+    page.keyboard.press("ControlOrMeta+k")
+    palette = page.get_by_test_id("command-palette-input")
+    expect(palette).to_be_focused(timeout=10_000)
+    palette.fill(label)
+    rows = page.get_by_role("option", name=re.compile(rf"^{re.escape(label)}"))
+    # The rows filter as the query lands; give them a moment before reading the count.
+    with contextlib.suppress(AssertionError):
+        expect(rows.first).to_be_visible(timeout=2_000)
+    offered = rows.count() > 0
+    page.keyboard.press("Escape")
+    expect(palette).to_have_count(0)
+    return offered
+
+
+# The longest stall the page may show during an expensive step, generous for a slow CI machine.
+# It bounds the stall only; it says nothing about how the work is split.
+_LONGEST_BLOCK_MS = 2_000
+
+
+def test_a_million_line_review_loads_and_find_searches_it_without_a_long_stall(
+    page: Page,
+    git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
+    tmp_path: Path,
+) -> None:
+    """A review of 100 files of 10,000 changed lines each loads, and find searches all of it
+    without stalling the page's main thread for more than two seconds at a time."""
+    base_url, session_id = git_session
+    files = {
+        f"generated/review/File{index:03}.ts": (
+            "",
+            "".join(f"export const value{index}_{line} = 'large';\n" for line in range(10_000)),
+        )
+        for index in range(100)
+    }
+    commit_then_edit(_repository(tmp_path), files)
+    _sidebar, review = open_diffs(page, base_url, session_id, WIDE)
+    expect(review.get_by_test_id("diff-review-file-count")).to_have_text(
+        "100 files", timeout=120_000
+    )
+
+    # One match per file: every file's 10,000 lines are loaded and searched.
+    query = open_find(page, review)
+    status = page.get_by_test_id("diff-review-find-status")
+    start_heartbeat(page)
+    query.fill("_9999 ")
+    expect(status).to_have_text(re.compile(r"^\d+ of 100$"), timeout=120_000)
+    # No stall while it searched lasted longer than the bound.
+    blocked = longest_block_ms(page)
+    assert blocked < _LONGEST_BLOCK_MS, f"find blocked the page for {blocked:.0f} ms"
+
+    # A line deep in the first file is found and brought into view.
+    query.fill("value0_5000 ")
+    expect(status).to_have_text("1 of 1", timeout=30_000)
+    expect(review.get_by_text("export const value0_5000 = 'large';")).to_be_in_viewport(
+        timeout=30_000
+    )
 
 
 # The rich diff's look, read from the rendered page: an added section's bar and tint, a changed

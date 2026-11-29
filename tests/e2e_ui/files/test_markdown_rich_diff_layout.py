@@ -10,13 +10,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from playwright.sync_api import Locator, Page, expect
 
 from tests.e2e_ui.files._diffs_review import (
     choose_in_tree,
     commit_then_edit,
+    longest_block_ms,
     open_diffs,
     open_find,
+    start_heartbeat,
 )
 from tests.e2e_ui.sessions.test_workspace_sidebar_v2 import (
     git_session,  # noqa: F401 — shared real-host fixture
@@ -880,3 +883,84 @@ def test_the_end_of_the_scroll_shows_the_real_last_section(
     # The edited first paragraph is two sections, removed and added: 2,001 in all.
     assert last["index"] == "2001" and last["text"].startswith("Paragraph 1999 says"), last
     assert last["inView"], last
+
+
+# --- Near the rich diff's limits --------------------------------------------------------------
+
+_FILLER = "words " * 30
+# Each case is near or past the rich diff's limits for one document or one block.
+_LARGE_MARKDOWN: dict[str, str] = {
+    # About 1 MB of paragraphs, near the document limit.
+    "paragraphs": "".join(f"Paragraph {index} says {_FILLER}old.\n\n" for index in range(4_800)),
+    # One 8,000-row table, past the document's node limit.
+    "table": "| Row | Name | Value |\n| --- | --- | --- |\n"
+    + "".join(f"| {index} | name {index} | value {index} old |\n" for index in range(8_000)),
+    # One paragraph of about 170 KB, heavy with inline formatting.
+    "inline_paragraph": " ".join(
+        f"**bold {index}** _em {index}_ `code {index}` [link](https://example.com/{index})"
+        for index in range(2_400)
+    )
+    + " old.\n",
+}
+# The longest stall the page may show while a large rich diff is prepared or scrolled, generous
+# for a slow CI machine. It bounds the stall only; it says nothing about how the work is split.
+_LONGEST_BLOCK_MS = 2_000
+# What each case shows: the whole rich diff, the whole file too large, or the rich diff with a
+# notice in place of one block too large to show.
+_EXPECTED_OUTCOME = {
+    "paragraphs": "complete",
+    "table": "too large",
+    "inline_paragraph": "a block too large",
+}
+
+
+@pytest.mark.parametrize("case", list(_LARGE_MARKDOWN))
+def test_a_large_rich_diff_near_its_limits_shows_and_scrolls_without_a_long_stall(
+    page: Page,
+    git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
+    tmp_path: Path,
+    case: str,
+) -> None:
+    """A Markdown file near or past the rich diff's limits shows what its case expects, and the
+    review wheels to its end; neither preparing nor wheeling stalls the page's main thread for
+    more than two seconds at a time."""
+    before = _LARGE_MARKDOWN[case]
+    after = before.replace(" old", " new")
+    review = _open_review(page, git_session, tmp_path, {"docs/large.md": (before, after)})
+    toggle = review.get_by_role("button", name="Rich diff of docs/large.md")
+    expect(toggle).to_be_visible(timeout=60_000)
+    start_heartbeat(page)
+    toggle.click()
+
+    preview = review.get_by_test_id("markdown-diff-preview")
+    complete = preview.locator("[data-markdown-diff-complete]")
+    # Matched within the status alone: a text match over the whole diff re-reads every node.
+    too_large = preview.locator(
+        "[role=status]", has_text="This file is too large for a rich diff."
+    )
+    expect(complete.or_(too_large)).to_have_count(1, timeout=60_000)
+    oversized = preview.locator(".markdown-diff-oversized").count()
+    outcome = (
+        "too large" if too_large.count() else "a block too large" if oversized else "complete"
+    )
+    assert outcome == _EXPECTED_OUTCOME[case], f"{case}: got {outcome}"
+    # No stall from the click to the outcome lasted longer than the bound.
+    blocked = longest_block_ms(page)
+    assert blocked < _LONGEST_BLOCK_MS, f"{case}: preparing blocked the page for {blocked:.0f} ms"
+
+    # The wheel reaches the review's end, with the heartbeat sampling the page on the way.
+    page.locator("[data-perf-scroller]").hover()
+    at_end = """() => {
+      const scroller = document.querySelector("[data-perf-scroller]");
+      return scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1;
+    }"""
+    start_heartbeat(page)
+    for _ in range(2_000):
+        if page.evaluate(at_end):
+            break
+        page.mouse.wheel(0, 5_000)
+        page.wait_for_timeout(30)
+    page.wait_for_function(at_end, timeout=10_000)
+    # No stall while wheeling lasted longer than the bound.
+    blocked = longest_block_ms(page)
+    assert blocked < _LONGEST_BLOCK_MS, f"{case}: scrolling blocked the page for {blocked:.0f} ms"
