@@ -22,6 +22,9 @@ export interface AvailableAgent {
   // the agent's spec. Lets the picker recognise Codex vs Claude agents
   // by kind rather than by name slug.
   harness: string | null;
+  // Configured in the agent bundle. Older servers and name-only rows omit it.
+  default_model?: string | null;
+  supports_model_override?: boolean;
   // Skills bundled in the agent spec (name + one-line description).
   // Shown while discovery loads; the skills endpoint returns the effective catalog.
   // Empty on older servers without the field.
@@ -132,6 +135,8 @@ interface BuiltinAgentWire {
   name: string;
   description?: string | null;
   harness?: string | null;
+  default_model?: string | null;
+  supports_model_override?: boolean;
   skills?: SkillSummary[];
   // True only for server-seeded built-ins (deterministic id). Absent on
   // older servers, where every catalog row degrades to a protected entry.
@@ -193,6 +198,8 @@ function agentFromWire(a: BuiltinAgentWire): AvailableAgent {
     display_name: displayNameForAgent(a.name, a.harness),
     description: a.description ?? null,
     harness: a.harness ?? null,
+    default_model: a.default_model,
+    supports_model_override: a.supports_model_override,
     skills: a.skills ?? [],
     // Omit rather than set to undefined so toEqual comparisons aren't
     // sensitive to absent-vs-undefined. Logic that reads builtin treats
@@ -315,6 +322,8 @@ interface AgentObjectWire {
   name: string;
   description?: string | null;
   harness?: string | null;
+  default_model?: string | null;
+  supports_model_override?: boolean;
   skills?: SkillSummary[];
 }
 
@@ -338,6 +347,8 @@ export async function prefetchAvailableAgentDetails(
     );
     if (!res.ok) return;
     const json = (await res.json()) as AgentObjectWire;
+    // The session may have switched agents since discovery.
+    if (json.id !== agent.id) return;
     // Prefix match: patches the bare list and every pinned variant alike.
     queryClient.setQueriesData<AvailableAgent[]>({ queryKey: ["available-agents"] }, (prev) => {
       if (!prev) return prev;
@@ -349,6 +360,8 @@ export async function prefetchAvailableAgentDetails(
               display_name: displayNameForAgent(json.name, json.harness),
               description: json.description ?? null,
               harness: json.harness ?? null,
+              default_model: json.default_model,
+              supports_model_override: json.supports_model_override,
               skills: json.skills ?? [],
             },
       );

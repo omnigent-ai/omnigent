@@ -47,6 +47,7 @@ import type { SessionListWireItem } from "@/lib/sessionListCache";
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 
 import { authenticatedFetch } from "@/lib/identity";
@@ -3553,9 +3554,87 @@ describe("NewChatLandingScreen create flow", () => {
     expect(body.reasoning_effort).toBe("high");
   });
 
-  it("omits model_override / reasoning_effort for a non-claude-native agent", async () => {
-    // hello_world (harness null) has no permission-mode capability, so the
-    // model/effort picker never renders and the create carries no model/effort.
+  it.each([
+    { action: "keeps its configured model", expectedModel: undefined },
+    {
+      action: "selects the host's default model for a registered agent with a legacy SDK name",
+      expectedModel: "sdk-fast",
+      seeded: true,
+    },
+    {
+      action: "enters a model ID after switching SDKs",
+      expectedModel: "custom/reviewer",
+      expectedHarness: "codex",
+    },
+  ])("a custom SDK agent on a host $action", async ({ expectedModel, expectedHarness, seeded }) => {
+    setAgents([
+      agent({
+        id: "ag_sdk",
+        name: "reviewer",
+        display_name: "Reviewer",
+        harness: seeded ? "claude_sdk" : "claude-sdk",
+        builtin: seeded ?? false,
+        default_model: "sdk-balanced",
+        supports_model_override: true,
+      }),
+    ]);
+    const models = [
+      { id: "sdk-fast", displayName: "Fast", isDefault: true },
+      { id: "sdk-balanced", displayName: "Balanced" },
+    ];
+    vi.mocked(useHostModelOptions).mockImplementation(
+      (hostId, harness, enabled) =>
+        ({
+          data:
+            hostId === "host_1" && harness === "claude-sdk" && enabled !== false
+              ? models
+              : undefined,
+          isLoading: false,
+        }) as ReturnType<typeof useHostModelOptions>,
+    );
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ id: "conv_sdk" }),
+    } as Response);
+
+    renderLanding();
+    await waitForWorkspaceSeed();
+    const picker = screen.getByTestId("new-chat-landing-agent-select");
+    expect(picker).toHaveAccessibleName(/balanced/i);
+    fireEvent.pointerDown(picker, { button: 0 });
+    if (!seeded) fireEvent.click(screen.getByTestId("new-chat-landing-custom-agents"));
+    fireEvent.click(screen.getByTestId("new-chat-landing-agent-config-ag_sdk"));
+    if (expectedModel) {
+      fireEvent.click(screen.getByTestId("new-chat-landing-agent-model-sdk-fast"));
+    }
+    if (expectedHarness) {
+      pickSelectOption("new-chat-landing-config-harness", "Codex");
+      expect(screen.queryByTestId("new-chat-landing-agent-model-sdk-fast")).toBeNull();
+      const modelInput = screen.getByRole("textbox", { name: "Model ID" });
+      expect(modelInput).toHaveValue("");
+      const defaultRow = screen.getByTestId("new-chat-landing-agent-model-default");
+      const user = userEvent.setup();
+      defaultRow.focus();
+      await user.keyboard("{ArrowUp}");
+      await waitFor(() => expect(modelInput).toHaveFocus());
+      await user.keyboard("custom/reviewer{ArrowDown}");
+      await waitFor(() => expect(defaultRow).toHaveFocus());
+      expect(modelInput).toHaveValue(expectedModel);
+    }
+    fireEvent.keyDown(screen.getByTestId("new-chat-landing-agent-models"), { key: "Escape" });
+    typeMessage("go");
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+
+    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(1));
+    const [, init] = vi.mocked(authenticatedFetch).mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(init.body as string);
+    expect(body).toMatchObject({ agent_id: "ag_sdk", host_id: "host_1" });
+    expect(body.model_override).toBe(expectedModel);
+    expect(body.harness_override).toBe(expectedHarness);
+    expect(body.reasoning_effort).toBeUndefined();
+  });
+
+  it("omits model and effort for a legacy agent with no explicit pick", async () => {
     setAgents([agent()]);
     vi.mocked(authenticatedFetch).mockResolvedValueOnce({
       ok: true,

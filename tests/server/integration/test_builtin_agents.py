@@ -134,20 +134,29 @@ async def test_list_builtin_agents_returns_registered_templates(
     # the list. A non-None value here would mean the route invented a
     # harness for an unreadable spec.
     assert all(a["harness"] is None for a in body["data"])
+    assert all(a["default_model"] is None for a in body["data"])
+    assert all(a["supports_model_override"] is False for a in body["data"])
     # Same degradation for skills: an unreadable spec yields an empty
     # list, not an error and not invented entries.
     assert all(a["skills"] == [] for a in body["data"])
 
 
 @pytest.mark.parametrize(
-    "harness",
-    ["codex", "claude-sdk"],
+    ("harness", "executor_model", "supports_override"),
+    [
+        ("codex", "gpt-5.4", True),
+        ("claude-sdk", None, True),
+        ("qwen-code", None, True),
+        ("jcode", None, False),
+    ],
 )
 async def test_list_builtin_agents_exposes_harness_from_spec(
     agent_store: SqlAlchemyAgentStore,
     artifact_store: LocalArtifactStore,
     agents_client: httpx.AsyncClient,
     harness: str,
+    executor_model: str | None,
+    supports_override: bool,
 ) -> None:
     """
     ``GET /v1/agents`` reports each agent's ``harness`` from its spec's
@@ -162,7 +171,12 @@ async def test_list_builtin_agents_exposes_harness_from_spec(
     """
     bundle = build_agent_bundle(
         name="custom-reviewer",
-        executor={"type": "omnigent", "config": {"harness": harness}},
+        executor={
+            "type": "omnigent",
+            "config": {"harness": harness},
+            **({"model": executor_model} if executor_model else {}),
+        },
+        include_llm=executor_model is None,
     )
     _register_builtin_agent(
         agent_store,
@@ -180,6 +194,9 @@ async def test_list_builtin_agents_exposes_harness_from_spec(
     # A None here means the bundle failed to load; a different value
     # means the route read the wrong spec field.
     assert entry["harness"] == harness
+    # The legacy llm.model in build_agent_bundle defaults to the agent name.
+    assert entry["default_model"] == (executor_model or "custom-reviewer")
+    assert entry["supports_model_override"] is supports_override
 
 
 async def test_list_builtin_agents_exposes_declared_terminals_from_spec(

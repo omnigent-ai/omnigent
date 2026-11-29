@@ -18,7 +18,9 @@ from omnigent.entities import (
     Agent,
 )
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.models.model_override import harness_supports_model_override
 from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
+from omnigent.runner.routing import runner_dispatch_harness
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.server._elicitation_registry import (
@@ -425,6 +427,8 @@ def _to_agent_object(
     # Harness/kind for the UI; None until the spec loads (mirrors the
     # GET /v1/agents catalog so both endpoints report it consistently).
     harness: str | None = None
+    default_model: str | None = None
+    supports_model_override = False
     # Prefer the stored entity's description; fall back to the spec's
     # top-level description when the stored value is unset (single-file
     # YAML agents don't persist it at registration today). Lets the
@@ -436,6 +440,10 @@ def _to_agent_object(
                 agent.id, agent.bundle_location, expand_env=agent.operator_authored
             )
             harness = loaded.spec.executor.harness_kind
+            default_model = loaded.spec.executor.model
+            supports_model_override = harness_supports_model_override(
+                runner_dispatch_harness(loaded.spec)
+            )
             if description is None:
                 description = loaded.spec.description
             # Declared terminal names, in spec order — the Web UI
@@ -496,6 +504,8 @@ def _to_agent_object(
         created_at=agent.created_at,
         updated_at=agent.updated_at,
         harness=harness,
+        default_model=default_model,
+        supports_model_override=supports_model_override,
         mcp_servers=mcp_servers,
         mcp_registry_editable=mcp_registry_editable,
         mcp_servers_editable=(

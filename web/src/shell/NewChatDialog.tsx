@@ -108,6 +108,7 @@ import {
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { iconForAgent } from "@/components/agentIcon";
 import claudeCodeLogo from "@/assets/claude-code-logo.svg";
@@ -178,6 +179,7 @@ import {
   isCodexHarness,
   isNativeCursorHarness,
   isNativeOpenCodeHarness,
+  isSdkHarness,
   MIN_TMUX_VERSION,
   skillInvocationPrefix,
   supportsNativeShellInput,
@@ -302,6 +304,8 @@ import {
   type SmartRoutingUnavailableCause,
 } from "@/lib/smartRoutingAvailability";
 import {
+  BUILTIN_AGENTS,
+  isAcpHarnessAgent,
   partitionAgentsByKind,
   partitionPickerEntries,
   selectableSessionAgents,
@@ -2170,6 +2174,7 @@ interface LandingDraft {
   devinPermissionMode: string;
   pickedHarness: string | null;
   pickedModel: string;
+  customModelPick?: { agentId: string; hostId: string; harness: string; value: string };
   pickedEffort: string;
   costControlMode: CostControlMode;
   // Whether the agent / workspace slots still hold an untouched project-config
@@ -2630,6 +2635,7 @@ function NewChatLandingContent({
           ...landingDraft,
           pickedAgentId: null,
           pickedHarness: null,
+          customModelPick: undefined,
           selectedHostId: null,
           sandboxSelected: false,
           sandboxProvider: null,
@@ -3100,6 +3106,7 @@ function NewChatLandingContent({
   // An explicit pick rides along and is remembered (seeded back on a later visit
   // via the harness-seed effect below).
   const [pickedModel, _setPickedModel] = useState<string>(() => restoredDraft?.pickedModel ?? "");
+  const [customModelPick, setCustomModelPick] = useState(restoredDraft?.customModelPick);
   const [pickedEffort, setPickedEffort] = useState<string>(() => restoredDraft?.pickedEffort ?? "");
   const [pickerEdits, setPickerEdits] = useState<{
     agentId: string | null;
@@ -3226,6 +3233,7 @@ function NewChatLandingContent({
     devinPermissionMode,
     pickedHarness,
     pickedModel,
+    customModelPick,
     pickedEffort,
     costControlMode,
     agentFromConfig: agentFromConfigRef.current,
@@ -3698,7 +3706,7 @@ function NewChatLandingContent({
     pickedAgentId !== null &&
     pickedAgentId !== PENDING_AGENT_ID &&
     !agentList.some((agent) => agent.id === pickedAgentId);
-  const selectedAgent = useMemo(
+  const selectedAgent = useMemo<AvailableAgent | undefined>(
     () =>
       effectiveAgentId === PENDING_AGENT_ID && pendingAgent
         ? ({
@@ -3715,6 +3723,40 @@ function NewChatLandingContent({
   // The selected native harness persists and restores harness-specific model,
   // effort, and permission knobs.
   const selectedNativeHarness = nativeCodingAgentForAvailableAgent(selectedAgent)?.harness ?? null;
+  const isCustomSdkAgent = (agent: AvailableAgent | undefined) =>
+    agent?.harness != null &&
+    agent.id !== PENDING_AGENT_ID &&
+    (agent.builtin === false ||
+      !!agent.mine ||
+      !!agent.sessionId ||
+      !BUILTIN_AGENTS.has(agent.name)) &&
+    !isNativeCodingAgent(agent) &&
+    !isAcpHarnessAgent(agent) &&
+    (agent.supports_model_override ??
+      (isSdkHarness(agent.harness) || agent.harness in brainHarnessLabelsAll));
+  const customSdk =
+    hostSelected && isCustomSdkAgent(selectedAgent) && !isAutoHarness(pickedHarness)
+      ? (pickedHarness ?? selectedAgent?.harness)
+      : null;
+  const customModelValue =
+    customModelPick &&
+    customSdk === customModelPick.harness &&
+    selectedAgent?.id === customModelPick.agentId &&
+    selectedHostId === customModelPick.hostId
+      ? customModelPick.value
+      : "";
+  const customModel = customModelValue.trim();
+  const customDefaultModel = selectedAgent?.default_model ?? null;
+  const customCatalogHarness =
+    customSdk === "claude" || customSdk === "claude_sdk" ? "claude-sdk" : customSdk;
+  const customSdkHasCatalog =
+    customCatalogHarness === "claude-sdk" || customCatalogHarness === "pi";
+  const customHostModels = useHostModelOptions(
+    selectedHostId,
+    customCatalogHarness ?? "",
+    customSdkHasCatalog && selectedHost?.status === "online",
+    { poll: false },
+  );
   // Probe only the selected, available harness. Older hosts without readiness
   // metadata remain eligible, matching the picker's setup warnings. A CLI that
   // missed its version check still launches, so its catalog stays loadable.
@@ -3968,6 +4010,7 @@ function NewChatLandingContent({
     return rest;
   }, [brainHarnessLabelsAll, brainRoutable]);
   const isEntryConfigurable = (agent: AvailableAgent) =>
+    (hostSelected && isCustomSdkAgent(agent)) ||
     (sandboxHasModelCatalog && agent.id === effectiveAgentId) ||
     nativeAgentHasModelSettings(agent) ||
     agentHasAdvancedSettings(agent, brainHarnessLabelsAll);
@@ -4103,6 +4146,14 @@ function NewChatLandingContent({
         devinPermissionMode;
       return [{ label: "Permission mode", value: devinValue }, ...routingRow];
     }
+    if (customSdk) {
+      const model = customModel || customDefaultModel;
+      const row = customHostModels.data?.find((option) => option.id === model);
+      return [
+        { label: "SDK", value: brainHarnessLabelsAll[customSdk] ?? customSdk },
+        { label: "Model", value: row ? nativeModelLabel(row) : model || "Agent default" },
+      ];
+    }
     if (selectedAgent?.harness != null && selectedAgent.harness in brainHarnessLabelsAll) {
       const active = pickedHarness ?? selectedAgent.harness;
       return [{ label: "SDK", value: brainHarnessLabelsAll[active] ?? active }, ...routingRow];
@@ -4120,6 +4171,10 @@ function NewChatLandingContent({
     supportsDevinPermission,
     devinPermissionMode,
     supportsModelPicker,
+    customSdk,
+    customModel,
+    customDefaultModel,
+    customHostModels.data,
     selectedAgent,
     brainHarnessLabelsAll,
     routingOn,
@@ -4185,7 +4240,7 @@ function NewChatLandingContent({
     ? sandboxPreviewEnabled && sandboxInferenceConfigured
     : selectedNativeHarness !== null && canLoadHostModels(selectedNativeHarness);
   const modelCatalogAvailability: ModelCatalogAvailability | undefined =
-    harnessTriggerDetails.some((row) => row.label === "Model") && !routingOn
+    !customSdk && harnessTriggerDetails.some((row) => row.label === "Model") && !routingOn
       ? pickerModelOptions.length > 0
         ? "available"
         : !modelCatalogLookupEnabled || pickerModelsLoading
@@ -4430,7 +4485,7 @@ function NewChatLandingContent({
   // Smart Routing owns the model while it is on, so the menu keeps
   // "Models unavailable" and offers no harness Default row.
   const sandboxOffersHarnessDefault = sandboxUsesHarnessDefault && !routingOn;
-  const modelSection: ComposerConfigSection | undefined =
+  const nativeModelSection: ComposerConfigSection | undefined =
     sandboxHasModelCatalog ||
     supportsModelPicker ||
     supportsPermissionMode ||
@@ -4502,6 +4557,54 @@ function NewChatLandingContent({
           ],
         }
       : undefined;
+  const chooseCustomModel = (value: string) => {
+    if (customSdk && selectedAgent && selectedHostId)
+      setCustomModelPick({
+        agentId: selectedAgent.id,
+        hostId: selectedHostId,
+        harness: customSdk,
+        value,
+      });
+  };
+  const modelSection: ComposerConfigSection | undefined = customSdk
+    ? {
+        testId: "new-chat-landing-agent-models",
+        header: "Models",
+        leading: (
+          <DropdownMenuItem asChild onSelect={(event) => event.preventDefault()}>
+            <Input
+              role="textbox"
+              aria-label="Model ID"
+              placeholder="Enter model ID"
+              value={customModelValue}
+              onChange={(event) => chooseCustomModel(event.target.value)}
+              onKeyDown={(event) => {
+                if (!["Tab", "Escape", "ArrowUp", "ArrowDown"].includes(event.key))
+                  event.stopPropagation();
+              }}
+            />
+          </DropdownMenuItem>
+        ),
+        choices: [
+          {
+            key: "__default__",
+            label: customDefaultModel ? `Agent default (${customDefaultModel})` : "Agent default",
+            checked: !customModel,
+            onSelect: () => chooseCustomModel(""),
+            testId: "new-chat-landing-agent-model-default",
+          },
+          ...(customSdkHasCatalog ? (customHostModels.data ?? []) : []).map((option) => ({
+            key: option.id,
+            label: nativeModelLabel(option),
+            checked: option.id === customModel,
+            onSelect: () => chooseCustomModel(option.id),
+            testId: `new-chat-landing-agent-model-${option.id}`,
+            title: nativeModelTooltip(option),
+            modelOption: option,
+          })),
+        ],
+      }
+    : nativeModelSection;
   const effortSection: ComposerConfigSection | undefined =
     pickerEffortOptions.length > 0
       ? {
@@ -6419,8 +6522,9 @@ function NewChatLandingContent({
       // `currentFusionCombo` (which falls back to a real combo), so resolve the
       // SAME way here — otherwise Create would send a combo Devin no longer
       // offers while the picker showed a different one.
-      const submittedModel =
-        fusionSelected && pickerFusion !== undefined
+      const submittedModel = customSdk
+        ? customModel
+        : fusionSelected && pickerFusion !== undefined
           ? currentFusionCombo(pickerFusion, fusionModelUid).modelUid
           : pickedModel;
       const normalizedModelOverride =
@@ -6430,7 +6534,8 @@ function NewChatLandingContent({
         // `modelPicker`), so — like codex-native — pin the pick by harness or
         // the New-Chat selection never reaches `_auto_create_devin_terminal`
         // and Devin launches on its own config default.
-        (sandboxHasModelCatalog ||
+        (customSdk ||
+          sandboxHasModelCatalog ||
           agentSupportsModelPicker ||
           nativeAgent?.harness === "codex-native" ||
           nativeAgent?.harness === "devin-native") &&
@@ -6451,7 +6556,9 @@ function NewChatLandingContent({
       // Resolved default (shown when nothing is pinned): the catalog's default
       // row's provider-facing model id, else its row id.
       const defaultModelRow = pickerModelOptions.find((option) => option.isDefault);
-      const resolvedDefaultModel = defaultModelRow?.model ?? defaultModelRow?.id ?? null;
+      const initialModel = customSdk
+        ? (normalizedModelOverride ?? customDefaultModel)
+        : (defaultModelRow?.model ?? defaultModelRow?.id ?? null);
 
       // Prepend each "@"-tagged path as an attachment marker on its own line —
       // the same wording the native executors emit and that title-seeding
@@ -6642,14 +6749,14 @@ function NewChatLandingContent({
                 // optimistic composer shows the model/effort/harness/routing being
                 // created, not state projected from the previously active session.
                 modelOverride: normalizedModelOverride,
-                llmModel: resolvedDefaultModel,
+                llmModel: initialModel,
                 reasoningEffort: normalizedReasoningEffort,
                 // The RESOLVED native wrapper harness (e.g. "codex-native"), not the
                 // usually-null pickedHarness for a native agent — so the temp page
                 // adapter can re-derive the native model/effort/permission identity.
                 harness: smartRoutingHarnessSelected
                   ? null
-                  : (selectedNativeHarness ?? pickedHarness ?? null),
+                  : (selectedNativeHarness ?? pickedHarness ?? customSdk ?? null),
                 costControlModeOverride: costControlOverride ?? null,
                 boundAgentId: effectiveAgentId,
                 // Name (not just id) so the in-session temp composer can evaluate
