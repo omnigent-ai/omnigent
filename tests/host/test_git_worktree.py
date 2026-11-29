@@ -886,6 +886,27 @@ def test_failed_worktree_checkout_leaves_branch_free_for_retry(git_repo: Path) -
     assert _current_branch(Path(created.worktree_path)) == "worktree-retry"
 
 
+def test_failed_post_checkout_hook_leaves_branch_free_for_retry(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    """A failing ``post-checkout`` hook rolls back the new worktree and its branch."""
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    hook = hooks / "post-checkout"
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    _git(git_repo, "config", "core.hooksPath", str(hooks))
+
+    with pytest.raises(WorktreeError, match="git worktree add failed"):
+        create_worktree(repo_path=str(git_repo), branch_name="worktree-hook")
+    assert _worktree_count(git_repo) == 1
+    assert not _branch_exists(git_repo, "worktree-hook")
+
+    hook.unlink()
+    created = create_worktree(repo_path=str(git_repo), branch_name="worktree-hook")
+    assert _current_branch(Path(created.worktree_path)) == "worktree-hook"
+
+
 @dataclass
 class _TimedGit:
     """Real git under a fake clock that advances by a set time per command.
@@ -1044,8 +1065,7 @@ def test_create_worktree_rollback_gets_remaining_budget_or_metadata_bound(
 ) -> None:
     """A failed checkout's rollback uses the rest of the budget, and a reserve kept back
     from fetch, add and checkout lets the whole failure path finish within ``timeout_s``."""
-    subdirectory_source = _subdirectory_repo_with_unfetched_base(git_repo)
-    source = subdirectory_source if subdirectory else git_repo
+    source = _subdirectory_repo_with_unfetched_base(git_repo) if subdirectory else git_repo
     timed_git.elapsed_s["checkout"] = checkout_elapsed_s
     if checkout_times_out:
         timed_git.time_out.add("checkout")
