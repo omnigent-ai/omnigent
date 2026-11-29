@@ -1,6 +1,7 @@
-import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook } from "@testing-library/react";
 import { StrictMode } from "react";
 import type * as StickToBottomModule from "use-stick-to-bottom";
+import { useStickToBottom } from "use-stick-to-bottom";
 import { afterEach, expect, it, vi } from "vitest";
 import type * as ChatBubblePartsModule from "./chatBubbleParts";
 import type { Bubble } from "@/lib/renderItems";
@@ -43,6 +44,7 @@ function makeScroller() {
     offsetHeight: { value: viewport },
     offsetWidth: { value: 800 },
     scrollHeight: {
+      configurable: true,
       get: () => {
         const wrapper = scrollEl.firstElementChild as HTMLElement | null;
         if (!wrapper) return viewport;
@@ -152,6 +154,8 @@ afterEach(() => {
   vi.useRealTimers();
   useChatStore.setState({ conversationId: null });
   lock.state = { isAtBottom: true, escapedFromLock: false, scrollTop: 0 };
+  lock.stopScroll = vi.fn();
+  lock.scrollToBottom = vi.fn();
 });
 
 it("mounts the incoming bottom first, and returns to a saved middle anchor", async () => {
@@ -226,6 +230,56 @@ it("mounts the incoming bottom first, and returns to a saved middle anchor", asy
   act(() => vi.advanceTimersByTime(50));
   await act(async () => {});
   expect(topVisibleRow(scrollEl)).toEqual(beforePrepend);
+});
+
+it("does not treat its bottom restoration after a shrink as a reader escape", async () => {
+  vi.useFakeTimers();
+  stubRowRects();
+  const scrollEl = makeScroller();
+  const stick = renderHook(() => useStickToBottom({ initial: "instant", resize: "instant" }));
+  act(() => {
+    stick.result.current.scrollRef(scrollEl);
+    stick.result.current.contentRef(document.createElement("div"));
+  });
+  lock.state = stick.result.current.state;
+  lock.stopScroll = vi.fn(stick.result.current.stopScroll);
+  lock.scrollToBottom = vi.fn(stick.result.current.scrollToBottom);
+  useChatStore.setState({ conversationId: "shrink-restore" });
+  render(transcript(scrollEl, "shrink-restore", bubbles("shrink-restore")), {
+    container: scrollEl,
+  });
+  await act(async () => {});
+  act(() => fireEvent.scroll(scrollEl));
+  await act(async () => vi.advanceTimersByTimeAsync(1));
+  act(() => {
+    lock.state.scrollTop = scrollEl.scrollHeight - viewport - 1;
+    fireEvent.scroll(scrollEl);
+  });
+  await act(async () => vi.advanceTimersByTimeAsync(1));
+  const height = scrollEl.scrollHeight;
+  const heightRead = vi.spyOn(scrollEl, "scrollHeight", "get").mockReturnValue(height - 3);
+  await act(async () => vi.advanceTimersByTimeAsync(16));
+  act(() => fireEvent.scroll(scrollEl));
+  await act(async () => vi.advanceTimersByTimeAsync(1));
+  heightRead.mockReturnValue(height);
+  act(() => {
+    void stick.result.current.scrollToBottom({
+      animation: "instant",
+      wait: true,
+      preserveScrollPosition: true,
+    });
+  });
+  await act(async () => vi.advanceTimersByTimeAsync(160));
+  expect(scrollEl.scrollHeight - viewport - scrollEl.scrollTop).toBeLessThanOrEqual(1);
+  expect(lock.state.isAtBottom).toBe(true);
+  expect(lock.state.escapedFromLock).toBe(false);
+  act(() => {
+    scrollEl.scrollTop -= 20;
+    fireEvent.scroll(scrollEl);
+  });
+  await act(async () => vi.advanceTimersByTimeAsync(1));
+  expect(lock.state.isAtBottom).toBe(false);
+  expect(lock.state.escapedFromLock).toBe(true);
 });
 
 it("mounts the bottom when a scroll element attaches after an empty initial render", () => {
