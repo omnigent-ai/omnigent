@@ -806,6 +806,9 @@ export function VirtualBubbleList({
   const listOffsetRef = useRef<{ el: HTMLElement; offset: number; scrollable: boolean } | null>(
     null,
   );
+  // Whether scrollMargin was measured in a scrollable layout; like the observer,
+  // the prepend hold compares list offsets only within one. Null before a measure.
+  const scrollMarginScrollableRef = useRef<boolean | null>(null);
   useLayoutEffect(() => {
     const wrapper = wrapperRef.current;
     if (!wrapper || !scrollEl) return;
@@ -830,6 +833,10 @@ export function VirtualBubbleList({
       // bottom-aligned, so the list's offset moves with every growth; only a
       // scrollable transcript's offset reflects content above the list.
       const scrollable = scrollEl.scrollHeight - scrollEl.clientHeight > 1;
+      // A prepend commit's own measure already includes the shift the hold writes.
+      if (!prependCommitRef.current) {
+        scrollMarginScrollableRef.current = scrollable;
+      }
       if (observed) {
         const previous = listOffsetRef.current;
         listOffsetRef.current = { el: scrollEl, offset, scrollable };
@@ -1220,19 +1227,27 @@ export function VirtualBubbleList({
         scrollEl.scrollTop
       : null;
     let total = delta;
-    if (restoringRef.current === conversationId && offsetAfter !== null && scrollMargin !== 0) {
-      total += offsetAfter - scrollMargin;
-      if (listOffsetRef.current?.el === scrollEl) {
-        listOffsetRef.current = {
-          el: scrollEl,
-          offset: offsetAfter,
-          scrollable: scrollEl.scrollHeight - scrollEl.clientHeight > 1,
-        };
-      }
-    }
+    // A bottom-aligned (shorter than its viewport) transcript's offset moves with
+    // every growth, so the shift is only comparable when scrollMargin was
+    // measured in a scrollable layout.
+    const coversAboveList =
+      restoringRef.current === conversationId &&
+      offsetAfter !== null &&
+      scrollMargin !== 0 &&
+      scrollMarginScrollableRef.current === true;
+    if (coversAboveList) total += offsetAfter - scrollMargin;
     if (total <= 0) return;
     // A transcript shorter than its viewport has no offset to hold yet.
     if (scrollEl.scrollHeight - scrollEl.clientHeight <= 1) return;
+    // Rebaseline the observer only when this write carries the above-list shift;
+    // a skipped write must leave the baseline for the observer to correct.
+    if (coversAboveList && listOffsetRef.current?.el === scrollEl) {
+      listOffsetRef.current = {
+        el: scrollEl,
+        offset: offsetAfter,
+        scrollable: scrollEl.scrollHeight - scrollEl.clientHeight > 1,
+      };
+    }
     // Write the offset through StickToBottom's state so it doesn't read the
     // write as a reader scroll.
     c.state.scrollTop = scrollEl.scrollTop + total;

@@ -464,19 +464,17 @@ it("keeps a renamed top bubble's row across a history prepend", () => {
   );
 });
 
-it("holds the reader's place across a warm return's prepend that shrinks content above the list", async () => {
+// A fake transcript scroller: 500px viewport over 5000px content. Its scrollTop
+// delegates to the library's scroller once that exists, so reads and writes stay
+// on one element as in production; before that it reads 1000px, so the
+// mount-time measure sees a scrolled transcript.
+function fakeTranscriptScroller() {
   const scrollEl = document.createElement("div");
   Object.defineProperties(scrollEl, {
-    scrollTop: { configurable: true, writable: true, value: 1_000 },
     clientHeight: { configurable: true, value: 500 },
     scrollHeight: { configurable: true, value: 5_000 },
   });
   scrollEl.getBoundingClientRect = () => ({ top: 0 }) as DOMRect;
-
-  const row = (itemId: string): Bubble => ({ ...bubble, itemId });
-  const before = ["user-0", "user-1", "user-2", "user-3", "user-4"].map(row);
-  // The fake's scrollTop delegates to the library's scroller once it exists,
-  // so reads and writes stay on one element as in production.
   const libHolder: { scroller: HTMLElement | null } = { scroller: null };
   Object.defineProperty(scrollEl, "scrollTop", {
     configurable: true,
@@ -485,41 +483,24 @@ it("holds the reader's place across a warm return's prepend that shrinks content
       if (libHolder.scroller) libHolder.scroller.scrollTop = value;
     },
   });
-  const view = render(list(false, scrollEl, vi.fn(), false, before, "conv-a"));
+  return { scrollEl, libHolder };
+}
+
+function mountTranscript(
+  view: { container: HTMLElement },
+  libHolder: { scroller: HTMLElement | null },
+) {
   const wrapper = view.container.querySelector<HTMLElement>("[data-index]")!.parentElement!;
-  // The wrapper's rect tracks its content position (rect.top = contentTop -
-  // scrollTop), so the offset arithmetic stays scroll-invariant.
-  let contentTop = 0;
-  wrapper.getBoundingClientRect = () => ({ top: contentTop - scrollEl.scrollTop }) as DOMRect;
   const libScroller = wrapper.closest('[role="log"]')!.firstElementChild as HTMLElement;
   libHolder.scroller = libScroller;
-  libScroller.scrollTop = 1_000;
-  // A warm return switches conversations, which resets the observer's offset
-  // baseline for the reused scroller; the returning reader mid-scrolls again.
-  view.rerender(list(false, scrollEl, vi.fn(), false, before, "conv-b"));
-  scrollEl.scrollTop = 2_000;
+  return { wrapper, libScroller };
+}
 
-  // The history merge lands and the loading indicator above the list unmounts
-  // in the same commit: the content above the list shrinks by 54px (38 + gap).
-  contentTop = 946;
-  view.rerender(
-    list(false, scrollEl, vi.fn(), false, ["older-0", "older-1"].map(row).concat(before), "conv-b"),
-  );
-
-  // Two 200px rows prepended (+400) minus the 54px indicator: with no baseline
-  // the hold moves by the whole content shift, so the rows under it stay put.
-  expect(libScroller.scrollTop).toBe(2_000 + 400 - 54);
-});
-
-it("leaves above-list shifts to the observer when paging within a session", () => {
-  const scrollEl = document.createElement("div");
-  Object.defineProperties(scrollEl, {
-    scrollTop: { configurable: true, writable: true, value: 1_000 },
-    clientHeight: { configurable: true, value: 500 },
-    scrollHeight: { configurable: true, value: 5_000 },
-  });
-  scrollEl.getBoundingClientRect = () => ({ top: 0 }) as DOMRect;
-
+// Stubs ResizeObserver with recorders, so a test can deliver observations to the
+// transcript's own observer (the one watching this scroller) when it chooses.
+// Deliveries repeat: the same observer stays registered across commits that
+// don't re-run the measuring effect.
+function recordResizeObservers(scrollEl: HTMLElement) {
   const observers: { callback: (records: unknown[]) => void; targets: Element[] }[] = [];
   class RecordingResizeObserver {
     callback: (records: unknown[]) => void;
@@ -531,29 +512,132 @@ it("leaves above-list shifts to the observer when paging within a session", () =
     observe(target: Element): void {
       this.targets.push(target);
     }
-    disconnect(): void {}
+    disconnect(): void {
+      this.targets = [];
+    }
     unobserve(): void {}
   }
   const realResizeObserver = globalThis.ResizeObserver;
   globalThis.ResizeObserver = RecordingResizeObserver as unknown as typeof ResizeObserver;
+  return {
+    deliver() {
+      const record = [{ contentRect: { height: 500 } }];
+      for (const observer of observers) {
+        if (observer.targets.includes(scrollEl)) observer.callback(record);
+      }
+    },
+    restore() {
+      globalThis.ResizeObserver = realResizeObserver;
+    },
+  };
+}
 
+it("holds the reader's place across a warm return's prepend that shrinks content above the list", () => {
+  const { scrollEl, libHolder } = fakeTranscriptScroller();
+  const observers = recordResizeObservers(scrollEl);
   const row = (itemId: string): Bubble => ({ ...bubble, itemId });
   const before = ["user-0", "user-1", "user-2", "user-3", "user-4"].map(row);
-  const libHolder: { scroller: HTMLElement | null } = { scroller: null };
-  Object.defineProperty(scrollEl, "scrollTop", {
-    configurable: true,
-    get: () => (libHolder.scroller ? libHolder.scroller.scrollTop : 1_000),
-    set: (value) => {
-      if (libHolder.scroller) libHolder.scroller.scrollTop = value;
-    },
-  });
-  let contentTop = 0;
+  // The wrapper's rect tracks its content position (rect.top = contentTop -
+  // scrollTop), so the offset arithmetic stays scroll-invariant. The mocked
+  // content starts 1000px down, and the indicator's unmount shrinks it to 946px
+  // (38px + gap).
+  let contentTop = 1_000;
+  try {
+    const view = render(list(false, scrollEl, vi.fn(), false, before, "conv-a"));
+    const { wrapper, libScroller } = mountTranscript(view, libHolder);
+    wrapper.getBoundingClientRect = () => ({ top: contentTop - scrollEl.scrollTop }) as DOMRect;
+    libScroller.scrollTop = 2_000;
+    // A warm return switches conversations, which resets the observer's offset
+    // baseline for the reused scroller; restoration is still active when the
+    // pending page lands.
+    view.rerender(list(false, scrollEl, vi.fn(), false, before, "conv-b"));
+    scrollEl.scrollTop = 2_000;
+    observers.deliver();
+
+    // The history merge lands and the loading indicator above the list unmounts
+    // in the same commit: the content above the list shrinks by 54px.
+    contentTop = 946;
+    view.rerender(
+      list(
+        false,
+        scrollEl,
+        vi.fn(),
+        false,
+        ["older-0", "older-1"].map(row).concat(before),
+        "conv-b",
+      ),
+    );
+
+    // Two 200px rows prepended (+400) minus the 54px indicator: the hold moves
+    // by the whole content shift, so the rows under it stay put.
+    expect(libScroller.scrollTop).toBe(2_000 + 400 - 54);
+
+    // The observer then delivers and must not compensate again: the hold's
+    // write rebaselined it.
+    observers.deliver();
+    expect(libScroller.scrollTop).toBe(2_000 + 400 - 54);
+  } finally {
+    observers.restore();
+    cleanup();
+  }
+});
+
+it("leaves a restore's negative shift to the observer when a rename-only prepend grows no rows", () => {
+  const { scrollEl, libHolder } = fakeTranscriptScroller();
+  const observers = recordResizeObservers(scrollEl);
+  const row = (itemId: string): Bubble => ({ ...bubble, itemId });
+  const before = [assistantBubble, ...["user-1", "user-2", "user-3", "user-4"].map(row)];
+  let contentTop = 1_000;
+  try {
+    const view = render(list(false, scrollEl, vi.fn(), false, before, "conv-a"));
+    const { wrapper, libScroller } = mountTranscript(view, libHolder);
+    wrapper.getBoundingClientRect = () => ({ top: contentTop - scrollEl.scrollTop }) as DOMRect;
+    libScroller.scrollTop = 2_000;
+    // Same warm return as above; the observer re-baselines the returned-to
+    // conversation before the pending page lands.
+    view.rerender(list(false, scrollEl, vi.fn(), false, before, "conv-b"));
+    scrollEl.scrollTop = 2_000;
+    observers.deliver();
+
+    // The page adds earlier tool work inside the top reply's collapsed section:
+    // its key changes but no row's visible height does, and the loading
+    // indicator above the list unmounts in the same commit (-54px).
+    contentTop = 946;
+    const renamedTop: Bubble = {
+      ...assistantBubble,
+      stableId: "assistant-0",
+      items: [
+        { kind: "text", itemId: "assistant-0", text: "earlier tool work", final: true },
+        ...assistantBubble.items,
+      ],
+    };
+    view.rerender(
+      list(false, scrollEl, vi.fn(), false, [renamedTop, ...before.slice(1)], "conv-b"),
+    );
+
+    // The net movement is negative, so the hold skips its write and must leave
+    // the observer's baseline alone.
+    expect(libScroller.scrollTop).toBe(2_000);
+
+    // The observer then delivers and compensates the 54px shift itself.
+    observers.deliver();
+    expect(libScroller.scrollTop).toBe(2_000 - 54);
+  } finally {
+    observers.restore();
+    cleanup();
+  }
+});
+
+it("leaves above-list shifts to the observer when paging within a session", () => {
+  const { scrollEl, libHolder } = fakeTranscriptScroller();
+  const observers = recordResizeObservers(scrollEl);
+  const row = (itemId: string): Bubble => ({ ...bubble, itemId });
+  const before = ["user-0", "user-1", "user-2", "user-3", "user-4"].map(row);
+  let contentTop = 1_000;
   try {
     const view = render(list(false, scrollEl, vi.fn(), false, before));
-    const wrapper = view.container.querySelector<HTMLElement>("[data-index]")!.parentElement!;
+    const { wrapper, libScroller } = mountTranscript(view, libHolder);
     wrapper.getBoundingClientRect = () => ({ top: contentTop - scrollEl.scrollTop }) as DOMRect;
-    const libScroller = wrapper.closest('[role="log"]')!.firstElementChild as HTMLElement;
-    libHolder.scroller = libScroller;
     libScroller.scrollTop = 1_000;
 
     // The page lands: two rows prepend and the loading indicator above the
@@ -568,13 +652,10 @@ it("leaves above-list shifts to the observer when paging within a session", () =
     // The transcript's own observer (the one watching this scroller) then
     // delivers and compensates the indicator's shift; the library's and any
     // others are left alone.
-    const record = [{ contentRect: { height: 500 } }];
-    for (const observer of observers.splice(0)) {
-      if (observer.targets.includes(scrollEl)) observer.callback(record);
-    }
+    observers.deliver();
     expect(libScroller.scrollTop).toBe(1_000 + 400 - 54);
   } finally {
-    globalThis.ResizeObserver = realResizeObserver;
+    observers.restore();
     cleanup();
   }
 });
