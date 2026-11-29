@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from omnigent.entities.project_ticket import DEFAULT_STAGE_NAMES
+from omnigent.server import project_memory_review as memory_review
 from omnigent.server import project_reliability as reliability
 
 STAGES = [
@@ -600,3 +601,49 @@ async def test_a_running_worker_with_new_output_is_left_alone(world) -> None:
         worker.next_position += 1  # a tool call or message landed
         await world.loop.check_project("p1", None, now=minute * MINUTE)
     assert world.inputs.sent == [] and world.tickets.notes == []
+
+
+def test_memory_review_is_off_unless_the_project_turns_it_on() -> None:
+    assert not memory_review.review_settings({}).enabled
+    assert not memory_review.review_settings({"memory_review": {"enabled": "yes"}}).enabled
+    on = memory_review.review_settings({"memory_review": {"enabled": True, "hours": 0.1}})
+    assert on.enabled and on.interval_s == 24 * 3600 and on.idle_s == 15 * MINUTE
+
+
+async def test_a_role_reviews_its_memory_once_after_finished_work(world) -> None:
+    project = world.projects.get()
+    project.config = {
+        "reliability": {"enabled": False},
+        "memory_review": {"enabled": True, "hours": 24, "idle_minutes": 15},
+    }
+    world.loop.app.state.memory_available = lambda: True
+    world.projects.list_identities = lambda *a, **k: [
+        SimpleNamespace(id="pm", active_session_id="pm-session")
+    ]
+    pm = world.conversations.convs["pm-session"] = FakeConv("pm-session", updated_at=1000)
+    hour = 60 * MINUTE
+
+    def reviews() -> list[str]:
+        return [text for sid, text in world.inputs.sent if sid == "pm-session"]
+
+    # Not while the work is fresh, then once it has sat idle; the idle Lead has no new work.
+    await world.loop.check_project("p1", None, now=1000 + 10 * MINUTE)
+    assert reviews() == []
+    await world.loop.check_project("p1", None, now=1000 + 16 * MINUTE)
+    assert len(reviews()) == 1 and reviews()[0].startswith("[Memory review]")
+    assert [sid for sid, _ in world.inputs.sent] == ["pm-session"]
+    # The review's own turn isn't new work, even a day later and after a restart.
+    pm.updated_at = int(1000 + 17 * MINUTE)
+    await world.loop.check_project("p1", None, now=1000 + 20 * MINUTE)
+    restarted = world.new_loop()
+    restarted.app.state.memory_available = lambda: True
+    await restarted.check_project("p1", None, now=1000 + 25 * hour)
+    assert len(reviews()) == 1
+    # New work after the interval gets the next review.
+    pm.updated_at = int(1000 + 26 * hour)
+    await restarted.check_project("p1", None, now=1000 + 26 * hour + 16 * MINUTE)
+    assert len(reviews()) == 2 and "since your last memory review" in reviews()[1]
+    # Turning it off forgets the schedule.
+    project.config["memory_review"] = {"enabled": False}
+    await restarted.check_project("p1", None, now=1000 + 27 * hour)
+    assert restarted.state["p1"].memory_reviews == {}

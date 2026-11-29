@@ -50,6 +50,9 @@ from omnigent.entities.project_ticket import (
     TicketLabel,
     UpdateTicket,
 )
+from omnigent.server import project_memory_review as memory_review
+from omnigent.server.project_identities import ORCHESTRATOR_IDENTITY_ID
+from omnigent.server.project_memory_review import RoleReview
 from omnigent.server.project_router import (
     project_router,
     router_session_id,
@@ -349,6 +352,8 @@ class ProjectState:
     mid_turn: dict[str, MidTurn] = field(default_factory=dict)
     # Ticket id -> the ticket's updated_at when the Lead was last reminded it's waiting to ship.
     ship_reminded: dict[str, int] = field(default_factory=dict)
+    # Role id -> when its session was last asked to review its memory.
+    memory_reviews: dict[str, RoleReview] = field(default_factory=dict)
 
 
 @dataclass
@@ -381,9 +386,12 @@ def _dump_ladders(state: dict[str, ProjectState]) -> dict[str, Any]:
             },
             "escalated": sorted(project.escalated),
             "ship_reminded": dict(project.ship_reminded),
+            "memory_reviews": {
+                role_id: asdict(review) for role_id, review in project.memory_reviews.items()
+            },
         }
         for project_id, project in state.items()
-        if project.tickets or project.escalated or project.ship_reminded
+        if project.tickets or project.escalated or project.ship_reminded or project.memory_reviews
     }
 
 
@@ -411,6 +419,14 @@ def _load_ladders(now: float) -> dict[str, ProjectState]:
                 str(ticket_id): int(mark)
                 for ticket_id, mark in (entry.get("ship_reminded") or {}).items()
             }
+            memory_reviews = {
+                str(role_id): RoleReview(
+                    at=float(review["at"]),
+                    activity_at=int(review["activity_at"]),
+                    settled=bool(review.get("settled", True)),
+                )
+                for role_id, review in (entry.get("memory_reviews") or {}).items()
+            }
         except (AttributeError, KeyError, TypeError, ValueError):
             continue
         loaded[str(project_id)] = ProjectState(
@@ -418,6 +434,7 @@ def _load_ladders(now: float) -> dict[str, ProjectState]:
             escalated=escalated & set(tickets),
             started_at=now,
             ship_reminded=ship_reminded,
+            memory_reviews=memory_reviews,
         )
     return loaded
 
@@ -594,6 +611,7 @@ class ReliabilityLoop:
             return
         config = settings(project.config)
         state = self.state.setdefault(project.id, ProjectState(started_at=now))
+        await self._check_memory_reviews(project, state, now)
         if not config.enabled:
             state.tickets.clear()
             state.escalated.clear()
@@ -1240,6 +1258,40 @@ class ReliabilityLoop:
             state.escalated.discard(ticket_id)
             if ladder is not None:
                 ladder.step = RESTART
+
+    # -- memory review -------------------------------------------------------
+
+    async def _check_memory_reviews(self, project: Any, state: ProjectState, now: float) -> None:
+        """Ask each role whose finished work is new to review its memory; see the module."""
+        review = memory_review.review_settings(project.config)
+        available = getattr(self.app.state, "memory_available", None)
+        if not review.enabled or available is None or not available():
+            state.memory_reviews.clear()
+            return
+        identities = await asyncio.to_thread(
+            self._notifications.projects.list_identities, project.id, user_id=project.user_id
+        )
+        roles = [(identity.id, identity.active_session_id) for identity in identities]
+        if project.main_session_id:
+            roles.append((ORCHESTRATOR_IDENTITY_ID, project.main_session_id))
+        sent = 0
+        for role_id, session_id in roles:
+            view = await self._session(session_id) if session_id else None
+            if view is None:
+                state.memory_reviews.pop(role_id, None)
+                continue
+            last = state.memory_reviews.get(role_id)
+            if last is not None:
+                memory_review.settle(last, status=view.status, activity_at=view.activity_at)
+            if sent >= memory_review.MAX_PER_PASS or not memory_review.review_due(
+                last, review, status=view.status, activity_at=view.activity_at, now=now
+            ):
+                continue
+            await self._send(
+                view.id, memory_review.review_message(last.at if last else None), project.user_id
+            )
+            state.memory_reviews[role_id] = RoleReview(at=now, activity_at=view.activity_at)
+            sent += 1
 
     # -- periodic review -----------------------------------------------------
 
