@@ -2763,6 +2763,7 @@ function NewChatLandingContent({
     ) => { placed: File[]; refused: File[] }
   >(() => ({ placed: [], refused: [] }));
   const chipTokensRef = useRef<() => readonly string[]>(() => []);
+  const dechipFileRef = useRef<(file: File) => void>(() => {});
 
   // Attachments for the first message — same affordances as the in-session
   // composer (paperclip + paste); carried to ChatPage via the pending
@@ -2782,6 +2783,10 @@ function NewChatLandingContent({
     clearError,
   } = useComposerAttachments({
     initialFiles: handoff?.files ?? restoredDraft?.files ?? [],
+    // A file leaving the tray turns its chips back into plain text.
+    onRemoved: (removed) => {
+      for (const file of removed) dechipFileRef.current(file);
+    },
     onPasteChips:
       composerEngine === "codemirror"
         ? (pasted, target, trayFiles) => attachPastedFilesRef.current(pasted, target, trayFiles)
@@ -5692,6 +5697,7 @@ function NewChatLandingContent({
   draftRef.current.mentions = { files: mentionedItems, sessions: mentionedSessions };
   attachPastedFilesRef.current = attachPastedFiles;
   chipTokensRef.current = ownedChipTokens;
+  dechipFileRef.current = dechipFile;
   const skillCommandNames = useMemo(() => Object.keys(skillCommands), [skillCommands]);
   const taggedMentions = useMemo(
     () =>
@@ -7820,14 +7826,7 @@ function NewChatLandingContent({
                       }}
                     />
                     {/* Pending attachments — image thumbnails (click to view) + file rows. */}
-                    {/* A removed file's chips stay in the text, as plain text. */}
-                    <ComposerAttachments
-                      files={files}
-                      onRemove={(index) => {
-                        dechipFile(files[index]!);
-                        removeFile(index);
-                      }}
-                    />
+                    <ComposerAttachments files={files} onRemove={removeFile} />
                     {/* Rejected-attachment feedback: unsupported type or too large */}
                     {attachmentError !== null && (
                       <ComposerFeedbackRow

@@ -2990,6 +2990,7 @@ function ComposerImpl(
     ) => { placed: File[]; refused: File[] }
   >(() => ({ placed: [], refused: [] }));
   const chipTokensRef = useRef<() => readonly string[]>(() => []);
+  const dechipFileRef = useRef<(file: File) => void>(() => {});
   // Attachments — same hook as the landing composer; the live composer's
   // own side effects (dirty tracking, desktop refocus) stay in the
   // callbacks so the hook never learns about sessions or focus.
@@ -3011,8 +3012,10 @@ function ComposerImpl(
       // after attaching (the file picker / paperclip button steals it).
       if (!isMobileRef.current) textareaRef.current?.focus();
     },
-    onRemoved: () => {
+    onRemoved: (removed) => {
       dirtyRef.current = true;
+      // A file leaving the tray turns its chips back into plain text.
+      for (const file of removed) dechipFileRef.current(file);
     },
     onPasteChips:
       composerEngine === "codemirror"
@@ -3379,6 +3382,7 @@ function ComposerImpl(
   const hasMentions = liveMentions.length > 0;
   attachPastedFilesRef.current = attachPastedFiles;
   chipTokensRef.current = ownedChipTokens;
+  dechipFileRef.current = dechipFile;
   const sendContext = { mentions: liveMentions, reviewComments: localReviewComments };
   // Review comments are appended at send, which can make a bare `!` a command.
   const outgoingClassifyText = useMemo(
@@ -4882,14 +4886,7 @@ function ComposerImpl(
           attachments: (
             <>
               {/* Pending attachments — image thumbnails (click to view) + file rows. */}
-              {/* A removed file's chips stay in the text, as plain text. */}
-              <ComposerAttachments
-                files={files}
-                onRemove={(index) => {
-                  dechipFile(files[index]!);
-                  removeFile(index);
-                }}
-              />
+              <ComposerAttachments files={files} onRemove={removeFile} />
               {/* Rejected-attachment feedback: unsupported type or too large */}
               {attachmentError !== null && (
                 <ComposerFeedbackRow tone="error">{attachmentError}</ComposerFeedbackRow>

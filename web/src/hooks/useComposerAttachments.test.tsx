@@ -113,7 +113,8 @@ describe("useComposerAttachments", () => {
 
     expect(result.current.files).toEqual([notes]);
     expect(result.current.attachmentError).toContain("bundle.zip");
-    expect(onRemoved).toHaveBeenCalledOnce();
+    // The removed files are reported, so a composer can drop their chips.
+    expect(onRemoved).toHaveBeenCalledExactlyOnceWith([zip]);
   });
 
   it("starts empty by default and seeds from initialFiles", () => {
@@ -188,15 +189,16 @@ describe("useComposerAttachments", () => {
     expect(onAccepted).toHaveBeenCalledTimes(1);
   });
 
-  it("fires onRemoved after a removal", () => {
+  it("fires onRemoved with the removed file after a removal", () => {
     const onRemoved = vi.fn();
+    const notes = textFile();
     const { result } = renderHook(() =>
-      useComposerAttachments({ initialFiles: [textFile()], onRemoved }),
+      useComposerAttachments({ initialFiles: [notes], onRemoved }),
     );
 
     act(() => result.current.removeFile(0));
 
-    expect(onRemoved).toHaveBeenCalledTimes(1);
+    expect(onRemoved).toHaveBeenCalledExactlyOnceWith([notes]);
     expect(result.current.files).toEqual([]);
   });
 

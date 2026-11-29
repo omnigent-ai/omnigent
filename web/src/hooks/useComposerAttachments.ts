@@ -27,8 +27,8 @@ export interface UseComposerAttachmentsOptions {
    * list. Receives the accepted files.
    */
   onAccepted?: (accepted: File[]) => void;
-  /** Runs after a removal. */
-  onRemoved?: () => void;
+  /** Runs after a removal, a tile's or a policy recheck's, with the files removed. */
+  onRemoved?: (removed: File[]) => void;
   /**
    * Insert pasted files as chips at the paste's caret, each a reference to its file in the tray.
    * Receives only validated files; a large plain-text paste arrives as one `.txt` file. Returns the
@@ -120,7 +120,7 @@ export function useComposerAttachments({
     if (errors.length === 0) return;
     setFiles(accepted);
     setAttachmentError(errors.join("\n"));
-    onRemovedRef.current?.();
+    onRemovedRef.current?.(filesRef.current.filter((file) => !accepted.includes(file)));
   }, [policy]);
 
   // Also sets or clears attachmentError.
@@ -150,9 +150,10 @@ export function useComposerAttachments({
   );
 
   const removeFile = useCallback((index: number) => {
+    const removed = filesRef.current.slice(index, index + 1);
     setFiles((prev) => prev.filter((_, i) => i !== index));
     setAttachmentError(null);
-    onRemovedRef.current?.();
+    onRemovedRef.current?.(removed);
   }, []);
 
   const replaceFiles = useCallback(
