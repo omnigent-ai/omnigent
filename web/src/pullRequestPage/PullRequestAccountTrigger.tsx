@@ -31,6 +31,7 @@ import { usePullRequestMethodServed } from "./pullRequestPageRoute";
 import {
   forgetRepositoryAccounts,
   repositoryKeyOfUrl,
+  repositoryWritesUnresolved,
   shownLogin,
 } from "./pullRequestAccountScope";
 
@@ -129,7 +130,9 @@ export function PullRequestAccountTrigger({
   const queryClient = useQueryClient();
   const setPreference = useSetPullRequestPreference(changeSession);
   const served = usePullRequestMethodServed(changeSession, "setPullRequestAccount");
-  const held = useRepositoryChangesHeld(prUrl);
+  const stateHeld = useRepositoryChangesHeld(prUrl);
+  // Read again each render, as the menu opens, and at the choice: other stores hold writes too.
+  const held = stateHeld || repositoryWritesUnresolved(queryClient, prUrl);
   const login = shownLogin(info.auth.selected_account);
   const accounts = (info.auth.accounts ?? []).filter((option) => shownLogin(option.login));
   const switchable = accountSwitchingOffered(info, served) && accounts.length > 1;
@@ -147,6 +150,7 @@ export function PullRequestAccountTrigger({
   }
   const busy = setPreference.isPending || held;
   const choose = (chosen: string) => {
+    if (repositoryWritesUnresolved(queryClient, prUrl)) return;
     setPreference.mutate(
       { account: chosen, pr_url: prUrl },
       {

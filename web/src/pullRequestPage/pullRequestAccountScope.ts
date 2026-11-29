@@ -5,7 +5,15 @@
 import type { QueryClient } from "@tanstack/react-query";
 
 import { getSessionHost } from "@/lib/sessionHost";
-import { pullRequestUrlKey } from "@/lib/pullRequestStateHolds";
+import { pullRequestStateChangesHeld, pullRequestUrlKey } from "@/lib/pullRequestStateHolds";
+import { draftOwner } from "@/lib/workspaceDraftOwner";
+import { listCommentEdits } from "@/pullRequestComments/commentEditStore";
+import {
+  hostPendingChangeInFlight,
+  pendingDiscardsSending,
+  pendingHoldsOf,
+} from "@/pullRequestReviews/pendingReviewChanges";
+import { pendingSubmitsOf } from "@/pullRequestReviews/reviewSubmit";
 import type { PullRequestInfo } from "@/newPullRequestPage/hooks/usePullRequests";
 
 /** GitHub's login format: letters, digits and single inner hyphens, at most 39 characters. */
@@ -81,4 +89,38 @@ function withoutAccount(info: PullRequestInfo): PullRequestInfo {
     ...(info.selected_account !== undefined ? { selected_account: null } : {}),
     ...(info.auth ? { auth: { ...info.auth, selected_account: null } } : {}),
   };
+}
+
+/** Whether a write to the PR at `url` is out, or GitHub may have made it without confirming. */
+function writeUnresolved(owner: string, url: string): boolean {
+  return (
+    pullRequestStateChangesHeld(url) ||
+    hostPendingChangeInFlight(url) ||
+    pendingHoldsOf(owner, url).length > 0 ||
+    pendingDiscardsSending(owner, url).length > 0 ||
+    pendingSubmitsOf(owner, url).length > 0 ||
+    listCommentEdits(owner, url).some(
+      ({ entry }) => entry.pending !== null || entry.unknown !== null,
+    )
+  );
+}
+
+/**
+ * Whether any PR of `prUrl`'s repository the page knows, read through any session, has a state
+ * change, comment edit, review submit or pending-review change out or unconfirmed: the account
+ * those writes run as mustn't change under them.
+ */
+export function repositoryWritesUnresolved(queryClient: QueryClient, prUrl: string): boolean {
+  const repository = repositoryKeyOfUrl(prUrl);
+  if (repository === null) return false;
+  const urls = new Set([prUrl]);
+  for (const query of queryClient.getQueryCache().findAll({ queryKey: ["pr-page-github-info"] })) {
+    const keyed = query.queryKey[2];
+    const info = query.state.data as PullRequestInfo | undefined;
+    for (const url of [keyed, info?.selected_pr_url, info?.pr?.url]) {
+      if (typeof url === "string" && repositoryKeyOfUrl(url) === repository) urls.add(url);
+    }
+  }
+  const owner = draftOwner();
+  return [...urls].some((url) => writeUnresolved(owner, url));
 }

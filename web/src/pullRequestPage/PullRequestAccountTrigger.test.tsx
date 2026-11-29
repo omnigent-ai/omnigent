@@ -16,6 +16,15 @@ import type {
 } from "@/newPullRequestPage/hooks/usePullRequests";
 import { pullRequestRecordKey, sessionRecordOwner } from "@/lib/pullRequestRecord";
 
+import {
+  commentEditKey,
+  resetCommentEditsForTests,
+  updateCommentEdit,
+} from "@/pullRequestComments/commentEditStore";
+import type * as PendingReviewChangesModule from "@/pullRequestReviews/pendingReviewChanges";
+import type { PendingHold } from "@/pullRequestReviews/pendingReviewChanges";
+import { draftOwner } from "@/lib/workspaceDraftOwner";
+
 import type * as RouteModule from "./pullRequestPageRoute";
 import {
   headerAccountFor,
@@ -26,6 +35,13 @@ import { forgetRepositoryAccounts, shownLogin } from "./pullRequestAccountScope"
 
 const PR_URL = "https://github.com/acme/app/pull/7";
 const OTHER_PR_URL = "https://github.com/acme/app/pull/8";
+
+// Pending-review holds, by PR, as the review's store lists them for the workspace user.
+const pendingHolds = vi.hoisted(() => ({ byUrl: new Map<string, unknown[]>() }));
+vi.mock("@/pullRequestReviews/pendingReviewChanges", async (importOriginal) => ({
+  ...(await importOriginal<typeof PendingReviewChangesModule>()),
+  pendingHoldsOf: (_owner: string, prUrl: string) => pendingHolds.byUrl.get(prUrl) ?? [],
+}));
 
 const served = vi.hoisted(() => ({ methods: new Set<string>(["setPullRequestAccount"]) }));
 vi.mock("./pullRequestPageRoute", async (importOriginal) => ({
@@ -108,6 +124,8 @@ beforeEach(() => {
 });
 afterEach(() => {
   resetPullRequestStateHoldsForTests();
+  resetCommentEditsForTests();
+  pendingHolds.byUrl.clear();
   for (const session of ["conv_parent", "conv_child", "conv_elsewhere", "conv_unknown"]) {
     setSessionHost(session, null);
   }
@@ -164,6 +182,37 @@ describe("the header's account", () => {
     await userEvent.click(choice);
     expect(switches.sent).toEqual([]);
     act(() => release());
+  });
+
+  it("offers no switch while a comment edit on another PR of the repository is unconfirmed", async () => {
+    client.setQueryData(infoKey("conv_parent", OTHER_PR_URL), info("octo", OTHER_PR_URL));
+    act(() => {
+      updateCommentEdit(commentEditKey(draftOwner(), OTHER_PR_URL, "comment_1"), (entry) => ({
+        ...entry,
+        pending: { change: {} as never, requestId: "request_1" },
+      }));
+    });
+    renderTrigger(account());
+    await userEvent.click(screen.getByRole("button", { name: "Changes as @octo. Change" }));
+    const choice = within(await screen.findByRole("menu")).getByRole("menuitemradio", {
+      name: /@octo-work/,
+    });
+    expect(choice).toHaveAttribute("data-disabled");
+    await userEvent.click(choice);
+    expect(switches.sent).toEqual([]);
+  });
+
+  it("offers no switch while a pending-review change on another PR of the repository is held", async () => {
+    client.setQueryData(infoKey("conv_parent", OTHER_PR_URL), info("octo", OTHER_PR_URL));
+    pendingHolds.byUrl.set(OTHER_PR_URL, [{ id: "hold_1" } as unknown as PendingHold]);
+    renderTrigger(account());
+    await userEvent.click(screen.getByRole("button", { name: "Changes as @octo. Change" }));
+    const choice = within(await screen.findByRole("menu")).getByRole("menuitemradio", {
+      name: /@octo-work/,
+    });
+    expect(choice).toHaveAttribute("data-disabled");
+    await userEvent.click(choice);
+    expect(switches.sent).toEqual([]);
   });
 
   it("marks the parent's account unknown after a switch through the child, until it reads again", async () => {
