@@ -5,7 +5,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import type * as ChatBubblePartsModule from "./chatBubbleParts";
 import type { Bubble } from "@/lib/renderItems";
 import { useChatStore } from "@/store/chatStore";
-import { VirtualBubbleList } from "./Transcript";
+import { type TranscriptGeometry, VirtualBubbleList } from "./Transcript";
 
 vi.unmock("@tanstack/react-virtual");
 vi.mock("./chatBubbleParts", async (importOriginal) => ({
@@ -94,6 +94,7 @@ function transcript(
   conversationId: string,
   items: Bubble[],
   messageId?: string,
+  onGeometryChange: (geometry: TranscriptGeometry) => void = vi.fn(),
 ) {
   return (
     <VirtualBubbleList
@@ -106,7 +107,7 @@ function transcript(
       hasTasks={false}
       disableVirtualization={false}
       messageId={messageId}
-      onGeometryChange={vi.fn()}
+      onGeometryChange={onGeometryChange}
     />
   );
 }
@@ -255,6 +256,45 @@ it("waits for rows before restoring an initially empty conversation", async () =
   act(() => vi.advanceTimersByTime(50));
   await act(async () => {});
   const keys = mounts();
+  expect(keys.length).toBeGreaterThan(0);
+  expect(keys.every((key) => Number(key.split("-").at(-1)) > 85)).toBe(true);
+  expect(scrollEl.scrollHeight - viewport - scrollEl.scrollTop).toBeLessThanOrEqual(2);
+});
+
+it("does not replay an outgoing message jump in the incoming conversation", async () => {
+  vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"] });
+  stubRowRects();
+  const scrollEl = makeScroller();
+  const onGeometryChange = vi.fn<(geometry: TranscriptGeometry) => void>();
+  useChatStore.setState({ conversationId: "jump-a" });
+  const view = render(
+    transcript(scrollEl, "jump-a", bubbles("jump-a").slice(0, 55), undefined, onGeometryChange),
+    { container: scrollEl },
+  );
+  await act(async () => {});
+  act(() => vi.advanceTimersByTime(50));
+  await act(async () => {});
+  act(() => {
+    expect(onGeometryChange.mock.lastCall![0].scrollToItem("jump-a-50")).toBe(true);
+  });
+  expect(vi.getTimerCount()).toBeGreaterThan(0);
+  act(() => useChatStore.setState({ conversationId: "jump-b" }));
+  const mounts = recordMounts(scrollEl);
+  const scroll = vi.spyOn(scrollEl, "scrollTo");
+  view.rerender(transcript(scrollEl, "jump-b", bubbles("jump-b"), undefined, onGeometryChange));
+  await act(async () => {});
+  act(() => vi.advanceTimersByTime(200));
+  await act(async () => {});
+  const keys = mounts();
+  const writtenOffsets = scroll.mock.calls.map(([value]) => {
+    const options = value as number | ScrollToOptions;
+    return typeof options === "number" ? options : options.top;
+  });
+  expect(
+    writtenOffsets.every(
+      (offset) => offset !== undefined && offset > scrollEl.scrollHeight - 2 * viewport,
+    ),
+  ).toBe(true);
   expect(keys.length).toBeGreaterThan(0);
   expect(keys.every((key) => Number(key.split("-").at(-1)) > 85)).toBe(true);
   expect(scrollEl.scrollHeight - viewport - scrollEl.scrollTop).toBeLessThanOrEqual(2);

@@ -1091,6 +1091,8 @@ export function VirtualBubbleList({
   useLayoutEffect(() => {
     if (handoffOffset === null || !scrollEl) return;
     needsViewportHandoffRef.current = false;
+    // A pending index scroll belongs to the outgoing conversation.
+    virtualizer.cancelScroll?.();
     if (!prependCommitRef.current)
       virtualizer.shouldAdjustScrollPositionOnItemSizeChange = undefined;
     if (messageId) {
