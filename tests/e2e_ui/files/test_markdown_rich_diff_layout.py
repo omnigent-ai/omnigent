@@ -8,7 +8,6 @@ its width changes through its own container.
 
 from __future__ import annotations
 
-import time
 from pathlib import Path
 
 import pytest
@@ -17,8 +16,10 @@ from playwright.sync_api import Locator, Page, expect
 from tests.e2e_ui.files._diffs_review import (
     choose_in_tree,
     commit_then_edit,
+    longest_block_ms,
     open_diffs,
     open_find,
+    start_heartbeat,
 )
 from tests.e2e_ui.sessions.test_workspace_sidebar_v2 import (
     git_session,  # noqa: F401 — shared real-host fixture
@@ -901,6 +902,9 @@ _LARGE_MARKDOWN: dict[str, str] = {
     )
     + " old.\n",
 }
+# The longest the page may stay blocked while a large rich diff is prepared or scrolled: generous
+# for a slow CI machine, far below doing the whole document in one task.
+_LONGEST_BLOCK_MS = 2_000
 # The cases past a limit, which say so instead of showing the rich diff.
 _PAST_THE_LIMITS = {"table"}
 
@@ -912,19 +916,16 @@ def test_a_large_rich_diff_keeps_the_page_responsive_near_its_limits(
     tmp_path: Path,
     case: str,
 ) -> None:
-    """A Markdown file near or past the rich diff's limits: the page answers while the diff is
-    prepared, the file shows its rich diff or says it's too large, and the review wheels to its
-    end."""
+    """A Markdown file near or past the rich diff's limits shows its rich diff or says it's too
+    large, and the review wheels to its end; neither preparing nor scrolling blocks the page's
+    main thread for long."""
     before = _LARGE_MARKDOWN[case]
     after = before.replace(" old", " new")
     review = _open_review(page, git_session, tmp_path, {"docs/large.md": (before, after)})
     toggle = review.get_by_role("button", name="Rich diff of docs/large.md")
     expect(toggle).to_be_visible(timeout=60_000)
+    start_heartbeat(page)
     toggle.click()
-    # While the rich diff is prepared, the page still answers at once.
-    probe = time.monotonic()
-    page.evaluate("() => 1")
-    assert time.monotonic() - probe < 1, f"{case}: the page froze while the diff was prepared"
 
     preview = review.get_by_test_id("markdown-diff-preview")
     complete = preview.locator("[data-markdown-diff-complete]")
@@ -936,6 +937,9 @@ def test_a_large_rich_diff_keeps_the_page_responsive_near_its_limits(
     outcome = "too large" if too_large.count() else "complete"
     expected = "too large" if case in _PAST_THE_LIMITS else "complete"
     assert outcome == expected, f"{case}: expected the rich diff {expected}, got {outcome}"
+    # Preparing it, from the click to the outcome, never blocked the page for long.
+    blocked = longest_block_ms(page)
+    assert blocked < _LONGEST_BLOCK_MS, f"{case}: preparing blocked the page for {blocked:.0f} ms"
 
     # The wheel takes the review to its end, every block laid out on the way.
     page.locator("[data-perf-scroller]").hover()
@@ -943,12 +947,13 @@ def test_a_large_rich_diff_keeps_the_page_responsive_near_its_limits(
       const scroller = document.querySelector("[data-perf-scroller]");
       return scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1;
     }"""
+    start_heartbeat(page)
     for _ in range(2_000):
         if page.evaluate(at_end):
             break
         page.mouse.wheel(0, 5_000)
         page.wait_for_timeout(30)
     page.wait_for_function(at_end, timeout=10_000)
-    probe = time.monotonic()
-    page.evaluate("() => 1")
-    assert time.monotonic() - probe < 1, f"{case}: the page froze after scrolling the review"
+    # Laying out every block on the way never blocked the page for long.
+    blocked = longest_block_ms(page)
+    assert blocked < _LONGEST_BLOCK_MS, f"{case}: scrolling blocked the page for {blocked:.0f} ms"

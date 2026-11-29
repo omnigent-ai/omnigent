@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import contextlib
 import re
-import time
 from pathlib import Path
 
 import pytest
@@ -23,8 +22,10 @@ from tests.e2e_ui.files._diffs_review import (
     commit_then_edit,
     file_header,
     follow_link,
+    longest_block_ms,
     open_diffs,
     open_find,
+    start_heartbeat,
     workspace_tab,
 )
 from tests.e2e_ui.files._files_page import set_rail_width
@@ -540,13 +541,18 @@ def _palette_offers(page: Page, label: str) -> bool:
     return offered
 
 
+# The longest a page may stay blocked during an expensive step: generous for a slow CI machine,
+# far below the freeze of doing the whole step in one task.
+_LONGEST_BLOCK_MS = 2_000
+
+
 def test_a_million_line_review_loads_finds_in_every_file_and_stays_responsive(
     page: Page,
     git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
     tmp_path: Path,
 ) -> None:
-    """A review of 100 files of 10,000 changed lines each loads, find searches all of it, and
-    the page still answers."""
+    """A review of 100 files of 10,000 changed lines each loads, and find searches all of it
+    without blocking the page's main thread for long."""
     base_url, session_id = git_session
     files = {
         f"generated/review/File{index:03}.ts": (
@@ -564,11 +570,12 @@ def test_a_million_line_review_loads_finds_in_every_file_and_stays_responsive(
     # One match per file: every file's 10,000 lines are loaded and searched.
     query = open_find(page, review)
     status = page.get_by_test_id("diff-review-find-status")
+    start_heartbeat(page)
     query.fill("_9999 ")
     expect(status).to_have_text(re.compile(r"^\d+ of 100$"), timeout=120_000)
-    probe = time.monotonic()
-    page.evaluate("() => 1")
-    assert time.monotonic() - probe < 2, "the page froze holding the whole review"
+    # Searching all of it never blocks the page for long.
+    blocked = longest_block_ms(page)
+    assert blocked < _LONGEST_BLOCK_MS, f"find blocked the page for {blocked:.0f} ms"
 
     # A line deep in the first file is found and brought into view.
     query.fill("value0_5000 ")
