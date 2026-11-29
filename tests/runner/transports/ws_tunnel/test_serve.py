@@ -2981,7 +2981,7 @@ async def test_serve_tunnel_closes_proxy_socket_when_connect_fails(
             await _serve_tunnel_once(
                 None,  # type: ignore[arg-type]
                 tunnel_url="ws://server.sandbox.test:8000/v1/runners/runner_test/tunnel",
-                server_url="https://example.databricks.com",
+                server_url="https://server.example.test",
                 runner_id="runner_test",
                 runner_version="0.1.0",
             )
