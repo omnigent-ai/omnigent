@@ -9892,6 +9892,82 @@ async def test_prepare_codex_terminal_via_daemon_live_resume_skips_config_patch(
 
 
 @pytest.mark.asyncio
+async def test_prepare_codex_terminal_via_daemon_resume_follows_wrong_replica(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A resume keyed to this machine's host reattaches on the session host's replica.
+
+    The reattach lookup runs before any runner launch, so a session whose runner
+    lives on another host is refused with ``wrong_replica``; the daemon client
+    must resend it with the slice key the refusal names.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :returns: None.
+    """
+    from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+    from omnigent.session_host import get_session_host, set_session_host
+
+    monkeypatch.setenv("OMNIGENT_HOST_SLICE_KEY_ENABLED", "1")
+    session_id = "1000000000000001"
+    terminal_keys: list[str | None] = []
+
+    async def handle(_transport: object, request: httpx.Request) -> httpx.Response:
+        """
+        Serve the session from any replica and its terminal only from the owner's.
+
+        :param _transport: The patched network transport.
+        :param request: Outgoing request.
+        :returns: Mock Omnigent response.
+        """
+        path = request.url.path
+        if request.method == "GET" and path == f"/v1/sessions/{session_id}":
+            return httpx.Response(200, json={"labels": {"omnigent.wrapper": "codex-native-ui"}})
+        assert path == f"/v1/sessions/{session_id}/resources/terminals/terminal_codex_main"
+        key = request.headers.get(OMNIGENT_SLICE_KEY_HEADER)
+        terminal_keys.append(key)
+        if key != "host_owner":
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "code": "wrong_replica",
+                        "message": "runner 'runner_owner' is on another replica",
+                        "slice_key_header": OMNIGENT_SLICE_KEY_HEADER,
+                        "slice_key": "host_owner",
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "terminal_codex_main",
+                "metadata": {"tmux_socket": "/tmp/live.sock", "tmux_target": "live:main"},
+            },
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    try:
+        prepared = await codex_native._prepare_codex_terminal_via_daemon(
+            base_url="https://example.com",
+            headers={},
+            session_id=session_id,
+            session_bundle=None,
+            codex_args=(),
+            model=None,
+            host_id="host_local",
+            workspace="/repo",
+        )
+        assert get_session_host(session_id) == "host_owner"
+    finally:
+        set_session_host(session_id, None)
+
+    assert terminal_keys == ["host_local", "host_owner"]
+    assert prepared.reattached is True
+    assert prepared.tmux_target == "live:main"
+
+
+@pytest.mark.asyncio
 async def test_prepare_codex_terminal_hot_resume_does_not_rewrite_rollout(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
