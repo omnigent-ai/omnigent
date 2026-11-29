@@ -219,7 +219,7 @@ def test_validate_skips_unknown_handler() -> None:
 def test_validate_cel_rejects_expression_failing_on_a_phase(
     expression: str, failing_phase: str
 ) -> None:
-    """A CEL expression that fails on one event type would abstain on those events."""
+    """A CEL expression that fails on one event type is rejected, naming that type."""
     load_registry()
     error = validate_factory_params(_CEL_HANDLER, {"expression": expression})
     assert error is not None

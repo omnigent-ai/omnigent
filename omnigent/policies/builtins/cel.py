@@ -322,8 +322,8 @@ def validate_cel_policy_params(factory_params: dict[str, object]) -> str | None:
     Explain why CEL policy arguments would not enforce, before they are stored.
 
     Compiles the expression, then evaluates it on one neutral event per phase.
-    Session policies see every phase and an evaluation error abstains, so an
-    expression that fails here does not apply to such events.
+    Session policies see every phase, and an expression that fails here would
+    abstain or fail closed on such events instead of deciding them.
 
     :param factory_params: Schema-checked :func:`cel_policy` arguments, e.g.
         ``{"expression": 'event.type == "tool_call" ? {"result": "ASK"} : null'}``.
@@ -349,8 +349,8 @@ def validate_cel_policy_params(factory_params: dict[str, object]) -> str | None:
             failed = True
         if failed:
             return (
-                f"CEL policy: expression fails to evaluate a {phase.value} event, and a failed "
-                "evaluation abstains. Guard fields that some events lack, e.g. "
+                f"CEL policy: expression fails to evaluate a {phase.value} event, so those "
+                "events would not get its decision. Guard fields that some events lack, e.g. "
                 'event.type == "tool_call" && event.data.name == "sys_os_shell", '
                 "or has(event.session_state.count)."
             )
