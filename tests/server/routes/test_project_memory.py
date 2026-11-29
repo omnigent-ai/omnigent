@@ -202,17 +202,21 @@ async def test_a_project_sessions_memory_tools_use_the_projects_memory(client, d
     assert written.json()["path"] == f"/identities/{pm['id']}/notes/plan"
     assert (await put(pm_agent, "/project/stack")).status_code == 200
     assert (await put(pm_agent, f"/identities/{designer['id']}/x")).status_code == 403
+    # A relative path is read from the root, so it also lands in the role's own area.
+    relative = await put(pm_agent, "handoff")
+    assert relative.status_code == 200
+    assert relative.json()["path"] == f"/identities/{pm['id']}/handoff"
     got = await client.get("/v1/memory/entry", params={"path": "/notes/plan"}, headers=pm_agent)
     assert got.status_code == 200 and got.json()["path"].endswith("/notes/plan")
 
     listed = (await client.get("/v1/memory/entries", headers=pm_agent)).json()["entries"]
     assert sorted(entry["path"] for entry in listed) == sorted(
-        [f"/identities/{pm['id']}/notes/plan", "/project/stack"]
+        [f"/identities/{pm['id']}/handoff", f"/identities/{pm['id']}/notes/plan", "/project/stack"]
     )
     # It's the same memory people see through the project routes; personal memory stays out.
     base = f"/v1/projects/{project['id']}/memory"
     shared = (await client.get(f"{base}/entries", headers=_as_user(ALICE))).json()["entries"]
-    assert len(shared) == 2
+    assert len(shared) == 3
     mine = (await client.get("/v1/memory/entries", headers=_as_user(ALICE))).json()["entries"]
     assert [entry["path"] for entry in mine] == ["/user/me"]
 
@@ -227,7 +231,7 @@ async def test_a_project_sessions_memory_tools_use_the_projects_memory(client, d
     worker = _agent_headers(db_uri, project["id"], ALICE)
     assert (await client.get("/v1/memory/scope", headers=worker)).json()["identity_id"] is None
     assert (await put(worker, "/project/stack")).status_code == 403
-    assert len((await client.get("/v1/memory/entries", headers=worker)).json()["entries"]) == 3
+    assert len((await client.get("/v1/memory/entries", headers=worker)).json()["entries"]) == 4
 
 
 async def test_a_role_sessions_sub_agent_uses_project_memory_not_personal(client, db_uri):

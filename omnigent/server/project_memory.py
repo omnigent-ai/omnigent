@@ -67,10 +67,13 @@ def session_path(caller: ProjectMemoryCaller, path: str) -> str:
     A session holding a role writes its own notes by default, so ``/notes/x`` is
     ``/identities/<role>/notes/x``. Paths already in the shared area or under
     ``/identities/`` are left as they are, and so is every path for a caller without
-    a role, which may only read.
+    a role, which may only read. A relative path such as ``notes/x`` is read as
+    ``/notes/x``.
     """
     if caller.identity_id is None or not caller.is_agent:
         return path
+    if not path.startswith("/"):
+        path = "/" + path
     if path_in_prefix(path, SHARED_AREA) or path_in_prefix(path, IDENTITIES_AREA):
         return path
     return identity_area(caller.identity_id) + path
