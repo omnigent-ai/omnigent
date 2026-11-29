@@ -251,13 +251,20 @@ export async function isRunnerUnavailable503(res: Response): Promise<boolean> {
   }
 }
 
+// `conflict` is a generic code (an agent bundle that fails to load answers it too), so the
+// unbound-runner 409 is told apart by its message, as the harness wrappers do.
+const UNBOUND_RUNNER_MESSAGE_FRAGMENT = "not bound to a runner";
+
 /** Whether `res` says no runner is connected: offline (503) or not bound yet (409). */
 export async function isRunnerNotConnected(res: Response): Promise<boolean> {
   if (res.status === 503) return isRunnerUnavailable503(res);
   if (res.status !== 409) return false;
   try {
-    const body = (await res.json()) as { error?: { code?: string } };
-    return body?.error?.code === "conflict";
+    const body = (await res.json()) as { error?: { code?: string; message?: string } };
+    return (
+      body?.error?.code === "conflict" &&
+      (body.error.message ?? "").includes(UNBOUND_RUNNER_MESSAGE_FRAGMENT)
+    );
   } catch {
     return false;
   }

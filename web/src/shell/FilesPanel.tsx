@@ -491,10 +491,8 @@ export function FilesPanel({
     : null;
   const dataReady = flatView ? changedQuery.data !== undefined : allFilesQuery.data !== undefined;
   const handleScroll = useScrollRestore(scrollRef, scrollKey, dataReady);
-  // An idle-stopped managed sandbox is asleep, not failed: its status stays
-  // idle, and with neither a runner nor a host to read the workspace from, the
-  // lists can't load — nor while a sandbox is still starting. Say so rather
-  // than "No files in workspace"; a list cached before it slept still renders.
+  // An asleep (idle-stopped) or still-starting sandbox can't serve the lists, so
+  // say so instead of "No files in workspace"; an already-loaded list still renders.
   const sandboxStarting = useSandboxStarting(conversationId);
   const showSandboxHint = (sandboxAsleep || sandboxStarting) && !dataReady;
 

@@ -120,6 +120,13 @@ function filesystemListResponse(): Response {
   return jsonResponse({ object: "list", data: [], has_more: false });
 }
 
+/** The server's 409 for a session whose sandbox is still launching. */
+const UNBOUND_RUNNER_ERROR = {
+  code: "conflict",
+  message:
+    "conversation 'conv_fresh' is not bound to a runner; resume the session to bind a registered runner",
+};
+
 function Wrap({ children }: { children: ReactNode }) {
   // retry: false — otherwise mocked 503s spin past the assertion
   // window. staleTime: 0 — force re-eval of `enabled` per render.
@@ -858,10 +865,7 @@ describe("useWorkspaceEnvironment gating", () => {
   });
 
   it("reports a runner that isn't bound yet as offline, not as a bare 409", async () => {
-    // A sandbox that is still launching has no runner bound to the session.
-    fetchMock.mockResolvedValue(
-      jsonResponse({ error: { code: "conflict", message: "not bound to a runner" } }, 409),
-    );
+    fetchMock.mockResolvedValue(jsonResponse({ error: UNBOUND_RUNNER_ERROR }, 409));
 
     const { result } = renderHook(() => useWorkspaceEnvironment("conv_launching"), {
       wrapper: Wrap,
@@ -1806,18 +1810,23 @@ describe("isRunnerUnavailable503", () => {
 
 describe("isRunnerNotConnected", () => {
   it.each([
-    ["the runner-offline 503", 503, "runner_unavailable"],
-    ["the 409 for a runner not bound yet", 409, "conflict"],
-  ])("is true for %s", async (_case, status, code) => {
-    expect(await isRunnerNotConnected(jsonResponse({ error: { code } }, status))).toBe(true);
+    ["the runner-offline 503", 503, { code: "runner_unavailable" }],
+    ["the 409 for a runner not bound yet", 409, UNBOUND_RUNNER_ERROR],
+  ])("is true for %s", async (_case, status, error) => {
+    expect(await isRunnerNotConnected(jsonResponse({ error }, status))).toBe(true);
   });
 
   it.each([
-    ["a different 503 code", 503, "runner_capability_mismatch"],
-    ["a different 409 code", 409, "already_exists"],
-    ["another failure", 500, "internal_error"],
-  ])("is false for %s", async (_case, status, code) => {
-    expect(await isRunnerNotConnected(jsonResponse({ error: { code } }, status))).toBe(false);
+    ["a different 503 code", 503, { code: "runner_capability_mismatch" }],
+    [
+      "another conflict, such as an agent bundle that can't be loaded",
+      409,
+      { code: "conflict", message: "this session's agent bundle could not be loaded" },
+    ],
+    ["a different 409 code", 409, { ...UNBOUND_RUNNER_ERROR, code: "already_exists" }],
+    ["another failure", 500, { code: "internal_error" }],
+  ])("is false for %s", async (_case, status, error) => {
+    expect(await isRunnerNotConnected(jsonResponse({ error }, status))).toBe(false);
   });
 });
 
@@ -2525,14 +2534,14 @@ describe("runner-offline retry liveness gate", () => {
   });
 
   it.each([
-    ["is offline", 503, "runner_unavailable"],
-    ["isn't bound yet", 409, "conflict"],
-  ])("retries while a fresh session is cold-booting (runner %s)", async (_case, status, code) => {
+    ["is offline", 503, { code: "runner_unavailable" }],
+    ["isn't bound yet", 409, UNBOUND_RUNNER_ERROR],
+  ])("retries while a fresh session is cold-booting (runner %s)", async (_case, status, error) => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-06-23T00:00:00Z"));
     onlineMock.mockReturnValue(undefined);
     stubSession({ createdAtSecondsAgo: 1 });
-    fetchMock.mockResolvedValue(jsonResponse({ error: { code } }, status));
+    fetchMock.mockResolvedValue(jsonResponse({ error }, status));
 
     renderEnvironment("conv_fresh");
     await vi.advanceTimersByTimeAsync(0);
