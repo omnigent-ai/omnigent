@@ -126,14 +126,24 @@ describe("stack source methods", () => {
 describe("registering stack sources", () => {
   it("keeps GitHub's id for GitHub's own source, first, and one source per id", () => {
     const report = vi.fn();
-    registerPullRequestIntegrations({
-      stackSources: [
-        sourceNamed(GITHUB_NATIVE_SOURCE_ID),
-        sourceNamed("example"),
-        sourceNamed("example", { fromWire: () => undefined }),
-      ],
-    });
-    expect(stackSources().map((source) => source.id)).toEqual([GITHUB_NATIVE_SOURCE_ID, "example"]);
+    const example = sourceNamed("example");
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      registerPullRequestIntegrations({
+        stackSources: [
+          sourceNamed(GITHUB_NATIVE_SOURCE_ID),
+          example,
+          sourceNamed("example", { fromWire: () => undefined }),
+        ],
+      });
+      expect(error).toHaveBeenCalledWith(expect.stringMatching(/reserved/));
+      expect(error).toHaveBeenCalledWith(expect.stringMatching(/another source has its id/));
+    } finally {
+      error.mockRestore();
+    }
+    // The first source with an id is the one kept, its parser too.
+    expect(stackSources()).toEqual([GITHUB_NATIVE_STACK_SOURCE, example]);
+    expect(stackSources()[1]).toBe(example);
     expect(stackSources()[0]).toBe(GITHUB_NATIVE_STACK_SOURCE);
     expect(mergeStackSources([], [sourceNamed(GITHUB_NATIVE_SOURCE_ID)], report)).toEqual([]);
     expect(report).toHaveBeenCalledWith(expect.stringMatching(/reserved/));
