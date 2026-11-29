@@ -393,6 +393,7 @@ import type { PullRequestSuggestion } from "@/lib/pullRequestSuggestions";
 import { GITHUB_MARKDOWN_REHYPE_PLUGINS } from "@/lib/githubMarkdownPlugins";
 import { useSessionFreePullRequestScope } from "@/hooks/sessionFreePullRequestScope";
 import { usePullRequestReadSession } from "@/newPullRequestPage/hooks/pullRequestReadSession";
+import { headerAccountFor } from "@/pullRequestPage/PullRequestAccountTrigger";
 import { SessionFreePullRequestState } from "./SessionFreePullRequestState";
 import { usePullRequestViewServeable } from "@/hooks/usePullRequestViewServeable";
 
@@ -4167,6 +4168,14 @@ export function PullRequestPanelDetails({
       baseRef: pr.base_ref ?? baseRef,
     },
     hostAccount: viewerLogin(data.auth),
+    // Changes go through the session the PR reads through, so its host's account is the one used.
+    account: headerAccountFor({
+      conversationId,
+      sessionFree,
+      prUrl: pr.url,
+      repository,
+      info: data,
+    }),
     selectedPrUrl: data.selected_pr_url ?? null,
     titleEditable: canEdit && editCapabilities.details,
     files: completeFiles,
