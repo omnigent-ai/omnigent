@@ -1,0 +1,137 @@
+"""Recently opened shared gadgets: "Shared with you" where shares can't be listed."""
+
+from __future__ import annotations
+
+import pytest
+
+from omnigent.gadgets import service as service_module
+from tests.gadgets.conftest import READ, Fixture, GrantedAccess, person
+from tests.gadgets.test_gadget_service import publish_board
+
+
+class UnlistedAccess(GrantedAccess):
+    """Grants checked one gadget at a time, as a store backed by folder permissions does,
+    with nothing that lists what is shared with someone."""
+
+    @property
+    def lists_shared(self) -> bool:
+        return False
+
+    def shared_with(self, viewer_id, *, limit=100, cursor=None):  # type: ignore[no-untyped-def]
+        raise AssertionError("an unlisted store is never asked to list shares")
+
+
+@pytest.fixture
+def unlisted(gadgets: Fixture) -> Fixture:
+    gadgets.access = UnlistedAccess(gadgets.store)
+    return gadgets
+
+
+def opened_ids(service) -> list[str]:  # type: ignore[no-untyped-def]
+    current = service._shelf.get("opened", "all")
+    return [item["gadget_id"] for item in current.value["items"]] if current else []
+
+
+def test_shared_with_you_is_the_gadgets_the_viewer_opened(unlisted: Fixture) -> None:
+    owner = unlisted.service(1)
+    first, second = publish_board(owner), publish_board(owner)
+    unlisted.access.share(first, 2, READ)
+    unlisted.access.share(second, 2, READ)
+    reader = unlisted.service(2)
+    assert reader.shared()["items"] == []
+
+    reader.content(first["id"])
+    reader.content(second["id"])
+
+    shared = reader.shared()["items"]
+    assert [item["id"] for item in shared] == [second["id"], first["id"]]
+    # Old clients know only "user" and "group"; opened_at marks the opened list.
+    assert {item["shared_via"] for item in shared} == {"user"}
+    assert all(isinstance(item["opened_at"], int) for item in shared)
+    assert shared[0]["owner_email"] == person(1)
+    # The owner's own opens are never recorded.
+    owner.content(first["id"])
+    assert opened_ids(owner) == []
+
+
+def test_revoked_and_deleted_gadgets_drop_out_and_are_forgotten(unlisted: Fixture) -> None:
+    owner = unlisted.service(1)
+    kept, revoked, deleted = (publish_board(owner) for _ in range(3))
+    for app in (kept, revoked, deleted):
+        unlisted.access.share(app, 2, READ)
+    reader = unlisted.service(2)
+    for app in (kept, revoked, deleted):
+        reader.content(app["id"])
+
+    del unlisted.access.grants[person(2), revoked["id"]]
+    owner.delete(deleted["id"])
+
+    assert [item["id"] for item in reader.shared()["items"]] == [kept["id"]]
+    assert opened_ids(reader) == [kept["id"]]
+
+
+def test_the_list_keeps_the_most_recent_and_doesnt_rewrite_on_every_open(
+    unlisted: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(service_module, "MAX_OPENED_GADGETS", 2)
+    owner = unlisted.service(1)
+    apps = [publish_board(owner) for _ in range(3)]
+    for app in apps:
+        unlisted.access.share(app, 2, READ)
+    reader = unlisted.service(2)
+    for app in apps:
+        reader.content(app["id"])
+    assert opened_ids(reader) == [apps[2]["id"], apps[1]["id"]]
+
+    before = reader._shelf.get("opened", "all").version
+    reader.content(apps[2]["id"])
+    assert reader._shelf.get("opened", "all").version == before
+    # Opening an older one again brings it to the front.
+    reader.content(apps[1]["id"])
+    assert opened_ids(reader) == [apps[1]["id"], apps[2]["id"]]
+
+
+def test_shared_pages_through_the_opened_list(unlisted: Fixture) -> None:
+    owner = unlisted.service(1)
+    apps = [publish_board(owner) for _ in range(3)]
+    for app in apps:
+        unlisted.access.share(app, 2, READ)
+    reader = unlisted.service(2)
+    for app in apps:
+        reader.content(app["id"])
+
+    first = reader.shared(limit=2)
+    rest = reader.shared(limit=2, cursor=first["next_cursor"])
+    assert [item["id"] for item in first["items"] + rest["items"]] == [
+        app["id"] for app in reversed(apps)
+    ]
+    assert rest["next_cursor"] is None
+
+
+def test_a_listing_store_still_lists_its_shares(gadgets: Fixture) -> None:
+    owner = gadgets.service(1)
+    app = publish_board(owner)
+    gadgets.access.share(app, 2, READ)
+    # Listed without ever being opened.
+    assert [item["id"] for item in gadgets.service(2).shared()["items"]] == [app["id"]]
+
+
+def test_a_shelf_that_cant_be_written_never_fails_an_open(
+    unlisted: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = unlisted.service(1)
+    kept, revoked = publish_board(owner), publish_board(owner)
+    unlisted.access.share(kept, 2, READ)
+    unlisted.access.share(revoked, 2, READ)
+    reader = unlisted.service(2)
+    reader.content(kept["id"])
+    reader.content(revoked["id"])
+    del unlisted.access.grants[person(2), revoked["id"]]
+
+    def full_disk(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(service_module.GadgetService, "_save_shelf", full_disk)
+    assert reader.content(kept["id"])["revision_id"]
+    # The prune can't be saved, and the revoked gadget still isn't shown.
+    assert [item["id"] for item in reader.shared()["items"]] == [kept["id"]]

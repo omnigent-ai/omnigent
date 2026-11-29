@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ListedStack } from "@/lib/pullRequestStacks/listedStack";
 import type { NativeStackAnswer } from "@/lib/pullRequestStacks/nativeStack";
 import {
-  fetchNativeStackOnHost,
+  readPullRequestStack,
   type NativeStackReadAnswer,
 } from "@/lib/pullRequestStacks/nativeStackHost";
 import type * as NativeStackHostModule from "@/lib/pullRequestStacks/nativeStackHost";
@@ -45,7 +45,7 @@ vi.mock("@/lib/pullRequestStacks/stackMembers", async (importOriginal) => ({
 }));
 vi.mock("@/lib/pullRequestStacks/nativeStackHost", async (importOriginal) => ({
   ...(await importOriginal<typeof NativeStackHostModule>()),
-  fetchNativeStackOnHost: vi.fn(),
+  readPullRequestStack: vi.fn(),
 }));
 
 const url = (number: number) => `https://github.com/acme/app/pull/${number}`;
@@ -149,9 +149,7 @@ afterEach(() => {
 
 describe("usePullRequestStackRead with the list's stack", () => {
   it("shows the stack the list nests the PR in while GitHub's own answer is out", () => {
-    vi.mocked(fetchNativeStackOnHost).mockImplementation(
-      () => held<NativeStackReadAnswer>().promise,
-    );
+    vi.mocked(readPullRequestStack).mockImplementation(() => held<NativeStackReadAnswer>().promise);
     const { result } = renderRead(PR, listedAs(nativeStack([101, 102, 103])));
     expect(result.current.waiting).toBe(true);
     // Never the stack merging, comparing or editing use: only the arrival shows it.
@@ -165,9 +163,23 @@ describe("usePullRequestStackRead with the list's stack", () => {
     ]);
   });
 
+  it("keeps a member's listed status when one in another repository has its number", () => {
+    vi.mocked(readPullRequestStack).mockImplementation(() => held<NativeStackReadAnswer>().promise);
+    const stack = nativeStack([101, 101, 102]);
+    const elsewhere = "https://github.com/other/app/pull/101";
+    stack.stack!.entries.nodes[0]!.pullRequest!.url = elsewhere;
+    const { result } = renderRead(PR, listedAs(stack));
+    const arrival = result.current.arrival;
+    expect(arrival?.statuses.nodes.map((status) => status.kind)).toEqual([
+      "external",
+      "member",
+      "member",
+    ]);
+  });
+
   it("hands over to GitHub's answer when it agrees, with the same rows", async () => {
     const answer = held<NativeStackReadAnswer>();
-    vi.mocked(fetchNativeStackOnHost).mockImplementation(() => answer.promise);
+    vi.mocked(readPullRequestStack).mockImplementation(() => answer.promise);
     const { result } = renderRead(PR, listedAs(nativeStack([101, 102, 103])));
     const listedRows = numbers(result.current.arrival);
     await act(async () => answer.resolve(answered([101, 102, 103])));
@@ -178,7 +190,7 @@ describe("usePullRequestStackRead with the list's stack", () => {
 
   it("takes GitHub's answer where it disagrees with the list", async () => {
     const answer = held<NativeStackReadAnswer>();
-    vi.mocked(fetchNativeStackOnHost).mockImplementation(() => answer.promise);
+    vi.mocked(readPullRequestStack).mockImplementation(() => answer.promise);
     const { result } = renderRead(PR, listedAs(nativeStack([101, 102, 103])));
     await act(async () => answer.resolve(answered([101, 102])));
     await waitFor(() => expect(result.current.waiting).toBe(false));
@@ -187,7 +199,7 @@ describe("usePullRequestStackRead with the list's stack", () => {
 
   it("shows no stack once GitHub says the PR isn't in one, whatever the list said", async () => {
     const answer = held<NativeStackReadAnswer>();
-    vi.mocked(fetchNativeStackOnHost).mockImplementation(() => answer.promise);
+    vi.mocked(readPullRequestStack).mockImplementation(() => answer.promise);
     const { result } = renderRead(PR, listedAs(nativeStack([101, 102])));
     expect(result.current.arrival).not.toBeNull();
     await act(async () => answer.resolve(NOT_STACKED));
@@ -197,9 +209,7 @@ describe("usePullRequestStackRead with the list's stack", () => {
   });
 
   it("shows the stack the PR's own description lists, its members as the list shows them", () => {
-    vi.mocked(fetchNativeStackOnHost).mockImplementation(
-      () => held<NativeStackReadAnswer>().promise,
-    );
+    vi.mocked(readPullRequestStack).mockImplementation(() => held<NativeStackReadAnswer>().promise);
     const body = [
       "## Stacked changes",
       `- [stack/101](${url(101)})`,
@@ -215,9 +225,7 @@ describe("usePullRequestStackRead with the list's stack", () => {
   });
 
   it("follows the PR shown, never keeping another PR's listed stack", () => {
-    vi.mocked(fetchNativeStackOnHost).mockImplementation(
-      () => held<NativeStackReadAnswer>().promise,
-    );
+    vi.mocked(readPullRequestStack).mockImplementation(() => held<NativeStackReadAnswer>().promise);
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const wrapper = ({ children }: { children: ReactNode }) =>
       createElement(QueryClientProvider, { client }, children);
@@ -246,7 +254,7 @@ describe("usePullRequestStackRead with the list's stack", () => {
   });
 
   it("keeps the list's stack shown while the PR's own description stack reads its members", async () => {
-    vi.mocked(fetchNativeStackOnHost).mockResolvedValue(NOT_STACKED);
+    vi.mocked(readPullRequestStack).mockResolvedValue(NOT_STACKED);
     const members = held<StackMembersAnswer>();
     vi.mocked(fetchStackMembersOnHost).mockImplementation(() => members.promise);
     const body = [
@@ -284,7 +292,7 @@ describe("usePullRequestStackRead with the list's stack", () => {
 
   it("says the rest is loading while the list holds only part of GitHub's stack", async () => {
     const answer = held<NativeStackReadAnswer>();
-    vi.mocked(fetchNativeStackOnHost).mockImplementation(() => answer.promise);
+    vi.mocked(readPullRequestStack).mockImplementation(() => answer.promise);
     const whole = nativeStack([101, 102, 103, 104]);
     // The list's read stops after two entries of four.
     const part: NativeStackAnswer = {
@@ -305,7 +313,7 @@ describe("usePullRequestStackRead with the list's stack", () => {
 
   it("holds the stack's place while a description lists one and GitHub's answer is out", async () => {
     const answer = held<NativeStackReadAnswer>();
-    vi.mocked(fetchNativeStackOnHost).mockImplementation(() => answer.promise);
+    vi.mocked(readPullRequestStack).mockImplementation(() => answer.promise);
     const body = [
       "## Stacked changes",
       `- [stack/101](${url(101)})`,
@@ -352,7 +360,7 @@ describe("usePullRequestStackRead with the list's stack", () => {
       "keeps all 60 listed rows once GitHub's agreeing answer stops at 50, the PR %s",
       async (_case, number) => {
         const answer = held<NativeStackReadAnswer>();
-        vi.mocked(fetchNativeStackOnHost).mockImplementation(() => answer.promise);
+        vi.mocked(readPullRequestStack).mockImplementation(() => answer.promise);
         const { result } = renderRead({ ...PR, url: url(number) }, listedAs(listedFor(number)));
         expect(numbers(result.current.shown)).toEqual(all);
         await act(async () => answer.resolve({ viewer: "alice", answer: cappedFor(number) }));
@@ -365,7 +373,7 @@ describe("usePullRequestStackRead with the list's stack", () => {
 
     it("shows GitHub's answer where it places another PR than the list does", async () => {
       const answer = held<NativeStackReadAnswer>();
-      vi.mocked(fetchNativeStackOnHost).mockImplementation(() => answer.promise);
+      vi.mocked(readPullRequestStack).mockImplementation(() => answer.promise);
       const { result } = renderRead(PR, listedAs(listedFor(102)));
       await act(async () =>
         answer.resolve({ viewer: "alice", answer: cappedFor(102, { at: 3, number: 999 }) }),
@@ -377,9 +385,7 @@ describe("usePullRequestStackRead with the list's stack", () => {
   });
 
   it("shows nothing at once where the list doesn't stack the PR", () => {
-    vi.mocked(fetchNativeStackOnHost).mockImplementation(
-      () => held<NativeStackReadAnswer>().promise,
-    );
+    vi.mocked(readPullRequestStack).mockImplementation(() => held<NativeStackReadAnswer>().promise);
     const { result } = renderRead(PR, listedAs({ stackEntry: null, stack: null }));
     expect(result.current.arrival).toBeNull();
     const without = renderRead(PR, undefined);

@@ -152,7 +152,7 @@ afterEach(() => {
 });
 
 describe("TurnRail", () => {
-  it("skips rendering unchanged props but responds to active ticks, history flags, and focus", () => {
+  it("skips rendering unchanged props but responds to active ticks and history flags", () => {
     const turns = makeTurns(3);
     // Mapping the ticks counts render work even when React reuses their DOM nodes.
     const renderWork = vi.spyOn(turns, "map");
@@ -174,17 +174,19 @@ describe("TurnRail", () => {
     expect(activeTicks()).toEqual([screen.getByLabelText("Jump to: prompt number 1")]);
     renderWork.mockClear();
 
+    const loadOlder = vi.spyOn(useChatStore.getState(), "loadMoreHistory").mockResolvedValue();
     view.rerender(<TurnRail {...props} activeTurnId="turn_1" hasMoreHistory />);
     expect(renderWork).toHaveBeenCalled();
+    const rail = view.container.querySelector<HTMLElement>(".turn-rail-fade")!;
+    fireEvent.wheel(rail, { deltaY: -120 });
+    expect(loadOlder).toHaveBeenCalledTimes(1);
+    loadOlder.mockClear();
     renderWork.mockClear();
 
     view.rerender(<TurnRail {...props} activeTurnId="turn_1" hasMoreHistory loadingMoreHistory />);
     expect(renderWork).toHaveBeenCalled();
-    renderWork.mockClear();
-
-    fireEvent.focus(screen.getByLabelText("Jump to: prompt number 2"));
-    expect(renderWork).toHaveBeenCalled();
-    expect(screen.getByText("reply preview 2")).toBeInTheDocument();
+    fireEvent.wheel(rail, { deltaY: -120 });
+    expect(loadOlder).not.toHaveBeenCalled();
   });
 
   it("updates a focused preview and the tick set when turn records change", () => {
@@ -198,7 +200,14 @@ describe("TurnRail", () => {
     ];
     const renderWork = vi.spyOn(changed, "map");
 
-    view.rerender(<TurnRail turns={changed} hasMoreHistory={false} loadingMoreHistory={false} />);
+    view.rerender(
+      <TurnRail
+        turns={changed}
+        hasMoreHistory={false}
+        loadingMoreHistory={false}
+        activeTurnId={null}
+      />,
+    );
 
     expect(renderWork).toHaveBeenCalled();
     expect(screen.getByText("streamed reply")).toBeInTheDocument();

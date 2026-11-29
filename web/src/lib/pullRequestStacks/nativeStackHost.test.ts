@@ -22,9 +22,10 @@ vi.mock("@/lib/pullRequestRpc", () => ({
 }));
 
 import {
-  fetchNativeStackOnHost,
+  GITHUB_NATIVE_STACK_SOURCE,
   nativeStackMembers,
   type NativeStackReadAnswer,
+  readStackSource,
 } from "./nativeStackHost";
 import { memberFromWire, nativeStackFromWire } from "./nativeStackWire";
 
@@ -168,13 +169,18 @@ describe("nativeStackMembers", () => {
   });
 });
 
-describe("fetchNativeStackOnHost", () => {
+describe("readStackSource for GitHub's stacks", () => {
   it("reads the PR's stack through the session's host, by the PR's URL", async () => {
     rpc.answer = WIRE;
     rpc.calls = [];
     const signal = new AbortController().signal;
 
-    const read = await fetchNativeStackOnHost("s1", "https://github.com/acme/app/pull/102", signal);
+    const read = await readStackSource(
+      GITHUB_NATIVE_STACK_SOURCE,
+      "s1",
+      "https://github.com/acme/app/pull/102",
+      signal,
+    );
 
     expect(rpc.calls).toEqual([
       [
@@ -188,7 +194,7 @@ describe("fetchNativeStackOnHost", () => {
     expect(read?.answer.stack?.entries.nodes.map(({ position }) => position)).toEqual([1, 2]);
   });
 
-  it("reads a member the host blanked as outside the repository as a gap", async () => {
+  it("keeps a member the host blanked as outside the repository, marked so", async () => {
     const outside = { position: 1, pullRequest: null, outside_repository: true };
     rpc.answer = {
       ...WIRE,
@@ -204,16 +210,31 @@ describe("fetchNativeStackOnHost", () => {
       },
     };
 
-    const read = await fetchNativeStackOnHost("s1", "https://github.com/acme/app/pull/102");
+    const read = await readStackSource(
+      GITHUB_NATIVE_STACK_SOURCE,
+      "s1",
+      "https://github.com/acme/app/pull/102",
+    );
 
-    expect(read?.answer.stack?.entries.nodes[0]).toEqual({ position: 1, pullRequest: null });
+    expect(read?.answer.stack?.entries.nodes[0]).toEqual({
+      position: 1,
+      pullRequest: null,
+      outsideRepository: true,
+    });
+    // It never stands for a member's status.
+    const { members } = nativeStackMembers(read!, SELF);
+    expect(members.map((one) => one.number)).toEqual([102]);
   });
 
   it("can't say for a host without stacks, which answers with no viewer", async () => {
     rpc.answer = { object: "pull_request_native_stack", supported: false, viewer: null };
 
     expect(
-      await fetchNativeStackOnHost("s1", "https://github.com/acme/app/pull/102"),
+      await readStackSource(
+        GITHUB_NATIVE_STACK_SOURCE,
+        "s1",
+        "https://github.com/acme/app/pull/102",
+      ),
     ).toBeUndefined();
   });
 });

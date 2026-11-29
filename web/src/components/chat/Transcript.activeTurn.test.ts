@@ -82,14 +82,22 @@ describe("buildTranscriptTurns", () => {
   });
 
   it.each([
-    { ...user("u0"), content: [{ type: "input_text" as const, text: "edited prompt" }] },
-    user("renamed"),
+    {
+      ...user("u0"),
+      content: [{ type: "input_text" as const, text: "edited prompt" }],
+      userText: "edited prompt",
+    },
+    // Keeps u0's original prompt text: only the itemId changes, so this case
+    // fails if the reuse check drops its itemId comparison.
+    { ...user("u0"), itemId: "renamed", userText: "msg u0" },
   ])("replaces turns when a user record changes: $itemId", (changedUser) => {
     const previous = buildTranscriptTurns([user("u0"), assistant("a0"), user("u1")]);
     const next = buildTranscriptTurns([changedUser, assistant("a0"), user("u1")], previous);
 
     expect(next).not.toBe(previous);
     expect(next[0]).not.toBe(previous[0]);
+    expect(next[0]?.userText).toBe(changedUser.userText);
+    expect(next[0]?.itemId).toBe(changedUser.itemId);
     expect(next[1]).toBe(previous[1]);
   });
 

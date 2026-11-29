@@ -79,7 +79,8 @@ export function stackEntryView(
 ): StackEntryView {
   const number = node.ref ? stackReferenceLabel(node.ref, self) : null;
   const plain = (text: string): StackEntryView => ({
-    title: node.branch,
+    // A member the host left out of another repository has no branch to name it by.
+    title: node.branch || "Pull request",
     number,
     status: text,
     tone: "muted",
