@@ -387,3 +387,39 @@ def test_a_template_being_published_stays_on_the_recipients_list(
     # The next read of the gadget finishes the publish; the template is listed again.
     owner.content(app["id"])
     assert [item["template_id"] for item in user.templates()["items"]] == [app["template_id"]]
+
+
+def test_shared_templates_page_without_skipping_when_one_becomes_unavailable(
+    gadgets: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.gadgets import service as service_module
+    from tests.gadgets.test_gadget_opened import UnlistedAccess
+
+    access = UnlistedAccess(gadgets.store)
+    access.grants = gadgets.access.grants
+    gadgets.access = access
+    apps = [publish_template(gadgets) for _ in range(3)]
+    user = gadgets.service(2)
+    clock = iter(range(1000, 1010))
+    monkeypatch.setattr(service_module.time, "time", lambda: next(clock))
+    for app in reversed(apps):  # Opened last is listed first: A, B, C.
+        user.template(app["template_id"])
+    a, b, c = (app["template_id"] for app in apps)
+
+    first = user.templates(limit=1)
+    assert [item["template_id"] for item in first["items"]] == [a]
+    # A becomes unavailable for a while (a publish finishing).
+    real = service_module.GadgetService._template
+
+    def busy_a(self, template_id):  # type: ignore[no-untyped-def]
+        if template_id == a:
+            raise service_module.Conflict("busy", reason="busy")
+        return real(self, template_id)
+
+    monkeypatch.setattr(service_module.GadgetService, "_template", busy_a)
+    seen, cursor = [], first["next_cursor"]
+    while cursor is not None:
+        page = user.templates(limit=1, cursor=cursor)
+        seen += [item["template_id"] for item in page["items"]]
+        cursor = page["next_cursor"]
+    assert seen == [b, c]

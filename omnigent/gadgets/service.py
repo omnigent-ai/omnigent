@@ -440,6 +440,20 @@ def _logical_revision(stored: dict) -> dict:
     return value
 
 
+def _encode_template_cursor(position: tuple[int, str]) -> str:
+    return f"{-position[0]}.{position[1]}"
+
+
+def _template_cursor(value: Any) -> tuple[int, str] | None:
+    """The ``(-opened_at, template_id)`` a shared-templates cursor names, or ``None``."""
+    if value is None:
+        return None
+    opened, _, template_id = value.partition(".") if isinstance(value, str) else ("", "", "")
+    if not opened.isdigit() or not template_id:
+        raise InvalidInput("Invalid cursor")
+    return (-int(opened), template_id)
+
+
 def gadget_share_mode(store: GadgetStore, gadget: Gadget) -> str:
     """How *gadget* is shared, ``"gadget"`` or ``"template"``, from its settings."""
     current = ImmutableDocumentStore(
@@ -1264,30 +1278,52 @@ class GadgetService:
         entries = [
             item
             for item in (listed if isinstance(listed, list) else [])
-            if isinstance(item, dict) and isinstance(item.get("template_id"), str)
+            if isinstance(item, dict)
+            and isinstance(item.get("template_id"), str)
+            and isinstance(item.get("opened_at"), int)
         ]
-        kept = []
+        # Newest first, then by ID: a cursor names the last entry returned, so entries pruned
+        # or skipped meanwhile never shift what comes next.
+        entries.sort(key=lambda item: (-item["opened_at"], item["template_id"]))
+        after = _template_cursor(cursor)
+        kept, forgotten, more = [], False, False
         for entry in entries:
+            position = (-entry["opened_at"], entry["template_id"])
+            if after is not None and position <= after:
+                kept.append(entry)
+                continue
+            if len(items) == limit:
+                more = True
+                kept.append(entry)
+                continue
             try:
                 found = self._template(entry["template_id"])
             except NotFound:
-                continue  # Gone, or no longer shared with the viewer: forgotten.
+                forgotten = True  # Gone, or no longer shared with the viewer: forgotten.
+                continue
             except (Conflict, CorruptData):
                 # Unavailable for now (being published, or unreadable): kept for later.
                 kept.append(entry)
                 continue
             kept.append(entry)
-            items.append({**self._template_item(*found), "shared_via": "opened"})
-        if len(kept) != len(entries):
+            items.append(
+                {
+                    **self._template_item(*found),
+                    "shared_via": "opened",
+                    "_position": position,
+                }
+            )
+        if forgotten:
             try:
                 self._save_shelf("templates", "all", current, {"items": kept})
             except (StoreError, OSError):
                 _log.warning("could not prune the opened templates", exc_info=True)
-        start = _position_cursor(cursor)
-        following = start + limit
+        last = items[-1].pop("_position") if items else None
+        for item in items:
+            item.pop("_position", None)
         return {
-            "items": items[start:following],
-            "next_cursor": _encode_position(following) if following < len(items) else None,
+            "items": items,
+            "next_cursor": _encode_template_cursor(last) if more and last is not None else None,
         }
 
     def use_template(self, template_id: str, body: dict) -> dict:
