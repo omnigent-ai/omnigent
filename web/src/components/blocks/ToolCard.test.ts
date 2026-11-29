@@ -185,11 +185,11 @@ describe("Tool collapsible presence", () => {
       // The first open must play the fade-in: Radix suppresses the enter
       // animation with an inline animation-name when a body mounts already open.
       expect(body.style.animationName).not.toBe("none");
-      // Model the browser's frames between open and close: Radix lifts its
+      // Model the browser's frame between open and close: Radix lifts its
       // mount-open suppression on the first animation frame, and the enter
-      // animation starts.
-      await new Promise((resolve) => {
-        setTimeout(resolve, 20);
+      // animation starts. Radix registered its rAF first, so it runs before ours.
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => resolve());
       });
       fireEvent(
         body,
@@ -209,6 +209,9 @@ describe("Tool collapsible presence", () => {
       expect(document.getElementById(contentId)).toBe(body);
       expect(body).toHaveAttribute("hidden");
       expect(body).toBeEmptyDOMElement();
+      // Collapsed again: aria-controls must never reference a missing id.
+      const controls = trigger.getAttribute("aria-controls");
+      expect(controls === null || document.getElementById(controls) !== null).toBe(true);
 
       await user.keyboard("{Enter}");
       expect(document.getElementById(contentId)).toBe(body);
