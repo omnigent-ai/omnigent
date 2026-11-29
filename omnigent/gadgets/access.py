@@ -142,6 +142,16 @@ class SharedPage:
 class GadgetAccess(ABC):
     """A deployment's access rules for gadgets. Blocking; called off the event loop."""
 
+    @property
+    def lists_shared(self) -> bool:
+        """Whether :meth:`shared_with` can list the gadgets shared with a viewer.
+
+        A store that can't (one backed by folder permissions, where nothing indexes who a
+        folder is shared with) returns ``False``: the viewer's "Shared with you" is then
+        the gadgets they have opened, each checked again for access.
+        """
+        return True
+
     @abstractmethod
     def permissions(self, viewer_id: str, gadget: Gadget) -> GadgetPermissions:
         """What *viewer_id* may do with *gadget*; :data:`NO_ACCESS` hides it."""
@@ -196,6 +206,11 @@ class PermissionStoreGadgetAccess(GadgetAccess):
     def _grants(self) -> PermissionStore | None:
         store = self._permission_store
         return store if store is not None and store.supports_gadget_grants else None
+
+    @property
+    def lists_shared(self) -> bool:
+        """Grants in the permission store are listed by grantee, when it keeps any."""
+        return self._grants() is not None
 
     def permissions(self, viewer_id: str, gadget: Gadget) -> GadgetPermissions:
         return self.permissions_many(viewer_id, [gadget])[gadget.id]

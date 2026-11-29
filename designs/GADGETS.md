@@ -173,6 +173,17 @@ What a gadget keeps, and how long:
   deleted. A per-gadget byte quota and compaction of old revisions and order entries are the
   controls to add before gadgets see heavy, long-lived use.
 
+## Recently opened shared gadgets
+
+A store backed by folder permissions can check a viewer's access to one gadget but has
+nothing that lists what is shared with them. `GadgetAccess.lists_shared` says which kind a
+deployment has, and `/v1/info` reports it as `gadget_shared_listing`. Opening someone else's
+gadget records it on the viewer's shelf (`shelf/opened/all`, `{"items": [{"gadget_id",
+"opened_at"}]}`, newest first, at most 50; reopening one within an hour doesn't rewrite it).
+Where shares can't be listed, "Shared with you" is that list: each entry is checked for
+access like a pin, and ones revoked, deleted or now the viewer's own drop out and are
+forgotten. The web UI then says shared gadgets show up after you open their link.
+
 ## Permissions
 
 | Grant | read | write_data | publish | manage |
