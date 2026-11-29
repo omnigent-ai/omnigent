@@ -10486,6 +10486,51 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
     });
 
     it.each([
+      ["failed", () => Promise.reject(new Error("409 "))],
+      ["is still waiting", () => new Promise<never>(() => {})],
+    ])(
+      "rereads the Files panel once the sandbox is ready, after a read that %s",
+      async (_case, readBeforeLaunch) => {
+        const observe = (queryKey: string[]) => {
+          const read = vi
+            .fn()
+            .mockImplementationOnce(readBeforeLaunch)
+            .mockResolvedValue({ available: true });
+          const observer = new QueryObserver(client, {
+            queryKey,
+            queryFn: read,
+            staleTime: 60_000,
+          });
+          onTestFinished(observer.subscribe(() => {}));
+          return read;
+        };
+        const keys = [
+          ["workspace-environment", "conv_abc"],
+          ["workspace-changed-files", "conv_abc"],
+          ["workspace-all-files", "conv_abc", ""],
+        ];
+        const reads = keys.map(observe);
+        const otherSessionRead = observe(["workspace-environment", "other-session"]);
+        await tick();
+
+        handleSessionEvent({
+          type: "session_sandbox_status",
+          conversationId: "conv_abc",
+          stage: "ready",
+          error: null,
+        });
+
+        await vi.waitFor(() => {
+          for (const queryKey of keys) {
+            expect(client.getQueryData(queryKey)).toEqual({ available: true });
+          }
+        });
+        for (const read of reads) expect(read).toHaveBeenCalledTimes(2);
+        expect(otherSessionRead).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.each([
       ["clears it when the launch moved on", "provisioning", null],
       ["keeps it while the launch still asks", "action_required", "Sign in."],
     ] as const)(
