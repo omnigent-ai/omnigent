@@ -174,11 +174,17 @@ export function PermissionsModal(props: PermissionsModalProps) {
   const readOnlySharingPolicy =
     info !== "loading" &&
     (info.sharing_mode === "read_only" || info.sharing_mode === "restricted_read_only");
-  const templatesSupported =
-    info !== "loading" && info.gadget_template_links === true && !readOnlySharingPolicy;
+  const templateLinks = info !== "loading" && info.gadget_template_links === true;
+  // Choosing Template needs a policy that takes template grants; a gadget already shared as a
+  // template keeps its mode and link whatever the policy says now.
+  const templatesSupported = templateLinks && !readOnlySharingPolicy;
   const [shareMode, setShareMode] = useState(gadget?.share_mode ?? "gadget");
   useEffect(() => setShareMode(gadget?.share_mode ?? "gadget"), [gadget?.share_mode]);
-  const templateMode = templatesSupported && shareMode === "template";
+  const templateMode = templateLinks && shareMode === "template";
+  // A deployment's own access rules can share templates without grants kept here; then the
+  // dialog offers the mode and the link, not a list of grants it can't read.
+  const grantsManaged =
+    !gadget || info === "loading" || info.gadget_sharing !== false || !templateLinks;
   const gadgetLevels = GADGET_LEVELS.filter((level) =>
     templateMode ? level.value === 0 : level.value !== 0,
   );
@@ -208,7 +214,7 @@ export function PermissionsModal(props: PermissionsModalProps) {
     isError: grantsFailed,
     error: grantsError,
     refetch: refreshPermissions,
-  } = useGrantList(target, open && (!sharingOff || revokeOnly));
+  } = useGrantList(target, open && grantsManaged && (!sharingOff || revokeOnly));
   const permissions = grantList?.permissions;
   // The server names an automation only to its owner, while it replaces this
   // session's shares on each run.
@@ -642,8 +648,8 @@ export function PermissionsModal(props: PermissionsModalProps) {
         {/* Current grants. DialogContent is a grid, and grid items default to
             min-width:auto — without min-w-0 a long nowrap email sets the whole
             track's min-content and pushes every row past the dialog edge. */}
-        <div className="min-w-0" data-testid="share-grants">
-          {isLoading ? (
+        <div className="min-w-0" data-testid="share-grants" hidden={!grantsManaged}>
+          {!grantsManaged ? null : isLoading ? (
             <p className="text-ui text-muted-foreground py-2">Loading…</p>
           ) : grantsFailed && !permissions ? (
             <p role="alert" className="text-ui text-destructive py-2">
@@ -751,7 +757,8 @@ export function PermissionsModal(props: PermissionsModalProps) {
         )}
 
         {/* Add grant form */}
-        {!revokeOnly && (
+        {/* A template under read-only sharing keeps its grants but takes no new ones. */}
+        {!revokeOnly && grantsManaged && !(templateMode && sharingReadOnly) && (
           <form onSubmit={handleGrant} className="flex items-end gap-2">
             <div className="flex-1">
               <label htmlFor="perm-user" className="text-sm font-medium text-muted-foreground">

@@ -2182,6 +2182,41 @@ describe("PermissionsModal", () => {
       },
     );
 
+    it.each(["read_only", "restricted_read_only"] as const)(
+      "keeps an existing template's link where sharing is %s",
+      async (mode) => {
+        const template = { ...gadget, share_mode: "template" as const, template_id: "tpl-1" };
+        listGadgetMock.mockResolvedValue(grantList([grantee("bob@example.com", 0, "Bob")]));
+        render(<PermissionsModal gadget={template} open onOpenChange={() => {}} />, {
+          wrapper: createInfoWrapper({ ...TEMPLATES, sharing_mode: mode }),
+        });
+        const writeText = vi.fn().mockResolvedValue(undefined);
+        Object.assign(navigator, { clipboard: { writeText } });
+        expect(await screen.findByText("Bob")).toBeInTheDocument();
+        fireEvent.click(screen.getByRole("button", { name: "Copy template link" }));
+        await waitFor(() =>
+          expect(writeText).toHaveBeenCalledWith(
+            expect.stringMatching(/\/gadget\/template\/tpl-1$/),
+          ),
+        );
+        expect(screen.queryByPlaceholderText("alice@example.com")).toBeNull();
+      },
+    );
+
+    it("offers the mode and template link where grants aren't kept here", async () => {
+      listGadgetMock.mockClear();
+      const template = { ...gadget, share_mode: "template" as const, template_id: "tpl-1" };
+      render(<PermissionsModal gadget={template} open onOpenChange={() => {}} />, {
+        wrapper: createInfoWrapper({ ...TEMPLATES, gadget_sharing: false }),
+      });
+      expect(await screen.findByRole("combobox", { name: "Share as" })).toHaveTextContent(
+        "Template",
+      );
+      expect(screen.getByRole("button", { name: "Copy template link" })).toBeInTheDocument();
+      expect(screen.queryByPlaceholderText("alice@example.com")).toBeNull();
+      expect(listGadgetMock).not.toHaveBeenCalled();
+    });
+
     it("in gadget mode offers view, edit and manage, not template use", async () => {
       listGadgetMock.mockResolvedValue(grantList([grantee("bob@example.com", 1, "Bob")]));
       render(
