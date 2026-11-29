@@ -641,10 +641,12 @@ async def _propose_working_state(
     """Save a branch's proposed working-state change and send it to the main session."""
     from omnigent.runner.session_message import execute_message_tool
     from omnigent.server.project_memory import (
+        branch_working_state_path,
         merge_outcome_path,
         merge_proposal_path,
         working_state_path,
     )
+    from omnigent.stores.memory_store import MAX_CONTENT_BYTES
 
     scope = await request("GET", "/v1/memory/scope")
     identity_id, main_id = scope.get("identity_id"), scope.get("branch_of")
@@ -655,12 +657,18 @@ async def _propose_working_state(
                 "session edits its working state with memory_write."
             }
         )
+    if scope.get("working_state_path") != branch_working_state_path(identity_id, source_id):
+        return json.dumps({"error": "Propose from the branch session itself, not a sub-agent"})
     main_path = working_state_path(identity_id)
     proposal_path = merge_proposal_path(identity_id, source_id)
     outcome_path = merge_outcome_path(identity_id, source_id)
     proposal = (
         f"What changed:\n{body['summary']}\n\nSuggested edits to {main_path}:\n{body['edits']}"
     )
+    if len(proposal.encode()) > MAX_CONTENT_BYTES:
+        return json.dumps(
+            {"error": f"The proposal is over {MAX_CONTENT_BYTES:,} bytes; shorten it"}
+        )
     await request(
         "PUT",
         "/v1/memory/entry",

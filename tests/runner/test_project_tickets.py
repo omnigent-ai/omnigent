@@ -1041,12 +1041,24 @@ async def test_a_branch_proposes_working_state_and_the_main_session_resolves_it(
     monkeypatch.setattr(
         "omnigent.runner.session_message.peer_session_messaging_enabled", lambda: True
     )
-    role, main, branch = "d" * 32, "e" * 32, SOURCE
+    role, main, branch, helper = "d" * 32, "e" * 32, SOURCE, "f" * 32
     memory: dict[str, str] = {}
     messages: list[tuple[str, str, str]] = []
     scopes = {
-        branch: {"owner": "project", "identity_id": role, "branch_of": main},
+        branch: {
+            "owner": "project",
+            "identity_id": role,
+            "branch_of": main,
+            "working_state_path": f"/identities/{role}/branches/{branch}/working-state",
+        },
         main: {"owner": "project", "identity_id": role, "branch_of": None},
+        # A branch's sub-agent shares the branch's scope.
+        helper: {
+            "owner": "project",
+            "identity_id": role,
+            "branch_of": main,
+            "working_state_path": f"/identities/{role}/branches/{branch}/working-state",
+        },
     }
 
     def handler(request):
@@ -1100,6 +1112,23 @@ async def test_a_branch_proposes_working_state_and_the_main_session_resolves_it(
                 await execute_ticket_tool(
                     "sys_project_working_state_resolve",
                     {"branch_session_id": main, "outcome": "declined", "reason": "x"},
+                    client,
+                    branch,
+                )
+            ),
+            # A branch's sub-agent, and a proposal over the memory size limit.
+            json.loads(
+                await execute_ticket_tool(
+                    "sys_project_working_state_propose",
+                    {"summary": "x", "edits": "y"},
+                    client,
+                    helper,
+                )
+            ),
+            json.loads(
+                await execute_ticket_tool(
+                    "sys_project_working_state_propose",
+                    {"summary": "é" * 3000, "edits": "é" * 11_000},
                     client,
                     branch,
                 )

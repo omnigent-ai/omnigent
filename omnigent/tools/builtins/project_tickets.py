@@ -648,7 +648,7 @@ class ProposeWorkingState(BaseModel):
     )
     edits: str = Field(
         min_length=1,
-        max_length=12_000,
+        max_length=11_000,
         description="The suggested edits to the role's main working state: the lines to "
         "add, change or drop, in plain words. The main session folds them in.",
     )
