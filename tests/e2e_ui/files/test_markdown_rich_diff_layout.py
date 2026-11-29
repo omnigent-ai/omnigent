@@ -763,6 +763,23 @@ def test_width_changes_restore_once_and_yield_to_the_reader(
     assert max(settled) - min(settled) <= 1, settled
     assert settled[-1] < before - 1_000, (settled, before)
 
+    # A scroll with no input, as find in page or assistive technology makes, in the same task as
+    # the width change, is the reader's new place: the restore doesn't put the old one back.
+    _hold_at_the_top(page, _HELD)
+    page.evaluate(
+        f"""([width, put, held, offset]) => {{
+          {_REVIEW}.style.maxWidth = width;
+          new Function(`return (${{put}})`)()([held, offset]);
+        }}""",
+        [f"{_NARROWER}px", _PUT_SECTION_AT, _HELD, _JUMPED_TO],
+    )
+    offsets = _settled_offset(page, _HELD, frames=40)
+    assert all(abs(offset - _JUMPED_TO) <= 100 for offset in offsets[-5:]), offsets
+
+
+# Where a jump with no input puts the held section: a short step down from the top.
+_JUMPED_TO = 248
+
 
 # Records each group that passes through `content-visibility: hidden`, the style pass that makes
 # the browser forget a skipped group's remembered height; and saves, in a skipped group and in
