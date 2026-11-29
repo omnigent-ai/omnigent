@@ -30,11 +30,16 @@ export interface UseComposerAttachmentsOptions {
   /** Runs after a removal. */
   onRemoved?: () => void;
   /**
-   * Insert pasted files as chips at the paste's caret instead of adding them to the tray. Receives
-   * only validated files; a large plain-text paste arrives as one `.txt` file. Without it, pastes
-   * attach to the tray as before.
+   * Insert pasted files as chips at the paste's caret, each a reference to its file in the tray.
+   * Receives only validated files; a large plain-text paste arrives as one `.txt` file. Returns the
+   * files it placed, named as their chips, and those it could not place. Without it, pastes attach
+   * to the tray as before.
    */
-  onPasteChips?: (files: File[], target: ComposerTextTarget, trayFiles: File[]) => File[];
+  onPasteChips?: (
+    files: File[],
+    target: ComposerTextTarget,
+    trayFiles: File[],
+  ) => { placed: File[]; refused: File[] };
   /**
    * The pasted-chip tokens, live and released. A picked file that clashes with one is renamed, so
    * its name stays the chip's own; other tray files keep the names they were given.
@@ -61,8 +66,6 @@ export interface ComposerAttachmentsApi {
    * could silently drop them. Leaves the notice untouched.
    */
   restoreFiles: (files: File[]) => void;
-  /** Append files a composer's chips leave behind, verbatim: they were validated when pasted. */
-  appendFiles: (files: File[]) => void;
   /**
    * Attach file-kind clipboard items instead of letting them insert as
    * text. Without a usable file, plain text is inserted as typed input
@@ -161,10 +164,19 @@ export function useComposerAttachments({
     setFiles(restored);
   }, []);
 
-  // Keep a File once: a restored draft and a reset may both report it.
-  const appendFiles = useCallback((demoted: File[]) => {
-    setFiles((prev) => [...prev, ...demoted.filter((file) => !prev.includes(file))]);
-  }, []);
+  // Chips are references to tray files: a placed file joins the tray verbatim, already validated
+  // and named as its chip, and one the input refused goes through the tray's own checks.
+  const insertChipsAndAttach = useCallback(
+    (insertChips: NonNullable<typeof onPasteChips>, pasted: File[], target: ComposerTextTarget) => {
+      const { placed, refused } = insertChips(pasted, target, filesRef.current);
+      if (placed.length > 0) {
+        setFiles((prev) => [...prev, ...placed]);
+        onAcceptedRef.current?.(placed);
+      }
+      if (refused.length > 0) addFiles(refused);
+    },
+    [addFiles],
+  );
 
   const onPaste = useCallback(
     (e: ComposerPasteEvent) => {
@@ -188,9 +200,7 @@ export function useComposerAttachments({
         }
         e.preventDefault();
         setAttachmentError(null);
-        // A refused insert keeps the text in the tray, so a paste never loses content.
-        const refused = insertChips([largeText], e.currentTarget, filesRef.current);
-        if (refused.length > 0) addFiles(refused);
+        insertChipsAndAttach(insertChips, [largeText], e.currentTarget);
         return;
       }
       e.preventDefault();
@@ -198,15 +208,13 @@ export function useComposerAttachments({
         // Insert first: the insert is a text change, which clears the error. Publish this batch's
         // rejections after it.
         const { accepted, errors } = validateAttachments(pasted, policyRef.current);
-        const refused =
-          accepted.length > 0 ? insertChips(accepted, e.currentTarget, filesRef.current) : [];
-        if (refused.length > 0) addFiles(refused);
+        if (accepted.length > 0) insertChipsAndAttach(insertChips, accepted, e.currentTarget);
         setAttachmentError(errors.length > 0 ? errors.join("\n") : null);
         return;
       }
       addFiles(pasted);
     },
-    [addFiles],
+    [addFiles, insertChipsAndAttach],
   );
 
   const clearError = useCallback(() => setAttachmentError(null), []);
@@ -226,7 +234,6 @@ export function useComposerAttachments({
     removeFile,
     replaceFiles,
     restoreFiles,
-    appendFiles,
     onPaste,
     clearError,
     clear,

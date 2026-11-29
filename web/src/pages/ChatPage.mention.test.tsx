@@ -1559,16 +1559,41 @@ describe("Composer pasted chips", () => {
     expect(sentFiles(onSend)).toEqual([shot, diagram]);
   });
 
-  it("drops a deleted chip's file from the send", async () => {
+  it("keeps a deleted chip's file in the tray and the send", async () => {
     const onSend = await renderCodeMirrorComposer();
     typeAt("Look ");
-    paste({ files: [new File(["a"], "shot.png", { type: "image/png" })] });
+    const shot = new File(["a"], "shot.png", { type: "image/png" });
+    paste({ files: [shot] });
+    expect(screen.getByAltText("shot.png")).toBeInTheDocument();
     caretAt("Look @shot.png".length);
     fireEvent.keyDown(composerInput(), { key: "Backspace" });
     expect(tokens()).toEqual([]);
+    expect(screen.getByAltText("shot.png")).toBeInTheDocument();
 
     fireEvent.submit(composerInput().closest("form")!);
-    expect(onSend).toHaveBeenCalledWith("Look", undefined);
+    expect(onSend).toHaveBeenCalledWith("Look", [shot]);
+  });
+
+  it("leaves a removed file's chip as plain text, which undo doesn't make a chip again", async () => {
+    const onSend = await renderCodeMirrorComposer();
+    typeAt("Look ");
+    paste({ files: [new File(["a"], "shot.png", { type: "image/png" })] });
+    typeAt("and ");
+    paste({ files: [new File(["b"], "plan.png", { type: "image/png" })] });
+    // A deleted chip whose file is then removed stays plain text when undo brings its text back.
+    caretAt("Look @shot.png and @plan.png".length);
+    fireEvent.keyDown(composerInput(), { key: "Backspace" });
+    fireEvent.click(screen.getByRole("button", { name: "Remove plan.png" }));
+    act(() => void undo(editorView()));
+    expect(valueOf()).toBe("Look @shot.png and @plan.png ");
+    expect(tokens()).toEqual(["@shot.png"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove shot.png" }));
+    expect(valueOf()).toBe("Look @shot.png and @plan.png ");
+    expect(tokens()).toEqual([]);
+    expect(screen.queryByRole("img")).toBeNull();
+    fireEvent.submit(composerInput().closest("form")!);
+    expect(onSend).toHaveBeenCalledWith("Look @shot.png and @plan.png", undefined);
   });
 
   it("brings a Backspace-deleted chip back on undo with the same File", async () => {
@@ -1813,11 +1838,8 @@ describe("Composer pasted chips", () => {
     paste({ files: [new File(["b"], "shot.png", { type: "image/png" })] });
     expect(tokens()).toEqual(["@shot (2).png"]);
 
-    caretAt("Look @shot.png @shot (2).png".length);
-    fireEvent.keyDown(composerInput(), { key: "Backspace" });
-    expect(tokens()).toEqual([]);
     fireEvent.submit(composerInput().closest("form")!);
-    expect(sentFiles(onSend)).toHaveLength(1);
+    expect(sentFiles(onSend)!.map((file) => file.name)).toEqual(["shot.png", "shot (2).png"]);
     expect(sentFiles(onSend)![0]).toBe(shot);
   });
 
@@ -1835,7 +1857,7 @@ describe("Composer pasted chips", () => {
     [
       "a chip, then a picked file with its name",
       [{ paste: "a.png" }, { pick: "a.png" }],
-      { text: "@a.png", names: ["a (2).png", "a.png"] },
+      { text: "@a.png", names: ["a.png", "a (2).png"] },
     ],
     [
       "a picked file, then a chip with its name",
@@ -1845,12 +1867,12 @@ describe("Composer pasted chips", () => {
     [
       "a deleted chip's name stays reserved for undo, so a picked file takes the next name",
       [{ paste: "a.png" }, { backspace: "@a.png" }, { pick: "a.png" }],
-      { text: "", names: ["a (2).png"] },
+      { text: "", names: ["a.png", "a (2).png"] },
     ],
     [
       "an undone chip's name is kept, so a picked file avoids it until redo",
       [{ paste: "a.png" }, "undo", { pick: "a.png" }, "redo"],
-      { text: "@a.png", names: ["a (2).png", "a.png"] },
+      { text: "@a.png", names: ["a.png", "a (2).png"] },
     ],
     [
       "a typed spelling is kept literal and a chip takes the next name",
@@ -1870,7 +1892,7 @@ describe("Composer pasted chips", () => {
     [
       "a deleted first chip leaves the second chip's name as it was",
       [{ paste: "a.png" }, { paste: "a.png" }, { backspace: "@a.png" }],
-      { text: " @a (2).png", names: ["a (2).png"] },
+      { text: " @a (2).png", names: ["a.png", "a (2).png"] },
     ],
   ];
 

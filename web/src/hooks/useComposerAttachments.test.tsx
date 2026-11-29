@@ -386,7 +386,7 @@ describe("useComposerAttachments", () => {
 
 describe("pasting into a textarea that is still mounted during an engine handoff", () => {
   it("attaches the file to the tray even when chips are requested", () => {
-    const onPasteChips = vi.fn(() => []);
+    const onPasteChips = vi.fn(() => ({ placed: [], refused: [] }));
     const { result } = renderHook(() => useComposerAttachments({ onPasteChips }));
     const shot = pngFile();
     act(() => result.current.onPaste(pasteEvent({ files: [shot] }).event));

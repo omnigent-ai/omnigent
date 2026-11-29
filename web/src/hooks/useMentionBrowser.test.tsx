@@ -1,6 +1,6 @@
 import { act, renderHook } from "@testing-library/react";
 import { useRef, useState } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import type {
   ComposerInputEvent,
   ComposerKeyboardEvent,
@@ -549,14 +549,20 @@ describe("useMentionBrowser edits on a live input", () => {
   });
 });
 
-describe("a reset in the same tick as a pasted chip", () => {
-  it("demotes the chip's file even before the paste re-renders", () => {
+describe("pasted chips", () => {
+  it("places each pasted file for the tray, named as its chip, and stops at a refused insert", () => {
     const surface = createFakeComposerSurface("");
-    const onDemoteChips = vi.fn();
+    const locked = createFakeComposerSurface("", { locked: true });
+    onTestFinished(() => {
+      for (const input of [surface, locked]) {
+        input.unregister();
+        input.element.remove();
+      }
+    });
     const { result } = renderHook(() => {
       const [text, setText] = useState("");
       const [mention, setMention] = useState<MentionState | null>(null);
-      const browser = useMentionBrowser({
+      return useMentionBrowser({
         mention,
         setMention,
         mentionEntries: [],
@@ -564,16 +570,17 @@ describe("a reset in the same tick as a pasted chip", () => {
         setText,
         textareaRef: { current: surface },
         segments: [text],
-        onDemoteChips,
       });
-      return browser;
     });
     const shot = new File(["s"], "shot.png", { type: "image/png" });
-    // Both calls run against the same render, as a paste and a reset in one event would.
-    act(() => {
-      result.current.attachPastedFiles([shot], surface, []);
-      result.current.resetMentions();
-    });
-    expect(onDemoteChips).toHaveBeenCalledExactlyOnceWith([shot]);
+    const tray = [new File(["t"], "shot.png", { type: "image/png" })];
+    let placed: { placed: File[]; refused: File[] } | undefined;
+    act(() => void (placed = result.current.attachPastedFiles([shot], surface, tray)));
+    expect(placed!.placed.map((file) => file.name)).toEqual(["shot (2).png"]);
+    expect(placed!.refused).toEqual([]);
+    expect(surface.value).toBe("@shot (2).png ");
+
+    act(() => void (placed = result.current.attachPastedFiles([shot], locked, [])));
+    expect(placed).toEqual({ placed: [], refused: [shot] });
   });
 });
