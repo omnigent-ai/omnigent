@@ -127,12 +127,20 @@ describe("Tool collapsible presence", () => {
       const computedStyle = window.getComputedStyle.bind(window);
       const styleSpy = vi.spyOn(window, "getComputedStyle").mockImplementation((element) => {
         const styles = computedStyle(element);
-        if (element.getAttribute("data-slot") !== "collapsible-content") return styles;
-        // jsdom needs live animation names to model Radix's exit retention.
+        if (
+          !(element instanceof HTMLElement) ||
+          element.getAttribute("data-slot") !== "collapsible-content"
+        )
+          return styles;
+        // Model live computed styles: jsdom snapshots `display` at the hidden mount,
+        // and animation names must follow data-state and Radix's inline suppression.
         return new Proxy(styles, {
           get(target, property) {
-            if (property === "animationName")
+            if (property === "animationName") {
+              if (element.style.animationName === "none") return "none";
               return element.getAttribute("data-state") === "closed" ? "exit" : "enter";
+            }
+            if (property === "display") return "block";
             const value = Reflect.get(target, property);
             return typeof value === "function" ? value.bind(target) : value;
           },
@@ -174,6 +182,15 @@ describe("Tool collapsible presence", () => {
       expect(body).toBeVisible();
       expect(body).not.toBeEmptyDOMElement();
       expect(trigger).toHaveAttribute("aria-expanded", "true");
+      // The first open must play the fade-in: Radix suppresses the enter
+      // animation with an inline animation-name when a body mounts already open.
+      expect(body.style.animationName).not.toBe("none");
+      // Model the browser starting the enter animation, so the close below
+      // retains the body for the exit like a real animation would.
+      fireEvent(
+        body,
+        Object.assign(new Event("animationstart", { bubbles: true }), { animationName: "enter" }),
+      );
 
       await user.keyboard(" ");
       expect(trigger).toHaveFocus();
@@ -193,6 +210,8 @@ describe("Tool collapsible presence", () => {
       expect(document.getElementById(contentId)).toBe(body);
       expect(body).toBeVisible();
       expect(trigger).toHaveAttribute("aria-controls", contentId);
+      // The reopen reuses the retained body, so its animation must be live too.
+      expect(body.style.animationName).not.toBe("none");
       if (kind === "card") {
         expect(body).toHaveTextContent("tool result");
       } else {

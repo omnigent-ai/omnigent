@@ -5,6 +5,7 @@
 import { ChevronRightIcon, CircleSlashIcon, Loader2Icon, XCircleIcon } from "lucide-react";
 import type { CSSProperties, ReactNode } from "react";
 import { useEffect, useMemo, useState } from "react";
+import { flushSync } from "react-dom";
 import {
   CodeBlockActions,
   type CodeColorScheme,
@@ -104,11 +105,20 @@ export function formatToolDuration(seconds: number): string {
   return `${hours}h ${remainingMinutes}m`;
 }
 
-// Skip Radix's hidden content and style reads until first open; keep it
-// mounted afterward so close animations still play.
-function useMountOnFirstOpen(): [boolean, (next: boolean) => void] {
+// Skip Radix's hidden content and style reads until first open; keep it mounted
+// afterward. Mount closed, then open: Radix skips the animation of a body mounted open.
+function useMountOnFirstOpen(): [boolean, boolean, (next: boolean) => void] {
+  const [open, setOpen] = useState(false);
   const [bodyMounted, setBodyMounted] = useState(false);
-  return [bodyMounted, (next) => next && setBodyMounted(true)];
+  const handleOpenChange = (next: boolean) => {
+    if (next && !bodyMounted) {
+      flushSync(() => setBodyMounted(true));
+      flushSync(() => setOpen(true));
+    } else {
+      setOpen(next);
+    }
+  };
+  return [open, bodyMounted, handleOpenChange];
 }
 
 interface ToolCardProps {
@@ -161,13 +171,9 @@ export function ToolCard({
       : (resolveChatFilePath(title.filePath, root, home)?.path ?? null);
   const onBodyClick = openFile && linkPath ? () => openFile(linkPath) : undefined;
 
-  const [bodyMounted, handleOpenChange] = useMountOnFirstOpen();
+  const [open, bodyMounted, handleOpenChange] = useMountOnFirstOpen();
   return (
-    <Collapsible
-      defaultOpen={false}
-      onOpenChange={handleOpenChange}
-      className="group not-prose w-full"
-    >
+    <Collapsible open={open} onOpenChange={handleOpenChange} className="group not-prose w-full">
       <ToolTriggerRow
         title={title}
         displayPath={linkPath}
@@ -422,7 +428,7 @@ function RawToggleButton({ pressed, onToggle }: { pressed: boolean; onToggle: ()
  */
 export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
   const label = formatToolRunLabel(tools.map(toolRunCall));
-  const [bodyMounted, handleOpenChange] = useMountOnFirstOpen();
+  const [open, bodyMounted, handleOpenChange] = useMountOnFirstOpen();
   return (
     // Named `group/tool-summary` so this collapsible only rotates its
     // OWN chevron (line 296 in `ToolTriggerRow` uses an unnamed
@@ -430,7 +436,7 @@ export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
     // any ancestor `.group[data-state=open]` and incorrectly rotate
     // chevrons of inner tool cards when this outer group is open).
     <Collapsible
-      defaultOpen={false}
+      open={open}
       onOpenChange={handleOpenChange}
       className="group/tool-summary not-prose w-full"
     >
