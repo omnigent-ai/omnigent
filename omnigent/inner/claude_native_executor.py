@@ -758,7 +758,10 @@ def _claude_working_turn(bridge_dir: Path) -> bool:
     :returns: ``True`` while Claude is busy or waits on a prompt in its turn;
         ``False`` when it is idle or its status cannot be read.
     """
-    claude_session_id = read_claude_session_id(bridge_dir)
+    try:
+        claude_session_id = read_claude_session_id(bridge_dir)
+    except (OSError, ValueError):
+        return False
     return claude_session_id is not None and session_working(claude_session_id)
 
 
