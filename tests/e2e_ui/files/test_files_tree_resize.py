@@ -111,6 +111,10 @@ def _box_width(locator: Locator) -> float:
     return box["width"]
 
 
+def _share(tree: Locator, page_locator: Locator) -> float:
+    return _box_width(tree) / _box_width(page_locator)
+
+
 def test_the_tree_keeps_its_share_in_full_screen(
     page: Page, readme_session: tuple[str, str]
 ) -> None:
@@ -156,7 +160,8 @@ def test_the_diffs_tree_keeps_its_share_in_full_screen(
     page: Page,
     git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
 ) -> None:
-    """A Diffs tree widened from its left edge keeps that share in full screen, past 360px."""
+    """One drag of the rail's edge widens the Diffs tree with the review, at the same share; a
+    tree widened from its left edge keeps that share in full screen, past 360px."""
     base_url, session_id = git_session
     sidebar = open_workspace(page, base_url, session_id)
     page.set_viewport_size({"width": 1920, "height": 1000})
@@ -166,6 +171,15 @@ def test_the_diffs_tree_keeps_its_share_in_full_screen(
     )
     review = sidebar.locator('[data-testid="diff-review"]:visible').first
     tree = sidebar.locator("[data-diff-review-tree-column]:visible").first
+    set_rail_width(page, sidebar, 780)
+    expect(tree).to_be_visible(timeout=10_000)
+    narrow_tree, narrow_share = _box_width(tree), _share(tree, review)
+    set_rail_width(page, sidebar, 1000)
+    poll_until(lambda: _box_width(tree) > narrow_tree + 50, timeout_s=10, interval_s=0.1)
+    poll_until(
+        lambda: abs(_share(tree, review) - narrow_share) < 0.01, timeout_s=10, interval_s=0.1
+    )
+
     set_rail_width(page, sidebar, 820)
     edge = sidebar.get_by_role("separator", name="Resize changed files")
     expect(edge).to_have_count(1, timeout=10_000)
@@ -241,10 +255,6 @@ def _open_base_file(page: Page, sidebar: Locator) -> Locator:
     return place
 
 
-def _share(tree: Locator, page_locator: Locator) -> float:
-    return _box_width(tree) / _box_width(page_locator)
-
-
 def test_the_default_layout_docks_no_files_tree_until_the_rail_is_widened(
     page: Page,
     git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
@@ -255,8 +265,13 @@ def test_the_default_layout_docks_no_files_tree_until_the_rail_is_widened(
     sidebar = open_workspace(page, base_url, session_id, viewport={"width": 1280, "height": 860})
     place = _open_base_file(page, sidebar)
     handle = page.get_by_role("separator", name=_HANDLE)
-    expect(place.get_by_role("button", name="Show Files Tree")).to_be_visible()
     expect(handle).to_have_count(0)
+    # The toolbar's toggle opens the tree as a popover beside the file.
+    place.get_by_role("button", name="Show Files Tree").click()
+    popover = page.get_by_role("dialog", name="Workspace files")
+    expect(popover).to_be_visible(timeout=10_000)
+    page.keyboard.press("Escape")
+    expect(popover).to_have_count(0)
 
     page.set_viewport_size({"width": 1920, "height": 1000})
     set_rail_width(page, sidebar, 820)
@@ -282,30 +297,6 @@ def test_the_files_tree_widens_with_the_rail_and_keeps_its_share(
     poll_until(lambda: _box_width(tree) > narrow_tree + 50, timeout_s=10, interval_s=0.1)
     poll_until(
         lambda: abs(_share(tree, place) - narrow_share) < 0.01, timeout_s=10, interval_s=0.1
-    )
-
-
-def test_the_diffs_tree_widens_with_the_rail_and_keeps_its_share(
-    page: Page,
-    git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
-) -> None:
-    """One drag of the rail's edge widens the Diffs review's docked tree with the review."""
-    base_url, session_id = git_session
-    sidebar = open_workspace(page, base_url, session_id, viewport={"width": 1920, "height": 1000})
-    _open_app(page, sidebar, "Diffs")
-    expect(sidebar.get_by_role("button", name="Copy path feature_last.txt")).to_be_visible(
-        timeout=30_000
-    )
-    review = sidebar.locator('[data-testid="diff-review"]:visible').first
-    tree = sidebar.locator("[data-diff-review-tree-column]:visible").first
-    set_rail_width(page, sidebar, 780)
-    expect(tree).to_be_visible(timeout=10_000)
-    narrow_tree, narrow_share = _box_width(tree), _share(tree, review)
-
-    set_rail_width(page, sidebar, 1000)
-    poll_until(lambda: _box_width(tree) > narrow_tree + 50, timeout_s=10, interval_s=0.1)
-    poll_until(
-        lambda: abs(_share(tree, review) - narrow_share) < 0.01, timeout_s=10, interval_s=0.1
     )
 
 

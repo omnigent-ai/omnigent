@@ -541,18 +541,18 @@ def _palette_offers(page: Page, label: str) -> bool:
     return offered
 
 
-# The longest a page may stay blocked during an expensive step: generous for a slow CI machine,
-# far below the freeze of doing the whole step in one task.
+# The longest stall the page may show during an expensive step, generous for a slow CI machine.
+# It bounds the stall only; it says nothing about how the work is split.
 _LONGEST_BLOCK_MS = 2_000
 
 
-def test_a_million_line_review_loads_finds_in_every_file_and_stays_responsive(
+def test_a_million_line_review_loads_and_find_searches_it_without_a_long_stall(
     page: Page,
     git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
     tmp_path: Path,
 ) -> None:
     """A review of 100 files of 10,000 changed lines each loads, and find searches all of it
-    without blocking the page's main thread for long."""
+    without stalling the page's main thread for more than two seconds at a time."""
     base_url, session_id = git_session
     files = {
         f"generated/review/File{index:03}.ts": (
@@ -573,7 +573,7 @@ def test_a_million_line_review_loads_finds_in_every_file_and_stays_responsive(
     start_heartbeat(page)
     query.fill("_9999 ")
     expect(status).to_have_text(re.compile(r"^\d+ of 100$"), timeout=120_000)
-    # Searching all of it never blocks the page for long.
+    # No stall while it searched lasted longer than the bound.
     blocked = longest_block_ms(page)
     assert blocked < _LONGEST_BLOCK_MS, f"find blocked the page for {blocked:.0f} ms"
 

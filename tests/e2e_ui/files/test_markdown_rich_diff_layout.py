@@ -902,23 +902,28 @@ _LARGE_MARKDOWN: dict[str, str] = {
     )
     + " old.\n",
 }
-# The longest the page may stay blocked while a large rich diff is prepared or scrolled: generous
-# for a slow CI machine, far below doing the whole document in one task.
+# The longest stall the page may show while a large rich diff is prepared or scrolled, generous
+# for a slow CI machine. It bounds the stall only; it says nothing about how the work is split.
 _LONGEST_BLOCK_MS = 2_000
-# The cases past a limit, which say so instead of showing the rich diff.
-_PAST_THE_LIMITS = {"table"}
+# What each case shows: the whole rich diff, the whole file too large, or the rich diff with a
+# notice in place of one block too large to show.
+_EXPECTED_OUTCOME = {
+    "paragraphs": "complete",
+    "table": "too large",
+    "inline_paragraph": "a block too large",
+}
 
 
 @pytest.mark.parametrize("case", list(_LARGE_MARKDOWN))
-def test_a_large_rich_diff_keeps_the_page_responsive_near_its_limits(
+def test_a_large_rich_diff_near_its_limits_shows_and_scrolls_without_a_long_stall(
     page: Page,
     git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
     tmp_path: Path,
     case: str,
 ) -> None:
-    """A Markdown file near or past the rich diff's limits shows its rich diff or says it's too
-    large, and the review wheels to its end; neither preparing nor scrolling blocks the page's
-    main thread for long."""
+    """A Markdown file near or past the rich diff's limits shows what its case expects, and the
+    review wheels to its end; neither preparing nor wheeling stalls the page's main thread for
+    more than two seconds at a time."""
     before = _LARGE_MARKDOWN[case]
     after = before.replace(" old", " new")
     review = _open_review(page, git_session, tmp_path, {"docs/large.md": (before, after)})
@@ -934,14 +939,16 @@ def test_a_large_rich_diff_keeps_the_page_responsive_near_its_limits(
         "[role=status]", has_text="This file is too large for a rich diff."
     )
     expect(complete.or_(too_large)).to_have_count(1, timeout=60_000)
-    outcome = "too large" if too_large.count() else "complete"
-    expected = "too large" if case in _PAST_THE_LIMITS else "complete"
-    assert outcome == expected, f"{case}: expected the rich diff {expected}, got {outcome}"
-    # Preparing it, from the click to the outcome, never blocked the page for long.
+    oversized = preview.locator(".markdown-diff-oversized").count()
+    outcome = (
+        "too large" if too_large.count() else "a block too large" if oversized else "complete"
+    )
+    assert outcome == _EXPECTED_OUTCOME[case], f"{case}: got {outcome}"
+    # No stall from the click to the outcome lasted longer than the bound.
     blocked = longest_block_ms(page)
     assert blocked < _LONGEST_BLOCK_MS, f"{case}: preparing blocked the page for {blocked:.0f} ms"
 
-    # The wheel takes the review to its end, every block laid out on the way.
+    # The wheel reaches the review's end, with the heartbeat sampling the page on the way.
     page.locator("[data-perf-scroller]").hover()
     at_end = """() => {
       const scroller = document.querySelector("[data-perf-scroller]");
@@ -954,6 +961,6 @@ def test_a_large_rich_diff_keeps_the_page_responsive_near_its_limits(
         page.mouse.wheel(0, 5_000)
         page.wait_for_timeout(30)
     page.wait_for_function(at_end, timeout=10_000)
-    # Laying out every block on the way never blocked the page for long.
+    # No stall while wheeling lasted longer than the bound.
     blocked = longest_block_ms(page)
     assert blocked < _LONGEST_BLOCK_MS, f"{case}: scrolling blocked the page for {blocked:.0f} ms"
