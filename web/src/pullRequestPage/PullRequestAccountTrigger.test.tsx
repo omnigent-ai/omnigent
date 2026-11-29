@@ -250,7 +250,12 @@ describe("forgetRepositoryAccounts", () => {
       info("octo", "https://github.com/acme/other/pull/1"),
     );
     client.setQueryData(infoKey("conv_child"), info("octo-work"));
-    forgetRepositoryAccounts(client, { session: "conv_child", prUrl: PR_URL, keep: "conv_child" });
+    client.setQueryData(infoKey("conv_child", OTHER_PR_URL), info("octo", OTHER_PR_URL));
+    forgetRepositoryAccounts(client, {
+      session: "conv_child",
+      prUrl: PR_URL,
+      keep: { session: "conv_child", prUrl: PR_URL },
+    });
     const shown = (key: readonly unknown[]) =>
       client.getQueryData<PullRequestInfo>(key)?.auth?.selected_account;
     expect(shown(infoKey("conv_parent", OTHER_PR_URL))).toBeNull();
@@ -260,6 +265,8 @@ describe("forgetRepositoryAccounts", () => {
     expect(shown(infoKey("conv_parent", "https://github.com/acme/other/pull/1"))).toBe("octo");
     // The switch's own reply already names the new account.
     expect(shown(infoKey("conv_child"))).toBe("octo-work");
+    // The same session's other PR of the repository wasn't in the reply, so it forgets too.
+    expect(shown(infoKey("conv_child", OTHER_PR_URL))).toBeNull();
   });
 
   it("forgets the switching session's own account too where the reply was lost", () => {

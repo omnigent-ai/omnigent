@@ -50,11 +50,15 @@ function sessionOfInfoKey(queryKey: readonly unknown[]): string | null {
  * read of that repository by a session on the same host forgets its account and reads again. A
  * session whose host isn't known may be on the same one, so it forgets its account too.
  *
- * @param keep - The session whose read already names the new account, e.g. the switch's reply.
+ * @param keep - The one read that already names the new account: the switch's reply for its PR.
  */
 export function forgetRepositoryAccounts(
   queryClient: QueryClient,
-  { session, prUrl, keep }: { session: string; prUrl: string; keep?: string },
+  {
+    session,
+    prUrl,
+    keep,
+  }: { session: string; prUrl: string; keep?: { session: string; prUrl: string } },
 ): void {
   const repository = repositoryKeyOfUrl(prUrl);
   if (repository === null) return;
@@ -67,7 +71,7 @@ export function forgetRepositoryAccounts(
     const other = sessionOfInfoKey(queryKey);
     return (
       other !== null &&
-      other !== keep &&
+      !(keep && other === keep.session && queryKey[2] === keep.prUrl) &&
       info !== undefined &&
       repositoryKeyOfInfo(info) === repository &&
       sameHost(other)

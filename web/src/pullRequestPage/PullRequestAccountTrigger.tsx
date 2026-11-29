@@ -160,7 +160,7 @@ export function PullRequestAccountTrigger({
           forgetRepositoryAccounts(queryClient, {
             session: changeSession,
             prUrl,
-            keep: error ? undefined : changeSession,
+            keep: error ? undefined : { session: changeSession, prUrl },
           }),
       },
     );
