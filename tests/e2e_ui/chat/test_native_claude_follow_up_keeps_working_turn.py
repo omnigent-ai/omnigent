@@ -185,6 +185,13 @@ def test_an_undeliverable_follow_up_keeps_the_working_turn(
                         f"shown {notice_shown}; chat error {error!r}"
                     )
                 page.wait_for_timeout(1_000)
+            # The follow-up must have timed out undelivered, not slipped in during a repaint.
+            _ensure_chat_view(page)
+            pill = page.get_by_test_id("error-pill").last
+            expect(pill).to_be_visible(timeout=30_000)
+            pill.click()
+            expect(pill).to_contain_text("did not become ready")
+            expect(pill).to_contain_text("The message was not delivered.")
 
         poll_until(
             lambda: _JOB_DONE in _pane_text(base_url, session_id),
