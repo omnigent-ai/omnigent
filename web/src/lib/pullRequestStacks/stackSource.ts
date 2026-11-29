@@ -60,9 +60,15 @@ export function mergeStackSources(
   const merged = [...current];
   const seen = new Set<string>();
   for (const source of added ?? []) {
-    const refusal = seen.has(source.id) ? "another source has its id" : stackSourceRefusal(source);
+    const refusal =
+      !source || typeof source !== "object"
+        ? "it isn't a source"
+        : seen.has(source.id)
+          ? "another source has its id"
+          : stackSourceRefusal(source);
     if (refusal) {
-      report(`Pull request stack source ${String(source.id)} isn't registered: ${refusal}.`);
+      const id = source && typeof source === "object" ? String(source.id) : String(source);
+      report(`Pull request stack source ${id} isn't registered: ${refusal}.`);
       continue;
     }
     seen.add(source.id);

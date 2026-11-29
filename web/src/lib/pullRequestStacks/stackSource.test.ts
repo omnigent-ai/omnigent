@@ -124,6 +124,15 @@ describe("stack source methods", () => {
 });
 
 describe("registering stack sources", () => {
+  it("reports and skips an entry that isn't a source, keeping the rest", () => {
+    const report = vi.fn();
+    const example = sourceNamed("example");
+    const entries = [null, undefined, "example", example] as unknown as PullRequestStackSource[];
+    expect(mergeStackSources([], entries, report)).toEqual([example]);
+    expect(report).toHaveBeenCalledTimes(3);
+    expect(report).toHaveBeenCalledWith(expect.stringMatching(/isn't a source/));
+  });
+
   it("keeps GitHub's id for GitHub's own source, first, and one source per id", () => {
     const report = vi.fn();
     const example = sourceNamed("example");
@@ -191,6 +200,28 @@ describe("readPullRequestStack", () => {
     // Every source names the same method, so the host is asked once.
     expect(transport).toHaveBeenCalledTimes(1);
     expect(read?.sourceId).toBe("second");
+  });
+
+  it("stamps every source's answer with when the shared call was sent", async () => {
+    let now = 1_000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      transport.mockImplementation(async () => {
+        now = 5_000;
+        return null;
+      });
+      const answering = (id: string, stacked: boolean) =>
+        sourceNamed(id, { fromWire: () => answerFor(stacked) });
+      const read = await readPullRequestStack(
+        [answering("first", false), answering("second", true)],
+        "s1",
+        SELF,
+      );
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(read).toMatchObject({ sourceId: "second", readAt: 1_000 });
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("answers with the first source's answer where none stacks the PR", async () => {

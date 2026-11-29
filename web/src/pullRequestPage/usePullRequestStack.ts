@@ -509,8 +509,13 @@ export function usePullRequestStackRead(
       // Other members open with GitHub's own stacks only, which say where each one stands.
       const fromGitHub =
         (nativeReadAnswer?.sourceId ?? GITHUB_NATIVE_SOURCE_ID) === GITHUB_NATIVE_SOURCE_ID;
+      if (!fromGitHub) {
+        // Another source's stack leaves no record, and an older record of this PR stops counting.
+        if (nativeReadAt > 0) forgetStackMembership(queryClient, readScope, url, nativeReadAt);
+        return;
+      }
       const snapshot =
-        fromGitHub && nativeReadAnswer && nativeReadAt > 0
+        nativeReadAnswer && nativeReadAt > 0
           ? nativeStackSnapshot(nativeReadAnswer, url, nativeReadAt)
           : null;
       if (snapshot) recordStackSnapshot(queryClient, readScope, snapshot);

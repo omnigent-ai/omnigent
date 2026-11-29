@@ -478,6 +478,21 @@ describe("usePullRequestStackRead arriving at another member", () => {
     ).toBeNull();
   });
 
+  it("forgets a member whose newer read put it in another source's stack", () => {
+    const start = Date.now();
+    openNative([100, 101], 100, {}, start);
+    vi.mocked(usePullRequestNativeStack).mockReturnValue({
+      kind: "settled",
+      read: { viewer: "octo", answer: answerFor([101, 102], 101), sourceId: "example" },
+      members: { viewer: "octo", members: [101, 102].map(memberOf), missing: [], unread: [] },
+      readAt: start + 1_000,
+      failed: false,
+    });
+    renderStack(() => usePullRequestStackRead(memberPr(101), SELECT));
+    // GitHub's older record of 101 no longer counts, though the other source's stack leaves none.
+    expect(arrivesWithStack(101)).toBeNull();
+  });
+
   describe("a description's stack", () => {
     const body = (self: number, numbers = [100, 101]) =>
       [

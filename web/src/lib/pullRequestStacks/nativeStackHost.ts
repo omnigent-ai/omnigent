@@ -97,26 +97,35 @@ export function setNativeStackHostReadForTests(
   );
 }
 
+/** A host call for a method's answer, and when it was sent. */
+interface StackSourceCall {
+  sentAt: number;
+  wire: Promise<unknown>;
+}
+
 /**
  * `source`'s stack for `prUrl` as `sessionId`'s host reads it, or undefined when it can't say.
  * The method is checked again here, so a source that names any other is never called.
- * `wireFor` gives the host's answer for a method; one read passes it to share each call.
+ * `callFor` makes the host call for a method; one read passes it to share each call.
  */
 export async function readStackSource(
   source: PullRequestStackSource,
   sessionId: string,
   prUrl: string,
   signal?: AbortSignal,
-  wireFor: (method: StackSourceMethod) => Promise<unknown> = (method) =>
-    sourceRead(sessionId, method, prUrl, signal),
+  callFor: (method: StackSourceMethod) => StackSourceCall = (method) => ({
+    sentAt: Date.now(),
+    wire: sourceRead(sessionId, method, prUrl, signal),
+  }),
 ): Promise<NativeStackReadAnswer | undefined> {
   const method: unknown = source.hostMethod;
   if (!isStackSourceMethod(method)) {
     throw new Error(`Pull request stack source ${source.id} names a method it may not call`);
   }
-  const readAt = Date.now();
-  const read = source.fromWire(await wireFor(method));
-  return read && { viewer: read.viewer, answer: read.answer, readAt, sourceId: source.id };
+  // An answer is as old as the call that brought it, whichever source reads it.
+  const { sentAt, wire } = callFor(method);
+  const read = source.fromWire(await wire);
+  return read && { viewer: read.viewer, answer: read.answer, readAt: sentAt, sourceId: source.id };
 }
 
 /**
@@ -131,11 +140,11 @@ export async function readPullRequestStack(
   self: StackPullRequestRef,
   signal?: AbortSignal,
 ): Promise<NativeStackReadAnswer | undefined> {
-  const calls = new Map<StackSourceMethod, Promise<unknown>>();
-  const wireFor = (method: StackSourceMethod) => {
+  const calls = new Map<StackSourceMethod, StackSourceCall>();
+  const callFor = (method: StackSourceMethod) => {
     let call = calls.get(method);
     if (!call) {
-      call = sourceRead(sessionId, method, self.url, signal);
+      call = { sentAt: Date.now(), wire: sourceRead(sessionId, method, self.url, signal) };
       calls.set(method, call);
     }
     return call;
@@ -146,7 +155,7 @@ export async function readPullRequestStack(
     let read: NativeStackReadAnswer | undefined;
     try {
       // oxlint-disable-next-line no-await-in-loop -- A later source is read only if no earlier one stacks the PR.
-      read = await readStackSource(source, sessionId, self.url, signal, wireFor);
+      read = await readStackSource(source, sessionId, self.url, signal, callFor);
     } catch (error) {
       if (!answered) throw error;
       return first;
