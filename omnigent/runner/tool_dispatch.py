@@ -70,6 +70,7 @@ from omnigent.models.model_override import (
 )
 from omnigent.native.native_coding_agents import public_agent_name
 from omnigent.policies.builtins.safety import scheduled_task_review_error
+from omnigent.runner.gadget_tools import GADGET_TOOL_NAMES, execute_gadget_tool
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.journal_tools import (
     JOURNAL_TOOL_NAMES,
@@ -253,6 +254,9 @@ _SESSION_WRAPPER_LABEL_KEY = "omnigent.wrapper"
 # still fails out promptly. Guarded by tests/test_ask_timeout_infinite.py.
 _ASK_GATE_DELIVERY_READ_TIMEOUT_S: float = 86400.0
 _ASK_GATE_DELIVERY_TIMEOUT = httpx.Timeout(_ASK_GATE_DELIVERY_READ_TIMEOUT_S, connect=30.0)
+# A managed create returns once its session is stored and provisions the sandbox
+# afterwards, but a loaded server can take longer than 30s to store it.
+_MANAGED_SESSION_CREATE_TIMEOUT = httpx.Timeout(120.0, connect=30.0)
 
 # Read timeouts for the two MCP-proxy hops that carry a tool call back to the
 # runner (runner → Omnigent server → runner). ``sys_os_shell`` accepts caller-provided
@@ -488,6 +492,9 @@ _SCHEDULED_TASK_TOOLS = frozenset(
 # Priority 5l.2: The session journal — the runner proxies the server's
 # /v1/sessions/{id}/journal routes (see omnigent/runner/journal_tools.py).
 _JOURNAL_TOOLS = JOURNAL_TOOL_NAMES
+# Gadgets: the runner proxies the server's /v1/gadgets routes
+# (see omnigent/runner/gadget_tools.py). Registered when the server enables gadgets.
+_GADGET_TOOLS = GADGET_TOOL_NAMES
 # Priority 5l.2: Owner Inbox — the runner proxies /v1/inbox/items. Registered
 # only for agents that opt into ``tool_groups.user_inbox``.
 _USER_INBOX_TOOLS = frozenset({"sys_user_inbox_post", "sys_user_inbox_list"})
@@ -561,6 +568,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     | _POLICY_TOOLS
     | _SCHEDULED_TASK_TOOLS
     | _JOURNAL_TOOLS
+    | _GADGET_TOOLS
     | _USER_INBOX_TOOLS
     | _MEMORY_TOOLS
     | _TERMINAL_TOOLS
@@ -1083,6 +1091,7 @@ _ALL_LOCAL_TOOLS = (
     | _POLICY_TOOLS
     | _SCHEDULED_TASK_TOOLS
     | _JOURNAL_TOOLS
+    | _GADGET_TOOLS
     | _USER_INBOX_TOOLS
     | _MEMORY_TOOLS
 )
@@ -1114,6 +1123,17 @@ def get_call_id(event: _JsonObject) -> str:
     return call_id if isinstance(call_id, str) else ""
 
 
+def get_item_id(event: _JsonObject) -> str:
+    """Extract the output item ID of an action_required event, ``""`` when it has none.
+
+    The harness mints it once per tool invocation, so it tells apart two invocations
+    that share a call ID (a harness can derive call IDs from the call's content), while a
+    redelivered event keeps it.
+    """
+    item_id = _event_item(event).get("id")
+    return item_id if isinstance(item_id, str) else ""
+
+
 def get_arguments(event: _JsonObject) -> str:
     """Extract the arguments JSON string from an action_required event."""
     arguments = _event_item(event).get("arguments")
@@ -1137,11 +1157,13 @@ def should_dispatch_locally(tool_name: str, agent_spec: object = None) -> bool:
     return tool_name in _ALL_LOCAL_TOOLS
 
 
-# Granted tool names per live AgentSpec + effective harness, keyed by
-# ``id(spec)`` because AgentSpec is an unhashable dataclass. The weakref
-# guards against id reuse after the spec is garbage-collected.
+# Granted tool names per live AgentSpec, effective harness, and routing answer,
+# keyed by ``id(spec)`` because AgentSpec is an unhashable dataclass. The weakref
+# guards against id reuse after the spec is garbage-collected. The routing answer
+# is part of the key because it gates ``sys_advise_models``, so a flip is seen
+# on the next call without clearing the cache.
 _granted_tool_names_cache: dict[
-    tuple[int, str | None], tuple[weakref.ref[AgentSpec], frozenset[str]]
+    tuple[int, str | None, bool], tuple[weakref.ref[AgentSpec], frozenset[str]]
 ] = {}
 _GRANTED_TOOL_NAMES_CACHE_MAX = 256
 
@@ -1183,7 +1205,9 @@ def _granted_tool_names(agent_spec: AgentSpec, harness: str | None = None) -> fr
     :raises Exception: Propagates ``ToolManager`` construction failures so
         callers can fail closed instead of guessing at the surface.
     """
-    cache_key = (id(agent_spec), harness)
+    from omnigent.runtime import routing_stamp
+
+    cache_key = (id(agent_spec), harness, routing_stamp())
     cached = _granted_tool_names_cache.get(cache_key)
     if cached is not None and cached[0]() is agent_spec:
         return cached[1]
@@ -4092,7 +4116,12 @@ async def _execute_session_create(
             from omnigent.runner.session_requests import post_on_host
 
             resp = await post_on_host(
-                server_client, endpoint, host_id=host_id, json=body, headers=headers, timeout=30.0
+                server_client,
+                endpoint,
+                host_id=host_id,
+                json=body,
+                headers=headers,
+                timeout=_MANAGED_SESSION_CREATE_TIMEOUT if placement == "managed" else 30.0,
             )
         else:
             resp = await server_client.post(endpoint, json=body, headers=headers, timeout=30.0)
@@ -5405,6 +5434,8 @@ _SCHEDULED_TASK_CREATE_FIELDS = (
     "host_id",
     "execution_target",
     "project_id",
+    "workflow_id",
+    "workflow_details",
 )
 # Fields the update tool forwards to PATCH /v1/scheduled-tasks/{id}.
 _SCHEDULED_TASK_UPDATE_FIELDS = (
@@ -5425,6 +5456,8 @@ _SCHEDULED_TASK_UPDATE_FIELDS = (
     "execution_target",
     "state",
     "project_id",
+    "workflow_id",
+    "workflow_details",
 )
 _SCHEDULED_TASK_UUID_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 # IDs a deployment allocates in another form, limited to characters safe in one path segment.
@@ -5442,6 +5475,13 @@ _SCHEDULED_TASK_GATED_FIELDS = (
         ("mcp_services",),
         "scheduled_task_mcp_services",
         "does not support mcp_services; omit it to start runs without MCP services",
+    ),
+    (
+        ("workflow_id", "workflow_details"),
+        "scheduled_task_workflow_id",
+        "does not support workflow_id; to run a saved workflow, retry with the prompt "
+        "exactly '/workflow Run the saved workflow \"<name>\" (ID <id>).', optionally "
+        "followed by a blank line and this run's details",
     ),
 )
 
@@ -6395,6 +6435,54 @@ async def _project_name_or_none(
         return None
 
 
+_SESSION_USAGE_TOKEN_FIELDS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+    "total_tokens",
+)
+
+
+def _session_usage_projection(snap: _JsonObject) -> _JsonObject | None:
+    """
+    Project a usage-inclusive session snapshot into ``sys_session_get_info``'s ``usage``.
+
+    Token totals sum the per-model buckets the server reports; a bucket no
+    model recorded stays ``None`` rather than reading as zero.
+
+    :param snap: ``GET /v1/sessions/{id}?include_usage=true`` body, e.g.
+        ``{"total_cost_usd": 0.42, "usage_by_model": {"m": {"input_tokens": 12}}}``.
+    :returns: ``{"total_cost_usd", "cost_hidden", <token totals>, "by_model"}``,
+        or ``None`` when the server skipped the usage aggregate.
+    """
+    if snap.get("usage_included") is False:
+        return None
+    raw_by_model = snap.get("usage_by_model")
+    by_model = (
+        {model: usage for model, usage in raw_by_model.items() if isinstance(usage, dict)}
+        if isinstance(raw_by_model, dict)
+        else {}
+    )
+    token_totals: dict[str, int | None] = {}
+    for field in _SESSION_USAGE_TOKEN_FIELDS:
+        counts = [usage.get(field) for usage in by_model.values()]
+        recorded = [
+            count for count in counts if isinstance(count, int) and not isinstance(count, bool)
+        ]
+        token_totals[field] = sum(recorded) if recorded else None
+    cost = snap.get("total_cost_usd")
+    return {
+        # Null means unpriced or hidden by the operator, never a priced $0.
+        "total_cost_usd": (
+            float(cost) if isinstance(cost, int | float) and not isinstance(cost, bool) else None
+        ),
+        "cost_hidden": snap.get("cost_hidden") is True,
+        **token_totals,
+        "by_model": by_model,
+    }
+
+
 async def _session_get_info_via_rest(
     args: _JsonObject,
     conversation_id: str,
@@ -6422,7 +6510,12 @@ async def _session_get_info_via_rest(
     (the server denied the read, so from the caller's vantage the target
     is one it may not see).
 
-    :param args: Parsed tool arguments; optional ``session_id``.
+    With ``include_usage`` the snapshot also carries the spawn-tree usage
+    aggregate, projected as ``usage``; it is opt-in because the aggregate
+    reads every descendant session.
+
+    :param args: Parsed tool arguments; optional ``session_id`` and
+        ``include_usage``.
     :param conversation_id: The caller's own session id, used as the
         default target when ``session_id`` is omitted.
     :param server_client: HTTP client pointed at the Omnigent server.
@@ -6433,10 +6526,15 @@ async def _session_get_info_via_rest(
         return json.dumps(
             {"error": "sys_session_get_info requires a non-empty 'session_id' string"}
         )
+    include_usage = args.get("include_usage") is True
     try:
         # ``status`` is projected, so keep the live-status probe on a cache miss.
         resp = await _get_session_metadata(
-            server_client, raw_target, timeout=30.0, include_live_status=True
+            server_client,
+            raw_target,
+            timeout=30.0,
+            include_usage=include_usage,
+            include_live_status=True,
         )
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"error": f"sys_session_get_info failed: {exc}"})
@@ -6457,10 +6555,13 @@ async def _session_get_info_via_rest(
         _host_harnesses_or_none(snap_host_id, server_client),
         _project_name_or_none(_optional_string(snap.get("project_id")), server_client),
     )
+    usage = {"usage": _session_usage_projection(snap)} if include_usage else {}
     return json.dumps(
         {
             "session_id": snap.get("id"),
             "status": snap.get("status"),
+            # An archived session refuses messages from other sessions until unarchived.
+            "archived": snap.get("archived"),
             # Persisted conversation activity is distinct from lifecycle
             # status: repeated polls with an unchanged value let an
             # orchestrator detect a running session that is not advancing.
@@ -6502,6 +6603,7 @@ async def _session_get_info_via_rest(
             # waiting on.
             "pending_elicitations": pending,
             "pending_elicitation_count": len(pending),
+            **usage,
         }
     )
 
@@ -7806,6 +7908,16 @@ async def _collect_global_sessions(
                 "created_by_session_id": (_string_mapping(r.get("labels")) or {}).get(
                     CREATED_BY_SESSION_LABEL_KEY
                 ),
+                # Unix seconds, as sys_session_get_info reports them, so an agent can
+                # keep only sessions active within a time window.
+                **{
+                    key: r[source]
+                    for key, source in (
+                        ("created_at", "created_at"),
+                        ("last_activity_at", "updated_at"),
+                    )
+                    if isinstance(r.get(source), (int, float))
+                },
                 # Only an archive-inclusive listing can return archived rows.
                 **({"archived": r.get("archived") is True} if include_archived else {}),
                 # Every "mine" row is the caller's; elsewhere an agent must be
@@ -8268,6 +8380,7 @@ async def execute_tool(
     effective_harness: str | None = None,
     wake_on_async_result: AsyncResultWake | None = None,
     call_id: str | None = None,
+    invocation_id: str | None = None,
     caller_user_id: str | None = None,
     session_workspace: Path | UnknownSessionWorkspace | None = None,
 ) -> str:
@@ -8302,6 +8415,9 @@ async def execute_tool(
         runner can wake a session that is no longer in a turn.
     :param call_id: The harness's tool call ID, when the caller has one; the
         journal tools key their writes on it.
+    :param invocation_id: The harness's output item ID for this call (see
+        :func:`get_item_id`), when the caller has one; the gadget tools key derived
+        operation IDs on it.
     :param session_workspace: The session's own server-stored workspace, e.g.
         ``Path("/repo")``; ``None`` when it has none, or
         :data:`UNKNOWN_SESSION_WORKSPACE` when it could not be read. Bounds
@@ -8595,6 +8711,15 @@ async def execute_tool(
                 call_id=call_id,
                 publish_event=publish_event,
             )
+        elif tool_name in _GADGET_TOOLS:
+            output = await execute_gadget_tool(
+                tool_name,
+                arguments,
+                server_client=server_client,
+                conversation_id=conversation_id,
+                call_id=call_id,
+                invocation_id=invocation_id,
+            )
         elif tool_name in _USER_INBOX_TOOLS:
             output = await _execute_user_inbox_tool(
                 tool_name,
@@ -8739,6 +8864,7 @@ async def dispatch_tool_locally(
     effective_harness: str | None = None,
     wake_on_async_result: AsyncResultWake | None = None,
     caller_user_id: str | None = None,
+    invocation_id: str | None = None,
 ) -> str:
     """Execute a tool once and POST its result to the harness.
 
@@ -8764,6 +8890,8 @@ async def dispatch_tool_locally(
         ``execute_tool`` for the granted-surface check.
     :param wake_on_async_result: Forwarded to ``execute_tool`` so a
         ``sys_call_async`` result can wake the session after its turn ends.
+    :param invocation_id: The event's output item ID (:func:`get_item_id`), forwarded
+        to ``execute_tool``.
     :returns: The tool output string.
     """
     if not conversation_id:
@@ -8793,6 +8921,7 @@ async def dispatch_tool_locally(
         effective_harness=effective_harness,
         wake_on_async_result=wake_on_async_result,
         call_id=call_id,
+        invocation_id=invocation_id,
         caller_user_id=caller_user_id,
     )
 
@@ -9037,17 +9166,22 @@ async def _execute_os_env_tool(
         ``GET …/changes`` endpoint can surface them. ``sys_os_shell``
         is not tracked — shell side-effects cannot be attributed to a
         session.
-    :param resource_registry: Owner of the session's reusable environment;
-        ordinary shells use a separate disposable helper. Scratch-mode calls
-        share their private workspace until the shell retires it. Without a
-        registry (or a session id) each call starts its own helper.
+    :param resource_registry: Owner of the session's reusable environment.
+        Supported Linux shells own separate request lifetimes; other shells
+        use disposable helpers. Scratch calls retain their private workspace
+        until shell retirement. Without a registry each call owns its helper.
     :returns: Serialized tool result string.
     """
-    from omnigent.inner.os_env import _DEFAULT_READ_LIMIT, create_os_environment
+    from omnigent.inner.os_env import (
+        _DEFAULT_READ_LIMIT,
+        create_os_environment,
+        validate_shell_arguments,
+    )
 
     os_env = None
     owns_environment = True
     tool_lease: ToolEnvironmentLease | None = None
+    isolated_shell = False
     completed = False
     try:
         if agent_spec is None and canonicalize_harness(effective_harness) == "claude-sdk":
@@ -9058,6 +9192,12 @@ async def _execute_os_env_tool(
         effective_spec = _effective_runner_os_env_spec(
             agent_spec, conversation_id, runner_workspace
         )
+        if tool_name == SysOsShellTool.name() and effective_spec.type == "caller_process":
+            invalid = validate_shell_arguments(
+                args.get("command", ""), cast("int | None", args.get("timeout"))
+            )
+            if invalid is not None:
+                return json_dumps_transport_safe(invalid)
         model_access = None
         if (
             agent_spec is not None
@@ -9093,18 +9233,21 @@ async def _execute_os_env_tool(
             if (
                 resource_registry is not None
                 and conversation_id is not None
-                and (tool_name != SysOsShellTool.name() or effective_spec.start_in_scratch)
                 and not effective_spec.fork
                 and (
                     effective_spec.sandbox is None
                     or effective_spec.sandbox.credential_proxy is None
                 )
             ):
-                # Scratch calls share their private workspace until retirement.
-                # Other shells stay disposable, leaving cached file helpers intact.
-                tool_lease = await resource_registry.lease_tool_environment(
-                    conversation_id, effective_spec
-                )
+                if tool_name == SysOsShellTool.name() and not effective_spec.start_in_scratch:
+                    tool_lease = await resource_registry.lease_tool_environment(
+                        conversation_id, effective_spec, for_shell=True
+                    )
+                    isolated_shell = tool_lease is not None
+                else:
+                    tool_lease = await resource_registry.lease_tool_environment(
+                        conversation_id, effective_spec
+                    )
             if tool_lease is not None:
                 os_env = tool_lease.environment
                 owns_environment = False
@@ -9199,16 +9342,30 @@ async def _execute_os_env_tool(
                     _path, "modified", conversation_id, lambda: _read_os_env_text(os_env, _path)
                 )
         elif tool_name == SysOsShellTool.name():
-            result = await os_env.shell(
-                command=cast("str", args.get("command", "")),
-                timeout=cast("int | None", args.get("timeout")),
-            )
+            if isolated_shell:
+                assert tool_lease is not None and tool_lease.shell_launcher is not None
+                result = await os_env.isolated_shell(
+                    command=cast("str", args.get("command", "")),
+                    timeout=cast("int | None", args.get("timeout")),
+                    launcher=tool_lease.shell_launcher,
+                )
+            else:
+                result = await os_env.shell(
+                    command=cast("str", args.get("command", "")),
+                    timeout=cast("int | None", args.get("timeout")),
+                )
         else:
             return f"Error: {tool_name} not implemented"
-        # Shell descendants can outlive a successful command. Retire the whole
-        # tool helper until shell requests have their own complete lifetime boundary.
-        completed = tool_name != SysOsShellTool.name() and not (
-            isinstance(result, dict) and ("error" in result or result.get("timed_out"))
+        # Isolated requests publish an exit status only after their owned lifetimes retire.
+        command_exited = (
+            isolated_shell
+            and isinstance(result, dict)
+            and type(result.get("exit_code")) is int
+            and result.get("exit_code") != 0
+        )
+        completed = (tool_name != SysOsShellTool.name() or isolated_shell) and not (
+            isinstance(result, dict)
+            and (("error" in result and not command_exited) or result.get("timed_out"))
         )
     except Exception as exc:
         _logger.exception(
@@ -10979,10 +11136,12 @@ def _execute_skill_tool(
     :param agent_spec: The session's AgentSpec.
     :param runner_workspace: The runner's workspace path for
         host-scope skill discovery.
-    :param workflows_enabled: Whether the server enables workflow skills.
+    :param workflows_enabled: Whether the server enables workflow skills; the
+        others, such as ``gadget``, follow the spec's tool groups.
     :returns: Tool output string.
     """
     from omnigent.spec.skill_sources import framework_skills
+    from omnigent.spec.types import AgentSpec
     from omnigent.tools.builtins.load_skill import LoadSkillTool
     from omnigent.tools.builtins.read_skill_file import ReadSkillFileTool
 
@@ -11001,7 +11160,9 @@ def _execute_skill_tool(
         agent_root=runner_workspace,
         skills_filter=skills_filter,
         fallback_skills=(
-            framework_skills(agent_spec) if workflows_enabled and agent_spec is not None else []
+            framework_skills(agent_spec, workflows_enabled=workflows_enabled)
+            if isinstance(agent_spec, AgentSpec)
+            else []
         ),
     )
     tool: Tool = load_tool if tool_name == "load_skill" else ReadSkillFileTool(load_tool.skills)

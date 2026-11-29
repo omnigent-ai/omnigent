@@ -13,7 +13,6 @@ from typing import Any
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner.os_env import OSEnvironment
-from omnigent.runtime import get_caps
 from omnigent.spec import AgentSpec
 from omnigent.spec.types import SharePolicy, ToolRuntime
 from omnigent.tools._srt import is_srt_available
@@ -207,6 +206,7 @@ class ToolManager:
         self._register_journal_tools()
         self._register_user_inbox_tools()
         self._register_memory_tools()
+        self._register_gadget_tools()
         self._register_browser_tools()
 
     def _register_policy_tools(self) -> None:
@@ -260,6 +260,15 @@ class ToolManager:
         from omnigent.tools.builtins.journal import JOURNAL_TOOLS
 
         for tool_class in JOURNAL_TOOLS:
+            self._tools[tool_class.name()] = tool_class()
+
+    def _register_gadget_tools(self) -> None:
+        """Register the runner-dispatched gadget tools when enabled."""
+        if not self._spec.tool_groups.gadgets:
+            return
+        from omnigent.tools.builtins.gadgets import GADGET_TOOLS
+
+        for tool_class in GADGET_TOOLS:
             self._tools[tool_class.name()] = tool_class()
 
     def _register_user_inbox_tools(self) -> None:
@@ -556,9 +565,9 @@ class ToolManager:
         # Advise-models is capability-gated: expose it only when some router can
         # answer. Hiding the tool prevents agents from probing router_on via a
         # no-op call when routing is disabled.
-        from omnigent.server.routing_backend import routing_available
+        from omnigent.runtime import routing_stamp
 
-        if routing_available(get_caps()):
+        if routing_stamp():
             self._tools[SysAdviseModelsTool.name()] = SysAdviseModelsTool()
 
         # create: spawning OUTSIDE the declared list (existing agents
