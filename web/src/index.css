@@ -2050,9 +2050,12 @@ html[data-electron-mac] .breadcrumb-folder {
   padding-right: min(var(--omnigent-safe-right), var(--omnigent-lateral-inset-cap));
 }
 
-/* The left sidebar ends at an internal divider, not the device's right edge. */
+/* The left sidebar ends at an internal divider. Match the shared safe-area
+ * rule's specificity so the right inset is removed. */
 :is([data-ios-native], [data-android-native])
-  .conversations-sidebar:not(aside[aria-label="Workspace"] *):not([data-collapsed]):not(.is-peek) {
+  aside.conversations-sidebar:not(aside[aria-label="Workspace"] *):not([data-collapsed]):not(
+    .is-peek
+  ) {
   padding-right: 0;
 }
 
