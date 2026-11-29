@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from itertools import pairwise
 
 import pytest
@@ -240,6 +241,7 @@ _TRACK_PARAGRAPH_TOPS = """(text) => {
 def test_turn_end_eases_a_transcript_at_its_end_down(
     page: Page,
     chat_session_contract: ChatSessionContract,
+    dump_transcript_scroll_writes: Callable[[], None],
 ) -> None:
     """The Working row eases closed when the turn ends, so the transcript doesn't drop.
 
@@ -302,6 +304,7 @@ def test_turn_end_eases_a_transcript_at_its_end_down(
         if after["top"] != before["top"]
     ]
     steps = [step for _, step in moves]
+    dump_transcript_scroll_writes()
     assert sum(steps) > 20, f"the transcript didn't move when the turn ended: {steps}"
     # The frame sampler drops frames on a loaded runner, so its timing can't show the ease.
     # The close animation's own duration can: removing the row at once runs no animation.

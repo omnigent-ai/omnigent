@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from itertools import pairwise
 
 import pytest
@@ -1144,6 +1145,7 @@ def test_paste_inside_a_wrapped_word_scrolls_only_as_far_as_its_line(
 def test_composer_growth_reflows_without_covering_output(
     page: Page,
     chat_session_contract: ChatSessionContract,
+    dump_transcript_scroll_writes: Callable[[], None],
 ) -> None:
     chat = chat_session_contract
     seed_long_transcript(chat, 20)
@@ -1151,6 +1153,7 @@ def test_composer_growth_reflows_without_covering_output(
     composer = page.get_by_label("Message the agent")
     composer.click()
     baseline = settled_geometry(page)
+    dump_transcript_scroll_writes()
 
     def assert_clearance(state: dict, label: str) -> None:
         expected_overlap = state["overlayHeight"] if state["mobileOverlay"] else 0
@@ -1346,6 +1349,7 @@ def test_composer_growth_reflows_without_covering_output(
 def test_composer_growth_stays_bottom_pinned_every_frame(
     page: Page,
     chat_session_contract: ChatSessionContract,
+    dump_transcript_scroll_writes: Callable[[], None],
 ) -> None:
     chat = chat_session_contract
     seed_long_transcript(chat, 20)
@@ -1353,6 +1357,7 @@ def test_composer_growth_stays_bottom_pinned_every_frame(
     composer = page.get_by_label("Message the agent")
     composer.click()
     baseline = settled_geometry(page)
+    dump_transcript_scroll_writes()
     assert baseline["distanceFromBottom"] <= TOLERANCE
     distances = page.evaluate(
         """async () => {
@@ -1384,6 +1389,7 @@ def test_composer_growth_stays_bottom_pinned_every_frame(
 def test_phone_composer_growth_keeps_the_bottom_through_a_scroll_before_remeasure(
     page: Page,
     chat_session_contract: ChatSessionContract,
+    dump_transcript_scroll_writes: Callable[[], None],
 ) -> None:
     chat = chat_session_contract
     seed_long_transcript(chat, 20)
@@ -1394,6 +1400,7 @@ def test_phone_composer_growth_keeps_the_bottom_through_a_scroll_before_remeasur
     page.reload()
     expect(page.get_by_text("Turn 20 response", exact=False).first).to_be_visible()
     start = settled_geometry(page)
+    dump_transcript_scroll_writes()
     assert start["mobileOverlay"], start
     assert start["distanceFromBottom"] <= TOLERANCE, start
     # Until the overlay re-measures, a grown composer shortens the transcript's
