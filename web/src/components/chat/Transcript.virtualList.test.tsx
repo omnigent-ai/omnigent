@@ -619,56 +619,76 @@ it.each([
   },
 );
 
-it("keeps a saved anchor through a restore frame before observer delivery on rename", () => {
-  const { scrollEl, holder } = fakeTranscriptScroller();
-  const deliver = recordResizeObservers(scrollEl);
-  const restoreMock = mockRowGrowth(200);
-  const frames = recordAnimationFrames();
-  const before: Bubble[] = [
-    assistantBubble,
-    ...[1, 2, 3, 4].map((index) => ({ ...bubble, itemId: `user-${index}` })),
-  ];
-  const previousConversation = useChatStore.getState().conversationId;
-  let contentTop = 1_000;
-  try {
-    useChatStore.setState({ conversationId: "saved-anchor" });
-    const view = render(list(false, scrollEl, vi.fn(), false, before, "saved-anchor"));
-    const { wrapper } = mountTranscript(view, holder);
-    wrapper.getBoundingClientRect = () => ({ top: contentTop - scrollEl.scrollTop }) as DOMRect;
-    frames.run(frames.latest());
-    frames.run(frames.latest());
-    scrollEl.scrollTop = 1_240;
-    fireEvent.scroll(scrollEl);
-    expect(1_200 - scrollEl.scrollTop).toBe(-40);
+it.each([
+  { name: "small older row", rowGrowth: 33, rowHeight: 33, renameOnly: false },
+  { name: "equal older row", rowGrowth: 54, rowHeight: 54, renameOnly: false },
+  { name: "two older rows", rowGrowth: 400, rowHeight: 200, renameOnly: false },
+  { name: "rename without growth", rowGrowth: 0, rowHeight: 200, renameOnly: true },
+])(
+  "keeps a saved anchor through a restore frame before observer delivery: $name",
+  ({ rowGrowth, rowHeight, renameOnly }) => {
+    const { scrollEl, holder } = fakeTranscriptScroller();
+    const deliver = recordResizeObservers(scrollEl);
+    const restoreMock = mockRowGrowth(rowHeight);
+    const frames = recordAnimationFrames();
+    const before: Bubble[] = [
+      assistantBubble,
+      ...[1, 2, 3, 4].map((index) => ({ ...bubble, itemId: `user-${index}` })),
+    ];
+    const conversationId = `saved-anchor-${rowGrowth}`;
+    const previousConversation = useChatStore.getState().conversationId;
+    const savedScrollTop = 1_000 + rowHeight + 10;
+    let contentTop = 1_000;
+    try {
+      useChatStore.setState({ conversationId });
+      const view = render(list(false, scrollEl, vi.fn(), false, before, conversationId));
+      const { wrapper } = mountTranscript(view, holder);
+      wrapper.getBoundingClientRect = () => ({ top: contentTop - scrollEl.scrollTop }) as DOMRect;
+      frames.run(frames.latest());
+      frames.run(frames.latest());
+      scrollEl.scrollTop = savedScrollTop;
+      fireEvent.scroll(scrollEl);
 
-    act(() => useChatStore.setState({ conversationId: "other-conversation" }));
-    view.rerender(list(false, scrollEl, vi.fn(), false, before, "other-conversation"));
-    act(() => useChatStore.setState({ conversationId: "saved-anchor" }));
-    view.rerender(list(false, scrollEl, vi.fn(), false, before, "saved-anchor"));
-    deliver();
-    expect(scrollEl.scrollTop).toBe(1_240);
-    const restoreFrame = frames.latest();
+      act(() => useChatStore.setState({ conversationId: "other-conversation" }));
+      view.rerender(list(false, scrollEl, vi.fn(), false, before, "other-conversation"));
+      act(() => useChatStore.setState({ conversationId }));
+      view.rerender(list(false, scrollEl, vi.fn(), false, before, conversationId));
+      deliver();
+      expect(scrollEl.scrollTop).toBe(savedScrollTop);
+      const restoreFrame = frames.latest();
 
-    contentTop = 946;
-    view.rerender(
-      list(false, scrollEl, vi.fn(), false, [renamedAssistant, ...before.slice(1)], "saved-anchor"),
-    );
-    expect(vi.mocked(useVirtualizer).mock.lastCall?.[0].scrollMargin).toBe(946);
-    expect(scrollEl.scrollTop).toBe(1_186);
-    const pinWrite = vi.spyOn(scrollEl, "scrollTop", "set");
-    frames.run(restoreFrame);
-    expect(pinWrite).toHaveBeenCalledWith(1_186);
-    pinWrite.mockRestore();
-    expect(contentTop + 200 - scrollEl.scrollTop).toBe(-40);
-    deliver();
-    expect(contentTop + 200 - scrollEl.scrollTop).toBe(-40);
-  } finally {
-    cleanup();
-    useChatStore.setState({ conversationId: previousConversation });
-    restoreMock();
-    vi.unstubAllGlobals();
-  }
-});
+      contentTop = 946;
+      const after: Bubble[] = renameOnly
+        ? [renamedAssistant, ...before.slice(1)]
+        : [
+            ...Array.from({ length: rowGrowth / rowHeight }, (_, index) => ({
+              ...bubble,
+              itemId: `older-${index}`,
+            })),
+            ...before,
+          ];
+      view.rerender(list(false, scrollEl, vi.fn(), false, after, conversationId));
+      const expectedScrollTop = savedScrollTop + rowGrowth - 54;
+      const anchorPosition = () => contentTop + rowHeight + rowGrowth - scrollEl.scrollTop;
+      expect(vi.mocked(useVirtualizer).mock.lastCall?.[0].scrollMargin).toBe(946);
+      expect(scrollEl.scrollTop).toBe(expectedScrollTop);
+      expect(anchorPosition()).toBe(-10);
+      const pinWrite = vi.spyOn(scrollEl, "scrollTop", "set");
+      frames.run(restoreFrame);
+      expect(pinWrite).toHaveBeenCalledWith(expectedScrollTop);
+      pinWrite.mockRestore();
+      expect(anchorPosition()).toBe(-10);
+      deliver();
+      expect(scrollEl.scrollTop).toBe(expectedScrollTop);
+      expect(anchorPosition()).toBe(-10);
+    } finally {
+      cleanup();
+      useChatStore.setState({ conversationId: previousConversation });
+      restoreMock();
+      vi.unstubAllGlobals();
+    }
+  },
+);
 
 it("leaves the above-list shift to the observer during normal paging", () => {
   const { scrollEl, holder } = fakeTranscriptScroller();
