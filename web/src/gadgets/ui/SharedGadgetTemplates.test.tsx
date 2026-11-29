@@ -28,7 +28,7 @@ describe("templates shared with the viewer", () => {
     fireEvent.click(screen.getByRole("button", { name: "Onboarding course" }));
 
     await waitFor(() => expect(onCreated).toHaveBeenCalledWith(made));
-    expect(createGadgetFromTemplate).toHaveBeenCalledWith("course", undefined, { links: true });
+    expect(createGadgetFromTemplate).toHaveBeenCalledWith("course");
   });
 
   it("shows the failure with a way to try again", async () => {
@@ -56,7 +56,7 @@ describe("templates shared with the viewer", () => {
     for (const info of [
       { ...GADGETS_INFO, gadget_sharing: false },
       // A server that shares gadgets but predates templates.
-      { ...GADGETS_INFO, gadget_templates: undefined },
+      { ...GADGETS_INFO, gadget_template_links: undefined },
     ]) {
       const { unmount } = renderWithGadgets(<SharedGadgetTemplates onCreated={vi.fn()} />, {
         info,

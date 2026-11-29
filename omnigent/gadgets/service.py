@@ -1211,8 +1211,6 @@ class GadgetService:
         owner = settings["owner_id"]
         names = self._display_names([owner]) if self._display_names else {}
         return {
-            # "id" as earlier clients read it; in the bundled store it is the gadget's ID too.
-            "id": template_id,
             "template_id": template_id,
             "name": settings.get("name") if isinstance(settings.get("name"), str) else "",
             "owner_id": owner,

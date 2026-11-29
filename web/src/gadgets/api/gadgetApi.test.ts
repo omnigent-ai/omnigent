@@ -4,8 +4,6 @@ import type * as IdentityModule from "@/lib/identity";
 import { ApiError } from "@/lib/sessionsApi";
 
 import {
-  createGadgetFromTemplate,
-  listGadgetTemplateShares,
   createGadgetRevision,
   GadgetApiError,
   getGadget,
@@ -232,32 +230,5 @@ describe("per-viewer collections", () => {
     await expect(createGadgetRevision("board", revision)).rejects.toThrow(
       "doesn’t support per-viewer collections",
     );
-  });
-});
-
-describe("templates on servers old and new", () => {
-  it("lists templates named by template_id, or by an older server's id", async () => {
-    fetchMock.mockResolvedValueOnce(
-      json({
-        items: [
-          { template_id: "tpl-1", id: "tpl-1", name: "New", owner_email: "a@example.com" },
-          { id: "gadget-2", name: "Old", owner_email: "b@example.com" },
-        ],
-        next_cursor: null,
-      }),
-    );
-    expect((await listGadgetTemplateShares()).map((share) => share.id)).toEqual([
-      "tpl-1",
-      "gadget-2",
-    ]);
-  });
-
-  it("uses a template through the route the server has", async () => {
-    fetchMock.mockImplementation(() => Promise.resolve(json(WIRE_GADGET)));
-    await createGadgetFromTemplate("tpl-1");
-    await createGadgetFromTemplate("gadget-2", undefined, { links: false });
-    const paths = fetchMock.mock.calls.map(([input]) => String(input));
-    expect(paths[0]).toMatch(/\/v1\/gadgets\/templates\/tpl-1\/use$/);
-    expect(paths[1]).toMatch(/\/v1\/gadgets\/gadget-2\/from-template$/);
   });
 });

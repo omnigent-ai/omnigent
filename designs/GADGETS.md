@@ -344,6 +344,11 @@ the publisher's fixes reach every user, and no one is left on an outdated copy.
 
 ## Share modes and templates
 
+Gadgets are unreleased and off by default, so this changes their storage and API without
+keeping older releases working: a deployment runs one release at a time, and mixed-version
+replicas or a rollback across this change aren't supported for gadget storage until the first
+production release. (Uploaded revisions moving to `drafts/` is one such change.)
+
 A gadget is shared one of two ways, chosen at the top of its share dialog and kept in its
 settings (`code/state/settings/current`, `{"mode", "name", "owner_id"}`):
 

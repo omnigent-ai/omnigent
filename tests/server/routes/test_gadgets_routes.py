@@ -1035,10 +1035,6 @@ async def test_a_template_grantee_creates_their_own_gadget_without_opening_it(
     assert made.status_code == 201, made.text
     assert made.json()["owner_id"] == BOB and made.json()["published_revision"]
     assert (await client.post(use, json={}, headers=_as("carol@example.com"))).status_code == 404
-    # Earlier clients list by "id" and use the old route; both still work.
-    assert templates[0]["id"] == template_id
-    legacy = await client.post(f"{base}/from-template", json={}, headers=_as(BOB))
-    assert legacy.status_code == 201, legacy.text
 
 
 async def test_template_routes_are_off_where_gadgets_cant_be_shared(

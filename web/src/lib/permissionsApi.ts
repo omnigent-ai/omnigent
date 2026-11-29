@@ -436,7 +436,7 @@ export function gadgetCopyAvailable(info: ServerInfo | "loading"): boolean {
 
 /** Whether gadgets can be shared as templates: gadget sharing, on a server that says it can. */
 export function gadgetTemplatesAvailable(info: ServerInfo | "loading"): boolean {
-  return gadgetSharingAvailable(info) && info !== "loading" && info.gadget_templates === true;
+  return gadgetSharingAvailable(info) && info !== "loading" && info.gadget_template_links === true;
 }
 
 export function gadgetSharingAvailable(info: ServerInfo | "loading"): boolean {

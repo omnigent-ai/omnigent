@@ -512,20 +512,6 @@ def create_gadgets_router(
         result = await run(request, lambda service: service.copy(app_id, body))
         return _json(result, 201)
 
-    @router.post(
-        "/gadgets/{app_id}/from-template",
-        status_code=201,
-        openapi_extra=_json_body({"name": _STRING}, []),
-    )
-    async def create_from_template(app_id: str, request: Request) -> Response:
-        """Earlier clients' way to use a template, by the gadget's ID: the same as
-        ``POST /gadgets/templates/{template_id}/use`` with that gadget's template ID."""
-        _require_template_sharing(request)
-        body = await _body(request)
-        template_id = gadget_store.template_id(app_id)
-        result = await run(request, lambda service: service.use_template(template_id, body))
-        return _json(result, 201)
-
     @router.put(
         "/gadgets/{app_id}/share-mode",
         openapi_extra=_json_body(

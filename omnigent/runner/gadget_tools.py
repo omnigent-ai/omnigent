@@ -271,12 +271,6 @@ def _check_scopes_kept(body: dict, created: Any) -> Any:
     """
     if not isinstance(created, dict) or "error" in created:
         return created
-    if body.get("collection_defaults") and "collection_defaults" not in created:
-        raise _ToolError(
-            "this Omnigent server doesn't support collection_defaults; the revision "
-            f"{created.get('id')} starts with no records, so don't publish it as a template. "
-            "Leave collection_defaults out, or use a newer server"
-        )
     wanted = {
         name: scope
         for name, scope in (body.get("collection_scopes") or {}).items()

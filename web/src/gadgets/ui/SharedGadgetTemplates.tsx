@@ -60,9 +60,7 @@ export function SharedGadgetTemplates({
     try {
       let gadget = made?.shareId === share.id ? made.gadget : null;
       if (gadget === null) {
-        gadget = await createGadgetFromTemplate(share.id, undefined, {
-          links: info !== "loading" && info.gadget_template_links === true,
-        });
+        gadget = await createGadgetFromTemplate(share.id);
         setMade({ shareId: share.id, gadget });
         invalidateGadgets(queryClient);
       }
