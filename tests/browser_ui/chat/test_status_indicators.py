@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import re
+from itertools import pairwise
 
 import pytest
 from playwright.sync_api import Locator, Page, expect
 
+from tests.browser_ui.chat._geometry_helpers import open_live
 from tests.browser_ui.chat.session_contract import (
     ChatSessionContract,
     message_item,
@@ -59,16 +62,22 @@ def _background_status(
     chat.emit({"event": "session.status", "data": data})
 
 
-def _pill(page: Page, count: int) -> Locator:
+def _pill(page: Page, count: int, *, working: bool = False) -> Locator:
+    """The compact badge, located by its accessible name.
+
+    The visible text is the bare count; the sentence form is the accessible
+    name, prefixed with "Agent working —" while the agent's turn is active.
+    """
     plural = "" if count == 1 else "s"
-    return page.get_by_role(
-        "button", name=f"{count} background task{plural} still running", exact=True
-    )
+    name = f"{count} background task{plural} still running"
+    if working:
+        name = f"Agent working — {name}"
+    return page.get_by_role("button", name=name, exact=True)
 
 
 @pytest.mark.browser_context_args(has_touch=True)
-@pytest.mark.parametrize("width", [320, 390, 1024])
-def test_touch_screens_reveal_timestamps_and_pending_steering(
+@pytest.mark.parametrize("width", [320, 390])
+def test_mobile_layout_reveals_timestamps_and_pending_steering(
     page: Page, chat_session_contract: ChatSessionContract, width: int
 ) -> None:
     chat = chat_session_contract
@@ -107,18 +116,24 @@ def test_touch_screens_reveal_timestamps_and_pending_steering(
     page.wait_for_function(f"element => ({opacity})(element) >= 0.39", arg=notice.element_handle())
     assert notice.evaluate(opacity) >= 0.39
     footer = notice.locator("..")
-    pending_timestamp = footer.get_by_test_id("message-timestamp")
-    notice_box = notice.bounding_box()
-    timestamp_box = pending_timestamp.bounding_box()
+    # Read both boxes in one frame while the pending bubble animates into place.
+    notice_box, timestamp_box = footer.evaluate(
+        """footer => {
+          const bounds = testId => footer.querySelector(`[data-testid="${testId}"]`)
+            ?.getBoundingClientRect().toJSON();
+          return [bounds('message-awaiting-agent'), bounds('message-timestamp')];
+        }"""
+    )
     assert notice_box is not None and timestamp_box is not None
     assert notice_box["y"] == pytest.approx(timestamp_box["y"], abs=1)
     assert notice_box["x"] + notice_box["width"] <= timestamp_box["x"] + 1
 
 
-def test_attachment_only_steering_explanation_stays_visible_on_desktop(
-    page: Page, chat_session_contract: ChatSessionContract
+@pytest.mark.parametrize("message", ["text", "attachment"])
+def test_steering_explanation_stays_visible_on_desktop(
+    page: Page, chat_session_contract: ChatSessionContract, message: str
 ) -> None:
-    """A text-less steer has no focusable footer control, so it must not hide."""
+    """An unread steer shows its note and whole footer without waiting for hover."""
     chat = chat_session_contract
     chat.harness = "codex-native"
     chat.update_session(status="running", labels={"omnigent.wrapper": "codex-native-ui"})
@@ -131,17 +146,17 @@ def test_attachment_only_steering_explanation_stays_visible_on_desktop(
     expect(page.get_by_test_id("working-indicator")).to_be_visible()
     page.evaluate("localStorage.setItem('omnigent:always-steer', 'true')")
     chat.event_ack = {"queued": True, "pending_id": "steer"}
-    page.locator('form.chat-composer-form input[type="file"]').set_input_files(
-        [{"name": "notes.txt", "mimeType": "text/plain", "buffer": b"Notes"}]
-    )
+    if message == "text":
+        page.get_by_label("Message the agent").fill("Read this after your current step")
+    else:
+        page.locator('form.chat-composer-form input[type="file"]').set_input_files(
+            [{"name": "notes.txt", "mimeType": "text/plain", "buffer": b"Notes"}]
+        )
     send = page.get_by_role("button", name="Send", exact=True)
     expect(send).to_be_enabled()
     send.click()
     notice = page.get_by_test_id("message-awaiting-agent")
     expect(notice).to_be_visible()
-    footer = notice.locator("..")
-    expect(footer.get_by_role("button", name="Copy", exact=True)).to_have_count(0)
-    expect(footer.get_by_test_id("copy-message-link")).to_be_disabled()
     page.mouse.move(0, 0)
     opacity = """element => {
       let value = 1;
@@ -149,14 +164,29 @@ def test_attachment_only_steering_explanation_stays_visible_on_desktop(
         value *= Number(getComputedStyle(node).opacity);
       return value;
     }"""
-    page.wait_for_function(f"element => ({opacity})(element) >= 0.99", arg=notice.element_handle())
+    for element in (notice, page.get_by_test_id("message-timestamp")):
+        page.wait_for_function(
+            f"element => ({opacity})(element) >= 0.99", arg=element.element_handle()
+        )
+
+
+def _presented_frames_per_second(page: Page, seconds: float) -> float:
+    browser = page.context.browser
+    assert browser is not None
+    browser.start_tracing(page=page, categories=["viz"])
+    page.wait_for_timeout(seconds * 1000)
+    events = json.loads(browser.stop_tracing())["traceEvents"]
+    return sum(event.get("name") == "Display::DrawAndSwap" for event in events) / seconds
 
 
 def test_bare_idle_clears_the_live_working_indicator(
     page: Page,
     chat_session_contract: ChatSessionContract,
 ) -> None:
-    """The real SPA consumes a running edge followed by an id-less idle."""
+    """The real SPA consumes a running edge followed by an id-less idle.
+
+    While no events arrive, the Working indicator keeps moving without redrawing at display rate.
+    """
     chat = chat_session_contract
     page.goto(chat.url)
     expect(page.get_by_label("Message the agent")).to_be_visible(timeout=20_000)
@@ -170,9 +200,129 @@ def test_bare_idle_clears_the_live_working_indicator(
     )
     body_font = page.evaluate("() => getComputedStyle(document.body).fontFamily")
     assert working_font == body_font
+    shimmer = working.locator(".text-shimmer").element_handle()
+    started = shimmer.evaluate("element => getComputedStyle(element).backgroundPosition")
+    frames_per_second = _presented_frames_per_second(page, 3)
+    assert 5 <= frames_per_second < 30, f"a waiting session drew {frames_per_second:.1f} frames/s"
+    page.wait_for_function(
+        f"element => getComputedStyle(element).backgroundPosition !== {json.dumps(started)}",
+        arg=shimmer,
+        timeout=2_000,
+    )
 
     chat.emit_idle(None)
     expect(working).to_be_hidden(timeout=10_000)
+
+
+# Each painted frame's top of the matching paragraph, read after the app's resize observers.
+_TRACK_PARAGRAPH_TOPS = """(text) => {
+    window.__paragraphTops = [];
+    const record = () => {
+        const paragraph = [...document.querySelectorAll('[role="log"] p')]
+            .find((element) => element.textContent.includes(text));
+        if (paragraph) {
+            const top = paragraph.getBoundingClientRect().top;
+            window.__paragraphTops.push({ top, time: performance.now() });
+        }
+    };
+    const sample = () => {
+        const observer = new ResizeObserver(() => {
+            observer.disconnect();
+            record();
+        });
+        observer.observe(document.body);
+        requestAnimationFrame(sample);
+    };
+    requestAnimationFrame(sample);
+}"""
+
+
+def test_turn_end_eases_a_transcript_at_its_end_down(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+) -> None:
+    """The Working row eases closed when the turn ends, so the transcript doesn't drop.
+
+    Removing the row at once moved a transcript scrolled to its end down by the
+    row's height and gap (38px) in one frame.
+    """
+    chat = chat_session_contract
+    response_id = "turn-end"
+    earlier = []
+    for index in range(6):
+        earlier += [
+            message_item(f"earlier-user-{index}", "user", "A question?", response_id=f"r{index}"),
+            message_item(
+                f"earlier-answer-{index}",
+                "assistant",
+                "An earlier answer long enough to fill the screen. " * 6,
+                response_id=f"r{index}",
+            ),
+        ]
+    user = message_item("turn-end-user", "user", "One more question?", response_id=response_id)
+    chat.set_items(list(reversed([*earlier, user])))
+    chat.update_session(status="running")
+    open_live(page, chat)
+    chat.emit_busy(response_id)
+    chat.emit(
+        {
+            "event": "response.created",
+            "data": {"id": response_id, "status": "in_progress", "output": []},
+        }
+    )
+    text = "The reply's only paragraph ends here."
+    chat.emit({"event": "response.output_text.delta", "data": {"delta": f"{text}\n"}})
+    expect(page.locator('[role="log"] p', has_text="only paragraph")).to_be_visible(timeout=10_000)
+    page.wait_for_timeout(500)
+    page.evaluate(_TRACK_PARAGRAPH_TOPS, "only paragraph")
+    page.wait_for_function("() => window.__paragraphTops.length >= 5")
+    row = page.get_by_test_id("working-indicator").bounding_box()
+    assert row
+    page.evaluate(_RECORD_CLOSING_ROW)
+
+    answer = message_item("turn-end-answer", "assistant", text, response_id=response_id)
+    chat.emit({"event": "response.output_item.done", "data": {"item": answer}})
+    chat.emit(
+        {
+            "event": "response.completed",
+            "data": {"id": response_id, "status": "completed", "output": []},
+        }
+    )
+    chat.emit_idle(response_id)
+    expect(page.get_by_test_id("working-indicator")).to_be_hidden(timeout=10_000)
+    # Sample the frame that paints the row's removal.
+    page.evaluate(
+        "() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))"
+    )
+
+    samples = page.evaluate("() => window.__paragraphTops")
+    moves = [
+        (after["time"], round(after["top"] - before["top"], 1))
+        for before, after in pairwise(samples)
+        if after["top"] != before["top"]
+    ]
+    steps = [step for _, step in moves]
+    assert sum(steps) > 20, f"the transcript didn't move when the turn ended: {steps}"
+    # The frame sampler drops frames on a loaded runner, so its timing can't show the ease.
+    # The close animation's own duration can: removing the row at once runs no animation.
+    durations = page.evaluate("() => window.__closingDurations")
+    assert durations and max(durations) >= 40, (
+        f"the Working row closed at once, not eased: durations {durations}, steps {steps}"
+    )
+
+
+# Records the duration of each animation the Working row runs when it closes.
+_RECORD_CLOSING_ROW = """(() => {
+    window.__closingDurations = [];
+    const animate = Element.prototype.animate;
+    Element.prototype.animate = function (...args) {
+        const animation = animate.apply(this, args);
+        if (this.querySelector('[data-testid="working-indicator"]')) {
+            window.__closingDurations.push(animation.effect.getComputedTiming().duration);
+        }
+        return animation;
+    };
+})()"""
 
 
 # Pauses the indicator's animations and steps them through 3.4s, recording what moves.
@@ -250,6 +400,48 @@ def test_blocked_reason_reaches_the_live_working_indicator(
     expect(working).to_be_hidden(timeout=10_000)
 
 
+@pytest.mark.parametrize(
+    "width",
+    [1280, pytest.param(375, marks=pytest.mark.browser_context_args(has_touch=True))],
+)
+def test_background_task_pill_carries_the_working_state(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    width: int,
+) -> None:
+    """While a turn runs the pill shows a spinner and says so; once idle it is plain again.
+
+    The narrow case is the phone header mount, where the end-of-thread shimmer is
+    usually scrolled out of view and the badge is the only working cue left.
+    """
+    chat = chat_session_contract
+    page.set_viewport_size({"width": width, "height": 844})
+    page.goto(chat.url)
+    expect(page.get_by_label("Message the agent")).to_be_visible(timeout=20_000)
+    chat.wait_for_stream()
+    working = page.get_by_test_id("working-indicator")
+    spinner = page.get_by_test_id("background-task-working")
+
+    _background_status(chat, 1, [_MONITOR_TASK])
+    expect(_pill(page, 1)).to_have_text("1", timeout=10_000)
+    expect(working).to_have_count(0)
+    expect(spinner).to_have_count(0)
+
+    # A running edge carries no count: the sticky tally must survive it.
+    chat.emit_busy("browser-turn")
+    expect(working).to_be_visible(timeout=10_000)
+    expect(_pill(page, 1, working=True)).to_have_text("1")
+    expect(spinner).to_be_visible()
+
+    _background_status(chat, 1, [_MONITOR_TASK])
+    expect(working).to_be_hidden(timeout=10_000)
+    expect(_pill(page, 1)).to_have_text("1")
+    expect(spinner).to_have_count(0)
+
+    _background_status(chat, 0)
+    expect(page.get_by_test_id("background-task-pill")).to_have_count(0)
+
+
 def test_action_banner_follows_the_launch(
     page: Page,
     chat_session_contract: ChatSessionContract,
@@ -271,7 +463,7 @@ def test_action_banner_follows_the_launch(
     banner = page.get_by_role("status").filter(has_text="Refresh your dbcert on your laptop.")
     expect(banner).to_be_visible(timeout=20_000)
 
-    # The dbcert arrives. Like the server, update the snapshot as well as the stream.
+    # The credential arrives. Like the server, update the snapshot as well as the stream.
     chat.update_session(sandbox_status={"stage": "provisioning", "provider": "arclet"})
     chat.emit(
         {
@@ -362,7 +554,7 @@ def test_background_task_popover_stays_interactive_and_within_viewport(
     _background_status(chat, 1, [_MONITOR_TASK])
 
     def activate(control: Locator) -> None:
-        if width < 768:
+        if width < 1181:
             control.tap()
         else:
             control.click()
