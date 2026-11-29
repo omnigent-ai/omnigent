@@ -2592,6 +2592,10 @@ describe("NewChatLandingScreen create flow", () => {
   it("leaves a pasted chip as plain text when its tile's X removes the file", async () => {
     resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule);
     onTestFinished(() => resetCodeMirrorComposerLoadForTests());
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as unknown as Response);
     renderLanding([], { features: { chat_composer_codemirror: true } });
     await waitFor(() =>
       expect(document.querySelector('[data-composer-engine="codemirror"]')).not.toBeNull(),
@@ -2611,6 +2615,15 @@ describe("NewChatLandingScreen create flow", () => {
     );
     expect(screen.queryByTestId("composer-mention-token")).toBeNull();
     expect(screen.queryByAltText("shot.png")).toBeNull();
+
+    // The first message carries the literal reference and no file.
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+    await waitFor(() =>
+      expect(setPendingInitialPromptMock).toHaveBeenCalledWith(
+        "conv_new",
+        expect.objectContaining({ text: "@shot.png", files: [] }),
+      ),
+    );
   });
 
   it("keeps one file per pasted chip when creation fails with the launcher still mounted", async () => {

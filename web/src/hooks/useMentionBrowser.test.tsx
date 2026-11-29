@@ -640,11 +640,16 @@ describe("pasted chips", () => {
     expect(input.value).toBe("@a.png  ");
   });
 
-  it("drops the chips on a reset and leaves the text", () => {
+  it("drops the chips on a reset, even in the paste's own tick, and leaves the text", () => {
     const input = createFakeComposerSurface("");
     const { result } = renderOnInput(input);
-    act(() => void result.current.attachPastedFiles([png("a.png")], input, []));
-    act(() => result.current.resetMentions());
+    let out: { placed: File[]; refused: File[] } | undefined;
+    // Both run against the same render, as a paste and a reset in one event would.
+    act(() => {
+      out = result.current.attachPastedFiles([png("a.png")], input, []);
+      result.current.resetMentions();
+    });
+    expect(out!.placed.map((file) => file.name)).toEqual(["a.png"]);
     expect(result.current.mentionedAttachments).toEqual([]);
     expect(result.current.ownedChipTokens()).toEqual([]);
     expect(input.value).toBe("@a.png ");
