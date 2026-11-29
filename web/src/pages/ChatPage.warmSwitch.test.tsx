@@ -30,6 +30,7 @@ import * as capabilities from "@/lib/capabilities";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { switchSessionBeforeNavigate, isWarmSwitchPending } from "@/lib/warmSessionSwitch";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
+import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import {
   consumePendingInitialPrompt,
@@ -290,6 +291,8 @@ function headerSnapshot() {
     transcript: transcriptNode()?.textContent ?? "",
     railState: rail?.getAttribute("data-state") ?? null,
     railWidth: rail?.style.getPropertyValue("--omnigent-reserved-width") ?? null,
+    railResizeDisabled:
+      rail?.querySelector('[aria-label="Resize panel"]')?.getAttribute("aria-disabled") ?? null,
   };
 }
 
@@ -298,6 +301,7 @@ function renderHeaderPage(
   frames: ReturnType<typeof headerSnapshot>[],
   deferNavigation = true,
   initialSearch?: string,
+  configureQueries?: (client: QueryClient) => void,
 ) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   initChatStore(qc);
@@ -343,6 +347,7 @@ function renderHeaderPage(
       terminals: [],
     });
   }
+  configureQueries?.(qc);
   useChatStore.setState({ boundAgentId: "agent_conv_a" });
   writeWorkspacePanelDefault("collapsed");
   vi.stubGlobal(
@@ -549,6 +554,99 @@ describe("ChatPage warm switch", () => {
       });
     },
   );
+
+  it.each([false, true])(
+    "keeps the same fallback width through router catch-up when the target snapshot is missing (cached tree: %s)",
+    async (cachedTree) => {
+      vi.stubGlobal("innerWidth", 1800);
+      writeSessionWorkspaceState("conv_a", { open: true, widthPx: 320 });
+      writeSessionWorkspaceState("conv_b", { open: true, widthPx: 420 });
+      const frames: ReturnType<typeof headerSnapshot>[] = [];
+      renderHeaderPage(true, frames, true, undefined, (client) => {
+        client.removeQueries({ queryKey: ["session", "conv_b"], exact: true });
+        if (cachedTree) {
+          client.setQueryData<ChildSessionInfo[]>(childSessionsQueryKey("conv_a"), [
+            {
+              id: "conv_b",
+              title: null,
+              task_summary: null,
+              tool: null,
+              session_name: null,
+              current_task_status: null,
+              busy: false,
+              last_message_preview: null,
+              pending_elicitations_count: 0,
+            },
+          ]);
+        }
+      });
+      await screen.findByText("alpha transcript");
+      frames.length = 0;
+
+      fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+      const expectedWidth = cachedTree ? "320px" : "420px";
+      expect(headerSnapshot()).toMatchObject({
+        urlConvId: "conv_a",
+        activeConversationId: "conv_b",
+        railWidth: expectedWidth,
+        railResizeDisabled: "true",
+      });
+      fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+      expect(headerSnapshot()).toMatchObject({ urlConvId: "conv_b", railWidth: expectedWidth });
+      expect(frames.filter((frame) => frame.transcript.includes("beta transcript"))).toEqual(
+        expect.arrayContaining([expect.objectContaining({ railWidth: expectedWidth })]),
+      );
+      expect(
+        frames
+          .filter((frame) => frame.transcript.includes("beta transcript"))
+          .every((frame) => frame.railWidth === expectedWidth),
+      ).toBe(true);
+      if (!cachedTree) expect(headerSnapshot().railResizeDisabled).toBe("true");
+      expect(readSessionWorkspaceState("conv_a").widthPx).toBe(320);
+      expect(readSessionWorkspaceState("conv_b").widthPx).toBe(420);
+    },
+  );
+
+  it("keeps the tentative parent width until an uncached root resolves", async () => {
+    vi.stubGlobal("innerWidth", 1800);
+    writeSessionWorkspaceState("conv_a", { open: true, widthPx: 320 });
+    writeSessionWorkspaceState("conv_b", { open: true });
+    writeSessionWorkspaceState("conv_parent", { widthPx: 420 });
+    writeSessionWorkspaceState("conv_root", { widthPx: 480 });
+    const frames: ReturnType<typeof headerSnapshot>[] = [];
+    let client: QueryClient | undefined;
+    renderHeaderPage(true, frames, true, undefined, (queryClient) => {
+      client = queryClient;
+      queryClient.removeQueries({ queryKey: ["session", "conv_parent"], exact: true });
+    });
+    await screen.findByText("alpha transcript");
+    frames.length = 0;
+
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    expect(headerSnapshot()).toMatchObject({ railWidth: "420px", railResizeDisabled: "true" });
+    fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+    expect(headerSnapshot()).toMatchObject({ railWidth: "420px", railResizeDisabled: "true" });
+    expect(
+      frames
+        .filter((frame) => frame.transcript.includes("beta transcript"))
+        .every((frame) => frame.railWidth === "420px"),
+    ).toBe(true);
+    fireEvent.keyDown(screen.getByRole("separator", { name: "Resize panel" }), {
+      key: "ArrowLeft",
+    });
+    expect(readSessionWorkspaceState("conv_parent").widthPx).toBe(420);
+
+    act(() => client?.setQueryData(["rootSessionId", "conv_b"], "conv_root"));
+    await waitFor(() =>
+      expect(headerSnapshot()).toMatchObject({ railWidth: "480px", railResizeDisabled: "false" }),
+    );
+    fireEvent.keyDown(screen.getByRole("separator", { name: "Resize panel" }), {
+      key: "ArrowLeft",
+    });
+    expect(readSessionWorkspaceState("conv_root").widthPx).toBe(500);
+    expect(readSessionWorkspaceState("conv_a").widthPx).toBe(320);
+    expect(readSessionWorkspaceState("conv_parent").widthPx).toBe(420);
+  });
 
   it("does not apply the outgoing file link to the incoming rail", async () => {
     writeSessionWorkspaceState("conv_a", { open: false });
