@@ -1580,7 +1580,7 @@ describe("Composer pasted chips", () => {
     paste({ files: [new File(["a"], "shot.png", { type: "image/png" })] });
     typeAt("and ");
     paste({ files: [new File(["b"], "plan.png", { type: "image/png" })] });
-    // A deleted chip whose file is then removed stays plain text when undo brings its text back.
+    // plan.png's chip is only kept for undo when its file goes, so the X must forget it there too.
     caretAt("Look @shot.png and @plan.png".length);
     fireEvent.keyDown(composerInput(), { key: "Backspace" });
     fireEvent.click(screen.getByRole("button", { name: "Remove plan.png" }));
@@ -1643,7 +1643,7 @@ describe("Composer pasted chips", () => {
     expect(sentFiles(onSend)!.map((file) => file.name)).toEqual(["shot.png"]);
   });
 
-  it("⌘Z removes a fresh chip with its file, and ⌘⇧Z brings both back for the send", async () => {
+  it("⌘Z removes a fresh chip but keeps its file, and ⌘⇧Z brings the chip back", async () => {
     const onSend = await renderCodeMirrorComposer();
     const shot = new File(["a"], "shot.png", { type: "image/png" });
     typeAt("Look ");
@@ -1653,6 +1653,7 @@ describe("Composer pasted chips", () => {
     act(() => void undo(editorView()));
     expect(valueOf()).toBe("Look ");
     expect(tokens()).toEqual([]);
+    expect(screen.getByAltText("shot.png")).toBeInTheDocument();
 
     act(() => void redo(editorView()));
     expect(valueOf()).toBe("Look @shot.png ");
