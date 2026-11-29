@@ -918,6 +918,7 @@ function AppShellImpl() {
   const workspaceTabListRef = useRef<HTMLDivElement>(null);
   const focusWorkspaceTabsOnOpenRef = useRef(false);
   const rightPanelOpenRef = useRef(rightPanelOpen);
+  const pendingRailCollapseRef = useRef<{ conversationId: string; search: string } | null>(null);
   const localFileUrlRef = useRef<URLSearchParams | null>(null);
   rightPanelOpenRef.current = rightPanelOpen;
   const [rightPanelVisibilityAnimating, setRightPanelVisibilityAnimating] = useState(false);
@@ -2043,23 +2044,27 @@ function AppShellImpl() {
   // ``setSearchParams`` so it always closes over react-router's *current*
   // ``navigate`` — which is bound to the live ``locationPathname`` — rather
   // than a stale one captured at first mount (see ``showScopeView`` below).
-  const clearFileViewerUrl = useCallback(() => {
-    setSearchParams(
-      (prev) => {
-        const next = new URLSearchParams(prev);
-        next.delete("file");
-        next.delete("diff");
-        next.delete("comment");
-        next.delete("line");
-        next.delete("column");
-        next.delete("endLine");
-        next.delete("fullscreen");
-        localFileUrlRef.current = next;
-        return next;
-      },
-      { replace: true },
-    );
-  }, [setSearchParams]);
+  const clearFileViewerUrl = useCallback(
+    (clearAgents = false) => {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.delete("file");
+          next.delete("diff");
+          next.delete("comment");
+          next.delete("line");
+          next.delete("column");
+          next.delete("endLine");
+          next.delete("fullscreen");
+          if (clearAgents && next.get("panel") === "agents") next.delete("panel");
+          localFileUrlRef.current = next;
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
   // In the tabs sidebar, a ?file= link opens the file's tab at its cited line, its diff in
   // Changes, or its comment's thread, and the request leaves the URL once it's handed over.
   // It opens as it arrived: before the sidebar choice is known, the classic one can rewrite it.
@@ -2087,6 +2092,25 @@ function AppShellImpl() {
     }
     clearFileViewerUrl();
   }, [tabsSidebar, conversationId, citationPath, urlNavigation, clearFileViewerUrl]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Strip the incoming link only after the router owns that session.
+  useEffect(() => {
+    const pending = pendingRailCollapseRef.current;
+    if (pending?.conversationId !== headerConversationId) {
+      pendingRailCollapseRef.current = null;
+      return;
+    }
+    if (!conversationId || pending?.conversationId !== conversationId) return;
+    pendingRailCollapseRef.current = null;
+    if (pending.search !== searchParams.toString()) return;
+    clearFileViewerUrl(true);
+    setRightPanelOpenImmediately(false);
+  }, [
+    conversationId,
+    headerConversationId,
+    searchParams,
+    clearFileViewerUrl,
+    setRightPanelOpenImmediately,
+  ]);
   // The session restore the link effect above saw, so it knows the commit that restored one.
   const tabsLinkRestoreRef = useRef(restoredWorkspace);
   useEffect(() => {
@@ -2133,7 +2157,13 @@ function AppShellImpl() {
       // must not rewrite the remembered state.
       writeDefaultWorkspacePanelOpen(next);
     }
-    if (headerConversationId === conversationId) {
+    if (headerConversationId !== conversationId) {
+      const params = new URLSearchParams(window.location.search);
+      pendingRailCollapseRef.current =
+        !next && headerConversationId && hasWorkspaceUrlSignal(params)
+          ? { conversationId: headerConversationId, search: params.toString() }
+          : null;
+    } else {
       if (next) {
         // Reopening lands back on the remembered file, so keep its URL shareable.
         // URL-only diff/comment state intentionally stays cleared.
