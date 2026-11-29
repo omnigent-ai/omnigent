@@ -84,6 +84,7 @@ function list(
   onGeometryChange: (geometry: TranscriptGeometry) => void = vi.fn(),
   disableVirtualization = false,
   bubbles: Bubble[] = [bubble],
+  conversationId: string | undefined = undefined,
 ) {
   return (
     <Conversation>
@@ -94,7 +95,7 @@ function list(
           lastAssistantIndex={-1}
           showsWorking={false}
           sessionIdle
-          conversationId={undefined}
+          conversationId={conversationId}
           hasTasks={hasTasks}
           disableVirtualization={disableVirtualization}
           onGeometryChange={onGeometryChange}
@@ -461,4 +462,119 @@ it("keeps a renamed top bubble's row across a history prepend", () => {
     "data-bubble-key",
     "user:user-1",
   );
+});
+
+it("holds the reader's place across a warm return's prepend that shrinks content above the list", async () => {
+  const scrollEl = document.createElement("div");
+  Object.defineProperties(scrollEl, {
+    scrollTop: { configurable: true, writable: true, value: 1_000 },
+    clientHeight: { configurable: true, value: 500 },
+    scrollHeight: { configurable: true, value: 5_000 },
+  });
+  scrollEl.getBoundingClientRect = () => ({ top: 0 }) as DOMRect;
+
+  const row = (itemId: string): Bubble => ({ ...bubble, itemId });
+  const before = ["user-0", "user-1", "user-2", "user-3", "user-4"].map(row);
+  // The fake's scrollTop delegates to the library's scroller once it exists,
+  // so reads and writes stay on one element as in production.
+  const libHolder: { scroller: HTMLElement | null } = { scroller: null };
+  Object.defineProperty(scrollEl, "scrollTop", {
+    configurable: true,
+    get: () => (libHolder.scroller ? libHolder.scroller.scrollTop : 1_000),
+    set: (value) => {
+      if (libHolder.scroller) libHolder.scroller.scrollTop = value;
+    },
+  });
+  const view = render(list(false, scrollEl, vi.fn(), false, before, "conv-a"));
+  const wrapper = view.container.querySelector<HTMLElement>("[data-index]")!.parentElement!;
+  // The wrapper's rect tracks its content position (rect.top = contentTop -
+  // scrollTop), so the offset arithmetic stays scroll-invariant.
+  let contentTop = 0;
+  wrapper.getBoundingClientRect = () => ({ top: contentTop - scrollEl.scrollTop }) as DOMRect;
+  const libScroller = wrapper.closest('[role="log"]')!.firstElementChild as HTMLElement;
+  libHolder.scroller = libScroller;
+  libScroller.scrollTop = 1_000;
+  // A warm return switches conversations, which resets the observer's offset
+  // baseline for the reused scroller; the returning reader mid-scrolls again.
+  view.rerender(list(false, scrollEl, vi.fn(), false, before, "conv-b"));
+  scrollEl.scrollTop = 2_000;
+
+  // The history merge lands and the loading indicator above the list unmounts
+  // in the same commit: the content above the list shrinks by 54px (38 + gap).
+  contentTop = 946;
+  view.rerender(
+    list(false, scrollEl, vi.fn(), false, ["older-0", "older-1"].map(row).concat(before), "conv-b"),
+  );
+
+  // Two 200px rows prepended (+400) minus the 54px indicator: with no baseline
+  // the hold moves by the whole content shift, so the rows under it stay put.
+  expect(libScroller.scrollTop).toBe(2_000 + 400 - 54);
+});
+
+it("leaves above-list shifts to the observer when paging within a session", () => {
+  const scrollEl = document.createElement("div");
+  Object.defineProperties(scrollEl, {
+    scrollTop: { configurable: true, writable: true, value: 1_000 },
+    clientHeight: { configurable: true, value: 500 },
+    scrollHeight: { configurable: true, value: 5_000 },
+  });
+  scrollEl.getBoundingClientRect = () => ({ top: 0 }) as DOMRect;
+
+  const observers: { callback: (records: unknown[]) => void; targets: Element[] }[] = [];
+  class RecordingResizeObserver {
+    callback: (records: unknown[]) => void;
+    targets: Element[] = [];
+    constructor(callback: (records: unknown[]) => void) {
+      this.callback = callback;
+      observers.push(this);
+    }
+    observe(target: Element): void {
+      this.targets.push(target);
+    }
+    disconnect(): void {}
+    unobserve(): void {}
+  }
+  const realResizeObserver = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = RecordingResizeObserver as unknown as typeof ResizeObserver;
+
+  const row = (itemId: string): Bubble => ({ ...bubble, itemId });
+  const before = ["user-0", "user-1", "user-2", "user-3", "user-4"].map(row);
+  const libHolder: { scroller: HTMLElement | null } = { scroller: null };
+  Object.defineProperty(scrollEl, "scrollTop", {
+    configurable: true,
+    get: () => (libHolder.scroller ? libHolder.scroller.scrollTop : 1_000),
+    set: (value) => {
+      if (libHolder.scroller) libHolder.scroller.scrollTop = value;
+    },
+  });
+  let contentTop = 0;
+  try {
+    const view = render(list(false, scrollEl, vi.fn(), false, before));
+    const wrapper = view.container.querySelector<HTMLElement>("[data-index]")!.parentElement!;
+    wrapper.getBoundingClientRect = () => ({ top: contentTop - scrollEl.scrollTop }) as DOMRect;
+    const libScroller = wrapper.closest('[role="log"]')!.firstElementChild as HTMLElement;
+    libHolder.scroller = libScroller;
+    libScroller.scrollTop = 1_000;
+
+    // The page lands: two rows prepend and the loading indicator above the
+    // list unmounts (-54px). The observer holds a valid baseline, so the hold
+    // moves by the rows' shift only.
+    contentTop = 946;
+    view.rerender(
+      list(false, scrollEl, vi.fn(), false, ["older-0", "older-1"].map(row).concat(before)),
+    );
+    expect(libScroller.scrollTop).toBe(1_000 + 400);
+
+    // The transcript's own observer (the one watching this scroller) then
+    // delivers and compensates the indicator's shift; the library's and any
+    // others are left alone.
+    const record = [{ contentRect: { height: 500 } }];
+    for (const observer of observers.splice(0)) {
+      if (observer.targets.includes(scrollEl)) observer.callback(record);
+    }
+    expect(libScroller.scrollTop).toBe(1_000 + 400 - 54);
+  } finally {
+    globalThis.ResizeObserver = realResizeObserver;
+    cleanup();
+  }
 });

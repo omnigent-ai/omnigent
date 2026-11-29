@@ -1210,12 +1210,32 @@ export function VirtualBubbleList({
     const measured = virtualizer.measurementsCache[indexByKey.get(anchor.key)!];
     if (measured === undefined) return;
     const delta = unrenamed ? measured.start - anchor.start : measured.end - anchor.end;
-    if (delta <= 0) return;
+    // A warm return's backfill can unmount the history-loading indicator in the same
+    // commit; the observer's baseline already includes that shift, so while a restore
+    // pins, the hold covers it. In normal paging the observer still owns it.
+    const wrapperNow = wrapperRef.current;
+    const offsetAfter = wrapperNow
+      ? wrapperNow.getBoundingClientRect().top -
+        scrollEl.getBoundingClientRect().top +
+        scrollEl.scrollTop
+      : null;
+    let total = delta;
+    if (restoringRef.current === conversationId && offsetAfter !== null && scrollMargin !== 0) {
+      total += offsetAfter - scrollMargin;
+      if (listOffsetRef.current?.el === scrollEl) {
+        listOffsetRef.current = {
+          el: scrollEl,
+          offset: offsetAfter,
+          scrollable: scrollEl.scrollHeight - scrollEl.clientHeight > 1,
+        };
+      }
+    }
+    if (total <= 0) return;
     // A transcript shorter than its viewport has no offset to hold yet.
     if (scrollEl.scrollHeight - scrollEl.clientHeight <= 1) return;
     // Write the offset through StickToBottom's state so it doesn't read the
     // write as a reader scroll.
-    c.state.scrollTop = scrollEl.scrollTop + delta;
+    c.state.scrollTop = scrollEl.scrollTop + total;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bubbles, scrollEl, virtualizer]);
 
