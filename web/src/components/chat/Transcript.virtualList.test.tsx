@@ -1,6 +1,6 @@
 import { measureElement, useVirtualizer } from "@tanstack/react-virtual";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
 import type { Bubble } from "@/lib/renderItems";
@@ -84,6 +84,7 @@ function list(
   onGeometryChange: (geometry: TranscriptGeometry) => void = vi.fn(),
   disableVirtualization = false,
   bubbles: Bubble[] = [bubble],
+  conversationId?: string,
 ) {
   return (
     <Conversation>
@@ -94,7 +95,7 @@ function list(
           lastAssistantIndex={-1}
           showsWorking={false}
           sessionIdle
-          conversationId={undefined}
+          conversationId={conversationId}
           hasTasks={hasTasks}
           disableVirtualization={disableVirtualization}
           onGeometryChange={onGeometryChange}
@@ -529,4 +530,247 @@ it("keeps a renamed top bubble's row across a history prepend", () => {
   const switchedGetItemKey = vi.mocked(useVirtualizer).mock.lastCall![0].getItemKey!;
   expect(switchedGetItemKey).not.toBe(prependedGetItemKey);
   expect(switchedGetItemKey(1)).toBe("assistant:assistant-0");
+});
+
+function fakeTranscriptScroller() {
+  const scrollEl = document.createElement("div");
+  Object.defineProperties(scrollEl, {
+    clientHeight: { configurable: true, value: 500 },
+    scrollHeight: { configurable: true, value: 5_000 },
+  });
+  scrollEl.getBoundingClientRect = () => ({ top: 0 }) as DOMRect;
+  const holder: { scroller: HTMLElement | null } = { scroller: null };
+  Object.defineProperty(scrollEl, "scrollTop", {
+    configurable: true,
+    get: () => holder.scroller?.scrollTop ?? 1_000,
+    set: (value) => {
+      if (holder.scroller) holder.scroller.scrollTop = value;
+    },
+  });
+  return { scrollEl, holder };
+}
+
+function mountTranscript(
+  view: { container: HTMLElement },
+  holder: { scroller: HTMLElement | null },
+) {
+  const wrapper = view.container.querySelector<HTMLElement>("[data-index]")!.parentElement!;
+  holder.scroller = wrapper.closest('[role="log"]')!.firstElementChild as HTMLElement;
+  return { wrapper, scroller: holder.scroller };
+}
+
+function recordResizeObservers(scrollEl: HTMLElement) {
+  const observers: { callback: () => void; targets: Element[] }[] = [];
+  class RecordingResizeObserver {
+    targets: Element[] = [];
+    callback: () => void;
+    constructor(callback: () => void) {
+      this.callback = callback;
+      observers.push(this);
+    }
+    observe(target: Element) {
+      this.targets.push(target);
+    }
+    disconnect() {
+      this.targets = [];
+    }
+    unobserve() {}
+  }
+  vi.stubGlobal("ResizeObserver", RecordingResizeObserver);
+  return () => {
+    act(() => {
+      for (const observer of observers) {
+        if (observer.targets.includes(scrollEl)) observer.callback();
+      }
+    });
+  };
+}
+
+function recordAnimationFrames() {
+  const frames = new Map<number, FrameRequestCallback>();
+  let latest = 0;
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+    frames.set(++latest, callback);
+    return latest;
+  });
+  vi.stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
+  return {
+    latest: () => latest,
+    run: (id: number) => {
+      const callback = frames.get(id);
+      expect(callback).toBeDefined();
+      frames.delete(id);
+      act(() => callback!(performance.now()));
+    },
+  };
+}
+
+function mockRowGrowth(height: number) {
+  const passThrough = vi.mocked(useVirtualizer).getMockImplementation()!;
+  vi.mocked(useVirtualizer).mockImplementation((options) => {
+    const items = Array.from({ length: options.count }, (_, index) => {
+      const start = (options.scrollMargin ?? 0) + index * height;
+      return {
+        index,
+        key: options.getItemKey!(index),
+        start,
+        size: height,
+        end: start + height,
+        lane: 0,
+      };
+    });
+    return {
+      ...passThrough(options),
+      getVirtualItems: () => items,
+      getTotalSize: () => options.count * height,
+      getVirtualItemForOffset: (offset: number) =>
+        items.findLast((item) => item.start <= offset) ?? items[0],
+      getOffsetForIndex: (index: number) => [items[index]?.start, "start"],
+      measurementsCache: items,
+    } as never;
+  });
+  return () => vi.mocked(useVirtualizer).mockImplementation(passThrough);
+}
+
+const renamedAssistant: Bubble = {
+  ...assistantBubble,
+  stableId: "assistant-0",
+  items: [
+    { kind: "text", itemId: "assistant-0", text: "earlier work", final: true },
+    ...assistantBubble.items,
+  ],
+};
+
+it("compensates a prepend during a restore without a saved position", () => {
+  const { scrollEl, holder } = fakeTranscriptScroller();
+  const deliver = recordResizeObservers(scrollEl);
+  const restoreMock = mockRowGrowth(200);
+  const before: Bubble[] = [
+    assistantBubble,
+    ...[1, 2, 3, 4].map((index) => ({ ...bubble, itemId: `user-${index}` })),
+  ];
+  let contentTop = 1_000;
+  try {
+    const view = render(list(false, scrollEl, vi.fn(), false, before, "switch-from"));
+    const { wrapper, scroller } = mountTranscript(view, holder);
+    wrapper.getBoundingClientRect = () => ({ top: contentTop - scrollEl.scrollTop }) as DOMRect;
+    view.rerender(list(false, scrollEl, vi.fn(), false, before, "restore-bottom"));
+    expect(scroller.scrollTop).toBe(4_499);
+    scrollEl.scrollTop = 2_000;
+    deliver();
+
+    contentTop = 946;
+    const after: Bubble[] = [
+      { ...bubble, itemId: "older-0" },
+      { ...bubble, itemId: "older-1" },
+      ...before,
+    ];
+    view.rerender(list(false, scrollEl, vi.fn(), false, after, "restore-bottom"));
+    expect(scroller.scrollTop).toBe(2_000 + 400 - 54);
+    deliver();
+    expect(scroller.scrollTop).toBe(2_000 + 400 - 54);
+  } finally {
+    cleanup();
+    restoreMock();
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each([
+  { name: "small older row", rowGrowth: 33, rowHeight: 33, renameOnly: false },
+  { name: "equal older row", rowGrowth: 54, rowHeight: 54, renameOnly: false },
+  { name: "two older rows", rowGrowth: 400, rowHeight: 200, renameOnly: false },
+  { name: "rename without growth", rowGrowth: 0, rowHeight: 200, renameOnly: true },
+])(
+  "keeps a saved anchor through a restore frame before observer delivery: $name",
+  ({ rowGrowth, rowHeight, renameOnly }) => {
+    const { scrollEl, holder } = fakeTranscriptScroller();
+    const deliver = recordResizeObservers(scrollEl);
+    const restoreMock = mockRowGrowth(rowHeight);
+    const frames = recordAnimationFrames();
+    const before: Bubble[] = [
+      assistantBubble,
+      ...[1, 2, 3, 4].map((index) => ({ ...bubble, itemId: `user-${index}` })),
+    ];
+    const conversationId = `saved-anchor-${rowGrowth}`;
+    const previousConversation = useChatStore.getState().conversationId;
+    const savedScrollTop = 1_000 + rowHeight + 10;
+    let contentTop = 1_000;
+    try {
+      useChatStore.setState({ conversationId });
+      const view = render(list(false, scrollEl, vi.fn(), false, before, conversationId));
+      const { wrapper } = mountTranscript(view, holder);
+      wrapper.getBoundingClientRect = () => ({ top: contentTop - scrollEl.scrollTop }) as DOMRect;
+      frames.run(frames.latest());
+      frames.run(frames.latest());
+      scrollEl.scrollTop = savedScrollTop;
+      fireEvent.scroll(scrollEl);
+
+      act(() => useChatStore.setState({ conversationId: "other-conversation" }));
+      view.rerender(list(false, scrollEl, vi.fn(), false, before, "other-conversation"));
+      act(() => useChatStore.setState({ conversationId }));
+      view.rerender(list(false, scrollEl, vi.fn(), false, before, conversationId));
+      deliver();
+      expect(scrollEl.scrollTop).toBe(savedScrollTop);
+      const restoreFrame = frames.latest();
+
+      contentTop = 946;
+      const after: Bubble[] = renameOnly
+        ? [renamedAssistant, ...before.slice(1)]
+        : [
+            ...Array.from({ length: rowGrowth / rowHeight }, (_, index) => ({
+              ...bubble,
+              itemId: `older-${index}`,
+            })),
+            ...before,
+          ];
+      view.rerender(list(false, scrollEl, vi.fn(), false, after, conversationId));
+      const expectedScrollTop = savedScrollTop + rowGrowth - 54;
+      const anchorPosition = () => contentTop + rowHeight + rowGrowth - scrollEl.scrollTop;
+      expect(vi.mocked(useVirtualizer).mock.lastCall?.[0].scrollMargin).toBe(946);
+      expect(scrollEl.scrollTop).toBe(expectedScrollTop);
+      expect(anchorPosition()).toBe(-10);
+      const pinWrite = vi.spyOn(scrollEl, "scrollTop", "set");
+      frames.run(restoreFrame);
+      expect(pinWrite).toHaveBeenCalledWith(expectedScrollTop);
+      pinWrite.mockRestore();
+      expect(anchorPosition()).toBe(-10);
+      deliver();
+      expect(scrollEl.scrollTop).toBe(expectedScrollTop);
+      expect(anchorPosition()).toBe(-10);
+    } finally {
+      cleanup();
+      useChatStore.setState({ conversationId: previousConversation });
+      restoreMock();
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
+it("leaves the above-list shift to the observer during normal paging", () => {
+  const { scrollEl, holder } = fakeTranscriptScroller();
+  const deliver = recordResizeObservers(scrollEl);
+  const frames = recordAnimationFrames();
+  const restoreMock = mockRowGrowth(200);
+  const before: Bubble[] = [1, 2, 3, 4].map((index) => ({ ...bubble, itemId: `user-${index}` }));
+  let contentTop = 1_000;
+  try {
+    const view = render(list(false, scrollEl, vi.fn(), false, before, "paging"));
+    const { wrapper, scroller } = mountTranscript(view, holder);
+    wrapper.getBoundingClientRect = () => ({ top: contentTop - scrollEl.scrollTop }) as DOMRect;
+    frames.run(frames.latest());
+    frames.run(frames.latest());
+    scrollEl.scrollTop = 1_000;
+    contentTop = 946;
+    view.rerender(
+      list(false, scrollEl, vi.fn(), false, [{ ...bubble, itemId: "older" }, ...before], "paging"),
+    );
+    expect(scroller.scrollTop).toBe(1_200);
+    deliver();
+    expect(scroller.scrollTop).toBe(1_146);
+  } finally {
+    cleanup();
+    restoreMock();
+    vi.unstubAllGlobals();
+  }
 });
