@@ -3,6 +3,7 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useState,
@@ -15,12 +16,23 @@ import {
   readSidebarViewPreferences,
   sidebarBaseOrdering,
   writeSidebarViewPreferences,
+  type SidebarShowField,
   type SidebarViewPreferences,
 } from "@/lib/sidebarViewPreferences";
 import { parseProjectSessionsQueryKey, recentlyCreatedSessions } from "@/lib/sessionListCache";
-import { customSortOrder, sidebarSortBy } from "@/shell/sidebarNav";
+import { customSortOrder, isPinOrderUnit, sidebarSortBy } from "@/shell/sidebarNav";
 import type { SessionFilter } from "@/lib/sessionFilterPreferences";
-import { dedupeSessionRows, mergeScopeRows, sessionRowsPage } from "@/lib/sidebarData";
+import {
+  dedupeSessionRows,
+  mergeScopeRows,
+  type ScopeCacheData,
+  sessionRowsPage,
+} from "@/lib/sidebarData";
+import {
+  applyLocalElicitationResolutions,
+  observeSessionPendingCounts,
+  useLocalElicitationResolutions,
+} from "@/lib/localElicitationResolutions";
 import {
   sidebarConfig,
   SidebarConfigContext,
@@ -31,6 +43,7 @@ import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
 import { useIdentityReady, useViewerId } from "./useViewerId";
 import { sumPendingApprovals } from "@/lib/inbox";
 import { useAutomationInbox } from "./useAutomationInbox";
+import { useProactiveInbox } from "./useProactiveInbox";
 import { useCommentInbox } from "./useCommentInbox";
 import {
   usePinnedConversations,
@@ -46,13 +59,38 @@ export type SidebarListQuery = Pick<
   "data" | "error" | "isError" | "isLoading" | "isFetching" | "isFetchingNextPage" | "hasNextPage"
 > & { fetchNextPage: () => unknown; refetch?: () => unknown };
 
+/** Apply `apply` to every page's rows; returns `data` itself when no row changed. */
+function overlayPageRows(
+  data: ScopeCacheData | undefined,
+  apply: (rows: Conversation[]) => Conversation[],
+): ScopeCacheData | undefined {
+  if (!data) return data;
+  let changed = false;
+  const pages = data.pages.map((page) => {
+    const rows = apply(page.data);
+    if (rows === page.data) return page;
+    changed = true;
+    return { ...page, data: rows };
+  });
+  return changed ? { ...data, pages } : data;
+}
+
+/** Pinned-query counterpart of `overlayPageRows`. */
+function overlayPinnedRows<Data extends { conversations: Conversation[] }>(
+  data: Data | undefined,
+  apply: (rows: Conversation[]) => Conversation[],
+): Data | undefined {
+  if (!data) return data;
+  const conversations = apply(data.conversations);
+  return conversations === data.conversations ? data : { ...data, conversations };
+}
+
 function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   const client = useQueryClient();
   const serverInfo = useServerInfo();
   const [storedView, setView] = useState(readSidebarViewPreferences);
-  const view = isFeatureEnabled(serverInfo, "sidebar_grouping_ui")
-    ? storedView
-    : DEFAULT_SIDEBAR_VIEW;
+  const groupingUi = isFeatureEnabled(serverInfo, "sidebar_grouping_ui");
+  const view = groupingUi ? storedView : DEFAULT_SIDEBAR_VIEW;
   const sortBy: SessionSortBy = sidebarSortBy(sidebarBaseOrdering(view));
   const customOrder = useMemo(
     () => (view.ordering === "custom" && view.custom ? customSortOrder(view.custom) : null),
@@ -116,24 +154,58 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
       return next;
     });
   }, []);
-  const mineRows = useMemo(() => mine.data?.pages.flatMap((p) => p.data) ?? [], [mine.data]);
-  const sharedRows = useMemo(
+  const rawMineRows = useMemo(() => mine.data?.pages.flatMap((p) => p.data) ?? [], [mine.data]);
+  const rawSharedRows = useMemo(
     () => (sharedActive ? (shared.data?.pages.flatMap((p) => p.data) ?? []) : []),
     [shared.data, sharedActive],
   );
   const pinnedRows = pinned.data?.conversations;
   const viewerId = useViewerId();
-  const loadedRows = useMemo(
+  // Answers the server has not yet reflected are subtracted from the derived rows below.
+  // Observation reads the raw counts, so the server's own count drops release them.
+  const localResolutions = useLocalElicitationResolutions();
+  const applyLocalResolutions = useCallback(
+    (rows: Conversation[]) => applyLocalElicitationResolutions(rows, localResolutions),
+    [localResolutions],
+  );
+  const rawLoadedRows = useMemo(
     () =>
       dedupeSessionRows([
         ...(pinnedRows ?? []),
         ...(sharedActive
           ? [...folders.values()].flat()
           : filterSessionScope([...folders.values()].flat(), "mine", viewerId)),
-        ...mineRows,
-        ...sharedRows,
+        ...rawMineRows,
+        ...rawSharedRows,
       ]).filter((row) => !row.archived),
-    [mineRows, sharedRows, pinnedRows, folders, sharedActive, viewerId],
+    [rawMineRows, rawSharedRows, pinnedRows, folders, sharedActive, viewerId],
+  );
+  useEffect(() => {
+    observeSessionPendingCounts(rawLoadedRows);
+  }, [rawLoadedRows]);
+  const loadedRows = useMemo(
+    () => applyLocalResolutions(rawLoadedRows),
+    [applyLocalResolutions, rawLoadedRows],
+  );
+  const mineRows = useMemo(
+    () => applyLocalResolutions(rawMineRows),
+    [applyLocalResolutions, rawMineRows],
+  );
+  const sharedRows = useMemo(
+    () => applyLocalResolutions(rawSharedRows),
+    [applyLocalResolutions, rawSharedRows],
+  );
+  const mineData = useMemo(
+    () => overlayPageRows(mine.data, applyLocalResolutions),
+    [mine.data, applyLocalResolutions],
+  );
+  const sharedData = useMemo(
+    () => overlayPageRows(shared.data, applyLocalResolutions),
+    [shared.data, applyLocalResolutions],
+  );
+  const pinnedData = useMemo(
+    () => overlayPinnedRows(pinned.data, applyLocalResolutions),
+    [pinned.data, applyLocalResolutions],
   );
   // A session created in Custom's cutoff second looks like history by its
   // timestamp, so save it at the top while this tab still knows it is new.
@@ -156,13 +228,29 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
         : loadedRows.filter((row) => sessionVisibility(row, viewerId) === "mine"),
     [loadedRows, config.inboxIncludesShared, viewerId],
   );
+  // The server's counts, before answers in flight are subtracted.
+  const serverInboxRows = useMemo(
+    () =>
+      config.inboxIncludesShared
+        ? rawLoadedRows
+        : rawLoadedRows.filter((row) => sessionVisibility(row, viewerId) === "mine"),
+    [rawLoadedRows, config.inboxIncludesShared, viewerId],
+  );
   const comments = useCommentInbox(inboxRows);
   const automationInbox = useAutomationInbox(identityReady);
+  const proactiveInbox = useProactiveInbox(identityReady);
   const inboxCount =
-    sumPendingApprovals(inboxRows) + comments.items.length + automationInbox.items.length;
+    sumPendingApprovals(inboxRows) +
+    comments.items.length +
+    automationInbox.items.length +
+    proactiveInbox.unreadCount;
+  // The server stops counting unread suggestions at its limit.
+  const inboxCountCapped = proactiveInbox.unreadCountCapped;
   const watchedIds = useMemo(() => loadedRows.map((row) => row.id), [loadedRows]);
   const mineCursor = mine.data?.pages.at(-1)?.last_id;
   const sharedCursor = shared.data?.pages.at(-1)?.last_id;
+  const mineBoundary = mine.data?.boundary;
+  const sharedBoundary = shared.data?.boundary;
   const merged = useMemo(
     () =>
       mergeScopeRows(
@@ -173,6 +261,8 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
         mineCursor,
         sharedCursor,
         sortBy,
+        mineBoundary,
+        sharedBoundary,
       ),
     [
       mineRows,
@@ -183,6 +273,8 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
       mineCursor,
       sharedCursor,
       sortBy,
+      mineBoundary,
+      sharedBoundary,
     ],
   );
   const hasNextPage = mine.hasNextPage || (sharedActive && shared.hasNextPage);
@@ -195,12 +287,23 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
       ...(sharedActive && shared.hasNextPage ? [fetchSharedPage()] : []),
     ]);
   }, [mine.hasNextPage, fetchMinePage, sharedActive, shared.hasNextPage, fetchSharedPage]);
-  const allData = useMemo(
+  const mixedData = useMemo(
     () =>
       mine.data || (sharedActive && shared.data)
         ? { pages: [sessionRowsPage(merged.rows, hasNextPage)], pageParams: [undefined] }
         : undefined,
     [mine.data, shared.data, sharedActive, merged.rows, hasNextPage],
+  );
+  // With Default grouping, All lists "Shared with me" above Sessions, so each
+  // section can show every row its scope loaded. Lists mixing both scopes (other
+  // groupings, the flag-off sidebar, the Inbox) stop where both are complete.
+  const splitShared = groupingUi && view.grouping === "default";
+  const allData = useMemo(
+    () =>
+      splitShared && mixedData
+        ? { pages: [sessionRowsPage(merged.loaded, hasNextPage)], pageParams: [undefined] }
+        : mixedData,
+    [splitShared, mixedData, merged.loaded, hasNextPage],
   );
   const all: SidebarListQuery = {
     data: allData,
@@ -214,6 +317,7 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     isError: mine.isError || (sharedActive && shared.isError),
     error: mine.error ?? (sharedActive ? shared.error : null),
   };
+  const mixed: SidebarListQuery = splitShared ? { ...all, data: mixedData } : all;
   const loadedData = useMemo(
     () =>
       mine.data !== undefined || (sharedActive && shared.data !== undefined)
@@ -221,6 +325,8 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
         : undefined,
     [mine.data, shared.data, sharedActive, loadedRows],
   );
+  const mineView = { ...mine, data: mineData };
+  const sharedView = { ...shared, data: sharedData };
   return {
     config,
     view,
@@ -233,20 +339,26 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     selectedView,
     registerView,
     pinsIncludeShared,
-    mine,
-    shared,
+    mine: mineView,
+    shared: sharedView,
     all,
-    inbox: config.inboxIncludesShared ? all : mine,
-    pinned,
+    splitShared,
+    inbox: config.inboxIncludesShared ? mixed : mineView,
+    pinned: { ...pinned, data: pinnedData },
     loadedRows,
     loadedData,
+    serverLoadedRows: rawLoadedRows,
     inboxRows,
+    serverInboxRows,
     inboxCount,
     inboxCountIncomplete: automationInbox.hasNextPage,
+    inboxCountCapped,
     comments,
     automationInbox,
+    proactiveInbox,
     watchedIds,
     registerFolder,
+    applyLocalResolutions,
     watermark: merged.watermark,
   };
 }
@@ -267,7 +379,9 @@ export function SidebarDataProvider({
     <SidebarConfigContext.Provider value={config}>
       <SidebarDataContext.Provider value={data}>
         <PinCapacityContext.Provider
-          value={(data.pinned.data?.conversations.length ?? 0) >= config.pinCap}
+          value={
+            (data.pinned.data?.conversations.filter(isPinOrderUnit).length ?? 0) >= config.pinCap
+          }
         >
           {children}
         </PinCapacityContext.Provider>
@@ -299,8 +413,23 @@ export function useSidebarData() {
 
 /** Read shared rows without mounting another session-list query. */
 export function useLoadedConversations() {
-  const { loadedData: data, all } = useSidebarData();
-  return { data, isLoading: data === undefined && all.isLoading };
+  const { loadedData: data, serverLoadedRows: serverRows, all } = useSidebarData();
+  return { data, serverRows, isLoading: data === undefined && all.isLoading };
+}
+
+/** Loaded rows when a SidebarDataProvider is mounted, else ``undefined``. */
+export function useOptionalLoadedConversations() {
+  return useContext(SidebarDataContext)?.loadedData;
+}
+
+/** The sidebar's "Show" row metadata when a SidebarDataProvider is mounted, else none. */
+export function useOptionalSidebarShow(): readonly SidebarShowField[] {
+  return useContext(SidebarDataContext)?.view.show ?? DEFAULT_SIDEBAR_VIEW.show;
+}
+
+/** The caller's own sessions when a SidebarDataProvider is mounted, else ``undefined``. */
+export function useOptionalMineSessions() {
+  return useContext(SidebarDataContext)?.mine;
 }
 
 /** Register the mounted sidebar's persisted selection; unmount releases its demand. */
