@@ -600,6 +600,55 @@ describe("TurnRail", () => {
     fireEvent.scroll(rail);
     act(() => vi.advanceTimersByTime(120));
     expect(screen.queryByText("reply preview 500")).not.toBeInTheDocument();
+
+    const pointerFocused = screen.getByLabelText("Jump to: prompt number 500");
+    vi.spyOn(pointerFocused, "matches").mockReturnValue(false);
+    act(() => pointerFocused.focus());
+    expect(screen.getByText("reply preview 500")).toBeInTheDocument();
+    fireEvent.scroll(rail);
+    act(() => vi.advanceTimersByTime(120));
+    expect(pointerFocused).toHaveFocus();
+    expect(screen.queryByText("reply preview 500")).not.toBeInTheDocument();
+  });
+
+  it("keeps a keyboard preview when tab scrolling settles over padding", () => {
+    vi.useFakeTimers();
+    const { container } = renderRail(makeTurns(1000));
+    const wrapper = container.firstElementChild as HTMLElement;
+    const rail = container.querySelector<HTMLElement>(".turn-rail-fade")!;
+    const elementFromPoint = vi.fn(() => rail);
+    Object.defineProperty(document, "elementFromPoint", {
+      configurable: true,
+      value: elementFromPoint,
+    });
+    vi.spyOn(HTMLButtonElement.prototype, "matches").mockImplementation(function (
+      this: HTMLButtonElement,
+      selector,
+    ) {
+      return selector === ":focus-visible"
+        ? this === document.activeElement
+        : Element.prototype.matches.call(this, selector);
+    });
+    fireEvent.mouseEnter(rail);
+    fireEvent.pointerMove(rail, { clientX: 1, clientY: 40 });
+    fireEvent.scroll(rail, { target: { scrollTop: 4000 } });
+    const tick = screen.getByLabelText("Jump to: prompt number 500");
+    act(() => tick.focus());
+    fireEvent.keyDown(tick, { key: "Tab", shiftKey: true });
+    expect(rail.scrollTop).toBeLessThan(4000);
+    const focused = screen.getByLabelText("Jump to: prompt number 499");
+    expect(focused).toHaveFocus();
+    expect(focused.matches(":focus-visible")).toBe(true);
+    expect(screen.getByText("reply preview 499")).toBeInTheDocument();
+
+    act(() => vi.advanceTimersByTime(120));
+    expect(elementFromPoint).toHaveBeenCalled();
+    expect(focused).toHaveFocus();
+    expect(screen.getByText("reply preview 499")).toBeInTheDocument();
+    fireEvent.mouseLeave(wrapper);
+    expect(screen.getByText("reply preview 499")).toBeInTheDocument();
+    act(() => focused.blur());
+    expect(screen.queryByText("reply preview 499")).not.toBeInTheDocument();
   });
 
   it("ignores a mouseenter at the same cursor position (scroll under a still cursor)", () => {

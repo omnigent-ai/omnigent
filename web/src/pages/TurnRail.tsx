@@ -225,6 +225,17 @@ export const TurnRail = memo(function TurnRail({
     setHoveredId(itemId);
   }, []);
 
+  const clearHover = useCallback(() => {
+    const focused = document.activeElement;
+    const keyboardFocusedId =
+      focused instanceof HTMLButtonElement &&
+      railRef.current?.contains(focused) &&
+      focused.matches(":focus-visible")
+        ? focused.dataset.turnTick
+        : undefined;
+    setHoveredId((current) => (current === keyboardFocusedId ? current : null));
+  }, []);
+
   // onMouseEnter handler for a tick. Ignores the enter events a scroll causes
   // by dragging ticks under a stationary cursor: the cursor position hasn't
   // moved since the last accepted hover, so only accept enters where it has.
@@ -241,18 +252,15 @@ export const TurnRail = memo(function TurnRail({
   useEffect(() => {
     if (!hoveredId) return;
     const index = turnIndices.get(hoveredId);
-    const keyboardFocused =
-      hoveredId === focusedId && tickRefs.current.get(hoveredId)?.matches(":focus-visible");
     if (
-      !keyboardFocused &&
-      (index === undefined ||
-        !visibleRange ||
-        index < visibleRange.startIndex ||
-        index > visibleRange.endIndex)
+      index === undefined ||
+      !visibleRange ||
+      index < visibleRange.startIndex ||
+      index > visibleRange.endIndex
     ) {
-      setHoveredId(null);
+      clearHover();
     }
-  }, [hoveredId, focusedId, turnIndices, visibleRange]);
+  }, [clearHover, hoveredId, turnIndices, visibleRange]);
 
   // Keep previewTop glued to the hovered tick while the rail scrolls under a
   // stationary pointer — thumb-tracking can smooth-scroll the rail without a
@@ -284,15 +292,14 @@ export const TurnRail = memo(function TurnRail({
     const onScroll = () => {
       window.clearTimeout(settle);
       settle = window.setTimeout(() => {
-        // Don't re-hover after the pointer has left the rail: mouseLeave clears
-        // hoveredId, and a late settle would flicker a preview back on.
+        // Don't re-hover after the pointer has left the rail.
         if (!interactingRef.current) return;
         // Pick the tick now under the last pointer position and preview it.
         const el = document.elementFromPoint(pointerRef.current.x, pointerRef.current.y);
         const button = el?.closest<HTMLButtonElement>("[data-turn-tick]");
         const itemId = button?.dataset.turnTick;
         if (itemId && tickRefs.current.has(itemId)) handleHover(itemId);
-        else setHoveredId(null);
+        else clearHover();
       }, 120);
     };
     const onPointerMove = (e: PointerEvent) => {
@@ -305,7 +312,7 @@ export const TurnRail = memo(function TurnRail({
       rail.removeEventListener("scroll", onScroll);
       rail.removeEventListener("pointermove", onPointerMove);
     };
-  }, [handleHover, hasRail]);
+  }, [clearHover, handleHover, hasRail]);
 
   const hovered = hoveredId ? turns.find((t) => t.itemId === hoveredId) : undefined;
 
@@ -322,7 +329,7 @@ export const TurnRail = memo(function TurnRail({
       className="pointer-events-none absolute left-0 top-1/2 z-40 flex w-6 -translate-y-1/2 items-center max-md:hidden"
       onMouseLeave={() => {
         interactingRef.current = false;
-        setHoveredId(null);
+        clearHover();
         setCorrectionNonce((nonce) => nonce + 1);
       }}
     >
