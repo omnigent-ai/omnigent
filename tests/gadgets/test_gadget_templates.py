@@ -3,11 +3,10 @@ data, without ever opening the template."""
 
 from __future__ import annotations
 
-import json
-
 import pytest
 
 from omnigent.gadgets.access import TEMPLATE_ONLY
+from omnigent.gadgets.documents import ImmutableDocumentStore
 from omnigent.stores.gadget_store import InvalidInput, NotFound
 from tests.gadgets.conftest import READ, Fixture, person
 
@@ -91,17 +90,15 @@ def test_creating_from_a_template_copies_the_code_and_starter_data_only(
     assert ids(user, made, "notes") == []
     assert ids(user, made, "progress") == []
     # Its source is kept for later, on the new gadget's own files.
-    source = gadgets.store.gadget_files(made["id"])
-    entry = next(
-        path
-        for path in (gadgets.root / "gadgets" / made["id"]).rglob("*.json")
-        if "/template/source/" in str(path)
-    )
-    assert json.loads(entry.read_text())["value"] == {
+    # Read through the document store: the record's directory also holds bookkeeping files,
+    # and which one a directory listing returns first depends on the file system.
+    files = gadgets.store.gadget_files(made["id"])
+    assert files is not None
+    source = ImmutableDocumentStore(files, "code/state").get("template", "source")
+    assert source is not None and source.value == {
         "gadget_id": course["id"],
         "revision_id": gadgets.service(1).get(course["id"])["published_revision"],
     }
-    assert source is not None
 
 
 def test_the_creator_customizes_right_away_and_the_template_doesnt_follow(
