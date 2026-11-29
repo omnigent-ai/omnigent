@@ -1,6 +1,6 @@
 /**
  * Labels, icons and trigger presentation for the Workspace rail's fixed panel
- * tabs (Files, Changes, Pull Requests, Agents, Content search). `WorkspacePanel`
+ * tabs (Files, Changes, Pull Requests, Agents, Tasks, Content search). `WorkspacePanel`
  * draws every trigger from these descriptors with one tab-agnostic renderer.
  */
 
@@ -9,6 +9,7 @@ import {
   FileDiffIcon,
   FolderTreeIcon,
   GitPullRequestIcon,
+  ListChecksIcon,
   type LucideIcon,
   SearchIcon,
 } from "lucide-react";
@@ -17,13 +18,15 @@ import { cn } from "@/lib/utils";
 import { type RightRailTab, TAB_BADGE_BASE } from "./railTabs";
 
 /** The rail's fixed panel tabs: everything but the dynamic browser and side-chat modes. */
-export type WorkspacePanelTab = Exclude<RightRailTab, "browser" | "sidechat">;
+export type WorkspacePanelTab = Exclude<RightRailTab, "browser" | "sidechat" | "gadget">;
 
 /** What a tab's trigger may depend on, gathered once per render by `WorkspacePanel`. */
 export interface WorkspacePanelTabContext {
   pending: boolean;
   showFilesPanel: boolean;
   showGithubTab: boolean;
+  /** Whether the session has a Tasks tab. */
+  showTasksTab: boolean;
   showContentSearch: boolean;
   changedCount: number;
   agentCount: number;
@@ -81,6 +84,11 @@ export const WORKSPACE_PANEL_TABS: Record<WorkspacePanelTab, WorkspacePanelTabDe
     label: "Pull Requests",
     icon: GitPullRequestIcon,
     shown: ({ pending, showGithubTab }) => pending || showGithubTab,
+  },
+  tasks: {
+    label: "Tasks",
+    icon: ListChecksIcon,
+    shown: ({ showTasksTab }) => showTasksTab,
   },
   subagents: {
     label: "Agents",
