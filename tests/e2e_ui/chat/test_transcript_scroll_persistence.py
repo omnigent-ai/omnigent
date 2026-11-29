@@ -139,7 +139,8 @@ def test_turn_rail_wheel_loads_and_navigates_older_history(
     expect(rail.get_by_role("button", name="Jump to: alpha prompt 70", exact=True)).to_be_visible(
         timeout=30_000
     )
-    older_prompt = "alpha prompt 69"
+    # The initial 100-item page covers 50 user/reply pairs: prompts 30–79.
+    older_prompt = "alpha prompt 29"
     older_tick = rail.get_by_role("button", name=f"Jump to: {older_prompt}", exact=True)
     expect(older_tick).to_have_count(0)
 
