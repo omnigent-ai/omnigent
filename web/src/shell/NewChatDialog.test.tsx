@@ -13725,6 +13725,60 @@ describe("NewChatLandingScreen remembered SDK overrides", () => {
     localStorage.clear();
   });
 
+  it.each([false, true])(
+    "keeps an SDK picked directly on the default agent without a remembered agent (project=%s)",
+    async (project) => {
+      expect(localStorage.getItem(LAST_AGENT_KEY)).toBeNull();
+      if (project) {
+        useProjectsMock.mockReturnValue({
+          ...SUCCESS_QUERY_STATE,
+          data: [{ id: "proj_alpha", name: "Alpha" }],
+        });
+        useProjectConfigMock.mockReturnValue({ ...SUCCESS_QUERY_STATE, data: {} });
+      }
+      renderLanding(
+        { picker: { restrictToAgentNames: new Set(), defaultAgentName: "polly" } },
+        project ? "/?project=Alpha" : "/",
+      );
+      const openSdkMenu = () =>
+        fireEvent.keyDown(window, { code: "KeyM", ctrlKey: true, shiftKey: true });
+      openSdkMenu();
+      fireEvent.click(screen.getByTestId("new-chat-landing-harness-codex"));
+      closeMenu();
+      openSdkMenu();
+      expect(screen.getByTestId("new-chat-landing-harness-codex")).toHaveAttribute(
+        "aria-checked",
+        "true",
+      );
+      expect(localStorage.getItem(LAST_AGENT_KEY)).toBeNull();
+      closeMenu();
+
+      const { body } = await submitAndReadBody();
+      expect(body).toMatchObject({ agent_id: "ag_polly", harness_override: "codex" });
+    },
+  );
+
+  it.each([
+    ["toString", "claude-sdk", "Claude SDK"],
+    ["removed-sdk", "claude-sdk", "Claude SDK"],
+    ["codex", "openai-agents", "Default"],
+    ["codex", "claude-sdk", "Codex"],
+    ["auto", "claude-sdk", "Smart Routing"],
+  ])("summarizes an inactive agent with remembered %s and declared %s", (sdk, harness, summary) => {
+    mockAgents([
+      testAgent("ag_polly", "polly", { display_name: "Polly", harness: "claude-sdk" }),
+      testAgent("ag_debby", "debby", { display_name: "Debby", harness }),
+    ]);
+    localStorage.setItem(LAST_AGENT_KEY, "ag_polly");
+    localStorage.setItem(LAST_HARNESS_KEY, JSON.stringify({ ag_debby: sdk }));
+    renderLanding({ smart_routing_enabled: true });
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+
+    const row = screen.getByTestId("new-chat-landing-agent-ag_debby");
+    expect(row).not.toHaveAttribute("data-active");
+    expect(within(row).getByText(summary, { exact: true })).toBeInTheDocument();
+  });
+
   it.each([
     ["a native agent", "ag_native", "claude-sdk", "ag_native", undefined, false],
     ["an SDK missing from the catalog", "ag_polly", "removed-sdk", "ag_polly", undefined, false],
@@ -13775,6 +13829,119 @@ describe("NewChatLandingScreen remembered SDK overrides", () => {
     const { body } = await submitAndReadBody();
     expect(body.agent_id).toBe(debby.id);
     expect(body).not.toHaveProperty("harness_override");
+  });
+
+  it.each(["codex", "auto"])(
+    "restores the original SDK after picking %s on the fallback",
+    async (sdk) => {
+      const polly = testAgent("ag_polly", "polly", {
+        display_name: "Polly",
+        harness: "claude-sdk",
+      });
+      const debby = testAgent("ag_debby", "debby", {
+        display_name: "Debby",
+        harness: "claude-sdk",
+      });
+      localStorage.setItem(LAST_AGENT_KEY, debby.id);
+      localStorage.setItem(LAST_HARNESS_KEY, JSON.stringify({ [debby.id]: "cursor" }));
+      const info = {
+        smart_routing_enabled: true,
+        smart_routing_sources: { oss: true, external: false },
+        picker: { restrictToAgentNames: new Set(["polly", "debby"]), defaultAgentName: "polly" },
+      };
+      mockAgents([polly]);
+      const { rerenderWith } = renderLanding(info);
+      fireEvent.keyDown(window, { code: "KeyM", ctrlKey: true, shiftKey: true });
+      fireEvent.click(screen.getByTestId(`new-chat-landing-harness-${sdk}`));
+      closeMenu();
+
+      mockAgents([polly, debby]);
+      rerenderWith(info);
+      expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveTextContent("Debby");
+      const { body } = await submitAndReadBody();
+      expect(body).toMatchObject({ agent_id: debby.id, harness_override: "cursor" });
+      expect(body.cost_control_mode_override).toBeUndefined();
+    },
+  );
+
+  it("restores the fallback's auto pick on re-entry after routing was disabled", async () => {
+    const polly = testAgent("ag_polly", "polly", { display_name: "Polly", harness: "claude-sdk" });
+    const debby = testAgent("ag_debby", "debby", { display_name: "Debby", harness: "claude-sdk" });
+    const picker = { restrictToAgentNames: new Set(["polly", "debby"]), defaultAgentName: "polly" };
+    localStorage.setItem(LAST_AGENT_KEY, debby.id);
+    localStorage.setItem(LAST_HARNESS_KEY, JSON.stringify({ [polly.id]: "auto" }));
+    mockAgents([polly]);
+    const { rerenderWith } = renderLanding({ picker, smart_routing_enabled: false });
+
+    mockAgents([debby, polly]);
+    rerenderWith({ picker, smart_routing_enabled: true });
+    expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveTextContent("Debby");
+    mockAgents([polly]);
+    rerenderWith({ picker, smart_routing_enabled: true });
+
+    const { body } = await submitAndReadBody();
+    expect(body).toMatchObject({
+      agent_id: polly.id,
+      harness_override: "auto",
+      cost_control_mode_override: "on",
+    });
+  });
+
+  it("adopts the fallback bundle's auto pick after dropping an excluded routing placeholder", async () => {
+    const polly = testAgent("ag_polly", "polly", { display_name: "Polly", harness: "claude-sdk" });
+    localStorage.setItem(LAST_AGENT_KEY, "a1");
+    localStorage.setItem(
+      LAST_HARNESS_KEY,
+      JSON.stringify({ a1: "auto-native", [polly.id]: "auto" }),
+    );
+    mockAgents([polly]);
+    renderLanding({
+      picker: { restrictToAgentNames: new Set(["polly", "debby"]), defaultAgentName: "polly" },
+      smart_routing_enabled: true,
+    });
+
+    const { body } = await submitAndReadBody();
+    expect(body).toMatchObject({
+      agent_id: polly.id,
+      harness_override: "auto",
+      cost_control_mode_override: "on",
+    });
+  });
+
+  it.each([
+    ["codex", "auto"],
+    ["auto", "cursor"],
+  ])("keeps the parked SDK %s over same-agent project prefill %s", async (sdk, seededSdk) => {
+    const info = {
+      smart_routing_enabled: true,
+      smart_routing_sources: { oss: true, external: false },
+      picker: { restrictToAgentNames: new Set<string>(), defaultAgentName: "polly" },
+    };
+    const route = "/?project=Alpha";
+    useProjectsMock.mockReturnValue({
+      ...SUCCESS_QUERY_STATE,
+      data: [{ id: "proj_alpha", name: "Alpha" }],
+    });
+    useProjectConfigMock.mockReturnValue({ ...SUCCESS_QUERY_STATE, data: {} });
+    const draft = renderLanding(info, route);
+    fireEvent.keyDown(window, { code: "KeyM", ctrlKey: true, shiftKey: true });
+    fireEvent.click(screen.getByTestId(`new-chat-landing-harness-${sdk}`));
+    closeMenu();
+    draft.unmount();
+
+    expect(localStorage.getItem(LAST_AGENT_KEY)).toBeNull();
+    const config = { agent_id: "ag_polly" };
+    writeProjectLaunchDefaults(
+      "proj_alpha",
+      { agentId: "ag_polly", pickedHarness: seededSdk },
+      config,
+    );
+    useProjectConfigMock.mockReturnValue({ ...SUCCESS_QUERY_STATE, data: config });
+    renderLanding(info, route);
+
+    const { body } = await submitAndReadBody();
+    expect(body.harness_override).toBe(sdk);
+    expect(body.cost_control_mode_override).toBe(sdk === "auto" ? "on" : undefined);
   });
 
   it.each([
