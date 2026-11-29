@@ -60,7 +60,7 @@ and a changed file is flagged.
 - `rail`: Open a session, expand Workspace, choose Pull Requests, then open Changes.
   With several pull requests, select one from the list first.
 - `composer-desktop`: Click the desktop composer's PR link, then open Changes.
-- `tabs-sidebar`: With `workspace_sidebar_v2` on, in a desktop app or desktop
+- `tabs-sidebar`: With `workspace_sidebar_v2` on and the `gadgets` feature off, in a desktop app or desktop
   browser (not a touch client), open a session and choose **New tab → Pull
   Requests** in the workspace sidebar; in a window narrower than 1181px, choose
   Pull Requests from the session-actions menu, which opens the Workspace drawer.
@@ -69,7 +69,11 @@ and a changed file is flagged.
   session's only pull request in its own tab. ⌘K → **Show all pull requests**
   selects the session's Pull Requests tab, or opens one, and shows a collapsed
   workspace sidebar. A pull request's page has an **All pull requests** button
-  that does the same and leaves the pull request's own tab open.
+  that does the same and leaves the pull request's own tab open. The strip's All
+  tabs list groups pull request tabs under **Pull requests**, whose heading offers
+  **Close merged (n)** and **Close all**, also in ⌘K as **Close merged pull request
+  tabs** and **Close all pull request tabs**. Group closes keep pinned tabs, and
+  tabs with unsaved edits ask once for the whole group; cancelling closes none.
 - `composer-mobile`: The composer shows no PR link on narrow screens. Open the
   Session actions menu, choose Pull Requests, then open Changes in the drawer.
 - `canvas`: Open a conversation beside Canvas, click its composer PR link, then

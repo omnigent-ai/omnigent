@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import dataclasses
 import json
 import logging
 import ntpath
@@ -3572,6 +3573,86 @@ async def test_github_info_proxies_to_runner(client: httpx.AsyncClient) -> None:
     ) in fake_runner.calls
 
 
+@pytest.mark.asyncio
+async def test_only_a_github_info_poll_lets_the_runner_answer_from_its_previous_read(
+    client: httpx.AsyncClient,
+) -> None:
+    """A client's poll forwards ``allow_cached``; other reads ask the runner for a fresh one."""
+    runner = _FakeRunnerClient(payload={"object": "session.github.info", "available": True})
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+    path = "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github"
+
+    polled = await client.get(path, params={"allow_cached": "true"})
+    plain = await client.get(path)
+
+    assert (polled.status_code, plain.status_code) == (200, 200)
+    # With permissions off both reads are the owner's, so both ask for the account's rights.
+    assert runner.get_params == [
+        {"allow_cached": True, "account_rights": True},
+        {"account_rights": True},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("params", [{}, {"allow_cached": "true"}], ids=["one-shot", "poll"])
+async def test_github_info_serves_a_tunnelled_runners_late_answer_unchanged(
+    client: httpx.AsyncClient, params: dict[str, str]
+) -> None:
+    """A runner answer that arrives over the tunnel late and in parts is served unchanged."""
+    from omnigent.runner.transports.ws_tunnel.frames import (
+        HelloFrame,
+        ResponseBodyFrame,
+        ResponseEndFrame,
+        ResponseHeadFrame,
+    )
+    from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+    from omnigent.runner.transports.ws_tunnel.transport import WSTunnelTransport
+
+    class _QuietRunnerSocket:
+        async def send_text(self, data: str) -> None:
+            return None
+
+        async def receive_text(self) -> str:
+            return await asyncio.Future()
+
+    registry = TunnelRegistry()
+    hello = HelloFrame(runner_version="0.1.0", frame_protocol_version=1, harnesses=[], envs=[])
+    registry.register("runner_one", _QuietRunnerSocket(), hello)
+    runner_client = httpx.AsyncClient(
+        transport=WSTunnelTransport(registry, "runner_one"),
+        base_url="http://runner",
+        timeout=httpx.Timeout(5.0, read=None),
+    )
+    set_runner_router(_FakeRunnerRouter(runner_client))  # type: ignore[arg-type]
+    payload = {"object": "session.github.info", "available": True, "pr": None}
+
+    read = asyncio.create_task(
+        client.get("/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/github", params=params)
+    )
+    session = registry.get("runner_one")
+    assert session is not None
+    await poll_until_async(lambda: len(session.in_flight) == 1, timeout_s=budget(5))
+    request_id = next(iter(session.in_flight))
+    await asyncio.sleep(0.2)
+    registry.route_response_frame(
+        "runner_one",
+        ResponseHeadFrame(
+            id=request_id, status=200, headers=[["content-type", "application/json"]]
+        ),
+    )
+    await asyncio.sleep(0.2)
+    registry.route_response_frame(
+        "runner_one", ResponseBodyFrame(id=request_id, body=json.dumps(payload), encoding="utf-8")
+    )
+    registry.route_response_frame("runner_one", ResponseEndFrame(id=request_id))
+    resp = await asyncio.wait_for(read, timeout=budget(5))
+    await runner_client.aclose()
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == payload
+    assert not session.in_flight
+
+
 def _pr_app(db_uri: str, **router_options: Any) -> FastAPI:
     """App whose sessions keep their pull requests in a real SQLite store."""
     SqlAlchemyConversationStore(db_uri).create_conversation(conversation_id=_PR_SESSION)
@@ -3664,16 +3745,25 @@ async def test_the_server_vouches_for_its_prs_and_owns_unlinks(
     runner = _FakeRunnerClient(payload=_pr_info())
     set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
     path = f"/v1/sessions/{_PR_SESSION}/resources/github"
+
+    def vouched() -> dict[str, Any]:
+        # The vouch alone: with permissions off every read is the owner's, asking for its rights.
+        return {
+            key: value
+            for key, value in (runner.get_params[-1] or {}).items()
+            if key != "account_rights"
+        }
+
     # The first read imports the host's list; until then the host's own list decides.
     await pr_client.get(path)
-    assert runner.get_params[-1] is None
+    assert vouched() == {}
 
     # Unlinked offline, the PR stays unlinked though the host still reports and selects it.
     set_runner_router(_FakeRunnerRouter(_OfflineRunnerClient()))  # type: ignore[arg-type]
     await pr_client.delete(f"/v1/sessions/{_PR_SESSION}/pull-requests", params={"url": _FIRST_PR})
     set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
     refreshed = await pr_client.get(path)
-    assert runner.get_params[-1] == {"server_tracked": True, "default_pr_url": _SECOND_PR}
+    assert vouched() == {"server_tracked": True, "default_pr_url": _SECOND_PR}
     assert [pr["url"] for pr in refreshed.json()["prs"]] == [_SECOND_PR]
     assert "selected_pr_url" not in refreshed.json()
 
@@ -3688,14 +3778,33 @@ async def test_the_server_vouches_for_its_prs_and_owns_unlinks(
     assert linked.status_code == 200, linked.text
     assert [pr["url"] for pr in linked.json()["prs"]] == [_FIRST_PR, _SECOND_PR]
     await pr_client.get(path, params={"pr_url": _FIRST_PR})
-    assert runner.get_params[-1] == {"pr_url": _FIRST_PR, "server_tracked": True}
+    assert vouched() == {"pr_url": _FIRST_PR, "server_tracked": True}
     labels = await pr_client.get(f"{path}/labels", params={"pr_url": _FIRST_PR})
     assert labels.status_code == 200, labels.text
-    assert runner.get_params[-1] == {"pr_url": _FIRST_PR, "server_tracked": True}
+    assert vouched() == {"pr_url": _FIRST_PR, "server_tracked": True}
 
     # Online, an unlink also reaches the runner, so its own list stops reporting the PR.
     await pr_client.delete(f"/v1/sessions/{_PR_SESSION}/pull-requests", params={"url": _FIRST_PR})
     assert runner.post_json_calls[-1][1]["action"] == "remove"
+
+
+@pytest.mark.asyncio
+async def test_a_cached_runner_answer_does_not_replace_a_newer_stored_state(
+    pr_client: httpx.AsyncClient,
+) -> None:
+    """A runner answer from an earlier read is stored as of when that read began."""
+    path = f"/v1/sessions/{_PR_SESSION}/resources/github"
+    merged = {**_pr_info(), "pr": {**_pr_info()["pr"], "state": "MERGED"}}  # type: ignore[dict-item]
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=merged)))  # type: ignore[arg-type]
+    assert (await pr_client.get(path)).status_code == 200
+
+    cached = {**_pr_info(), "cache_age_s": 60.0}
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=cached)))  # type: ignore[arg-type]
+    answered = await pr_client.get(path)
+    assert answered.status_code == 200, answered.text
+    assert "cache_age_s" not in answered.json()
+    listed = await pr_client.get(f"/v1/sessions/{_PR_SESSION}/pull-requests")
+    assert listed.json()["data"][0]["state"] == "MERGED"
 
 
 @pytest.mark.asyncio
@@ -3778,6 +3887,43 @@ async def test_a_listed_session_is_imported_from_its_runner_in_the_background(
 
 
 @pytest.mark.asyncio
+async def test_background_pr_refreshes_and_plain_reads_ask_the_runner_for_a_fresh_read(
+    runner_globals_reset: None, db_uri: str
+) -> None:
+    """Only a client's poll may take the runner's earlier read; refreshes after turns may not."""
+    from omnigent.server.session_pull_requests import PullRequestRefresher
+
+    del runner_globals_reset
+    SqlAlchemyConversationStore(db_uri).create_conversation(conversation_id=_PR_SESSION)
+    conversation_store = _ConversationStore()
+    conversation_store.storage_location = db_uri  # type: ignore[attr-defined]
+    conversation_store._conversations[_PR_SESSION].runner_id = "runner_pr"
+    refresher = PullRequestRefresher()
+    app = _sessions_app(conversation_store, pull_request_refresher=refresher)
+    runner = _FakeRunnerClient(payload=_pr_info())
+    set_runner_router(_OnlineRunnerRouter(runner))  # type: ignore[arg-type]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as client:
+        refresher.request(_PR_SESSION)
+        await asyncio.sleep(0)
+        while refresher._running:
+            await asyncio.gather(*refresher._running.values())
+        plain = await client.get(f"/v1/sessions/{_PR_SESSION}/resources/github")
+    assert plain.status_code == 200, plain.text
+    gets = [url for method, url in runner.calls if method == "GET"]
+    github_reads = [
+        params or {}
+        for url, params in zip(gets, runner.get_params, strict=True)
+        if url.endswith("/resources/github")
+    ]
+    assert len(github_reads) == 2
+    assert all("allow_cached" not in params for params in github_reads)
+    # With permissions off the plain read is the owner's; the refresh has no caller to ask for.
+    assert [params.get("account_rights") for params in github_reads] == [None, True]
+
+
+@pytest.mark.asyncio
 async def test_pull_request_list_pages_by_url(pr_client: httpx.AsyncClient) -> None:
     set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=_pr_info())))  # type: ignore[arg-type]
     await pr_client.get(f"/v1/sessions/{_PR_SESSION}/resources/github")
@@ -3833,7 +3979,7 @@ async def test_unlink_on_the_wrong_replica_asks_the_client_to_re_address(
 @pytest.mark.parametrize(
     ("level", "list_status", "unlink_status"),
     # Without a grant the session reads as missing.
-    [(None, 404, 404), (LEVEL_READ, 200, 403), (LEVEL_EDIT, 200, 200)],
+    [(None, 404, 404), (LEVEL_READ, 200, 403), (LEVEL_EDIT, 200, 403), (LEVEL_OWNER, 200, 200)],
 )
 async def test_stored_pull_request_routes_check_session_access(
     runner_globals_reset: None,
@@ -3981,7 +4127,7 @@ def test_pr_attachments_fit_one_tunnel_frame() -> None:
     from omnigent.util.tunnel_limits import RUNNER_TUNNEL_MAX_MESSAGE_BYTES
 
     largest = routes_resources._MAX_PR_ATTACHMENT_BYTES
-    assert largest == pr_resource._MAX_VIDEO_ATTACHMENT_BYTES
+    assert largest == pr_resource.MAX_VIDEO_ATTACHMENT_BYTES
     encoded_length = 4 * -(-largest // 3)  # base64's exact output length
     assert encoded_length < RUNNER_TUNNEL_MAX_MESSAGE_BYTES * 0.95
 
@@ -4660,6 +4806,350 @@ async def test_filesystem_workspace_scope_validates_the_request(
     if status == 200:
         assert response.headers["X-Omnigent-File-Scope"] == "workspace"
         assert response.headers["Access-Control-Expose-Headers"] == "X-Omnigent-File-Scope"
+    else:
+        assert fake_runner.calls == []
+        assert "X-Omnigent-File-Scope" not in response.headers
+
+
+_FAMILY_SOURCE_ID = "79b22ebd2309e48fdeb450c65611d51b"
+_FAMILY_WORKER_ID = "3f1c9a7e52b84d06a1e7c4b9d2f05a68"
+_FAMILY_NESTED_WORKER_ID = "9b4e27d1c06a43f58e1d7a2c6b39f0e4"
+_FAMILY_OTHER_HOST_TWIN_ID = "c27e5b0a9d3f4c1e8b6a5d4f3e2c1b0a"
+_FAMILY_OTHER_HOST_ID = "e8a1d4c7b2f5469e93c0a7b6d5e4f3a2"
+_FAMILY_ROOT_WORKSPACE_ID = "5a6b7c8d9e0f41a2b3c4d5e6f7a8b9c0"
+_FAMILY_SAME_ROOT_ID = "0d1e2f3a4b5c46d7e8f9a0b1c2d3e4f5"
+_FAMILY_ENCLOSING_ID = "f6e5d4c3b2a1409f8e7d6c5b4a392817"
+_FAMILY_INHERITED_HOST_ID = "1b2c3d4e5f6a47b8c9d0e1f2a3b4c5d6"
+
+
+class _FamilyConversationStore(_ConversationStore):
+    """The default session plus two family workers that each have their own workspace."""
+
+    def __init__(
+        self,
+        *,
+        local_host_id: str | None = "host-main",
+        source_workspace: str = "/workspace/project/app",
+    ) -> None:
+        """
+        Build a family around the default session on ``host-main``.
+
+        Two workers on that host have their own worktrees, one nested in the
+        other. Another host records the nested worktree's path for different
+        files and holds a workspace of its own, and one member's workspace is
+        ``/``. Two more members share the displayed workspace or enclose it.
+
+        :param local_host_id: Host of the displayed session and its same-host
+            members; ``None`` leaves them hostless.
+        :param source_workspace: The displayed session's workspace.
+        :returns: None.
+        """
+        super().__init__()
+        source = self._conversations[_FAMILY_SOURCE_ID]
+        self._conversations[_FAMILY_SOURCE_ID] = dataclasses.replace(
+            source,
+            family_id=_FAMILY_SOURCE_ID,
+            workspace=source_workspace,
+            host_id=local_host_id,
+        )
+        for conversation_id, workspace, host_id in (
+            (_FAMILY_WORKER_ID, "/workspace/project-worktrees/worker", "host-main"),
+            (
+                _FAMILY_OTHER_HOST_TWIN_ID,
+                "/workspace/project-worktrees/worker/nested",
+                "host-other",
+            ),
+            (_FAMILY_NESTED_WORKER_ID, "/workspace/project-worktrees/worker/nested", "host-main"),
+            (_FAMILY_OTHER_HOST_ID, "/workspace/remote", "host-other"),
+            (_FAMILY_ROOT_WORKSPACE_ID, "/", "host-main"),
+            (_FAMILY_SAME_ROOT_ID, "/workspace/project/app", "host-main"),
+            (_FAMILY_ENCLOSING_ID, "/workspace/project", "host-main"),
+        ):
+            self._conversations[conversation_id] = Conversation(
+                id=conversation_id,
+                created_at=1,
+                updated_at=1,
+                root_conversation_id=conversation_id,
+                agent_id="087b7cb7ac30abf4debfaa578d052ec6",
+                family_id=_FAMILY_SOURCE_ID,
+                workspace=workspace,
+                host_id=local_host_id if host_id == "host-main" else host_id,
+            )
+
+        # A sub-agent with no host binding of its own runs on its parent worker's host.
+        self._conversations[_FAMILY_INHERITED_HOST_ID] = Conversation(
+            id=_FAMILY_INHERITED_HOST_ID,
+            created_at=1,
+            updated_at=1,
+            root_conversation_id=_FAMILY_WORKER_ID,
+            kind="sub_agent",
+            parent_conversation_id=_FAMILY_WORKER_ID,
+            agent_id="087b7cb7ac30abf4debfaa578d052ec6",
+            family_id=_FAMILY_SOURCE_ID,
+            workspace="/workspace/project-worktrees/inherited",
+        )
+
+    def get_session_family(self, session_id: str) -> list[Conversation]:
+        """
+        Return the session's family members, or just the session when it has none.
+
+        :param session_id: Session to look up.
+        :returns: Family members, empty for an unknown session.
+        """
+        source = self._conversations.get(session_id)
+        if source is None:
+            return []
+        if source.family_id is None:
+            return [source]
+        return [
+            conversation
+            for conversation in self._conversations.values()
+            if conversation.family_id == source.family_id
+        ]
+
+
+@pytest.fixture
+async def family_client(runner_globals_reset: None) -> AsyncIterator[httpx.AsyncClient]:
+    del runner_globals_reset
+    transport = httpx.ASGITransport(app=_sessions_app(_FamilyConversationStore()))
+    async with httpx.AsyncClient(transport=transport, base_url="http://server") as c:
+        yield c
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("absolute_path", "member_id", "member_path"),
+    [
+        (
+            "/workspace/project-worktrees/worker/shots/shot.png",
+            _FAMILY_WORKER_ID,
+            "shots/shot.png",
+        ),
+        (
+            "/workspace/project-worktrees/worker/nested/shot.png",
+            _FAMILY_NESTED_WORKER_ID,
+            "shot.png",
+        ),
+        ("/workspace/project/notes/shot.png", _FAMILY_ENCLOSING_ID, "notes/shot.png"),
+        ("/workspace/project-worktrees/inherited/shot.png", _FAMILY_INHERITED_HOST_ID, "shot.png"),
+    ],
+)
+async def test_filesystem_family_scope_reads_the_member_workspace(
+    family_client: httpx.AsyncClient,
+    absolute_path: str,
+    member_id: str,
+    member_path: str,
+) -> None:
+    """A family read becomes a workspace-scoped read of the deepest member holding the path."""
+    fake_runner = _FakeRunnerClient(
+        payload={
+            "object": "session.environment.filesystem.file_content",
+            "path": member_path,
+            "content_type": "image/png",
+            "encoding": "base64",
+            "content": "iVBORw0KGgo=",
+            "bytes": 8,
+        }
+    )
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    response = await family_client.get(
+        f"/v1/sessions/{_FAMILY_SOURCE_ID}/resources/environments/default"
+        f"/filesystem{absolute_path}",
+        params={"scope": "family", "base": "host"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.headers["X-Omnigent-File-Scope"] == "family"
+    assert response.headers["Access-Control-Expose-Headers"] == "X-Omnigent-File-Scope"
+    assert response.json()["content"] == "iVBORw0KGgo="
+    [(method, url)] = fake_runner.calls
+    assert method == "GET"
+    assert url.startswith(
+        f"/v1/sessions/{member_id}/resources/environments/default/filesystem/{member_path}?"
+    )
+    assert "scope=workspace" in url
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "query", "status"),
+    [
+        # The displayed session's own workspace is read with a relative path instead,
+        # even though members share or enclose it.
+        ("/workspace/project/app/shot.png", {"scope": "family", "base": "host"}, 404),
+        # Held only by the "/" workspace, which never matches.
+        ("/workspace/elsewhere/shot.png", {"scope": "family", "base": "host"}, 404),
+        # Held only by a member on another host.
+        ("/workspace/remote/shot.png", {"scope": "family", "base": "host"}, 404),
+        (
+            "/workspace/project-worktrees//worker/shot.png",
+            {"scope": "family", "base": "host"},
+            400,
+        ),
+        ("/shot.png", {"scope": "family"}, 400),
+        # Extra leading slashes that browse normalization would otherwise collapse.
+        (
+            "/%2F%2Fworkspace/project-worktrees/worker/shot.png",
+            {"scope": "family", "base": "host"},
+            400,
+        ),
+        (
+            "/workspace/project-worktrees/worker/shot.png",
+            {"scope": "family", "base": "host", "download": "true"},
+            400,
+        ),
+    ],
+)
+async def test_filesystem_family_scope_rejects_reads_outside_member_workspaces(
+    family_client: httpx.AsyncClient,
+    path: str,
+    query: dict[str, str],
+    status: int,
+) -> None:
+    fake_runner = _FakeRunnerClient(payload=_fs_list_payload())
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    response = await family_client.get(
+        f"/v1/sessions/{_FAMILY_SOURCE_ID}/resources/environments/default/filesystem{path}",
+        params=query,
+    )
+
+    assert response.status_code == status, response.text
+    assert fake_runner.calls == []
+    assert "X-Omnigent-File-Scope" not in response.headers
+
+
+@pytest.mark.asyncio
+async def test_filesystem_family_scope_reads_only_the_primary_environment(
+    family_client: httpx.AsyncClient,
+) -> None:
+    """Recorded workspaces root the primary environment, not a terminal's."""
+    fake_runner = _FakeRunnerClient(payload=_fs_list_payload())
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    response = await family_client.get(
+        f"/v1/sessions/{_FAMILY_SOURCE_ID}/resources/environments/terminal_runner_s1"
+        "/filesystem/workspace/project-worktrees/worker/shot.png",
+        params={"scope": "family", "base": "host"},
+    )
+
+    assert response.status_code == 400, response.text
+    assert fake_runner.calls == []
+    assert "X-Omnigent-File-Scope" not in response.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "store_options",
+    [
+        # Hostless sessions give no evidence that their files share a filesystem.
+        {"local_host_id": None},
+        # A "/" workspace holds every path, so nothing is outside it.
+        {"source_workspace": "/"},
+    ],
+)
+async def test_filesystem_family_scope_fails_closed_without_a_host_or_bounded_workspace(
+    runner_globals_reset: None,
+    store_options: dict[str, Any],
+) -> None:
+    del runner_globals_reset
+    app = _sessions_app(_FamilyConversationStore(**store_options))
+    fake_runner = _FakeRunnerClient(payload=_fs_list_payload())
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as client:
+        response = await client.get(
+            f"/v1/sessions/{_FAMILY_SOURCE_ID}/resources/environments/default"
+            "/filesystem/workspace/project-worktrees/worker/shot.png",
+            params={"scope": "family", "base": "host"},
+        )
+
+    assert response.status_code == 404, response.text
+    assert fake_runner.calls == []
+    assert "X-Omnigent-File-Scope" not in response.headers
+
+
+@pytest.mark.asyncio
+async def test_filesystem_family_scope_answers_an_unshared_member_like_no_match(
+    runner_globals_reset: None,
+) -> None:
+    """A collaborator cannot tell a path in an unshared sibling's workspace from no match."""
+    del runner_globals_reset
+    permissions = _StubPermissionStore()
+    permissions.add_grant("alice@example.com", _FAMILY_SOURCE_ID, LEVEL_EDIT)
+    app = _sessions_app(
+        _FamilyConversationStore(),
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        permission_store=permissions,
+    )
+    fake_runner = _FakeRunnerClient(payload=_fs_list_payload())
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as client:
+        responses = [
+            await client.get(
+                f"/v1/sessions/{_FAMILY_SOURCE_ID}/resources/environments/default"
+                f"/filesystem{path}",
+                params={"scope": "family", "base": "host"},
+                headers={"X-Forwarded-Email": "alice@example.com"},
+            )
+            for path in (
+                "/workspace/project-worktrees/worker/shot.png",
+                "/workspace/nowhere/shot.png",
+            )
+        ]
+
+    unshared, unmatched = responses
+    assert unshared.status_code == unmatched.status_code == 404
+    assert unshared.json() == unmatched.json()
+    assert fake_runner.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("granted_ids", "path", "status"),
+    [
+        ((_FAMILY_SOURCE_ID,), "worker/shot.png", 404),
+        ((_FAMILY_WORKER_ID,), "worker/shot.png", 404),
+        ((_FAMILY_SOURCE_ID, _FAMILY_WORKER_ID), "worker/shot.png", 200),
+        # The deepest member is denied; the authorized enclosing worker is not a fallback.
+        ((_FAMILY_SOURCE_ID, _FAMILY_WORKER_ID), "worker/nested/shot.png", 404),
+    ],
+)
+async def test_filesystem_family_scope_requires_browse_access_to_both_sessions(
+    runner_globals_reset: None,
+    granted_ids: tuple[str, ...],
+    path: str,
+    status: int,
+) -> None:
+    del runner_globals_reset
+    permissions = _StubPermissionStore()
+    for session_id in granted_ids:
+        permissions.add_grant("alice@example.com", session_id, LEVEL_EDIT)
+    app = _sessions_app(
+        _FamilyConversationStore(),
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        permission_store=permissions,
+    )
+    fake_runner = _FakeRunnerClient(payload=_fs_list_payload())
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as client:
+        response = await client.get(
+            f"/v1/sessions/{_FAMILY_SOURCE_ID}/resources/environments/default"
+            f"/filesystem/workspace/project-worktrees/{path}",
+            params={"scope": "family", "base": "host"},
+            headers={"X-Forwarded-Email": "alice@example.com"},
+        )
+
+    assert response.status_code == status, response.text
+    if status == 200:
+        assert response.headers["X-Omnigent-File-Scope"] == "family"
+        assert len(fake_runner.calls) == 1
     else:
         assert fake_runner.calls == []
         assert "X-Omnigent-File-Scope" not in response.headers
@@ -12136,3 +12626,259 @@ async def test_host_write_timeout_preserves_comment_uncertainty(
         )
     else:
         assert response.json()["error"]["code"] == "runner_unavailable"
+
+
+# ── Terminal shell inspection ────────────────────────────────────
+
+_SHELL_SESSION = "79b22ebd2309e48fdeb450c65611d51b"
+_SHELL_PATH = f"/v1/sessions/{_SHELL_SESSION}/resources/terminals/terminal_bash_s1/shell"
+_TERMINAL_NOT_FOUND = {"error": {"code": "not_found", "message": "Terminal not found"}}
+
+
+@pytest.mark.asyncio
+async def test_terminal_shell_rebuilds_the_runners_answer_from_expected_fields(
+    client: httpx.AsyncClient,
+) -> None:
+    """Extra fields are dropped and the name is cleaned again before it reaches the client."""
+    fake_runner = _FakeRunnerClient(
+        payload={
+            "state": "busy",
+            "foreground": "\x1b[31m/usr/bin/vim",
+            "background_jobs": 2,
+            "pids": [123],
+            "rows": "900 1 900 900 S+ secret-tool",
+        }
+    )
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.get(_SHELL_PATH)
+
+    assert resp.status_code == 200
+    assert resp.json() == {"state": "busy", "foreground": "vim", "background_jobs": 2}
+    assert fake_runner.calls == [("GET", _SHELL_PATH)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "terminal_id",
+    [
+        "terminal_bash_s1%3Fpid%3D1",
+        "bash_s1",
+        "terminal_",
+        "terminal_a%20b",
+        "terminal_%E2%80%AEx",
+        "terminal_" + "a" * 201,
+    ],
+    ids=["query", "no prefix", "empty name", "space", "bidi", "too long"],
+)
+async def test_terminal_shell_validates_the_terminal_id_before_calling_the_runner(
+    client: httpx.AsyncClient, terminal_id: str
+) -> None:
+    fake_runner = _FakeRunnerClient(payload={"state": "idle"})
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.get(
+        f"/v1/sessions/{_SHELL_SESSION}/resources/terminals/{terminal_id}/shell"
+    )
+
+    assert resp.status_code == 404
+    assert resp.json() == _TERMINAL_NOT_FOUND
+    assert not fake_runner.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "runner_body"),
+    [
+        (_SHELL_PATH, {"error": {"code": "not_found", "message": "Terminal 'x' of conv_y gone"}}),
+        (_SHELL_PATH, {"error": {"code": "not_found", "message": "Terminal not found"}}),
+        (
+            "/v1/sessions/5eca720dc2bc6cdc3a99028d7bd0f917/resources/terminals/terminal_bash_s1/shell",
+            None,
+        ),
+    ],
+    ids=["runner miss with detail", "runner miss", "unknown session"],
+)
+async def test_terminal_shell_answers_every_miss_with_the_same_404(
+    client: httpx.AsyncClient, path: str, runner_body: dict[str, Any] | None
+) -> None:
+    responses = {path: (404, runner_body)} if runner_body is not None else None
+    fake_runner = _FakeRunnerClient(responses=responses)
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.get(path)
+
+    assert resp.status_code == 404
+    assert resp.json() == _TERMINAL_NOT_FOUND
+
+
+_INSPECT_FAILED = '{"detail":"Couldn\'t inspect the terminal."}'
+_CANT_INSPECT = (
+    '{"error":{"code":"runner_unavailable",'
+    '"message":"This session\'s runner can\'t inspect terminals."}}'
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runner", "status", "body"),
+    [
+        (
+            _FakeRunnerClient(status_code=500, payload={"error": {"message": "ps: 900 secret"}}),
+            502,
+            _INSPECT_FAILED,
+        ),
+        (
+            _FakeRunnerClient(responses={_SHELL_PATH: (404, {"detail": "Not Found"})}),
+            503,
+            _CANT_INSPECT,
+        ),
+        (
+            _FakeRunnerClient(exc=httpx.ConnectError("runner at 10.0.0.9 refused")),
+            502,
+            _INSPECT_FAILED,
+        ),
+    ],
+    ids=["runner error", "older runner", "unreachable"],
+)
+async def test_terminal_shell_turns_runner_failures_into_fixed_messages(
+    client: httpx.AsyncClient, runner: _FakeRunnerClient, status: int, body: str
+) -> None:
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+
+    resp = await client.get(_SHELL_PATH)
+
+    assert (resp.status_code, resp.text) == (status, body)
+
+
+class _SilentRunnerClient(_FakeRunnerClient):
+    """A runner whose GET never answers and ignores its timeout, as over the runner tunnel."""
+
+    async def get(
+        self,
+        url: str,
+        *,
+        params: dict[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> httpx.Response:
+        del params, timeout
+        self.calls.append(("GET", url))
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+
+@pytest.mark.asyncio
+async def test_terminal_shell_answers_the_fixed_502_when_the_runner_never_answers(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.routes.sessions import routes_resources
+
+    monkeypatch.setattr(routes_resources, "_SHELL_PROXY_TIMEOUT_S", 0.05)
+    runner = _SilentRunnerClient()
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+
+    resp = await asyncio.wait_for(client.get(_SHELL_PATH), timeout=5)
+
+    assert (resp.status_code, resp.text) == (502, _INSPECT_FAILED)
+    assert runner.calls == [("GET", _SHELL_PATH)]
+
+
+class _UnroutableRunnerRouter(_FakeRunnerRouter):
+    """A control route that fails before any runner is called, with ``error``."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__(_FakeRunnerClient(exc=AssertionError("runner called")))
+        self.error = error
+
+    def client_for_session_control(
+        self, conversation_id: str, *, conversation: Conversation | None = None
+    ) -> _RoutedRunner:
+        raise self.error
+
+
+@pytest.mark.asyncio
+async def test_terminal_shell_keeps_the_wrong_replica_signal_for_the_client_to_resend(
+    app: FastAPI, client: httpx.AsyncClient
+) -> None:
+    from omnigent.errors import WrongReplicaError
+
+    host_id = uuid.uuid4().hex
+    wrong_replica = WrongReplicaError("host is on another replica", host_id=host_id)
+    reached: list[WrongReplicaError] = []
+
+    async def _handle_wrong_replica(request: Request, exc: Exception) -> JSONResponse:
+        del request
+        assert isinstance(exc, WrongReplicaError)
+        reached.append(exc)
+        return JSONResponse(status_code=exc.http_status, content={"host_id": exc.host_id})
+
+    app.add_exception_handler(WrongReplicaError, _handle_wrong_replica)
+    set_runner_router(_UnroutableRunnerRouter(wrong_replica))  # type: ignore[arg-type]
+
+    resp = await client.get(_SHELL_PATH)
+
+    # The very error, with its host, reaches the handler that tells the client where to resend.
+    assert reached == [wrong_replica]
+    assert resp.status_code == wrong_replica.http_status != 502
+    assert resp.json() == {"host_id": wrong_replica.host_id}
+
+
+@pytest.mark.asyncio
+async def test_terminal_shell_tells_an_offline_runner_from_an_older_one(
+    client: httpx.AsyncClient,
+) -> None:
+    offline = OmnigentError("runner 'laptop' is offline", code=ErrorCode.RUNNER_UNAVAILABLE)
+    set_runner_router(_UnroutableRunnerRouter(offline))  # type: ignore[arg-type]
+
+    resp = await client.get(_SHELL_PATH)
+
+    assert resp.status_code == 503
+    assert resp.json() == {
+        "error": {
+            "code": "runner_unavailable",
+            "message": "This session's runner isn't available right now.",
+        }
+    }
+
+
+@pytest.mark.asyncio
+async def test_terminal_shell_answers_a_malformed_runner_error_with_the_fixed_502(
+    client: httpx.AsyncClient,
+) -> None:
+    runner = _FakeRunnerClient(status_code=500, payload={"error": "ps failed at pid 900"})
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+
+    resp = await client.get(_SHELL_PATH)
+
+    assert resp.status_code == 502
+    assert resp.json() == {"detail": "Couldn't inspect the terminal."}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("level", "status"),
+    [(None, 404), (LEVEL_READ, 403), (LEVEL_EDIT, 200), (LEVEL_OWNER, 200)],
+    ids=["no access", "read only", "edit", "owner"],
+)
+async def test_terminal_shell_needs_the_access_that_closing_the_terminal_needs(
+    runner_globals_reset: None, level: int | None, status: int
+) -> None:
+    del runner_globals_reset
+    permissions = _StubPermissionStore()
+    if level is not None:
+        permissions.add_grant("alice@example.com", _SHELL_SESSION, level)
+    application = _sessions_app(
+        _ConversationStore(),
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        permission_store=permissions,
+    )
+    runner = _FakeRunnerClient(payload={"state": "idle"})
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=application), base_url="http://server"
+    ) as client:
+        resp = await client.get(_SHELL_PATH, headers={"X-Forwarded-Email": "alice@example.com"})
+
+    assert resp.status_code == status, resp.text
+    # A caller who can't close the terminal never reaches the runner.
+    assert bool(runner.calls) == (status == 200)
