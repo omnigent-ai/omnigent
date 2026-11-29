@@ -25,7 +25,11 @@ from fastapi.routing import APIRoute
 from starlette.responses import JSONResponse, Response
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.gadgets.access import GadgetAccess, workspace_registration
+from omnigent.gadgets.access import (
+    GadgetAccess,
+    PermissionStoreGadgetAccess,
+    workspace_registration,
+)
 from omnigent.gadgets.actions import ACTION_STATES
 from omnigent.gadgets.constraints import ConstraintViolation
 from omnigent.gadgets.progress import SessionStateReader
@@ -273,7 +277,12 @@ def create_gadgets_router(
     def _require_template_sharing(request: Request) -> None:
         """Refuse template routes where gadgets can't be shared, as the share routes do."""
         del request
-        if permission_store is None or not permission_store.supports_gadget_grants:
+        # Grants kept here, or a deployment's own access rules (such as folder permissions)
+        # that decide template use themselves.
+        custom_access = not isinstance(gadget_access, PermissionStoreGadgetAccess)
+        if not custom_access and (
+            permission_store is None or not permission_store.supports_gadget_grants
+        ):
             raise gadget_sharing_unsupported()
 
     def _viewer(user_id: str) -> GadgetViewer:

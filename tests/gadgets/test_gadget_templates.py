@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
@@ -150,12 +149,12 @@ def test_creating_from_a_template_copies_defaults_never_live_records(gadgets: Fi
     assert ids(user, made, "courses") == ["c1"]
     assert ids(user, made, "lessons") == ["l1"]
     assert ids(user, made, "progress") == []
-    source = next(
-        path
-        for path in (gadgets.root / "gadgets" / made["id"]).rglob("*.json")
-        if "/template/source/" in str(path)
+    from omnigent.gadgets.documents import ImmutableDocumentStore
+
+    source = ImmutableDocumentStore(gadgets.store.gadget_files(made["id"]), "code/state").get(
+        "template", "source"
     )
-    assert json.loads(source.read_text())["value"] == {
+    assert source is not None and source.value == {
         "template_id": app["template_id"],
         "revision_id": app["published_revision"],
     }
@@ -389,6 +388,14 @@ def test_a_template_being_published_stays_on_the_recipients_list(
     owner.publish(app["id"], {"revision_id": newer["id"], "if_version": app["version"]})
 
     assert user.templates()["items"] == []
+
+    # While the copy keeps failing (a full disk), the gadget itself still serves its draft.
+    def full_disk(*args):  # type: ignore[no-untyped-def]
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(service_module.GadgetService, "_promote_draft", full_disk)
+    for _ in range(2):
+        assert owner.content(app["id"])["html"] == "<main>v2</main>"
     monkeypatch.setattr(service_module.GadgetService, "_promote_draft", real_promote)
     # The next read of the gadget finishes the publish; the template is listed again.
     owner.content(app["id"])

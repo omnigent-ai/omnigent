@@ -4285,7 +4285,12 @@ def create_app(
                 # Share modes, template links and collection defaults (/v1/gadgets/templates/
                 # {id}, .../use, /v1/gadgets/{id}/share-mode).
                 "gadget_template_links": app.state.gadgets_available()
-                and stores_gadget_grants(permission_store),
+                and (
+                    stores_gadget_grants(permission_store)
+                    or not isinstance(
+                        getattr(app.state, "gadget_access", None), PermissionStoreGadgetAccess
+                    )
+                ),
                 "gadget_shared_listing": getattr(app.state, "gadget_access", None) is None
                 or app.state.gadget_access.lists_shared,
                 # Something can reach the viewer as shared: grants in the permission store, or

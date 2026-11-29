@@ -58,7 +58,12 @@ def stores(db_uri: str, tmp_path: Path) -> SimpleNamespace:
 
 
 def _app(
-    stores: SimpleNamespace, tmp_path: Path, *, features: str = "gadgets", with_store: bool = True
+    stores: SimpleNamespace,
+    tmp_path: Path,
+    *,
+    features: str = "gadgets",
+    with_store: bool = True,
+    gadget_access: object | None = None,
 ) -> FastAPI:
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
@@ -71,6 +76,7 @@ def _app(
         auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
         feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
         gadget_store=stores.gadgets if with_store else None,
+        **({"gadget_access": gadget_access} if gadget_access is not None else {}),
     )
 
 
@@ -1100,3 +1106,61 @@ async def test_a_grant_and_a_share_mode_change_never_cross(
         f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
     )
     assert after.status_code == 400, after.text
+
+
+async def test_template_links_work_through_a_deployments_own_access_rules(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    """A store backed by folder permissions: its template IDs differ from gadget IDs, it keeps
+    no grants in the permission store, and it decides template use itself."""
+    from omnigent.gadgets.access import FULL_ACCESS, NO_ACCESS, GadgetAccess, SharedPage
+    from omnigent.stores.gadget_store.local import LocalGadgetStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    class FolderStore(LocalGadgetStore):
+        def template_id(self, gadget_id: str) -> str:
+            return "c" + gadget_id[1:]
+
+        def template_files(self, template_id: str):  # type: ignore[no-untyped-def]
+            owned = [path.name for path in (self._root / "gadgets").iterdir()]
+            match = next((g for g in owned if g[1:] == template_id[1:]), None)
+            return super().template_files(match) if match else None
+
+    class FolderAccess(GadgetAccess):
+        def permissions(self, viewer_id, gadget):  # type: ignore[no-untyped-def]
+            return FULL_ACCESS if viewer_id == gadget.owner_id else NO_ACCESS
+
+        def shared_with(self, viewer_id, *, limit=100, cursor=None):  # type: ignore[no-untyped-def]
+            return SharedPage([], None)
+
+        @property
+        def lists_shared(self) -> bool:
+            return False
+
+        def can_use_template(self, viewer_id, template_id, owner_id, owner_registration=None):  # type: ignore[no-untyped-def]
+            return viewer_id == BOB  # Read on the code/ folder, granted elsewhere.
+
+    folder = FolderStore(str(tmp_path / "folder"))
+    custom = SimpleNamespace(
+        **{
+            **vars(stores),
+            "gadgets": folder,
+            "permissions": SqlAlchemyPermissionStore(stores.db_uri),
+        }
+    )
+    async for client in _client(_app(custom, tmp_path, gadget_access=FolderAccess())):
+        info = (await client.get("/v1/info")).json()
+        assert info["gadget_sharing"] is False and info["gadget_template_links"] is True
+        gadget = await _published(client)
+        base = f"/v1/gadgets/{gadget['id']}"
+        switched = await client.put(
+            f"{base}/share-mode", json={"mode": "template"}, headers=_as(ALICE)
+        )
+        template_id = switched.json()["template_id"]
+        assert template_id != gadget["id"]
+        summary = await client.get(f"/v1/gadgets/templates/{template_id}", headers=_as(BOB))
+        assert summary.status_code == 200, summary.text
+        made = await client.post(
+            f"/v1/gadgets/templates/{template_id}/use", json={}, headers=_as(BOB)
+        )
+        assert made.status_code == 201 and made.json()["owner_id"] == BOB, made.text

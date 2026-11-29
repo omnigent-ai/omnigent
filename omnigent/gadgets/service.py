@@ -1906,7 +1906,8 @@ class GadgetService:
         if requested_revision is not None and requested_revision != revision_id:
             raise FrontendRevisionChanged(revision_id)
         # A publish that stopped before copying its draft is finished here.
-        with contextlib.suppress(NotFound):
+        # Best effort: a store that can't be written now still serves the draft below.
+        with contextlib.suppress(NotFound, StoreError, OSError):
             self._promote_draft(gadget, revision_id)
         revision = self._frontend(gadget, revision_id)
         if hashlib.sha256(canonical_bytes(revision)).hexdigest() != publication["value"]["digest"]:
