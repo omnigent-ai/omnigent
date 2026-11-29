@@ -445,7 +445,8 @@ def _encode_template_cursor(position: tuple[int, str]) -> str:
 
 
 def _template_cursor(value: Any) -> tuple[int, str] | None:
-    """The ``(-opened_at, template_id)`` a shared-templates cursor names, or ``None``."""
+    """The ``(-opened_at, ID)`` a cursor over an opened list (templates or gadgets) names,
+    or ``None``."""
     if value is None:
         return None
     opened, _, template_id = value.partition(".") if isinstance(value, str) else ("", "", "")
@@ -946,11 +947,19 @@ class GadgetService:
                 self._save_shelf("opened", "all", current, {"items": readable})
             except (StoreError, OSError):
                 _log.warning("could not prune the opened gadgets", exc_info=True)
-        start = _position_cursor(cursor)
-        page = readable[start : start + _page_limit(limit, MAX_SHARED_GADGETS)]
+        # Newest first, then by ID; a cursor names the last entry returned, so entries pruned
+        # between pages never shift the next page past one the viewer can open.
+        readable.sort(key=lambda item: (-item["opened_at"], item["gadget_id"]))
+        after = _template_cursor(cursor)
+        remaining = [
+            item
+            for item in readable
+            if after is None or (-item["opened_at"], item["gadget_id"]) > after
+        ]
+        page = remaining[: _page_limit(limit, MAX_SHARED_GADGETS)]
         owners = sorted({found[item["gadget_id"]].owner_id for item in page})
         names = self._display_names(owners) if self._display_names and owners else {}
-        following = start + len(page)
+        last = (-page[-1]["opened_at"], page[-1]["gadget_id"]) if page else None
         return {
             "items": [
                 {
@@ -965,7 +974,9 @@ class GadgetService:
                 }
                 for item in page
             ],
-            "next_cursor": _encode_position(following) if following < len(readable) else None,
+            "next_cursor": _encode_template_cursor(last)
+            if last is not None and len(remaining) > len(page)
+            else None,
         }
 
     def rename(self, app_id: str, body: dict) -> dict:
