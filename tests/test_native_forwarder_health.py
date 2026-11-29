@@ -2,14 +2,17 @@
 
 ``omnigent/_native_forwarder_health.py`` is the small shared sink that lets a
 native forwarder report a connectivity failure to the harness idle-turn
-watchdog (issue #1119). These cover its record / recency / clear contract; the
-writer (forwarder retry loops) and reader (watchdog) integrations are tested in
+watchdog (issue #1119). These cover its record / recency / clear contract and
+its sub-agent turn lookup; the failure writer (forwarder retry loops) and
+reader (watchdog) integrations are tested in
 ``tests/test_native_post_delivery.py``,
 ``tests/harnesses/codex_native/forwarder/``,
 and ``tests/runtime/harnesses/test_scaffold.py``.
 """
 
 from __future__ import annotations
+
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -123,3 +126,29 @@ def test_note_post_success_stamps_last_post_at(monkeypatch: pytest.MonkeyPatch) 
         assert health.last_post_at() is None
     finally:
         health.clear()
+
+
+def test_running_subagent_follows_its_forwarders_current_parent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sub-agent hold moves with a ``/clear`` rotation and survives a replaced forwarder."""
+    monkeypatch.setattr(health, "_subagent_turn_sources", [])
+    old_forwarder = SimpleNamespace(
+        parent_session_id="conv_parent", child_turn_status_by_thread={"thread_child": "running"}
+    )
+    health.track_subagent_turns(old_forwarder)
+    assert health.has_running_subagent("conv_parent")
+
+    old_forwarder.parent_session_id = "conv_after_clear"
+    assert not health.has_running_subagent("conv_parent")
+    assert health.has_running_subagent("conv_after_clear")
+
+    replacement = SimpleNamespace(
+        parent_session_id="conv_after_clear",
+        child_turn_status_by_thread={"thread_child": "running"},
+    )
+    health.track_subagent_turns(replacement)
+    health.untrack_subagent_turns(old_forwarder)
+    assert health.has_running_subagent("conv_after_clear")
+    health.untrack_subagent_turns(replacement)
+    assert not health.has_running_subagent("conv_after_clear")

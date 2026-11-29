@@ -78,6 +78,10 @@ from omnigent.native._native_forwarder_health import (
 from omnigent.native._native_forwarder_health import (
     record_post_failure as record_native_post_failure,
 )
+from omnigent.native._native_forwarder_health import (
+    track_subagent_turns,
+    untrack_subagent_turns,
+)
 from omnigent.native._native_post_delivery import (
     RepostResult,
     append_dead_letter,
@@ -2959,6 +2963,7 @@ async def supervise_forwarder(
             ap_client=ap_client,
             forwarder_state=forwarder_state,
         )
+        track_subagent_turns(forwarder_state)
         # Released when the live event stream shows the thread became
         # active (its first turn materializes the rollout). Lets the
         # subscribe task park instead of blind-polling ``thread/resume``
@@ -3092,6 +3097,7 @@ async def supervise_forwarder(
             raise
         finally:
             side_chat.unregister_side_chat_forwarder(bridge_dir, client)
+            untrack_subagent_turns(forwarder_state)
             # Stop producers before draining their output while the HTTP client is open.
             background_tasks = [subscribe_task, side_chat_task]
             if mcp_settle_timer is not None:

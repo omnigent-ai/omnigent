@@ -23,6 +23,8 @@ unrelated stall.
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping
+from typing import Protocol
 
 # Single-slot holder rather than a module global + ``global`` statement: one
 # conversation per subprocess means one "last failure" is unambiguous. The
@@ -34,6 +36,25 @@ _state: dict[str, tuple[float, str] | None] = {"last_post_failure": None}
 # idle watchdog reads it, so a sub-agent still streaming while its parent is idle
 # counts as activity; once posts stop, the idle window bounds the hold.
 _last_post_at: dict[str, float | None] = {"value": None}
+
+
+class SubagentTurnSource(Protocol):
+    """A live forwarder's parent session and its sub-agents' latest turn statuses."""
+
+    @property
+    def parent_session_id(self) -> str | None:
+        """Omnigent session currently owning the forwarder's pane, e.g. ``"conv_abc"``."""
+        ...
+
+    @property
+    def child_turn_status_by_thread(self) -> Mapping[str, str]:
+        """Latest status literal of each sub-agent thread, e.g. ``{"thread_child": "running"}``."""
+        ...
+
+
+# Unlike the slots above, a runner process hosts many forwarders, so sources
+# are looked up by their current parent session.
+_subagent_turn_sources: list[SubagentTurnSource] = []
 
 
 def record_post_failure(event_type: str, error: BaseException) -> None:
@@ -115,6 +136,45 @@ def recent_post_failure(within_s: float) -> str | None:
     if time.monotonic() - recorded_at > within_s:
         return None
     return detail
+
+
+def track_subagent_turns(source: SubagentTurnSource) -> None:
+    """
+    Expose a live forwarder's sub-agent turns to :func:`has_running_subagent`.
+
+    :param source: Forwarder state, read on every lookup so a parent-session
+        rotation and later status edges apply without re-registering.
+    :returns: None.
+    """
+    _subagent_turn_sources.append(source)
+
+
+def untrack_subagent_turns(source: SubagentTurnSource) -> None:
+    """
+    Stop exposing a forwarder's sub-agent turns once it stops following them.
+
+    :param source: The object passed to :func:`track_subagent_turns`; other
+        sources for the same session are kept.
+    :returns: None.
+    """
+    _subagent_turn_sources[:] = [
+        tracked for tracked in _subagent_turn_sources if tracked is not source
+    ]
+
+
+def has_running_subagent(session_id: str) -> bool:
+    """
+    Whether a live forwarder saw a sub-agent turn start under *session_id* and not end.
+
+    :param session_id: Parent Omnigent session id, e.g. ``"conv_abc"``.
+    :returns: ``True`` while any of the session's sub-agent threads last
+        reported ``"running"``.
+    """
+    return any(
+        source.parent_session_id == session_id
+        and "running" in tuple(source.child_turn_status_by_thread.values())
+        for source in tuple(_subagent_turn_sources)
+    )
 
 
 def clear() -> None:

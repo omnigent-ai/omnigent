@@ -17,6 +17,7 @@ from omnigent.harnesses.codex_native.bridge import (
     read_bridge_state,
     write_bridge_state,
 )
+from omnigent.native._native_forwarder_health import has_running_subagent
 from tests.harnesses.codex_native.forwarder._support import (
     _posted_cumulative_tokens,
     _usage_event,
@@ -424,7 +425,16 @@ def test_forwarder_registers_subagent_activity_before_child_events(
     )
     write_bridge_state(tmp_path, parent_state)
     posted: list[tuple[str, dict[str, Any]]] = []
-    codex_client = _PerThreadFakeCodexClient(
+    child_statuses_posted = asyncio.Event()
+
+    # Child lanes deliver concurrently, so keep the forwarder live until they post.
+    class _OpenUntilChildStatusesPost(_PerThreadFakeCodexClient):
+        async def iter_events(self) -> Any:
+            async for event in super().iter_events():
+                yield event
+            await asyncio.wait_for(child_statuses_posted.wait(), timeout=10)
+
+    codex_client = _OpenUntilChildStatusesPost(
         thread_responses={"thread_child": _child_resume_response(text="backfilled child output")}
     )
     codex_client.events = [
@@ -446,7 +456,26 @@ def test_forwarder_registers_subagent_activity_before_child_events(
             "method": "turn/failed",
             "params": {"threadId": "thread_child", "turn": {"id": "turn_followup"}},
         },
+        # The forwarder stops while this turn still runs.
+        {
+            "method": "turn/started",
+            "params": {"threadId": "thread_child", "turn": {"id": "turn_unfinished"}},
+        },
     ]
+
+    record_post = _make_omnigent_handler(posted)
+    # Whether the runner would see the parent's pane as busy as each child status lands.
+    parent_held_at_child_status: list[bool] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if (
+            request.url.path == "/v1/sessions/conv_child/events"
+            and json.loads(request.content).get("type") == "external_session_status"
+        ):
+            parent_held_at_child_status.append(has_running_subagent("conv_parent"))
+            if len(parent_held_at_child_status) == 5:
+                child_statuses_posted.set()
+        return record_post(request)
 
     async def run() -> None:
         await codex_native_forwarder.supervise_forwarder(
@@ -457,7 +486,7 @@ def test_forwarder_registers_subagent_activity_before_child_events(
             app_server_url=str(tmp_path / "app-server.sock"),
             thread_id="thread_parent",
             client=codex_client,  # type: ignore[arg-type]
-            ap_transport=httpx.MockTransport(_make_omnigent_handler(posted)),
+            ap_transport=httpx.MockTransport(handler),
         )
 
     asyncio.run(run())
@@ -476,7 +505,9 @@ def test_forwarder_registers_subagent_activity_before_child_events(
         if path == "/v1/sessions/conv_child/events"
         and body.get("type") == "external_session_status"
     ]
-    assert statuses == ["running", "idle", "running", "failed"]
+    assert statuses == ["running", "idle", "running", "failed", "running"]
+    assert parent_held_at_child_status == [True, False, True, False, True]
+    assert not has_running_subagent("conv_parent")
     assert read_bridge_state(tmp_path) == parent_state
     assert list(workspace.iterdir()) == []
 

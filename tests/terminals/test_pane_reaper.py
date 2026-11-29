@@ -16,6 +16,7 @@ from omnigent.harness_aliases import NATIVE_HARNESSES, native_terminal_name
 from omnigent.harnesses.claude_native import bridge as claude_native_bridge
 from omnigent.inner.databricks_executor import DatabricksAuthError
 from omnigent.inner.terminal import TerminalInstance
+from omnigent.native import _native_forwarder_health as native_forwarder_health
 from omnigent.native import native_cost_popup
 from omnigent.runner.app import create_runner_app
 from omnigent.runner.native import orchestration as native_runtime
@@ -245,7 +246,9 @@ def test_every_native_harness_but_kimi_is_offered_to_the_reaper() -> None:
     assert pane_names >= NATIVE_PANE_TERMINAL_NAMES
 
 
-@pytest.mark.parametrize("live_work", ["approval_wait", "background_agent", "background_shell"])
+@pytest.mark.parametrize(
+    "live_work", ["approval_wait", "background_agent", "background_shell", "codex_subagent"]
+)
 async def test_runner_busy_check_spares_a_pane_with_live_work(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -254,10 +257,10 @@ async def test_runner_busy_check_spares_a_pane_with_live_work(
     """
     The runner's busy check treats an approval wait or background work as busy.
 
-    A pane parked on a permission prompt, or whose settled turn left a background
-    agent or shell working, has no active turn, no ``running`` status, no attached
-    client and no output, so every other signal reads idle and the reaper would
-    kill it.
+    A pane parked on a permission prompt, whose settled turn left a background
+    agent or shell working, or whose Codex sub-agent is still running a turn,
+    has no active turn, no ``running`` status, no attached client and no output,
+    so every other signal reads idle and the reaper would kill it.
     """
     # Bound by name when the app is built, so stub before building: no tmux here.
     monkeypatch.setattr(native_cost_popup, "_tmux_last_client_input_at", lambda *_args: None)
@@ -266,7 +269,11 @@ async def test_runner_busy_check_spares_a_pane_with_live_work(
     registry = TerminalRegistry()
     resources = SessionResourceRegistry(terminal_registry=registry)
     agent_sessions: set[str] = set()
-    monkeypatch.setattr(resources, "session_has_background_agents", agent_sessions.__contains__)
+    if live_work != "codex_subagent":
+        monkeypatch.setattr(
+            resources, "session_has_background_agents", agent_sessions.__contains__
+        )
+    monkeypatch.setattr(native_forwarder_health, "_subagent_turn_sources", [])
     app = create_runner_app(
         terminal_registry=registry,
         resource_registry=resources,
@@ -274,8 +281,12 @@ async def test_runner_busy_check_spares_a_pane_with_live_work(
     )
     reaper = app.state.native_pane_reaper
     assert reaper is not None
+    terminal_name = "codex" if live_work == "codex_subagent" else "claude"
     pane = PaneRef(
-        "conv_parked", terminal_resource_id("claude", "main"), "claude", tmp_path / "tmux.sock"
+        "conv_parked",
+        terminal_resource_id(terminal_name, "main"),
+        terminal_name,
+        tmp_path / "tmux.sock",
     )
 
     assert not await reaper._is_busy(pane)
@@ -288,13 +299,23 @@ async def test_runner_busy_check_spares_a_pane_with_live_work(
         claude_native_bridge.touch_approval_wait_marker(marker)
     elif live_work == "background_agent":
         agent_sessions.add("conv_parked")
+    elif live_work == "codex_subagent":
+        forwarder = SimpleNamespace(
+            parent_session_id="conv_parked",
+            child_turn_status_by_thread={"thread_child": "running"},
+        )
+        native_forwarder_health.track_subagent_turns(forwarder)
     else:
         # Claude reports ``shell`` (idle) while a background command outlives the turn.
         background_shell("conv_parked", True)
     assert await reaper._is_busy(pane)
     # Another session's live work does not spare this pane.
-    other = PaneRef("conv_other", pane.terminal_id, "claude", pane.socket_path)
+    other = PaneRef("conv_other", pane.terminal_id, terminal_name, pane.socket_path)
     assert not await reaper._is_busy(other)
+
+    if live_work == "codex_subagent":
+        forwarder.child_turn_status_by_thread["thread_child"] = "idle"
+        assert not await reaper._is_busy(pane)
 
     if live_work == "background_shell":
         # A shell alone holds the pane for a bounded time, so a forgotten server

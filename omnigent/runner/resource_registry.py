@@ -44,6 +44,7 @@ from omnigent.entities.session_resources import (
 from omnigent.inner.async_utils import run_sync_cleanup
 from omnigent.inner.sandbox import contained_realpath, containment_prefix, resolve_sandbox
 from omnigent.inner.terminal_lifecycle import lifecycle_log_attributes
+from omnigent.native._native_forwarder_health import has_running_subagent
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.native.native_dispatch import resolve_hook_for_key
 from omnigent.server.feature_flags import Feature, resolve_feature_flags
@@ -989,15 +990,18 @@ class SessionResourceRegistry:
             return session_id in self._active_session_turns
 
     def session_has_background_agents(self, session_id: str) -> bool:
-        """Whether a settled Claude turn still has a background agent working.
+        """Whether a background agent still works in the session's pane.
 
-        Such a session reports ``waiting`` so it accepts follow-ups, but its
-        turn is over, so this is what keeps idle shutdown and the pane reaper
-        off the agent's pane.
+        A settled Claude turn with a background agent reports ``waiting`` so it
+        accepts follow-ups, and a Codex sub-agent runs its own turns while the
+        parent's is over, so this is what keeps idle shutdown and the pane
+        reaper off the agent's pane.
         """
         with self._lock:
             poller = self._status_pollers.get(session_id)
-        return poller is not None and poller.holding_background_agents
+        if poller is not None and poller.holding_background_agents:
+            return True
+        return has_running_subagent(session_id)
 
     def session_background_agents(self, session_id: str) -> list[dict[str, object]]:
         """Display fields of the background agents a settled Claude turn left running.
