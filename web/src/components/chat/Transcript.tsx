@@ -1217,9 +1217,9 @@ export function VirtualBubbleList({
     const measured = virtualizer.measurementsCache[indexByKey.get(anchor.key)!];
     if (measured === undefined) return;
     const delta = unrenamed ? measured.start - anchor.start : measured.end - anchor.end;
-    // A warm return's backfill can unmount the history-loading indicator in the same
-    // commit; the observer's baseline already includes that shift, so while a restore
-    // pins, the hold covers it. In normal paging the observer still owns it.
+    // During a restore, the hold applies the above-list shift too and rebaselines
+    // the observer so it isn't compensated twice. In normal paging the observer
+    // still owns that shift.
     const wrapperNow = wrapperRef.current;
     const offsetAfter = wrapperNow
       ? wrapperNow.getBoundingClientRect().top -
@@ -1236,11 +1236,10 @@ export function VirtualBubbleList({
       scrollMargin !== 0 &&
       scrollMarginScrollableRef.current === true;
     if (coversAboveList) total += offsetAfter - scrollMargin;
-    if (total <= 0) return;
+    // Outside a restore, main's rows-only rule: a non-positive delta writes nothing.
+    if (!coversAboveList && total <= 0) return;
     // A transcript shorter than its viewport has no offset to hold yet.
     if (scrollEl.scrollHeight - scrollEl.clientHeight <= 1) return;
-    // Rebaseline the observer only when this write carries the above-list shift;
-    // a skipped write must leave the baseline for the observer to correct.
     if (coversAboveList && listOffsetRef.current?.el === scrollEl) {
       listOffsetRef.current = {
         el: scrollEl,
@@ -1250,7 +1249,7 @@ export function VirtualBubbleList({
     }
     // Write the offset through StickToBottom's state so it doesn't read the
     // write as a reader scroll.
-    c.state.scrollTop = scrollEl.scrollTop + total;
+    if (total !== 0) c.state.scrollTop = scrollEl.scrollTop + total;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bubbles, scrollEl, virtualizer]);
 

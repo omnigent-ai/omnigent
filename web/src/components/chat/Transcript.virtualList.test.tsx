@@ -532,6 +532,29 @@ function recordResizeObservers(scrollEl: HTMLElement) {
   };
 }
 
+// Overrides the shared virtualizer mock so each row contributes `height` px of
+// modelled growth instead of the default 200px. Returns the un-override.
+function mockRowGrowth(height: number) {
+  const passThrough = vi.mocked(useVirtualizer).getMockImplementation()!;
+  vi.mocked(useVirtualizer).mockImplementation((options) => {
+    const items = Array.from({ length: options.count ?? 0 }, (_, index) => ({
+      index,
+      key: options.getItemKey!(index),
+      start: index * height,
+      size: height,
+      end: (index + 1) * height,
+      lane: 0,
+    }));
+    return {
+      ...passThrough(options),
+      getVirtualItems: () => items,
+      getTotalSize: () => (options.count ?? 0) * height,
+      measurementsCache: items,
+    } as never;
+  });
+  return () => vi.mocked(useVirtualizer).mockImplementation(passThrough);
+}
+
 it("holds the reader's place across a warm return's prepend that shrinks content above the list", () => {
   const { scrollEl, libHolder } = fakeTranscriptScroller();
   const observers = recordResizeObservers(scrollEl);
@@ -582,7 +605,7 @@ it("holds the reader's place across a warm return's prepend that shrinks content
   }
 });
 
-it("leaves a restore's negative shift to the observer when a rename-only prepend grows no rows", () => {
+it("writes a restore's negative net when a rename-only prepend grows no rows", () => {
   const { scrollEl, libHolder } = fakeTranscriptScroller();
   const observers = recordResizeObservers(scrollEl);
   const row = (itemId: string): Bubble => ({ ...bubble, itemId });
@@ -615,14 +638,89 @@ it("leaves a restore's negative shift to the observer when a rename-only prepend
       list(false, scrollEl, vi.fn(), false, [renamedTop, ...before.slice(1)], "conv-b"),
     );
 
-    // The net movement is negative, so the hold skips its write and must leave
-    // the observer's baseline alone.
-    expect(libScroller.scrollTop).toBe(2_000);
+    // The net movement is negative: the hold writes it before paint and
+    // rebaselines the observer.
+    expect(libScroller.scrollTop).toBe(2_000 - 54);
 
-    // The observer then delivers and compensates the 54px shift itself.
+    // The observer then delivers and must not compensate again.
     observers.deliver();
     expect(libScroller.scrollTop).toBe(2_000 - 54);
   } finally {
+    observers.restore();
+    cleanup();
+  }
+});
+
+it("applies a restore's signed net when a small prepend loses to the indicator shift", () => {
+  const { scrollEl, libHolder } = fakeTranscriptScroller();
+  const observers = recordResizeObservers(scrollEl);
+  const restoreRowGrowth = mockRowGrowth(33);
+  const row = (itemId: string): Bubble => ({ ...bubble, itemId });
+  const before = ["user-0", "user-1", "user-2", "user-3", "user-4"].map(row);
+  let contentTop = 1_000;
+  try {
+    const view = render(list(false, scrollEl, vi.fn(), false, before, "conv-a"));
+    const { wrapper, libScroller } = mountTranscript(view, libHolder);
+    wrapper.getBoundingClientRect = () => ({ top: contentTop - scrollEl.scrollTop }) as DOMRect;
+    libScroller.scrollTop = 2_000;
+    // Same warm return as above; the observer re-baselines the returned-to
+    // conversation before the pending page lands.
+    view.rerender(list(false, scrollEl, vi.fn(), false, before, "conv-b"));
+    scrollEl.scrollTop = 2_000;
+    observers.deliver();
+
+    // A compaction row of +33px lands while the loading indicator above the
+    // list unmounts (-54px), so the signed net is -21px.
+    contentTop = 946;
+    view.rerender(
+      list(false, scrollEl, vi.fn(), false, ["older-0"].map(row).concat(before), "conv-b"),
+    );
+
+    // The hold writes the net itself; leaving it to the observer would lose the
+    // rows' +33px under the observer's -54px correction.
+    expect(libScroller.scrollTop).toBe(2_000 - 21);
+
+    // The observer then delivers and must not compensate again.
+    observers.deliver();
+    expect(libScroller.scrollTop).toBe(2_000 - 21);
+  } finally {
+    restoreRowGrowth();
+    observers.restore();
+    cleanup();
+  }
+});
+
+it("leaves the position alone when a restore's prepend exactly cancels the indicator shift", () => {
+  const { scrollEl, libHolder } = fakeTranscriptScroller();
+  const observers = recordResizeObservers(scrollEl);
+  const restoreRowGrowth = mockRowGrowth(54);
+  const row = (itemId: string): Bubble => ({ ...bubble, itemId });
+  const before = ["user-0", "user-1", "user-2", "user-3", "user-4"].map(row);
+  let contentTop = 1_000;
+  try {
+    const view = render(list(false, scrollEl, vi.fn(), false, before, "conv-a"));
+    const { wrapper, libScroller } = mountTranscript(view, libHolder);
+    wrapper.getBoundingClientRect = () => ({ top: contentTop - scrollEl.scrollTop }) as DOMRect;
+    libScroller.scrollTop = 2_000;
+    // Same warm return as above; the observer re-baselines the returned-to
+    // conversation before the pending page lands.
+    view.rerender(list(false, scrollEl, vi.fn(), false, before, "conv-b"));
+    scrollEl.scrollTop = 2_000;
+    observers.deliver();
+
+    // +54px of rows against the -54px indicator nets zero: the hold rebaselines
+    // the observer without writing, so nothing moves.
+    contentTop = 946;
+    view.rerender(
+      list(false, scrollEl, vi.fn(), false, ["older-0"].map(row).concat(before), "conv-b"),
+    );
+    expect(libScroller.scrollTop).toBe(2_000);
+
+    // The observer then delivers and must not compensate the shift either.
+    observers.deliver();
+    expect(libScroller.scrollTop).toBe(2_000);
+  } finally {
+    restoreRowGrowth();
     observers.restore();
     cleanup();
   }
