@@ -12,12 +12,6 @@ import { isTempConvId } from "@/lib/tempConversationId";
  */
 export const MAX_TREE_DEPTH = 3;
 
-/**
- * Largest page ``GET /v1/sessions/{id}/child_sessions`` serves. Callers that
- * must see every child (not just the server's default first 20) request it.
- */
-export const CHILD_SESSIONS_MAX_LIMIT = 1000;
-
 export interface ChildSessionError {
   code: string;
   message: string;
@@ -71,11 +65,11 @@ export interface ChildSessionInfo {
 }
 
 /**
- * Wire shape of a single entry in the ``child_sessions`` response.
+ * A row of a ``child_sessions`` or ``descendants`` listing as the server sends it.
  * Field set matches the server's ``ChildSessionSummary`` Pydantic
  * model. Extra wire fields are silently ignored.
  */
-interface ChildSessionWire {
+export interface ChildSessionWire {
   id: string;
   title: string | null;
   task_summary?: string | null;
@@ -88,25 +82,53 @@ interface ChildSessionWire {
   last_message_preview?: string | null;
   pending_elicitations_count?: number;
   routed_model?: string | null;
+  /** Set on rows of a ``descendants`` listing: the row's own parent. */
+  parent_session_id?: string | null;
+  /** Set on rows of a ``descendants`` listing: levels below the requested session. */
+  depth?: number;
 }
 
-interface ChildSessionsResponse {
+export interface ChildSessionsResponse {
   object: "list";
   data: ChildSessionWire[];
-  has_more?: boolean;
   last_id?: string | null;
+  has_more?: boolean;
 }
 
-/** Fetch options for ``fetchChildSessions`` / ``useChildSessions``. */
-export interface ChildSessionsFetchOptions {
-  /** Page size to request instead of the server default (20). */
-  limit?: number;
-  /**
-   * Follow ``has_more`` / ``last_id`` cursors until the list is exhausted.
-   * The endpoint pages newest-first, so a caller that must not miss an old
-   * child (the Clone dialog's running sub-agent warning) needs every page.
-   */
-  allPages?: boolean;
+const CHILD_SESSIONS_PAGE_SIZE = "100";
+
+/** True for the server's 400 `stale_cursor`: the list changed under a page cursor. */
+export async function isStaleCursorResponse(res: Response): Promise<boolean> {
+  if (res.status !== 400) return false;
+  const body = (await res
+    .clone()
+    .json()
+    .catch(() => null)) as { error?: { code?: unknown } } | null;
+  return body?.error?.code === "stale_cursor";
+}
+
+async function fetchChildSessionRows(
+  sessionId: string,
+  after: string | null,
+  rows: ChildSessionWire[],
+  restarted: boolean,
+): Promise<ChildSessionWire[]> {
+  // The first page keeps the plain URL; later pages continue after its last row.
+  const query =
+    after === null ? "" : `?${new URLSearchParams({ limit: CHILD_SESSIONS_PAGE_SIZE, after })}`;
+  const res = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(sessionId)}/child_sessions${query}`,
+  );
+  // The list changed between pages: read it again once.
+  if (after !== null && !restarted && (await isStaleCursorResponse(res))) {
+    return fetchChildSessionRows(sessionId, null, [], true);
+  }
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  const json = (await res.json()) as ChildSessionsResponse;
+  rows.push(...json.data);
+  return json.has_more && json.last_id
+    ? fetchChildSessionRows(sessionId, json.last_id, rows, restarted)
+    : rows;
 }
 
 /**
@@ -122,19 +144,6 @@ export function childSessionsQueryKey(conversationId: string): readonly unknown[
 /** True for any key built by ``childSessionsQueryKey``. */
 function isChildSessionsQueryKey(key: readonly unknown[]): boolean {
   return key.length === 3 && key[0] === "conversation" && key[2] === "child_sessions";
-}
-
-/**
- * Extend the base key for non-default options so prefix invalidation still
- * applies; the rail's descendant lookups read only the default list.
- */
-function childSessionsQueryKeyFor(
-  sessionId: string | null,
-  options: ChildSessionsFetchOptions,
-): readonly unknown[] {
-  if (sessionId === null) return ["conversation", null, "child_sessions"];
-  const base = childSessionsQueryKey(sessionId);
-  return options.limit === undefined && !options.allPages ? base : [...base, options];
 }
 
 /**
@@ -216,7 +225,7 @@ export function executionLogTabKey(idOrMain: string): string {
   return `executionLog:${idOrMain}`;
 }
 
-function parseChildSessionError(value: unknown): ChildSessionError | null {
+export function parseChildSessionError(value: unknown): ChildSessionError | null {
   if (!value || typeof value !== "object") return null;
   const record = value as Record<string, unknown>;
   if (typeof record.code !== "string" || typeof record.message !== "string") return null;
@@ -236,41 +245,14 @@ interface UseChildSessionsResult {
   error: Error | null;
 }
 
-/** Fetch one page and, when requested, follow continuation cursors; reject repeated cursors. */
-async function fetchChildSessionPages(
-  sessionId: string,
-  options: ChildSessionsFetchOptions,
-  after: string | null,
-  seen: Set<string>,
-): Promise<ChildSessionWire[]> {
-  const params = new URLSearchParams();
-  if (options.limit !== undefined) params.set("limit", String(options.limit));
-  if (after !== null) params.set("after", after);
-  const search = params.toString();
-  const res = await authenticatedFetch(
-    `/v1/sessions/${encodeURIComponent(sessionId)}/child_sessions${search ? `?${search}` : ""}`,
-  );
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
-  const json = (await res.json()) as ChildSessionsResponse;
-  if (!options.allPages || !json.has_more) return json.data;
-  // A page that claims more without a cursor would otherwise truncate silently.
-  if (!json.last_id) throw new Error("child_sessions reported more pages without a cursor");
-  if (seen.has(json.last_id)) throw new Error("child_sessions cursor did not advance");
-  seen.add(json.last_id);
-  return [...json.data, ...(await fetchChildSessionPages(sessionId, options, json.last_id, seen))];
-}
-
 /**
- * Fetch child sessions for a parent session.
+ * Fetch every child session of a parent session, following the pages.
  *
  * Exported for unit testing of the HTTP-shape contract; production
  * code should call ``useChildSessions``.
  */
-export async function fetchChildSessions(
-  sessionId: string,
-  options: ChildSessionsFetchOptions = {},
-): Promise<ChildSessionInfo[]> {
-  const rows = await fetchChildSessionPages(sessionId, options, null, new Set());
+export async function fetchChildSessions(sessionId: string): Promise<ChildSessionInfo[]> {
+  const rows = await fetchChildSessionRows(sessionId, null, [], false);
   // Children run on this session's runner: record the link so their
   // session-scoped requests key by this session's host before their own
   // snapshot loads.
@@ -306,21 +288,18 @@ export async function fetchChildSessions(
  *     tab is backgrounded). The execution-logs panel passes a value
  *     here so the dropdown updates when new sub-agents spawn;
  *     callers that just need a snapshot (the rail card) can omit it.
- * :param options: Page size and whether to follow continuation cursors
- *     (see ``ChildSessionsFetchOptions``). Callers that must see every
- *     child pass ``{ limit: CHILD_SESSIONS_MAX_LIMIT, allPages: true }``;
- *     the entry is keyed under the same ``childSessionsQueryKey`` prefix,
- *     so one invalidation refreshes it together with the default list.
  */
 export function useChildSessions(
   conversationId: string | null,
   pollMs?: number | null,
-  options: ChildSessionsFetchOptions = {},
 ): UseChildSessionsResult {
   const sessionId = isTempConvId(conversationId) ? null : conversationId;
   const { data, isLoading, isFetching, error } = useQuery({
-    queryKey: childSessionsQueryKeyFor(sessionId, options),
-    queryFn: () => fetchChildSessions(sessionId as string, options),
+    queryKey:
+      sessionId === null
+        ? ["conversation", null, "child_sessions"]
+        : childSessionsQueryKey(sessionId),
+    queryFn: () => fetchChildSessions(sessionId as string),
     enabled: sessionId !== null,
     staleTime: 60_000,
     retry: false,
