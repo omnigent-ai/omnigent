@@ -1087,22 +1087,16 @@ export function VirtualBubbleList({
     virtualizer.scrollOffset = handoffOffset;
   }
 
-  const updateScrollAdjustment = useCallback(() => {
-    const { isAtBottom, escapedFromLock } = ctxRef.current.state;
-    // Bottom-following belongs to the scroll lock, including when row shrink grows the spacer.
-    virtualizer.shouldAdjustScrollPositionOnItemSizeChange =
-      prependCommitRef.current ||
-      needsViewportHandoffRef.current ||
-      (isAtBottom && !escapedFromLock)
-        ? () => false
-        : undefined;
-  }, [virtualizer]);
-  updateScrollAdjustment();
+  if (prependCommitRef.current || handoffOffset !== null) {
+    virtualizer.shouldAdjustScrollPositionOnItemSizeChange = () => false;
+  }
   useLayoutEffect(() => {
     if (handoffOffset === null || !scrollEl) return;
     needsViewportHandoffRef.current = false;
     // A pending index scroll belongs to the outgoing conversation.
     virtualizer.cancelScroll?.();
+    if (!prependCommitRef.current)
+      virtualizer.shouldAdjustScrollPositionOnItemSizeChange = undefined;
     if (handoffHasTarget) {
       const c = ctxRef.current;
       c.stopScroll();
@@ -1116,16 +1110,7 @@ export function VirtualBubbleList({
       scrollEl.scrollTop = handoffOffset;
       void c.scrollToBottom("instant");
     }
-    updateScrollAdjustment();
-  }, [
-    conversationId,
-    handoffOffset,
-    handoffHasTarget,
-    messageId,
-    scrollEl,
-    virtualizer,
-    updateScrollAdjustment,
-  ]);
+  }, [conversationId, handoffOffset, handoffHasTarget, messageId, scrollEl, virtualizer]);
 
   // A row mounted mid-scroll is only measured by its ResizeObserver, after the layout
   // has recorded its shift. Measuring it right after the commit corrects the scroll first.
@@ -1311,7 +1296,7 @@ export function VirtualBubbleList({
       }
     }
     prependCommitRef.current = false;
-    updateScrollAdjustment();
+    virtualizer.shouldAdjustScrollPositionOnItemSizeChange = undefined;
     const firstKey = bubbles.length > 0 ? bubbleKey(bubbles[0]!) : undefined;
     const prevFirstKey = prevFirstKeyRef.current;
     const prevSnapshot = rowSnapshotRef.current;
@@ -1353,7 +1338,7 @@ export function VirtualBubbleList({
     // write as a reader scroll.
     c.state.scrollTop = scrollEl.scrollTop + delta;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bubbles, scrollEl, virtualizer, updateScrollAdjustment]);
+  }, [bubbles, scrollEl, virtualizer]);
 
   // Publish geometry (scroll handle, active turn, range nonce) up to the rail
   // and spacer. rangeNonce bumps on any mounted-range change so a windowed-out
