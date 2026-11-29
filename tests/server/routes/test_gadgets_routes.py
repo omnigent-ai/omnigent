@@ -999,22 +999,39 @@ async def test_a_template_grantee_creates_their_own_gadget_without_opening_it(
 ) -> None:
     gadget = await _published(client)
     base = f"/v1/gadgets/{gadget['id']}"
+    # A gadget-mode gadget takes no template grants, and a template-mode one only those.
+    wrong = await client.put(
+        f"{base}/permissions", json={"user_id": BOB, "level": 0}, headers=_as(ALICE)
+    )
+    assert wrong.status_code == 400, wrong.text
+    switched = await client.put(
+        f"{base}/share-mode", json={"mode": "template"}, headers=_as(ALICE)
+    )
+    assert switched.status_code == 200 and switched.json()["share_mode"] == "template"
+    viewer = await client.put(
+        f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
+    )
+    assert viewer.status_code == 400, viewer.text
     granted = await client.put(
         f"{base}/permissions", json={"user_id": BOB, "level": 0}, headers=_as(ALICE)
     )
-    assert granted.status_code == 200, granted.text and granted.json()["level"] == 0
+    assert granted.status_code == 200, granted.text
+    back = await client.put(f"{base}/share-mode", json={"mode": "gadget"}, headers=_as(ALICE))
+    assert back.status_code == 409, back.text
 
+    template_id = switched.json()["template_id"]
     assert (await client.get(base, headers=_as(BOB))).status_code == 404
     assert (await client.get("/v1/gadgets/shared", headers=_as(BOB))).json()["items"] == []
+    summary = await client.get(f"/v1/gadgets/templates/{template_id}", headers=_as(BOB))
+    assert summary.status_code == 200 and summary.json()["owner_email"] == ALICE
     templates = (await client.get("/v1/gadgets/templates", headers=_as(BOB))).json()["items"]
-    assert [(item["id"], item["owner_email"]) for item in templates] == [(gadget["id"], ALICE)]
+    assert [item["template_id"] for item in templates] == [template_id]
 
-    made = await client.post(f"{base}/from-template", json={}, headers=_as(BOB))
+    use = f"/v1/gadgets/templates/{template_id}/use"
+    made = await client.post(use, json={}, headers=_as(BOB))
     assert made.status_code == 201, made.text
     assert made.json()["owner_id"] == BOB and made.json()["published_revision"]
-    assert (
-        await client.post(f"{base}/from-template", json={}, headers=_as("carol@example.com"))
-    ).status_code == 404
+    assert (await client.post(use, json={}, headers=_as("carol@example.com"))).status_code == 404
 
 
 async def test_template_routes_are_off_where_gadgets_cant_be_shared(
@@ -1033,6 +1050,6 @@ async def test_template_routes_are_off_where_gadgets_cant_be_shared(
         gadget = await _published(client)
         listed = await client.get("/v1/gadgets/templates", headers=_as(ALICE))
         made = await client.post(
-            f"/v1/gadgets/{gadget['id']}/from-template", json={}, headers=_as(ALICE)
+            f"/v1/gadgets/templates/{gadget['template_id']}/use", json={}, headers=_as(ALICE)
         )
         assert listed.status_code == 403 and made.status_code == 403, (listed.text, made.text)

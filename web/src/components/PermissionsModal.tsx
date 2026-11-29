@@ -66,8 +66,9 @@ import { automationSharePath } from "@/lib/automationFromSession";
 import type { ScheduledTask } from "@/lib/scheduledTasksApi";
 import type { SavedWorkflow } from "@/hooks/useSavedWorkflows";
 import type { Session } from "@/lib/types";
-import type { Gadget } from "@/gadgets/api/gadgetApi";
-import { gadgetLink } from "@/gadgets/ui/gadgetNavigation";
+import { type Gadget, setGadgetShareMode } from "@/gadgets/api/gadgetApi";
+import { updateCachedGadget } from "@/gadgets/ui/gadgetQueries";
+import { gadgetLink, gadgetTemplateLink } from "@/gadgets/ui/gadgetNavigation";
 import { cn } from "@/lib/utils";
 
 const PUBLIC_USER = "__public__";
@@ -88,7 +89,7 @@ export type SharedWorkflow = Pick<SavedWorkflow, "id" | "name">;
 
 /** The gadget fields its share dialog shows; with its owner and viewer, it lists the owner. */
 export type SharedGadget = Pick<Gadget, "id" | "name"> &
-  Partial<Pick<Gadget, "owner_id" | "viewer_id">>;
+  Partial<Pick<Gadget, "owner_id" | "viewer_id" | "share_mode" | "template_id">>;
 
 /**
  * The levels a gadget can be shared at, as its share dialog names them. "Can use as template"
@@ -165,10 +166,15 @@ export function PermissionsModal(props: PermissionsModalProps) {
   // server-side gate is the real enforcement point regardless.
   const info = useServerInfo();
   // Can use as template only where the server says it supports it; an older server refuses 0.
-  const gadgetLevels =
-    info !== "loading" && info.gadget_templates === true
-      ? GADGET_LEVELS
-      : GADGET_LEVELS.filter((level) => level.value !== 0);
+  // A gadget is shared as a gadget (view, edit, manage) or as a template (template use only),
+  // where the server supports templates; an older server refuses level 0.
+  const templatesSupported = info !== "loading" && info.gadget_templates === true;
+  const [shareMode, setShareMode] = useState(gadget?.share_mode ?? "gadget");
+  useEffect(() => setShareMode(gadget?.share_mode ?? "gadget"), [gadget?.share_mode]);
+  const templateMode = templatesSupported && shareMode === "template";
+  const gadgetLevels = GADGET_LEVELS.filter((level) =>
+    templateMode ? level.value === 0 : level.value !== 0,
+  );
   const sharingMode = info === "loading" ? "on" : info.sharing_mode;
   const sharingOff = sharingMode === "off";
   const sharingReadOnly = sharingMode === "read_only" || sharingMode === "restricted_read_only";
@@ -205,6 +211,8 @@ export function PermissionsModal(props: PermissionsModalProps) {
 
   const [newUserId, setNewUserId] = useState("");
   const [newLevel, setNewLevel] = useState("1");
+  // The level a new grant starts at follows the mode: template use is the only one there.
+  useEffect(() => setNewLevel(templateMode ? "0" : "1"), [templateMode]);
   const [error, setError] = useState<string | null>(null);
   const [showQr, setShowQr] = useState(false);
   const [checkingPermissions, setCheckingPermissions] = useState(false);
@@ -474,6 +482,52 @@ export function PermissionsModal(props: PermissionsModalProps) {
             </div>
           </DialogDescription>
         </DialogHeader>
+        {gadget && templatesSupported && (
+          <div className="flex items-center justify-between gap-3">
+            <span id="gadget-share-mode-label" className="text-sm font-medium">
+              Share as
+            </span>
+            <Select
+              value={shareMode}
+              onValueChange={(value) => {
+                const next = value === "template" ? "template" : "gadget";
+                setError(null);
+                setGadgetShareMode(gadget.id, next).then(
+                  (saved) => {
+                    setShareMode(saved.share_mode ?? next);
+                    // The gadget's toolbar and lists read its mode from the cache.
+                    updateCachedGadget(queryClient, saved);
+                  },
+                  (err: unknown) =>
+                    setError(
+                      err instanceof Error &&
+                        /shared with anyone|Remove everyone/i.test(err.message)
+                        ? "Remove everyone it’s shared with before changing how it’s shared."
+                        : err instanceof Error
+                          ? err.message
+                          : "Couldn’t change how it’s shared.",
+                    ),
+                );
+              }}
+              componentId="diagnostics.permissions.gadget_share_mode"
+              valueHasNoPii
+            >
+              <SelectTrigger className="w-40" aria-labelledby="gadget-share-mode-label">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent position="popper" align="end">
+                <SelectItem value="gadget">Gadget</SelectItem>
+                <SelectItem value="template">Template</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+        )}
+        {gadget && templateMode && (
+          <p className="text-sm text-muted-foreground">
+            People you share it with get its page and defaults to make a gadget of their own. They
+            never see this gadget, its data or its drafts.
+          </p>
+        )}
         {managingAutomation && (
           <AutomationCallout
             title="Sharing is managed by an automation"
@@ -768,7 +822,20 @@ export function PermissionsModal(props: PermissionsModalProps) {
         {/* Keep the default stacking below sm: one row of Copy link + QR +
             Done overflows a phone-width dialog and widens the whole grid. */}
         <DialogFooter className="sm:justify-between">
-          {gadget && <GadgetCopyLinkButton gadgetId={gadget.id} onError={setError} />}
+          {gadget &&
+            (templateMode && gadget.template_id ? (
+              <GadgetCopyLinkButton
+                link={(rebase) => gadgetTemplateLink(gadget.template_id ?? "", rebase)}
+                label="Copy template link"
+                onError={setError}
+              />
+            ) : (
+              <GadgetCopyLinkButton
+                link={(rebase) => gadgetLink(gadget.id, rebase)}
+                label="Copy link"
+                onError={setError}
+              />
+            ))}
           {sessionId !== null && (
             <div className="flex items-center gap-2">
               <CopyLinkButton
@@ -1014,10 +1081,12 @@ function getDeepLink(
 
 /** Copies the link that opens a gadget; only the people it is shared with can open it. */
 function GadgetCopyLinkButton({
-  gadgetId,
+  link,
+  label,
   onError,
 }: {
-  gadgetId: string;
+  link: (rebasePath: (path: string) => string) => string;
+  label: string;
   onError: (message: string | null) => void;
 }) {
   const [copied, setCopied] = useState(false);
@@ -1034,14 +1103,14 @@ function GadgetCopyLinkButton({
       componentId="diagnostics.permissions.copy_gadget_link"
       onClick={() => {
         onError(null);
-        copyText(gadgetLink(gadgetId, rebasePath)).then(
+        copyText(link(rebasePath)).then(
           () => setCopied(true),
           () => onError("Couldn’t copy the link."),
         );
       }}
     >
       {copied ? <CheckIcon className="size-3.5" /> : <LinkIcon className="size-3.5" />}
-      {copied ? "Copied" : "Copy link"}
+      {copied ? "Copied" : label}
     </Button>
   );
 }

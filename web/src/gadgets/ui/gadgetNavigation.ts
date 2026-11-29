@@ -67,6 +67,16 @@ export function gadgetErrorMessage(error: unknown): string {
  * The absolute URL that opens a gadget, like a session's share link: through the host's link
  * transform in the embed, else this page's origin and base path.
  */
+/** A template's link, which opens "Use this template" for the people it is shared with. */
+export function gadgetTemplateLink(
+  templateId: string,
+  rebasePath: (path: string) => string,
+): string {
+  const path = rebasePath(`/gadget/template/${encodeURIComponent(templateId)}`);
+  const transform = getOmnigentTransformShareLink();
+  return transform ? transform(path) : `${window.location.origin}${withBasePath(path)}`;
+}
+
 export function gadgetLink(gadgetId: string, rebasePath: (path: string) => string): string {
   const path = rebasePath(gadgetBoardPath(gadgetId));
   const transform = getOmnigentTransformShareLink();

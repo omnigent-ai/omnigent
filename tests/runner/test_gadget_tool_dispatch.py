@@ -571,7 +571,7 @@ async def test_viewer_scopes_round_trip_and_an_older_server_that_drops_them_is_r
     starter = {
         **args,
         "collections": {**_CARDS, "lessons": {"type": "object"}},
-        "starter_collections": ["lessons"],
+        "collection_defaults": {"lessons": [{"id": "l1", "value": {}}]},
     }
     jsonschema.validate(
         {"gadget_id": gadget_id, **starter},
@@ -581,7 +581,7 @@ async def test_viewer_scopes_round_trip_and_an_older_server_that_drops_them_is_r
     fetched = await _call(
         server, "sys_gadget_revision_get", gadget_id=gadget_id, revision_id=made["id"]
     )
-    assert fetched["starter_collections"] == ["lessons"]
+    assert fetched["collection_defaults"] == {"lessons": [{"id": "l1", "value": {}}]}
     jsonschema.validate(
         {"gadget_id": gadget_id, **args},
         SysGadgetRevisionCreateTool().get_schema()["function"]["parameters"],

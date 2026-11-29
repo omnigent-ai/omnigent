@@ -1,25 +1,40 @@
-"""Share as template: a grantee makes their own gadget from the published code and starter
-data, without ever opening the template."""
+"""Share modes and link-based templates: a template grant reaches the gadget's code/ only."""
 
 from __future__ import annotations
+
+import json
+from pathlib import Path
 
 import pytest
 
 from omnigent.gadgets.access import TEMPLATE_ONLY
-from omnigent.gadgets.documents import ImmutableDocumentStore
-from omnigent.stores.gadget_store import InvalidInput, NotFound
+from omnigent.gadgets.service import GadgetService
+from omnigent.stores.gadget_store import CapacityExceeded, Conflict, InvalidInput, NotFound
 from tests.gadgets.conftest import READ, Fixture, person
 
 COLLECTIONS = {
-    "lessons": {"type": "object", "properties": {"title": {"type": "string"}}},
-    "notes": {"type": "object"},
+    "courses": {"type": "object", "properties": {"title": {"type": "string"}}},
+    "lessons": {
+        "type": "object",
+        "properties": {"course": {"type": "string"}, "title": {"type": "string"}},
+    },
     "progress": {"type": "object"},
+}
+REFERENCE = {
+    "name": "lesson_course",
+    "kind": "reference",
+    "collection": "lessons",
+    "field": "course",
+    "target": "courses",
+}
+DEFAULTS = {
+    "courses": [{"id": "c1", "value": {"title": "Basics"}}],
+    "lessons": [{"id": "l1", "value": {"course": "c1", "title": "Welcome"}}],
 }
 
 
-def publish_template(service, starters: list | None = None, html: str = "<main>v1</main>"):
-    app = service.create("Synthetic course")
-    revision = service.create_revision(
+def revision(service: GadgetService, app: dict, defaults=None, html="<main>v1</main>") -> dict:  # type: ignore[no-untyped-def]
+    return service.create_revision(
         app["id"],
         {
             "html": html,
@@ -27,192 +42,223 @@ def publish_template(service, starters: list | None = None, html: str = "<main>v
             "capabilities": ["data.read", "data.write"],
             "collections": COLLECTIONS,
             "collection_scopes": {"progress": "viewer"},
-            "starter_collections": ["lessons"] if starters is None else starters,
+            "constraints": [REFERENCE],
+            "collection_defaults": DEFAULTS if defaults is None else defaults,
         },
     )
-    return service.publish(app["id"], {"revision_id": revision["id"], "if_version": None})
 
 
-def call(service, app: dict, method: str, collection: str, **params):
-    return service.rpc(
-        app["id"],
-        app["published_revision"],
-        "data.v1." + method,
-        {"collection": collection, **params},
-    )
-
-
-def ids(service, app: dict, collection: str) -> list[str]:
-    return [item["id"] for item in call(service, app, "list", collection, limit=100)["items"]]
-
-
-@pytest.fixture
-def course(gadgets: Fixture) -> dict:
+def publish_template(gadgets: Fixture) -> dict:
     owner = gadgets.service(1)
-    app = publish_template(owner)
-    call(owner, app, "create", "lessons", id="l1", value={"title": "One"}, operation_id="l1")
-    call(owner, app, "create", "notes", id="n1", value={}, operation_id="n1")
-    call(owner, app, "create", "progress", id="p1", value={}, operation_id="p1")
+    app = owner.create("Synthetic course")
+    created = revision(owner, app)
+    app = owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
+    owner.set_share_mode(app["id"], {"mode": "template"})
+    # Live records the template's users must never get.
+    for collection, record_id, value in (
+        ("courses", "live", {}),
+        ("lessons", "live-lesson", {"course": "live"}),
+    ):
+        owner.rpc(
+            app["id"],
+            app["published_revision"],
+            "data.v1.create",
+            {"collection": collection, "id": record_id, "value": value, "operation_id": record_id},
+        )
     gadgets.access.share(app, 2, TEMPLATE_ONLY)
-    return app
+    return owner.get(app["id"])
 
 
-def test_a_template_grantee_never_opens_the_template(gadgets: Fixture, course: dict) -> None:
+def ids(service: GadgetService, app: dict, collection: str) -> list[str]:
+    page = service.rpc(
+        app["id"], app["published_revision"], "data.v1.list", {"collection": collection}
+    )
+    return [item["id"] for item in page["items"]]
+
+
+def watch_reads(gadgets: Fixture, gadget_id: str) -> list[str]:
+    """Every path read for one gadget from here on; ``<metadata>`` for its metadata."""
+    paths: list[str] = []
+    store = gadgets.store
+    real_files, real_get = store.gadget_files, store.get
+
+    def gadget_files(app_id: str):  # type: ignore[no-untyped-def]
+        files = real_files(app_id)
+        if app_id == gadget_id:
+            inner_read, inner_page = files.read_json, files.list_page
+
+            def read_json(path: str) -> dict:
+                paths.append(path)
+                return inner_read(path)
+
+            def list_page(path: str, **kwargs):  # type: ignore[no-untyped-def]
+                paths.append(path)
+                return inner_page(path, **kwargs)
+
+            files.read_json = read_json  # type: ignore[method-assign]
+            files.list_page = list_page  # type: ignore[method-assign]
+        return files
+
+    def get(app_id: str):  # type: ignore[no-untyped-def]
+        if app_id == gadget_id:
+            paths.append("<metadata>")
+        return real_get(app_id)
+
+    store.gadget_files = gadget_files  # type: ignore[method-assign]
+    store.get = get  # type: ignore[method-assign]
+    return paths
+
+
+def test_a_template_grantee_reaches_code_only(gadgets: Fixture) -> None:
+    app = publish_template(gadgets)
     user = gadgets.service(2)
     for read in (
-        lambda: user.get(course["id"]),
-        lambda: user.content(course["id"]),
-        lambda: user.describe(course["id"]),
-        lambda: user.get_revision(course["id"]),
-        lambda: user.list_comments(course["id"]),
-        lambda: call(user, course, "list", "lessons"),
-        lambda: user.copy(course["id"], {}),
+        lambda: user.get(app["id"]),
+        lambda: user.content(app["id"]),
+        lambda: user.get_revision(app["id"]),
+        lambda: user.list_comments(app["id"]),
+        lambda: ids(user, app, "courses"),
+        lambda: user.copy(app["id"], {}),
     ):
         with pytest.raises(NotFound):
             read()
-    # Nor is it listed as shared with them: only as a template.
-    assert user.shared()["items"] == []
-    assert [item["id"] for item in user.templates()["items"]] == [course["id"]]
-    assert user.templates()["items"][0]["owner_email"] == person(1)
+
+    paths = watch_reads(gadgets, app["id"])
+    summary = user.template(app["template_id"])
+    made = user.use_template(app["template_id"], {})
+
+    assert summary["name"] == "Synthetic course" and summary["owner_id"] == person(1)
+    assert summary["revision"]["default_records"] == {"courses": 1, "lessons": 1}
+    assert paths and all(path.startswith("code/") for path in paths), paths
+    assert made["owner_id"] == person(2)
 
 
-def test_creating_from_a_template_copies_the_code_and_starter_data_only(
-    gadgets: Fixture, course: dict
-) -> None:
+def test_creating_from_a_template_copies_defaults_never_live_records(gadgets: Fixture) -> None:
+    app = publish_template(gadgets)
     user = gadgets.service(2)
 
-    made = user.create_from_template(course["id"], {})
+    made = user.use_template(app["template_id"], {"name": "My course"})
 
-    assert made["owner_id"] == person(2) and made["name"] == "Synthetic course"
-    assert made["permissions"]["publish"] is True
-    assert user.get_revision(made["id"])["html"] == "<main>v1</main>"
+    assert made["name"] == "My course" and made["permissions"]["publish"] is True
+    assert ids(user, made, "courses") == ["c1"]
     assert ids(user, made, "lessons") == ["l1"]
-    assert ids(user, made, "notes") == []
     assert ids(user, made, "progress") == []
-    # Its source is kept for later, on the new gadget's own files.
-    # Read through the document store: the record's directory also holds bookkeeping files,
-    # and which one a directory listing returns first depends on the file system.
-    files = gadgets.store.gadget_files(made["id"])
-    assert files is not None
-    source = ImmutableDocumentStore(files, "code/state").get("template", "source")
-    assert source is not None and source.value == {
-        "gadget_id": course["id"],
-        "revision_id": gadgets.service(1).get(course["id"])["published_revision"],
+    source = next(
+        path
+        for path in (gadgets.root / "gadgets" / made["id"]).rglob("*.json")
+        if "/template/source/" in str(path)
+    )
+    assert json.loads(source.read_text())["value"] == {
+        "template_id": app["template_id"],
+        "revision_id": app["published_revision"],
     }
 
 
-def test_the_creator_customizes_right_away_and_the_template_doesnt_follow(
-    gadgets: Fixture, course: dict
-) -> None:
+def test_revoking_or_deleting_the_template_leaves_gadgets_made_from_it(gadgets: Fixture) -> None:
+    app = publish_template(gadgets)
     owner, user = gadgets.service(1), gadgets.service(2)
-    made = user.create_from_template(course["id"], {"name": "My course"})
-    assert made["name"] == "My course"
-    revision = user.create_revision(
-        made["id"],
-        {
-            "html": "<main>mine</main>",
-            "sdk_version": 1,
-            "capabilities": ["data.read"],
-            "collections": COLLECTIONS,
-            "collection_scopes": {"progress": "viewer"},
-        },
-    )
-    user.publish(made["id"], {"revision_id": revision["id"], "if_version": made["version"]})
+    made = user.use_template(app["template_id"], {})
 
-    # Revoking and deleting the template leaves the gadget made from it.
-    gadgets.access.forget(course["id"])
-    owner.delete(course["id"])
-    assert user.get_revision(user.get(made["id"])["id"])["html"] == "<main>mine</main>"
+    gadgets.access.forget(app["id"])
+    with pytest.raises(NotFound):
+        user.template(app["template_id"])
+    owner.delete(app["id"])
+
     assert ids(user, user.get(made["id"]), "lessons") == ["l1"]
 
 
-def test_a_template_uses_its_current_published_code(gadgets: Fixture, course: dict) -> None:
-    owner, user = gadgets.service(1), gadgets.service(2)
-    revision = owner.create_revision(
-        course["id"],
-        {
-            "html": "<main>v2</main>",
-            "sdk_version": 1,
-            "capabilities": ["data.read", "data.write"],
-            "collections": COLLECTIONS,
-            "collection_scopes": {"progress": "viewer"},
-        },
-    )
-    owner.publish(course["id"], {"revision_id": revision["id"], "if_version": course["version"]})
-    # A draft after it is not what templates use.
-    owner.create_revision(
-        course["id"],
-        {"html": "<main>draft</main>", "sdk_version": 1, "capabilities": [], "collections": {}},
-    )
-
-    made = user.create_from_template(course["id"], {})
-
-    assert user.get_revision(made["id"])["html"] == "<main>v2</main>"
-    # That revision marks no starter data, so the new gadget starts empty.
-    assert ids(user, made, "lessons") == []
-
-
-def test_only_grantees_and_readers_make_gadgets_from_a_published_template(
-    gadgets: Fixture, course: dict
-) -> None:
-    with pytest.raises(NotFound):
-        gadgets.service(3).create_from_template(course["id"], {})
-    gadgets.access.share(course, 3, READ)
-    # A reader can, too; they see it in Shared, not in Templates.
-    assert gadgets.service(3).create_from_template(course["id"], {})["owner_id"] == person(3)
-    assert gadgets.service(3).templates()["items"] == []
-
-    draft = gadgets.service(1).create("Unpublished")
-    gadgets.access.share(draft, 2, TEMPLATE_ONLY)
-    with pytest.raises(NotFound):
-        gadgets.service(2).create_from_template(draft["id"], {})
-    assert [item["id"] for item in gadgets.service(2).templates()["items"]] == [course["id"]]
-
-
-def test_starter_collections_must_be_declared_and_shared(gadgets: Fixture) -> None:
+def test_share_modes_switch_only_while_unshared(gadgets: Fixture) -> None:
     owner = gadgets.service(1)
+    app = owner.create("Synthetic board")
+    assert app["share_mode"] == "gadget"
+    gadgets.access.share(app, 2, READ)
+    with pytest.raises(Conflict) as refused:
+        owner.set_share_mode(app["id"], {"mode": "template"})
+    assert refused.value.reason == "grants_exist"
+    gadgets.access.forget(app["id"])
+    assert owner.set_share_mode(app["id"], {"mode": "template"})["share_mode"] == "template"
     with pytest.raises(InvalidInput):
-        publish_template(owner, starters=["missing"])
-    with pytest.raises(InvalidInput, match="per viewer"):
-        publish_template(owner, starters=["progress"])
+        owner.set_share_mode(app["id"], {"mode": "public"})
 
 
-def test_starter_data_keeps_its_references_whole(gadgets: Fixture) -> None:
+def test_a_gadget_mode_gadget_is_no_template(gadgets: Fixture) -> None:
     owner = gadgets.service(1)
-    rule = {
-        "name": "lesson_course",
-        "kind": "reference",
-        "collection": "lessons",
-        "field": "course",
-        "target": "courses",
-    }
-
-    def course_revision(app, starters):
-        return owner.create_revision(
-            app["id"],
-            {
-                "html": "<main>Course</main>",
-                "sdk_version": 1,
-                "capabilities": ["data.read", "data.write"],
-                "collections": {
-                    "courses": {"type": "object"},
-                    "lessons": {"type": "object", "properties": {"course": {"type": "string"}}},
-                },
-                "constraints": [rule],
-                "starter_collections": starters,
-            },
-        )
-
-    app = owner.create("Synthetic course")
-    with pytest.raises(InvalidInput, match="make courses a starter collection too"):
-        course_revision(app, ["lessons"])
-    created = course_revision(app, ["lessons", "courses"])
+    app = owner.create("Synthetic board")
+    created = revision(owner, app)
     app = owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
-    call(owner, app, "create", "courses", id="c1", value={}, operation_id="c1")
-    call(owner, app, "create", "lessons", id="l1", value={"course": "c1"}, operation_id="l1")
     gadgets.access.share(app, 2, TEMPLATE_ONLY)
+    with pytest.raises(NotFound):
+        gadgets.service(2).template(app["template_id"])
 
-    made = gadgets.service(2).create_from_template(app["id"], {})
 
-    assert ids(gadgets.service(2), made, "lessons") == ["l1"]
-    assert ids(gadgets.service(2), made, "courses") == ["c1"]
+def test_drafts_stay_out_of_code_until_published(gadgets: Fixture) -> None:
+    owner = gadgets.service(1)
+    app = owner.create("Synthetic board")
+    created = revision(owner, app)
+    root: Path = gadgets.root / "gadgets" / app["id"] / "files"
+    assert (root / "drafts" / f"{created['id']}.json").exists()
+    assert not (root / "code" / "revisions" / f"{created['id']}.json").exists()
+
+    owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
+
+    assert (root / "code" / "revisions" / f"{created['id']}.json").exists()
+    draft = revision(owner, app, html="<main>v2</main>")
+    assert not (root / "code" / "revisions" / f"{draft['id']}.json").exists()
+
+
+def test_the_name_lives_in_the_settings_from_create(gadgets: Fixture) -> None:
+    owner = gadgets.service(1)
+    app = owner.create("First name")
+    created = revision(owner, app)
+    app = owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
+    owner.set_share_mode(app["id"], {"mode": "template"})
+    assert owner.template(app["template_id"])["name"] == "First name"
+    owner.rename(app["id"], {"name": "Second name"})
+    assert owner.template(app["template_id"])["name"] == "Second name"
+
+
+def test_opened_template_links_feed_shared_templates_where_shares_cant_be_listed(
+    gadgets: Fixture,
+) -> None:
+    from tests.gadgets.test_gadget_opened import UnlistedAccess
+
+    access = UnlistedAccess(gadgets.store)
+    access.grants = gadgets.access.grants
+    gadgets.access = access
+    app = publish_template(gadgets)
+    user = gadgets.service(2)
+    assert user.templates()["items"] == []
+
+    user.template(app["template_id"])
+
+    listed = user.templates()["items"]
+    assert [item["template_id"] for item in listed] == [app["template_id"]]
+    assert listed[0]["shared_via"] == "opened"
+    gadgets.access.forget(app["id"])
+    assert user.templates()["items"] == []
+
+
+@pytest.mark.parametrize(
+    ("defaults", "match"),
+    [
+        ({"missing": []}, "not declared"),
+        ({"progress": [{"id": "p", "value": {}}]}, "per viewer"),
+        ({"courses": [{"id": "c1", "value": {"title": 7}}]}, "schema"),
+        ({"courses": [{"id": "c1", "value": {}}, {"id": "c1", "value": {}}]}, "twice"),
+        ({"lessons": [{"id": "l1", "value": {"course": "nowhere"}}]}, "among the defaults"),
+    ],
+)
+def test_defaults_must_fit_the_revision(gadgets: Fixture, defaults: dict, match: str) -> None:
+    owner = gadgets.service(1)
+    app = owner.create("Synthetic course")
+    with pytest.raises(InvalidInput, match=match):
+        revision(owner, app, defaults=defaults)
+
+
+def test_defaults_are_bounded(gadgets: Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.gadgets import service as service_module
+
+    monkeypatch.setattr(service_module, "MAX_DEFAULT_RECORDS", 1)
+    owner = gadgets.service(1)
+    with pytest.raises(CapacityExceeded):
+        revision(owner, owner.create("Synthetic course"))

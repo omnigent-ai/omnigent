@@ -20,6 +20,7 @@ from omnigent.debug_logging import add_audit_attrs
 from omnigent.entities import GadgetPermission
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.gadgets.access import GadgetAccess
+from omnigent.gadgets.service import gadget_share_mode
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.scheduled_task_permissions import (
@@ -28,6 +29,7 @@ from omnigent.server.routes.scheduled_task_permissions import (
 )
 from omnigent.server.session_sharing import (
     GADGET_GRANT_LEVELS,
+    GADGET_GRANT_LEVELS_BY_MODE,
     is_reserved_grantee,
     require_sharing_mode_allows_grant,
 )
@@ -207,6 +209,15 @@ def register_gadget_permissions_routes(
             raise OmnigentError(
                 "Gadgets are shared at Can use as template (0), Can view (1), Can edit (2) "
                 "or Can manage (3)",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        mode = await asyncio.to_thread(gadget_share_mode, gadget_store, gadget)
+        if body.level not in GADGET_GRANT_LEVELS_BY_MODE[mode]:
+            raise OmnigentError(
+                "This gadget is shared as a template, so every grant is Can use as template (0)"
+                if mode == "template"
+                else "This gadget is shared as a gadget: Can view (1), Can edit (2) or Can "
+                "manage (3). Share it as a template to grant Can use as template.",
                 code=ErrorCode.INVALID_INPUT,
             )
         # A gadget has no working directory, so a restricted mode only limits the level.
