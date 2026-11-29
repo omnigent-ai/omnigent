@@ -35,13 +35,19 @@ import { useChatStore } from "@/store/chatStore";
 
 /** True while this session’s agent loop is live, including visible grid panes. */
 export function useSessionActive(conversationId: string | undefined): boolean {
-  const focusedId = useChatStore((s) => s.conversationId);
-  const sessionStatus = useChatStore((s) => s.sessionStatus);
+  // Other sessions switching or streaming must not refresh this session's observers.
+  const focusedActive = useChatStore((s) =>
+    s.conversationId === conversationId
+      ? s.sessionStatus === "running" || s.sessionStatus === "waiting"
+      : undefined,
+  );
   const gridEnabled = isFeatureEnabled(useServerInfo(), "grid_sessions_display_ui");
   const scoped = useConversationEntryState(gridEnabled ? (conversationId ?? null) : null);
-  const status =
-    conversationId === focusedId ? sessionStatus : gridEnabled ? scoped.sessionStatus : null;
-  return !!conversationId && (status === "running" || status === "waiting");
+  return (
+    !!conversationId &&
+    (focusedActive ??
+      (gridEnabled && (scoped.sessionStatus === "running" || scoped.sessionStatus === "waiting")))
+  );
 }
 
 /**

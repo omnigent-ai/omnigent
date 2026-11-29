@@ -3,6 +3,7 @@ import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-libr
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useEffect } from "react";
 import type { ReactNode } from "react";
+import { create } from "zustand";
 
 vi.mock(import("@/lib/workspaceApi"), async (original) => ({
   ...(await original()),
@@ -2805,6 +2806,65 @@ it.each([false, true])("gates background workspace activity on grid flag %s", (e
   expect(view.result.current).toBe(enabled);
   act(() => entry.setState({ sessionStatus: "idle" }));
   expect(view.result.current).toBe(false);
+  view.unmount();
+  conversationRegistry.clear();
+});
+
+it.each([false, true])("scopes activity renders to its session with grid flag %s", (enabled) => {
+  interface ActivityState {
+    conversationId: string | null;
+    sessionStatus: StubStatus | null;
+  }
+  const store = create<ActivityState>(() => ({
+    conversationId: "other-session",
+    sessionStatus: "idle",
+  }));
+  chatStoreMock.mockImplementation((selector: unknown) =>
+    store(selector as (state: ActivityState) => unknown),
+  );
+  const entry = conversationRegistry.acquire("row-session");
+  const renders = vi.fn();
+  const view = renderHook(
+    ({ id }: { id: string | undefined }) => {
+      const active = useSessionActive(id);
+      renders();
+      return active;
+    },
+    {
+      initialProps: { id: "row-session" as string | undefined },
+      wrapper: ({ children }) => (
+        <CapabilitiesProvider
+          info={{ ...FALLBACK_SERVER_INFO, features: { grid_sessions_display_ui: enabled } }}
+        >
+          {children}
+        </CapabilitiesProvider>
+      ),
+    },
+  );
+  expect(view.result.current).toBe(false);
+  renders.mockClear();
+  act(() => store.setState({ conversationId: "another-session", sessionStatus: "running" }));
+  act(() => store.setState({ sessionStatus: "waiting" }));
+  expect(renders).not.toHaveBeenCalled();
+  expect(view.result.current).toBe(false);
+
+  act(() => store.setState({ conversationId: "row-session", sessionStatus: "running" }));
+  expect(view.result.current).toBe(true);
+  renders.mockClear();
+  act(() => store.setState({ sessionStatus: "waiting" }));
+  expect(view.result.current).toBe(true);
+  expect(renders).not.toHaveBeenCalled();
+  act(() => store.setState({ sessionStatus: null }));
+  expect(view.result.current).toBe(false);
+  act(() => entry.setState({ sessionStatus: "running" }));
+  expect(view.result.current).toBe(false);
+  act(() => store.setState({ conversationId: "another-session" }));
+  expect(view.result.current).toBe(enabled);
+  view.rerender({ id: undefined });
+  expect(view.result.current).toBe(false);
+  renders.mockClear();
+  act(() => store.setState({ conversationId: "other-session", sessionStatus: "running" }));
+  expect(renders).not.toHaveBeenCalled();
   view.unmount();
   conversationRegistry.clear();
 });
