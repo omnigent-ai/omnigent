@@ -614,6 +614,7 @@ function AppShellImpl() {
     extensionId: string;
     gridId: string;
   }>();
+  const headerConversationId = useWarmSwitchConversationId(conversationId);
   const location = useLocation();
   const navigateTo = useNavigate();
   const rebasePath = useRebasePath();
@@ -920,6 +921,28 @@ function AppShellImpl() {
   const localFileUrlRef = useRef<URLSearchParams | null>(null);
   rightPanelOpenRef.current = rightPanelOpen;
   const [rightPanelVisibilityAnimating, setRightPanelVisibilityAnimating] = useState(false);
+  // The rail frame follows the transcript while the router is still catching up.
+  const [restoredRail, setRestoredRail] = useState<{
+    conversationId: string | undefined;
+    canvasMode: boolean;
+  } | null>(null);
+  if (
+    restoredRail === null ||
+    restoredRail.conversationId !== headerConversationId ||
+    restoredRail.canvasMode !== canvasMode
+  ) {
+    const params =
+      headerConversationId === conversationId
+        ? searchParams
+        : new URLSearchParams(window.location.search);
+    setRestoredRail({ conversationId: headerConversationId, canvasMode });
+    // ?file= / ?comment= deep links reveal the rail even if the session left it closed.
+    // No session → no rail (false, so rail-gated effects stay quiet off session routes).
+    setRightPanelOpen(
+      headerConversationId ? restoredRailOpen(headerConversationId, canvasMode, params) : false,
+    );
+    setRightPanelVisibilityAnimating(false);
+  }
   const rightPanelMotionTimerRef = useRef<number | null>(null);
   const cancelRightPanelVisibilityMotion = useCallback(() => {
     if (rightPanelMotionTimerRef.current !== null) {
@@ -1018,7 +1041,6 @@ function AppShellImpl() {
     [conversationsData],
   );
   useSeedReadState(allConversations);
-  const headerConversationId = useWarmSwitchConversationId(conversationId);
   const header = useHeaderConversation(
     headerConversationId,
     allConversations,
@@ -1302,6 +1324,19 @@ function AppShellImpl() {
   useEffect(() => {
     if (rootSessionResolved) stickyRootRef.current = rootSessionId;
   }, [rootSessionId, rootSessionResolved]);
+  const warmRailSessionId =
+    headerConversationId !== conversationId ? header.serverConversationId : undefined;
+  const warmRailRoot = useRootSessionId(
+    warmRailSessionId ?? null,
+    warmRailSessionId ? header.activeSession?.parentSessionId : undefined,
+  );
+  const railWidthSessionId = warmRailSessionId
+    ? (warmRailRoot ??
+      (rootSessionId &&
+      cachedTreeContains(queryClient, rootSessionId, warmRailSessionId, MAX_TREE_DEPTH)
+        ? rootSessionId
+        : (header.activeSession?.parentSessionId ?? warmRailSessionId)))
+    : rootSessionId;
   const {
     panelWidth: inlinePanelWidth,
     widthInWiderWindow: inlinePanelWidthInWiderWindow,
@@ -1309,10 +1344,10 @@ function AppShellImpl() {
     handleProps: inlinePanelHandleProps,
     isDragging: inlinePanelResizing,
   } = useResizableInlinePanel(
-    rootSessionId,
+    railWidthSessionId,
     inlinePanelMinWidth,
     (sidebarOpen ? sidebarWidth : 0) + (canvasMode ? canvasReservedWidth : 0),
-    rootSessionResolved,
+    rootSessionResolved && !warmRailSessionId,
     canvasMode ? CANVAS_CONVERSATION_MIN_WIDTH : undefined,
   );
   // How many children are actively working — surfaced in the tab badge so
@@ -1560,12 +1595,8 @@ function AppShellImpl() {
     setSideChatsPanelOpen(false);
     setFilesPanelShowHidden(true);
     setFileNavigation(undefined);
-    setRightPanelVisibilityAnimating(false);
     if (!conversationId) {
-      // No session → no rail; false (not the open default) so rail-gated
-      // effects stay quiet on non-session routes.
       setRestoredWorkspace({ conversationId, canvasMode, exitedMaximized: false });
-      setRightPanelOpen(false);
       setRightRailTab(null);
       setOpenPanels([]);
       setSelectedFilePath(null);
@@ -1659,10 +1690,6 @@ function AppShellImpl() {
           ? [...restoredPanels, nextTab]
           : restoredPanels,
       );
-
-      // ?file= / ?comment= deep links reveal the rail even if this session left
-      // it closed, so the linked target isn't rendered into a collapsed panel.
-      setRightPanelOpen(restoredRailOpen(conversationId, canvasMode, searchParams));
     }
   }
   if (previousRootSessionId !== rootSessionId) setPreviousRootSessionId(rootSessionId);
@@ -2096,8 +2123,8 @@ function AppShellImpl() {
       return;
     }
     const next = !rightPanelOpen;
-    if (conversationId) {
-      writeSessionWorkspaceState(conversationId, { open: next });
+    if (headerConversationId) {
+      writeSessionWorkspaceState(headerConversationId, { open: next });
       // Remember the choice app-wide as well, so a collapsed rail stays
       // collapsed in the next chat the user opens (and on reload) until they
       // reopen it. Sessions with their own saved open-state still win over
@@ -2106,20 +2133,23 @@ function AppShellImpl() {
       // must not rewrite the remembered state.
       writeDefaultWorkspacePanelOpen(next);
     }
-    if (next) {
-      // Reopening lands back on the remembered file, so keep its URL shareable.
-      // URL-only diff/comment state intentionally stays cleared.
-      restoreSelectedFileUrl();
-    } else {
-      // Collapsing the rail hides the workspace, so strip the deep-
-      // link params that point into it; otherwise the URL advertises
-      // a workspace view a reload would re-open.
-      clearFileViewerUrl();
+    if (headerConversationId === conversationId) {
+      if (next) {
+        // Reopening lands back on the remembered file, so keep its URL shareable.
+        // URL-only diff/comment state intentionally stays cleared.
+        restoreSelectedFileUrl();
+      } else {
+        // Collapsing the rail hides the workspace, so strip the deep-
+        // link params that point into it; otherwise the URL advertises
+        // a workspace view a reload would re-open.
+        clearFileViewerUrl();
+      }
     }
     setRightPanelOpenAnimated(next);
   }, [
     rightPanelOpen,
     conversationId,
+    headerConversationId,
     clearFileViewerUrl,
     restoreSelectedFileUrl,
     setRightPanelOpenAnimated,
@@ -2134,7 +2164,7 @@ function AppShellImpl() {
     (visibleSelectedTab ?? tabList)?.focus({ preventScroll: true });
   }, []);
   const revealRightPanel = useCallback(() => {
-    if (!conversationId) return;
+    if (!headerConversationId) return;
     if (tabsModeRef.current && isMobileViewport()) {
       setTabsDrawerOpen(true);
       return;
@@ -2143,11 +2173,11 @@ function AppShellImpl() {
     setExecutionLogsKey(null);
     setFilesPanelOpen(false);
     if (rightPanelOpen) return;
-    writeSessionWorkspaceState(conversationId, { open: true });
+    writeSessionWorkspaceState(headerConversationId, { open: true });
     writeDefaultWorkspacePanelOpen(true);
     setRightPanelOpenAnimated(true);
   }, [
-    conversationId,
+    headerConversationId,
     rightPanelOpen,
     setPanelInitialKey,
     setRightPanelOpenAnimated,
