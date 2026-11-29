@@ -83,8 +83,8 @@ function stubRowRects() {
     this: HTMLElement,
   ) {
     if (this.hasAttribute("data-bubble-key")) return { height: rowHeight } as DOMRect;
-    if (this.querySelector("[data-bubble-key]"))
-      return { top: -this.parentElement!.scrollTop } as DOMRect;
+    if (this.parentElement?.hasAttribute("data-test-scroller"))
+      return { top: -this.parentElement.scrollTop } as DOMRect;
     return originalRect.call(this);
   });
 }
@@ -258,6 +258,47 @@ it("waits for rows before restoring an initially empty conversation", async () =
   const keys = mounts();
   expect(keys.length).toBeGreaterThan(0);
   expect(keys.every((key) => Number(key.split("-").at(-1)) > 85)).toBe(true);
+  expect(scrollEl.scrollHeight - viewport - scrollEl.scrollTop).toBeLessThanOrEqual(2);
+
+  act(() => {
+    scrollEl.scrollTop = 50 * (280 + gap);
+    fireEvent.scroll(scrollEl);
+  });
+  await act(async () => {});
+  act(() => fireEvent.scroll(scrollEl));
+  const anchor = topVisibleRow(scrollEl);
+  act(() => useChatStore.setState({ conversationId: "hydrating-away" }));
+  view.rerender(transcript(scrollEl, "hydrating-away", bubbles("hydrating-away")));
+  act(() => useChatStore.setState({ conversationId: "hydrating" }));
+  view.rerender(transcript(scrollEl, "hydrating", []));
+  await act(async () => {});
+  act(() => vi.advanceTimersByTime(100));
+  act(() => fireEvent.scroll(scrollEl));
+  view.rerender(transcript(scrollEl, "hydrating", bubbles("hydrating")));
+  await act(async () => {});
+  act(() => vi.advanceTimersByTime(50));
+  await act(async () => {});
+  expect(topVisibleRow(scrollEl)).toEqual(anchor);
+});
+
+it("keeps bottom lock while a deep-link target is not loaded", async () => {
+  stubRowRects();
+  const scrollEl = makeScroller();
+  useChatStore.setState({ conversationId: "missing-link-a" });
+  const view = render(transcript(scrollEl, "missing-link-a", bubbles("missing-link-a")), {
+    container: scrollEl,
+  });
+  lock.state.isAtBottom = false;
+  lock.state.escapedFromLock = true;
+  act(() => useChatStore.setState({ conversationId: "missing-link-b" }));
+  const mounts = recordMounts(scrollEl);
+  view.rerender(transcript(scrollEl, "missing-link-b", bubbles("missing-link-b"), "not-loaded"));
+  await act(async () => {});
+  const keys = mounts();
+  expect(keys.length).toBeGreaterThan(0);
+  expect(keys.every((key) => Number(key.split("-").at(-1)) > 85)).toBe(true);
+  expect(lock.state.isAtBottom).toBe(true);
+  expect(lock.state.escapedFromLock).toBe(false);
   expect(scrollEl.scrollHeight - viewport - scrollEl.scrollTop).toBeLessThanOrEqual(2);
 });
 

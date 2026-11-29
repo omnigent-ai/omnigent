@@ -2283,7 +2283,6 @@ export function LatestTurnSpacer({
     undefined,
   );
   const initialCommittedUserIdsRef = useRef<Set<string> | null>(null);
-  const initialAssistantTargetRef = useRef<string | null>(null);
   // Bounded rAF retries for capturing the anchor when committed blocks exist but
   // their rows haven't mounted yet (windowed transcript, published a frame
   // before the virtualizer fills its window). A resize we could observe isn't
@@ -2306,7 +2305,6 @@ export function LatestTurnSpacer({
     prevConversationIdRef.current = displayedConversationId;
     initialAnchorRef.current = undefined;
     initialCommittedUserIdsRef.current = null; // recomputed below from new blocks
-    initialAssistantTargetRef.current = null;
     captureAttemptsRef.current = 0;
     lastAnchorNodeRef.current = null;
     forceMeasureRef.current = true;
@@ -2338,7 +2336,9 @@ export function LatestTurnSpacer({
         (bubble) =>
           bubble.kind === "assistant" && bubble.items.some((item) => item.kind === "text"),
       );
-      if (assistant?.kind === "assistant") initialAssistantTargetRef.current = assistant.stableId;
+      if (assistant?.kind === "assistant") {
+        initialAnchorRef.current = { kind: "assistant", id: assistant.stableId };
+      }
     }
   }
 
@@ -2347,14 +2347,6 @@ export function LatestTurnSpacer({
     const spacerEl = spacerRef.current;
     if (!scrollEl || !spacerEl) return;
     if (initialAnchorRef.current === undefined) {
-      // Wait for the latest assistant row before selecting its visible text.
-      if (initialAssistantTargetRef.current !== null) {
-        const target = scrollEl.querySelector(
-          `[data-role="assistant"][data-response-stable-id="${CSS.escape(initialAssistantTargetRef.current)}"]`,
-        );
-        if (!target) return;
-        initialAssistantTargetRef.current = null;
-      }
       // Match DOM bubbles against committed blocks so an optimistic pending
       // send visible during this first layout can never become the anchor.
       // Defer capture until a bubble is actually mounted — on a windowed

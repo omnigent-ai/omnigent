@@ -1051,6 +1051,7 @@ export function VirtualBubbleList({
   });
 
   let handoffOffset: number | null = null;
+  let handoffHasTarget = false;
   if (
     needsViewportHandoffRef.current &&
     scrollEl &&
@@ -1070,6 +1071,7 @@ export function VirtualBubbleList({
     const target = targetIndex < 0 ? undefined : virtualizer.measurementsCache[targetIndex];
     const maxOffset = Math.max(0, scrollMargin + total - scrollEl.clientHeight);
     if (target) {
+      handoffHasTarget = true;
       handoffOffset = Math.max(
         0,
         Math.min(maxOffset, target.start + (target.size - scrollEl.clientHeight) / 2),
@@ -1095,14 +1097,20 @@ export function VirtualBubbleList({
     virtualizer.cancelScroll?.();
     if (!prependCommitRef.current)
       virtualizer.shouldAdjustScrollPositionOnItemSizeChange = undefined;
-    if (messageId) {
+    if (handoffHasTarget) {
       const c = ctxRef.current;
       c.stopScroll();
       c.state.isAtBottom = false;
       c.state.escapedFromLock = true;
       scrollEl.scrollTop = handoffOffset;
+    } else if (messageId) {
+      const c = ctxRef.current;
+      c.state.isAtBottom = true;
+      c.state.escapedFromLock = false;
+      scrollEl.scrollTop = handoffOffset;
+      void c.scrollToBottom("instant");
     }
-  }, [conversationId, handoffOffset, messageId, scrollEl, virtualizer]);
+  }, [conversationId, handoffOffset, handoffHasTarget, messageId, scrollEl, virtualizer]);
 
   // A row mounted mid-scroll is only measured by its ResizeObserver, after the layout
   // has recorded its shift. Measuring it right after the commit corrects the scroll first.
