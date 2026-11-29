@@ -29,7 +29,7 @@ _GIT_TIMEOUT_S: float = 120.0
 WORKTREE_CREATE_BUDGET_S: float = 3600.0
 
 # Share of a create budget (at most _GIT_TIMEOUT_S) held back for rolling back a
-# failed pinned checkout, so even the failure reply arrives within the budget.
+# failed checkout, so even the failure reply arrives within the budget.
 _ROLLBACK_RESERVE_FRACTION: float = 0.25
 
 # ``(deadline, budget_s)`` of the create running in this context. Every git
@@ -539,7 +539,7 @@ def create_worktree(
     :param timeout_s: Seconds the whole create may take. Fetch,
         ``worktree add`` and ``checkout`` share what remains of it;
         metadata commands keep their own short bound within it. When a failed
-        pinned checkout may need rolling back, those commands stop early
+        checkout may need rolling back, those commands stop early
         so the rollback also finishes within ``timeout_s``. ``None`` uses
         :data:`WORKTREE_CREATE_BUDGET_S`.
     :returns: The worktree root, branch, and relocated selected directory.
@@ -619,9 +619,9 @@ def _create_worktree(
         raise WorktreeError(
             f"a branch named {branch_name!r} already exists; choose a different branch name"
         )
-    # A pinned checkout (see below) is rolled back if it fails, inside the same budget.
+    # A failed checkout below is rolled back inside the same budget.
     work_deadline = deadline
-    if relative_directory:
+    if not existing_branch or relative_directory:
         work_deadline -= min(_GIT_TIMEOUT_S, budget_s * _ROLLBACK_RESERVE_FRACTION)
         _CREATE_DEADLINE.set((work_deadline, budget_s))
     if base_branch is not None:
@@ -657,10 +657,9 @@ def _create_worktree(
         # (argv-only, no shell). No ``-b`` — the branch already exists.
         add_args = ["worktree", "add", str(worktree_path), "--end-of-options", branch_name]
     else:
-        add_args = ["worktree", "add", "-b", branch_name, str(worktree_path)]
-        if validated_commit is not None:
-            # Let Git set up tracking from the requested ref before checking out the pinned commit.
-            add_args.insert(2, "--no-checkout")
+        # Git keeps a new branch when its own checkout fails, so check out once the
+        # branch belongs to a registered worktree that the rollback below can remove.
+        add_args = ["worktree", "add", "--no-checkout", "-b", branch_name, str(worktree_path)]
         if base_branch is not None:
             add_args += ["--end-of-options", base_branch]
     # Resolve HEAD in the selected checkout; placement still uses the main repository.
@@ -669,7 +668,7 @@ def _create_worktree(
     )
     if result.returncode != 0:
         raise _git_error("git worktree add failed", result)
-    if validated_commit is not None:
+    if not existing_branch or validated_commit is not None:
         try:
             if existing_branch:
                 checked_out = _run_git(["rev-parse", "--verify", "HEAD"], cwd=str(worktree_path))
@@ -681,13 +680,20 @@ def _create_worktree(
                     )
             else:
                 # This request owns the new branch and its not-yet-populated checkout.
+                # Like ``git worktree add``, leave submodules unpopulated.
+                checkout_args = ["checkout", "--force", "--no-recurse-submodules"]
+                if validated_commit is not None:
+                    # Tracking came from the requested ref; check out the pinned commit.
+                    checkout_args += ["-B", branch_name, validated_commit]
                 checkout = _run_git_within_budget(
-                    ["checkout", "--force", "-B", branch_name, validated_commit],
+                    checkout_args,
                     cwd=str(worktree_path),
                     deadline=work_deadline,
                     budget_s=budget_s,
                 )
                 if checkout.returncode != 0:
+                    if validated_commit is None:
+                        raise _git_error("git worktree add failed", checkout)
                     raise _git_error("could not check out validated worktree revision", checkout)
         except WorktreeError:
             # The rollback may use the reserve kept back from the work above.
