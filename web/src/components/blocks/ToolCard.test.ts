@@ -185,8 +185,12 @@ describe("Tool collapsible presence", () => {
       // The first open must play the fade-in: Radix suppresses the enter
       // animation with an inline animation-name when a body mounts already open.
       expect(body.style.animationName).not.toBe("none");
-      // Model the browser starting the enter animation, so the close below
-      // retains the body for the exit like a real animation would.
+      // Model the browser's frames between open and close: Radix lifts its
+      // mount-open suppression on the first animation frame, and the enter
+      // animation starts.
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
+      });
       fireEvent(
         body,
         Object.assign(new Event("animationstart", { bubbles: true }), { animationName: "enter" }),
