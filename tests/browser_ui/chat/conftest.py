@@ -30,14 +30,23 @@ _SCROLL_WRITERS = r"""() => {
         overflowAnchor: getComputedStyle(scroller).overflowAnchor,
         spacerHeight: scroller.firstElementChild?.lastElementChild?.style.height,
     });
+    const lastSamples = new WeakMap();
+    const describe = (target) => ({
+        tag: target.tagName,
+        class: String(target.className).slice(0, 120),
+        bubble: target.closest('[data-bubble-key]')?.dataset.bubbleKey,
+        style: target.getAttribute('style'),
+    });
     const sample = (method, scroller, extra = {}) => {
-        window.__scrollWrites.push({
+        const entry = {
             time: performance.now(), method,
             scrollTop: scroller.scrollTop,
             scrollHeight: scroller.scrollHeight,
             clientHeight: scroller.clientHeight,
             ...details(scroller), ...extra,
-        });
+        };
+        window.__scrollWrites.push(entry);
+        lastSamples.set(scroller, entry);
     };
     const record = (scroller, method, args, write) => {
         const entry = {
@@ -114,6 +123,63 @@ _SCROLL_WRITERS = r"""() => {
             });
         }
     };
+    const inspectLayout = (target, method, read) => {
+        const scroller = target.closest(selector);
+        if (!scroller || window.__stopScrollRecording) return read();
+        const previous = lastSamples.get(scroller);
+        const value = read();
+        sample(method, scroller, {
+            target: describe(target),
+            measuredHeight: typeof value === 'number' ? value : value.height,
+            previousTop: previous?.scrollTop,
+            previousScrollHeight: previous?.scrollHeight,
+            previousSpacerHeight: previous?.spacerHeight,
+            stack: new Error().stack.split('\n').slice(0, 13).join('\n'),
+        });
+        return value;
+    };
+    const originalRect = Element.prototype.getBoundingClientRect;
+    Element.prototype.getBoundingClientRect = function(...args) {
+        return inspectLayout(this, 'getBoundingClientRect', () => originalRect.apply(this, args));
+    };
+    const offsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight');
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+        ...offsetHeight,
+        get() {
+            return inspectLayout(this, 'offsetHeight', () => offsetHeight.get.call(this));
+        },
+    });
+    new MutationObserver((records) => {
+        if (window.__stopScrollRecording) return;
+        const scroller = document.querySelector(selector);
+        if (!scroller) return;
+        const changes = records.filter(({target}) => scroller.contains(target));
+        if (!changes.length) return;
+        sample('mutations', scroller, {
+            changes: changes.map((mutation) => {
+                const {target, type, attributeName, oldValue, addedNodes, removedNodes} = mutation;
+                const element = target instanceof Element ? target : target.parentElement;
+                return {
+                    type, attributeName, oldValue,
+                    target: describe(element),
+                    targetHeight: originalRect.call(element).height,
+                    added: addedNodes.length, removed: removedNodes.length,
+                };
+            }),
+        });
+    }).observe(document, {
+        subtree: true, childList: true, characterData: true,
+        attributes: true, attributeOldValue: true,
+        attributeFilter: ['class', 'style', 'data-code-highlighted'],
+    });
+    new PerformanceObserver((list) => {
+        if (window.__stopScrollRecording) return;
+        for (const entry of list.getEntries()) {
+            window.__scrollWrites.push({
+                method: 'longtask', time: entry.startTime, duration: entry.duration,
+            });
+        }
+    }).observe({type: 'longtask', buffered: true});
     const frame = () => {
         if (window.__stopScrollRecording) return;
         const scroller = document.querySelector(selector);
