@@ -7,6 +7,7 @@ import base64
 import contextlib
 import json
 import logging
+import os
 import shutil
 import threading
 from pathlib import Path
@@ -1828,6 +1829,65 @@ async def test_run_turn_marks_its_timeout_reap_as_an_expected_close(
 
     assert kill_flags == [True]
     assert isinstance(events[0], ExecutorError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "reaped"), [("busy", False), ("idle", True)])
+async def test_run_turn_keeps_a_working_claude_on_prompt_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    status: str,
+    reaped: bool,
+) -> None:
+    """A follow-up whose input box went unseen must not end the turn Claude is still working."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    (bridge_dir / claude_bridge._STATE_FILE).write_text(
+        json.dumps({"claude_session_id": "claude-session"}), encoding="utf-8"
+    )
+    sessions = tmp_path / "claude-config" / "sessions"
+    sessions.mkdir(parents=True)
+    claude_pid = os.getppid()
+    (sessions / f"{claude_pid}.json").write_text(
+        json.dumps(
+            {
+                "pid": claude_pid,
+                "sessionId": "claude-session",
+                "kind": "interactive",
+                "status": status,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
+    killed: list[Path] = []
+
+    def fail_inject(bridge_dir_arg: Path, *, content: str, timeout_s: float = 30.0) -> None:
+        del bridge_dir_arg, content, timeout_s
+        raise ClaudePromptTimeout("terminal did not become ready")
+
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", fail_inject)
+    monkeypatch.setattr(
+        claude_native_executor,
+        "kill_session",
+        lambda bridge_dir_arg, *, timeout_s, expected_close=False: killed.append(bridge_dir_arg),
+    )
+
+    executor = ClaudeNativeExecutor(bridge_dir)
+    events = [
+        event
+        async for event in executor.run_turn(
+            messages=[{"role": "user", "content": "also summarize it"}],
+            tools=[],
+            system_prompt="",
+        )
+    ]
+
+    assert killed == ([bridge_dir] if reaped else [])
+    assert len(events) == 1
+    assert isinstance(events[0], ExecutorError)
+    assert events[0].message == "terminal did not become ready"
+    assert events[0].undelivered is True
 
 
 @pytest.mark.asyncio

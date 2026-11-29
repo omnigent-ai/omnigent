@@ -36,6 +36,7 @@ from omnigent.harnesses.claude_native.bridge import (
     is_auth_slash_command,
     kill_session,
     read_active_session_id,
+    read_claude_session_id,
     read_claude_status_model,
     read_launch_model,
     read_model_env,
@@ -43,6 +44,7 @@ from omnigent.harnesses.claude_native.bridge import (
     read_transcript_path,
     terminal_dialog_pending,
 )
+from omnigent.harnesses.claude_native.status_file import session_working
 from omnigent.host.identity_env import in_managed_sandbox
 from omnigent.inner.executor import (
     EnqueuedContent,
@@ -498,12 +500,19 @@ class ClaudeNativeExecutor(Executor):
                 "claude-native: prompt delivery to harness timed out",
                 extra={"session_id": self._request_session_id},
             )
-            # The pane is still alive here: this turn's error reports the close,
-            # so the runner must not also report the pane's exit as a failure.
-            cleanup_error = self._reap_failed_turn(expected_close=True)
             message = describe_exception(exc)
-            if cleanup_error is not None:
-                message = f"{message} Cleanup also failed: {cleanup_error}"
+            if await asyncio.to_thread(_claude_working_turn, self._bridge_dir):
+                # Only the input box went unseen; reaping would end the turn Claude is working.
+                _logger.warning(
+                    "claude-native: Claude is still working its turn; leaving its pane running",
+                    extra={"session_id": self._request_session_id},
+                )
+            else:
+                # The pane is still alive here: this turn's error reports the close,
+                # so the runner must not also report the pane's exit as a failure.
+                cleanup_error = self._reap_failed_turn(expected_close=True)
+                if cleanup_error is not None:
+                    message = f"{message} Cleanup also failed: {cleanup_error}"
             yield ExecutorError(message=message, undelivered=True)
             return
         except ClaudeSignInPending as exc:
@@ -739,6 +748,18 @@ def _session_is_active(bridge_dir: Path, request_session_id: str | None) -> bool
         return True
     active_session_id = read_active_session_id(bridge_dir)
     return active_session_id is None or active_session_id == request_session_id
+
+
+def _claude_working_turn(bridge_dir: Path) -> bool:
+    """
+    Whether Claude Code's session registry reports this pane's Claude mid-turn.
+
+    :param bridge_dir: Native bridge directory, which records Claude's session id.
+    :returns: ``True`` while Claude is busy or waits on a prompt in its turn;
+        ``False`` when it is idle or its status cannot be read.
+    """
+    claude_session_id = read_claude_session_id(bridge_dir)
+    return claude_session_id is not None and session_working(claude_session_id)
 
 
 def _transcript_disk_full(bridge_dir: Path) -> bool:

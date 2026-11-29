@@ -27,6 +27,7 @@ from omnigent.harnesses.claude_native.status_file import (
     resolve_status_file,
     session_has_live_process,
     session_pids,
+    session_working,
     sessions_dir,
 )
 
@@ -782,6 +783,32 @@ def test_session_has_live_process_counts_interactive_holders(tmp_path: Path) -> 
     assert session_has_live_process("SID-1", config_dir=tmp_path) is True
     assert session_has_live_process("sid-2", config_dir=tmp_path) is False
     assert session_has_live_process("sid-3", config_dir=tmp_path) is False
+
+
+@pytest.mark.parametrize(
+    ("name", "record", "working"),
+    [
+        pytest.param("{pid}", {"status": "busy"}, True, id="busy"),
+        pytest.param("{pid}", {"status": "waiting"}, True, id="waiting"),
+        pytest.param("{pid}", {"status": "idle"}, False, id="idle"),
+        pytest.param("{pid}", {"status": "shell"}, False, id="background-shell-after-turn"),
+        pytest.param("{pid}", {}, False, id="no-status"),
+        pytest.param("{pid}", {"status": "busy", "kind": "bg"}, False, id="background-job"),
+        pytest.param("{pid}", {"status": "busy", "sessionId": "sid-2"}, False, id="other-session"),
+        pytest.param("999999999", {"status": "busy"}, False, id="dead-process"),
+    ],
+)
+def test_session_working_reads_the_live_interactive_status(
+    tmp_path: Path, name: str, record: dict[str, object], working: bool
+) -> None:
+    """Only a live interactive Claude for the session that reports itself busy is mid-turn."""
+    _write_registry_record(
+        tmp_path / "sessions",
+        name.format(pid=os.getppid()),
+        {"sessionId": "SID-1", "kind": "interactive", **record},
+    )
+
+    assert session_working("sid-1", config_dir=tmp_path) is working
 
 
 def test_session_pids_names_the_live_processes_holding_a_session(tmp_path: Path) -> None:
