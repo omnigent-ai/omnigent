@@ -301,6 +301,9 @@ function FilesPlaceView({
           registerLeaveGuard={registerLeaveGuard}
           permissionLevel={files.permissionLevel}
           commentId={place.comment}
+          onOpenComment={(comment) =>
+            onNavigate({ kind: "files", path: place.path, comment }, { replace: false })
+          }
           onOpenFile={(path) => openPickedFile(path)}
           // The Files tab closes its file back to the tree; another file tab goes to the Files tab.
           onClose={() =>
