@@ -194,7 +194,7 @@ describe("readStackSource for GitHub's stacks", () => {
     expect(read?.answer.stack?.entries.nodes.map(({ position }) => position)).toEqual([1, 2]);
   });
 
-  it("reads a member the host blanked as outside the repository as a gap", async () => {
+  it("keeps a member the host blanked as outside the repository, marked so", async () => {
     const outside = { position: 1, pullRequest: null, outside_repository: true };
     rpc.answer = {
       ...WIRE,
@@ -216,7 +216,14 @@ describe("readStackSource for GitHub's stacks", () => {
       "https://github.com/acme/app/pull/102",
     );
 
-    expect(read?.answer.stack?.entries.nodes[0]).toEqual({ position: 1, pullRequest: null });
+    expect(read?.answer.stack?.entries.nodes[0]).toEqual({
+      position: 1,
+      pullRequest: null,
+      outsideRepository: true,
+    });
+    // It never stands for a member's status.
+    const { members } = nativeStackMembers(read!, SELF);
+    expect(members.map((one) => one.number)).toEqual([102]);
   });
 
   it("can't say for a host without stacks, which answers with no viewer", async () => {

@@ -163,6 +163,20 @@ describe("usePullRequestStackRead with the list's stack", () => {
     ]);
   });
 
+  it("keeps a member's listed status when one in another repository has its number", () => {
+    vi.mocked(readPullRequestStack).mockImplementation(() => held<NativeStackReadAnswer>().promise);
+    const stack = nativeStack([101, 101, 102]);
+    const elsewhere = "https://github.com/other/app/pull/101";
+    stack.stack!.entries.nodes[0]!.pullRequest!.url = elsewhere;
+    const { result } = renderRead(PR, listedAs(stack));
+    const arrival = result.current.arrival;
+    expect(arrival?.statuses.nodes.map((status) => status.kind)).toEqual([
+      "external",
+      "member",
+      "member",
+    ]);
+  });
+
   it("hands over to GitHub's answer when it agrees, with the same rows", async () => {
     const answer = held<NativeStackReadAnswer>();
     vi.mocked(readPullRequestStack).mockImplementation(() => answer.promise);

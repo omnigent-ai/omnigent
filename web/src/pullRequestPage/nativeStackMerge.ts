@@ -3,7 +3,7 @@
 
 import { openLink } from "@/lib/openLinkInApp";
 import { type NativeStackAnswer, readNativeStack } from "@/lib/pullRequestStacks/nativeStack";
-import { stackPullRequestRef } from "@/lib/pullRequestStacks/stackModel";
+import { type StackParse, stackPullRequestRef } from "@/lib/pullRequestStacks/stackModel";
 import { mergesOnGitHub, unconfirmedStack } from "@/lib/pullRequestStacks/stackTrust";
 
 import type { PullRequestStackView } from "./usePullRequestStack";
@@ -42,8 +42,14 @@ export function nativeStackMergeHandoff(
 function countUnmergedBelow(stack: PullRequestStackView): number | null {
   // A stack read in part knows its PRs below only when there are none.
   if (stack.partial) return stack.position.level === 1 ? 0 : null;
-  return stack.parse.nodes.slice(0, stack.parse.selfIndex).filter((node) => !node.markers.merged)
-    .length;
+  return countUnmergedNodesBelow(stack.parse);
+}
+
+/** The unmerged PRs below this one; null where one is in another repository, whose state is unknown. */
+function countUnmergedNodesBelow(parse: StackParse): number | null {
+  const below = parse.nodes.slice(0, parse.selfIndex);
+  if (below.some((node) => node.external)) return null;
+  return below.filter((node) => !node.markers.merged).length;
 }
 
 /**
@@ -58,13 +64,7 @@ export function nativeStackAnswerHandoff(
   const self = answer ? stackPullRequestRef(url) : null;
   if (!answer || !self) return null;
   const read = readNativeStack(answer, self);
-  if (read.kind === "stacked") {
-    const position = read.parse.selfIndex + 1;
-    const below = read.entries.filter(
-      (entry) => entry.position < position && entry.member.state !== "MERGED",
-    );
-    return { url, unmergedBelow: below.length };
-  }
+  if (read.kind === "stacked") return { url, unmergedBelow: countUnmergedNodesBelow(read.parse) };
   if (read.kind === "stacked-partial") {
     return { url, unmergedBelow: read.position === 1 ? 0 : null };
   }
