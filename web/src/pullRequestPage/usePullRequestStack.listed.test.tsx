@@ -164,9 +164,7 @@ describe("usePullRequestStackRead with the list's stack", () => {
   });
 
   it("keeps a member's listed status when one in another repository has its number", () => {
-    vi.mocked(fetchNativeStackOnHost).mockImplementation(
-      () => held<NativeStackReadAnswer>().promise,
-    );
+    vi.mocked(readPullRequestStack).mockImplementation(() => held<NativeStackReadAnswer>().promise);
     const stack = nativeStack([101, 101, 102]);
     const elsewhere = "https://github.com/other/app/pull/101";
     stack.stack!.entries.nodes[0]!.pullRequest!.url = elsewhere;
