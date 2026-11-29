@@ -1037,7 +1037,6 @@ export function VirtualBubbleList({
     gap: ROW_GAP_PX,
     overscan: 6,
     scrollMargin,
-    initialRect: { width: scrollEl?.clientWidth ?? 0, height: scrollEl?.clientHeight ?? 0 },
     // Unrounded, unlike the library default: in-flow rows sit at their exact
     // heights, so rounded sizes would drift each row off its virtual offset.
     measureElement: (element, entry, instance) => {
