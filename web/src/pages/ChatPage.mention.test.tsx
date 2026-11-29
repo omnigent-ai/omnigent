@@ -1663,12 +1663,13 @@ describe("Composer pasted chips", () => {
     expect(sentFiles(onSend)![0]).toBe(shot);
   });
 
-  it("attaches a large text paste as a .txt chip", async () => {
+  it("attaches a large text paste as a .txt tile and chip", async () => {
     const onSend = await renderCodeMirrorComposer();
     const log = "line\n".repeat(49) + "line";
     paste({ text: log });
     expect(valueOf()).toBe("@pasted-text.txt ");
     expect(tokens()).toEqual(["@pasted-text.txt"]);
+    expect(screen.getByRole("button", { name: "Remove pasted-text.txt" })).toBeInTheDocument();
 
     fireEvent.submit(composerInput().closest("form")!);
     const [text] = sentFiles(onSend)!;
