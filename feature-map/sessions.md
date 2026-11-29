@@ -430,7 +430,8 @@ the header menu), and each place is a separate entry point.
   published code and starter data. A gadget that asks to
   read the viewer's sessions waits for **Allow** / **Don’t allow** first; a gadget
   that navigated itself stops with **Reload gadget**, after which it asks again.
-  The Gadget page lists the viewer's gadgets and, with sharing, a **Shared with you** section; each
+  The Gadget page lists the viewer's gadgets and, with sharing, a **Shared with you** section
+  (where the server can't list shares, the shared gadgets the viewer has opened); each
   row's **⋯** menu has **Rename**, **Pin to sidebar** / **Unpin from sidebar** and
   **Delete gadget**, as the viewer's access allows. Closing a gadget's tab takes it out
   of that session's side panel for the viewer who closed it only; it stays linked for

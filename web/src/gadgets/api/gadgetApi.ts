@@ -325,16 +325,19 @@ export async function listGadgets(signal?: AbortSignal): Promise<Gadget[]> {
     .sort((a, b) => (a.created_at ?? 0) - (b.created_at ?? 0) || a.id.localeCompare(b.id));
 }
 
-/** Someone else's gadget that reaches the caller through their own grant or a group's. */
+/**
+ * Someone else's gadget that reaches the caller through their own grant or a group's, or,
+ * where the server can't list shares, one the caller opened (`"opened"`).
+ */
 export interface SharedGadget extends Gadget {
-  shared_via: "user" | "group";
+  shared_via: "user" | "group" | "opened";
   owner_email: string | null;
 }
 
 function parseSharedGadget(value: unknown): SharedGadget {
   const app = parseGadget(value);
   const via = isRecord(value) ? value.shared_via : undefined;
-  if (via !== "user" && via !== "group") {
+  if (via !== "user" && via !== "group" && via !== "opened") {
     throw malformed("app");
   }
   const ownerEmail =

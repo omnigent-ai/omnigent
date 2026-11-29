@@ -245,6 +245,9 @@ function Loading({ label }: { label: string }) {
 
 /** Loaded apart from the viewer's own gadgets, so a slow lookup doesn't hold those up. */
 function SharedGadgets({ shared }: { shared: ReturnType<typeof useSharedGadgets> }) {
+  const info = useServerInfo();
+  // A server that can't list shares shows the gadgets the viewer has opened.
+  const listsShared = info === "loading" || info.gadget_shared_listing !== false;
   let content;
   if (shared.isPending) {
     content = <Loading label="Looking for gadgets shared with you…" />;
@@ -259,7 +262,9 @@ function SharedGadgets({ shared }: { shared: ReturnType<typeof useSharedGadgets>
   } else if (shared.data.length === 0) {
     content = (
       <p className="text-ui text-muted-foreground">
-        Nothing yet. Gadgets people share with you or your groups show up here.
+        {listsShared
+          ? "Nothing yet. Gadgets people share with you or your groups show up here."
+          : "Nothing yet. Gadgets shared with you show up here after you open their link."}
       </p>
     );
   } else {

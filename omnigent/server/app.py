@@ -447,6 +447,10 @@ class ServerInfoResponse(BaseModel):
     # (/v1/gadgets/templates, /v1/gadgets/{id}/from-template): needs ``gadget_sharing``.
     # Absent on older servers, which clients treat as unsupported.
     gadget_templates: bool = False
+    # The server can list the gadgets shared with a viewer; without it, "Shared with you"
+    # holds the gadgets the viewer has opened. Absent on older servers (clients treat it as
+    # listing).
+    gadget_shared_listing: bool = True
     # GET/PUT /v1/settings/session-title-instructions; absent on older servers,
     # which clients treat as unsupported.
     session_title_instructions: bool = False
@@ -4273,6 +4277,8 @@ def create_app(
                 "gadget_copy": app.state.gadgets_available(),
                 "gadget_templates": app.state.gadgets_available()
                 and stores_gadget_grants(permission_store),
+                "gadget_shared_listing": getattr(app.state, "gadget_access", None) is None
+                or app.state.gadget_access.lists_shared,
                 "session_title_instructions": user_settings_store is not None,
                 "admin_view": admin_view_supported,
                 "filesystem_attachments": {
@@ -4669,6 +4675,7 @@ def create_app(
         resolved_gadget_access = gadget_access or PermissionStoreGadgetAccess(
             gadget_store, permission_store
         )
+        app.state.gadget_access = resolved_gadget_access
         # Deleting an account deletes its gadgets, which live outside the database.
         if account_store is not None and hasattr(account_store, "attach_gadgets"):
             app.state.deleted_account_gadgets = DeletedAccountGadgets(
