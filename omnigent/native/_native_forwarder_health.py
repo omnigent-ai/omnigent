@@ -139,37 +139,19 @@ def recent_post_failure(within_s: float) -> str | None:
 
 
 def track_subagent_turns(source: SubagentTurnSource) -> None:
-    """
-    Expose a live forwarder's sub-agent turns to :func:`has_running_subagent`.
-
-    :param source: Forwarder state, read on every lookup so a parent-session
-        rotation and later status edges apply without re-registering.
-    :returns: None.
-    """
+    """Expose *source* to :func:`has_running_subagent`, read live on every lookup."""
     _subagent_turn_sources.append(source)
 
 
 def untrack_subagent_turns(source: SubagentTurnSource) -> None:
-    """
-    Stop exposing a forwarder's sub-agent turns once it stops following them.
-
-    :param source: The object passed to :func:`track_subagent_turns`; other
-        sources for the same session are kept.
-    :returns: None.
-    """
+    """Stop exposing *source*; other sources for the same session are kept."""
     _subagent_turn_sources[:] = [
         tracked for tracked in _subagent_turn_sources if tracked is not source
     ]
 
 
 def has_running_subagent(session_id: str) -> bool:
-    """
-    Whether a live forwarder saw a sub-agent turn start under *session_id* and not end.
-
-    :param session_id: Parent Omnigent session id, e.g. ``"conv_abc"``.
-    :returns: ``True`` while any of the session's sub-agent threads last
-        reported ``"running"``.
-    """
+    """Whether any sub-agent thread under parent *session_id* last reported ``"running"``."""
     return any(
         source.parent_session_id == session_id
         and "running" in tuple(source.child_turn_status_by_thread.values())
