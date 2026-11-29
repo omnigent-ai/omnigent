@@ -23,7 +23,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   while the editor loads, and stays if loading fails; a failed load retries on
   window focus, at most once a minute. In this editor a paste of files becomes one
   chip per file at the caret, named after the file it sends as. A plain-text
-  paste of 40 lines or 4,000 characters becomes a `pasted-text.txt` chip. Chips
+  paste of 40 lines or 4,000 characters becomes a `pasted-text.txt` chip. Each
+  chip's file also shows in the tray, and the tile's X deletes the chip; undo
+  brings both back. Chips
   show in the main chat and New Chat; side-chat pastes stay in the tray. A draft
   that leaves the editor (switching sessions, a new-session handoff, a recovered
   send) keeps each chip's file as a tray attachment with its `@name` text
@@ -295,8 +297,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `new-command`: `/new` opens a blank new-session composer in the same project;
   working-directory selection follows the project's defaults, not the old session.
 - `attachments`: attach button, paste, and drop onto the transcript; chips can
-  be removed. With the CodeMirror editor, pasted files and large text are chips
-  at the caret instead (see `codemirror-input`). Supported native coding agents receive binary attachments, including
+  be removed. With the CodeMirror editor, pasted files and large text are also
+  chips at the caret (see `codemirror-input`). Supported native coding agents receive binary attachments, including
   MP4 uploads up to 50 MiB, as local files.
   State: unsupported file type rejected without losing the message.
 - `at-mentions`: a bare `@` in the in-session or new-session composer shows a

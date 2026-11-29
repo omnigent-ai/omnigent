@@ -5666,6 +5666,7 @@ function NewChatLandingContent({
     attachSession,
     attachPastedFiles,
     mentionedAttachments,
+    removePastedAttachment,
     mentionTokens,
     ownedChipTokens,
     resetMentions,
@@ -5690,10 +5691,8 @@ function NewChatLandingContent({
   attachPastedFilesRef.current = attachPastedFiles;
   chipTokensRef.current = ownedChipTokens;
   // Pasted chips send their files with the tray's; a chip's file goes only while its token is in the message.
-  const attachedFiles = [
-    ...files,
-    ...presentMentions(mentionedAttachments, [message]).map((attachment) => attachment.file),
-  ];
+  const liveChips = presentMentions(mentionedAttachments, [message]);
+  const attachedFiles = [...files, ...liveChips.map((attachment) => attachment.file)];
   // The draft a sibling or new session picks up carries live chips as tray files.
   draftRef.current.files = attachedFiles;
   const skillCommandNames = useMemo(() => Object.keys(skillCommands), [skillCommands]);
@@ -7825,8 +7824,16 @@ function NewChatLandingContent({
                         }
                       }}
                     />
-                    {/* Pending attachments — image thumbnails (click to view) + file rows. */}
-                    <ComposerAttachments files={files} onRemove={removeFile} />
+                    {/* Pending attachments — image thumbnails (click to view) + file rows. A
+                        pasted chip shows here too; removing its tile deletes its token. */}
+                    <ComposerAttachments
+                      files={attachedFiles}
+                      onRemove={(index) =>
+                        index < files.length
+                          ? removeFile(index)
+                          : removePastedAttachment(liveChips[index - files.length]!.token)
+                      }
+                    />
                     {/* Rejected-attachment feedback: unsupported type or too large */}
                     {attachmentError !== null && (
                       <ComposerFeedbackRow

@@ -1,6 +1,6 @@
 import { act, renderHook } from "@testing-library/react";
 import { useRef, useState } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type {
   ComposerInputEvent,
   ComposerKeyboardEvent,
@@ -575,5 +575,40 @@ describe("a reset in the same tick as a pasted chip", () => {
       result.current.resetMentions();
     });
     expect(onDemoteChips).toHaveBeenCalledExactlyOnceWith([shot]);
+  });
+});
+
+describe("removing a pasted chip", () => {
+  it("releases a chip whose token is in another of the draft's inputs, leaving its text", () => {
+    const quoteInput = createFakeComposerSurface("");
+    const tailInput = createFakeComposerSurface("");
+    onTestFinished(() => {
+      for (const surface of [quoteInput, tailInput]) {
+        surface.unregister();
+        surface.element.remove();
+      }
+    });
+    const textareaRef: { current: ComposerTextTarget } = { current: quoteInput };
+    const { result } = renderHook(() =>
+      useMentionBrowser({
+        mention: null,
+        setMention: () => {},
+        mentionEntries: [],
+        text: textareaRef.current.value,
+        setText: () => {},
+        textareaRef,
+        segments: [quoteInput.value, tailInput.value],
+      }),
+    );
+    act(() => void result.current.attachPastedFiles([new File(["s"], "shot.png")], quoteInput, []));
+    expect(result.current.mentionTokens).toEqual(["@shot.png"]);
+
+    // The tail is now the active input, as after an engine switch to the textarea's inputs.
+    textareaRef.current = tailInput;
+    act(() => result.current.removePastedAttachment("@shot.png"));
+    expect(result.current.mentionedAttachments).toEqual([]);
+    expect(quoteInput.value).toBe("@shot.png ");
+    // Released, its name stays reserved, so no later chip or pick matches the literal text.
+    expect(result.current.ownedChipTokens()).toEqual(["@shot.png"]);
   });
 });

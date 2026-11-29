@@ -2578,7 +2578,7 @@ describe("NewChatLandingScreen create flow", () => {
       clipboardData: { items, getData: () => "" },
     });
     expect(screen.getByTestId("composer-mention-token").textContent).toBe("@shot.png");
-    expect(screen.queryByAltText("shot.png")).toBeNull();
+    expect(screen.getByAltText("shot.png")).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
     await waitFor(() =>
@@ -2587,6 +2587,28 @@ describe("NewChatLandingScreen create flow", () => {
         expect.objectContaining({ files: [shot] }),
       ),
     );
+  });
+
+  it("removes a pasted chip from the CodeMirror prompt with its tray tile's X", async () => {
+    resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule);
+    onTestFinished(() => resetCodeMirrorComposerLoadForTests());
+    renderLanding([], { features: { chat_composer_codemirror: true } });
+    await waitFor(() =>
+      expect(document.querySelector('[data-composer-engine="codemirror"]')).not.toBeNull(),
+    );
+    await waitForWorkspaceSeed();
+    const shot = new File([new Uint8Array(10)], "shot.png", { type: "image/png" });
+    fireEvent.paste(screen.getByTestId("new-chat-landing-input"), {
+      clipboardData: {
+        items: [{ kind: "file", type: "image/png", getAsFile: () => shot }],
+        getData: () => "",
+      },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove shot.png" }));
+    expect(composerTargetOf(screen.getByTestId("new-chat-landing-input"))!.value.trim()).toBe("");
+    expect(screen.queryByTestId("composer-mention-token")).toBeNull();
+    expect(screen.queryByAltText("shot.png")).toBeNull();
   });
 
   it("keeps one file per pasted chip when creation fails with the launcher still mounted", async () => {

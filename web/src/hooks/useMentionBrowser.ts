@@ -166,6 +166,8 @@ export interface MentionBrowser {
   ) => File[];
   /** The pasted-file chips in the draft, released ones excluded. */
   mentionedAttachments: PastedAttachment[];
+  /** Removes a pasted chip from the draft by deleting its token, so undo brings it back. */
+  removePastedAttachment: (token: string) => void;
   /** Tokens of everything tagged so far, for highlighting and Backspace. */
   mentionTokens: string[];
   /**
@@ -541,6 +543,26 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
     return [];
   };
 
+  const removePastedAttachment = (token: string) => {
+    const target = textareaRef.current;
+    const ranges = findMentionTokens(liveText(target), mentionTokens).filter(
+      (range) => range.token === token,
+    );
+    // Last first, so the earlier ranges' offsets still hold.
+    for (const range of ranges.reverse()) {
+      if (!editDraft(target, range.start, range.end, "", range.start)) return;
+    }
+    if (ranges.length > 0) return;
+    // The token is in another of the draft's inputs: release the chip there, its text left literal.
+    const chip = mentionedAttachments.filter((attachment) => attachment.token === token);
+    releasedRef.current = mergeTags(releasedRef.current, {
+      files: [],
+      sessions: [],
+      attachments: chip,
+    });
+    setMentionedAttachments((prev) => prev.filter((attachment) => attachment.token !== token));
+  };
+
   const attachSession = (session: SessionMention) => {
     if (!mention) return;
     const existing = mentionedSessions.find((it) => it.id === session.id);
@@ -716,6 +738,7 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
     attachSession,
     attachPastedFiles,
     mentionedAttachments,
+    removePastedAttachment,
     mentionTokens,
     tagFiles,
     ownedMentionTokens,

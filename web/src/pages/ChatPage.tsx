@@ -3337,6 +3337,7 @@ function ComposerImpl(
     attachSession,
     attachPastedFiles,
     mentionedAttachments,
+    removePastedAttachment,
     mentionTokens,
     tagFiles,
     ownedMentionTokens,
@@ -3381,12 +3382,8 @@ function ComposerImpl(
   // Pasted chips send their files with the tray's; a chip's file goes only while its token is in the draft.
   // Chips are read from the same live scan as liveMentions, so an overlapping longer token counts once.
   const liveTokens = new Set(liveMentions.map((liveMention) => liveMention.token));
-  const attachedFiles = [
-    ...files,
-    ...mentionedAttachments
-      .filter((attachment) => liveTokens.has(attachment.token))
-      .map((attachment) => attachment.file),
-  ];
+  const liveChips = mentionedAttachments.filter((attachment) => liveTokens.has(attachment.token));
+  const attachedFiles = [...files, ...liveChips.map((attachment) => attachment.file)];
   draftFilesRef.current = attachedFiles;
   const sendContext = { mentions: liveMentions, reviewComments: localReviewComments };
   // Review comments are appended at send, which can make a bare `!` a command.
@@ -4901,7 +4898,15 @@ function ComposerImpl(
           attachments: (
             <>
               {/* Pending attachments — image thumbnails (click to view) + file rows. */}
-              <ComposerAttachments files={files} onRemove={removeFile} />
+              {/* A pasted chip shows here too; removing its tile deletes its token from the text. */}
+              <ComposerAttachments
+                files={attachedFiles}
+                onRemove={(index) =>
+                  index < files.length
+                    ? removeFile(index)
+                    : removePastedAttachment(liveChips[index - files.length]!.token)
+                }
+              />
               {/* Rejected-attachment feedback: unsupported type or too large */}
               {attachmentError !== null && (
                 <ComposerFeedbackRow tone="error">{attachmentError}</ComposerFeedbackRow>

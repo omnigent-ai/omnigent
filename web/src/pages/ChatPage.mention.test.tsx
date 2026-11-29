@@ -1728,6 +1728,29 @@ describe("Composer pasted chips", () => {
     ]);
   });
 
+  it("shows a pasted chip's file in the tray, whose X removes the chip until undo", async () => {
+    const onSend = await renderCodeMirrorComposer();
+    const notes = new File(["n"], "notes.txt", { type: "text/plain" });
+    const shot = new File(["a"], "shot.png", { type: "image/png" });
+    const picker = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(picker, { target: { files: [notes] } });
+    typeAt("Look ");
+    paste({ files: [shot] });
+    expect(screen.getByAltText("shot.png")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove shot.png" }));
+    expect(valueOf()).toBe("Look  ");
+    expect(tokens()).toEqual([]);
+    expect(screen.queryByAltText("shot.png")).toBeNull();
+    expect(screen.getByRole("button", { name: "Remove notes.txt" })).toBeInTheDocument();
+
+    act(() => void undo(editorView()));
+    expect(tokens()).toEqual(["@shot.png"]);
+    expect(screen.getByAltText("shot.png")).toBeInTheDocument();
+    fireEvent.submit(composerInput().closest("form")!);
+    expect(sentFiles(onSend)).toEqual([notes, shot]);
+  });
+
   it("replaces a selected range with the chip", async () => {
     await renderCodeMirrorComposer();
     typeAt("Look at THIS now");
