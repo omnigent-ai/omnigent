@@ -2769,6 +2769,152 @@ async def test_peer_close_racing_a_send_keeps_the_peer_close_reason(
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
 
+@pytest.mark.parametrize("send_fails_first", [True, False])
+async def test_idle_shutdown_close_read_after_a_failed_send_keeps_its_reason(
+    send_fails_first: bool,
+) -> None:
+    """The runner's idle-shutdown close must survive a send that fails on the closing socket."""
+    from uvicorn.protocols.utils import ClientDisconnected
+
+    from omnigent.runner.transports.ws_tunnel.frames import RUNNER_IDLE_SHUTDOWN_CLOSE_REASON
+
+    registry = TunnelRegistry()
+    ended: list[RunnerSession] = []
+
+    async def on_disconnect(_runner_id: str, connection: RunnerSession) -> None:
+        ended.append(connection)
+
+    app = FastAPI()
+    app.include_router(
+        create_runner_tunnel_router(registry, on_runner_disconnect=on_disconnect),
+        prefix="/v1",
+    )
+    frame_in_transport = asyncio.Event()
+    peer_closed = asyncio.Event()
+    send_failed = asyncio.Event()
+
+    async def closing_transport(scope: Scope, receive: Receive, send: Send) -> None:
+        async def receive_frame() -> Message:
+            message = await receive()
+            if message["type"] == "websocket.disconnect":
+                peer_closed.set()
+                if send_fails_first:
+                    # The app reads the close only shortly after the send failed.
+                    await send_failed.wait()
+                    await asyncio.sleep(0.05)
+            return message
+
+        async def send_frame(message: Message) -> None:
+            if message["type"] == "websocket.send":
+                frame_in_transport.set()
+                await peer_closed.wait()
+                send_failed.set()
+                raise ClientDisconnected
+            await send(message)
+
+        await app(scope, receive_frame, send_frame)
+
+    communicator = ApplicationCommunicator(closing_transport, _websocket_scope(_TUNNEL_PATH))
+    try:
+        await communicator.send_input({"type": "websocket.connect"})
+        accepted = await communicator.receive_output(timeout=budget(1.0))
+        assert accepted["type"] == "websocket.accept"
+        await _send_hello(communicator, registry, connection_id="conn-send-fails-first")
+        session = registry.get(_RUNNER_ID)
+        assert session is not None
+        await registry.send_text(session, encode_frame(PingFrame(ts=0)))
+        await asyncio.wait_for(frame_in_transport.wait(), timeout=budget(1.0))
+        await communicator.send_input(
+            {
+                "type": "websocket.disconnect",
+                "code": 1000,
+                "reason": RUNNER_IDLE_SHUTDOWN_CLOSE_REASON,
+            }
+        )
+        await asyncio.wait_for(communicator.future, timeout=budget(2.0))
+    finally:
+        communicator.stop(exceptions=False)
+        await asyncio.gather(communicator.future, return_exceptions=True)
+
+    [connection] = ended
+    assert connection.peer_close_reason == RUNNER_IDLE_SHUTDOWN_CLOSE_REASON
+    evidence = DisconnectEvidence.from_session(connection)
+    assert evidence is not None
+    assert (evidence.close_code, evidence.close_reason_category) == (1000, "idle_shutdown")
+
+
+@pytest.mark.parametrize("cancel_handler", [False, True])
+async def test_unread_peer_close_after_a_failed_send_still_tears_down(
+    cancel_handler: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A close the route never reads, or a cancel while it waits, must still end the tunnel."""
+    from uvicorn.protocols.utils import ClientDisconnected
+
+    from omnigent.server.routes import runner_tunnel
+
+    monkeypatch.setattr(
+        runner_tunnel, "_PEER_CLOSE_READ_GRACE_S", 60.0 if cancel_handler else 0.05
+    )
+    registry = TunnelRegistry()
+    ended: list[RunnerSession] = []
+
+    async def on_disconnect(_runner_id: str, connection: RunnerSession) -> None:
+        ended.append(connection)
+
+    app = FastAPI()
+    app.include_router(
+        create_runner_tunnel_router(registry, on_runner_disconnect=on_disconnect),
+        prefix="/v1",
+    )
+    send_failed = asyncio.Event()
+
+    async def close_never_read(scope: Scope, receive: Receive, send: Send) -> None:
+        async def receive_frame() -> Message:
+            message = await receive()
+            if message["type"] == "websocket.disconnect":
+                await asyncio.Event().wait()
+            return message
+
+        async def send_frame(message: Message) -> None:
+            if message["type"] == "websocket.send":
+                send_failed.set()
+                raise ClientDisconnected
+            await send(message)
+
+        await app(scope, receive_frame, send_frame)
+
+    tasks_before = asyncio.all_tasks()
+    communicator = ApplicationCommunicator(close_never_read, _websocket_scope(_TUNNEL_PATH))
+    try:
+        await communicator.send_input({"type": "websocket.connect"})
+        accepted = await communicator.receive_output(timeout=budget(1.0))
+        assert accepted["type"] == "websocket.accept"
+        await _send_hello(communicator, registry, connection_id="conn-close-never-read")
+        session = registry.get(_RUNNER_ID)
+        assert session is not None
+        await communicator.send_input({"type": "websocket.disconnect", "code": 1000})
+        await registry.send_text(session, encode_frame(PingFrame(ts=0)))
+        await asyncio.wait_for(send_failed.wait(), timeout=budget(1.0))
+        if cancel_handler:
+            await asyncio.sleep(0.1)
+            assert not communicator.future.done()
+            communicator.future.cancel()
+        await asyncio.wait({communicator.future}, timeout=budget(2.0 if cancel_handler else 1.0))
+        assert communicator.future.done()
+    finally:
+        communicator.stop(exceptions=False)
+        await asyncio.gather(communicator.future, return_exceptions=True)
+
+    await asyncio.sleep(0)
+    current = asyncio.current_task()
+    new_tasks = [task for task in asyncio.all_tasks() - tasks_before if task is not current]
+    assert [task for task in new_tasks if not task.done()] == []
+    assert registry.get(_RUNNER_ID) is None
+    [connection] = ended
+    assert connection.ended is not None
+    assert (connection.ended.peer_code, connection.peer_close_reason) == (1006, None)
+
+
 async def test_sender_loop_reraises_send_failure_while_connected() -> None:
     """The same RuntimeError while the socket is still CONNECTED is a
     real error and must propagate to the route's error-logging path."""

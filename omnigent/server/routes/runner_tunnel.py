@@ -68,6 +68,8 @@ RUNNER_ID_MISMATCH_CLOSE_CODE = 4004
 _RUNNER_RECOVERY_SLOW_SEC = 30.0
 # WebSocket close codes a runner sends on purpose: 1000 normal, 1001 going away.
 _CLEAN_CLOSE_CODES = frozenset({1000, 1001})
+# How long the route lets the receive helper read a runner close that a failed send hit first.
+_PEER_CLOSE_READ_GRACE_S = 1.0
 
 # Lifetime of a managed runner's minted owner bearer (POST
 # /v1/runners/{id}/token). Short by design: the runner re-mints on demand
@@ -678,6 +680,18 @@ def create_runner_tunnel_router(
                 # Every helper that had finished, by role: a server-declared
                 # ping timeout may or may not already carry the peer's close.
                 ended_by = ",".join(sorted(t.get_name().split(":", 1)[0] for t in done))
+                send_disconnect = _helper_disconnect(sender_task)
+                if (
+                    session.close_code is None
+                    and send_disconnect is not None
+                    and not receive_task.done()
+                ):
+                    # A send can fail on a runner close the receive helper has not read
+                    # yet; keep the send's code unless that close is read within the grace.
+                    peer_close_code = send_disconnect.code
+                    await asyncio.wait({receive_task}, timeout=_PEER_CLOSE_READ_GRACE_S)
+                    if _helper_disconnect(receive_task) is not None:
+                        done = {receive_task}
                 for task in done:
                     task_name = task.get_name()
                     if task.cancelled():
@@ -769,12 +783,13 @@ def create_runner_tunnel_router(
             if session is not None:
                 # A sender failure can win exception handling while receive has the
                 # actual peer close. Preserve it for lifecycle reconciliation.
-                if receive_task is not None and not receive_task.cancelled():
-                    receive_error = receive_task.exception()
-                    if isinstance(receive_error, WebSocketDisconnect):
-                        peer_close_code = receive_error.code
-                        session.peer_close_reason = receive_error.reason or None
-                        shutdown_state.note_tunnel_close_code(peer_close_code)
+                if (
+                    receive_task is not None
+                    and (receive_error := _helper_disconnect(receive_task)) is not None
+                ):
+                    peer_close_code = receive_error.code
+                    session.peer_close_reason = receive_error.reason or None
+                    shutdown_state.note_tunnel_close_code(peer_close_code)
                 # Snapshot before deregister records its own cleanup close on the session.
                 session.ended = TunnelEnd(
                     at=ended_at,
@@ -790,6 +805,14 @@ def create_runner_tunnel_router(
                         _logger.exception("on_runner_disconnect callback failed for %s", runner_id)
 
     return router
+
+
+def _helper_disconnect(task: asyncio.Task[None]) -> WebSocketDisconnect | None:
+    """Return the disconnect a finished tunnel helper raised, if any."""
+    if not task.done() or task.cancelled():
+        return None
+    error = task.exception()
+    return error if isinstance(error, WebSocketDisconnect) else None
 
 
 async def _run_connect_hook(
