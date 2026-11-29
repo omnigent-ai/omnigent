@@ -834,6 +834,7 @@ export function VirtualBubbleList({
   const listOffsetRef = useRef<{ el: HTMLElement; offset: number; scrollable: boolean } | null>(
     null,
   );
+  const measureListOffsetRef = useRef<((observed: boolean) => void) | null>(null);
   useLayoutEffect(() => {
     const wrapper = wrapperRef.current;
     if (!wrapper || !scrollEl) return;
@@ -851,9 +852,9 @@ export function VirtualBubbleList({
       // change, so their writes add rather than double-count.
       // Native scroll anchoring would also answer the virtualizer's own row
       // corrections, so it is off for this scroller (data-virtualized-transcript).
-      // Only the observer sees the net change per painted frame; a layout
-      // effect can catch the indicator mid unmount-and-remount. At the very
-      // top the indicator is meant to be seen, so nothing moves there.
+      // Outside a restore, only the observer sees the net change per painted
+      // frame; a layout effect can catch the indicator mid unmount-and-remount.
+      // At the very top the indicator is meant to be seen, so nothing moves there.
       // While the transcript is shorter than its viewport the column is
       // bottom-aligned, so the list's offset moves with every growth; only a
       // scrollable transcript's offset reflects content above the list.
@@ -878,8 +879,13 @@ export function VirtualBubbleList({
       }
       setScrollMargin((prev) => (Math.abs(prev - offset) >= 1 ? offset : prev));
     };
+    measureListOffsetRef.current = measure;
     measure(false);
-    if (typeof ResizeObserver === "undefined") return;
+    if (typeof ResizeObserver === "undefined") {
+      return () => {
+        measureListOffsetRef.current = null;
+      };
+    }
     let viewportHeight = scrollEl.clientHeight;
     const observer = new ResizeObserver(() => {
       const nextViewportHeight = scrollEl.clientHeight;
@@ -892,7 +898,10 @@ export function VirtualBubbleList({
     });
     observer.observe(scrollEl); // viewport height changes
     if (wrapper.parentElement) observer.observe(wrapper.parentElement); // content reflow above
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      measureListOffsetRef.current = null;
+    };
   }, [scrollEl, bubbles.length, hasTasks, disableVirtualization]);
 
   // Marks the scroller as virtualized so the stylesheet turns native scroll
@@ -1228,6 +1237,9 @@ export function VirtualBubbleList({
         if (virtualizer.itemSizeCache.has(key) && !renamedRowKeysRef.current.has(key)) continue;
         virtualizer.resizeItem(Number(node.dataset.index), node.getBoundingClientRect().height);
       }
+      // The restore can pin before the observer delivers the list's new offset.
+      if (conversationId && restoringRef.current === conversationId)
+        measureListOffsetRef.current?.(true);
     }
     prependCommitRef.current = false;
     virtualizer.shouldAdjustScrollPositionOnItemSizeChange = undefined;
