@@ -3934,6 +3934,34 @@ async def test_patch_session_archive_hides_from_default_list(
     assert sid in default_ids_after, "unarchived session must reappear in the default list"
 
 
+async def test_post_message_rejects_archived_session(
+    client: httpx.AsyncClient,
+) -> None:
+    """Posting to an archived session is rejected without creating input."""
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"], title="archived-message")
+    sid = session["id"]
+
+    response = await client.patch(f"/v1/sessions/{sid}", json={"archived": True})
+    assert response.status_code == 200
+
+    message = {
+        "type": "message",
+        "data": {
+            "role": "user",
+            "content": [{"type": "input_text", "text": "resume this task"}],
+        },
+    }
+    response = await client.post(f"/v1/sessions/{sid}/events", json=message)
+
+    assert response.status_code == 403
+    assert response.json()["error"]["message"] == (
+        "Session is archived; unarchive it or use another session"
+    )
+    items = (await client.get(f"/v1/sessions/{sid}/items")).json()["data"]
+    assert not any(item["type"] == "message" for item in items)
+
+
 @pytest.mark.parametrize("reasoning_effort", ["high", "xhigh", "max"])
 async def test_patch_session_updates_reasoning_effort(
     client: httpx.AsyncClient,

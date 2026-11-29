@@ -1557,6 +1557,11 @@ def register_events_routes(
             if human_input and not conv.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
             else None
         )
+        if human_input and conv.archived:
+            raise OmnigentError(
+                "Session is archived; unarchive it or use another session",
+                code=ErrorCode.FORBIDDEN,
+            )
         if peer_message:
             if not isinstance(request, Request):
                 raise OmnigentError(
