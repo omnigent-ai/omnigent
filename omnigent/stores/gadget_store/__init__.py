@@ -271,7 +271,8 @@ class PrefixedFiles(GadgetFiles):
 
     @contextlib.contextmanager
     def exclusive(self, name: str) -> Iterator[bool]:
-        with self._inner.exclusive(f"{self._prefix.replace('/', '-')}-{name}") as held:
+        # The name full-scope users of these files lock, so both sides exclude each other.
+        with self._inner.exclusive(f"{self._prefix}/{name}") as held:
             yield held
 
     def read_json(self, path: str) -> dict:

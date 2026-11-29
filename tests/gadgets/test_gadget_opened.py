@@ -165,3 +165,15 @@ def test_shared_pages_without_skipping_when_one_is_revoked_between_pages(
         seen += [item["id"] for item in page["items"]]
         cursor = page["next_cursor"]
     assert seen == [b, c]
+
+
+@pytest.mark.parametrize(
+    "cursor", ["².abc", "1" * 40 + ".abc", "abc", "12.", ".abc", "12." + "a" * 70, 7]
+)
+def test_a_malformed_cursor_is_invalid_input(unlisted: Fixture, cursor: object) -> None:
+    from omnigent.stores.gadget_store import InvalidInput
+
+    with pytest.raises(InvalidInput):
+        unlisted.service(2).shared(cursor=cursor)
+    with pytest.raises(InvalidInput):
+        unlisted.service(2).templates(cursor=cursor)

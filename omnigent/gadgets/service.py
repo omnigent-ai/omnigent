@@ -450,7 +450,7 @@ def _template_cursor(value: Any) -> tuple[int, str] | None:
     if value is None:
         return None
     opened, _, template_id = value.partition(".") if isinstance(value, str) else ("", "", "")
-    if not opened.isdigit() or not template_id:
+    if re.fullmatch(r"[0-9]{1,12}", opened) is None or not template_id or len(template_id) > 64:
         raise InvalidInput("Invalid cursor")
     return (-int(opened), template_id)
 
@@ -763,6 +763,20 @@ class GadgetService:
             "owner_registration": gadget.owner_registration,
         }
 
+    def _reconciled_settings(self, gadget: Gadget) -> dict:
+        """The settings, first bringing their name in line with the metadata's (the one a
+        rename writes first) when a rename stopped between the two. Best effort."""
+        settings = self._settings(gadget)
+        stored = self._state(gadget).get("settings", "current")
+        if stored is not None and stored.value.get("name") != gadget.name:
+            try:
+                with self._files(gadget).exclusive("lifecycle") as held:
+                    if held:
+                        settings = self._save_settings(gadget, name=gadget.name)
+            except (StoreError, OSError):
+                _log.warning("could not repair a gadget's settings name", exc_info=True)
+        return settings
+
     def _save_settings(self, gadget: Gadget, **changes: Any) -> dict:
         store = self._state(gadget)
         current = store.get("settings", "current")
@@ -812,7 +826,7 @@ class GadgetService:
             "published_revision": publication["value"]["revision_id"] if publication else None,
             "version": publication["version"] if publication else None,
             "permissions": permissions.to_dict(),
-            "share_mode": self._settings(gadget)["mode"],
+            "share_mode": self._reconciled_settings(gadget)["mode"],
             "template_id": self.store.template_id(gadget.id),
         }
 
@@ -984,13 +998,16 @@ class GadgetService:
         gadget, permissions = self._resolve(app_id)
         self._require(permissions, "publish")
         name = _gadget_name(body.get("name"))
-        if name != gadget.name:
-            renamed = self.store.rename(gadget.id, name)
-            if renamed is None:
-                raise NotFound("Gadget not found")
-            gadget = renamed
-        if self._settings(gadget)["name"] != name:
-            self._save_settings(gadget, name=name)
+        # Both names under the gadget's lock, so two renames can't interleave them; a settings
+        # write that fails after the metadata's is repaired on the next read (see _app).
+        with self._lifecycle(gadget):
+            if name != gadget.name:
+                renamed = self.store.rename(gadget.id, name)
+                if renamed is None:
+                    raise NotFound("Gadget not found")
+                gadget = renamed
+            if self._settings(gadget)["name"] != name:
+                self._save_settings(gadget, name=name)
         return self._app(gadget, permissions)
 
     def set_share_mode(self, app_id: str, body: dict) -> dict:

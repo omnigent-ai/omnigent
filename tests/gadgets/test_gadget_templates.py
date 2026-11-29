@@ -423,3 +423,70 @@ def test_shared_templates_page_without_skipping_when_one_becomes_unavailable(
         seen += [item["template_id"] for item in page["items"]]
         cursor = page["next_cursor"]
     assert seen == [b, c]
+
+
+def test_a_rename_that_stops_between_its_writes_is_repaired_on_the_next_read(
+    gadgets: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.gadgets import service as service_module
+
+    owner = gadgets.service(1)
+    app = owner.create("First name")
+    created = revision(owner, app)
+    app = owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
+    owner.set_share_mode(app["id"], {"mode": "template"})
+    real = service_module.GadgetService._save_settings
+
+    def fail_name(self, gadget, **changes):  # type: ignore[no-untyped-def]
+        if "name" in changes:
+            raise OSError("synthetic failure after the metadata was renamed")
+        return real(self, gadget, **changes)
+
+    monkeypatch.setattr(service_module.GadgetService, "_save_settings", fail_name)
+    with pytest.raises(OSError):
+        owner.rename(app["id"], {"name": "Second name"})
+    monkeypatch.setattr(service_module.GadgetService, "_save_settings", real)
+
+    assert owner.get(app["id"])["name"] == "Second name"
+    assert owner.template(app["template_id"])["name"] == "Second name"
+
+
+def test_a_rename_waits_out_another_change_holding_the_gadget(gadgets: Fixture) -> None:
+    import threading
+
+    owner = gadgets.service(1)
+    app = owner.create("First name")
+    held, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with gadgets.store.gadget_files(app["id"]).exclusive("lifecycle"):
+            held.set()
+            release.wait(timeout=10)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    held.wait(timeout=10)
+    try:
+        with pytest.raises(Conflict):
+            owner.rename(app["id"], {"name": "Second name"})
+    finally:
+        release.set()
+        holder.join()
+    assert owner.get(app["id"])["name"] == "First name"
+
+
+def test_template_reads_lock_what_full_scope_writers_lock(gadgets: Fixture) -> None:
+    from omnigent.stores.gadget_store import PrefixedFiles
+
+    names: list[str] = []
+    files = gadgets.store.gadget_files(gadgets.service(1).create("Board")["id"])
+    real = files.exclusive
+
+    def exclusive(name: str):  # type: ignore[no-untyped-def]
+        names.append(name)
+        return real(name)
+
+    files.exclusive = exclusive  # type: ignore[method-assign]
+    with PrefixedFiles(files, "code").exclusive("state/settings"):
+        pass
+    assert names == ["code/state/settings"]
