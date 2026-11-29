@@ -9298,7 +9298,12 @@ async def _execute_os_env_tool(
             await asyncio.to_thread(os_env.isolate_model_credentials, model_access)
 
         if tool_name == SysOsReadTool.name():
-            result = await read_for_agent(os_env, {"path": "", **args})
+            result = await read_for_agent(
+                os_env,
+                {"path": "", **args},
+                pdf=agent_spec is not None
+                and _effective_harness_name(agent_spec, effective_harness) == "claude-sdk",
+            )
         elif tool_name == SysOsWriteTool.name():
             _path = cast("str", args.get("path", ""))
             if filesystem_registry is not None and conversation_id is not None:

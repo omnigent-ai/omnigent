@@ -1179,16 +1179,21 @@ async def test_send_message_failure_surfaces_child_delete_http_error(
     assert deletes == [_CHILD_ID, _CHILD_ID]
 
 
-async def test_runner_sys_os_read_pdf_forwards_pages_and_returns_images(tmp_path: Path) -> None:
-    """The runner's ``/mcp/execute`` path, not only the tool class, must render PDFs."""
-    make_pdf(tmp_path, [f"P{number}" for number in range(1, 13)])
-    spec = AgentSpec(
+def _pdf_spec(workspace: Path, harness: str) -> AgentSpec:
+    return AgentSpec(
         spec_version=1,
         skills_filter="none",
+        executor=ExecutorSpec(config={"harness": harness}),
         os_env=OSEnvSpec(
-            type="caller_process", cwd=str(tmp_path), sandbox=OSEnvSandboxSpec(type="none")
+            type="caller_process", cwd=str(workspace), sandbox=OSEnvSandboxSpec(type="none")
         ),
     )
+
+
+async def test_runner_sys_os_read_pdf_forwards_pages_and_returns_images(tmp_path: Path) -> None:
+    """The claude-sdk runner path renders PDFs and forwards ``pages``."""
+    make_pdf(tmp_path, [f"P{number}" for number in range(1, 13)])
+    spec = _pdf_spec(tmp_path, "claude-sdk")
 
     output = await execute_tool(
         tool_name="sys_os_read",
@@ -1207,3 +1212,19 @@ async def test_runner_sys_os_read_pdf_forwards_pages_and_returns_images(tmp_path
         "image",
     ]
     assert str(decoded.content[1]["text"]).startswith("--- page 11 of 12 ---\nP11")
+
+
+async def test_runner_sys_os_read_pdf_stays_binary_on_other_harnesses(tmp_path: Path) -> None:
+    """Harnesses that cannot deliver tool-result images keep the binary descriptor."""
+    make_pdf(tmp_path, ["Alpha"])
+
+    output = await execute_tool(
+        tool_name="sys_os_read",
+        arguments=json.dumps({"path": "doc.pdf"}),
+        agent_spec=_pdf_spec(tmp_path, "copilot"),
+        conversation_id=_CONVERSATION_ID,
+    )
+
+    result = json.loads(output)
+    assert result["encoding"] == "base64"
+    assert result["content"] == ""

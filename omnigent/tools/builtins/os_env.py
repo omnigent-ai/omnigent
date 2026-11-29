@@ -245,11 +245,15 @@ class SysOsReadTool(_OSEnvBackedTool):
         return await read_for_agent(self._os_env, kwargs)
 
 
-async def read_for_agent(os_env: OSEnvironment, args: Mapping[str, Any]) -> dict[str, Any]:
+async def read_for_agent(
+    os_env: OSEnvironment, args: Mapping[str, Any], *, pdf: bool = False
+) -> dict[str, Any]:
     """Run ``sys_os_read`` against *os_env*; shared by the tool and the runner dispatch.
 
     :param os_env: Environment to read from.
     :param args: Tool arguments (``path``, optional ``offset``, ``limit``, ``pages``).
+    :param pdf: Render PDFs as page text plus images; only the claude-sdk harness
+        delivers the images, so other harnesses keep the binary descriptor.
     :returns: The read OpResult, or a text + image envelope for a PDF.
     """
     result = dict(
@@ -262,7 +266,7 @@ async def read_for_agent(os_env: OSEnvironment, args: Mapping[str, Any]) -> dict
             # forwarded to os_env.read for validation rather than silently
             # replaced with the default.
             limit=(lv if (lv := args.get("limit")) is not None else _DEFAULT_READ_LIMIT),
-            pdf=True,
+            pdf=pdf,
             # Models sometimes send a single page as a number.
             pages=str(pages) if type(pages := args.get("pages")) is int else pages,
         )

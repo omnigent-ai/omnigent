@@ -2202,7 +2202,7 @@ def _read_impl(
 
     if pdf and max_bytes is None and is_pdf_file(path):
         return read_pdf_pages(path, pages)
-    if pages is not None:
+    if pdf and pages is not None:
         return {"error": "pages applies only to PDF files"}
     if _is_binary_file(path):
         return _read_binary_impl(path, max_bytes)
