@@ -1,6 +1,6 @@
 // Warm session switches: a sidebar-style click switches the store with the navigation,
 // so the commit landing `/c/:id` skips the hydrating placeholder and the surface stays mounted.
-import { forwardRef, Profiler, useLayoutEffect } from "react";
+import { forwardRef, Profiler, useContext, useLayoutEffect } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
@@ -27,6 +27,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import type * as HeaderConversationMenuModule from "@/shell/HeaderConversationMenu";
 import { AppShell } from "@/shell/AppShell";
 import { useCommandContext } from "@/shell/commandContext";
+import { SubagentPanelOpenerContext } from "@/shell/subagentPanelOpener";
 import { writeWorkspacePanelDefault } from "@/lib/workspacePanelPreferences";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { Sidebar } from "@/shell/Sidebar";
@@ -153,6 +154,15 @@ function SessionLink({
   );
 }
 
+function SubagentRevealProbe() {
+  const open = useContext(SubagentPanelOpenerContext);
+  return (
+    <button type="button" onClick={() => open?.("conv_worker")}>
+      reveal subagent
+    </button>
+  );
+}
+
 const CancelingHostLink = forwardRef<HTMLAnchorElement, OmnigentLinkProps>(
   function CancelingHostLink({ onClick, ...props }, ref) {
     const BaseLink = reactRouterRouting.Link;
@@ -181,6 +191,7 @@ function renderPage(
     routing?: RoutingApi;
     sidebar?: boolean;
     shell?: boolean;
+    revealProbe?: boolean;
     onCommit?: () => void;
   } = {},
 ) {
@@ -217,6 +228,7 @@ function renderPage(
                     element={
                       <>
                         <RouteCommitLog />
+                        {options.revealProbe && <SubagentRevealProbe />}
                         {options.sidebar && (
                           <TooltipProvider>
                             <Sidebar open onClose={() => {}} />
@@ -320,6 +332,7 @@ function renderHeaderPage(
   initialSearch?: string,
   configureQueries?: (client: QueryClient) => void,
   betaSearch?: string,
+  revealProbe = false,
 ) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   initChatStore(qc);
@@ -383,6 +396,7 @@ function renderHeaderPage(
     deferNavigation,
     initialSearch,
     betaSearch,
+    revealProbe,
     onCommit: () => frames.push(headerSnapshot()),
   });
 }
@@ -773,6 +787,26 @@ describe("ChatPage warm switch", () => {
       search: "?file=target.txt",
       railState: "open",
     });
+  });
+
+  it("keeps the rail open when a subagent reveal follows a pending collapse", async () => {
+    writeSessionWorkspaceState("conv_a", { open: false });
+    writeSessionWorkspaceState("conv_b", { open: false });
+    const frames: ReturnType<typeof headerSnapshot>[] = [];
+    renderHeaderPage(false, frames, true, undefined, undefined, "?file=target.txt", true);
+    await screen.findByText("alpha transcript");
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    fireEvent.click(screen.getByRole("button", { name: /collapse right panel/i }));
+    fireEvent.click(screen.getByRole("button", { name: "reveal subagent" }));
+    expect(headerSnapshot().railState).toBe("open");
+    fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+
+    expect(headerSnapshot()).toMatchObject({
+      urlConvId: "conv_b",
+      search: "?file=target.txt",
+      railState: "open",
+    });
+    expect(readSessionWorkspaceState("conv_b").open).toBe(true);
   });
 
   it("persists a rail toggle to the incoming session while navigation is pending", async () => {

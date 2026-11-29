@@ -237,7 +237,9 @@ export function useResizableInlinePanel(
 
   // A drag cannot cross a session switch or a tentative width key.
   useLayoutEffect(() => {
-    if (isDragging) setIsDragging(false);
+    if (!isDragging) return;
+    setIsDragging(false);
+    if (sessionId === currentSessionId) setStoredWidthRaw(preferredWidth);
   }, [sessionId, persistEnabled]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Re-clamp the saved choice to the new viewport (without one, the default tracks it).

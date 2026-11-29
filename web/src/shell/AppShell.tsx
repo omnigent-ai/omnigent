@@ -2195,6 +2195,7 @@ function AppShellImpl() {
   }, []);
   const revealRightPanel = useCallback(() => {
     if (!headerConversationId) return;
+    pendingRailCollapseRef.current = null;
     if (tabsModeRef.current && isMobileViewport()) {
       setTabsDrawerOpen(true);
       return;

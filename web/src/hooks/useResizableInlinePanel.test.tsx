@@ -291,7 +291,7 @@ describe("useResizableInlinePanel drag overlay", () => {
     unmount();
   });
 
-  it("freezes and does not persist a drag when its key becomes tentative", async () => {
+  it("restores and does not persist a drag when its key becomes tentative", async () => {
     const sessionId = "conv_mid_drag";
     const { result, rerender, unmount } = renderHook(
       ({ persistEnabled }) => useResizableInlinePanel(sessionId, undefined, 0, persistEnabled),
@@ -310,7 +310,9 @@ describe("useResizableInlinePanel drag overlay", () => {
       window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1000 }));
       window.dispatchEvent(new MouseEvent("mouseup"));
     });
-    expect(result.current.panelWidth).toBe(800);
+    expect(result.current.panelWidth).toBe(600);
+    rerender({ persistEnabled: true });
+    expect(result.current.panelWidth).toBe(600);
     expect(readSessionWorkspaceState(sessionId).widthPx).toBeUndefined();
     unmount();
   });
@@ -321,7 +323,7 @@ describe("useResizableInlinePanel drag overlay", () => {
     [false, false],
   ])(
     "does not carry a drag across a session switch (same root: %s, pending: %s)",
-    (sameRoot, pending) => {
+    async (sameRoot, pending) => {
       const from = "conv_drag_from";
       const to = sameRoot ? from : "conv_drag_to";
       writeSessionWorkspaceState(from, { widthPx: 320 });
@@ -334,8 +336,11 @@ describe("useResizableInlinePanel drag overlay", () => {
       act(() =>
         result.current.handleProps.onMouseDown({ preventDefault: () => {} } as React.MouseEvent),
       );
+      act(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1200 })));
+      await waitFor(() => expect(result.current.panelWidth).toBe(800));
       if (pending) rerender({ sessionId: to, persistEnabled: false });
       rerender({ sessionId: to, persistEnabled: true });
+      expect(result.current.panelWidth).toBe(sameRoot ? 320 : 420);
       act(() => {
         window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1300 }));
         window.dispatchEvent(new MouseEvent("mouseup"));
