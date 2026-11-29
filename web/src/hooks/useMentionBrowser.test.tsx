@@ -579,7 +579,8 @@ describe("a reset in the same tick as a pasted chip", () => {
 });
 
 describe("removing a pasted chip", () => {
-  it("releases a chip whose token is in another of the draft's inputs, leaving its text", () => {
+  /** A quote's input and the tail, each a segment of the draft, with the quote's input active. */
+  function renderTwoInputs() {
     const quoteInput = createFakeComposerSurface("");
     const tailInput = createFakeComposerSurface("");
     onTestFinished(() => {
@@ -589,6 +590,7 @@ describe("removing a pasted chip", () => {
       }
     });
     const textareaRef: { current: ComposerTextTarget } = { current: quoteInput };
+    const onDemoteChips = vi.fn();
     const { result } = renderHook(() =>
       useMentionBrowser({
         mention: null,
@@ -598,8 +600,37 @@ describe("removing a pasted chip", () => {
         setText: () => {},
         textareaRef,
         segments: [quoteInput.value, tailInput.value],
+        onDemoteChips,
       }),
     );
+    return { quoteInput, tailInput, textareaRef, onDemoteChips, result };
+  }
+
+  it("releases a chip whose token is also in another input, deleting the active input's copy", () => {
+    const { quoteInput, tailInput, textareaRef, result } = renderTwoInputs();
+    act(() => void result.current.attachPastedFiles([new File(["s"], "shot.png")], quoteInput, []));
+    tailInput.value = "and @shot.png";
+    textareaRef.current = tailInput;
+    act(() => result.current.removePastedAttachment("@shot.png"));
+    expect(tailInput.value).toBe("and ");
+    expect(quoteInput.value).toBe("@shot.png ");
+    expect(result.current.mentionedAttachments).toEqual([]);
+    expect(result.current.ownedChipTokens()).toEqual(["@shot.png"]);
+  });
+
+  it("doesn't demote a chip removed in the same tick as a reset", () => {
+    const { quoteInput, onDemoteChips, result } = renderTwoInputs();
+    act(() => {
+      result.current.attachPastedFiles([new File(["s"], "shot.png")], quoteInput, []);
+      result.current.removePastedAttachment("@shot.png");
+      result.current.resetMentions();
+    });
+    expect(quoteInput.value).toBe(" ");
+    expect(onDemoteChips).not.toHaveBeenCalled();
+  });
+
+  it("releases a chip whose token is in another of the draft's inputs, leaving its text", () => {
+    const { quoteInput, tailInput, textareaRef, result } = renderTwoInputs();
     act(() => void result.current.attachPastedFiles([new File(["s"], "shot.png")], quoteInput, []));
     expect(result.current.mentionTokens).toEqual(["@shot.png"]);
 

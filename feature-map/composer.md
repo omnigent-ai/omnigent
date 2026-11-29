@@ -25,7 +25,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   chip per file at the caret, named after the file it sends as. A plain-text
   paste of 40 lines or 4,000 characters becomes a `pasted-text.txt` chip. Each
   chip's file also shows in the tray, and the tile's X deletes the chip; undo
-  brings both back. Chips
+  brings both back. After a switch to the plain text box, a chip whose `@name`
+  sits in a reply quote's own box is removed with that text left as typed. Chips
   show in the main chat and New Chat; side-chat pastes stay in the tray. A draft
   that leaves the editor (switching sessions, a new-session handoff, a recovered
   send) keeps each chip's file as a tray attachment with its `@name` text

@@ -545,20 +545,24 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
 
   const removePastedAttachment = (token: string) => {
     const target = textareaRef.current;
-    const ranges = findMentionTokens(liveText(target), mentionTokens).filter(
-      (range) => range.token === token,
-    );
-    // Last first, so the earlier ranges' offsets still hold.
+    // Without a live input there is no text to edit; the release below leaves it literal.
+    const ranges = target?.isConnected
+      ? findMentionTokens(target.value, ownedMentionTokens()).filter((r) => r.token === token)
+      : [];
+    // Deleted through the input, last first so earlier offsets hold, so undo restores the chip.
     for (const range of ranges.reverse()) {
       if (!editDraft(target, range.start, range.end, "", range.start)) return;
     }
-    if (ranges.length > 0) return;
-    // The token is in another of the draft's inputs: release the chip there, its text left literal.
-    const chip = mentionedAttachments.filter((attachment) => attachment.token === token);
+    // Released even where another of the draft's inputs keeps the token, which stays literal there.
+    const live = attachmentsOf(activeRef.current);
+    activeRef.current = {
+      ...activeRef.current,
+      attachments: live.filter((attachment) => attachment.token !== token),
+    };
     releasedRef.current = mergeTags(releasedRef.current, {
       files: [],
       sessions: [],
-      attachments: chip,
+      attachments: live.filter((attachment) => attachment.token === token),
     });
     setMentionedAttachments((prev) => prev.filter((attachment) => attachment.token !== token));
   };
