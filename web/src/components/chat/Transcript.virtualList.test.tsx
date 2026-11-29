@@ -573,51 +573,40 @@ const renamedAssistant: Bubble = {
   ],
 };
 
-it.each([
-  { name: "two older rows", rowGrowth: 400, rowHeight: 200, renameOnly: false },
-  { name: "small older row", rowGrowth: 33, rowHeight: 33, renameOnly: false },
-  { name: "equal older row", rowGrowth: 54, rowHeight: 54, renameOnly: false },
-  { name: "rename without growth", rowGrowth: 0, rowHeight: 200, renameOnly: true },
-])(
-  "holds a warm restore when the indicator shrinks: $name",
-  ({ rowGrowth, rowHeight, renameOnly }) => {
-    const { scrollEl, holder } = fakeTranscriptScroller();
-    const deliver = recordResizeObservers(scrollEl);
-    const restoreMock = mockRowGrowth(rowHeight);
-    const before: Bubble[] = [
-      assistantBubble,
-      ...[1, 2, 3, 4].map((index) => ({ ...bubble, itemId: `user-${index}` })),
-    ];
-    let contentTop = 1_000;
-    try {
-      const view = render(list(false, scrollEl, vi.fn(), false, before, "switch-from"));
-      const { wrapper, scroller } = mountTranscript(view, holder);
-      wrapper.getBoundingClientRect = () => ({ top: contentTop - scrollEl.scrollTop }) as DOMRect;
-      view.rerender(list(false, scrollEl, vi.fn(), false, before, `restore-${rowGrowth}`));
-      scrollEl.scrollTop = 2_000;
-      deliver();
+it("compensates a prepend during a restore without a saved position", () => {
+  const { scrollEl, holder } = fakeTranscriptScroller();
+  const deliver = recordResizeObservers(scrollEl);
+  const restoreMock = mockRowGrowth(200);
+  const before: Bubble[] = [
+    assistantBubble,
+    ...[1, 2, 3, 4].map((index) => ({ ...bubble, itemId: `user-${index}` })),
+  ];
+  let contentTop = 1_000;
+  try {
+    const view = render(list(false, scrollEl, vi.fn(), false, before, "switch-from"));
+    const { wrapper, scroller } = mountTranscript(view, holder);
+    wrapper.getBoundingClientRect = () => ({ top: contentTop - scrollEl.scrollTop }) as DOMRect;
+    view.rerender(list(false, scrollEl, vi.fn(), false, before, "restore-bottom"));
+    expect(scroller.scrollTop).toBe(4_499);
+    scrollEl.scrollTop = 2_000;
+    deliver();
 
-      contentTop = 946;
-      const after: Bubble[] = renameOnly
-        ? [renamedAssistant, ...before.slice(1)]
-        : [
-            ...Array.from({ length: rowGrowth / rowHeight }, (_, index) => ({
-              ...bubble,
-              itemId: `older-${index}`,
-            })),
-            ...before,
-          ];
-      view.rerender(list(false, scrollEl, vi.fn(), false, after, `restore-${rowGrowth}`));
-      expect(scroller.scrollTop).toBe(2_000 + rowGrowth - 54);
-      deliver();
-      expect(scroller.scrollTop).toBe(2_000 + rowGrowth - 54);
-    } finally {
-      cleanup();
-      restoreMock();
-      vi.unstubAllGlobals();
-    }
-  },
-);
+    contentTop = 946;
+    const after: Bubble[] = [
+      { ...bubble, itemId: "older-0" },
+      { ...bubble, itemId: "older-1" },
+      ...before,
+    ];
+    view.rerender(list(false, scrollEl, vi.fn(), false, after, "restore-bottom"));
+    expect(scroller.scrollTop).toBe(2_000 + 400 - 54);
+    deliver();
+    expect(scroller.scrollTop).toBe(2_000 + 400 - 54);
+  } finally {
+    cleanup();
+    restoreMock();
+    vi.unstubAllGlobals();
+  }
+});
 
 it.each([
   { name: "small older row", rowGrowth: 33, rowHeight: 33, renameOnly: false },
