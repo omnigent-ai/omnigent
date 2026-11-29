@@ -28,7 +28,7 @@ describe("templates shared with the viewer", () => {
     fireEvent.click(screen.getByRole("button", { name: "Onboarding course" }));
 
     await waitFor(() => expect(onCreated).toHaveBeenCalledWith(made));
-    expect(createGadgetFromTemplate).toHaveBeenCalledWith("course");
+    expect(createGadgetFromTemplate).toHaveBeenCalledWith("course", undefined, { links: true });
   });
 
   it("shows the failure with a way to try again", async () => {

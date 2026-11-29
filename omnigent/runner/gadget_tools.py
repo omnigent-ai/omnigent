@@ -269,12 +269,20 @@ def _check_scopes_kept(body: dict, created: Any) -> Any:
     the revision with every collection shared; publishing it would put records meant to be
     private where every viewer reads them. Such a server answers without naming the scopes.
     """
+    if not isinstance(created, dict) or "error" in created:
+        return created
+    if body.get("collection_defaults") and "collection_defaults" not in created:
+        raise _ToolError(
+            "this Omnigent server doesn't support collection_defaults; the revision "
+            f"{created.get('id')} starts with no records, so don't publish it as a template. "
+            "Leave collection_defaults out, or use a newer server"
+        )
     wanted = {
         name: scope
         for name, scope in (body.get("collection_scopes") or {}).items()
         if scope == "viewer"
     }
-    if not wanted or not isinstance(created, dict) or "error" in created:
+    if not wanted:
         return created
     if created.get("collection_scopes") != wanted:
         raise _ToolError(

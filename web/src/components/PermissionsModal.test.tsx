@@ -2127,7 +2127,11 @@ describe("PermissionsModal", () => {
       expect(grantMock).not.toHaveBeenCalled();
     });
 
-    const TEMPLATES = { features: { gadgets: true }, gadget_templates: true };
+    const TEMPLATES = {
+      features: { gadgets: true },
+      gadget_templates: true,
+      gadget_template_links: true,
+    };
 
     it("in template mode grants only template use and offers the template link", async () => {
       const template = { ...gadget, share_mode: "template" as const, template_id: "tpl-1" };
@@ -2168,9 +2172,7 @@ describe("PermissionsModal", () => {
         },
       );
 
-      expect(await screen.findByRole("combobox", { name: "Share as" })).toHaveTextContent(
-        "Gadget",
-      );
+      expect(await screen.findByRole("combobox", { name: "Share as" })).toHaveTextContent("Gadget");
       const trigger = await screen.findByRole("combobox", { name: "New user permission" });
       await waitFor(() => expect(trigger).toBeEnabled());
       trigger.focus();

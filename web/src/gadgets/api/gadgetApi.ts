@@ -384,12 +384,12 @@ export interface GadgetTemplateSummary extends GadgetTemplateShare {
 }
 
 function parseTemplateShare(item: unknown): GadgetTemplateShare | null {
-  return isRecord(item) &&
-    typeof item.template_id === "string" &&
-    typeof item.name === "string" &&
-    typeof item.owner_email === "string"
-    ? { id: item.template_id, name: item.name, owner_email: item.owner_email }
-    : null;
+  if (!isRecord(item) || typeof item.name !== "string" || typeof item.owner_email !== "string") {
+    return null;
+  }
+  // An older server names a template by its gadget's ID only.
+  const id = typeof item.template_id === "string" ? item.template_id : item.id;
+  return typeof id === "string" ? { id, name: item.name, owner_email: item.owner_email } : null;
 }
 
 /** Every template shared with the viewer, for New gadget. */
@@ -434,9 +434,17 @@ export async function getGadgetTemplate(
  * Makes a gadget the viewer owns from a template: its published code, with the records it
  * defines as defaults. Resolves the new gadget.
  */
-export async function createGadgetFromTemplate(templateId: string, name?: string): Promise<Gadget> {
+export async function createGadgetFromTemplate(
+  templateId: string,
+  name?: string,
+  { links = true }: { links?: boolean } = {},
+): Promise<Gadget> {
+  // A server without template links takes the gadget's ID on its earlier route.
+  const path = links
+    ? `${GADGETS_PATH}/templates/${encodeURIComponent(templateId)}/use`
+    : `${appPath(templateId)}/from-template`;
   return parseGadget(
-    await gadgetRequest(`${GADGETS_PATH}/templates/${encodeURIComponent(templateId)}/use`, {
+    await gadgetRequest(path, {
       method: "POST",
       body: JSON.stringify(name === undefined ? {} : { name }),
     }),

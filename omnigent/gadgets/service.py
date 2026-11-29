@@ -457,8 +457,27 @@ def _scope_digest(schema: Any, scope: str) -> str:
     return hashlib.sha256(canonical_bytes({"scope": scope, "schema": schema})).hexdigest()
 
 
+class _NoFiles(GadgetFiles):
+    """No storage: the document store is used here only to check values against its limits."""
+
+    def read_json(self, path: str) -> dict:
+        raise NotFound(path)
+
+    def create_json(self, path: str, value: dict) -> None:
+        del value
+        raise NotFound(path)
+
+    def list_paths(self, path: str) -> list[str]:
+        del path
+        return []
+
+    def mkdirs(self, path: str) -> None:
+        raise NotFound(path)
+
+
 # The most default records a revision carries, over all its collections.
 MAX_DEFAULT_RECORDS = 500
+_DEFAULTS_CHECK = ImmutableDocumentStore(_NoFiles(), "data", limits=_DATA_STORE_LIMITS)
 
 
 def _collection_defaults(
@@ -505,7 +524,16 @@ def _collection_defaults(
                     f"{error.message[:200]}",
                     details={"collection": name, "id": record_id},
                 )
-            clean.append({"id": record_id, "value": record["value"]})
+            try:
+                # The data store's own limits (bytes, depth, nodes, integer range), so a
+                # default accepted here can always be written.
+                value = _DEFAULTS_CHECK._validate_value(record["value"])
+            except InvalidInput as exc:
+                raise InvalidInput(
+                    f"Default record {name}/{record_id}: {exc}",
+                    details={"collection": name, "id": record_id},
+                ) from None
+            clean.append({"id": record_id, "value": value})
         count += len(clean)
         if (
             len(clean) > _DATA_STORE_LIMITS.max_records_per_collection
@@ -520,38 +548,35 @@ def _collection_defaults(
         records = defaults.get(rule["collection"], [])
         if not records:
             continue
-        objects = [record for record in records if isinstance(record["value"], dict)]
         refuse = rule.get("message") or f"The defaults break rule {rule['name']}"
+        # The live rules' own checks, so defaults are judged as records are.
         if rule["kind"] == "max_records":
-            where = rule.get("where") or {}
-            matching = (
-                [
-                    record
-                    for record in objects
-                    if all(record["value"].get(field) == wanted for field, wanted in where.items())
-                ]
-                if where
-                else records
-            )
+            matching = [
+                record for record in records if ConstraintGuard._matches(rule, record["value"])
+            ]
             if len(matching) > rule["max"]:
                 raise InvalidInput(refuse, details={"constraint": rule["name"]})
         elif rule["kind"] == "unique":
             keys = set()
-            for record in objects:
-                if not all(field in record["value"] for field in rule["fields"]):
+            for record in records:
+                key = ConstraintGuard._unique_key(rule, record["value"])
+                if key is None:
                     continue
-                key = canonical_bytes([record["value"][field] for field in rule["fields"]])
                 if key in keys:
                     raise InvalidInput(refuse, details={"constraint": rule["name"]})
                 keys.add(key)
         elif rule["kind"] == "reference":
             targets = {record["id"] for record in defaults.get(rule["target"], [])}
-            for record in objects:
+            for record in records:
+                if not isinstance(record["value"], dict):
+                    continue
                 named = record["value"].get(rule["field"])
-                if named is not None and named not in targets:
+                if named is None:
+                    continue
+                if not isinstance(named, str) or named not in targets:
                     raise InvalidInput(
                         f"Default record {rule['collection']}/{record['id']} references "
-                        f"{rule['target']}/{named}, which isn't among the defaults "
+                        f"{rule['target']}/{named!r}, which isn't among the defaults "
                         f"(rule {rule['name']})",
                         details={"constraint": rule["name"], "id": record["id"]},
                     )
@@ -1184,6 +1209,8 @@ class GadgetService:
         owner = settings["owner_id"]
         names = self._display_names([owner]) if self._display_names else {}
         return {
+            # "id" as earlier clients read it; in the bundled store it is the gadget's ID too.
+            "id": template_id,
             "template_id": template_id,
             "name": settings.get("name") if isinstance(settings.get("name"), str) else "",
             "owner_id": owner,
@@ -1655,6 +1682,13 @@ class GadgetService:
         scopes = _collection_scopes(body.get("collection_scopes"), collections, constraints)
         if scopes:
             value["collection_scopes"] = scopes
+        if "starter_collections" in body:
+            # Refused rather than ignored, so a caller from before defaults learns why its
+            # template starts empty.
+            raise InvalidInput(
+                "starter_collections was replaced by collection_defaults: give the records a "
+                "gadget made from this one starts with"
+            )
         defaults = _collection_defaults(
             body.get("collection_defaults"), collections, scopes, constraints
         )
@@ -1668,7 +1702,12 @@ class GadgetService:
         files.create_json(f"{DRAFTS_ROOT}/{revision_id}.json", _stored_revision(value))
         # Naming the scopes back lets a client tell a server that kept them from an older one
         # that dropped the field and would make every collection shared.
-        return {"id": revision_id, "collection_scopes": scopes}
+        return {
+            "id": revision_id,
+            "collection_scopes": scopes,
+            # Named back like the scopes, so a caller can tell a server that dropped them.
+            "collection_defaults": {name: len(records) for name, records in defaults.items()},
+        }
 
     def publish(self, app_id: str, body: dict) -> dict:
         gadget, permissions = self._resolve(app_id)

@@ -447,6 +447,8 @@ class ServerInfoResponse(BaseModel):
     # (/v1/gadgets/templates, /v1/gadgets/{id}/from-template): needs ``gadget_sharing``.
     # Absent on older servers, which clients treat as unsupported.
     gadget_templates: bool = False
+    # Share modes and template links; absent on older servers, which offer neither.
+    gadget_template_links: bool = False
     # The server can list the gadgets shared with a viewer; without it, "Shared with you"
     # holds the gadgets the viewer has opened. Absent on older servers (clients treat it as
     # listing).
@@ -4276,6 +4278,10 @@ def create_app(
                 and stores_gadget_grants(permission_store),
                 "gadget_copy": app.state.gadgets_available(),
                 "gadget_templates": app.state.gadgets_available()
+                and stores_gadget_grants(permission_store),
+                # Share modes, template links and collection defaults (/v1/gadgets/templates/
+                # {id}, .../use, /v1/gadgets/{id}/share-mode).
+                "gadget_template_links": app.state.gadgets_available()
                 and stores_gadget_grants(permission_store),
                 "gadget_shared_listing": getattr(app.state, "gadget_access", None) is None
                 or app.state.gadget_access.lists_shared,

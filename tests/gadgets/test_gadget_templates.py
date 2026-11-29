@@ -33,6 +33,13 @@ DEFAULTS = {
 }
 
 
+def _deep(levels: int) -> list:  # type: ignore[type-arg]
+    value: list = [1]  # type: ignore[type-arg]
+    for _ in range(levels):
+        value = [value]
+    return value
+
+
 def revision(service: GadgetService, app: dict, defaults=None, html="<main>v1</main>") -> dict:  # type: ignore[no-untyped-def]
     return service.create_revision(
         app["id"],
@@ -246,6 +253,10 @@ def test_opened_template_links_feed_shared_templates_where_shares_cant_be_listed
         ({"courses": [{"id": "c1", "value": {"title": 7}}]}, "schema"),
         ({"courses": [{"id": "c1", "value": {}}, {"id": "c1", "value": {}}]}, "twice"),
         ({"lessons": [{"id": "l1", "value": {"course": "nowhere"}}]}, "among the defaults"),
+        # Values the record store itself would refuse, so a template could never be used.
+        ({"courses": [{"id": "c1", "value": {"title": "x" * 33_000}}]}, "bytes"),
+        ({"courses": [{"id": "c1", "value": {"n": 2**60}}]}, "integers"),
+        ({"courses": [{"id": "c1", "value": {"n": _deep(20)}}]}, "deep|nest|depth"),
     ],
 )
 def test_defaults_must_fit_the_revision(gadgets: Fixture, defaults: dict, match: str) -> None:
@@ -262,3 +273,67 @@ def test_defaults_are_bounded(gadgets: Fixture, monkeypatch: pytest.MonkeyPatch)
     owner = gadgets.service(1)
     with pytest.raises(CapacityExceeded):
         revision(owner, owner.create("Synthetic course"))
+
+
+def test_default_unique_values_compare_as_live_records_do(gadgets: Fixture) -> None:
+    owner = gadgets.service(1)
+    app = owner.create("Synthetic course")
+    unique = {"name": "one_rank", "kind": "unique", "collection": "courses", "fields": ["rank"]}
+
+    def with_rule(values: list) -> dict:  # type: ignore[type-arg]
+        return owner.create_revision(
+            app["id"],
+            {
+                "html": "<main>v1</main>",
+                "sdk_version": 1,
+                "capabilities": ["data.read"],
+                "collections": {"courses": {"type": "object", "properties": {"rank": {}}}},
+                "constraints": [unique],
+                "collection_defaults": {
+                    "courses": [{"id": f"c{n}", "value": value} for n, value in enumerate(values)]
+                },
+            },
+        )
+
+    # 1 and 1.0 are one value, as the live rule says.
+    with pytest.raises(InvalidInput):
+        with_rule([{"rank": 1}, {"rank": 1.0}])
+    # Records without the field (or with null) hold no value, as live ones don't.
+    with_rule([{"rank": None}, {"rank": None}, {}])
+
+
+def test_a_malformed_default_reference_is_invalid_input_not_an_error(gadgets: Fixture) -> None:
+    owner = gadgets.service(1)
+    app = owner.create("Synthetic course")
+    loose = {"type": "object", "properties": {"course": {}}}
+    with pytest.raises(InvalidInput, match="among the defaults"):
+        owner.create_revision(
+            app["id"],
+            {
+                "html": "<main>v1</main>",
+                "sdk_version": 1,
+                "capabilities": ["data.read"],
+                "collections": {"courses": {"type": "object"}, "lessons": loose},
+                "constraints": [REFERENCE],
+                # An array isn't a record ID, as for live records.
+                "collection_defaults": {"lessons": [{"id": "l1", "value": {"course": ["c1"]}}]},
+            },
+        )
+
+
+def test_starter_collections_from_an_earlier_client_are_refused_not_ignored(
+    gadgets: Fixture,
+) -> None:
+    owner = gadgets.service(1)
+    app = owner.create("Synthetic course")
+    with pytest.raises(InvalidInput, match="replaced by collection_defaults"):
+        owner.create_revision(
+            app["id"],
+            {
+                "html": "<main/>",
+                "sdk_version": 1,
+                "capabilities": [],
+                "collections": {"courses": {"type": "object"}},
+                "starter_collections": ["courses"],
+            },
+        )

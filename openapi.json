@@ -8212,6 +8212,11 @@
             "title": "Gadget Sharing",
             "type": "boolean"
           },
+          "gadget_template_links": {
+            "default": false,
+            "title": "Gadget Template Links",
+            "type": "boolean"
+          },
           "gadget_templates": {
             "default": false,
             "title": "Gadget Templates",
@@ -19529,6 +19534,63 @@
           }
         },
         "summary": "Describe",
+        "tags": [
+          "gadgets"
+        ]
+      }
+    },
+    "/v1/gadgets/{app_id}/from-template": {
+      "post": {
+        "description": "Earlier clients' way to use a template, by the gadget's ID: the same as\n`POST /gadgets/templates/{template_id}/use` with that gadget's template ID.",
+        "operationId": "create_from_template_v1_gadgets__app_id__from_template_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "app_id",
+            "required": true,
+            "schema": {
+              "title": "App Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create From Template",
         "tags": [
           "gadgets"
         ]

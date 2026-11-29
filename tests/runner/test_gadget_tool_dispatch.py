@@ -609,3 +609,23 @@ async def test_viewer_scopes_round_trip_and_an_older_server_that_drops_them_is_r
         )
     assert "doesn't support per-viewer collections" in json.dumps(refused)
     assert shared == {"id": "0" * 32}
+
+
+@pytest.mark.asyncio
+async def test_an_older_server_that_drops_collection_defaults_is_refused() -> None:
+    def older(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(201, json={"id": "0" * 32, "collection_scopes": {}})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(older), base_url="http://server.example.test"
+    ) as old:
+        refused = await _call(
+            old,
+            "sys_gadget_revision_create",
+            gadget_id="a" * 32,
+            html="<main/>",
+            sdk_version=1,
+            collections=_CARDS,
+            collection_defaults={"cards": [{"id": "c1", "value": {}}]},
+        )
+    assert "doesn't support collection_defaults" in json.dumps(refused)
