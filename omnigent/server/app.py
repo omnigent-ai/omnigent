@@ -453,6 +453,9 @@ class ServerInfoResponse(BaseModel):
     # holds the gadgets the viewer has opened. Absent on older servers (clients treat it as
     # listing).
     gadget_shared_listing: bool = True
+    # The server can have gadgets shared with the caller at all (Shared with you); absent on
+    # older servers, where gadget_sharing says it.
+    gadget_shared_list: bool = False
     # GET/PUT /v1/settings/session-title-instructions; absent on older servers,
     # which clients treat as unsupported.
     session_title_instructions: bool = False
@@ -4285,6 +4288,15 @@ def create_app(
                 and stores_gadget_grants(permission_store),
                 "gadget_shared_listing": getattr(app.state, "gadget_access", None) is None
                 or app.state.gadget_access.lists_shared,
+                # Something can reach the viewer as shared: grants in the permission store, or
+                # a deployment's own access rules.
+                "gadget_shared_list": app.state.gadgets_available()
+                and (
+                    stores_gadget_grants(permission_store)
+                    or not isinstance(
+                        getattr(app.state, "gadget_access", None), PermissionStoreGadgetAccess
+                    )
+                ),
                 "session_title_instructions": user_settings_store is not None,
                 "admin_view": admin_view_supported,
                 "filesystem_attachments": {

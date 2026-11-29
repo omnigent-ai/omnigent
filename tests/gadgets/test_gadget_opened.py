@@ -45,7 +45,9 @@ def test_shared_with_you_is_the_gadgets_the_viewer_opened(unlisted: Fixture) -> 
 
     shared = reader.shared()["items"]
     assert [item["id"] for item in shared] == [second["id"], first["id"]]
-    assert {item["shared_via"] for item in shared} == {"opened"}
+    # Old clients know only "user" and "group"; opened_at marks the opened list.
+    assert {item["shared_via"] for item in shared} == {"user"}
+    assert all(isinstance(item["opened_at"], int) for item in shared)
     assert shared[0]["owner_email"] == person(1)
     # The owner's own opens are never recorded.
     owner.content(first["id"])
@@ -112,3 +114,24 @@ def test_a_listing_store_still_lists_its_shares(gadgets: Fixture) -> None:
     gadgets.access.share(app, 2, READ)
     # Listed without ever being opened.
     assert [item["id"] for item in gadgets.service(2).shared()["items"]] == [app["id"]]
+
+
+def test_a_shelf_that_cant_be_written_never_fails_an_open(
+    unlisted: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = unlisted.service(1)
+    kept, revoked = publish_board(owner), publish_board(owner)
+    unlisted.access.share(kept, 2, READ)
+    unlisted.access.share(revoked, 2, READ)
+    reader = unlisted.service(2)
+    reader.content(kept["id"])
+    reader.content(revoked["id"])
+    del unlisted.access.grants[person(2), revoked["id"]]
+
+    def full_disk(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(service_module.GadgetService, "_save_shelf", full_disk)
+    assert reader.content(kept["id"])["revision_id"]
+    # The prune can't be saved, and the revoked gadget still isn't shown.
+    assert [item["id"] for item in reader.shared()["items"]] == [kept["id"]]

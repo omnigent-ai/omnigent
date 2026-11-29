@@ -305,7 +305,10 @@ function EmptyState({ onCreate }: { onCreate: () => void }) {
 export function GadgetListPage() {
   const gadgets = useGadgets();
   const info = useServerInfo();
-  const sharingAvailable = gadgetSharingAvailable(info);
+  // Shared with you needs something that can share with the viewer, not the grants this
+  // server keeps: a deployment's own access rules can share without them.
+  const sharingAvailable =
+    gadgetSharingAvailable(info) || (info !== "loading" && info.gadget_shared_list === true);
   const shared = useSharedGadgets(sharingAvailable);
   const shelf = useGadgetShelf();
   const [creating, setCreating] = useState(false);
