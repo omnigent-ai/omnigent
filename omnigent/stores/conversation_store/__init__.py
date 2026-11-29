@@ -209,6 +209,34 @@ SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY = "omnigent.scheduled_task_worktree_sou
 SCHEDULED_TASK_RUN_LABEL_KEY = "omnigent.scheduled_task_run"
 SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY = "omnigent.scheduled_task_initial_run"
 SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX = "omnigent.pending_scheduled_run."
+# Server-owned: the web composer's running /loop for one user (the suffix hashes the
+# user), holding its timer's task id so a new loop replaces it and a stop finds it.
+LOOP_TIMER_LABEL_PREFIX = "omnigent.loop_timer."
+# Server-owned: set once another session supersedes this one (/clear, /rewind). No loop
+# arms or fires here afterwards, so one armed as its viewers moved on can't tick unseen.
+LOOP_TIMER_SUPERSEDED_LABEL_KEY = LOOP_TIMER_LABEL_PREFIX + "superseded"
+LOOP_MOVE_PENDING_PREFIX = "pending:"
+
+
+class LoopSessionSupersededError(Exception):
+    """The source no longer accepts a new loop."""
+
+
+def loop_timer_label_key(user_id: str | None) -> str:
+    """
+    The label naming *user_id*'s running ``/loop`` timer in a session.
+
+    A loop's firing checks that this label still names it, so a timer the label no
+    longer names, however it was left behind, retires itself instead of ticking on.
+
+    :param user_id: Authenticated user id, or ``None`` in single-user / no-auth mode
+        (→ the ``local`` sentinel).
+    :returns: ``"omnigent.loop_timer.<sha256(user)[:16]>"``.
+    """
+    user_key = (user_id or _PINNED_LABEL_LOCAL_USER).encode()
+    return LOOP_TIMER_LABEL_PREFIX + hashlib.sha256(user_key).hexdigest()[:16]
+
+
 # The run whose agent has appended real activity; copied history never sets it.
 SCHEDULED_TASK_ACTIVITY_LABEL_KEY = "omnigent.scheduled_task_activity"
 
@@ -1469,6 +1497,26 @@ class ConversationStore(ABC):
         """
         ...
 
+    def get_labels(self, conversation_id: str, keys: tuple[str, ...]) -> dict[str, str]:
+        """
+        Read only the named labels of a conversation.
+
+        For callers that check a few fixed keys: the read is bounded by *keys*
+        however many labels the conversation carries. This default loads the
+        conversation; SQL stores override it to select just those rows.
+
+        :param conversation_id: The conversation to read, e.g. ``"conv_abc123"``.
+        :param keys: The exact label keys wanted, e.g.
+            ``("omnigent.scheduled_task_run",)``.
+        :returns: The labels among *keys* that are set, e.g.
+            ``{"omnigent.scheduled_task_run": "run_abc"}``; empty for a missing
+            conversation.
+        """
+        conversation = self.get_conversation(conversation_id)
+        if conversation is None:
+            return {}
+        return {key: conversation.labels[key] for key in keys if key in conversation.labels}
+
     def replace_label_if(
         self,
         conversation_id: str,
@@ -1503,6 +1551,14 @@ class ConversationStore(ABC):
             self.set_labels(conversation_id, {key: value})
         return True
 
+    def arm_loop(self, conversation_id: str, user_id: str | None, timer_id: str) -> str | None:
+        """Record a loop and return the previous timer ID. Concurrent stores must serialize
+        this change with supersession and stop on the same source.
+        """
+        if self.get_labels(conversation_id, (LOOP_TIMER_SUPERSEDED_LABEL_KEY,)):
+            raise LoopSessionSupersededError
+        return self.swap_label(conversation_id, loop_timer_label_key(user_id), timer_id)
+
     def swap_label(self, conversation_id: str, key: str, value: str) -> str | None:
         """
         Set one label and return the value it replaced.
@@ -1517,8 +1573,7 @@ class ConversationStore(ABC):
         :raises RuntimeError: If other writers kept changing the label.
         """
         for _ in range(_LABEL_SWAP_ATTEMPTS):
-            conversation = self.get_conversation(conversation_id)
-            previous = conversation.labels.get(key) if conversation is not None else None
+            previous = self.get_labels(conversation_id, (key,)).get(key)
             if self.replace_label_if(conversation_id, key, expected=previous, value=value):
                 return previous
         raise RuntimeError(f"label {key!r} on {conversation_id!r} kept changing")

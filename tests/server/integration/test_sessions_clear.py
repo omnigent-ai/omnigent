@@ -11,7 +11,11 @@ SDK client.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
+import time
+import uuid
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -38,10 +42,18 @@ from omnigent.server.managed_hosts import (
 from omnigent.server.routes import sessions as sessions_module
 from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes.sessions import routes_core
+from omnigent.server.scheduled.dispatch_scheduler import StartupLease
+from omnigent.server.scheduled.fire import ClaimedRunExecutor, FireDeps
+from omnigent.server.scheduled.schedule import next_scheduled_time, timer_rule
+from omnigent.stores.conversation_store import (
+    LOOP_TIMER_SUPERSEDED_LABEL_KEY,
+    loop_timer_label_key,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests.server.helpers import create_test_agent
 from tests.server.integration._session_continuation import (
     _EDITOR,
@@ -230,6 +242,8 @@ async def test_claude_sdk_clear_moves_to_a_fresh_session_on_the_same_placement(
     repos = ["https://github.com/acme/api", "https://github.com/acme/web#main"]
     sandbox_labels = {**managed_repo_labels(repos), REQUESTED_HOST_ID_LABEL_KEY: _HOST_ID}
     store.set_labels(source_id, sandbox_labels)
+    # A /loop running in the source: its viewers are about to move on.
+    store.set_labels(source_id, {loop_timer_label_key(None): "st_loop"})
     store.update_conversation(
         source_id, cost_control_mode_override="on", subagent_routing_override="on"
     )
@@ -271,6 +285,10 @@ async def test_claude_sdk_clear_moves_to_a_fresh_session_on_the_same_placement(
     assert fork.labels["team"] == "core"
     # A relaunch of the shared sandbox still re-clones the repositories.
     assert {key: fork.labels.get(key) for key in sandbox_labels} == sandbox_labels
+    # The loop neither follows unseen nor ticks on behind: the source is marked
+    # superseded, where no loop fires or arms, and the new session starts with none.
+    assert not [key for key in fork.labels if key.startswith("omnigent.loop_timer.")]
+    assert LOOP_TIMER_SUPERSEDED_LABEL_KEY in store.get_conversation(source_id).labels
     assert read_managed_repo_workspaces(fork.labels) == repos
     # Untitled, so the first message names it like any new chat.
     assert fork.title is None
@@ -481,6 +499,196 @@ async def test_claude_sdk_clear_still_redirects_when_the_notice_is_lost(
     assert store.get_conversation(new_id) is not None
     assert live_runner.superseded == [(source_id, new_id, "clear")]
     assert message_texts(store, source_id) == ["Q1", "A1", "Q2", "A2"]
+
+
+@pytest.mark.parametrize("failure", ["saving the mark", "releasing the source", "already marked"])
+async def test_claude_sdk_clear_that_fails_leaves_the_source_running_its_loops(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    live_runner: LiveRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """The mark ending the source's loops is part of the move, not a best-effort notice.
+
+    It is saved while the source is still whole, so a mark that can't be saved fails
+    the clear with the source untouched; and a clear that fails after it takes the
+    mark back, so the source still runs loops. A retry then moves the session.
+    """
+    resolve_harness_as(monkeypatch, "claude-sdk")
+    store = SqlAlchemyConversationStore(db_uri)
+    source_id = await create_placed_session(client, store)
+    runner_id = store.get_conversation(source_id).runner_id
+    if failure == "already marked":
+        store.set_labels(source_id, {LOOP_TIMER_SUPERSEDED_LABEL_KEY: "1"})
+    change = SqlAlchemyConversationStore.replace_label_if
+    clear_runner_id = SqlAlchemyConversationStore.clear_runner_id
+
+    def lose_the_mark(
+        self: SqlAlchemyConversationStore, conversation_id: str, key: str, **kwargs: Any
+    ) -> bool:
+        if key == LOOP_TIMER_SUPERSEDED_LABEL_KEY:
+            raise OmnigentError("database unavailable", code=ErrorCode.INTERNAL_ERROR)
+        return change(self, conversation_id, key, **kwargs)
+
+    def keep_the_source_bound(
+        self: SqlAlchemyConversationStore, conversation_id: str, **kwargs: Any
+    ) -> Any:
+        if conversation_id == source_id:
+            raise OmnigentError("database unavailable", code=ErrorCode.INTERNAL_ERROR)
+        return clear_runner_id(self, conversation_id, **kwargs)
+
+    with monkeypatch.context() as store_down:
+        if failure == "saving the mark":
+            store_down.setattr(SqlAlchemyConversationStore, "replace_label_if", lose_the_mark)
+        else:
+            store_down.setattr(
+                SqlAlchemyConversationStore, "clear_runner_id", keep_the_source_bound
+            )
+        failed = await client.post(
+            f"/v1/sessions/{source_id}/events", json={"type": "clear", "data": {}}
+        )
+
+    assert failed.status_code == 500, failed.text
+    assert live_runner.superseded == []
+    assert [
+        conv.id
+        for conv in store.list_conversations(limit=100, kind=None).data
+        if conv.host_id == _HOST_ID
+    ] == [source_id]
+    source = store.get_conversation(source_id)
+    assert source.runner_id == runner_id
+    assert source.labels.get(LOOP_TIMER_SUPERSEDED_LABEL_KEY) == (
+        "1" if failure == "already marked" else None
+    )
+
+    retried = await client.post(
+        f"/v1/sessions/{source_id}/events", json={"type": "clear", "data": {}}
+    )
+
+    assert retried.status_code == 202, retried.text
+    assert live_runner.superseded == [(source_id, retried.json()["session_id"], "clear")]
+    assert LOOP_TIMER_SUPERSEDED_LABEL_KEY in store.get_conversation(source_id).labels
+
+
+async def test_retry_finishes_the_placed_fork_after_detaching(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    live_runner: LiveRunner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    resolve_harness_as(monkeypatch, "claude-sdk")
+    store = SqlAlchemyConversationStore(db_uri)
+    source = await create_placed_session(client, store)
+    finish = SqlAlchemyConversationStore.replace_label_if
+    targets = []
+
+    def fail_final_write(
+        self: Any, session: str, key: str, *, expected: str | None, value: str | None
+    ) -> bool:
+        if session == source and expected and key == LOOP_TIMER_SUPERSEDED_LABEL_KEY and value:
+            targets.append(value)
+            raise OmnigentError("storage unavailable", code=ErrorCode.INTERNAL_ERROR)
+        return finish(self, session, key, expected=expected, value=value)
+
+    with monkeypatch.context() as failing:
+        failing.setattr(SqlAlchemyConversationStore, "replace_label_if", fail_final_write)
+        reply = await client.post(
+            f"/v1/sessions/{source}/events", json={"type": "clear", "data": {}}
+        )
+    assert reply.status_code == 500 and live_runner.superseded == []
+    assert store.get_conversation(source).runner_id is None
+    [target] = targets
+    retry = await client.post(f"/v1/sessions/{source}/events", json={"type": "clear", "data": {}})
+    assert retry.status_code == 202, retry.text
+    assert retry.json()["session_id"] == target
+    assert live_runner.superseded == [(source, target, "clear")]
+    assert store.get_conversation(source).labels[LOOP_TIMER_SUPERSEDED_LABEL_KEY] == target
+
+
+@pytest.mark.parametrize("detach_fails", [True, False], ids=["abort", "commit"])
+async def test_tick_during_clear_waits_for_the_handoff(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    live_runner: LiveRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    detach_fails: bool,
+) -> None:
+    resolve_harness_as(monkeypatch, "claude-sdk")
+    conversations = SqlAlchemyConversationStore(db_uri)
+    source = await create_placed_session(client, conversations)
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    tasks.configure_dispatch(True)
+    now = int(time.time())
+    task_id = uuid.uuid4().hex
+    task = tasks.create(
+        task_id,
+        "Loop: check CI",
+        "check CI",
+        timer_rule(120, repeat=True),
+        None,
+        conversations.get_conversation(source).agent_id,
+        "UTC",
+        session_mode="continue",
+        session_id=source,
+        host_id=_HOST_ID,
+        first_run_at=now,
+        kind="timer",
+        schedule_anchor=now - 120,
+    )
+    conversations.arm_loop(source, None, task_id)
+    # Capture delivery at the runner boundary. The route, claim, lease and stores are real.
+    dispatch = AsyncMock()
+    executor = ClaimedRunExecutor(
+        FireDeps(tasks, None, conversations, None, None, None), launch_dispatch=dispatch
+    )
+
+    async def fire_next() -> None:
+        current = tasks.get(task_id)
+        assert current is not None and current.next_run_at is not None
+        at = current.next_run_at
+        run = tasks.claim_scheduled_run(
+            current,
+            now=at,
+            next_run_at=next_scheduled_time(current, at),
+            host_id=_HOST_ID,
+            lease_seconds=60,
+        )
+        assert run is not None
+        await executor.fire(current, StartupLease(tasks, run, now=lambda: at, lease_seconds=60))
+
+    detaching, release = threading.Event(), threading.Event()
+    detach = SqlAlchemyConversationStore.clear_runner_id
+
+    def pause(self: Any, session_id: str, **kwargs: Any) -> Any:
+        if session_id == source:
+            detaching.set()
+            assert release.wait(10)
+            if detach_fails:
+                raise OmnigentError("cannot detach", code=ErrorCode.INTERNAL_ERROR)
+        return detach(self, session_id, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "clear_runner_id", pause)
+    clear = asyncio.create_task(
+        client.post(f"/v1/sessions/{source}/events", json={"type": "clear", "data": {}})
+    )
+    try:
+        assert await asyncio.to_thread(detaching.wait, 10)
+        await fire_next()
+        dispatch.assert_not_awaited()
+        assert tasks.get(task_id) is not None
+    finally:
+        release.set()
+    result = await clear
+    assert result.status_code == (500 if detach_fails else 202), result.text
+    await fire_next()
+    if detach_fails:
+        dispatch.assert_awaited_once()
+        assert dispatch.await_args.args[1].id == task.id
+        assert dispatch.await_args.args[1].prompt == "check CI"
+    else:
+        dispatch.assert_not_awaited()
+        assert tasks.get(task_id) is None
 
 
 async def test_claude_sdk_clear_re_addresses_a_runner_that_moved_before_release(

@@ -118,7 +118,7 @@ A worker's first message starts with your instructions, then gives the item's te
 2. Deploy a release that reads timers to every server sharing the database, with `session_timers` off.
 3. Turn `session_timers` on.
 
-Turning `session_timers` off stops saving new timers, which then stay in the runner, but not existing ones: they keep firing and can still be cancelled. Before moving any server to a release that can't read timers:
+Turning `session_timers` off stops saving new timers, which then stay in the runner, but not existing ones: they keep firing and can still be cancelled. Enable the separate `session_loops` feature only after every scheduler sharing the database understands loop messages. Turning it off refuses new loops. Existing loops can still be cancelled through the timer endpoint. Drain them before rolling back to a scheduler that treats their prompts as hidden wakes. Before moving any server to a release that can't read timers:
 
 1. Turn the feature off.
 2. Cancel the repeating timers, with `sys_timer_cancel` or `DELETE /v1/sessions/<session_id>/timers/<timer_id>`. Their owners can list them with `GET /v1/scheduled-tasks?kind=all`.

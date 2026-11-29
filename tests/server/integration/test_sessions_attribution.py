@@ -13,6 +13,7 @@ runner is needed), and the GET read path that surfaces it.
 from __future__ import annotations
 
 import asyncio
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -27,10 +28,15 @@ from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER
 from omnigent.server.routes._auth_helpers import attribution_user
 from omnigent.server.routes.sessions import _build_new_item
+from omnigent.server.scheduled.schedule import timer_rule
 from omnigent.server.schemas import SessionEventInput
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
+from omnigent.stores.conversation_store import (
+    LOOP_TIMER_SUPERSEDED_LABEL_KEY,
+    loop_timer_label_key,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -38,6 +44,7 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import (
     SqlAlchemyPermissionStore,
 )
+from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests.server.helpers import create_test_agent
 
 _RUNNER_BINDING_TOKEN = "runner-created-by-token"
@@ -394,12 +401,15 @@ async def test_bound_runner_can_update_native_approval_mode(
     "poster,expected_status",
     [("editor", 403), ("manager", 403), ("owner", 202), ("bound-runner", 202)],
 )
+@pytest.mark.parametrize("native_event", ["transcript", "supersession"])
 async def test_external_transcript_requires_owner_or_bound_runner(
     auth_client: httpx.AsyncClient,
     db_uri: str,
     poster: str,
     expected_status: int,
     batched: bool,
+    native_event: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Editors can no longer publish transcripts; owners and bound runners can."""
     session_id = _seed_shared_session(
@@ -425,6 +435,37 @@ async def test_external_transcript_requires_owner_or_bound_runner(
             "response_id": "resp_transcript_authority",
         },
     }
+    redirects = []
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events._publish_session_superseded",
+        lambda source, target: redirects.append((source, target)),
+    )
+    conversations = SqlAlchemyConversationStore(db_uri)
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    named = {}
+    if native_event == "supersession":
+        event = {
+            "type": "external_session_superseded",
+            "data": {"target_conversation_id": uuid.uuid4().hex},
+        }
+        agent = await create_test_agent(auth_client, user="owner@example.com")
+        for user in ("owner@example.com", "editor@example.com"):
+            task_id = uuid.uuid4().hex
+            tasks.create(
+                task_id,
+                "Loop: check CI",
+                "check CI",
+                timer_rule(120, repeat=True),
+                user,
+                agent["id"],
+                "UTC",
+                session_mode="continue",
+                session_id=session_id,
+                first_run_at=120,
+                kind="timer",
+            )
+            conversations.arm_loop(session_id, user, task_id)
+            named[loop_timer_label_key(user)] = task_id
     response = await auth_client.post(
         f"/v1/sessions/{session_id}/events",
         json=[event] if batched else event,
@@ -432,7 +473,20 @@ async def test_external_transcript_requires_owner_or_bound_runner(
     )
     assert response.status_code == expected_status, response.text
     items = SqlAlchemyConversationStore(db_uri).list_items(session_id)
-    assert len(items.data) == (1 if expected_status == 202 else 0)
+    assert len(items.data) == (1 if expected_status == 202 and native_event == "transcript" else 0)
+    if native_event == "supersession":
+        assert redirects == (
+            [(session_id, event["data"]["target_conversation_id"])]
+            if expected_status == 202
+            else []
+        )
+        labels = conversations.get_conversation(session_id).labels
+        assert (LOOP_TIMER_SUPERSEDED_LABEL_KEY in labels) == (expected_status == 202)
+        if expected_status != 202:
+            assert all(
+                labels.get(key) == timer and tasks.get(timer).state == "active"
+                for key, timer in named.items()
+            )
 
 
 @pytest.mark.asyncio

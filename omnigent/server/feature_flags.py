@@ -47,6 +47,7 @@ class Feature(StrEnum):
     AUTOMATIONS_V2 = "automations_v2"
     ONE_TIME_AUTOMATIONS = "one_time_automations"
     SESSION_TIMERS = "session_timers"
+    SESSION_LOOPS = "session_loops"
     SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
     SIDEBAR_WINDOWED_ROWS = "sidebar_windowed_rows"
     CHAT_COMPOSER_CODEMIRROR = "chat_composer_codemirror"
@@ -167,6 +168,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.24.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.SESSION_LOOPS,
+        description="Create repeating composer prompts after all schedulers support loop timers",
+        owner="server",
+        review_by_release="0.26.0",
         frontend_visible=False,
     ),
     FeatureDefinition(

@@ -6109,6 +6109,15 @@ def _publish_interrupted(session_id: str, response_id: str | None = None) -> Non
     session_stream.publish(session_id, payload)
 
 
+async def _stop_superseded_loops(session_id: str, conversation_store: ConversationStore) -> None:
+    """Fence native supersession before publishing its redirect. Storage failures propagate."""
+    from omnigent.stores.conversation_store import LOOP_TIMER_SUPERSEDED_LABEL_KEY
+
+    await asyncio.to_thread(
+        conversation_store.set_labels, session_id, {LOOP_TIMER_SUPERSEDED_LABEL_KEY: "1"}
+    )
+
+
 def _publish_session_superseded(
     session_id: str,
     target_conversation_id: str,
@@ -11752,6 +11761,7 @@ def _reject_server_reserved_label_seed(
     from omnigent.stores.conversation_store import (
         CREATED_BY_SESSION_LABEL_KEY,
         FAMILY_PIN_LABEL_PREFIX,
+        LOOP_TIMER_LABEL_PREFIX,
         SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
         SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
         SCHEDULED_TASK_LAUNCH_LABEL_KEY,
@@ -11765,6 +11775,8 @@ def _reject_server_reserved_label_seed(
 
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
         raise OmnigentError("Family pins are server-owned", code=ErrorCode.INVALID_INPUT)
+    if any(key.startswith(LOOP_TIMER_LABEL_PREFIX) for key in labels):
+        raise OmnigentError("Loop labels are server-internal", code=ErrorCode.INVALID_INPUT)
     if any(key.startswith(SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX) for key in labels):
         raise OmnigentError(
             "Scheduled run labels are server-internal", code=ErrorCode.INVALID_INPUT
@@ -13619,6 +13631,7 @@ __all__ = [
     "_start_managed_launch_task",
     "_stop_session_host_runner",
     "_stop_session_via_runner",
+    "_stop_superseded_loops",
     "_stored_file_to_resource",
     "_stream_live_events",
     "_structured_ask_user_question",

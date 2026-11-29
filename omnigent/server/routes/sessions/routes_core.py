@@ -220,6 +220,7 @@ from omnigent.server.routes._sessions.helpers import (
     _session_status_from_cache,
     _set_read_state,
     _start_managed_launch_task,
+    _stop_superseded_loops,
     _surface_model_change_forward_failure,
     _title_content_from_item,
     _validate_terminal_launch_args,
@@ -297,6 +298,8 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY as _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
 )
 from omnigent.stores.conversation_store import (
+    LOOP_MOVE_PENDING_PREFIX,
+    LOOP_TIMER_SUPERSEDED_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     PROJECT_LABEL_KEY,
@@ -6162,14 +6165,62 @@ def register_core_routes(
         moving = contextlib.ExitStack()
         moving.enter_context(_mark_session_moving(source.id))
 
+        async def commit_fence(pending: str, target: str) -> None:
+            committed = await asyncio.to_thread(
+                conversation_store.replace_label_if,
+                source.id,
+                LOOP_TIMER_SUPERSEDED_LABEL_KEY,
+                expected=pending,
+                value=target,
+            )
+            if not committed:
+                current = await asyncio.to_thread(conversation_store.get_conversation, source.id)
+                if (
+                    current is not None
+                    and current.labels.get(LOOP_TIMER_SUPERSEDED_LABEL_KEY) != target
+                ):
+                    raise OmnigentError(
+                        "The session move changed. Reload the session.", code=ErrorCode.CONFLICT
+                    )
+
         async def move() -> str:
             with moving:
                 from omnigent.server.routes.sessions.routes_events import (
                     _raise_if_runner_on_another_replica,
                 )
 
-                # A saved startup input still to be delivered is a turn waiting to
-                # start. Checked once moving, so no new one can be saved meanwhile.
+                pending_prefix = f"{LOOP_MOVE_PENDING_PREFIX}{reason}:{before_item_id or ''}:"
+                marker = source.labels.get(LOOP_TIMER_SUPERSEDED_LABEL_KEY, "")
+                if marker.startswith(LOOP_MOVE_PENDING_PREFIX):
+                    if not marker.startswith(pending_prefix):
+                        raise OmnigentError(
+                            "Finish the previous session move first.", code=ErrorCode.CONFLICT
+                        )
+                    runner, target = marker.removeprefix(pending_prefix).rsplit(":", 1)
+                    await _require_access_and_level(
+                        user_id, target, LEVEL_OWNER, permission_store, conversation_store
+                    )
+                    if source.runner_id is not None:
+                        if source.runner_id != runner:
+                            raise OmnigentError(
+                                "The source binding changed during its move.",
+                                code=ErrorCode.CONFLICT,
+                            )
+                        await _raise_if_runner_on_another_replica(
+                            source, request.app.state, conversation_store
+                        )
+                        await _update_session(
+                            request,
+                            source.id,
+                            UpdateSessionRequest(runner_id=""),
+                            include_usage=False,
+                        )
+                    await commit_fence(marker, target)
+                    _announce_session_added(user_id, target)
+                    _publish_session_superseded(source.id, target, reason=reason)
+                    return target
+
+                # A saved startup input waiting for delivery counts as a turn in progress.
                 startup = getattr(request.app.state, "startup_inputs", None)
                 if startup is not None and await startup.has_undelivered(source.id):
                     raise OmnigentError(
@@ -6228,6 +6279,9 @@ def register_core_routes(
                 # Set once the fork is sent to the runner, which may set it up
                 # (or still be doing so) even when the bind then fails.
                 runner_dispatched = False
+                pending = f"{pending_prefix}{source.runner_id}:{fork_id}"
+                preparing = False
+                handed_off = False
                 try:
                     fork = await _fork_session(
                         request,
@@ -6307,6 +6361,25 @@ def register_core_routes(
                                     conversation_store.clear_runner_id, fork.id
                                 )
                     if runner_bound and host_bound:
+                        preparing = await asyncio.to_thread(
+                            conversation_store.replace_label_if,
+                            source.id,
+                            LOOP_TIMER_SUPERSEDED_LABEL_KEY,
+                            expected=None,
+                            value=pending,
+                        )
+                        if not preparing:
+                            current = await asyncio.to_thread(
+                                conversation_store.get_labels,
+                                source.id,
+                                (LOOP_TIMER_SUPERSEDED_LABEL_KEY,),
+                            )
+                            existing = current.get(LOOP_TIMER_SUPERSEDED_LABEL_KEY)
+                            if not existing or existing.startswith(LOOP_MOVE_PENDING_PREFIX):
+                                raise OmnigentError(
+                                    "This chat already has a move in progress.",
+                                    code=ErrorCode.CONFLICT,
+                                )
                         # As native /clear does: the fork now holds the runner, so
                         # stopping or archiving the source must not stop it. The
                         # source keeps its host and resumes on a relaunched runner.
@@ -6317,11 +6390,31 @@ def register_core_routes(
                                 UpdateSessionRequest(runner_id=""),
                                 include_usage=False,
                             )
-                        except OmnigentError as exc:
-                            # A source deleted meanwhile has nothing left to detach.
-                            if exc.code != ErrorCode.NOT_FOUND:
+                        except Exception:
+                            handed_off = True  # preserve the fork if the binding cannot be read
+                            current = await asyncio.to_thread(
+                                conversation_store.get_conversation, source.id
+                            )
+                            if current is not None and current.runner_id is not None:
+                                handed_off = current.runner_id != source.runner_id
                                 raise
+                        handed_off = True
+                        if preparing:
+                            await commit_fence(pending, fork.id)
+                    else:
+                        await _stop_superseded_loops(source.id, conversation_store)
                 except Exception:
+                    if handed_off:
+                        # The placed fork now owns the runner. A retry finalizes this same move.
+                        raise
+                    if preparing:
+                        await asyncio.to_thread(
+                            conversation_store.replace_label_if,
+                            source.id,
+                            LOOP_TIMER_SUPERSEDED_LABEL_KEY,
+                            expected=pending,
+                            value=None,
+                        )
                     # Leave no fork for a retry to duplicate, nor its runner session.
                     if runner_dispatched:
                         await _release_unreturned_runner_session(
