@@ -211,15 +211,6 @@ def register_gadget_permissions_routes(
                 "or Can manage (3)",
                 code=ErrorCode.INVALID_INPUT,
             )
-        mode = await asyncio.to_thread(gadget_share_mode, gadget_store, gadget)
-        if body.level not in GADGET_GRANT_LEVELS_BY_MODE[mode]:
-            raise OmnigentError(
-                "This gadget is shared as a template, so every grant is Can use as template (0)"
-                if mode == "template"
-                else "This gadget is shared as a gadget: Can view (1), Can edit (2) or Can "
-                "manage (3). Share it as a template to grant Can use as template.",
-                code=ErrorCode.INVALID_INPUT,
-            )
         # A gadget has no working directory, so a restricted mode only limits the level.
         await asyncio.to_thread(
             require_sharing_mode_allows_grant,
@@ -243,13 +234,31 @@ def register_gadget_permissions_routes(
                 code=ErrorCode.INVALID_INPUT,
             )
         target = await asyncio.to_thread(store.get_user, grantee)
-        with target_account_scope(grantee, target.account_generation if target else None):
-            await asyncio.to_thread(store.ensure_user, grantee)
-            grant = await asyncio.to_thread(
-                lambda: store.grant_for_gadget(
+
+        def grant_in_mode() -> GadgetPermission:
+            # Under the gadget's lifecycle lock, which a change of share mode also takes, so a
+            # grant never lands in the other mode: a Can view grant on a gadget that just
+            # became a template would reach its data.
+            with gadget_store.gadget_files(gadget.id).exclusive("lifecycle") as held:
+                if not held:
+                    raise OmnigentError("The gadget is busy; try again", code=ErrorCode.CONFLICT)
+                mode = gadget_share_mode(gadget_store, gadget)
+                if level not in GADGET_GRANT_LEVELS_BY_MODE[mode]:
+                    raise OmnigentError(
+                        "This gadget is shared as a template, so every grant is Can use as "
+                        "template (0)"
+                        if mode == "template"
+                        else "This gadget is shared as a gadget: Can view (1), Can edit (2) or "
+                        "Can manage (3). Share it as a template to grant Can use as template.",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
+                store.ensure_user(grantee)
+                return store.grant_for_gadget(
                     grantee, gadget.id, level, ensure_minimum=body.ensure_minimum
                 )
-            )
+
+        with target_account_scope(grantee, target.account_generation if target else None):
+            grant = await asyncio.to_thread(grant_in_mode)
         # A deletion that ran meanwhile already forgot the gadget's grants; drop this one
         # too, so no grant outlives its gadget.
         if await asyncio.to_thread(gadget_store.get, gadget.id) is None:

@@ -952,13 +952,14 @@ class GadgetService:
         mode = body.get("mode")
         if mode not in SHARE_MODES:
             raise InvalidInput("mode must be gadget or template")
-        if mode != self._settings(gadget)["mode"]:
-            if self.access.has_grants(gadget.id):
-                raise Conflict(
-                    "Remove everyone it is shared with before changing how it is shared",
-                    reason="grants_exist",
-                )
-            with self._lifecycle(gadget):
+        # Under the lock every grant takes, so no grant of the old mode lands meanwhile.
+        with self._lifecycle(gadget):
+            if mode != self._settings(gadget)["mode"]:
+                if self.access.has_grants(gadget.id):
+                    raise Conflict(
+                        "Remove everyone it is shared with before changing how it is shared",
+                        reason="grants_exist",
+                    )
                 self._save_settings(gadget, mode=mode)
         return self._app(gadget, permissions)
 

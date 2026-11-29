@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -1053,3 +1054,46 @@ async def test_template_routes_are_off_where_gadgets_cant_be_shared(
             f"/v1/gadgets/templates/{gadget['template_id']}/use", json={}, headers=_as(ALICE)
         )
         assert listed.status_code == 403 and made.status_code == 403, (listed.text, made.text)
+
+
+async def test_a_grant_and_a_share_mode_change_never_cross(
+    client: httpx.AsyncClient, stores: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A grant takes the lock a mode change holds while it checks for grants and saves, and
+    reads the mode under it: a Can view grant can't land just after the gadget became a
+    template, where it would reach the gadget's data."""
+    import threading
+
+    from omnigent.gadgets import access as access_module
+
+    gadget = await _published(client)
+    base = f"/v1/gadgets/{gadget['id']}"
+    checking, release = threading.Event(), threading.Event()
+    real = access_module.PermissionStoreGadgetAccess.has_grants
+
+    def has_grants(self, gadget_id: str) -> bool:  # type: ignore[no-untyped-def]
+        # The switch has seen no grants and holds the lock until released.
+        found = real(self, gadget_id)
+        checking.set()
+        release.wait(timeout=10)
+        return found
+
+    monkeypatch.setattr(access_module.PermissionStoreGadgetAccess, "has_grants", has_grants)
+    switch = asyncio.create_task(
+        client.put(f"{base}/share-mode", json={"mode": "template"}, headers=_as(ALICE))
+    )
+    await asyncio.to_thread(checking.wait, 10)
+    racing = await client.put(
+        f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
+    )
+    release.set()
+    switched = await switch
+
+    assert switched.status_code == 200 and switched.json()["share_mode"] == "template"
+    # Refused while the switch held the lock, never granted in the old mode.
+    assert racing.status_code in (400, 409), racing.text
+    assert stores.permissions.list_for_gadget(gadget["id"])[0] == []
+    after = await client.put(
+        f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
+    )
+    assert after.status_code == 400, after.text
