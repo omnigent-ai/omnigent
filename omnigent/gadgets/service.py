@@ -771,8 +771,11 @@ class GadgetService:
         if stored is not None and stored.value.get("name") != gadget.name:
             try:
                 with self._files(gadget).exclusive("lifecycle") as held:
-                    if held:
-                        settings = self._save_settings(gadget, name=gadget.name)
+                    # Read again under the lock: a rename that finished since this request
+                    # read the gadget must not be undone with its old name.
+                    current = self.store.get(gadget.id) if held else None
+                    if current is not None:
+                        settings = self._save_settings(current, name=current.name)
             except (StoreError, OSError):
                 _log.warning("could not repair a gadget's settings name", exc_info=True)
         return settings
@@ -1232,8 +1235,11 @@ class GadgetService:
             raise CorruptData("Published frontend content changed outside the gadget service")
         return template_id, settings, revision
 
-    def _shelve_template(self, template_id: str) -> None:
-        """Note a template link the viewer opened, newest first, capped; best effort."""
+    def _shelve_template(self, template_id: str, settings: dict) -> None:
+        """Note a template link the viewer opened, newest first, capped; best effort. The
+        viewer's own templates aren't shared with them, so they aren't noted."""
+        if self._owns_template(settings):
+            return
         try:
             current = self._shelf.get("templates", "all")
             items = current.value.get("items") if current is not None else None
@@ -1250,6 +1256,12 @@ class GadgetService:
             self._save_shelf("templates", "all", current, {"items": entries[:MAX_OPENED_GADGETS]})
         except (StoreError, OSError):
             _log.warning("could not record an opened template on the shelf", exc_info=True)
+
+    def _owns_template(self, settings: dict) -> bool:
+        return (
+            settings.get("owner_id") == self.viewer.user_id
+            and settings.get("owner_registration") == self.viewer.registration
+        )
 
     def _template_item(self, template_id: str, settings: dict, revision: dict) -> dict:
         owner = settings["owner_id"]
@@ -1278,7 +1290,7 @@ class GadgetService:
         """A template the viewer opened by its link: its name, owner and published revision's
         summary. Records the link on the viewer's shelf (``shelf/templates/all``)."""
         found = self._template(template_id)
-        self._shelve_template(found[0])
+        self._shelve_template(found[0], found[1])
         return self._template_item(*found)
 
     def templates(self, limit: Any = MAX_SHARED_GADGETS, cursor: Any = None) -> dict:
@@ -1326,8 +1338,10 @@ class GadgetService:
                 continue
             try:
                 found = self._template(entry["template_id"])
+                if self._owns_template(found[1]):
+                    raise NotFound("The viewer's own template")
             except NotFound:
-                forgotten = True  # Gone, or no longer shared with the viewer: forgotten.
+                forgotten = True  # Gone, no longer shared with the viewer, or theirs.
                 continue
             except (Conflict, CorruptData):
                 # Unavailable for now (being published, or unreadable): kept for later.
@@ -1719,6 +1733,13 @@ class GadgetService:
         ``html``) and the base's other fields unless the request gives them, so a small
         change to a large page need not send the page again.
         """
+        if "starter_collections" in body:
+            # Refused rather than ignored, derived or not, so a caller from before defaults
+            # learns why its template starts empty.
+            raise InvalidInput(
+                "starter_collections was replaced by collection_defaults: give the records a "
+                "gadget made from this one starts with"
+            )
         gadget, permissions = self._resolve(app_id)
         self._require(permissions, "publish")
         if body.get("base_revision_id") is not None:
@@ -1752,13 +1773,6 @@ class GadgetService:
         scopes = _collection_scopes(body.get("collection_scopes"), collections, constraints)
         if scopes:
             value["collection_scopes"] = scopes
-        if "starter_collections" in body:
-            # Refused rather than ignored, so a caller from before defaults learns why its
-            # template starts empty.
-            raise InvalidInput(
-                "starter_collections was replaced by collection_defaults: give the records a "
-                "gadget made from this one starts with"
-            )
         defaults = _collection_defaults(
             body.get("collection_defaults"), collections, scopes, constraints
         )

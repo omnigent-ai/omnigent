@@ -321,22 +321,28 @@ def test_a_malformed_default_reference_is_invalid_input_not_an_error(gadgets: Fi
         )
 
 
+@pytest.mark.parametrize("derived", [False, True])
 def test_starter_collections_from_an_earlier_client_are_refused_not_ignored(
-    gadgets: Fixture,
+    gadgets: Fixture, derived: bool
 ) -> None:
     owner = gadgets.service(1)
     app = owner.create("Synthetic course")
+    full = {
+        "html": "<main/>",
+        "sdk_version": 1,
+        "capabilities": [],
+        "collections": {"courses": {"type": "object"}},
+    }
+    body = (
+        {
+            "base_revision_id": owner.create_revision(app["id"], full)["id"],
+            "html": "<main>2</main>",
+        }
+        if derived
+        else full
+    )
     with pytest.raises(InvalidInput, match="replaced by collection_defaults"):
-        owner.create_revision(
-            app["id"],
-            {
-                "html": "<main/>",
-                "sdk_version": 1,
-                "capabilities": [],
-                "collections": {"courses": {"type": "object"}},
-                "starter_collections": ["courses"],
-            },
-        )
+        owner.create_revision(app["id"], {**body, "starter_collections": ["courses"]})
 
 
 def test_a_shelf_that_cant_be_written_never_fails_a_template_read(
@@ -490,3 +496,34 @@ def test_template_reads_lock_what_full_scope_writers_lock(gadgets: Fixture) -> N
     with PrefixedFiles(files, "code").exclusive("state/settings"):
         pass
     assert names == ["code/state/settings"]
+
+
+def test_a_stale_read_never_undoes_a_finished_rename(gadgets: Fixture) -> None:
+    owner = gadgets.service(1)
+    app = owner.create("First name")
+    created = revision(owner, app)
+    app = owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
+    owner.set_share_mode(app["id"], {"mode": "template"})
+    stale = gadgets.store.get(app["id"])  # Read with the first name.
+    owner.rename(app["id"], {"name": "Second name"})
+
+    # A read that resolved the gadget before the rename repairs nothing back.
+    owner._reconciled_settings(stale)
+
+    assert owner.template(app["template_id"])["name"] == "Second name"
+
+
+def test_an_owner_opening_their_own_link_doesnt_list_it_as_shared(gadgets: Fixture) -> None:
+    from tests.gadgets.test_gadget_opened import UnlistedAccess
+
+    access = UnlistedAccess(gadgets.store)
+    gadgets.access = access
+    owner = gadgets.service(1)
+    app = owner.create("Mine")
+    created = revision(owner, app)
+    app = owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
+
+    owner.template(app["template_id"])
+
+    assert owner.templates()["items"] == []
+    assert owner._shelf.get("templates", "all") is None

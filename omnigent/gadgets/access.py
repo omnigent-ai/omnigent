@@ -254,7 +254,9 @@ class PermissionStoreGadgetAccess(GadgetAccess):
             return False
         if owner_id in grants.deleted_accounts([owner_id]):
             return False
-        if owner_registration is not None and registrations.get(owner_id) != owner_registration:
+        # Unconditional, as for ordinary access: a username registered again (None included)
+        # never inherits the deleted account's template.
+        if registrations.get(owner_id) != owner_registration:
             return False
         level = grants.resolve_gadget_access(grants.caller_principals(viewer_id), template_id)
         return level is not None and level >= LEVEL_GADGET_TEMPLATE
