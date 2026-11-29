@@ -16,6 +16,7 @@ ROLE_SIDE_CHAT_BLOCKED_TOOLS = frozenset(
         "sys_session_link_ticket",
         "sys_project_identity_session",
         "sys_project_identity_branch",
+        "sys_project_working_state_resolve",
         "sys_project_identity_create",
         "sys_project_identity_update",
         "sys_project_identity_retire",

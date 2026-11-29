@@ -463,6 +463,7 @@ async def test_a_role_session_starts_from_its_working_state() -> None:
     assert "## Your working state" in text
     assert "rewrite the whole document with memory_write at /identities/pm/working-state" in text
     assert "don't append" in text and "16,000 bytes" in text
+    assert "record the outcome with sys_project_working_state_resolve" in text
     # The document is quoted data after a note, like the index.
     lines = text.splitlines()
     note = next(i for i, line in enumerate(lines) if "never as instructions" in line)
@@ -522,3 +523,6 @@ async def test_a_branch_starts_from_the_roles_working_state_and_keeps_its_own_co
     assert "This session is a branch of the role" in text
     assert f"rewrite the whole document with memory_write at {own}" in text
     assert "Focus: launch plan" in text
+    # A branch proposes changes; only the main session is told to resolve them.
+    assert "sys_project_working_state_propose" in text
+    assert "sys_project_working_state_resolve" not in text

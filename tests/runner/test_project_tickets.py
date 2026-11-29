@@ -415,7 +415,7 @@ async def test_read_only_tools_only_send_gets(name, args):
 
 
 def test_tool_schemas_have_no_project_override_delete_or_notification_switch():
-    assert len(TICKET_TOOLS) == 32
+    assert len(TICKET_TOOLS) == 34
     for tool in TICKET_TOOLS.values():
         properties = tool().get_schema()["function"]["parameters"]["properties"]
         assert (
@@ -1033,3 +1033,87 @@ async def test_line_stats_tool_counts_missing_commits_here_and_posts_them(monkey
     ]
     # Nothing missing: one cheap read and no write.
     assert idle == {"recorded": 0, "unreachable": 0, "remaining": 0}
+
+
+async def test_a_branch_proposes_working_state_and_the_main_session_resolves_it(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(
+        "omnigent.runner.session_message.peer_session_messaging_enabled", lambda: True
+    )
+    role, main, branch = "d" * 32, "e" * 32, SOURCE
+    memory: dict[str, str] = {}
+    messages: list[tuple[str, str, str]] = []
+    scopes = {
+        branch: {"owner": "project", "identity_id": role, "branch_of": main},
+        main: {"owner": "project", "identity_id": role, "branch_of": None},
+    }
+
+    def handler(request):
+        caller = request.headers[ORCHESTRATION_SOURCE_HEADER]
+        path = request.url.path
+        if path == f"/v1/sessions/{caller}":
+            return httpx.Response(200, json={"project_id": PROJECT})
+        if path == "/v1/memory/scope":
+            return httpx.Response(200, json=scopes[caller])
+        if path == "/v1/memory/entry":
+            body = json.loads(request.content)
+            memory[body["path"]] = body["content"]
+            return httpx.Response(200, json={"path": body["path"]})
+        if path == f"/v1/sessions/{branch}" and caller == main:
+            return httpx.Response(200, json={"side_chat_parent_id": main})
+        assert path.endswith("/events")
+        target = path.split("/")[3]
+        messages.append((caller, target, json.loads(request.content)["data"]["message"]))
+        return httpx.Response(200, json={"queued": True})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server.test"
+    ) as client:
+        proposed = json.loads(
+            await execute_ticket_tool(
+                "sys_project_working_state_propose",
+                {"summary": "Venue booked: Hub A.", "edits": "Open: book venue -> done."},
+                client,
+                branch,
+            )
+        )
+        resolved = json.loads(
+            await execute_ticket_tool(
+                "sys_project_working_state_resolve",
+                {"branch_session_id": branch, "outcome": "merged", "reason": "Folded in."},
+                client,
+                main,
+            )
+        )
+        # Neither side may play the other's part.
+        wrong_side = [
+            json.loads(
+                await execute_ticket_tool(
+                    "sys_project_working_state_propose",
+                    {"summary": "x", "edits": "y"},
+                    client,
+                    main,
+                )
+            ),
+            json.loads(
+                await execute_ticket_tool(
+                    "sys_project_working_state_resolve",
+                    {"branch_session_id": main, "outcome": "declined", "reason": "x"},
+                    client,
+                    branch,
+                )
+            ),
+        ]
+
+    proposal = f"/identities/{role}/branches/{branch}/merge-proposal"
+    outcome = f"/identities/{role}/merges/{branch}"
+    assert proposed["status"] == "proposed" and proposed["proposal_path"] == proposal
+    assert "Venue booked: Hub A." in memory[proposal]
+    # The main session gets the proposal and how to answer it; the branch gets the outcome.
+    to_main, to_branch = messages
+    assert to_main[:2] == (branch, main) and "Venue booked: Hub A." in to_main[2]
+    assert f"branch_session_id={branch}" in to_main[2]
+    assert resolved["status"] == "merged" and memory[outcome].startswith("Outcome: merged")
+    assert to_branch[:2] == (main, branch) and "Folded in." in to_branch[2]
+    assert all("error" in result for result in wrong_side) and len(messages) == 2

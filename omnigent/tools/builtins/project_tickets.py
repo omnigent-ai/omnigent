@@ -638,6 +638,59 @@ class SysProjectIdentityBranchTool(_TicketTool):
     arguments = BranchIdentity
 
 
+class ProposeWorkingState(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    summary: str = Field(
+        min_length=1,
+        max_length=3000,
+        description="What changed in this branch's thread that the role should know, "
+        "e.g. 'Venue booked: Hub A, 12 March'.",
+    )
+    edits: str = Field(
+        min_length=1,
+        max_length=12_000,
+        description="The suggested edits to the role's main working state: the lines to "
+        "add, change or drop, in plain words. The main session folds them in.",
+    )
+
+
+class SysProjectWorkingStateProposeTool(_TicketTool):
+    tool_name = "sys_project_working_state_propose"
+    help_text = (
+        "From a branch of a role: propose changes to the role's main working state when "
+        "your thread is done or the main one should know something. Saves the proposal in "
+        "your branch area and sends it to the role's main session, which applies, edits "
+        "or declines it and tells you the outcome. Only the main session writes the main "
+        "working state, so proposals from several branches never overwrite each other."
+    )
+    arguments = ProposeWorkingState
+
+
+class ResolveWorkingState(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    branch_session_id: str = Field(
+        min_length=1, max_length=64, description="The branch whose proposal this answers."
+    )
+    outcome: Literal["merged", "merged_with_edits", "declined"] = Field(
+        description="What you did with the proposal."
+    )
+    reason: str = Field(
+        min_length=1,
+        max_length=2000,
+        description="A short reason or summary of what you kept, for the branch.",
+    )
+
+
+class SysProjectWorkingStateResolveTool(_TicketTool):
+    tool_name = "sys_project_working_state_resolve"
+    help_text = (
+        "From a role's main session: record what you did with a branch's working-state "
+        "proposal after folding it into your working state with memory_write (or deciding "
+        "not to). Saves the outcome in the role's memory and tells the branch."
+    )
+    arguments = ResolveWorkingState
+
+
 class SaveProjectArtifact(BaseModel):
     model_config = ConfigDict(extra="forbid")
     path: str = Field(
@@ -1011,6 +1064,8 @@ TICKET_TOOL_CLASSES = (
     SysProjectIdentityRetireTool,
     SysProjectIdentitySessionTool,
     SysProjectIdentityBranchTool,
+    SysProjectWorkingStateProposeTool,
+    SysProjectWorkingStateResolveTool,
     SysProjectArtifactSaveTool,
     SysProjectArtifactListTool,
     SysProjectFileViewTool,

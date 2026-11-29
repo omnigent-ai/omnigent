@@ -50,6 +50,20 @@ def branch_working_state_path(identity_id: str, session_id: str) -> str:
     return f"{branch_area(identity_id, session_id)}/{WORKING_STATE}"
 
 
+def merge_proposal_path(identity_id: str, session_id: str) -> str:
+    """Where a branch keeps the change it last proposed to the role's working state."""
+    return f"{branch_area(identity_id, session_id)}/merge-proposal"
+
+
+# The main session records what it did with each branch's proposal here.
+MERGES = "merges"
+
+
+def merge_outcome_path(identity_id: str, session_id: str) -> str:
+    """Where the role's main session records the outcome of one branch's proposal."""
+    return f"{identity_area(identity_id)}/{MERGES}/{session_id}"
+
+
 def identity_area(identity_id: str) -> str:
     """The area one role writes, e.g. ``/identities/orchestrator`` for the Lead."""
     return f"{IDENTITIES_AREA}/{identity_id}"

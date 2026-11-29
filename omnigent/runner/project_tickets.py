@@ -241,6 +241,10 @@ async def execute_ticket_tool(
             return await _open_identity_session(body, project_id, request, client, source_id)
         if name == "sys_project_identity_branch":
             return await _branch_identity(body, project_id, request, client, source_id)
+        if name == "sys_project_working_state_propose":
+            return await _propose_working_state(body, request, client, source_id)
+        if name == "sys_project_working_state_resolve":
+            return await _resolve_working_state(body, request, client, source_id)
         if name == "sys_project_ticket_file":
             return await _file_in_other_project(body, project_id, request)
         if name == "sys_project_lead_message":
@@ -629,6 +633,113 @@ async def _branch_identity(
         )
         result["message_delivery"] = json.loads(delivery)
     return json.dumps(result, ensure_ascii=False)
+
+
+async def _propose_working_state(
+    body: dict[str, Any], request: Any, client: httpx.AsyncClient, source_id: str
+) -> str:
+    """Save a branch's proposed working-state change and send it to the main session."""
+    from omnigent.runner.session_message import execute_message_tool
+    from omnigent.server.project_memory import (
+        merge_outcome_path,
+        merge_proposal_path,
+        working_state_path,
+    )
+
+    scope = await request("GET", "/v1/memory/scope")
+    identity_id, main_id = scope.get("identity_id"), scope.get("branch_of")
+    if scope.get("owner") != "project" or not identity_id or not main_id:
+        return json.dumps(
+            {
+                "error": "Only a branch of a role proposes working-state changes; the main "
+                "session edits its working state with memory_write."
+            }
+        )
+    main_path = working_state_path(identity_id)
+    proposal_path = merge_proposal_path(identity_id, source_id)
+    outcome_path = merge_outcome_path(identity_id, source_id)
+    proposal = (
+        f"What changed:\n{body['summary']}\n\nSuggested edits to {main_path}:\n{body['edits']}"
+    )
+    await request(
+        "PUT",
+        "/v1/memory/entry",
+        json={
+            "path": proposal_path,
+            "content": proposal,
+            "description": f"This branch's working-state proposal; outcome at {outcome_path}",
+        },
+    )
+    message = (
+        f"Working-state proposal from your branch {source_id}.\n\n{proposal}\n\n"
+        f"You are the only writer of {main_path}: fold this in with memory_write, editing as "
+        "you see fit and keeping what other branches added, or decline it. Then call "
+        f"sys_project_working_state_resolve with branch_session_id={source_id}, the outcome "
+        f"and a short reason. The proposal is saved at {proposal_path}."
+    )
+    delivery = await execute_message_tool(
+        {"session_id": main_id, "message": message}, client, source_id
+    )
+    return json.dumps(
+        {
+            "status": "proposed",
+            "main_session_id": main_id,
+            "proposal_path": proposal_path,
+            "outcome_path": outcome_path,
+            "message_delivery": json.loads(delivery),
+        },
+        ensure_ascii=False,
+    )
+
+
+async def _resolve_working_state(
+    body: dict[str, Any], request: Any, client: httpx.AsyncClient, source_id: str
+) -> str:
+    """Record the main session's outcome for a branch's proposal and tell the branch."""
+    from omnigent.runner.session_message import execute_message_tool
+    from omnigent.server.project_memory import merge_outcome_path
+
+    scope = await request("GET", "/v1/memory/scope")
+    identity_id = scope.get("identity_id")
+    if scope.get("owner") != "project" or not identity_id or scope.get("branch_of"):
+        return json.dumps({"error": "Only a role's main session resolves its branches' proposals"})
+    branch_id = uuid_to_bytes(body["branch_session_id"]).hex()
+    branch = await request(
+        "GET",
+        f"/v1/sessions/{branch_id}",
+        params={"include_items": "false", "include_liveness": "false"},
+    )
+    parent = branch.get("side_chat_parent_id")
+    if not parent or uuid_to_bytes(parent).hex() != source_id:
+        return json.dumps({"error": f"Session {branch_id} isn't a branch of this session"})
+    outcome_path = merge_outcome_path(identity_id, branch_id)
+    outcome = body["outcome"].replace("_", " ")
+    await request(
+        "PUT",
+        "/v1/memory/entry",
+        json={
+            "path": outcome_path,
+            "content": f"Outcome: {outcome}\nBranch: {branch_id}\nReason: {body['reason']}",
+            "description": f"Working-state proposal from branch {branch_id}: {outcome}",
+        },
+    )
+    delivery = await execute_message_tool(
+        {
+            "session_id": branch_id,
+            "message": f"The main session {outcome} your working-state proposal: "
+            f"{body['reason']} (recorded at {outcome_path}).",
+        },
+        client,
+        source_id,
+    )
+    return json.dumps(
+        {
+            "status": body["outcome"],
+            "outcome_path": outcome_path,
+            "message_delivery": json.loads(delivery),
+        },
+        ensure_ascii=False,
+    )
 
 
 async def _save_artifact(

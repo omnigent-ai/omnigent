@@ -157,7 +157,16 @@ def working_state_guidance(
         + "- Keep it current as work moves: rewrite the whole document with memory_write "
         f"at {path}; don't append. Keep it under {MAX_CONTENT_BYTES:,} bytes.\n"
         "- Record where things stand and what's next, not a log of what you did. Durable "
-        "facts belong in their own memories."
+        "facts belong in their own memories.\n"
+        + (
+            "- Branches of this role propose changes to it. Fold each into the document "
+            "yourself, editing as needed and keeping what others added, or decline it; then "
+            "record the outcome with sys_project_working_state_resolve."
+            if path == main
+            else "- When your thread is done, or the main working state should know "
+            "something, propose the change with sys_project_working_state_propose; the main "
+            "session decides what goes in."
+        )
     )
     if content is WORKING_STATE_UNREAD:
         # Never "doesn't exist yet": the agent would overwrite a document it hasn't seen.
