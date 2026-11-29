@@ -149,6 +149,7 @@ afterEach(() => {
   cleanup();
   document.querySelectorAll("[data-test-scroller]").forEach((element) => element.remove());
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
   useChatStore.setState({ conversationId: null });
   lock.state = { isAtBottom: true, escapedFromLock: false, scrollTop: 0 };
@@ -226,6 +227,79 @@ it("mounts the incoming bottom first, and returns to a saved middle anchor", asy
   act(() => vi.advanceTimersByTime(50));
   await act(async () => {});
   expect(topVisibleRow(scrollEl)).toEqual(beforePrepend);
+});
+
+it("leaves bottom-following to the scroll lock when late row measurements consume spacer height", async () => {
+  vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"] });
+  const observers: { callback: ResizeObserverCallback; nodes: Set<Element> }[] = [];
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      nodes = new Set<Element>();
+      constructor(callback: ResizeObserverCallback) {
+        observers.push({ callback, nodes: this.nodes });
+      }
+      observe(node: Element) {
+        this.nodes.add(node);
+      }
+      unobserve(node: Element) {
+        this.nodes.delete(node);
+      }
+      disconnect() {
+        this.nodes.clear();
+      }
+    },
+  );
+  stubRowRects();
+  const scrollEl = makeScroller();
+  useChatStore.setState({ conversationId: "late-measure" });
+  const items = bubbles("late-measure");
+  const view = render(transcript(scrollEl, "late-measure", items), { container: scrollEl });
+  await act(async () => {});
+  act(() => vi.advanceTimersByTime(50));
+  await act(async () => {});
+  act(() => fireEvent.scroll(scrollEl));
+  await act(async () => {});
+  act(() => {
+    scrollEl.scrollTop = scrollEl.scrollHeight - viewport - 1;
+    fireEvent.scroll(scrollEl);
+  });
+  const bottom = scrollEl.scrollTop;
+  const row = scrollEl.querySelector<HTMLElement>("[data-bubble-key]")!;
+  const resize = (height: number) => {
+    vi.spyOn(row, "getBoundingClientRect").mockReturnValue({ height } as DOMRect);
+    act(() => {
+      for (const observer of observers) {
+        if (observer.nodes.has(row)) {
+          observer.callback(
+            [
+              { target: row, borderBoxSize: [{ blockSize: height }] },
+            ] as unknown as ResizeObserverEntry[],
+            {} as ResizeObserver,
+          );
+        }
+      }
+    });
+  };
+  // The spacer grows by the row's shrink, so the physical scroll height stays unchanged.
+  resize(rowHeight - 3);
+  await act(async () => {});
+  expect(scrollEl.scrollTop).toBe(bottom);
+  expect(scrollEl.scrollHeight - viewport - scrollEl.scrollTop).toBeLessThanOrEqual(1);
+
+  lock.state.isAtBottom = false;
+  lock.state.escapedFromLock = true;
+  view.rerender(transcript(scrollEl, "late-measure", items));
+  act(() => {
+    scrollEl.scrollTop -= 20;
+    fireEvent.scroll(scrollEl);
+    scrollEl.scrollTop += 1;
+    fireEvent.scroll(scrollEl);
+  });
+  const escaped = scrollEl.scrollTop;
+  resize(rowHeight - 5);
+  await act(async () => {});
+  expect(scrollEl.scrollTop).toBe(escaped - 2);
 });
 
 it("mounts the bottom when a scroll element attaches after an empty initial render", () => {
