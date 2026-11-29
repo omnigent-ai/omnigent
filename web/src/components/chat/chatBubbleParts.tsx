@@ -2345,6 +2345,7 @@ export function LatestTurnSpacer({
   conversationId,
   blockCount: blockCountProp,
   committedUserIds,
+  anchorBubbles,
   hasCommittedAnchor: hasCommittedAnchorProp,
   // Gap left above the pinned anchor. Defaults to clearing the top fade band;
   // with the Plan accordion pinned above (fade dropped, container already below
@@ -2366,6 +2367,7 @@ export function LatestTurnSpacer({
   conversationId?: string | null;
   blockCount?: number;
   committedUserIds?: ReadonlySet<string>;
+  anchorBubbles?: readonly Bubble[];
   hasCommittedAnchor?: boolean;
   topGapPx?: number;
   measureRef?: React.RefObject<(() => void) | null>;
@@ -2389,6 +2391,7 @@ export function LatestTurnSpacer({
     undefined,
   );
   const initialCommittedUserIdsRef = useRef<Set<string> | null>(null);
+  const initialAssistantTargetRef = useRef<string | null>(null);
   // Bounded rAF retries for capturing the anchor when committed blocks exist but
   // their rows haven't mounted yet (windowed transcript, published a frame
   // before the virtualizer fills its window). A resize we could observe isn't
@@ -2411,6 +2414,7 @@ export function LatestTurnSpacer({
     prevConversationIdRef.current = displayedConversationId;
     initialAnchorRef.current = undefined;
     initialCommittedUserIdsRef.current = null; // recomputed below from new blocks
+    initialAssistantTargetRef.current = null;
     captureAttemptsRef.current = 0;
     lastAnchorNodeRef.current = null;
     forceMeasureRef.current = true;
@@ -2431,6 +2435,19 @@ export function LatestTurnSpacer({
       }
       initialCommittedUserIdsRef.current = ids;
     }
+    // Pick the latest committed user from the model, not the current window.
+    const user = anchorBubbles?.findLast(
+      (bubble) => bubble.kind === "user" && initialCommittedUserIdsRef.current!.has(bubble.itemId),
+    );
+    if (user?.kind === "user") {
+      initialAnchorRef.current = { kind: "user", id: user.itemId };
+    } else {
+      const assistant = anchorBubbles?.findLast(
+        (bubble) =>
+          bubble.kind === "assistant" && bubble.items.some((item) => item.kind === "text"),
+      );
+      if (assistant?.kind === "assistant") initialAssistantTargetRef.current = assistant.stableId;
+    }
   }
 
   const measure = useCallback(() => {
@@ -2438,6 +2455,14 @@ export function LatestTurnSpacer({
     const spacerEl = spacerRef.current;
     if (!scrollEl || !spacerEl) return;
     if (initialAnchorRef.current === undefined) {
+      // Wait for the latest assistant row before selecting its visible text.
+      if (initialAssistantTargetRef.current !== null) {
+        const target = scrollEl.querySelector(
+          `[data-role="assistant"][data-response-stable-id="${CSS.escape(initialAssistantTargetRef.current)}"]`,
+        );
+        if (!target) return;
+        initialAssistantTargetRef.current = null;
+      }
       // Match DOM bubbles against committed blocks so an optimistic pending
       // send visible during this first layout can never become the anchor.
       // Defer capture until a bubble is actually mounted — on a windowed
