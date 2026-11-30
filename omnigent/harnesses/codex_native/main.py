@@ -2323,7 +2323,9 @@ def _codex_rollout_records_from_session_items(
                         ):
                             message = {
                                 **message,
-                                "arguments": _codex_replayed_arguments(message["arguments"]),
+                                "arguments": _codex_replayed_arguments(
+                                    message.get("name"), message["arguments"]
+                                ),
                             }
                         elif (
                             message.get("type")
@@ -2821,8 +2823,10 @@ def _codex_message_payload_from_session_item(item: _JsonObject) -> _JsonObject |
 _MAX_REPLAYED_ARGUMENTS_CHARS = 900_000
 
 
-def _codex_replayed_arguments(arguments: str) -> str:
-    """Replace oversized tool arguments with a bounded replay marker."""
+def _codex_replayed_arguments(name: object, arguments: str) -> str:
+    """Return a mirrored call's arguments as Codex replays them, bounded in size."""
+    if name == "apply_patch":
+        arguments = _codex_file_change_arguments_without_deleted_contents(arguments)
     if len(arguments) <= _MAX_REPLAYED_ARGUMENTS_CHARS:
         return arguments
     _logger.warning(
@@ -2976,12 +2980,10 @@ def _codex_function_call_payload_from_session_item(
             "Cannot synthesize Codex resume rollout: Omnigent function_call "
             f"{item_id!r} has non-string arguments."
         )
-    if name == "apply_patch":
-        arguments = _codex_file_change_arguments_without_deleted_contents(arguments)
     payload: _JsonObject = {
         "type": "function_call",
         "name": name,
-        "arguments": _codex_replayed_arguments(arguments),
+        "arguments": _codex_replayed_arguments(name, arguments),
         "call_id": call_id,
     }
     # The Responses API rejects a replayed namespaced call without it.

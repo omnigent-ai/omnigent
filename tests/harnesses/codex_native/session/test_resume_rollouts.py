@@ -670,7 +670,8 @@ def test_rollout_records_replay_arguments_at_the_limit_verbatim(compacted: bool)
     assert call["arguments"] == arguments
 
 
-def test_rollout_records_replay_deleted_files_without_their_contents() -> None:
+@pytest.mark.parametrize("compacted", [False, True])
+def test_rollout_records_replay_deleted_files_without_their_contents(compacted: bool) -> None:
     """A mirrored edit replays a deleted file by path, as the model's patch named it."""
     changes = [
         {
@@ -685,7 +686,7 @@ def test_rollout_records_replay_deleted_files_without_their_contents() -> None:
         },
     ]
 
-    call, _output = _replayed_function_calls(json.dumps({"changes": changes}))
+    call, _output = _replayed_function_calls(json.dumps({"changes": changes}), compacted=compacted)
 
     assert json.loads(call["arguments"]) == {"changes": [changes[0], {**changes[1], "diff": ""}]}
 
