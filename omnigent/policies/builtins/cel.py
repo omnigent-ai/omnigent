@@ -433,6 +433,8 @@ def validate_cel_policy_params(factory_params: dict[str, object]) -> str | None:
         activation = {"event": json_to_cel(_cel_event(_dry_run_event(phase)))}
         try:
             base_activation = program.new_activation()
+            # Keep the duration type name separate from its validation-only constructor.
+            base_activation.identifiers.load_annotations({"duration": DurationType})
             base_activation.functions = base_activation.functions.new_child(
                 {"_%_": _validation_modulo, "duration": _validation_duration}
             )

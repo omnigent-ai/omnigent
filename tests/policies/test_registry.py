@@ -277,6 +277,9 @@ def test_validate_cel_rejects_syntax_error() -> None:
         '4 % 2 == 0 ? {"result": "ALLOW"} : null',
         '[1, 2].all(x, [3, 4].exists(y, x + y > 0)) ? {"result": "ALLOW"} : null',
         'duration("1h30m").getMinutes() == 90 ? {"result": "ALLOW"} : 1 / 0',
+        'type(duration("1s")) == duration ? null : 1 / 0',
+        '[duration("1s")].all(value, type(value) == duration) ? null : 1 / 0',
+        "[1].all(duration, duration == 1) ? null : 1 / 0",
     ],
     ids=[
         "guarded-tool-name",
@@ -291,6 +294,9 @@ def test_validate_cel_rejects_syntax_error() -> None:
         "numeric-remainder",
         "nested-macro-bindings",
         "duration-units",
+        "duration-type",
+        "duration-type-in-macro",
+        "duration-shadowed-in-macro",
     ],
 )
 def test_validate_cel_accepts_expression_evaluating_on_every_phase(expression: str) -> None:
