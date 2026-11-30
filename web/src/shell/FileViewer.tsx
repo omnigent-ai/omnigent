@@ -126,6 +126,7 @@ import { useIOSNativeKeyboardInset } from "@/hooks/useIOSNativeKeyboardInset";
 import { useWorkspaceChangedFiles } from "@/hooks/useWorkspaceChangedFiles";
 import { cn } from "@/lib/utils";
 import { SaveStatusChip } from "./SaveStatusChip";
+import { RetainedFileEditors } from "./RetainedFileEditors";
 import {
   WORKSPACE_SIDEBAR_LAYOUT,
   WORKSPACE_TOOLBAR_CLASS,
@@ -440,6 +441,8 @@ interface FileViewerProps {
    * unsaved edits. It asks this viewer's own Unsaved changes dialog; returns the unregister.
    */
   registerLeaveGuard?: (guard: () => Promise<"leave" | "cancel">) => () => void;
+  /** Reports this owner's edits to a containing file page. */
+  onDirtyChange?: (dirty: boolean) => void;
   /** Set while the viewer fills the workspace full screen; Escape then exits full screen. */
   onExitFullScreen?: () => void;
   /** Called when the comments panel opens or closes inside the viewer. */
@@ -464,13 +467,31 @@ export function FileViewer(props: FileViewerProps) {
   // works for both template agents and session-scoped agents from
   // `omnigent run --server`.
   const agentId = useChatStore((s) => s.boundAgentId);
+  const owner = JSON.stringify([props.conversationId, props.path]);
+  const [initialVisit, setInitialVisit] = useState({ owner, left: false });
+  if (!initialVisit.left && initialVisit.owner !== owner) {
+    setInitialVisit({ ...initialVisit, left: true });
+  }
   return (
-    <CommentSenderProvider
-      sessionId={props.conversationId}
-      agentId={props.agentId === undefined ? agentId : props.agentId}
-    >
-      <FileViewerBody {...props} />
-    </CommentSenderProvider>
+    <RetainedFileEditors owner={owner} onDirtyChange={props.onDirtyChange}>
+      {(onDirtyChange, visible) => (
+        <CommentSenderProvider
+          sessionId={props.conversationId}
+          agentId={props.agentId === undefined ? agentId : props.agentId}
+        >
+          <FileViewerBody
+            {...props}
+            visible={visible}
+            readInitialUrl={!initialVisit.left}
+            open={visible && props.open}
+            syncUrl={visible && props.syncUrl !== false}
+            registerLeaveGuard={visible ? props.registerLeaveGuard : undefined}
+            onCommentsOpenChange={visible ? props.onCommentsOpenChange : undefined}
+            onDirtyChange={onDirtyChange}
+          />
+        </CommentSenderProvider>
+      )}
+    </RetainedFileEditors>
   );
 }
 
@@ -485,6 +506,9 @@ function BesideSidebarContent({ beside, children }: { beside: boolean; children:
 }
 
 function FileViewerBody({
+  visible,
+  readInitialUrl,
+  onDirtyChange,
   syncUrl = true,
   linkedCommentId,
   position,
@@ -511,7 +535,7 @@ function FileViewerBody({
   viewport,
   onCommentsOpenChange,
   sort = DEFAULT_FILES_PANEL_PREFERENCES.sort,
-}: FileViewerProps) {
+}: FileViewerProps & { visible: boolean; readInitialUrl: boolean }) {
   // null = single-user mode (no enforcement); undefined = prop not provided (treat as unrestricted).
   // LEVEL_EDIT = 2; levels below 2 are read-only.
   const canEdit = permissionLevel == null || permissionLevel >= 2;
@@ -526,10 +550,10 @@ function FileViewerBody({
   const isActiveViewport = viewport === undefined || (viewport === "mobile") === isMobile;
   // Capture URL params once on open — we don't want re-renders caused by our own
   // param writes to re-run the initialization logic.
-  const initialDiffRef = useRef(syncUrl && searchParams.get("diff") === "1");
+  const initialDiffRef = useRef(readInitialUrl && syncUrl && searchParams.get("diff") === "1");
   const linkedFileRef = useRef(initialDiffRef.current ? { conversationId, path } : null);
   const initialCommentIdRef = useRef(
-    linkedCommentId ?? (syncUrl ? searchParams.get("comment") : null),
+    linkedCommentId ?? (readInitialUrl && syncUrl ? searchParams.get("comment") : null),
   );
   // Seeded from the parent's persisted state on remount (e.g. returning to a
   // tab); defaults closed on a fresh open. The linked-comment / fresh-open
@@ -629,10 +653,14 @@ function FileViewerBody({
   const [isEditorDirty, setIsEditorDirty] = useState(false);
   // Acceptance clears this synchronously before entering another navigation guard.
   const isEditorDirtyRef = useRef(false);
-  const handleDirtyChange = useCallback((dirty: boolean) => {
-    isEditorDirtyRef.current = dirty;
-    setIsEditorDirty(dirty);
-  }, []);
+  const handleDirtyChange = useCallback(
+    (dirty: boolean) => {
+      isEditorDirtyRef.current = dirty;
+      setIsEditorDirty(dirty);
+      onDirtyChange?.(dirty);
+    },
+    [onDirtyChange],
+  );
   // Auto-save lifecycle reported up from the Monaco editor, shown as a status
   // chip in the toolbar (the editor itself no longer has a Save button).
   const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle");
@@ -690,15 +718,11 @@ function FileViewerBody({
   useEffect(() => {
     onCommentsOpenChange?.(commentsOpen);
   }, [commentsOpen, onCommentsOpenChange]);
-  // Warn on browser close/refresh while there are unsaved changes.
-  useEffect(() => {
-    if (!isEditorDirty) return;
-    const handler = (e: BeforeUnloadEvent) => {
-      e.preventDefault();
-    };
-    window.addEventListener("beforeunload", handler);
-    return () => window.removeEventListener("beforeunload", handler);
-  }, [isEditorDirty]);
+  useLayoutEffect(() => {
+    if (visible) return;
+    pendingActionRef.current?.cancel?.();
+    showPendingAction(null);
+  }, [visible, showPendingAction]);
 
   const guardDirty = useCallback(
     (action: () => void, cancel?: () => void, answersHost = false) => {
@@ -1803,7 +1827,7 @@ function FileViewerBody({
   // when it fits, as the visible toolbar. `interactive` is false for the
   // measurement clone so it stays out of the tab order / a11y tree.
   const renderActionButtons = (interactive: boolean) =>
-    toolbarActions.map((action) =>
+    (visible ? toolbarActions : []).map((action) =>
       action.splitMenu && action.menu ? (
         <OpenInSplitButton key={action.key} actions={action.menu} interactive={interactive} />
       ) : action.menu ? (
@@ -2028,7 +2052,7 @@ function FileViewerBody({
           {/* Collapse overflowing actions into "⋯", keeping the Open in split
               button visible. The offscreen clone measures the full row. */}
           <div className="flex items-center justify-end gap-1">
-            {toolbarCollapsed ? (
+            {visible && toolbarCollapsed ? (
               <>
                 <DropdownMenu
                   onOpenChange={(isOpen) => {
@@ -2362,7 +2386,7 @@ function FileViewerBody({
         </div>
       </BesideSidebarContent>
       <Dialog
-        open={pendingAction !== null}
+        open={visible && pendingAction !== null}
         onOpenChange={(isOpen) => {
           if (!isOpen) {
             pendingAction?.cancel?.();
@@ -2454,7 +2478,7 @@ function FileViewerBody({
           className="absolute inset-y-0 left-0 z-10 w-1 cursor-col-resize hover:bg-primary/30 active:bg-primary/50 transition-colors"
         />
       )}
-      {open && innerContent}
+      {(open || !visible) && innerContent}
     </aside>
   );
 }

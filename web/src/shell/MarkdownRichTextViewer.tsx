@@ -34,6 +34,7 @@ import { useScrollRestore } from "./useScrollRestore";
 import { useEditorAutoSave } from "./useEditorAutoSave";
 import { MarkdownCommentPlugin } from "./MarkdownCommentPlugin";
 import { MarkdownLinkBubble } from "./MarkdownLinkBubble";
+import { useFileEditorVisible } from "./RetainedFileEditors";
 import { MarkdownSearchBar } from "./MarkdownSearchBar";
 import {
   createCommentDecorationExtension,
@@ -233,6 +234,7 @@ function MarkdownRichTextViewerInner({
   searchInputRef,
   setContentRef,
 }: InnerProps) {
+  const visible = useFileEditorVisible();
   const openFile = useFileViewer();
   const [isCopied, setIsCopied] = useState(false);
   const copyTimeoutRef = useRef<number>(0);
@@ -464,7 +466,7 @@ function MarkdownRichTextViewerInner({
         onClose={() => onSearchHandled?.()}
         inputRef={localSearchInputRef}
       />
-      {canEdit && (
+      {visible && canEdit && (
         <ToolbarPlugin
           editor={editor}
           // Route manual saves (⌘S / pill) through the same single-flight +
@@ -543,10 +545,10 @@ function MarkdownRichTextViewerInner({
           className="outline-none max-w-none text-ui text-foreground tiptap-md-content"
         />
       </div>
-      {canEdit && editor && (
+      {visible && canEdit && editor && (
         <TableHandles editor={editor} scrollContainerRef={scrollContainerRef} />
       )}
-      {canEdit && editor && (
+      {visible && canEdit && editor && (
         <MarkdownLinkBubble editor={editor} path={path} scrollContainerRef={scrollContainerRef} />
       )}
       {canEdit && sessionActive && !isDirty && !hasExternalUpdate && (

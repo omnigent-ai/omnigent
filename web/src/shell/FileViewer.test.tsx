@@ -2,7 +2,7 @@
 //
 //   1. Panel stays closed on fresh open regardless of whether the file has comments.
 //   2. Panel stays closed on fresh open when the file has no comments.
-//   3. Arrow navigation preserves panel-open state (open → file with no comments).
+//   3. A clean file switch starts a fresh viewer with its comments panel closed.
 //   4. Arrow navigation preserves panel-closed state (closed → file with comments).
 //   5. Late query resolution does NOT override a user's manual toggle (race condition).
 //   6. ?diff=1 URL param initializes diff view on open.
@@ -63,6 +63,7 @@ vi.mock("./CodeViewer", () => ({
         data-wrap-lines={String(!!wrapLines)}
       >
         <button type="button" aria-label="make dirty" onClick={() => onDirtyChange?.(true)} />
+        <button type="button" aria-label="finish saving" onClick={() => onDirtyChange?.(false)} />
         {viewMode === "editor" && (
           <textarea aria-label="Draft text" onChange={() => onDirtyChange?.(true)} />
         )}
@@ -272,6 +273,7 @@ function LocationDisplay() {
 }
 
 interface RenderProps {
+  conversationId?: string;
   registerLeaveGuard?: ComponentProps<typeof FileViewer>["registerLeaveGuard"];
   syncUrl?: boolean;
   frameless?: boolean;
@@ -317,6 +319,7 @@ interface RenderProps {
  * the current params after state changes.
  */
 function viewerTree({
+  conversationId = "conv_1",
   syncUrl,
   frameless,
   besideSidebar,
@@ -359,7 +362,7 @@ function viewerTree({
           open={open}
           mediaActive={mediaActive}
           viewport={viewport}
-          conversationId="conv_1"
+          conversationId={conversationId}
           path={path}
           onClose={onClose}
           onCloseTab={onCloseTab ?? (escapeCloses ? onClose : undefined)}
@@ -702,7 +705,7 @@ describe("FileViewer comments panel open/close semantics", () => {
     expect(screen.queryByTestId("comments-panel")).toBeNull();
   });
 
-  it("preserves panel-open state when navigating to a file with no comments", () => {
+  it("starts a clean file's remounted viewer with its comments panel closed", () => {
     // Open the viewer and manually open the comments panel.
     useCommentsMock.mockReturnValue(makeCommentsQuery([]));
     const { rerender } = renderViewer({ open: true, path: "file1.py" });
@@ -710,12 +713,9 @@ describe("FileViewer comments panel open/close semantics", () => {
     fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
     expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
 
-    // Arrow navigation: same `open=true`, different path, no comments.
-    // The initialized flag must stay set so the user's manual open choice is preserved.
     rerender(viewerTree({ open: true, path: "file2.py" }));
 
-    // Panel should remain open — the user hasn't toggled it.
-    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+    expect(screen.queryByTestId("comments-panel")).not.toBeInTheDocument();
   });
 
   it("preserves panel-closed state when navigating to a file with comments", () => {
@@ -3843,4 +3843,92 @@ it("keeps grid file viewers independent of shared URL parameters and copies a se
   expect(copied.pathname).toBe("/c/conv_1");
   expect(copied.searchParams.get("file")).toBe("file1.py");
   expect(copied.searchParams.has("comment")).toBe(false);
+});
+
+describe("FileViewer retained owners", () => {
+  beforeEach(() => useCommentsMock.mockReturnValue(makeCommentsQuery([])));
+
+  it("retains the dirty instance, isolates B's leave state, and drops A once clean", async () => {
+    const registerLeaveGuard = vi.fn(() => vi.fn());
+    const props = { open: true, registerLeaveGuard };
+    const { rerender } = render(viewerTree(props));
+    const editorA = screen.getByTestId("code-viewer");
+    fireEvent.click(within(editorA).getByRole("button", { name: "make dirty" }));
+    expect(registerLeaveGuard).toHaveBeenCalledTimes(1);
+    const unregisterA = registerLeaveGuard.mock.results[0]!.value;
+    registerLeaveGuard.mockClear();
+
+    rerender(viewerTree({ ...props, conversationId: "conv_2" }));
+    expect(editorA).toBeInTheDocument();
+    expect(editorA.closest("[hidden]")).toHaveAttribute("inert");
+    expect(editorA.closest("[hidden]")).toHaveAttribute("aria-hidden", "true");
+    expect(unregisterA).toHaveBeenCalledOnce();
+    expect(registerLeaveGuard).not.toHaveBeenCalled();
+    const unload = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(unload);
+    expect(unload.defaultPrevented).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Close file viewer" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    rerender(viewerTree(props));
+    expect(screen.getByRole("button", { name: "make dirty" }).parentElement).toBe(editorA);
+    expect(screen.getAllByTestId("code-viewer")).toHaveLength(1);
+    rerender(viewerTree({ ...props, conversationId: "conv_2" }));
+    fireEvent.click(within(editorA).getByRole("button", { name: "finish saving", hidden: true }));
+    expect(editorA).not.toBeInTheDocument();
+    const cleanUnload = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(cleanUnload);
+    expect(cleanUnload.defaultPrevented).toBe(false);
+  });
+
+  it("cancels a stale discard dialog instead of applying it to another owner", async () => {
+    const onClose = vi.fn();
+    const { rerender } = render(viewerTree({ open: true, onClose }));
+    fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+    fireEvent.click(screen.getByRole("button", { name: "Close file viewer" }));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    rerender(viewerTree({ open: true, onClose, conversationId: "conv_2" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    rerender(viewerTree({ open: true, onClose }));
+    fireEvent.click(screen.getByRole("button", { name: "Close file viewer" }));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+  });
+
+  it("discards only the visible owner while other dirty owners stay mounted", () => {
+    const closeA = vi.fn();
+    const closeB = vi.fn();
+    const { rerender } = render(viewerTree({ open: true, onClose: closeA }));
+    const editorA = screen.getByTestId("code-viewer");
+    fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+    rerender(viewerTree({ open: true, conversationId: "conv_2", onClose: closeB }));
+    const editorB = screen.getByRole("button", { name: "make dirty" }).parentElement!;
+    fireEvent.click(within(editorB).getByRole("button", { name: "make dirty" }));
+    rerender(viewerTree({ open: true, conversationId: "conv_3" }));
+    expect(screen.getAllByTestId("code-viewer")).toHaveLength(3);
+    rerender(viewerTree({ open: true, conversationId: "conv_2", onClose: closeB }));
+    fireEvent.click(screen.getByRole("button", { name: "Close file viewer" }));
+    fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
+    expect(closeB).toHaveBeenCalledOnce();
+    expect(closeA).not.toHaveBeenCalled();
+    rerender(viewerTree({ open: true, conversationId: "conv_3" }));
+    expect(editorB).not.toBeInTheDocument();
+    expect(editorA).toBeInTheDocument();
+    rerender(viewerTree({ open: true, onClose: closeA }));
+    expect(screen.getByRole("button", { name: "make dirty" }).parentElement).toBe(editorA);
+    fireEvent.click(screen.getByRole("button", { name: "Close file viewer" }));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+  });
+
+  it("does not retain clean owners on either a session or a path switch", () => {
+    const { rerender } = render(viewerTree({ open: true }));
+    const first = screen.getByTestId("code-viewer");
+    rerender(viewerTree({ open: true, conversationId: "conv_2" }));
+    expect(first).not.toBeInTheDocument();
+    const second = screen.getByTestId("code-viewer");
+    rerender(viewerTree({ open: true, conversationId: "conv_2", path: "file2.py" }));
+    expect(second).not.toBeInTheDocument();
+    expect(screen.getAllByTestId("code-viewer")).toHaveLength(1);
+    expect(document.querySelector("[hidden][inert]")).toBeNull();
+  });
 });

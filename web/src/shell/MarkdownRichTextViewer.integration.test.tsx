@@ -74,25 +74,28 @@ function makeFakeEditor(initial: string): FakeEditor {
 
 let fakeEditor: FakeEditor | null = null;
 
-vi.mock("@tiptap/react", () => ({
-  useEditor: (config: {
-    onCreate?: (p: { editor: FakeEditor }) => void;
-    onUpdate?: (p: { editor: FakeEditor; transaction?: FakeTr }) => void;
-  }) => {
-    const f = fakeEditor;
-    if (f && !f.wired) {
-      f.wired = true;
-      // onCreate sets the editor's baseline; real TipTap also registers the
-      // onUpdate option as an "update" listener carrying the transaction.
-      config.onCreate?.({ editor: f });
-      if (config.onUpdate) {
-        f.on("update", (p) => config.onUpdate!({ editor: f, transaction: p?.transaction }));
+vi.mock("@tiptap/react", async () => {
+  const { useState } = await import("react");
+  return {
+    useEditor: (config: {
+      onCreate?: (p: { editor: FakeEditor }) => void;
+      onUpdate?: (p: { editor: FakeEditor; transaction?: FakeTr }) => void;
+    }) => {
+      const [f] = useState(() => fakeEditor);
+      if (f && !f.wired) {
+        f.wired = true;
+        // onCreate sets the editor's baseline; real TipTap also registers the
+        // onUpdate option as an "update" listener carrying the transaction.
+        config.onCreate?.({ editor: f });
+        if (config.onUpdate) {
+          f.on("update", (p) => config.onUpdate!({ editor: f, transaction: p?.transaction }));
+        }
       }
-    }
-    return f;
-  },
-  EditorContent: () => null,
-}));
+      return f;
+    },
+    EditorContent: () => null,
+  };
+});
 
 // Extensions / sibling components the viewer imports — irrelevant to the wiring.
 vi.mock("@tiptap/markdown", () => ({ Markdown: { configure: vi.fn().mockReturnValue({}) } }));
@@ -136,7 +139,7 @@ const toolbar = vi.hoisted(() => ({ onSave: null as ((md: string) => void) | nul
 vi.mock("./MarkdownEditorToolbar", () => ({
   ToolbarPlugin: (props: { onSave: (md: string) => void }) => {
     toolbar.onSave = props.onSave;
-    return null;
+    return <div data-testid="markdown-toolbar" />;
   },
 }));
 vi.mock("@/hooks/usePermissions", () => ({ useCanEdit: vi.fn().mockReturnValue(true) }));
@@ -152,6 +155,8 @@ vi.mock("@/hooks/RunnerHealthProvider", () => ({
 }));
 
 import { MarkdownRichTextViewer } from "./MarkdownRichTextViewer";
+import { CodeViewer } from "./CodeViewer";
+import { RetainedFileEditors } from "./RetainedFileEditors";
 import { CODE_BLOCK_LANGUAGE_EDIT_META } from "./codeBlockLanguageEdit";
 import * as writeHook from "@/hooks/useWriteFileContent";
 import * as runnerHook from "@/hooks/RunnerHealthProvider";
@@ -614,4 +619,77 @@ describe("MarkdownRichTextViewer auto-save wiring (integration)", () => {
     });
     expect(mutateAsync).toHaveBeenCalledWith({ path: PATH, content: EDITED });
   });
+});
+
+describe("Markdown through the retained CodeViewer boundary", () => {
+  function viewer(conversationId: string) {
+    return (
+      <RetainedFileEditors owner={JSON.stringify([conversationId, PATH])}>
+        {(onDirtyChange, visible) => (
+          <CodeViewer
+            conversationId={conversationId}
+            path={PATH}
+            fileQuery={
+              { data: { content: INITIAL, encoding: "utf-8" } } as ReturnType<
+                typeof FileContentModule.useFileContent
+              >
+            }
+            comments={[]}
+            activeSelection={null}
+            onSetActiveSelection={() => {}}
+            panelOpen={visible}
+            searchOpen={false}
+            setSearchOpen={() => {}}
+            searchInputRef={{ current: null }}
+            viewMode="editor"
+            markdownSourceFallback={false}
+            onDirtyChange={onDirtyChange}
+          />
+        )}
+      </RetainedFileEditors>
+    );
+  }
+
+  it.each([false, true])(
+    "keeps A's buffer and conflict check bound to A (offline: %s)",
+    async (offline) => {
+      const saveA = vi.fn().mockResolvedValue(undefined);
+      const saveB = vi.fn().mockResolvedValue(undefined);
+      vi.mocked(writeHook.useWriteFileContent).mockImplementation(
+        (session) =>
+          ({
+            isPending: false,
+            isError: false,
+            reset: vi.fn(),
+            mutateAsync: session === "conv_a" ? saveA : saveB,
+          }) as unknown as ReturnType<typeof writeHook.useWriteFileContent>,
+      );
+      vi.mocked(runnerHook.useSessionRunnerOnline).mockImplementation(
+        (session) => !offline || session !== "conv_a",
+      );
+      vi.mocked(runnerHook.useSessionHostOnline).mockReturnValue(false);
+      const editorA = fakeEditor!;
+      const { rerender } = render(viewer("conv_a"));
+      await act(async () => {
+        editorA.setMarkdown(EDITED);
+        editorA.emit("update");
+      });
+      fakeEditor = makeFakeEditor(INITIAL);
+      await act(async () => rerender(viewer("conv_b")));
+      await act(async () => vi.advanceTimersByTime(1000));
+      expect(saveB).not.toHaveBeenCalled();
+      expect(screen.getAllByTestId("markdown-toolbar")).toHaveLength(1);
+      expect(fakeEditor.getMarkdown()).toBe(INITIAL);
+      if (offline) {
+        expect(screen.getByText(/Runner offline/)).not.toBeVisible();
+        await act(async () => rerender(viewer("conv_a")));
+        expect(editorA.getMarkdown()).toBe(EDITED);
+        expect(screen.getByText(/Runner offline/)).toBeVisible();
+        expect(saveA).not.toHaveBeenCalled();
+      } else {
+        expect(saveA).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: EDITED });
+        expect(document.querySelector("[hidden][inert]")).toBeNull();
+      }
+    },
+  );
 });

@@ -133,6 +133,8 @@ vi.mock("@/hooks/RunnerHealthProvider", () => ({
 }));
 
 import { MonacoCodeEditor } from "./MonacoCodeEditor";
+import { CodeViewer } from "./CodeViewer";
+import { RetainedFileEditors } from "./RetainedFileEditors";
 import { CONFLICT_CHECK_TIMEOUT_MS } from "./useEditorAutoSave";
 import { getSavedScrollTop, saveScrollTop } from "./useScrollRestore";
 import * as writeHook from "@/hooks/useWriteFileContent";
@@ -499,4 +501,70 @@ describe("MonacoCodeEditor scroll position persistence", () => {
     h.scroll?.({ scrollTop: 10 });
     expect(getSavedScrollTop(KEY)).toBe(10);
   });
+});
+
+describe("Monaco through the retained CodeViewer boundary", () => {
+  function viewer(conversationId: string) {
+    return (
+      <RetainedFileEditors owner={JSON.stringify([conversationId, PATH])}>
+        {(onDirtyChange, visible) => (
+          <CodeViewer
+            conversationId={conversationId}
+            path={PATH}
+            fileQuery={
+              { data: serverFile(INITIAL) } as ReturnType<typeof FileContentModule.useFileContent>
+            }
+            comments={[]}
+            activeSelection={null}
+            onSetActiveSelection={() => {}}
+            panelOpen={visible}
+            searchOpen={false}
+            setSearchOpen={() => {}}
+            searchInputRef={{ current: null }}
+            viewMode="editor"
+            markdownSourceFallback={false}
+            onDirtyChange={onDirtyChange}
+          />
+        )}
+      </RetainedFileEditors>
+    );
+  }
+
+  it.each([false, true])(
+    "keeps A's instance and save binding across a switch (offline: %s)",
+    async (offline) => {
+      const saveA = vi.fn().mockResolvedValue(undefined);
+      const saveB = vi.fn().mockResolvedValue(undefined);
+      vi.mocked(writeHook.useWriteFileContent).mockImplementation(
+        (session) =>
+          ({
+            isPending: false,
+            isError: false,
+            reset: vi.fn(),
+            mutateAsync: session === "conv_a" ? saveA : saveB,
+          }) as unknown as ReturnType<typeof writeHook.useWriteFileContent>,
+      );
+      vi.mocked(runnerHook.useSessionRunnerOnline).mockImplementation(
+        (session) => !offline || session !== "conv_a",
+      );
+      vi.mocked(runnerHook.useSessionHostOnline).mockReturnValue(false);
+      const editorA = fakeEditor!;
+      const { rerender } = await renderMounted(viewer("conv_a"));
+      await fireEdit(EDITED);
+      fakeEditor = makeFakeEditor(INITIAL);
+      await act(async () => rerender(viewer("conv_b")));
+      await act(async () => vi.advanceTimersByTime(1000));
+      expect(saveB).not.toHaveBeenCalled();
+      expect(fakeEditor.getValue()).toBe(INITIAL);
+      if (offline) {
+        await act(async () => rerender(viewer("conv_a")));
+        expect(editorA.getValue()).toBe(EDITED);
+        expect(screen.getByText(/Save your changes/)).toBeVisible();
+        expect(saveA).not.toHaveBeenCalled();
+      } else {
+        expect(saveA).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: EDITED });
+        expect(document.querySelector("[hidden][inert]")).toBeNull();
+      }
+    },
+  );
 });
