@@ -60,8 +60,9 @@ export function usePaneDividerPointer({
     const view = doc.defaultView;
     const ours = (event: globalThis.PointerEvent) => event.pointerId === pointerId;
     // Whether the handle's capture ended: the macOS app ends it on a quick release, with a
-    // button-up move, before the release lands elsewhere.
+    // button-up move, before the release lands elsewhere, sometimes without lostpointercapture.
     let captureLost = false;
+    const captureEnded = () => captureLost || element.hasPointerCapture?.(pointerId) === false;
     const release = () => {
       finishDrag();
       latest.current.onCommit();
@@ -73,7 +74,7 @@ export function usePaneDividerPointer({
     const onMoveEvent = (event: globalThis.PointerEvent) => {
       if (!ours(event)) return;
       if ((event.buttons & 1) !== 0) moveTo(event);
-      else if (captureLost) release();
+      else if (captureEnded()) release();
       else lose("button-up-move");
     };
     const onUpEvent = (event: globalThis.PointerEvent) => {

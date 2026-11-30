@@ -147,6 +147,21 @@ describe("a divider drag that ends unsaved", () => {
     expect(onResize).toHaveBeenCalledWith([{ path: [], ratio: 0.4 }]);
   });
 
+  it("saves at the last pressed position on a button-up move after the capture ended without a word", () => {
+    const onResize = vi.fn();
+    render(<View split={SPLIT} onResize={onResize} />);
+    const divider = pressDivider();
+    divider.hasPointerCapture = () => false;
+    const pane = screen.getByTestId("content-b");
+    fireEvent.pointerMove(pane, { pointerId: 1, buttons: 1, clientX: 400, clientY: 250 });
+    // The button comes up over the pane before any release reaches the page.
+    fireEvent.pointerMove(pane, { pointerId: 1, buttons: 0, clientX: 450, clientY: 250 });
+    fireEvent.pointerUp(pane, { pointerId: 1 });
+    expect(logged()).toEqual([]);
+    expect(onResize).toHaveBeenCalledOnce();
+    expect(onResize).toHaveBeenCalledWith([{ path: [], ratio: 0.4 }]);
+  });
+
   it("saves at the last position when the capture ends with a button-up move, as on the Mac", () => {
     const onResize = vi.fn();
     render(<View split={SPLIT} onResize={onResize} />);

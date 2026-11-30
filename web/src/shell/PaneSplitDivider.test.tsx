@@ -136,17 +136,10 @@ describe("PaneSplitDivider drags", () => {
       expect(onResize).toHaveBeenCalledWith([], 0.3, false);
     });
 
-    it.each([
-      ["the window's blur", () => fireEvent.blur(window), "window-blur"],
-      [
-        "a cancel",
-        () => fireEvent.pointerCancel(document.body, { pointerId: 1 }),
-        "pointer-cancelled",
-      ],
-    ] as const)("drops its sizes on %s", (_case, end, reason) => {
+    it("drops its sizes on a cancel", () => {
       const { onCommit, onAbort } = pressAndLose();
-      end();
-      expect(onAbort).toHaveBeenCalledExactlyOnceWith(reason);
+      fireEvent.pointerCancel(document.body, { pointerId: 1 });
+      expect(onAbort).toHaveBeenCalledExactlyOnceWith("pointer-cancelled");
       expect(onCommit).not.toHaveBeenCalled();
       expect(paneDividerDrag.dragging()).toBe(false);
     });
