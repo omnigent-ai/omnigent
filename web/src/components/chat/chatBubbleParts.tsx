@@ -34,6 +34,8 @@ import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { askUserQuestionPayloadOf } from "@/lib/askUserQuestion";
 import { userColor, userColorTint, userInitials } from "@/lib/userBadge";
+import { personTitle } from "@/projectHome/TicketActor";
+import { personDisplayName } from "@/projectHome/personaMentions";
 import {
   Message,
   MessageActions,
@@ -129,9 +131,6 @@ function sliceByCodePoint(str: string, limit: number): string {
   return str.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "");
 }
 
-// Author labels render only in a shared session; ChatPage provides the
-// value and UserBubble reads it, so the gate lives in one place.
-export const SessionSharedContext = createContext(false);
 /** The session's owner: the identity its agents, and their messages, run as. */
 export const SessionOwnerContext = createContext<string | null>(null);
 
@@ -499,15 +498,14 @@ export function stripGatedSubagentRoutingChips(
   return shown.length === bubbles.length ? bubbles : shown;
 }
 
-// Whether a user bubble should carry the author's avatar badge (and the
-// author-tinted background): only in a shared session, only when a human
-// author is attached, and NEVER on the viewer's own messages.
+// Whether a user bubble carries its author's avatar: when a person other than the
+// viewer wrote it, which only happens in a session others can reach (a share, or a
+// project's sessions). Never on the viewer's own messages.
 export function shouldShowAuthorBadge(
   author: string | undefined,
   viewerId: string | null,
-  isSessionShared: boolean,
 ): boolean {
-  return isSessionShared && author !== undefined && author !== viewerId;
+  return author !== undefined && author !== viewerId;
 }
 
 export function computeIsWorking(sessionStatus: SessionStatus): boolean {
@@ -1107,8 +1105,6 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
   // Scoped so a side-chat bubble builds attachment URLs against the CHILD, not
   // the main conversation the root store projects.
   const sessionId = useScopedConversationId();
-  // Author labels only matter once the session is shared with someone else.
-  const isSessionShared = useContext(SessionSharedContext);
   const sessionOwner = useContext(SessionOwnerContext);
   const editSentMessage = useContext(EditSentMessageContext);
   // - input_image: `imagePreview` picks the variant — an uploaded file, an
@@ -1196,8 +1192,7 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
   // An agent's message runs as the session owner, so its From line names the sender
   // instead. The prefix is only text: anyone else who types it keeps their badge.
   const sentByAgent = origin !== null && (author === undefined || author === sessionOwner);
-  const showAuthorBadge =
-    !sentByAgent && shouldShowAuthorBadge(author, getCurrentAuthorId(), isSessionShared);
+  const showAuthorBadge = !sentByAgent && shouldShowAuthorBadge(author, getCurrentAuthorId());
   // Edit copies the text of a message you sent, shared session or not; single-user
   // messages carry no author. A pending message counts once the server has it.
   const canEdit =
@@ -1225,7 +1220,7 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
                 <Avatar
                   size="sm"
                   data-testid="message-author"
-                  aria-label={author}
+                  aria-label={personDisplayName(author)}
                   className="shrink-0"
                 >
                   <AvatarFallback
@@ -1236,7 +1231,7 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
                   </AvatarFallback>
                 </Avatar>
               </TooltipTrigger>
-              <TooltipContent>{author}</TooltipContent>
+              <TooltipContent>{personTitle(author)}</TooltipContent>
             </Tooltip>
           )}
           <div className="flex min-w-0 max-w-full flex-col items-end gap-1.5">

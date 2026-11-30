@@ -25,7 +25,6 @@ import { Conversation, ConversationContent } from "@/components/ai-elements/conv
 import {
   BubbleView,
   SessionOwnerContext,
-  SessionSharedContext,
   buildUndeliveredBubbles,
   ConversationScrollRefBridge,
   containsMermaidDiagram,
@@ -595,23 +594,21 @@ describe("UserBubble messages from another session", () => {
     render(
       <QueryClientProvider client={client}>
         <TooltipProvider>
-          <SessionSharedContext.Provider value>
-            <SessionOwnerContext.Provider value="owner@example.com">
-              <ConversationScopeContext.Provider value="s_here">
-                <BubbleView
-                  bubble={{
-                    kind: "user",
-                    itemId: "user_origin_shared",
-                    createdBy,
-                    content: [
-                      { type: "input_text", text: "[Message from session s_lead]\nTake this" },
-                    ],
-                  }}
-                  isLastAssistant={false}
-                />
-              </ConversationScopeContext.Provider>
-            </SessionOwnerContext.Provider>
-          </SessionSharedContext.Provider>
+          <SessionOwnerContext.Provider value="owner@example.com">
+            <ConversationScopeContext.Provider value="s_here">
+              <BubbleView
+                bubble={{
+                  kind: "user",
+                  itemId: "user_origin_shared",
+                  createdBy,
+                  content: [
+                    { type: "input_text", text: "[Message from session s_lead]\nTake this" },
+                  ],
+                }}
+                isLastAssistant={false}
+              />
+            </ConversationScopeContext.Provider>
+          </SessionOwnerContext.Provider>
         </TooltipProvider>
       </QueryClientProvider>,
     );
@@ -626,10 +623,7 @@ describe("UserBubble messages from another session", () => {
 
   it("keeps a member's own badge when they type the session-message prefix", () => {
     renderSharedOriginBubble("member@example.com");
-    expect(screen.getByTestId("message-author")).toHaveAttribute(
-      "aria-label",
-      "member@example.com",
-    );
+    expect(screen.getByTestId("message-author")).toHaveAttribute("aria-label", "Member");
   });
 
   it("keeps a system-looking message from another session as an attributed user bubble", () => {

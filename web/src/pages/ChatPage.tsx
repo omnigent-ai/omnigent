@@ -72,7 +72,7 @@ import {
 import { isIOSShell, onNativeSidebarDrag, setNativeServerSwitcherHidden } from "@/lib/nativeBridge";
 import { type Agent, useSessionAgent, useAgents } from "@/hooks/useAgents";
 import { useFileMentionHarnesses } from "@/lib/agentLabels";
-import { useCanStartSideChat, usePermissions, useSessionOwner } from "@/hooks/usePermissions";
+import { useCanStartSideChat, useSessionOwner } from "@/hooks/usePermissions";
 import type { NativeModelOption, Session, SessionStatus, SkillSummary } from "@/lib/types";
 import { usePromptHistory } from "@/hooks/usePromptHistory";
 import { useReplyDraft } from "@/hooks/useReplyDraft";
@@ -81,12 +81,7 @@ import { useFocusComposerHotkey } from "@/hooks/useFocusComposerHotkey";
 import { useTypeToComposer } from "@/hooks/useTypeToComposer";
 import { useAutoGrowTextarea } from "@/hooks/useAutoGrowTextarea";
 import { useDictationInsert } from "@/hooks/useDictationInsert";
-import {
-  derivePermissionLevel,
-  isEditorLevel,
-  isOwnerLevel,
-  isSessionSharedWithOthers,
-} from "@/lib/permissionsApi";
+import { derivePermissionLevel, isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
 import { getCurrentAuthorId } from "@/lib/identity";
 import { toast } from "sonner";
 import { ApiError, createSideChat, retrySession, sendUserMessage } from "@/lib/sessionsApi";
@@ -170,8 +165,7 @@ export type { MentionItem, MentionState };
 // Bubble rendering, scroll helpers, and the working-indicator cluster moved to
 // chatBubbleParts to break the ChatPage ↔ Transcript cycle. Re-exported so
 // existing importers (tests + components) that reach them via "./ChatPage"
-// keep working. SessionSharedContext and computeIsWorking are also imported
-// back below for ChatPage's own use.
+// keep working. computeIsWorking is also imported back below for ChatPage's own use.
 export {
   BubbleView,
   ConversationScrollRefBridge,
@@ -181,7 +175,6 @@ export {
   KeepBottomOnResize,
   LatestTurnSpacer,
   ScrollToBottomOnSend,
-  SessionSharedContext,
   WORKING_MESSAGES,
   WorkingIndicator,
   bubbleKey,
@@ -206,7 +199,6 @@ export type { ConversationScroller } from "@/components/chat/chatBubbleParts";
 import {
   type ConversationScroller,
   SessionOwnerContext,
-  SessionSharedContext,
   computeIsTurnActive,
   computeIsWorking,
 } from "@/components/chat/chatBubbleParts";
@@ -835,20 +827,13 @@ export function ChatPage() {
     sandboxLaunching,
   });
 
-  // Author labels show only once a session is shared. A non-owner viewer
-  // already implies a share; the owner needs the grant list (manage-only,
-  // which the owner can read) to know they granted access to anyone else.
-  // Hooks stay above the early-return guards (rules-of-hooks).
+  // The owner tells agent-sent messages apart from people's. Hooks stay above the
+  // early-return guards (rules-of-hooks).
   const viewerId = getCurrentAuthorId();
   const { data: directSessionOwner } = useSessionOwner(
     viewerId !== null && activeConv?.owner == null ? (sessionConvId ?? null) : null,
   );
   const sessionOwner = activeConv?.owner ?? directSessionOwner ?? null;
-  const viewerOwnsSession = sessionOwner !== null && sessionOwner === viewerId;
-  const { data: ownerGrants } = usePermissions(
-    viewerOwnsSession && sessionConvId ? { kind: "session", id: sessionConvId } : null,
-  );
-  const isSessionShared = isSessionSharedWithOthers(sessionOwner, viewerId, ownerGrants);
 
   // The open session's derived liveness — the single signal the chat
   // surface switches on to pick the right affordance (normal chat, a
@@ -1301,48 +1286,46 @@ export function ChatPage() {
   const reconnectIsOwner = isOwnerLevel(permissionLevel);
 
   return (
-    <SessionSharedContext.Provider value={isSessionShared}>
-      <SessionOwnerContext.Provider value={sessionOwner}>
-        <SessionLayout mainAgent={mainAgent} />
-        <ReconnectSessionDialog
-          open={dialogOpen}
-          onOpenChange={setDialogOpen}
-          localReconnect={localReconnect}
-          hostReconnect={hostReconnect}
-          conversationId={urlConvId}
+    <SessionOwnerContext.Provider value={sessionOwner}>
+      <SessionLayout mainAgent={mainAgent} />
+      <ReconnectSessionDialog
+        open={dialogOpen}
+        onOpenChange={setDialogOpen}
+        localReconnect={localReconnect}
+        hostReconnect={hostReconnect}
+        conversationId={urlConvId}
+        serverUrl={getCliServerUrl()}
+        wrapper={activeConv?.labels?.["omnigent.wrapper"]}
+        harness={activeSession?.harness}
+        state={reconnectState}
+        isOwner={reconnectIsOwner}
+        // Source prefill for the Clone tab's fork form. Mirrors AppShell's
+        // ForkSessionDialog wiring; the title additionally falls back to the
+        // sidebar row, which ChatPage has at hand.
+        sourceTitle={activeConv?.title ?? activeSession?.title}
+        sourceWorkspace={activeSession?.workspace}
+        sourceHostId={activeSession?.hostId}
+        sourceGitBranch={activeSession?.gitBranch}
+      />
+      {((isUnboundFork && forkSourceId) || canResumeOnLocalHost) && (
+        <ResumeWithDirectoryDialog
+          open={resumeDirDialogOpen}
+          onOpenChange={setResumeDirDialogOpen}
+          sessionId={urlConvId}
+          // Fork clone prefills from its source; a host-less session has none
+          // and prefills from its own recorded host/workspace/branch instead.
+          sourceSessionId={isUnboundFork ? forkSourceId : null}
+          prefill={{
+            hostId: activeSession?.hostId ?? null,
+            workspace: activeSession?.workspace ?? null,
+            gitBranch: activeSession?.gitBranch ?? null,
+          }}
           serverUrl={getCliServerUrl()}
           wrapper={activeConv?.labels?.["omnigent.wrapper"]}
           harness={activeSession?.harness}
-          state={reconnectState}
-          isOwner={reconnectIsOwner}
-          // Source prefill for the Clone tab's fork form. Mirrors AppShell's
-          // ForkSessionDialog wiring; the title additionally falls back to the
-          // sidebar row, which ChatPage has at hand.
-          sourceTitle={activeConv?.title ?? activeSession?.title}
-          sourceWorkspace={activeSession?.workspace}
-          sourceHostId={activeSession?.hostId}
-          sourceGitBranch={activeSession?.gitBranch}
         />
-        {((isUnboundFork && forkSourceId) || canResumeOnLocalHost) && (
-          <ResumeWithDirectoryDialog
-            open={resumeDirDialogOpen}
-            onOpenChange={setResumeDirDialogOpen}
-            sessionId={urlConvId}
-            // Fork clone prefills from its source; a host-less session has none
-            // and prefills from its own recorded host/workspace/branch instead.
-            sourceSessionId={isUnboundFork ? forkSourceId : null}
-            prefill={{
-              hostId: activeSession?.hostId ?? null,
-              workspace: activeSession?.workspace ?? null,
-              gitBranch: activeSession?.gitBranch ?? null,
-            }}
-            serverUrl={getCliServerUrl()}
-            wrapper={activeConv?.labels?.["omnigent.wrapper"]}
-            harness={activeSession?.harness}
-          />
-        )}
-      </SessionOwnerContext.Provider>
-    </SessionSharedContext.Provider>
+      )}
+    </SessionOwnerContext.Provider>
   );
 }
 

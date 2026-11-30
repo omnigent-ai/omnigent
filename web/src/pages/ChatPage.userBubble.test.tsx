@@ -1,3 +1,4 @@
+import userEvent from "@testing-library/user-event";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -5,7 +6,6 @@ import type { MessageContentBlock } from "@/lib/blocks";
 import type { Bubble } from "@/lib/renderItems";
 import { AUTOMATION_CONTEXT_NOTE } from "@/lib/systemMessage";
 import { FileViewerContext } from "@/shell/FileViewerContext";
-import { SessionSharedContext } from "@/components/chat/chatBubbleParts";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { EditSentMessageContext, type SentMessage } from "@/components/chat/editSentMessage";
 import type * as IdentityModule from "@/lib/identity";
@@ -16,6 +16,7 @@ const viewer = vi.hoisted(() => ({ id: null as string | null }));
 vi.mock("@/lib/identity", async (importOriginal) => ({
   ...(await importOriginal<typeof IdentityModule>()),
   getCurrentUserId: () => viewer.id,
+  getCurrentAuthorId: () => viewer.id,
 }));
 
 // UserBubble renders its text through the same markdown renderer as the
@@ -553,19 +554,17 @@ describe("UserBubble copy button", () => {
 });
 
 describe("UserBubble edit button", () => {
-  function renderEditable(bubble: Bubble, { shared = false } = {}) {
+  function renderEditable(bubble: Bubble) {
     const editMessage = vi.fn<(message: SentMessage) => void>();
     render(
       <QueryClientProvider client={new QueryClient()}>
         <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
-          <SessionSharedContext.Provider value={shared}>
-            <EditSentMessageContext.Provider value={editMessage}>
-              {/* A shared session badges other contributors with a tooltip. */}
-              <TooltipProvider>
-                <BubbleView bubble={bubble} />
-              </TooltipProvider>
-            </EditSentMessageContext.Provider>
-          </SessionSharedContext.Provider>
+          <EditSentMessageContext.Provider value={editMessage}>
+            {/* Other contributors' messages carry a badge with a tooltip. */}
+            <TooltipProvider>
+              <BubbleView bubble={bubble} />
+            </TooltipProvider>
+          </EditSentMessageContext.Provider>
         </FileViewerContext.Provider>
       </QueryClientProvider>,
     );
@@ -645,18 +644,32 @@ describe("UserBubble edit button", () => {
     });
 
     it("is offered on the viewer's own attributed message", () => {
-      renderEditable(userBubble("hello", { createdBy: "me@example.com" }), { shared: true });
+      renderEditable(userBubble("hello", { createdBy: "me@example.com" }));
       expect(screen.getByRole("button", { name: "Edit and resend" })).toBeInTheDocument();
     });
 
-    // Grid panes and sub-agent tabs render without the shared-session context.
-    it.each([true, false])(
-      "is absent on another contributor's message (session shared: %s)",
-      (shared) => {
-        renderEditable(userBubble("hello", { createdBy: "teammate@example.com" }), { shared });
-        expect(screen.queryByRole("button", { name: "Edit and resend" })).toBeNull();
-      },
-    );
+    it("badges another person's message with their initials and full name", async () => {
+      // A project session reached through membership isn't a direct share, but a
+      // teammate's message still names its sender.
+      renderEditable(userBubble("hello", { createdBy: "corey.zumar@example.com" }));
+      const badge = screen.getByTestId("message-author");
+      expect(badge).toHaveTextContent("CZ");
+      expect(badge).toHaveAttribute("aria-label", "Corey Zumar");
+      await userEvent.hover(badge);
+      expect(await screen.findByRole("tooltip")).toHaveTextContent(
+        "Corey Zumar · corey.zumar@example.com",
+      );
+    });
+
+    it("leaves the viewer's own message unbadged", () => {
+      renderEditable(userBubble("hello", { createdBy: "me@example.com" }));
+      expect(screen.queryByTestId("message-author")).toBeNull();
+    });
+
+    it("is absent on another contributor's message", () => {
+      renderEditable(userBubble("hello", { createdBy: "teammate@example.com" }));
+      expect(screen.queryByRole("button", { name: "Edit and resend" })).toBeNull();
+    });
   });
 });
 

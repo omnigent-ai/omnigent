@@ -392,33 +392,22 @@ describe("Composer active-turn controls", () => {
 // ── shouldShowAuthorBadge ──────────────────────────────────────────────────
 
 describe("shouldShowAuthorBadge", () => {
-  it("badges another contributor's message in a shared session", () => {
-    expect(shouldShowAuthorBadge("bob@example.com", "alice@example.com", true)).toBe(true);
+  it("badges another contributor's message", () => {
+    expect(shouldShowAuthorBadge("bob@example.com", "alice@example.com")).toBe(true);
   });
 
   it("never badges the viewer's own message", () => {
-    // The UX guidance: you know what you sent — avatars mark OTHER
-    // contributors only. A true here would put your own circle on
-    // every message you write in a shared session.
-    expect(shouldShowAuthorBadge("alice@example.com", "alice@example.com", true)).toBe(false);
+    // Avatars mark OTHER contributors only; you know what you sent.
+    expect(shouldShowAuthorBadge("alice@example.com", "alice@example.com")).toBe(false);
   });
 
   it("hides the badge when no author is attached", () => {
-    // Agent/tool/system output and pre-attribution history both leave
-    // createdBy undefined; neither should carry a human author badge.
-    expect(shouldShowAuthorBadge(undefined, "alice@example.com", true)).toBe(false);
-  });
-
-  it("hides the badge in an unshared session", () => {
-    // Solo sessions have no co-viewers to attribute messages to, even
-    // when createdBy is stamped.
-    expect(shouldShowAuthorBadge("bob@example.com", "alice@example.com", false)).toBe(false);
+    // Agent/tool/system output and pre-attribution history leave createdBy undefined.
+    expect(shouldShowAuthorBadge(undefined, "alice@example.com")).toBe(false);
   });
 
   it("badges foreign authors even when the viewer has no identity", () => {
-    // A null viewer (identity not yet resolved) still sees other
-    // contributors' badges in a shared session — author !== null.
-    expect(shouldShowAuthorBadge("bob@example.com", null, true)).toBe(true);
+    expect(shouldShowAuthorBadge("bob@example.com", null)).toBe(true);
   });
 });
 
