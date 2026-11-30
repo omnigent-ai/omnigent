@@ -68,14 +68,21 @@ it.each(["user", "assistant"] as const)(
 
     const latest = makeAnchor("latest", 50);
     scrollEl.append(latest);
-    view.rerender(spacer(1));
+    if (kind === "assistant") {
+      const text = latest.firstElementChild!;
+      text.remove();
+      view.rerender(spacer(1));
+      expect(element.style.height).toBe("");
+      latest.append(text);
+    }
+    view.rerender(spacer(2));
     expect(element.style.height).toBe("154px");
 
     latest.remove();
-    view.rerender(spacer(2));
+    view.rerender(spacer(3));
     expect(element.style.height).toBe("154px");
     scrollEl.append(makeAnchor("latest", 70));
-    view.rerender(spacer(3));
+    view.rerender(spacer(4));
     expect(element.style.height).toBe("174px");
   },
 );

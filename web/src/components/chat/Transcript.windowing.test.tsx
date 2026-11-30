@@ -3,11 +3,25 @@ import { StrictMode } from "react";
 import type * as StickToBottomModule from "use-stick-to-bottom";
 import { afterEach, expect, it, vi } from "vitest";
 import type * as ChatBubblePartsModule from "./chatBubbleParts";
+import type * as ReactVirtualModule from "@tanstack/react-virtual";
 import type { Bubble } from "@/lib/renderItems";
 import { useChatStore } from "@/store/chatStore";
-import { VirtualBubbleList } from "./Transcript";
+import { type TranscriptGeometry, VirtualBubbleList } from "./Transcript";
 
-vi.unmock("@tanstack/react-virtual");
+const virtualizerState = vi.hoisted(() => ({
+  current: null as ReturnType<typeof ReactVirtualModule.useVirtualizer> | null,
+}));
+vi.mock("@tanstack/react-virtual", async (importOriginal) => {
+  const original = await importOriginal<typeof ReactVirtualModule>();
+  return {
+    ...original,
+    useVirtualizer: (...args: Parameters<typeof original.useVirtualizer>) => {
+      const instance = original.useVirtualizer(...args);
+      virtualizerState.current = instance;
+      return instance;
+    },
+  };
+});
 vi.mock("./chatBubbleParts", async (importOriginal) => ({
   ...(await importOriginal<typeof ChatBubblePartsModule>()),
   BubbleView: () => <div />,
@@ -83,8 +97,8 @@ function stubRowRects() {
     this: HTMLElement,
   ) {
     if (this.hasAttribute("data-bubble-key")) return { height: rowHeight } as DOMRect;
-    if (this.querySelector("[data-bubble-key]"))
-      return { top: -this.parentElement!.scrollTop } as DOMRect;
+    if (this.parentElement?.hasAttribute("data-test-scroller"))
+      return { top: -this.parentElement.scrollTop } as DOMRect;
     return originalRect.call(this);
   });
 }
@@ -94,6 +108,7 @@ function transcript(
   conversationId: string,
   items: Bubble[],
   messageId?: string,
+  onGeometryChange: (geometry: TranscriptGeometry) => void = vi.fn(),
 ) {
   return (
     <VirtualBubbleList
@@ -104,9 +119,10 @@ function transcript(
       sessionIdle
       conversationId={conversationId}
       hasTasks={false}
+      loadingMoreHistory={false}
       disableVirtualization={false}
       messageId={messageId}
-      onGeometryChange={vi.fn()}
+      onGeometryChange={onGeometryChange}
     />
   );
 }
@@ -258,6 +274,191 @@ it("waits for rows before restoring an initially empty conversation", async () =
   expect(keys.length).toBeGreaterThan(0);
   expect(keys.every((key) => Number(key.split("-").at(-1)) > 85)).toBe(true);
   expect(scrollEl.scrollHeight - viewport - scrollEl.scrollTop).toBeLessThanOrEqual(2);
+
+  act(() => {
+    scrollEl.scrollTop = 50 * (280 + gap);
+    fireEvent.scroll(scrollEl);
+  });
+  await act(async () => {});
+  act(() => fireEvent.scroll(scrollEl));
+  const anchor = topVisibleRow(scrollEl);
+  act(() => useChatStore.setState({ conversationId: "hydrating-away" }));
+  view.rerender(transcript(scrollEl, "hydrating-away", bubbles("hydrating-away")));
+  act(() => useChatStore.setState({ conversationId: "hydrating" }));
+  view.rerender(transcript(scrollEl, "hydrating", []));
+  await act(async () => {});
+  act(() => vi.advanceTimersByTime(100));
+  act(() => fireEvent.scroll(scrollEl));
+  view.rerender(transcript(scrollEl, "hydrating", bubbles("hydrating")));
+  await act(async () => {});
+  act(() => vi.advanceTimersByTime(50));
+  await act(async () => {});
+  expect(topVisibleRow(scrollEl)).toEqual(anchor);
+});
+
+it("keeps bottom lock while a deep-link target is not loaded", async () => {
+  stubRowRects();
+  const scrollEl = makeScroller();
+  useChatStore.setState({ conversationId: "missing-link-a" });
+  const view = render(transcript(scrollEl, "missing-link-a", bubbles("missing-link-a")), {
+    container: scrollEl,
+  });
+  lock.state.isAtBottom = false;
+  lock.state.escapedFromLock = true;
+  act(() => useChatStore.setState({ conversationId: "missing-link-b" }));
+  const mounts = recordMounts(scrollEl);
+  view.rerender(transcript(scrollEl, "missing-link-b", bubbles("missing-link-b"), "not-loaded"));
+  await act(async () => {});
+  const keys = mounts();
+  expect(keys.length).toBeGreaterThan(0);
+  expect(keys.every((key) => Number(key.split("-").at(-1)) > 85)).toBe(true);
+  expect(lock.state.isAtBottom).toBe(true);
+  expect(lock.state.escapedFromLock).toBe(false);
+  expect(scrollEl.scrollHeight - viewport - scrollEl.scrollTop).toBeLessThanOrEqual(2);
+});
+
+it("does not replay an outgoing message jump in the incoming conversation", async () => {
+  vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"] });
+  stubRowRects();
+  const scrollEl = makeScroller();
+  const onGeometryChange = vi.fn<(geometry: TranscriptGeometry) => void>();
+  useChatStore.setState({ conversationId: "jump-a" });
+  const view = render(
+    transcript(scrollEl, "jump-a", bubbles("jump-a").slice(0, 55), undefined, onGeometryChange),
+    { container: scrollEl },
+  );
+  await act(async () => {});
+  act(() => vi.advanceTimersByTime(50));
+  await act(async () => {});
+  act(() => {
+    expect(onGeometryChange.mock.lastCall![0].scrollToItem("jump-a-50")).toBe(true);
+  });
+  expect(vi.getTimerCount()).toBeGreaterThan(0);
+  act(() => useChatStore.setState({ conversationId: "jump-b" }));
+  const mounts = recordMounts(scrollEl);
+  const scroll = vi.spyOn(scrollEl, "scrollTo");
+  view.rerender(transcript(scrollEl, "jump-b", bubbles("jump-b"), undefined, onGeometryChange));
+  await act(async () => {});
+  act(() => vi.advanceTimersByTime(200));
+  await act(async () => {});
+  const keys = mounts();
+  const writtenOffsets = scroll.mock.calls.map(([value]) => {
+    const options = value as number | ScrollToOptions;
+    return typeof options === "number" ? options : options.top;
+  });
+  expect(
+    writtenOffsets.every(
+      (offset) => offset !== undefined && offset > scrollEl.scrollHeight - 2 * viewport,
+    ),
+  ).toBe(true);
+  expect(keys.length).toBeGreaterThan(0);
+  expect(keys.every((key) => Number(key.split("-").at(-1)) > 85)).toBe(true);
+  expect(scrollEl.scrollHeight - viewport - scrollEl.scrollTop).toBeLessThanOrEqual(2);
+});
+
+it("tells the bottom lock about virtualizer measurement corrections", async () => {
+  vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"] });
+  stubRowRects();
+  const scrollEl = makeScroller();
+  const rawScroll = vi.spyOn(scrollEl, "scrollTo");
+  const writes: number[] = [];
+  Object.defineProperty(lock.state, "scrollTop", {
+    configurable: true,
+    get: () => scrollEl.scrollTop,
+    set: (value: number) => {
+      writes.push(value);
+      scrollEl.scrollTop = value;
+    },
+  });
+  useChatStore.setState({ conversationId: "measurement-lock" });
+  render(transcript(scrollEl, "measurement-lock", bubbles("measurement-lock")), {
+    container: scrollEl,
+  });
+  await act(async () => {});
+  act(() => vi.advanceTimersByTime(50));
+  await act(async () => {});
+  act(() => {
+    scrollEl.scrollTop -= 100;
+    fireEvent.scroll(scrollEl);
+    scrollEl.scrollTop += 100;
+    fireEvent.scroll(scrollEl);
+  });
+  await act(async () => {});
+  const row = scrollEl.querySelector<HTMLElement>("[data-bubble-key]")!;
+  const virtualizer = virtualizerState.current!;
+  virtualizer.scrollOffset = scrollEl.scrollTop;
+  virtualizer.scrollDirection = "forward";
+  rawScroll.mockClear();
+  writes.length = 0;
+  await act(async () => {
+    virtualizer.resizeItem(Number(row.dataset.index), 100);
+  });
+  expect(rawScroll).not.toHaveBeenCalled();
+  expect(writes.length).toBeGreaterThan(0);
+});
+
+it("repins a transient clamp from a code block replacement only while following", async () => {
+  vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"] });
+  stubRowRects();
+  const scrollEl = makeScroller();
+  useChatStore.setState({ conversationId: "code-replacement" });
+  render(transcript(scrollEl, "code-replacement", bubbles("code-replacement")), {
+    container: scrollEl,
+  });
+  await act(async () => {});
+  act(() => vi.advanceTimersByTime(50));
+  await act(async () => {});
+
+  const block = document.createElement("div");
+  block.dataset.streamdown = "code-block";
+  const placeholder = document.createElement("div");
+  block.append(placeholder);
+  await act(async () => {
+    scrollEl
+      .querySelectorAll("[data-bubble-key]")
+      .item(scrollEl.querySelectorAll("[data-bubble-key]").length - 1)
+      .append(block);
+  });
+  act(() => {
+    scrollEl.scrollTop = scrollEl.scrollHeight - viewport - 1;
+    fireEvent.scroll(scrollEl);
+  });
+  await act(async () => {});
+  const bottom = scrollEl.scrollHeight - viewport - 1;
+  act(() => {
+    scrollEl.scrollTop = bottom;
+    fireEvent.scroll(scrollEl);
+  });
+  expect(scrollEl.scrollTop).toBe(bottom);
+
+  await act(async () => {
+    placeholder.remove();
+    // Simulate the browser clamping during a transient shrink before the replacement mounts.
+    scrollEl.scrollTop = bottom - 3;
+    block.append(document.createElement("div"));
+  });
+  expect(scrollEl.scrollTop).toBe(bottom);
+
+  act(() => {
+    scrollEl.scrollTop = bottom - 100;
+    fireEvent.scroll(scrollEl);
+  });
+  await act(async () => {
+    block.replaceChildren(document.createElement("div"));
+  });
+  expect(scrollEl.scrollTop).toBe(bottom - 100);
+
+  act(() => {
+    scrollEl.scrollTop = bottom;
+    fireEvent.scroll(scrollEl);
+  });
+  lock.state.isAtBottom = false;
+  lock.state.escapedFromLock = true;
+  await act(async () => {
+    block.replaceChildren(document.createElement("div"));
+    scrollEl.scrollTop = bottom - 100;
+  });
+  expect(scrollEl.scrollTop).toBe(bottom - 100);
 });
 
 it("mounts a loaded deep-link target on the first switch commit", async () => {
