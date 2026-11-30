@@ -17,7 +17,7 @@ ratatui = "0.30"
 ansi-to-tui = "8"
 unicode-width = "0.2"
 notify = "8"
-notify-debouncer-full = "0.7"
+notify-debouncer-full = "0.8"
 ignore = "0.4"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
