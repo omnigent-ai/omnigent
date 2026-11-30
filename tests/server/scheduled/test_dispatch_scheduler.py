@@ -2841,3 +2841,17 @@ async def test_a_reconnect_runs_nothing_extra_without_catch_up_or_misses(store, 
     host.online = True
     await _poll(scheduler)
     assert host.fired == [scheduled_trigger_key(due)]
+
+
+async def test_a_one_time_run_missed_while_offline_still_catches_up(store) -> None:
+    task = _catch_up_task(store, "catch-up-once", window=3600, rrule="FREQ=HOURLY;COUNT=1")
+    clock = FakeClock(task.next_run_at - 60)
+    host = _PinnedHost()
+    scheduler = PersistentTaskScheduler(
+        store, host.fire, AsyncMock(), host_online=host.is_online, now=clock.now
+    )
+    [missed] = await _miss_firings(store, task, clock, scheduler, 1)
+    assert store.get(task.id).state == "completed"
+    host.online = True
+    await _poll(scheduler)
+    assert host.fired == [scheduled_trigger_key(missed), f"catch_up:{missed}"]

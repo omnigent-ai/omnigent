@@ -243,7 +243,8 @@ async def test_an_automation_opts_into_catching_up_missed_runs(
     store = automations_app.state.scheduled_task_store
     task = _task(store, None, ALICE, "Weekly refresh")
     url = f"/v1/scheduled-tasks/{task.id}"
-    assert (await client.get(url, headers=_as_user(ALICE))).json()["catch_up_window_seconds"] is None
+    saved = await client.get(url, headers=_as_user(ALICE))
+    assert saved.json()["catch_up_window_seconds"] is None
 
     on = await client.patch(url, json={"catch_up_window_seconds": 43200}, headers=_as_user(ALICE))
     assert on.status_code == 200, on.text

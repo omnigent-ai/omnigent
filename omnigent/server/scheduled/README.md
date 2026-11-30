@@ -285,8 +285,9 @@ wrong:
 ### Catching up missed runs
 
 A connected-host task can set `catch_up_window_seconds` (an hour to a week; off
-by default). Each poll, the scheduler lists active tasks with a window whose
-newest run is a scheduled firing that failed with `host_offline` inside it. When
+by default). Each poll, the scheduler lists tasks with a window, active or
+completed (a schedule whose last firing was missed), whose newest run is a
+scheduled firing that failed with `host_offline` inside it. When
 this server owns that pinned host and the host is connected here, it queues one
 `scheduled` run keyed `catch_up:<missed time>`, which Run now's claim path then
 starts. That run stands in for every earlier miss; a miss outside the window

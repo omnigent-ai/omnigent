@@ -92,6 +92,10 @@ _PENDING_RUN_FILTER = (
 )
 
 
+# A schedule whose last firing was missed has completed, but still catches it up.
+_CATCH_UP_STATES = ("active", "completed")
+
+
 # A scheduled firing that failed because its pinned host was offline.
 def _missed_firing(run: Any) -> tuple[ColumnElement[bool], ...]:
     return (
@@ -1673,7 +1677,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 )
                 .where(
                     SqlScheduledTask.catch_up_window_seconds.is_not(None),
-                    SqlScheduledTask.state == encode_scheduled_task_state("active"),
+                    SqlScheduledTask.state.in_(
+                        [encode_scheduled_task_state(state) for state in _CATCH_UP_STATES]
+                    ),
                     SqlScheduledTask.execution_target
                     == encode_scheduled_task_execution_target("connected_host"),
                     SqlScheduledTask.host_id.is_not(None),
@@ -1708,7 +1714,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             current = _to_entity(row)
             window = current.catch_up_window_seconds
             if (
-                current.state != "active"
+                current.state not in _CATCH_UP_STATES
                 or window is None
                 or current.execution_target != "connected_host"
                 or current.host_id is None

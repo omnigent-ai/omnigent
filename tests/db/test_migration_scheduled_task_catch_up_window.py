@@ -1,4 +1,4 @@
-"""Migration ``bfb223ba0a8b`` adds an empty catch-up window, so existing tasks keep today's runs."""
+"""Migration ``bfb223ba0a8b`` adds an empty catch-up window; existing tasks keep today's runs."""
 
 from __future__ import annotations
 

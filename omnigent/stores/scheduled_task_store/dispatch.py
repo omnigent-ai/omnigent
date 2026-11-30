@@ -101,8 +101,8 @@ class ScheduledTaskDispatchStore(Protocol):
     ) -> list[tuple[ScheduledTask, int]]:
         """Tasks whose newest run is a firing missed while the pinned host was offline.
 
-        Only active connected-host tasks with a catch-up window whose missed
-        firing is still inside it. Each comes with the missed firing's scheduled
+        Only active or completed connected-host tasks with a catch-up window whose
+        missed firing is still inside it. Each comes with the missed firing's scheduled
         time, keyset-paged by ``(workspace_id, id)`` across workspaces.
         """
         ...
