@@ -32,6 +32,7 @@ import {
   type OpenResult,
   type WorkspaceTabsStore,
 } from "./workspaceTabsStore";
+import { followReplacedAppPane } from "../appPanes";
 
 export const SAVE_FAILED_MESSAGE =
   "Couldn't save your workspace tabs in this browser or app. They'll reset when you reload.";
@@ -106,6 +107,17 @@ function createSession(sessionId: string): WorkspaceTabsSession {
           saveWorkspaceTabsSession(sessionId, state);
   const store = createWorkspaceTabsStore({
     scopeId: sessionId,
+    // A New tab shown as a pane keeps its pane as it becomes another tab, a shell's own pane
+    // for a shell.
+    onTabReplaced: (from, to) => {
+      const binding = store.findTab(to)?.binding;
+      followReplacedAppPane(
+        sessionId,
+        from,
+        to,
+        binding?.kind === "terminal" ? binding.key : undefined,
+      );
+    },
     initial,
     save,
     requestLeave,

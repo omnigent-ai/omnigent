@@ -147,6 +147,11 @@ export type WorkspaceTabsResting = "new-tab" | "empty";
 export interface WorkspaceTabsStoreOptions {
   /** Whose tabs these are: a session's ID, or a page's own key for a sidebar without one. */
   scopeId: string;
+  /**
+   * A New tab became another tab: an open one it selected, or a new one taking its slot. What
+   * held the New tab elsewhere, such as a pane, follows it to `to`.
+   */
+  onTabReplaced?: (from: TabId, to: TabId) => void;
   /** Defaults to "new-tab". */
   resting?: WorkspaceTabsResting;
   initial: WorkspaceTabsSessionState;
@@ -216,6 +221,7 @@ export interface TabLanding {
 export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   const {
     scopeId,
+    onTabReplaced,
     resting = "new-tab",
     save,
     requestLeave,
@@ -922,10 +928,12 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   async function closeOthers(
     keepTabId: TabId,
     releaseFor: (tab: WorkspaceTab) => (() => Promise<boolean>) | undefined,
+    /** Tabs the caller doesn't show, such as one shown as a pane, which stay open. */
+    spare: (tabId: TabId) => boolean = () => false,
   ): Promise<GuardedResult> {
     if (!tabs.some((tab) => tab.id === keepTabId)) return { ok: false, reason: MISSING_TAB_REASON };
     const targetIds = tabs
-      .filter((tab) => tab.id !== keepTabId && isBatchClosable(tab))
+      .filter((tab) => tab.id !== keepTabId && !spare(tab.id) && isBatchClosable(tab))
       .map((tab) => tab.id);
     const guarded = await guardThen(targetIds, "close", () => ({ ok: true as const }));
     if (!guarded.ok) return guarded;
@@ -1350,13 +1358,15 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
         : placeIdentity(candidate.place) === identity;
     });
     if (existing) {
-      return transact(() => {
+      const shown = transact(() => {
         // Selected first, as openRecent does, so removing the New tab lands nowhere else.
         if (!select(existing.id)) return null;
         removeTab(tabId, false);
         commit();
         return existing.id;
       });
+      if (shown !== null) onTabReplaced?.(tabId, shown);
+      return shown;
     }
     const filesTab = knownTabs().some((candidate) => candidate.role === "files");
     const next: WorkspaceTab = {
@@ -1376,6 +1386,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     history.replaceNewTab(tabId, { tabId: next.id, place });
     commit();
     noteFileOpened(next.id);
+    if (next.id !== tabId) onTabReplaced?.(tabId, next.id);
     return next.id;
   }
 

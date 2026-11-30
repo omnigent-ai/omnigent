@@ -788,6 +788,23 @@ describe("side chat drafts", () => {
 describe("the new-tab page", () => {
   const blank: WorkspaceTab = { id: "N", place: { kind: "new" }, openedBy: "user" };
 
+  it("says which tab took its place, so a pane showing it can follow", () => {
+    const onTabReplaced = vi.fn();
+    const { store } = makeStore({ initial: initial([files, pulls, blank], "N"), onTabReplaced });
+    store.fillNewTab("N", { kind: "files" });
+    expect(onTabReplaced).toHaveBeenLastCalledWith("N", "F");
+
+    const second = makeStore({ initial: initial([pulls, blank], "N"), onTabReplaced });
+    const shellTab = second.store.fillNewTab("N", { kind: "terminal", key: "k" });
+    expect(onTabReplaced).toHaveBeenLastCalledWith("N", shellTab);
+
+    // Filled in place, the tab keeps its id: nothing to follow.
+    onTabReplaced.mockClear();
+    const third = makeStore({ initial: initial([pulls, blank], "N"), onTabReplaced });
+    third.store.fillNewTab("N", { kind: "changes" });
+    expect(onTabReplaced).not.toHaveBeenCalled();
+  });
+
   it("turns into an unbound app in place, and Back never returns to it", () => {
     const { store } = makeStore({ initial: initial([pulls, blank], "N") });
     expect(store.fillNewTab("N", { kind: "changes" })).toBe("N");
@@ -1092,6 +1109,18 @@ describe("closing races", () => {
     const { store } = makeStore({ initial: initial([files, a, shell, pulls], "A") });
     await store.closeOthers("A", () => undefined);
     expect(store.tabs().map((tab) => tab.id)).toEqual(["A", "T"]);
+    expectInvariant(store);
+  });
+
+  it("keeps the tabs the caller spares, such as one shown as a pane", async () => {
+    const a: WorkspaceTab = { id: "A", place: file("a.ts"), openedBy: "user" };
+    const { store } = makeStore({ initial: initial([files, a, shell, pulls], "A") });
+    await store.closeOthers(
+      "A",
+      () => undefined,
+      (tabId) => tabId === "P",
+    );
+    expect(store.tabs().map((tab) => tab.id)).toEqual(["A", "T", "P"]);
     expectInvariant(store);
   });
 });
