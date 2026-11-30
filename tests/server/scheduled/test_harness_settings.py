@@ -182,7 +182,7 @@ class _TaskStore:
             "copilot",
             "bypassPermissions",
             (
-                ["--dangerously-bypass-approvals-and-sandbox"],
+                None,
                 {COPILOT_PERMISSION_MODE_LABEL_KEY: "bypassPermissions"},
             ),
         ),

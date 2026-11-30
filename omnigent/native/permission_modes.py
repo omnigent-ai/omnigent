@@ -49,7 +49,7 @@ PERMISSION_LAUNCH_ARGS: dict[str, dict[str, list[str]]] = {
     },
     "copilot": {
         "default": [],
-        "bypassPermissions": ["--dangerously-bypass-approvals-and-sandbox"],
+        "bypassPermissions": [],
     },
 }
 

@@ -1284,7 +1284,7 @@ def _claude_agent_deps(
         ("devin-native", "smart", ["--permission-mode", "smart"], False),
         ("devin-native", "dangerous", ["--permission-mode", "dangerous"], False),
         ("copilot", "default", None, False),
-        ("copilot", "bypassPermissions", ["--dangerously-bypass-approvals-and-sandbox"], False),
+        ("copilot", "bypassPermissions", None, False),
     ],
 )
 async def test_permission_mode_launch_options(
@@ -1311,7 +1311,7 @@ async def test_permission_mode_launch_options(
         ("claude-native", "acceptEdits", ["--permission-mode", "acceptEdits"], False),
         ("codex-native", "default", None, False),
         ("codex-native", "bypass", None, True),
-        ("copilot", "bypassPermissions", ["--dangerously-bypass-approvals-and-sandbox"], False),
+        ("copilot", "bypassPermissions", None, False),
         ("copilot", "default", None, False),
     ],
 )
