@@ -49,6 +49,11 @@ export interface Host {
    * or server — and must not gate anything away; only an explicit `false` does.
    */
   gateway_inference?: Record<string, boolean> | null;
+  /**
+   * Whether a service starts this host when its machine boots (`omni host enable`
+   * plus linger on Linux). `null`/absent when unknown, e.g. from an older host.
+   */
+  starts_at_boot?: boolean | null;
 }
 
 export interface HarnessAccountProvider {

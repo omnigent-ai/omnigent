@@ -357,6 +357,9 @@ class HostHelloFrame:
     :param workspace_token_key: Key the server signs direct-access tokens with
         (see :mod:`omnigent.host.workspace_tokens`). Sent with
         ``workspace_socket``; never logged.
+    :param starts_at_boot: Whether an operating-system service starts this host
+        when the machine boots (see :func:`omnigent.host.service.starts_at_boot`).
+        ``None`` when unknown, including from an older host.
     """
 
     version: str
@@ -374,6 +377,7 @@ class HostHelloFrame:
     workspace_socket: str | None = None
     workspace_token_key: str | None = field(default=None, repr=False)
     recover_interrupted_sessions: bool = False
+    starts_at_boot: bool | None = None
 
 
 @dataclass
@@ -1882,6 +1886,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "workspace_socket": frame.workspace_socket,
                 "workspace_token_key": frame.workspace_token_key,
                 "recover_interrupted_sessions": frame.recover_interrupted_sessions,
+                "starts_at_boot": frame.starts_at_boot,
             }
         )
     if isinstance(frame, HostConnectionErrorFrame):
@@ -3105,6 +3110,9 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
         workspace_socket=_optional_nullable_str(msg, "workspace_socket"),
         workspace_token_key=_optional_nullable_str(msg, "workspace_token_key"),
         recover_interrupted_sessions=_optional_bool(msg, "recover_interrupted_sessions"),
+        starts_at_boot=(
+            msg["starts_at_boot"] if isinstance(msg.get("starts_at_boot"), bool) else None
+        ),
     )
 
 

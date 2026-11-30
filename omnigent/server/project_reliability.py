@@ -354,6 +354,8 @@ class ProjectState:
     ship_reminded: dict[str, int] = field(default_factory=dict)
     # Role id -> when its session was last asked to review its memory.
     memory_reviews: dict[str, RoleReview] = field(default_factory=dict)
+    # Automations of the project whose current failure streak the Lead was told about.
+    failing_automations: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -389,9 +391,14 @@ def _dump_ladders(state: dict[str, ProjectState]) -> dict[str, Any]:
             "memory_reviews": {
                 role_id: asdict(review) for role_id, review in project.memory_reviews.items()
             },
+            "failing_automations": sorted(project.failing_automations),
         }
         for project_id, project in state.items()
-        if project.tickets or project.escalated or project.ship_reminded or project.memory_reviews
+        if project.tickets
+        or project.escalated
+        or project.ship_reminded
+        or project.memory_reviews
+        or project.failing_automations
     }
 
 
@@ -427,6 +434,9 @@ def _load_ladders(now: float) -> dict[str, ProjectState]:
                 )
                 for role_id, review in (entry.get("memory_reviews") or {}).items()
             }
+            failing_automations = {
+                str(task_id) for task_id in entry.get("failing_automations") or []
+            }
         except (AttributeError, KeyError, TypeError, ValueError):
             continue
         loaded[str(project_id)] = ProjectState(
@@ -435,8 +445,25 @@ def _load_ladders(now: float) -> dict[str, ProjectState]:
             started_at=now,
             ship_reminded=ship_reminded,
             memory_reviews=memory_reviews,
+            failing_automations=failing_automations,
         )
     return loaded
+
+
+# What a failed automation run's error code means for the person fixing it.
+_AUTOMATION_FAILURE_REASONS = {
+    "host_offline": "its host was offline. Start the host; to keep it running across "
+    "reboots, run `omni host enable` on that machine (and `loginctl enable-linger` on Linux)",
+    "no_online_host": "no host of the owner was online to run it. Start one",
+    "host_not_found": "its pinned host no longer exists. Pick another host for it",
+}
+
+
+def automation_failure_reason(error_code: str | None) -> str:
+    """A plain sentence for why an automation run failed, from its error code."""
+    if error_code in _AUTOMATION_FAILURE_REASONS:
+        return _AUTOMATION_FAILURE_REASONS[error_code]
+    return f"it failed to start ({error_code})" if error_code else "it failed"
 
 
 class ReliabilityLoop:
@@ -448,6 +475,8 @@ class ReliabilityLoop:
         self._saved: dict[str, Any] = _dump_ladders(self.state)
         self._lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
+        # Every automation filed in a project, grouped by project, read once per pass.
+        self._pass_automations: dict[str, dict[str, Any]] | None = None
 
     # -- plumbing ----------------------------------------------------------
 
@@ -478,11 +507,13 @@ class ReliabilityLoop:
             return
         async with self._lock:
             projects = await asyncio.to_thread(notifications.projects.list_main_sessions)
+            self._pass_automations = await self._automations_by_project()
             for project_id, user_id, _main in projects:
                 try:
                     await self.check_project(project_id, user_id, now=now)
                 except Exception:
                     _logger.exception("Reliability check failed for project %s", project_id)
+            self._pass_automations = None
             # Deleted projects, or ones without an orchestrator, keep no ladders.
             listed = {str(project_id) for project_id, _user, _main in projects}
             for project_id in set(self.state) - listed:
@@ -612,6 +643,8 @@ class ReliabilityLoop:
         config = settings(project.config)
         state = self.state.setdefault(project.id, ProjectState(started_at=now))
         await self._check_memory_reviews(project, state, now)
+        # Not a nudge about stalled work, so it runs even where those are turned off.
+        await self._check_automations(project, state)
         if not config.enabled:
             state.tickets.clear()
             state.escalated.clear()
@@ -1258,6 +1291,63 @@ class ReliabilityLoop:
             state.escalated.discard(ticket_id)
             if ladder is not None:
                 ladder.step = RESTART
+
+    # -- automations ---------------------------------------------------------
+
+    async def _check_automations(self, project: Any, state: ProjectState) -> None:
+        """Tell the Lead once when one of the project's automations starts failing to run.
+
+        The owner's Inbox lists the failure only until a later run succeeds, and nobody
+        may look while it lasts, so the Lead hears once per failure streak.
+        """
+        store = getattr(self.app.state, "scheduled_task_store", None)
+        if store is None:
+            return
+        grouped = self._pass_automations
+        if grouped is None:
+            grouped = await self._automations_by_project()
+        tasks = grouped.get(project.id, {})
+        if not tasks:
+            state.failing_automations.clear()
+            return
+        ids = list(tasks)
+        statuses = await asyncio.to_thread(store.list_latest_run_status_for_tasks, ids)
+        reasons = await asyncio.to_thread(store.list_latest_run_error_codes_for_tasks, ids)
+        failing = {task_id for task_id in ids if statuses.get(task_id) == "failed"}
+        new = sorted(failing - state.failing_automations)
+        # A streak that ended is forgotten; a new one counts as told only once it's sent.
+        state.failing_automations &= failing
+        if not new:
+            return
+        router = await router_session_id(self.app, project)
+        if router is None:
+            return
+        lines = [
+            f'- "{tasks[task_id].name}" (`{task_id}`): '
+            + automation_failure_reason(reasons.get(task_id))
+            for task_id in new
+        ]
+        await self._send(
+            router,
+            f"[{NOTE_PREFIX}] An automation in this project just failed to run, and its runs "
+            "will keep failing until the cause is fixed; nobody may be watching them:\n"
+            + "\n".join(lines)
+            + "\nTell the owner what happened and what they need to do; don't retry it "
+            "yourself unless they ask. You won't hear about this streak again.",
+            project.user_id,
+        )
+        state.failing_automations |= set(new)
+
+    async def _automations_by_project(self) -> dict[str, dict[str, Any]]:
+        """Every automation filed in a project, whoever owns it: project id -> id -> task."""
+        store = getattr(self.app.state, "scheduled_task_store", None)
+        if store is None:
+            return {}
+        grouped: dict[str, dict[str, Any]] = {}
+        for task in await asyncio.to_thread(store.list):
+            if task.project_id:
+                grouped.setdefault(task.project_id, {})[task.id] = task
+        return grouped
 
     # -- memory review -------------------------------------------------------
 

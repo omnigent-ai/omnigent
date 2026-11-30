@@ -68,6 +68,7 @@ from omnigent.harness_aliases import (
 )
 from omnigent.harness_availability import HARNESS_BINARY_MISSING, HarnessAvailability
 from omnigent.host import HOST_FATAL_EXIT_CODE
+from omnigent.host import service as host_service
 from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
 from omnigent.host.frames import (
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
@@ -5962,6 +5963,7 @@ class HostProcess:
             workspace_socket=str(listener.path) if (listener := self._workspace_socket) else None,
             workspace_token_key=listener.token_key if listener else None,
             recover_interrupted_sessions=self._recover_interrupted_sessions,
+            starts_at_boot=host_service.starts_at_boot(),
         )
         try:
             encoded_hello = self._encode_frame(hello)

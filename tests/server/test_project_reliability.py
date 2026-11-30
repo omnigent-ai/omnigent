@@ -647,3 +647,61 @@ async def test_a_role_reviews_its_memory_once_after_finished_work(world) -> None
     project.config["memory_review"] = {"enabled": False}
     await restarted.check_project("p1", None, now=1000 + 27 * hour)
     assert restarted.state["p1"].memory_reviews == {}
+
+
+async def test_the_lead_hears_once_when_a_project_automation_starts_failing(world) -> None:
+    project = world.projects.get()
+    world.tickets.tickets.clear()
+    task = SimpleNamespace(id="task1", name="Weekly refresh", project_id="p1")
+    other = SimpleNamespace(id="task2", name="Elsewhere", project_id="p2")
+    latest = {"task1": ("failed", "host_offline"), "task2": ("failed", "host_offline")}
+    world.loop.app.state.scheduled_task_store = SimpleNamespace(
+        # Listed for every owner: a task filed by a member, or owned by the local user as
+        # None while the project says "local", still counts.
+        list=lambda **owner_filter: [] if owner_filter else [task, other],
+        list_latest_run_status_for_tasks=lambda ids: {i: latest[i][0] for i in ids},
+        list_latest_run_error_codes_for_tasks=lambda ids: {
+            i: latest[i][1] for i in ids if latest[i][1]
+        },
+    )
+
+    def notices() -> list[str]:
+        return [text for sid, text in world.inputs.sent if "automation" in text]
+
+    await world.loop.check_project(project.id, None, now=MINUTE)
+    assert len(notices()) == 1 and world.inputs.sent[-1][0] == "lead"
+    assert '"Weekly refresh"' in notices()[0] and "its host was offline" in notices()[0]
+    assert "omni host enable" in notices()[0] and "Elsewhere" not in notices()[0]
+    # Still failing, even after a restart: no second notice for the same streak.
+    await world.new_loop().check_project(project.id, None, now=2 * MINUTE)
+    assert len(notices()) == 1
+    # A good run ends the streak; the next failure is news again.
+    latest["task1"] = ("succeeded", None)
+    await world.loop.check_project(project.id, None, now=3 * MINUTE)
+    latest["task1"] = ("failed", None)
+    await world.loop.check_project(project.id, None, now=4 * MINUTE)
+    assert len(notices()) == 2 and "it failed" in notices()[1]
+
+
+async def test_an_automation_streak_waits_for_a_lead_and_ignores_reliability_off(
+    world, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = world.projects.get()
+    project.config = {"reliability": {"enabled": False}}
+    task = SimpleNamespace(id="task1", name="Weekly refresh", project_id="p1")
+    world.loop.app.state.scheduled_task_store = SimpleNamespace(
+        list=lambda **_: [task],
+        list_latest_run_status_for_tasks=lambda ids: {"task1": "failed"},
+        list_latest_run_error_codes_for_tasks=lambda ids: {"task1": "host_offline"},
+    )
+    router: list[str | None] = [None]
+
+    async def router_session(*_: Any) -> str | None:
+        return router[0]
+
+    monkeypatch.setattr(reliability, "router_session_id", router_session)
+    await world.loop.check_project("p1", None, now=MINUTE)
+    assert world.inputs.sent == []  # no Lead yet: the streak isn't marked told
+    router[0] = "lead"
+    await world.loop.check_project("p1", None, now=2 * MINUTE)
+    assert [sid for sid, _ in world.inputs.sent] == ["lead"]

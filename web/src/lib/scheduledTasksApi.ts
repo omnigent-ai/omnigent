@@ -97,6 +97,8 @@ export interface ScheduledTask {
    * completion badge without a per-row `/runs` fetch.
    */
   lastRunStatus: ScheduledTaskRunStatus | null;
+  /** Why the latest run failed or was skipped, e.g. `"host_offline"`; `null` otherwise. */
+  lastRunErrorCode?: string | null;
   lastRunConversationId: string | null;
   /**
    * ISO-8601 timestamp of the next scheduled fire, computed by the SERVER's
@@ -276,6 +278,8 @@ interface ScheduledTaskWire {
   state: ScheduledTaskState;
   last_run_at: number | null;
   last_run_status: ScheduledTaskRunStatus | null;
+  // Absent on servers that predate it.
+  last_run_error_code?: string | null;
   last_run_conversation_id: string | null;
   next_run_at: string | null;
   // Absent on servers that predate sharing automations.
@@ -369,6 +373,7 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
     state: wire.state,
     lastRunAt: wire.last_run_at,
     lastRunStatus: wire.last_run_status,
+    lastRunErrorCode: wire.last_run_error_code ?? null,
     lastRunConversationId: wire.last_run_conversation_id,
     nextRunAt: wire.next_run_at,
     viewerRole: wire.viewer_role ?? "owner",

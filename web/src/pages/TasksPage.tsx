@@ -45,6 +45,7 @@ import {
   useSharedScheduledTasks,
   useUpdateScheduledTask,
 } from "@/hooks/useScheduledTasks";
+import { useHosts } from "@/hooks/useHosts";
 import { useNow } from "@/hooks/useNow";
 import { useViewerId } from "@/hooks/useViewerId";
 import { canShareAutomation, sharedAutomationsListed } from "@/lib/permissionsApi";
@@ -112,6 +113,16 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
   // each row (rather than each row owning a timer) keeps the relative next-run
   // labels fresh with ONE interval regardless of how many rows are on screen.
   const now = useNow();
+  // Pinned hosts that reported no boot-time service: their schedules stop after a reboot.
+  const { data: hosts } = useHosts();
+  const noBootStartHosts = useMemo(
+    () => new Set((hosts ?? []).filter((h) => h.starts_at_boot === false).map((h) => h.host_id)),
+    [hosts],
+  );
+  const hostNoBootStart = (task: ScheduledTask) =>
+    task.executionTarget !== "managed_sandbox" &&
+    task.hostId !== null &&
+    noBootStartHosts.has(task.hostId);
   const updateMutation = useUpdateScheduledTask();
   const deleteMutation = useDeleteScheduledTask();
   const runNowMutation = useRunScheduledTaskNow();
@@ -439,6 +450,7 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
                   key={task.id}
                   task={task}
                   now={now}
+                  hostNoBootStart={hostNoBootStart(task)}
                   busy={busyId === task.id}
                   onEdit={handleEdit}
                   onPauseToggle={handlePauseToggle}
@@ -493,6 +505,7 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
                   key={task.id}
                   task={task}
                   now={now}
+                  hostNoBootStart={hostNoBootStart(task)}
                   busy={false}
                   onEdit={handleEdit}
                   onPauseToggle={handlePauseToggle}

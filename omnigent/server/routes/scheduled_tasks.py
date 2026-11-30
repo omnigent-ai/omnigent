@@ -278,6 +278,7 @@ def _to_response(
     task: ScheduledTask,
     *,
     last_run_status: str | None = None,
+    last_run_error_code: str | None = None,
     next_run_at: str | None = None,
     viewer_role: ScheduledTaskViewerRole = "owner",
     owner_display_name: str | None = None,
@@ -288,6 +289,8 @@ def _to_response(
         (``succeeded`` / ``failed`` / ``skipped`` / ``running`` / ``scheduled``),
         or ``None`` when the task has never run. Surfaced so the Tasks list can
         render a completion badge without an extra per-row ``/runs`` fetch.
+    :param last_run_error_code: Why that run failed or was skipped, e.g.
+        ``"host_offline"``, so the list can say why next to the badge.
     :param next_run_at: ISO-8601 timestamp of the task's next scheduled fire as
         computed by the live scheduler (the server's authoritative anchor), or
         ``None`` when the task is paused / not armed. Deliberately server-sourced
@@ -325,6 +328,7 @@ def _to_response(
         "state": task.state,
         "last_run_at": task.last_run_at,
         "last_run_status": last_run_status,
+        "last_run_error_code": last_run_error_code,
         "last_run_conversation_id": task.last_run_conversation_id,
         "next_run_at": next_run_at,
         "updated_at": task.updated_at,
@@ -1313,11 +1317,13 @@ def create_scheduled_tasks_router(
         # dead run as ``failed`` rather than a stuck ``running``.
         force_fail_stale_runs(store, running)
         latest_status = store.list_latest_run_status_for_tasks(task_ids)
+        latest_errors = store.list_latest_run_error_codes_for_tasks(task_ids)
         return {
             "scheduled_tasks": [
                 _to_response(
                     t,
                     last_run_status=latest_status.get(t.id),
+                    last_run_error_code=latest_errors.get(t.id),
                     next_run_at=_next_run_at(t, request),
                 )
                 for t in tasks
@@ -1418,12 +1424,14 @@ def create_scheduled_tasks_router(
         ids = [task.id for task in tasks]
         # Reads one run per automation; a stale running run fails when its history is read.
         latest_status = await asyncio.to_thread(store.list_latest_run_status_for_tasks, ids)
+        latest_errors = await asyncio.to_thread(store.list_latest_run_error_codes_for_tasks, ids)
         names = await _owner_display_names(tasks)
         return {
             "scheduled_tasks": [
                 _to_response(
                     task,
                     last_run_status=latest_status.get(task.id),
+                    last_run_error_code=latest_errors.get(task.id),
                     next_run_at=_next_run_at(task, request),
                     viewer_role="viewer",
                     owner_display_name=names.get(task.user_id or "", task.user_id),
@@ -1447,12 +1455,14 @@ def create_scheduled_tasks_router(
         running = store.list_running_runs_for_tasks([task.id])
         force_fail_stale_runs(store, running)
         latest_status = store.list_latest_run_status_for_tasks([task.id])
+        latest_errors = store.list_latest_run_error_codes_for_tasks([task.id])
         owner_name = None
         if role == "viewer":
             owner_name = (await _owner_display_names([task])).get(task.user_id or "", task.user_id)
         return _to_response(
             task,
             last_run_status=latest_status.get(task.id),
+            last_run_error_code=latest_errors.get(task.id),
             next_run_at=_next_run_at(task, request),
             viewer_role=role,
             owner_display_name=owner_name,
@@ -2035,9 +2045,11 @@ def create_scheduled_tasks_router(
         if cancellation is not None:
             raise cancellation
         latest_status = store.list_latest_run_status_for_tasks([updated.id])
+        latest_errors = store.list_latest_run_error_codes_for_tasks([updated.id])
         return _to_response(
             updated,
             last_run_status=latest_status.get(updated.id),
+            last_run_error_code=latest_errors.get(updated.id),
             next_run_at=_next_run_at(updated, request),
         )
 

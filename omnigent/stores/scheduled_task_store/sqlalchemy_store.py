@@ -1208,6 +1208,53 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 if status is not None
             }
 
+    def list_latest_run_error_codes_for_tasks(
+        self,
+        scheduled_task_ids: builtins.list[str],
+    ) -> dict[str, str]:
+        """Return ``{task_id: error_code}`` for tasks whose newest run failed or was skipped.
+
+        The same correlated ``LIMIT 1`` lookup as
+        :meth:`list_latest_run_status_for_tasks`, reading the run's status and code.
+        """
+        if not scheduled_task_ids:
+            return {}
+        workspace_id = current_workspace_id()
+
+        def newest(column: Any) -> Any:
+            return (
+                select(column)
+                .where(
+                    SqlScheduledTaskRun.workspace_id == workspace_id,
+                    SqlScheduledTaskRun.scheduled_task_id == SqlScheduledTask.id,
+                )
+                .order_by(desc(SqlScheduledTaskRun.scheduled_at), desc(SqlScheduledTaskRun.id))
+                .limit(1)
+                .correlate(SqlScheduledTask)
+                .scalar_subquery()
+            )
+
+        unsuccessful = {
+            encode_scheduled_task_run_status("failed"),
+            encode_scheduled_task_run_status("skipped"),
+        }
+        with self._session("list_latest_run_error_codes_for_tasks") as session:
+            rows = session.execute(
+                select(
+                    SqlScheduledTask.id,
+                    newest(SqlScheduledTaskRun.status),
+                    newest(SqlScheduledTaskRun.error_code),
+                ).where(
+                    SqlScheduledTask.workspace_id == workspace_id,
+                    SqlScheduledTask.id.in_(scheduled_task_ids),
+                )
+            ).all()
+            return {
+                task_id: error_code
+                for task_id, status, error_code in rows
+                if status in unsuccessful and error_code
+            }
+
     # ── Database scheduler ───────────────────────────────────────
 
     def _cursor_after(

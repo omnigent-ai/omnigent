@@ -644,3 +644,20 @@ class ScheduledTaskStore(ABC):
             at least one run.
         """
         ...
+
+    def list_latest_run_error_codes_for_tasks(
+        self,
+        scheduled_task_ids: builtins.list[str],
+    ) -> dict[str, str]:
+        """
+        Return why each task's most recent run didn't run, when it failed or was skipped.
+
+        The same latest run as :meth:`list_latest_run_status_for_tasks`, so the
+        Tasks list can say "Host offline" next to a failed badge. Tasks whose latest
+        run succeeded, is still going, or carries no error code are absent.
+
+        :param scheduled_task_ids: Task ids (already owner-scoped by the caller).
+        :returns: ``{scheduled_task_id: error_code}``, e.g. ``"host_offline"``.
+        """
+        del scheduled_task_ids  # A store without run outcomes knows no reasons.
+        return {}

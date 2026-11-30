@@ -1409,6 +1409,42 @@ def test_list_running_runs_for_tasks_is_workspace_scoped(
         assert [r.id for r in got] == [_uid("run_w11")]
 
 
+def test_list_latest_run_error_codes_for_tasks_names_why_the_latest_run_failed(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    """Only a latest run that failed or was skipped with a code is reported."""
+    for seed in ("off", "ok", "bare"):
+        store.create(
+            scheduled_task_id=_uid(f"lec_{seed}"),
+            name=seed,
+            prompt="p",
+            rrule="FREQ=MINUTELY",
+            user_id="u",
+            agent_id=_uid("ag"),
+            timezone="UTC",
+        )
+    runs = [
+        ("off", "succeeded", None, 100),
+        ("off", "failed", "host_offline", 200),
+        ("ok", "failed", "host_offline", 100),
+        ("ok", "succeeded", None, 200),
+        ("bare", "failed", None, 100),
+    ]
+    for seed, status, code, at in runs:
+        store.create_run(
+            run_id=_uid(f"lec_{seed}_{at}"),
+            scheduled_task_id=_uid(f"lec_{seed}"),
+            status=status,
+            scheduled_at=at,
+            finished_at=at + 1,
+            error_code=code,
+        )
+
+    ids = [_uid("lec_off"), _uid("lec_ok"), _uid("lec_bare"), _uid("lec_none")]
+    assert store.list_latest_run_error_codes_for_tasks(ids) == {_uid("lec_off"): "host_offline"}
+    assert store.list_latest_run_error_codes_for_tasks([]) == {}
+
+
 # ── list_latest_run_status_for_tasks (Tasks-list completion badge source) ─────
 
 

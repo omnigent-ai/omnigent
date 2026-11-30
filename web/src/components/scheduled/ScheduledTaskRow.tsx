@@ -46,7 +46,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
-import { describeSchedule, formatNextRunAt } from "@/lib/scheduleText";
+import { describeRunFailure, describeSchedule, formatNextRunAt } from "@/lib/scheduleText";
 import { isTriggerPrompt } from "./triggerTemplates";
 import { automationOwnerName, isSharedWithViewer, OWNER_ONLY_REASONS } from "./ownerOnlyActions";
 import { useOmnigentAnalytics } from "@/lib/analytics";
@@ -62,6 +62,7 @@ export function ScheduledTaskRow({
   onShare,
   shareDisabledReason,
   busy,
+  hostNoBootStart = false,
 }: {
   task: ScheduledTask;
   // The current wall-clock time, supplied by the parent's shared `useNow` ticker
@@ -78,6 +79,8 @@ export function ScheduledTaskRow({
   /** Shows Share disabled with this reason, e.g. while the server turns sharing off. */
   shareDisabledReason?: string;
   busy: boolean;
+  /** The task's pinned host doesn't start at boot, so its runs stop after a reboot. */
+  hostNoBootStart?: boolean;
 }) {
   const navigate = useNavigate();
   const info = useServerInfo();
@@ -86,6 +89,8 @@ export function ScheduledTaskRow({
   const [menuOpen, setMenuOpen] = useState(false);
   const failureLabelId = useId();
   const failed = task.lastRunStatus === "failed";
+  const failure = failed ? describeRunFailure(task.lastRunErrorCode, "failed") : null;
+  const failedLabel = failure?.stage ? `Last run failed: ${failure.reason}` : "Last run failed";
   const paused = task.state === "paused";
   const readOnly = isSharedWithViewer(task);
   // Subtitle: the schedule summary, plus the SERVER's next-run time when armed
@@ -115,8 +120,8 @@ export function ScheduledTaskRow({
           <span
             id={failureLabelId}
             role="img"
-            aria-label="Last run failed"
-            title="Last run failed"
+            aria-label={failedLabel}
+            title={failedLabel}
             className="relative z-10 shrink-0 text-status-red"
             data-testid="task-failed-warning"
           >
@@ -136,6 +141,26 @@ export function ScheduledTaskRow({
         {readOnly && (
           <>
             <span data-testid="task-owner">Shared by {automationOwnerName(task)}</span>
+            {" · "}
+          </>
+        )}
+        {failure?.stage && (
+          <>
+            <span data-testid="task-failure-reason" className="text-status-red">
+              {failure.reason}
+            </span>
+            {" · "}
+          </>
+        )}
+        {hostNoBootStart && (
+          <>
+            <span
+              data-testid="task-host-no-boot-start"
+              className="text-amber-700 dark:text-amber-300"
+              title="This host has no service that starts it at boot, so runs are missed after its machine restarts until someone starts the host. On that machine, run `omni host enable` and, on Linux, `loginctl enable-linger`."
+            >
+              Host doesn't start at boot
+            </span>
             {" · "}
           </>
         )}
