@@ -215,7 +215,6 @@ LOOP_TIMER_LABEL_PREFIX = "omnigent.loop_timer."
 # Server-owned: set once another session supersedes this one (/clear, /rewind). No loop
 # arms or fires here afterwards, so one armed as its viewers moved on can't tick unseen.
 LOOP_TIMER_SUPERSEDED_LABEL_KEY = LOOP_TIMER_LABEL_PREFIX + "superseded"
-LOOP_MOVE_PENDING_PREFIX = "pending:"
 
 
 class LoopSessionSupersededError(Exception):

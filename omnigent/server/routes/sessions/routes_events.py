@@ -337,8 +337,6 @@ from omnigent.session_event_batch import (
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
-    LOOP_MOVE_PENDING_PREFIX,
-    LOOP_TIMER_SUPERSEDED_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX,
@@ -1628,12 +1626,7 @@ def register_events_routes(
         # ``/clear`` moving the session cannot both proceed. Covers saved
         # startup inputs too, which are dispatched without ``in_flight``.
         # Any compact would work on the original chat, so none runs mid-move.
-        if (starts_turn or body.type == _COMPACT_TYPE) and (
-            _session_is_moving(session_id)
-            or conv.labels.get(LOOP_TIMER_SUPERSEDED_LABEL_KEY, "").startswith(
-                LOOP_MOVE_PENDING_PREFIX
-            )
-        ):
+        if (starts_turn or body.type == _COMPACT_TYPE) and _session_is_moving(session_id):
             raise OmnigentError(
                 "This chat is moving to a new session; "
                 + (
@@ -2760,7 +2753,7 @@ def register_events_routes(
                     "data.target_conversation_id",
                     code=ErrorCode.INVALID_INPUT,
                 )
-            # The loops end first: viewers are not sent away from ones still running.
+            # The native move already happened; loop cleanup must not prevent its redirect.
             await _stop_superseded_loops(session_id, conversation_store)
             _publish_session_superseded(session_id, target_conversation_id.strip())
             return {"queued": False}

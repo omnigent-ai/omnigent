@@ -501,87 +501,61 @@ async def test_claude_sdk_clear_still_redirects_when_the_notice_is_lost(
     assert message_texts(store, source_id) == ["Q1", "A1", "Q2", "A2"]
 
 
-@pytest.mark.parametrize(
-    "failure",
-    [
-        "saving the mark",
-        "releasing the source",
-        "already marked",
-        "losing the mark acknowledgement",
-    ],
-)
-async def test_claude_sdk_clear_that_fails_leaves_the_source_running_its_loops(
+@pytest.mark.parametrize("command", ["clear", "rewind"])
+@pytest.mark.parametrize("has_loop", [False, True], ids=["without-loop", "with-loop"])
+async def test_session_move_succeeds_when_loop_cleanup_fails(
     client: httpx.AsyncClient,
     db_uri: str,
     live_runner: LiveRunner,
     monkeypatch: pytest.MonkeyPatch,
-    failure: str,
+    command: str,
+    has_loop: bool,
 ) -> None:
-    """The mark ending the source's loops is part of the move, not a best-effort notice.
-
-    It is saved while the source is still whole, so a mark that can't be saved fails
-    the clear with the source untouched; and a clear that fails after it takes the
-    mark back, so the source still runs loops. A retry then moves the session.
-    """
+    """Loop cleanup cannot turn a completed move into a failed clear or rewind."""
     resolve_harness_as(monkeypatch, "claude-sdk")
     store = SqlAlchemyConversationStore(db_uri)
     source_id = await create_placed_session(client, store)
-    runner_id = store.get_conversation(source_id).runner_id
-    if failure == "already marked":
-        store.set_labels(source_id, {LOOP_TIMER_SUPERSEDED_LABEL_KEY: "1"})
-    change = SqlAlchemyConversationStore.replace_label_if
-    clear_runner_id = SqlAlchemyConversationStore.clear_runner_id
+    label = loop_timer_label_key(None)
+    if has_loop:
+        store.set_labels(source_id, {label: "st_loop"})
+    set_labels = SqlAlchemyConversationStore.set_labels
+    cleanup_attempts = []
+    bindings_at_cleanup = []
 
-    def lose_the_mark(
-        self: SqlAlchemyConversationStore, conversation_id: str, key: str, **kwargs: Any
-    ) -> bool:
-        if key == LOOP_TIMER_SUPERSEDED_LABEL_KEY and kwargs.get("expected") is None:
-            if failure == "losing the mark acknowledgement":
-                change(self, conversation_id, key, **kwargs)
-            raise OmnigentError("database unavailable", code=ErrorCode.INTERNAL_ERROR)
-        return change(self, conversation_id, key, **kwargs)
+    def fail_cleanup(
+        self: SqlAlchemyConversationStore, session_id: str, updates: dict[str, str]
+    ) -> None:
+        if LOOP_TIMER_SUPERSEDED_LABEL_KEY in updates:
+            cleanup_attempts.append(session_id)
+            bindings_at_cleanup.append(self.get_conversation(session_id).runner_id)
+            raise RuntimeError("loop cleanup unavailable")
+        set_labels(self, session_id, updates)
 
-    def keep_the_source_bound(
-        self: SqlAlchemyConversationStore, conversation_id: str, **kwargs: Any
-    ) -> Any:
-        if conversation_id == source_id:
-            raise OmnigentError("database unavailable", code=ErrorCode.INTERNAL_ERROR)
-        return clear_runner_id(self, conversation_id, **kwargs)
+    monkeypatch.setattr(SqlAlchemyConversationStore, "set_labels", fail_cleanup)
+    path = "rewind" if command == "rewind" else "events"
+    body = (
+        {"item_id": store.list_items(source_id).data[2].id}
+        if command == "rewind"
+        else {"type": "clear", "data": {}}
+    )
+    reply = await client.post(f"/v1/sessions/{source_id}/{path}", json=body)
 
-    with monkeypatch.context() as store_down:
-        if failure in ("saving the mark", "losing the mark acknowledgement"):
-            store_down.setattr(SqlAlchemyConversationStore, "replace_label_if", lose_the_mark)
-        else:
-            store_down.setattr(
-                SqlAlchemyConversationStore, "clear_runner_id", keep_the_source_bound
-            )
-        failed = await client.post(
-            f"/v1/sessions/{source_id}/events", json={"type": "clear", "data": {}}
-        )
-
-    assert failed.status_code == 500, failed.text
-    assert live_runner.superseded == []
-    assert [
-        conv.id
-        for conv in store.list_conversations(limit=100, kind=None).data
-        if conv.host_id == _HOST_ID
-    ] == [source_id]
+    assert reply.status_code == (200 if command == "rewind" else 202), reply.text
+    target = reply.json()["session_id"]
+    assert live_runner.superseded == [(source_id, target, command)]
+    assert cleanup_attempts == [source_id]
+    assert bindings_at_cleanup == [None]
+    assert not orchestration._session_is_moving(source_id)
     source = store.get_conversation(source_id)
-    assert source.runner_id == runner_id
-    assert source.labels.get(LOOP_TIMER_SUPERSEDED_LABEL_KEY) == (
-        "1" if failure == "already marked" else None
-    )
-
-    retried = await client.post(
-        f"/v1/sessions/{source_id}/events", json={"type": "clear", "data": {}}
-    )
-
-    assert retried.status_code == 202, retried.text
-    assert live_runner.superseded == [(source_id, retried.json()["session_id"], "clear")]
-    assert LOOP_TIMER_SUPERSEDED_LABEL_KEY in store.get_conversation(source_id).labels
+    assert source.runner_id is None
+    assert source.labels.get(label) == ("st_loop" if has_loop else None)
+    assert LOOP_TIMER_SUPERSEDED_LABEL_KEY not in source.labels
+    successor = store.get_conversation(target)
+    assert successor.runner_id == _RUNNER_ID
+    assert not any(key.startswith("omnigent.loop_timer.") for key in successor.labels)
 
 
-async def test_retry_finishes_the_placed_fork_after_detaching(
+async def test_clear_succeeds_when_loop_cleanup_loses_its_acknowledgement(
     client: httpx.AsyncClient,
     db_uri: str,
     live_runner: LiveRunner,
@@ -590,34 +564,27 @@ async def test_retry_finishes_the_placed_fork_after_detaching(
     resolve_harness_as(monkeypatch, "claude-sdk")
     store = SqlAlchemyConversationStore(db_uri)
     source = await create_placed_session(client, store)
-    finish = SqlAlchemyConversationStore.replace_label_if
-    targets = []
+    set_labels = SqlAlchemyConversationStore.set_labels
 
-    def fail_final_write(
-        self: Any, session: str, key: str, *, expected: str | None, value: str | None
-    ) -> bool:
-        if session == source and expected and key == LOOP_TIMER_SUPERSEDED_LABEL_KEY and value:
-            targets.append(value)
-            raise OmnigentError("storage unavailable", code=ErrorCode.INTERNAL_ERROR)
-        return finish(self, session, key, expected=expected, value=value)
+    def lose_cleanup_ack(
+        self: SqlAlchemyConversationStore, session_id: str, updates: dict[str, str]
+    ) -> None:
+        set_labels(self, session_id, updates)
+        if LOOP_TIMER_SUPERSEDED_LABEL_KEY in updates:
+            raise RuntimeError("lost commit acknowledgement")
 
-    with monkeypatch.context() as failing:
-        failing.setattr(SqlAlchemyConversationStore, "replace_label_if", fail_final_write)
-        reply = await client.post(
-            f"/v1/sessions/{source}/events", json={"type": "clear", "data": {}}
-        )
-    assert reply.status_code == 500 and live_runner.superseded == []
-    assert store.get_conversation(source).runner_id is None
-    [target] = targets
-    retry = await client.post(f"/v1/sessions/{source}/events", json={"type": "clear", "data": {}})
-    assert retry.status_code == 202, retry.text
-    assert retry.json()["session_id"] == target
+    monkeypatch.setattr(SqlAlchemyConversationStore, "set_labels", lose_cleanup_ack)
+    reply = await client.post(f"/v1/sessions/{source}/events", json={"type": "clear", "data": {}})
+    assert reply.status_code == 202, reply.text
+    target = reply.json()["session_id"]
     assert live_runner.superseded == [(source, target, "clear")]
-    assert store.get_conversation(source).labels[LOOP_TIMER_SUPERSEDED_LABEL_KEY] == target
+    assert store.get_conversation(source).runner_id is None
+    assert store.get_conversation(source).labels[LOOP_TIMER_SUPERSEDED_LABEL_KEY] == "1"
+    assert store.get_conversation(target).runner_id == _RUNNER_ID
 
 
 @pytest.mark.parametrize("detach_fails", [True, False], ids=["abort", "commit"])
-async def test_tick_during_clear_waits_for_the_handoff(
+async def test_clear_retires_a_loop_only_after_successful_handoff(
     client: httpx.AsyncClient,
     db_uri: str,
     live_runner: LiveRunner,
@@ -684,8 +651,9 @@ async def test_tick_during_clear_waits_for_the_handoff(
     )
     try:
         assert await asyncio.to_thread(detaching.wait, 10)
+        # A tick may overlap the move; cleanup only follows successful placement.
         await fire_next()
-        dispatch.assert_not_awaited()
+        dispatch.assert_awaited_once()
         assert tasks.get(task_id) is not None
     finally:
         release.set()
@@ -693,11 +661,12 @@ async def test_tick_during_clear_waits_for_the_handoff(
     assert result.status_code == (500 if detach_fails else 202), result.text
     await fire_next()
     if detach_fails:
-        dispatch.assert_awaited_once()
+        assert dispatch.await_count == 2
+        assert LOOP_TIMER_SUPERSEDED_LABEL_KEY not in conversations.get_conversation(source).labels
         assert dispatch.await_args.args[1].id == task.id
         assert dispatch.await_args.args[1].prompt == "check CI"
     else:
-        dispatch.assert_not_awaited()
+        dispatch.assert_awaited_once()
         assert tasks.get(task_id) is None
 
 

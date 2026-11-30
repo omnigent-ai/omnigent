@@ -574,8 +574,7 @@ async def test_post_clear_supersession_swallows_post_failure(
 
     The rotation has already completed and reset forwarder state by the
     time this runs, so a notification error must not break the poll loop.
-    The redirect also ends the old session's loops, which the server refuses
-    to skip, so a server error there is retried a few times; a refusal is not,
+    A server error is retried a few times; a refusal is not,
     nor is a server that can't be reached, which would stall the poll loop.
     """
     monkeypatch.setattr("omnigent.native._native_supersession._REDIRECT_RETRY_SECONDS", 0)

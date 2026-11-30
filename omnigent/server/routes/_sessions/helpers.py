@@ -6110,12 +6110,20 @@ def _publish_interrupted(session_id: str, response_id: str | None = None) -> Non
 
 
 async def _stop_superseded_loops(session_id: str, conversation_store: ConversationStore) -> None:
-    """Fence native supersession before publishing its redirect. Storage failures propagate."""
+    """Retire loops after a move without making its success depend on loop cleanup."""
     from omnigent.stores.conversation_store import LOOP_TIMER_SUPERSEDED_LABEL_KEY
 
-    await asyncio.to_thread(
-        conversation_store.set_labels, session_id, {LOOP_TIMER_SUPERSEDED_LABEL_KEY: "1"}
-    )
+    try:
+        await asyncio.to_thread(
+            conversation_store.set_labels, session_id, {LOOP_TIMER_SUPERSEDED_LABEL_KEY: "1"}
+        )
+    except Exception:  # noqa: BLE001
+        _logger.warning(
+            "Failed to stop loops after moving session %s; stop them in the old session",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
 
 
 def _publish_session_superseded(

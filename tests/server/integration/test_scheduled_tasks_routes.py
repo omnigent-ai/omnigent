@@ -8384,8 +8384,8 @@ async def test_a_loops_label_stays_on_the_server_and_goes_when_the_loop_does(
 ) -> None:
     """A client never sees the label naming a loop, so one that copies a session's labels
     (a native ``/clear`` creating its replacement) carries none; and the label goes when
-    the loop is cancelled by id or its session is superseded. A supersession whose mark
-    can't be saved is refused, so no viewer is sent away from a loop still running."""
+    the loop is cancelled by id or its session is superseded. Failed loop cleanup
+    must not prevent the native session's redirect."""
     session_id = _owned_session(db_uri)
     conversations = SqlAlchemyConversationStore(db_uri)
     label = loop_timer_label_key("alice@example.com")
@@ -8447,20 +8447,19 @@ async def test_a_loops_label_stays_on_the_server_and_goes_when_the_loop_does(
             raise RuntimeError("label store down")
         set_labels(self, conversation_id, updates)
 
-    # The mark can't be saved: the supersession fails for the bridge to retry, nobody
-    # is redirected, and the loop is still the one its session names.
+    # Cleanup fails, but the completed native move still redirects its viewers.
     with monkeypatch.context() as store_down:
         store_down.setattr(SqlAlchemyConversationStore, "set_labels", lose_the_mark)
-        with pytest.raises(RuntimeError, match="label store down"):
-            await supersede()
+        moved = await supersede()
+        assert moved.status_code == 202, moved.text
     labels = conversations.get_conversation(session_id).labels
-    assert (redirects, labels.get(label)) == ([], second)
+    assert (redirects, labels.get(label)) == ([(session_id, replacement.json()["id"])], second)
     assert LOOP_TIMER_SUPERSEDED_LABEL_KEY not in labels
 
-    # The store is back and the bridge's retry lands.
+    # A later duplicate report can finish cleanup without changing the redirect.
     superseded = await supersede()
     assert superseded.status_code == 202, superseded.text
-    assert redirects == [(session_id, replacement.json()["id"])]
+    assert redirects == [(session_id, replacement.json()["id"])] * 2
     assert LOOP_TIMER_SUPERSEDED_LABEL_KEY in conversations.get_conversation(session_id).labels
     snapshot = (await auth_client.get(f"/v1/sessions/{session_id}", headers=_headers())).json()
     assert not [key for key in snapshot["labels"] if key.startswith("omnigent.loop_timer.")]
