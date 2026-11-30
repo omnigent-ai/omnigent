@@ -6758,9 +6758,9 @@ async def test_concurrent_relaunch_messages_kick_a_single_launch(
     # above, which this test stubs False forever — so a fixed-turn hold made the
     # test fail for a reason unrelated to the invariant.
     #
-    # Hold until the racer has demonstrably checked instead. Three reads are the
-    # whole exchange: the winner checks and re-reads after kicking, and the racer
-    # checks once and rendezvouses.
+    # Hold until the racer has demonstrably checked instead. Four reads are the
+    # whole exchange: the winner checks, re-reads after the routing guard and again
+    # after kicking, and the racer checks once and rendezvouses.
     raced = asyncio.Event()
     reads = 0
     tracker_get = tracker.get
@@ -6768,7 +6768,7 @@ async def test_concurrent_relaunch_messages_kick_a_single_launch(
     def _counting_get(session_id: str) -> ManagedLaunch | None:
         nonlocal reads
         reads += 1
-        if reads >= 3:
+        if reads >= 4:
             raced.set()
         return tracker_get(session_id)
 
