@@ -677,7 +677,7 @@ def test_rollout_records_replay_deleted_files_without_their_contents(compacted: 
         {
             "path": "/workspace/notes.txt",
             "kind": {"type": "update", "move_path": None},
-            "diff": "@@ -1 +1 @@\n-old\n+new\n",
+            "diff": "@@ -1 +1 @@\n-古い\n+新しい\n",
         },
         {
             "path": "/workspace/fixtures/big.json",
@@ -686,9 +686,12 @@ def test_rollout_records_replay_deleted_files_without_their_contents(compacted: 
         },
     ]
 
-    call, _output = _replayed_function_calls(json.dumps({"changes": changes}), compacted=compacted)
+    arguments = json.dumps({"changes": changes}, ensure_ascii=False)
+
+    call, _output = _replayed_function_calls(arguments, compacted=compacted)
 
     assert json.loads(call["arguments"]) == {"changes": [changes[0], {**changes[1], "diff": ""}]}
+    assert "+新しい" in call["arguments"]
 
 
 def test_rollout_context_tokens_count_what_codex_replays() -> None:
@@ -736,6 +739,24 @@ def test_rollout_context_tokens_count_what_codex_replays() -> None:
         "content": [{"type": "input_text", "text": "s" * 80_000}],
     }
     assert context_tokens([{"type": "compaction", "compacted_messages": [summary]}]) >= 80_000 // 4
+
+    def replayed_tokens(*records: dict[str, Any]) -> int:
+        return codex_native._codex_rollout_context_tokens(records)
+
+    def user_record(text: str) -> dict[str, Any]:
+        return {
+            "type": "response_item",
+            "payload": {**summary, "content": [{"type": "input_text", "text": text}]},
+        }
+
+    # Each "é" is two UTF-8 bytes, so 3,000 of them add 1,000 tokens over ASCII.
+    ascii_tokens = replayed_tokens(user_record("e" * 3_000))
+    assert replayed_tokens(user_record("é" * 3_000)) == ascii_tokens + 1_000
+    compaction = {
+        "type": "compacted",
+        "payload": {"message": "", "replacement_history": [summary]},
+    }
+    assert replayed_tokens(user_record("p" * 90_000), compaction) == replayed_tokens(compaction)
 
 
 def test_rollout_records_keep_function_call_namespace() -> None:

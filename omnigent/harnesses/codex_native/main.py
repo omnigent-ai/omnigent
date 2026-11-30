@@ -2852,7 +2852,7 @@ def _codex_file_change_arguments_without_deleted_contents(arguments: str) -> str
         if isinstance(kind, dict) and kind.get("type") == "delete" and change.get("diff"):
             change["diff"] = ""
             blanked = True
-    return json.dumps(parsed) if blanked else arguments
+    return json.dumps(parsed, ensure_ascii=False) if blanked else arguments
 
 
 # Codex truncates each replayed tool output to about this many characters by
@@ -2889,8 +2889,11 @@ def _codex_rollout_context_tokens(records: Sequence[_JsonObject]) -> int:
         if not isinstance(payload, dict):
             continue
         if record.get("type") == "compacted":
-            history = payload.get("replacement_history")
-            replayed = history if isinstance(history, list) else []
+            replayed = payload.get("replacement_history")
+            if not isinstance(replayed, list):
+                continue
+            # Codex replays a compaction's history in place of everything before it.
+            replayed_bytes = 0
         elif record.get("type") != "response_item":
             continue
         elif payload.get("type") == "function_call_output" and isinstance(
