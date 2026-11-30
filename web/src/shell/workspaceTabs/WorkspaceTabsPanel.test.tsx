@@ -24,6 +24,7 @@ import type { PullRequest, PullRequestAssociation } from "@/hooks/usePullRequest
 import type * as PanesViewGateModule from "../panesViewGate";
 import {
   appPaneTabActions,
+  useAppPaneTitles,
   openTabAsPane,
   resetAppPanes,
   setAppPaneHost,
@@ -79,11 +80,7 @@ import {
   resetWorkspaceTabsSessionsForTests,
   workspaceTabsSession,
 } from "./workspaceTabsSessions";
-import {
-  MAX_WORKSPACE_TABS,
-  readWorkspaceTabsSession,
-  saveWorkspaceTabsSession,
-} from "./workspaceTabsPersistence";
+import { MAX_WORKSPACE_TABS, saveWorkspaceTabsSession } from "./workspaceTabsPersistence";
 
 // The tabs' content has its own suites; these tests cover which panel owns the keyboard, and
 // what the panel hands each place view.
@@ -2486,24 +2483,6 @@ describe("a tab shown as a pane", () => {
     ]);
   });
 
-  /** Another window's tabs, saved for the session: this window's saved tabs plus `tabIds`. */
-  function saveOtherWindowsTabs(conversationId: string, tabIds: readonly string[]) {
-    const saved = readWorkspaceTabsSession(conversationId);
-    const state = saved.status === "saved" ? saved.state : undefined;
-    expect(state).toBeDefined();
-    saveWorkspaceTabsSession(conversationId, {
-      ...state!,
-      tabs: [
-        ...state!.tabs,
-        ...tabIds.map((id) => ({
-          id,
-          place: { kind: "files" as const },
-          openedBy: "user" as const,
-        })),
-      ],
-    });
-  }
-
   /** The session's split as another window writes it: this window's pane beside `foreignKey`. */
   function syncSplitFromAnotherWindow(conversationId: string, ownTab: string, foreignKey: string) {
     const layout = {
@@ -2532,20 +2511,22 @@ describe("a tab shown as a pane", () => {
     });
     const diffs = store.tabs()[0]!.id;
     act(() => void openTabAsPane(conversationId, diffs, { agentKey: AGENT_KEY }));
-    await waitFor(() => expect(readWorkspaceTabsSession(conversationId).status).toBe("saved"));
     return { store, diffs };
   }
   const paneKeys = (conversationId: string) =>
     terminalLayoutKeys(readPaneSplit(conversationId)!.layout);
 
-  it("keeps a pane another window opened for a tab the saved tabs list", async () => {
+  it("keeps a pane another window opened for a tab this window doesn't have, and names it", async () => {
     const conversationId = "s-app-pane-other-window";
     const { store, diffs } = await withOwnPane(conversationId);
-    // Another window of the session opened a tab, saved it, and shows it as a pane.
-    saveOtherWindowsTabs(conversationId, ["tab-from-another-window"]);
+    const titles = renderHook(() => useAppPaneTitles(conversationId));
+    // Another window of the session shows its own tab as a pane; the split syncs here.
     syncSplitFromAnotherWindow(conversationId, diffs, "app:tab-from-another-window");
     await act(async () => {});
     expect(paneKeys(conversationId)).toContain("app:tab-from-another-window");
+    expect(titles.result.current.get("tab-from-another-window")?.label).toBe(
+      "This tab is in another window",
+    );
     // Closing this window's own pane tab still takes its pane out, and leaves the other.
     await act(async () => {
       await store.close(diffs);
@@ -2555,18 +2536,9 @@ describe("a tab shown as a pane", () => {
     );
   });
 
-  it("takes out a pane for a tab no window has, as after a reload or a lost save", async () => {
-    const conversationId = "s-app-pane-orphan";
-    const { diffs } = await withOwnPane(conversationId);
-    // The split still names a tab that the saved tabs don't list.
-    syncSplitFromAnotherWindow(conversationId, diffs, "app:tab-gone-everywhere");
-    await waitFor(() => expect(paneKeys(conversationId)).toEqual([AGENT_KEY, `app:${diffs}`]));
-  });
-
   it("closes a pane from its pane when this window doesn't have its tab", async () => {
     const conversationId = "s-app-pane-close-unheld";
     const { diffs } = await withOwnPane(conversationId);
-    saveOtherWindowsTabs(conversationId, ["tab-elsewhere"]);
     syncSplitFromAnotherWindow(conversationId, diffs, "app:tab-elsewhere");
     await act(async () => {});
     expect(paneKeys(conversationId)).toContain("app:tab-elsewhere");

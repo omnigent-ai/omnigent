@@ -42,6 +42,7 @@ import {
   MinimizeIcon,
   SearchIcon,
   SquareTerminalIcon,
+  AppWindowIcon,
 } from "lucide-react";
 import {
   type CSSProperties,
@@ -118,6 +119,7 @@ import { useWorkspaceSidebarTabActions } from "../workspaceSidebar/useWorkspaceS
 import { useCanStartSideChat } from "@/hooks/usePermissions";
 import { usePanesSplitsAllowed } from "../panesViewGate";
 import {
+  type AppPaneTitle,
   appPaneDropAt,
   appPaneKey,
   appPaneRoomRefusal,
@@ -175,7 +177,6 @@ import { LOCAL_CHANGES_LABEL, type PlaceIcon, placeTitle, truncateMiddle } from 
 import type { TabId } from "./workspacePlace";
 import { isUnknownTab, type WorkspaceTab, type WorkspaceTabRecord } from "./workspaceTab";
 import { isOnlyEmptyNewTab, LAST_NEW_TAB_REASON, type RecentPlace } from "./workspaceTabsStore";
-import { readWorkspaceTabsSession } from "./workspaceTabsPersistence";
 import {
   type LeaveGuard,
   openWorkspaceFile,
@@ -1255,7 +1256,8 @@ function WorkspaceTabsPanelImpl({
   useEffect(() => {
     if (selectedInPane && nextStripTabId !== null) store.select(nextStripTabId);
   }, [selectedInPane, nextStripTabId, store]);
-  // Each pane's row names its tab as the strip would.
+  // Each pane's row names its tab as the strip would. A pane for a tab this window doesn't have,
+  // such as one another window opened, says so; its Close removes it.
   useEffect(() => {
     for (const tabId of appPaneHosts.keys()) {
       const tab = knownTabs.find((candidate) => candidate.id === tabId);
@@ -1268,16 +1270,19 @@ function WorkspaceTabsPanelImpl({
         filePath,
       });
     }
+    for (const tabId of appPaneTabIds(splitKeys)) {
+      if (tabs.some((tab) => tab.id === tabId)) continue;
+      setAppPaneTitle(conversationId, tabId, ELSEWHERE_PANE_TITLE);
+    }
   });
-  // A pane whose tab this window doesn't have goes, unless another window of the session has it:
-  // the split is shared, the tabs aren't. A tab counts as another window's if this window never
-  // had it and the saved tabs listed it when its pane first showed here; each window's save
-  // rewrites that list, so it's read once. A tab closed here, or gone everywhere, goes.
+  // A tab closed here while it's a pane takes its pane with it. Only a tab this window has held
+  // can close here: the split is shared with the session's other windows, whose tabs this one
+  // doesn't have, so a pane for a tab it never had stays.
   const knownTabIds = new Set(tabs.map((tab) => tab.id));
   const heldTabIds = useRef(new Map<string, Set<TabId>>());
-  const otherWindowsTabIds = useRef(new Map<string, Set<TabId>>());
-  const missingAppPanes = appPaneTabIds(splitKeys)
-    .filter((tabId) => !knownTabIds.has(tabId))
+  const held = heldTabIds.current.get(conversationId);
+  const closedAppPanes = appPaneTabIds(splitKeys)
+    .filter((tabId) => !knownTabIds.has(tabId) && held?.has(tabId))
     .join("\n");
   useEffect(() => {
     if (pending) return;
@@ -1286,22 +1291,11 @@ function WorkspaceTabsPanelImpl({
     heldTabIds.current.set(conversationId, ids);
   });
   useEffect(() => {
-    if (pending || !missingAppPanes) return;
-    const saved = readWorkspaceTabsSession(conversationId);
-    // A newer app owns the saved tabs: this window can't tell, so it keeps the panes.
-    if (saved.status === "read-only") return;
-    const savedIds = new Set(saved.status === "saved" ? saved.state.tabs.map((tab) => tab.id) : []);
-    const held = heldTabIds.current.get(conversationId);
-    const others = otherWindowsTabIds.current.get(conversationId) ?? new Set<TabId>();
-    otherWindowsTabIds.current.set(conversationId, others);
-    for (const tabId of missingAppPanes.split("\n")) {
-      if (!held?.has(tabId) && (others.has(tabId) || savedIds.has(tabId))) {
-        others.add(tabId);
-        continue;
-      }
+    if (pending || !closedAppPanes) return;
+    for (const tabId of closedAppPanes.split("\n")) {
       removeSplitPane(mainSplitTarget(conversationId), appPaneKey(tabId));
     }
-  }, [pending, missingAppPanes, conversationId]);
+  }, [pending, closedAppPanes, conversationId]);
   // A strip tab dragged out over the session's panes opens there as a pane, on the side it meets.
   // Frames stop taking the pointer meanwhile, as for a divider, so the drag reaches the panes.
   const framesPaused = useRef<(() => void) | null>(null);
@@ -1993,6 +1987,13 @@ function Unavailable({ text }: { text: string }) {
     </div>
   );
 }
+
+/** A pane's title for a tab this window doesn't have. */
+const ELSEWHERE_PANE_TITLE: AppPaneTitle = {
+  label: "This tab is in another window",
+  tooltip: "Its tab is open in another window of this session. Close this pane to remove it here.",
+  icon: AppWindowIcon,
+};
 
 /** Why `tab`, other than a shell's, can't show as a pane beside the chat; absent when it can. */
 function appPaneRefusal(tab: WorkspaceTabRecord | undefined): string | undefined {
