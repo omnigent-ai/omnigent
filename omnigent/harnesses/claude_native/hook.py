@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, NoReturn, TextIO
 from omnigent.harnesses.claude_native.bridge import (
     BRIDGE_ID_LABEL_KEY,
     CLAUDE_FRAMEWORK_CONTEXT_FILE,
+    CLAUDE_SESSION_START_NOTICE_FILE,
     CLAUDE_STARTUP_CONTEXT_FILE,
     approval_wait_marker_path,
     hold_approval_wait_marker,
@@ -229,8 +230,8 @@ def main(argv: list[str] | None = None) -> int:
         return _main_evaluate_policy(raw_argv[1:])
     if raw_argv and raw_argv[0] == "route-turn":
         return _main_route_turn(raw_argv[1:])
-    if raw_argv and raw_argv[0] in ("framework-context", "startup-context"):
-        return _main_framework_context(raw_argv[1:], startup=raw_argv[0] == "startup-context")
+    if raw_argv and raw_argv[0] in _CONTEXT_HOOKS:
+        return _main_framework_context(raw_argv[1:], subcommand=raw_argv[0])
     # Backwards compat: older bridge dirs may still reference the
     # pre-tool-use subcommand before the terminal is restarted.
     if raw_argv and raw_argv[0] == "pre-tool-use":
@@ -1373,15 +1374,23 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _main_framework_context(argv: list[str], *, startup: bool = False) -> int:
-    """Return persistent startup context or consume one pending prompt notice."""
+# Context hook subcommand -> (hook event, bridge file, whether one read consumes it).
+_CONTEXT_HOOKS = {
+    "framework-context": ("UserPromptSubmit", CLAUDE_FRAMEWORK_CONTEXT_FILE, True),
+    "startup-context": ("SessionStart", CLAUDE_STARTUP_CONTEXT_FILE, False),
+    "session-start-notice": ("SessionStart", CLAUDE_SESSION_START_NOTICE_FILE, True),
+}
+
+
+def _main_framework_context(argv: list[str], *, subcommand: str) -> int:
+    """Return persistent startup context or consume one pending notice."""
     args = _parse_evaluate_policy_args(argv)
     sys.stdin.read()
-    filename = CLAUDE_STARTUP_CONTEXT_FILE if startup else CLAUDE_FRAMEWORK_CONTEXT_FILE
+    event_name, filename, consume = _CONTEXT_HOOKS[subcommand]
     path = Path(args.bridge_dir) / filename
     try:
         text = path.read_text(encoding="utf-8")
-        if not startup:
+        if consume:
             path.unlink(missing_ok=True)
     except OSError:
         return 0
@@ -1390,7 +1399,7 @@ def _main_framework_context(argv: list[str], *, startup: bool = False) -> int:
             json.dumps(
                 {
                     "hookSpecificOutput": {
-                        "hookEventName": "SessionStart" if startup else "UserPromptSubmit",
+                        "hookEventName": event_name,
                         "additionalContext": text,
                     }
                 }

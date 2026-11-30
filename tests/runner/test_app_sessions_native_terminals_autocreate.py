@@ -81,9 +81,9 @@ from omnigent.runner.resource_registry import (
     SessionResourceRegistry,
 )
 from omnigent.runner.session_init_protocol import RunnerSessionInitEnvelope
-from omnigent.runtime.prompt import WORKSPACE_IMAGE_INSTRUCTION
+from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS, WORKSPACE_IMAGE_INSTRUCTION
 from omnigent.spec.types import AgentSpec, ExecutorSpec, ToolGroupsConfig
-from omnigent.stores.conversation_store import FORK_CARRY_HISTORY_LABEL_KEY
+from omnigent.stores.conversation_store import FORK_CARRY_HISTORY_LABEL_KEY, SIDE_CHAT_LABEL_KEY
 from omnigent.terminals import TerminalRegistry
 from tests._helpers.managed_mcp import expand_entry_value
 from tests._helpers.pi_native import seed_pi_own_login_catalog
@@ -3706,9 +3706,11 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
         bridge_dir: Path,
         resume_copy: bool = False,
         resume_cost_usd: float | None = None,
+        reference_boundary: str | None = None,
     ) -> Path | None:
         """Record the resume id and cost and optionally provide a transcript."""
         assert not resume_copy
+        assert reference_boundary is None
         assert bridge_dir == bridge_dir_for_bridge_id(session_id)
         del client, session_id, workspace
         synth_calls.append(external_session_id)
@@ -3868,9 +3870,11 @@ async def test_auto_create_claude_terminal_resumes_a_copy_while_a_background_job
         bridge_dir: Path,
         resume_copy: bool,
         resume_cost_usd: float | None = None,
+        reference_boundary: str | None = None,
     ) -> Path:
         """Record the id the transcript is rebuilt under."""
         assert resume_copy
+        assert reference_boundary is None
         del client, session_id, workspace, bridge_dir
         synth_calls.append(external_session_id)
         return tmp_path / f"{external_session_id}.jsonl"
@@ -3936,9 +3940,11 @@ async def test_auto_create_claude_terminal_resumes_in_place_when_the_registry_ch
         bridge_dir: Path,
         resume_copy: bool,
         resume_cost_usd: float | None = None,
+        reference_boundary: str | None = None,
     ) -> Path:
         """Record the id the transcript is rebuilt under."""
         assert not resume_copy
+        assert reference_boundary is None
         del client, session_id, workspace, bridge_dir
         synth_calls.append(external_session_id)
         return tmp_path / f"{external_session_id}.jsonl"
@@ -3965,13 +3971,20 @@ async def test_auto_create_claude_terminal_resumes_in_place_when_the_registry_ch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("side_chat", [False, True], ids=["fork", "side-chat"])
 @pytest.mark.parametrize("source_transcript", ["missing", "unreadable", "available"])
 async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
     source_transcript: str,
+    side_chat: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A fork rebuilds missing local history and resumes it in the chosen directory."""
+    """
+    A fork rebuilds missing local history and resumes it in the chosen directory.
+
+    A side chat's copied history is marked as reference only, once and right
+    after it, on its first launch and when a relaunch rebuilds its own turns.
+    """
     from unittest.mock import AsyncMock
 
     from omnigent.harnesses.claude_native import main as claude_native
@@ -4023,6 +4036,15 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
 
     history_requests: list[str] = []
     patched_ids: list[str] = []
+    history_items: list[dict[str, Any]] = [
+        {
+            # A side chat's copied items share its id's leading characters.
+            "id": session_id[:12] + "0" * 20,
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Remember the recovery context."}],
+        }
+    ]
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "PATCH":
@@ -4032,52 +4054,45 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
             return httpx.Response(200, json={})
         assert request.url.path == f"/v1/sessions/{session_id}/items"
         history_requests.append(request.url.path)
-        return httpx.Response(
-            200,
-            json={
-                "data": [
-                    {
-                        "type": "message",
-                        "role": "user",
-                        "content": [
-                            {"type": "input_text", "text": "Remember the recovery context."}
-                        ],
-                    }
-                ],
-                "has_more": False,
-            },
-        )
+        return httpx.Response(200, json={"data": history_items, "has_more": False})
 
-    captured: dict[str, Any] = {}
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), base_url="http://127.0.0.1:8000"
-    ) as client:
-        await _auto_create_claude_terminal(
-            session_id,
-            _RecordingClaudeRegistry(captured),
-            lambda _sid, _evt: None,
-            server_client=client,
-            session_init=RunnerSessionInitEnvelope(
-                protocol_version=SESSION_INIT_PROTOCOL_VERSION,
-                server_version="test",
-                session_id=session_id,
-                agent_id="agent",
-                snapshot=RunnerSessionInitSnapshot(
-                    created_at=0,
-                    updated_at=0,
-                    workspace=str(workspace),
-                    labels={
-                        "omnigent.fork.source_external_session_id": source_uuid,
-                        "omnigent.fork.carry_history": "1",
-                    },
+    labels = {
+        "omnigent.fork.source_external_session_id": source_uuid,
+        "omnigent.fork.carry_history": "1",
+    }
+    if side_chat:
+        labels[SIDE_CHAT_LABEL_KEY] = "1"
+
+    async def launch(external_session_id: str | None) -> Any:
+        captured: dict[str, Any] = {}
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="http://127.0.0.1:8000"
+        ) as client:
+            await _auto_create_claude_terminal(
+                session_id,
+                _RecordingClaudeRegistry(captured),
+                lambda _sid, _evt: None,
+                server_client=client,
+                session_init=RunnerSessionInitEnvelope(
+                    protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+                    server_version="test",
+                    session_id=session_id,
+                    agent_id="agent",
+                    snapshot=RunnerSessionInitSnapshot(
+                        created_at=0,
+                        updated_at=0,
+                        workspace=str(workspace),
+                        external_session_id=external_session_id,
+                        labels=labels,
+                    ),
                 ),
-            ),
-            auth_token_factory=lambda: None,
-            resolve_launch_config=AsyncMock(return_value=None),
-        )
-        await asyncio.sleep(0)
+                auth_token_factory=lambda: None,
+                resolve_launch_config=AsyncMock(return_value=None),
+            )
+            await asyncio.sleep(0)
+        return captured["spec"]
 
-    spec = captured["spec"]
+    spec = await launch(None)
     assert spec.os_env.cwd == str(workspace)
     assert "--resume" in spec.args
     resume_id = spec.args[spec.args.index("--resume") + 1]
@@ -4092,6 +4107,42 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
     assert forwarder.call_args.kwargs["start_at_end"] is True
     if source_transcript != "missing":
         assert source_path.read_text(encoding="utf-8") == source_text + "\n"
+
+    def transcript_texts() -> list[tuple[str, bool]]:
+        lines = transcript.read_text(encoding="utf-8").splitlines()
+        return [
+            (record["message"]["content"], record.get("isMeta") is True)
+            for record in map(json.loads, lines)
+        ]
+
+    copied = [("Remember the recovery context.", False)]
+    boundary = [(SIDE_REFERENCE_ONLY_INSTRUCTIONS, True)] if side_chat else []
+    notice = (
+        bridge_dir_for_bridge_id(session_id)
+        / claude_native_bridge.CLAUDE_SESSION_START_NOTICE_FILE
+    )
+    if source_transcript == "available":
+        # Claude places its first SessionStart context right after its cloned history.
+        assert transcript_texts() == copied
+        assert (notice.read_text(encoding="utf-8") if notice.exists() else None) == (
+            SIDE_REFERENCE_ONLY_INSTRUCTIONS if side_chat else None
+        )
+    else:
+        assert transcript_texts() == copied + boundary
+        assert not notice.exists()
+
+    history_items.append(
+        {
+            "id": "fb499e6b60525e56af49eff99a44dedf",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Hi"}],
+        }
+    )
+    spec = await launch(resume_id)
+    assert spec.args[spec.args.index("--resume") + 1] == resume_id
+    assert transcript_texts() == [*copied, *boundary, ("Hi", False)]
+    assert not notice.exists()
 
 
 @pytest.mark.asyncio
@@ -4136,9 +4187,11 @@ async def test_auto_create_claude_terminal_cold_resume_fallback_uses_pre_wipe_br
         bridge_dir: Path,
         resume_copy: bool,
         resume_cost_usd: float | None = None,
+        reference_boundary: str | None = None,
     ) -> Path:
         assert bridge_dir == bridge_dir_for_bridge_id(session_id)
         assert not resume_copy
+        assert reference_boundary is None
         del client, session_id, workspace
         synth_calls.append(external_session_id)
         return tmp_path / f"{external_session_id}.jsonl"

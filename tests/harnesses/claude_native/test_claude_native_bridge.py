@@ -4548,7 +4548,7 @@ def test_generated_claude_subprocesses_pin_runner_tmpdir(
         for hook in entry["hooks"]
         if "/venv/bin/python" in hook["command"]
     ]
-    assert len(python_commands) == 21
+    assert len(python_commands) == 22
     expected_tmpdir = f"env TMPDIR={shlex.quote(str(runner_tmpdir))}"
     assert all(expected_tmpdir in command for command in python_commands)
 
@@ -17023,22 +17023,24 @@ async def test_relay_hook_failures_reach_the_sessions_hook_stderr_file(
     assert "omnigent claude hook: failed to record hook" in stderr_file.read_text()
 
 
-@pytest.mark.parametrize("startup", [False, True], ids=["pending-notice", "startup"])
+@pytest.mark.parametrize(
+    ("event_name", "subcommand", "filename_constant", "persistent"),
+    [
+        ("UserPromptSubmit", "framework-context", "CLAUDE_FRAMEWORK_CONTEXT_FILE", False),
+        ("SessionStart", "startup-context", "CLAUDE_STARTUP_CONTEXT_FILE", True),
+        ("SessionStart", "session-start-notice", "CLAUDE_SESSION_START_NOTICE_FILE", False),
+    ],
+    ids=["pending-notice", "startup", "session-start-notice"],
+)
 def test_framework_context_hook_starts_python_only_for_pending_context(
-    tmp_path: Path, startup: bool
+    tmp_path: Path, event_name: str, subcommand: str, filename_constant: str, persistent: bool
 ) -> None:
     """Without framework context the shell answers the hook.
 
-    The terminal-side Python hook consumes prompt notices and retains startup
+    The terminal-side Python hook consumes one-shot notices and retains startup
     context for later SessionStart events.
     """
-    event_name = "SessionStart" if startup else "UserPromptSubmit"
-    subcommand = "startup-context" if startup else "framework-context"
-    filename = (
-        claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE
-        if startup
-        else claude_native_bridge.CLAUDE_FRAMEWORK_CONTEXT_FILE
-    )
+    filename = getattr(claude_native_bridge, filename_constant)
     fake_python, runs = _fake_hook_python(tmp_path)
     fake_settings = claude_native_bridge.build_hook_settings(
         tmp_path, python_executable=str(fake_python)
@@ -17073,8 +17075,8 @@ def test_framework_context_hook_starts_python_only_for_pending_context(
             "additionalContext": "generated context",
         }
     }
-    assert outputs[1] == (outputs[0] if startup else "")
-    assert context_file.exists() == startup
+    assert outputs[1] == (outputs[0] if persistent else "")
+    assert context_file.exists() == persistent
     context_file.unlink(missing_ok=True)
     assert run(fake_hook) == ""
     assert not runs.exists()
