@@ -67,7 +67,7 @@ export function isShareableWorkspacePath(relativePath: string | null): relativeP
 
 /** Share file never turns on workspace file sharing itself, so it waits for the owner to. */
 export const WORKSPACE_FILES_NOT_SHARED_REASON =
-  "Workspace files aren't shared. Turn on All workspace files in this session's Share dialog first.";
+  "Workspace files aren't shared. Turn on Workspace files in this session's Share dialog first.";
 
 /** A read-only server keeps a home-folder workspace's files private. */
 export const WORKSPACE_SHARING_BLOCKED_REASON =

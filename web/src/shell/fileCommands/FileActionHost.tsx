@@ -87,12 +87,11 @@ function FileActionRunner({ request }: { request: FileActionRequest }) {
   useEffect(() => {
     // StrictMode runs this effect twice; only the first run claims the request.
     if (!claimFileAction(request)) return;
-    // An action that stopped applying since the request was made does nothing. Share was
-    // offered by the asking surface, so its session and workspace rules are checked again.
+    // An action that stopped applying since the request was made doesn't run; a greyed one
+    // says why. Share's session and workspace rules are checked again here.
     const facts = fileCommandFacts(target, environment, { shareable: true });
     const { availability } = fileCommandsById(facts)[command];
     if (!isCommandAvailable(availability)) {
-      // A greyed-out action says why; one that no longer applies does nothing.
       if (availability.available === false && availability.reason) toast(availability.reason);
       return;
     }

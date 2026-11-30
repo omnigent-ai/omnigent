@@ -24,8 +24,7 @@ from tests.e2e_ui.sessions.test_workspace_sidebar_v2 import _PINNED_PAGES_KEY, _
 
 _FILE_PATH = "shareable_note.md"
 _WORKSPACE_FILES_NOT_SHARED = (
-    "Workspace files aren't shared. "
-    "Turn on All workspace files in this session's Share dialog first."
+    "Workspace files aren't shared. Turn on Workspace files in this session's Share dialog first."
 )
 _FILE_BODY = "Unique shareable body that proves a fresh session fetched the file."
 _FILE_CONTENT = f"""\
@@ -254,16 +253,13 @@ def test_share_file_from_a_files_view_row(
     browser: Browser,
     seeded_shareable_session: tuple[str, str],
 ) -> None:
-    """A Files tree row's Share file waits for the owner to share workspace files, then shares."""
+    """A Files tree row's Share file waits for shared workspace files, then opens its dialog."""
     base_url, session_id = seeded_shareable_session
-    public_url, grantee, multi_user_info, session_url = _share_file_journey_setup(
+    public_url, _grantee, multi_user_info, session_url = _share_file_journey_setup(
         base_url, session_id
     )
 
-    with (
-        user_page(browser, headers={}, viewport={"width": 1600, "height": 1000}) as owner,
-        user_page(browser, headers={"X-Forwarded-Email": grantee}) as recipient,
-    ):
+    with user_page(browser, headers={}, viewport={"width": 1600, "height": 1000}) as owner:
         # One /v1/info answer for both: sharing shows, and so does the tabs sidebar.
         features = {**(multi_user_info.get("features") or {}), "workspace_sidebar_v2": True}
         tabs_info = {**multi_user_info, "features": features}
@@ -334,7 +330,8 @@ def test_share_file_from_a_files_view_row(
         row.click(button="right")
         expect(share).not_to_have_attribute("aria-disabled", "true")
         share.click()
-        _grant_and_open_as_reader(
-            owner, recipient, base_url=base_url, session_id=session_id, grantee=grantee
-        )
+        # The viewer-share journey covers granting and the reader; this one checks the target.
+        dialog = owner.get_by_role("dialog", name="Share this file", exact=True)
+        expect(dialog.get_by_test_id("share-workspace-files")).to_contain_text(_FILE_PATH)
+        expect(dialog.get_by_role("button", name="Copy file link", exact=True)).to_be_enabled()
         assert session_writes == [], "Share file changed the session's workspace sharing"

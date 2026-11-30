@@ -22,6 +22,20 @@ import { resolveFileCommandTarget } from "./fileCommands/target";
 import { useFileCommands } from "./fileCommands/useFileCommands";
 import { useFilePaletteCommands } from "./fileCommands/useFilePaletteCommands";
 import { FileViewerContext } from "./FileViewerContext";
+import { isCommandListed, usePaletteCommandsStore } from "@/store/paletteCommands";
+
+// Share file opens this stand-in, which names the file and session it shares.
+vi.mock("@/components/PermissionsModal", () => ({
+  PermissionsModal: ({
+    sessionId,
+    filePath,
+    open,
+  }: {
+    sessionId: string;
+    filePath?: string;
+    open: boolean;
+  }) => (open ? <div role="dialog" aria-label={`Share ${filePath} in ${sessionId}`} /> : null),
+}));
 
 // The test origin is localhost, where sharing is unavailable; the Share file cases are remote.
 vi.mock("@/lib/serverOrigin", async (importOriginal) => ({
@@ -33,6 +47,7 @@ const navigate = vi.fn();
 vi.mock("@/lib/routing", () => ({
   useNavigate: () => navigate,
   useLocation: () => ({ pathname: "/", search: "", hash: "", state: null, key: "default" }),
+  useRebasePath: () => (path: string) => path,
 }));
 
 const useConversations = vi.fn();
@@ -1699,8 +1714,21 @@ describe("CommandPalette — Share file", () => {
 
   afterEach(() => useFocusedFileStore.setState({ target: null, element: null }));
 
+  /** An open palette that closes as a command runs, as the app's does. */
+  function ClosingPalette() {
+    const [open, setOpen] = useState(true);
+    return (
+      <CommandPalette
+        open={open}
+        onOpenChange={setOpen}
+        onToggleLeftSidebar={vi.fn()}
+        onToggleRightSidebar={vi.fn()}
+      />
+    );
+  }
+
   async function openWithFocusedRow(shareWorkspaceFiles: boolean) {
-    // ⌘K lists the commands features offer only with the tabs sidebar.
+    // ⌘K lists file commands only when the workspace_sidebar_v2 feature is on.
     serverInfo.mockReturnValue({
       session_search_scope: true,
       single_user: false,
@@ -1735,17 +1763,31 @@ describe("CommandPalette — Share file", () => {
       row.focus();
       publishFocusedFile(row, target);
     });
-    renderPalette({}, queryClient);
+    render(<ClosingPalette />, { wrapper: withQueryClient(queryClient) });
     fireEvent.change(screen.getByTestId("command-palette-input"), {
       target: { value: "Share file" },
     });
     return screen.findAllByRole("option", { name: /^Share file/ });
   }
 
-  it("lists one Share file, the focused row's, once the workspace's files are shared", async () => {
+  it("lists one Share file, the focused row's, and it opens that file's Share dialog", async () => {
     const shares = await openWithFocusedRow(true);
     expect(shares).toHaveLength(1);
     expect(shares[0]).not.toHaveAttribute("aria-disabled", "true");
+    // The viewed file's own actions are listed too, without a Share of their own.
+    const viewed = Object.entries(usePaletteCommandsStore.getState().groups).find(([source]) =>
+      source.startsWith("file:viewer:"),
+    )?.[1];
+    expect(viewed?.commands.map((command) => command.id)).toContain("file.copy-path");
+    const viewedShare = viewed?.commands.find((command) => command.id === "file.share");
+    expect(viewedShare === undefined || !isCommandListed(viewedShare.availability)).toBe(true);
+
+    // Enter runs the selected row, once the rows have settled.
+    await vi.waitFor(() => expect(shares[0]).toHaveAttribute("aria-selected", "true"));
+    fireEvent.keyDown(screen.getByTestId("command-palette-input"), { key: "Enter" });
+    expect(
+      await screen.findByRole("dialog", { name: "Share docs/guide.md in conv_1" }),
+    ).toBeInTheDocument();
   });
 
   it("greys the focused row's Share file with how to share the workspace's files", async () => {

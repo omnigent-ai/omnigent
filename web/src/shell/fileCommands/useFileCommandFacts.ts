@@ -126,7 +126,6 @@ const NO_QUERY_CLIENT = new QueryClient();
  */
 function useFileShareAvailability(conversationId: string | null): CommandAvailability {
   const client = useContext(QueryClientContext);
-  // The open session's own snapshot query, read from its cache only.
   const { data: session } = useQuery<Session>(
     { queryKey: ["session", client ? conversationId : null], enabled: false },
     client ?? NO_QUERY_CLIENT,

@@ -153,11 +153,11 @@ const FILE_SHARE_SCOPE_NOTICE =
 
 /** Shown where the dialog shares a file only once the owner has shared the workspace's files. */
 export const WORKSPACE_FILES_NOT_SHARED_MESSAGE =
-  "Workspace files aren't shared. Turn on All workspace files to share this file.";
+  "Workspace files aren't shared. Turn on Workspace files in this session's Share dialog to share this file.";
 
 /** A copied file link that readers can't open yet, because workspace files went unshared. */
 const LINK_COPIED_FILES_NOT_SHARED_MESSAGE =
-  "Link copied, but it won't open for anyone else until All workspace files is turned on.";
+  "Link copied, but it won't open for anyone else until Workspace files is turned on in this session's Share dialog.";
 
 /** Workspace files aren't shared, and this dialog may not turn them on. */
 class WorkspaceFilesNotSharedError extends Error {
@@ -276,6 +276,8 @@ export function PermissionsModal(props: PermissionsModalProps) {
   const fileShareUnavailable = !!filePath && (!session || workspaceBlocked);
   // A link copied now wouldn't open for its readers, so this dialog doesn't offer one.
   const fileLinkWaitsForSharing = !!filePath && !enablesWorkspaceSharing && !workspaceShared;
+  // Only the session's own Share dialog, or a file share allowed to, turns workspace files on.
+  const mayEnableWorkspaceFiles = !filePath || enablesWorkspaceSharing;
   const shareBusy =
     checkingPermissions || grant.isPending || revoke.isPending || shareWorkspace.isPending;
   const visibleError = error ?? (fileShareUnavailable ? sessionError?.message : null);
@@ -284,7 +286,14 @@ export function PermissionsModal(props: PermissionsModalProps) {
   // elsewhere, or turned off elsewhere, counts.
   async function requireSharedWorkspaceFiles() {
     if (!filePath || enablesWorkspaceSharing) return;
-    const fresh = await queryClient.fetchQuery({ ...sessionQueryOptions(sessionId), staleTime: 0 });
+    let fresh: Session;
+    try {
+      fresh = await queryClient.fetchQuery({ ...sessionQueryOptions(sessionId), staleTime: 0 });
+    } catch (err) {
+      const message = `Couldn't check whether workspace files are shared: ${(err as Error).message}`;
+      setError(message);
+      throw new Error(message, { cause: err });
+    }
     if (fresh.shareWorkspaceFiles === true) return;
     setError(WORKSPACE_FILES_NOT_SHARED_MESSAGE);
     throw new WorkspaceFilesNotSharedError();
@@ -307,7 +316,7 @@ export function PermissionsModal(props: PermissionsModalProps) {
       await prepareFileShare();
       setShowQr(true);
     } catch {
-      // The workspace mutation displays its error in the dialog.
+      // Each failure, a session read or the workspace change, shows its own error in the dialog.
     }
   }
 
@@ -344,7 +353,8 @@ export function PermissionsModal(props: PermissionsModalProps) {
           setError(`${name} already has ${current ?? "more access"}. Change it in the list above.`);
         }
       }
-      await prepareFileShare();
+      // The check above already read the session where this dialog can't turn sharing on.
+      if (enablesWorkspaceSharing) await prepareFileShare();
       return true;
     } catch (err) {
       const message = (err as Error).message;
@@ -656,18 +666,22 @@ export function PermissionsModal(props: PermissionsModalProps) {
                   {filePath ? "All workspace files" : "Workspace files"}
                 </p>
                 <p className="text-sm text-muted-foreground">
-                  {filePath
-                    ? "Let everyone with Read access browse all workspace files"
-                    : "Let people with view access browse this session's files"}
+                  {!mayEnableWorkspaceFiles && !workspaceShared
+                    ? "Turn this on in this session's Share dialog"
+                    : filePath
+                      ? "Let everyone with Read access browse all workspace files"
+                      : "Let people with view access browse this session's files"}
                 </p>
               </div>
               <Switch
                 checked={workspaceShared}
                 onCheckedChange={(checked) => {
+                  // Where this dialog may not share workspace files, it can only stop sharing them.
+                  if (checked && !mayEnableWorkspaceFiles) return;
                   setError(null);
                   shareWorkspace.mutate(checked);
                 }}
-                disabled={shareBusy}
+                disabled={shareBusy || (!workspaceShared && !mayEnableWorkspaceFiles)}
                 componentId="diagnostics.permissions.share_workspace_toggle"
               />
             </div>

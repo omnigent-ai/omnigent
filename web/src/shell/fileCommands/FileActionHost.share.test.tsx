@@ -12,10 +12,7 @@ import { requestFileAction, useFileActionStore } from "./fileActionStore";
 import { useFileShareStore } from "./fileShareStore";
 import { WORKSPACE_FILES_NOT_SHARED_REASON, WORKSPACE_SHARING_BLOCKED_REASON } from "./model";
 import { publishFocusedFile, useFocusedFileStore } from "./focusedFile";
-import { FileViewerContext } from "../FileViewerContext";
 import { resolveFileCommandTarget } from "./target";
-import { useFileCommands } from "./useFileCommands";
-import { useFilePaletteCommands } from "./useFilePaletteCommands";
 
 const { serverLocal } = vi.hoisted(() => ({ serverLocal: { value: false } }));
 vi.mock("@/lib/serverOrigin", async (importOriginal) => ({
@@ -59,17 +56,6 @@ function session(overrides: Partial<Session> = {}): Session {
     ...overrides,
   } as Session;
 }
-
-const VIEWER = {
-  openFile: vi.fn(),
-  registerNavigationGuard: () => () => {},
-  openGithubTab: vi.fn(),
-  isChangedPath: () => false,
-  conversationId: "conv_1",
-  workspaceRoot: "/repo",
-  workspaceHome: null,
-  sessionHostId: "this-mac",
-};
 
 const MULTI_USER = { single_user: false, sharing_mode: "on" } as unknown as ServerInfo;
 
@@ -200,29 +186,5 @@ describe("Share file", () => {
     renderHost({ snapshot: session({ permissionLevel: READER }) });
     act(() => requestFileAction(fileTarget("docs/guide.md"), "share"));
     expect(screen.queryByRole("dialog")).toBeNull();
-  });
-
-  it("leaves Share out of ⌘K for a surface that doesn't offer it, such as the viewed file", () => {
-    function ViewedFile() {
-      useFilePaletteCommands("viewer", useFileCommands("docs/guide.md"), true);
-      return null;
-    }
-    const client = new QueryClient();
-    client.setQueryData(["session", "conv_1"], session());
-    render(
-      <QueryClientProvider client={client}>
-        <CapabilitiesContext.Provider value={MULTI_USER}>
-          <FileViewerContext.Provider value={VIEWER}>
-            <ViewedFile />
-          </FileViewerContext.Provider>
-        </CapabilitiesContext.Provider>
-      </QueryClientProvider>,
-    );
-    const viewed = Object.entries(usePaletteCommandsStore.getState().groups).find(([source]) =>
-      source.startsWith("file:viewer:"),
-    )?.[1];
-    const share = viewed?.commands.find((command) => command.id === "file.share");
-    expect(viewed?.commands.length).toBeGreaterThan(0);
-    expect(share === undefined || !isCommandListed(share.availability)).toBe(true);
   });
 });

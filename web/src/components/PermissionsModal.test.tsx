@@ -1802,7 +1802,7 @@ describe("PermissionsModal", () => {
     }
 
     const NOT_SHARED =
-      "Workspace files aren't shared. Turn on All workspace files to share this file.";
+      "Workspace files aren't shared. Turn on Workspace files in this session's Share dialog to share this file.";
 
     it("grants nothing, by invite, level change or General access, once the files aren't shared", async () => {
       await renderFileShare({ cached: true, fresh: false });
@@ -1831,7 +1831,7 @@ describe("PermissionsModal", () => {
         fireEvent.click(screen.getByRole("button", { name: "Copy file link" }));
         expect(
           await screen.findByText(
-            "Link copied, but it won't open for anyone else until All workspace files is turned on.",
+            "Link copied, but it won't open for anyone else until Workspace files is turned on in this session's Share dialog.",
           ),
         ).toBeInTheDocument();
         expect(fetchSessionMock).toHaveBeenCalledWith("conv_abc");
@@ -1855,6 +1855,69 @@ describe("PermissionsModal", () => {
       });
       fireEvent.click(screen.getByRole("button", { name: "Grant" }));
       await waitFor(() => expect(grantMock).toHaveBeenCalledWith("conv_abc", "carol", 1, true));
+      expect(updateSessionMock).not.toHaveBeenCalled();
+    });
+
+    const workspaceSwitch = () =>
+      within(screen.getByTestId("share-workspace-files")).getByRole("switch");
+
+    it("lets its switch stop sharing workspace files, but never turn them back on", async () => {
+      updateSessionMock.mockImplementation(async (_id, { shareWorkspaceFiles }) =>
+        shared(shareWorkspaceFiles === true),
+      );
+      await renderFileShare({ cached: true, fresh: true });
+      fireEvent.click(workspaceSwitch());
+      await waitFor(() =>
+        expect(updateSessionMock).toHaveBeenCalledWith("conv_abc", { shareWorkspaceFiles: false }),
+      );
+      // The dialog's own snapshot now says off; the switch stays put.
+      useSessionMock.mockReturnValue({ session: shared(false), isLoading: false, error: null });
+      fireEvent.change(screen.getByPlaceholderText("alice@example.com"), {
+        target: { value: "carol" },
+      });
+      await waitFor(() => expect(workspaceSwitch()).toBeDisabled());
+      expect(screen.getByText("Turn this on in this session's Share dialog")).toBeInTheDocument();
+      fireEvent.click(workspaceSwitch());
+      expect(updateSessionMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("can't turn workspace files back on after a fresh read finds them turned off", async () => {
+      await renderFileShare({ cached: true, fresh: false });
+      // The switch is live while the snapshot says shared; the fresh read on Grant says not.
+      useSessionMock.mockReturnValue({ session: shared(false), isLoading: false, error: null });
+      fireEvent.change(screen.getByPlaceholderText("alice@example.com"), {
+        target: { value: "carol" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Grant" }));
+      expect(await screen.findByText(NOT_SHARED)).toBeInTheDocument();
+      expect(workspaceSwitch()).toBeDisabled();
+      fireEvent.click(workspaceSwitch());
+      expect(updateSessionMock).not.toHaveBeenCalled();
+      expect(grantMock).not.toHaveBeenCalled();
+    });
+
+    it("says so when it can't read the session, and opens no mobile link", async () => {
+      await renderFileShare({ cached: true, fresh: true });
+      fetchSessionMock.mockRejectedValue(new Error("Service unavailable"));
+      fireEvent.click(screen.getByRole("button", { name: "Open in mobile app" }));
+      expect(
+        await screen.findByText(
+          "Couldn't check whether workspace files are shared: Service unavailable",
+        ),
+      ).toBeInTheDocument();
+      expect(screen.queryByTestId("share-qr-code")).toBeNull();
+      expect(updateSessionMock).not.toHaveBeenCalled();
+    });
+
+    it("reads the session once for each grant", async () => {
+      await renderFileShare({ cached: true, fresh: true });
+      fireEvent.change(screen.getByPlaceholderText("alice@example.com"), {
+        target: { value: "carol" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Grant" }));
+      await waitFor(() => expect(grantMock).toHaveBeenCalledWith("conv_abc", "carol", 1, true));
+      await waitFor(() => expect(screen.getByPlaceholderText("alice@example.com")).toHaveValue(""));
+      expect(fetchSessionMock).toHaveBeenCalledTimes(1);
       expect(updateSessionMock).not.toHaveBeenCalled();
     });
 

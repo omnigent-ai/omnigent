@@ -15,7 +15,6 @@ interface FileShareState {
 
 export const useFileShareStore = create<FileShareState>(() => ({ target: null, open: false }));
 
-/** Open the Share dialog for `target`. */
 export function openFileShare(target: FileShareTarget): void {
   useFileShareStore.setState({ target, open: true });
 }
