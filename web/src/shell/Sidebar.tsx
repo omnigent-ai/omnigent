@@ -1,3 +1,4 @@
+import { stripBasePath, withBasePath } from "@/lib/basePath";
 import {
   useNestedSessionDrafts,
   withNestedSessionDrafts,
@@ -19,6 +20,7 @@ import { GridDropTargets, SPLIT_EDGES, type GridDropTarget } from "@/grid/GridDr
 import { gridSessionIds, splitGrid } from "@/grid/gridLayout";
 import { getCurrentUserId } from "@/lib/identity";
 import {
+  conversationIdFromPath,
   detachBrowserViewBeforeNavigate,
   switchSessionBeforeNavigate,
 } from "@/lib/warmSessionSwitch";
@@ -668,7 +670,7 @@ interface SidebarProps {
  * Conversation ids are `conv_…`-prefixed, so a chat route's leaf can never
  * collide with "inbox" or "tasks".
  */
-function useActiveNavItem(): {
+function useActiveNavItem(pendingPath: string | null = null): {
   isNewChatPage: boolean;
   isInboxPage: boolean;
   isCanvasPage: boolean;
@@ -680,13 +682,19 @@ function useActiveNavItem(): {
   newSessionProjectName: string | null;
   projectHomeName: string | null;
 } {
-  const { conversationId: activeConversationId, gridId } = useParams<{
+  const { conversationId: routeConversationId, gridId } = useParams<{
     conversationId: string;
     gridId: string;
   }>();
-  const location = useLocation();
+  const routeLocation = useLocation();
+  const location =
+    pendingPath === null ? routeLocation : { ...routeLocation, pathname: pendingPath, search: "" };
   const serverInfo = useServerInfo();
   const rebasePath = useRebasePath();
+  const activeConversationId =
+    pendingPath === null
+      ? routeConversationId
+      : conversationIdFromPath(withBasePath(pendingPath), rebasePath);
   const extensions = useExtensions();
   const segments = location.pathname.split("/").filter(Boolean);
   const leaf = segments.at(-1);
@@ -881,7 +889,7 @@ function inboxBadgeLabel(count: number, incomplete: boolean, capped: boolean): s
   return incomplete ? `${label}; more automations not yet checked` : label;
 }
 
-function isPlainPrimaryClick(event: MouseEvent<HTMLAnchorElement>): boolean {
+function isPlainPrimaryClick(event: MouseEvent<HTMLElement>): boolean {
   return (
     !event.defaultPrevented &&
     event.button === 0 &&
@@ -1052,6 +1060,18 @@ function SidebarImpl({
     if (isMobileViewport() && !isSideBySideSidebarViewport()) onClose();
   });
 
+  const [pendingPath, setPendingPath] = useState<string | null>(null);
+  const browserNavigation = useRef<{ sequence: number; restore?: () => void }>({ sequence: 0 });
+  const sidebarLocation = useLocation();
+  const rebasePath = useRebasePath();
+  useEffect(() => {
+    setPendingPath(null);
+    browserNavigation.current = { sequence: browserNavigation.current.sequence + 1 };
+    return () => {
+      browserNavigation.current.sequence += 1;
+    };
+  }, [sidebarLocation.pathname]);
+
   // Which top-level nav button to highlight for the current route.
   const {
     isNewChatPage: isNewChatRoute,
@@ -1064,14 +1084,61 @@ function SidebarImpl({
     activeExtensionPageId,
     newSessionProjectName,
     projectHomeName,
-  } = useActiveNavItem();
+  } = useActiveNavItem(pendingPath);
   // A gadget filling the screen beside New session is what the sidebar marks, not New session.
   const fullScreenGadgetId = useFullScreenGadgetId();
   const isNewChatPage = isNewChatRoute && fullScreenGadgetId === null;
   const navigate = useNavigate();
+  const deferBrowserNavigation = useStableCallback((to: string): boolean => {
+    const sequence = browserNavigation.current.sequence + 1;
+    const fromPathname = window.location.pathname;
+    const detached = detachBrowserViewBeforeNavigate();
+    browserNavigation.current = { sequence, restore: detached?.restore };
+    if (!detached) return false;
+    setPendingPath(
+      stripBasePath(new URL(withBasePath(rebasePath(to)), window.location.origin).pathname),
+    );
+    void detached.ready.then(() => {
+      if (sequence !== browserNavigation.current.sequence) return;
+      browserNavigation.current.restore = undefined;
+      if (window.location.pathname !== fromPathname) return;
+      const target = conversationIdFromPath(withBasePath(rebasePath(to)), rebasePath);
+      if (target) switchSessionBeforeNavigate(target, rebasePath);
+      navigate(to);
+      if (isMobileViewport() && !isSideBySideSidebarViewport()) onClose();
+    });
+    return true;
+  });
+  const captureNavigation = useStableCallback((event: MouseEvent<HTMLElement>) => {
+    if (!isPlainPrimaryClick(event) || !(event.target instanceof Element)) return;
+    const anchor = event.target.closest<HTMLAnchorElement>("a[href]");
+    if (
+      !anchor ||
+      (anchor.target && anchor.target !== "_self") ||
+      anchor.hasAttribute("download") ||
+      anchor.getAttribute("href")?.startsWith("#")
+    )
+      return;
+    const url = new URL(anchor.href);
+    if (url.origin !== window.location.origin) return;
+    if (url.pathname === window.location.pathname) {
+      browserNavigation.current.restore?.();
+      browserNavigation.current = { sequence: browserNavigation.current.sequence + 1 };
+      setPendingPath(null);
+      return;
+    }
+    if (deferBrowserNavigation(stripBasePath(url.pathname) + url.search + url.hash)) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  });
   const projectKanban = useProjectKanbanEnabled();
   const openProjectHome = useStableCallback((projectName: string) => {
-    if (projectName !== projectHomeName) navigate(projectHomePath(projectName));
+    if (projectName !== projectHomeName) {
+      const path = projectHomePath(projectName);
+      if (deferBrowserNavigation(path)) return;
+      navigate(path);
+    }
     if (isMobileViewport() && !isSideBySideSidebarViewport()) onClose();
   });
   const automationsEnabled = useAutomationsEnabled();
@@ -1344,6 +1411,7 @@ function SidebarImpl({
       <aside
         ref={sidebarInertRef}
         aria-label="Conversations"
+        onClickCapture={captureNavigation}
         onAnimationEnd={(event) => {
           if (event.target === event.currentTarget) setPeekInteractive(true);
         }}
@@ -1754,6 +1822,11 @@ function SidebarImpl({
                     conversationsQuery={displayQuery}
                     scrollContainerRef={scrollContainerRef}
                     onRowClick={onNavClick}
+                    pendingConversationId={
+                      pendingPath === null
+                        ? undefined
+                        : (conversationIdFromPath(withBasePath(pendingPath), rebasePath) ?? null)
+                    }
                     searchQuery=""
                     newSessionProjectName={newSessionProjectName}
                     projectHomeName={projectHomeName}
@@ -2358,6 +2431,7 @@ function ProjectShowMoreRow({
 }
 
 interface ConversationListProps {
+  pendingConversationId?: string | null;
   conversationsQuery: SidebarListQuery;
   // The scrollable ancestor, used as the infinite-scroll observer root.
   scrollContainerRef: RefObject<HTMLElement | null>;
@@ -2410,6 +2484,7 @@ function useStartingConversationId(enabled: boolean): string | null {
 const NO_LISTED_SESSIONS: readonly string[] = [];
 
 function ConversationList({
+  pendingConversationId,
   conversationsQuery,
   scrollContainerRef,
   onRowClick,
@@ -2694,37 +2769,19 @@ function ConversationList({
     return map;
   }, [projects]);
 
-  const browserNavigation = useRef<{ sequence: number; restore?: () => void }>({ sequence: 0 });
   const [optimisticActiveId, setOptimisticActiveId] = useState<string | null>(null);
-  useEffect(() => {
-    setOptimisticActiveId(null);
-    browserNavigation.current = { sequence: browserNavigation.current.sequence + 1 };
-  }, [activeId]);
+  useEffect(() => setOptimisticActiveId(null), [activeId]);
   const activateRow = useStableCallback(
     (id: string, event: MouseEvent<HTMLAnchorElement>, href: string) => {
       if (!isPlainPrimaryClick(event)) return;
-      const sequence = browserNavigation.current.sequence + 1;
-      const fromPathname = window.location.pathname;
-      const detached = id !== activeId ? detachBrowserViewBeforeNavigate() : undefined;
-      if (id === activeId) browserNavigation.current.restore?.();
-      browserNavigation.current = { sequence, restore: detached?.restore };
-      if (detached) {
-        event.preventDefault();
-        void detached.ready.then(() => {
-          if (sequence !== browserNavigation.current.sequence) return;
-          browserNavigation.current.restore = undefined;
-          if (window.location.pathname !== fromPathname) return;
-          setOptimisticActiveId(id);
-          if (href === `/c/${id}`) switchSessionBeforeNavigate(id, rebasePath);
-          navigate(href);
-        });
-        return;
-      }
       setOptimisticActiveId(id);
       if (href === `/c/${id}`) switchSessionBeforeNavigate(id, rebasePath);
     },
   );
-  const displayedActiveId = optimisticActiveId ?? resolvedActiveId;
+  const displayedActiveId =
+    pendingConversationId !== undefined
+      ? pendingConversationId
+      : (optimisticActiveId ?? resolvedActiveId);
   // Freeze the open chat's sort key until you navigate away, so sending doesn't reorder it.
   const [activeOverride, setActiveOverride] = useState<ActiveChatOverride | null>(null);
   useEffect(() => {

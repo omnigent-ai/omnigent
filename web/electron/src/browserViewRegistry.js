@@ -17,6 +17,7 @@
  *    detached on hide and destroyed only on explicit close.
  */
 
+const { debugBrowserView } = require("./browserViewDebug");
 const { randomUUID } = require("node:crypto");
 const {
   checkAgentNavigation,
@@ -117,10 +118,12 @@ function createBrowserViewRegistry({
   function detachFromHost(view) {
     // Hide before removal: the native surface can outlive the host-tree update.
     try {
+      debugBrowserView("setVisible", { conversationId: activeConversationId, visible: false });
       view.setVisible(false);
     } catch {
       /* view destroyed */
     }
+    debugBrowserView("detach", { conversationId: activeConversationId });
     removeFromHost(view);
   }
 
@@ -188,6 +191,10 @@ function createBrowserViewRegistry({
     const entry = entries.get(activeConversationId);
     if (!entry) return;
     try {
+      debugBrowserView("setVisible", {
+        conversationId: activeConversationId,
+        visible: !overlaySuppressed,
+      });
       entry.view.setVisible(!overlaySuppressed);
     } catch {
       /* view destroyed */
@@ -699,6 +706,7 @@ function createBrowserViewRegistry({
       // Honor a live overlay suppression before adding the native layer.
       applyActiveVisibility();
       try {
+        debugBrowserView("attach", { conversationId });
         attachToHost(entry.view);
       } catch {
         /* host gone */
@@ -784,6 +792,7 @@ function createBrowserViewRegistry({
     // Restore a retained view, or keep it hidden while an overlay is open.
     applyActiveVisibility();
     try {
+      debugBrowserView("attach", { conversationId });
       attachToHost(next.view);
     } catch {
       /* host gone */

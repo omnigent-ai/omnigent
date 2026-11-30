@@ -265,6 +265,11 @@ function renderPage(
                       </>
                     }
                   />
+                  <Route
+                    path={routing.rebasePath("/projects/:projectName")}
+                    element={<div>Project page</div>}
+                  />
+                  <Route path={routing.rebasePath("/inbox")} element={<div>Inbox page</div>} />
                 </Route>
               </Routes>
             </RoutingProvider>
@@ -338,6 +343,7 @@ function renderHeaderPage(
   configureQueries?: (client: QueryClient) => void,
   betaSearch?: string,
   revealProbe = false,
+  info?: Partial<capabilities.ServerInfo>,
 ) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   initChatStore(qc);
@@ -398,6 +404,7 @@ function renderHeaderPage(
   );
   renderPage(qc, {
     shell: true,
+    info,
     deferNavigation,
     initialSearch,
     betaSearch,
@@ -1876,14 +1883,17 @@ describe("warm switch panel mask", () => {
     expect([screen.getByRole("status"), composer]).toContain(document.activeElement);
   });
 
-  it.each(["complete", "cancel", "retry"])(
+  it.each(["complete", "cancel", "retry", "project", "inbox", "warm-pending"])(
     "hides the classic browser before a cold project-folder switch: %s",
     async (outcome) => {
       vi.stubGlobal("innerWidth", 1800);
       vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
         new DOMRect(100, 80, 400, 300),
       );
-      localStorage.setItem("omnigent:expanded-project-sections", JSON.stringify(["Beta project"]));
+      localStorage.setItem(
+        "omnigent:expanded-project-sections",
+        JSON.stringify(["Alpha project", "Beta project"]),
+      );
       writeSessionWorkspaceState("conv_a", {
         open: true,
         widthPx: 420,
@@ -1891,7 +1901,7 @@ describe("warm switch panel mask", () => {
         openBrowsers: ["docs"],
         selectedBrowserId: "docs",
       });
-      writeSessionWorkspaceState("conv_b", { open: false });
+      writeSessionWorkspaceState("conv_b", { open: outcome === "warm-pending" });
       let nativeVisible = false;
       const native = createBrowserViewRegistry({
         WebContentsViewCtor: () => ({
@@ -1924,10 +1934,21 @@ describe("warm switch panel mask", () => {
         browserHasView: vi.fn().mockResolvedValue({ exists: true, url: "https://example.com" }),
         browserResize: vi.fn().mockResolvedValue({ ok: true }),
       });
-      renderHeaderPage(false, [], false, undefined, (client) => {
-        conversationRegistry.release("conv_b");
-        client.removeQueries({ queryKey: ["session", "conv_b"], exact: true });
-      });
+      renderHeaderPage(
+        false,
+        [],
+        outcome === "warm-pending",
+        undefined,
+        (client) => {
+          if (outcome !== "warm-pending") {
+            conversationRegistry.release("conv_b");
+            client.removeQueries({ queryKey: ["session", "conv_b"], exact: true });
+          }
+        },
+        undefined,
+        false,
+        { features: { project_kanban: true } },
+      );
       await waitFor(() =>
         expect(document.querySelector("[data-native-browser-view]")).not.toBeNull(),
       );
@@ -1937,11 +1958,30 @@ describe("warm switch panel mask", () => {
       const row = await within(project).findByText("Beta session");
       browserSetActive.mockClear();
 
-      fireEvent.click(row);
+      const projectHeader = within(project).getByText("Beta project").closest("button")!;
+      fireEvent.click(
+        outcome === "project"
+          ? projectHeader
+          : outcome === "inbox"
+            ? screen.getByRole("link", { name: "Inbox" })
+            : outcome === "warm-pending"
+              ? screen.getByRole("link", { name: "open beta" })
+              : row,
+      );
 
       expect(browserSetActive).toHaveBeenCalledWith(null);
       expect(nativeVisible).toBe(false);
+      if (outcome === "warm-pending") return;
       expect(window.location.pathname).toBe("/c/conv_a");
+      if (outcome === "project" || outcome === "inbox") {
+        if (outcome === "project") expect(projectHeader).toHaveAttribute("aria-current", "page");
+        await act(async () => acknowledgements[0]());
+        expect(window.location.pathname).toBe(
+          outcome === "project" ? "/projects/Beta%20project" : "/inbox",
+        );
+        expect(document.querySelector("[data-native-browser-view]")).toBeNull();
+        return;
+      }
       expect(screen.getByText("alpha transcript")).toBeInTheDocument();
       if (outcome !== "complete") {
         const source = screen.getAllByText("Alpha session").find((element) => element.closest("a"));

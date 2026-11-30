@@ -1,3 +1,4 @@
+import { traceBrowserView } from "@/lib/browserViewDebug";
 import { useEffect } from "react";
 
 // The embedded browser is a native Electron WebContentsView that paints ABOVE
@@ -19,7 +20,7 @@ let openOverlayCount = 0;
  * import that partial-mock tests would have to stub. Gating on the actual
  * method means an older shell without it simply no-ops.
  */
-function browserSuppressor(): ((suppressed: boolean) => unknown) | undefined {
+function browserSuppressor(): ((suppressed: boolean) => Promise<unknown>) | undefined {
   if (typeof window === "undefined") return undefined;
   const w = window as unknown as {
     omnigentDesktop?: { browserSetSuppressed?: (suppressed: boolean) => Promise<unknown> };
@@ -38,7 +39,9 @@ function browserSuppressor(): ((suppressed: boolean) => unknown) | undefined {
  * clearing a stale `true`. Idempotent; no-op outside a browser-capable shell.
  */
 export function resyncBrowserSuppression(): void {
-  void browserSuppressor()?.(openOverlayCount > 0);
+  void traceBrowserView("resync", "browserSetSuppressed", [openOverlayCount > 0], () =>
+    browserSuppressor()?.(openOverlayCount > 0),
+  );
 }
 
 /**
@@ -52,15 +55,21 @@ export function resyncBrowserSuppression(): void {
  * open, so render this as a CHILD inside that element — then its mount/unmount
  * tracks the overlay's open state exactly. No-op outside a browser-capable shell.
  */
-export function SuppressBrowserView(): null {
+export function SuppressBrowserView({ source = "overlay" }: { source?: string }): null {
   useEffect(() => {
     if (!browserSuppressor()) return;
     openOverlayCount += 1;
-    if (openOverlayCount === 1) void browserSuppressor()?.(true);
+    if (openOverlayCount === 1)
+      void traceBrowserView(source, "browserSetSuppressed", [true], () =>
+        browserSuppressor()?.(true),
+      );
     return () => {
       openOverlayCount -= 1;
-      if (openOverlayCount === 0) void browserSuppressor()?.(false);
+      if (openOverlayCount === 0)
+        void traceBrowserView(source, "browserSetSuppressed", [false], () =>
+          browserSuppressor()?.(false),
+        );
     };
-  }, []);
+  }, [source]);
   return null;
 }

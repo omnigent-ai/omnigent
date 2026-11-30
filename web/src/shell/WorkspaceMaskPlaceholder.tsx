@@ -64,7 +64,7 @@ export const WorkspaceMaskPlaceholder = forwardRef<HTMLDivElement>(function (_pr
     >
       <span className="text-ui">Loading workspace…</span>
       {/* The native browser view paints above the DOM, so it must hide too. */}
-      <SuppressBrowserView />
+      <SuppressBrowserView source="mask" />
     </div>
   );
 });

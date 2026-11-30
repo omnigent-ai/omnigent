@@ -23,6 +23,7 @@ import {
   SquareDashedMousePointerIcon,
   WrenchIcon,
 } from "lucide-react";
+import { traceBrowserView } from "@/lib/browserViewDebug";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
@@ -631,7 +632,7 @@ export function BrowserPane({
   const syncBounds = useCallback(
     (force = false) => {
       const bridge = getBridge();
-      if (!containerRef.current || !bridge?.browserResize) return false;
+      if (!containerRef.current || !bridge?.browserResize) return;
       const rect = containerRef.current.getBoundingClientRect();
       const bounds: Bounds = {
         x: Math.round(rect.left),
@@ -640,7 +641,7 @@ export function BrowserPane({
         height: Math.round(rect.height),
         devicePixelRatio: window.devicePixelRatio,
       };
-      if (bounds.width <= 0 || bounds.height <= 0) return false;
+      if (bounds.width <= 0 || bounds.height <= 0) return;
       const last = lastBoundsRef.current;
       if (
         !force &&
@@ -651,11 +652,10 @@ export function BrowserPane({
         last.height === bounds.height &&
         last.devicePixelRatio === bounds.devicePixelRatio
       ) {
-        return true;
+        return;
       }
       lastBoundsRef.current = bounds;
       void bridge.browserResize(conversationId, bounds);
-      return true;
     },
     [conversationId],
   );
@@ -667,24 +667,32 @@ export function BrowserPane({
     if (!browserSupported || !hasView || !active) return;
     const bridge = getBridge();
     if (!bridge?.browserSetActive) return;
-    let rafId = 0;
-    const attachWhenReady = () => {
-      // A retained view must not reappear before its new placeholder has bounds.
-      if (!syncBounds(true)) {
-        rafId = requestAnimationFrame(attachWhenReady);
+    void traceBrowserView("attach effect", "browserSetActive", [conversationId], () =>
+      bridge.browserSetActive?.(conversationId),
+    );
+    // Measure after a couple of frames so any pane-open transition settles
+    // before the first bounds land (the rAF loop below corrects stragglers).
+    let frame = 0;
+    let cancelled = false;
+    const measureSoon = () => {
+      if (cancelled) return;
+      if (frame++ < 5) {
+        requestAnimationFrame(measureSoon);
         return;
       }
-      void bridge.browserSetActive!(conversationId);
+      syncBounds(true);
     };
-    attachWhenReady();
+    requestAnimationFrame(measureSoon);
     return () => {
-      cancelAnimationFrame(rafId);
+      cancelled = true;
       lastBoundsRef.current = null;
       if (designModeRef.current) void getBridge()?.browserDisableDesignMode?.(conversationId);
       // Detach whatever is currently active (this pane owned it). The view
       // survives in the registry; only an explicit close destroys it.
       try {
-        void getBridge()?.browserSetActive?.(null);
+        void traceBrowserView("unmount", "browserSetActive", [null], () =>
+          getBridge()?.browserSetActive?.(null),
+        );
       } catch {
         /* swallow — window may be tearing down */
       }
@@ -694,24 +702,17 @@ export function BrowserPane({
   // A tab just opened takes focus in its address bar, as in a browser; one the
   // user returns to gets it back where it was. The page needs its view attached.
   useEffect(() => {
-    let rafId = 0;
-    const focusWhenReady = () => {
-      if (focus === "address") {
-        addressBarRef.current?.focus();
-      } else if (focus === "page" && hasView && active) {
-        if (!syncBounds(true)) {
-          rafId = requestAnimationFrame(focusWhenReady);
-          return;
-        }
-        void getBridge()?.browserSetActive?.(conversationId, { focus: true });
-      } else {
-        return;
-      }
-      onFocused?.();
-    };
-    focusWhenReady();
-    return () => cancelAnimationFrame(rafId);
-  }, [focus, hasView, active, conversationId, onFocused, syncBounds]);
+    if (focus === "address") {
+      addressBarRef.current?.focus();
+    } else if (focus === "page" && hasView && active) {
+      void traceBrowserView("focus", "browserSetActive", [conversationId, { focus: true }], () =>
+        getBridge()?.browserSetActive?.(conversationId, { focus: true }),
+      );
+    } else {
+      return;
+    }
+    onFocused?.();
+  }, [focus, hasView, active, conversationId, onFocused]);
 
   // Reconcile bounds every frame while shown (cheap: same-rect setBounds is a
   // no-op + we dedupe via lastBoundsRef). Catches position-only shifts that

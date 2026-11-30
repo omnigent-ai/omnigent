@@ -1,4 +1,5 @@
-import { useWarmSwitchConversationId } from "@/lib/warmSessionSwitch";
+import { withBasePath } from "@/lib/basePath";
+import { conversationIdFromPath, useWarmSwitchConversationId } from "@/lib/warmSessionSwitch";
 import { useLoadedConversations } from "@/hooks/useSidebarData";
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import { PaneLoading } from "@/components/PageLoading";
@@ -1070,6 +1071,9 @@ function AppShellImpl() {
   // frame already shows the incoming session but its contents still render the
   // outgoing session's — mask them until the commit lands, matching file or not.
   const workspacePanelMasked = headerConversationId !== conversationId;
+  const browserActive =
+    !workspacePanelMasked &&
+    conversationIdFromPath(withBasePath(location.pathname), rebasePath) === conversationId;
   useEffect(() => {
     if (
       !forkSourceSessionId ||
@@ -3918,6 +3922,7 @@ function AppShellImpl() {
                         placement={tabsInDrawer ? "drawer" : "rail"}
                         conversationId={conversationId}
                         pending={pendingConversation}
+                        browserActive={browserActive}
                         width={inlinePanelWidth}
                         inert={
                           tabsInDrawer
@@ -3976,6 +3981,7 @@ function AppShellImpl() {
                   <WorkspacePanel
                     conversationId={conversationId}
                     pending={pendingConversation}
+                    browserActive={browserActive}
                     width={inlinePanelWidth}
                     inert={!workspacePanelVisible || inlinePanelWidth === 0}
                     open={workspacePanelVisible}

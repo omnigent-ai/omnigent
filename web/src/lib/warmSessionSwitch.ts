@@ -1,10 +1,11 @@
+import { logBrowserView, traceBrowserView } from "@/lib/browserViewDebug";
 import { matchPath } from "react-router-dom";
 import { withBasePath } from "@/lib/basePath";
 import { useRebasePath, type RoutingApi } from "@/lib/routing";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { isConversationStreamCurrent, useChatStore } from "@/store/chatStore";
 
-function conversationIdFromPath(
+export function conversationIdFromPath(
   pathname: string,
   rebasePath: RoutingApi["rebasePath"],
 ): string | undefined {
@@ -79,9 +80,15 @@ export function detachBrowserViewBeforeNavigate():
       window.clearTimeout(timeout);
       resolve();
     };
-    const timeout = window.setTimeout(finish, 100);
+    const timeout = window.setTimeout(() => {
+      logBrowserView("click-defer", "cap", { waitMs: 750 });
+      finish();
+    }, 750);
     try {
-      void setActive(null).then(finish, finish);
+      void traceBrowserView("click-defer", "browserSetActive", [null], () => setActive(null))!.then(
+        finish,
+        finish,
+      );
     } catch {
       finish();
     }
@@ -90,7 +97,9 @@ export function detachBrowserViewBeforeNavigate():
     ready,
     restore: () => {
       try {
-        void setActive(viewId).catch(() => {});
+        void traceBrowserView("click-restore", "browserSetActive", [viewId], () =>
+          setActive(viewId),
+        )!.catch(() => {});
       } catch {
         /* shell may be tearing down */
       }

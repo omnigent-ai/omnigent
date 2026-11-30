@@ -1,5 +1,6 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { traceBrowserView } from "./browserViewDebug";
 import { basenamedRouting, reactRouterRouting } from "@/lib/routing";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { useChatStore } from "@/store/chatStore";
@@ -27,6 +28,7 @@ afterEach(() => {
   delete window.__OMNIGENT_BASE_PATH__;
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  localStorage.removeItem("omnigent:debug-browser-view");
   vi.useRealTimers();
 });
 
@@ -208,7 +210,7 @@ describe("detachBrowserViewBeforeNavigate", () => {
         expect(ready).not.toHaveBeenCalled();
         if (outcome === "ack") acknowledge({ ok: true });
         if (outcome === "timeout") {
-          await vi.advanceTimersByTimeAsync(99);
+          await vi.advanceTimersByTimeAsync(749);
           expect(ready).not.toHaveBeenCalled();
           await vi.advanceTimersByTimeAsync(1);
         }
@@ -234,4 +236,21 @@ describe("detachBrowserViewBeforeNavigate", () => {
       view.remove();
     }
   });
+});
+
+it.each([false, true])("gates browser timing diagnostics: %s", async (debug) => {
+  const output = vi.spyOn(console, "debug").mockImplementation(() => {});
+  if (debug) localStorage.setItem("omnigent:debug-browser-view", "1");
+  const promise = Promise.resolve({ ok: true });
+  const result = traceBrowserView("attach effect", "browserSetActive", ["conv_a"], () => promise);
+  if (!debug) expect(result).toBe(promise);
+  await result;
+  if (!debug) expect(output).not.toHaveBeenCalled();
+  else {
+    const records = output.mock.calls.map((call) => JSON.parse(String(call[1])));
+    expect(records.map((record) => record.phase)).toEqual(["call", "ack"]);
+    expect(
+      records.every((record) => typeof record.time === "number" && record.site === "attach effect"),
+    ).toBe(true);
+  }
 });

@@ -7,6 +7,7 @@
 
 "use strict";
 
+const { traceBrowserViewIpc } = require("./browserViewDebug");
 const { hasHostLocalAccess } = require("./hostIdentity");
 
 const crypto = require("node:crypto");
@@ -643,15 +644,20 @@ function registerBrowserIpc({
   // Attach the named conversation's view to the host window (detaching the
   // previous active one), or detach everything when conversationId is null.
   ipcMain.handle("omnigent:browser-set-active", (event, args) => {
-    const g = gateRegistry(event);
-    if (g.error) return { ok: false, error: g.error };
-    const conversationId = args?.conversationId ?? null;
-    const r = g.registry.setActive(conversationId);
-    // A tab the user returns to gets keyboard focus back in its page.
-    if (r.ok && conversationId !== null && args?.focus === true) {
-      g.registry.get(conversationId)?.view.webContents.focus();
+    const finish = traceBrowserViewIpc("browser-set-active", args);
+    try {
+      const g = gateRegistry(event);
+      if (g.error) return { ok: false, error: g.error };
+      const conversationId = args?.conversationId ?? null;
+      const r = g.registry.setActive(conversationId);
+      // A tab the user returns to gets keyboard focus back in its page.
+      if (r.ok && conversationId !== null && args?.focus === true) {
+        g.registry.get(conversationId)?.view.webContents.focus();
+      }
+      return { ok: r.ok, error: r.error };
+    } finally {
+      finish?.();
     }
-    return { ok: r.ok, error: r.error };
   });
 
   // The attached page if it has keyboard focus, so the renderer can tell a click
@@ -672,10 +678,15 @@ function registerBrowserIpc({
   // view always paints above the renderer, so z-index can't put a dialog/menu/
   // tooltip over it — the renderer ref-counts open overlays and toggles this.
   ipcMain.handle("omnigent:browser-set-suppressed", (event, args) => {
-    const g = gateRegistry(event);
-    if (g.error) return { ok: false, error: g.error };
-    const r = g.registry.setSuppressed(!!args?.suppressed);
-    return { ok: r.ok, error: r.error };
+    const finish = traceBrowserViewIpc("browser-set-suppressed", args);
+    try {
+      const g = gateRegistry(event);
+      if (g.error) return { ok: false, error: g.error };
+      const r = g.registry.setSuppressed(!!args?.suppressed);
+      return { ok: r.ok, error: r.error };
+    } finally {
+      finish?.();
+    }
   });
 
   // Intercept embedded-page Ctrl+Tab only while a compatible renderer is
