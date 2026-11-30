@@ -34,7 +34,13 @@ export interface Gadget {
   permissions: GadgetPermissions;
   /** Epoch seconds; older servers omit it. */
   created_at?: number;
+  /** How it is shared: as a gadget, or as a template. Older servers omit it. */
+  share_mode?: GadgetShareMode;
+  /** The ID its template link carries (`/gadget/template/<id>`). Older servers omit it. */
+  template_id?: string;
 }
+
+export type GadgetShareMode = "gadget" | "template";
 
 export interface GadgetContent {
   revision_id: string;
@@ -234,6 +240,10 @@ function parseGadget(value: unknown): Gadget {
       }),
     },
     ...createdAt,
+    ...(value.share_mode === "gadget" || value.share_mode === "template"
+      ? { share_mode: value.share_mode }
+      : {}),
+    ...(typeof value.template_id === "string" ? { template_id: value.template_id } : {}),
   };
 }
 
@@ -355,37 +365,91 @@ export async function listSharedGadgets(signal?: AbortSignal): Promise<SharedGad
 }
 
 /** A gadget shared with the viewer as a template only: they can make their own from it. */
+/** A template shared with the viewer, by the ID its link carries. */
 export interface GadgetTemplateShare {
+  /** The template's ID, its gadget's code scope; its link is `/gadget/template/<id>`. */
   id: string;
   name: string;
   /** The owner's display name. */
   owner_email: string;
 }
 
-/** Every gadget shared with the viewer as a template only, for New gadget. */
+/** A template opened by its link: what it is, read from its published code alone. */
+export interface GadgetTemplateSummary extends GadgetTemplateShare {
+  capabilities: string[];
+  collections: string[];
+  /** How many records each collection starts with in a gadget made from it. */
+  default_records: Record<string, number>;
+  guide: string | null;
+}
+
+function parseTemplateShare(item: unknown): GadgetTemplateShare | null {
+  if (!isRecord(item) || typeof item.name !== "string" || typeof item.owner_email !== "string") {
+    return null;
+  }
+  return typeof item.template_id === "string"
+    ? { id: item.template_id, name: item.name, owner_email: item.owner_email }
+    : null;
+}
+
+/** Every template shared with the viewer, for New gadget. */
 export async function listGadgetTemplateShares(
   signal?: AbortSignal,
 ): Promise<GadgetTemplateShare[]> {
   const { items } = await everyPage(`${GADGETS_PATH}/templates`, {}, signal, "gadget templates");
-  return items.flatMap((item) =>
-    isRecord(item) &&
-    typeof item.id === "string" &&
-    typeof item.name === "string" &&
-    typeof item.owner_email === "string"
-      ? [{ id: item.id, name: item.name, owner_email: item.owner_email }]
+  return items.flatMap((item) => {
+    const share = parseTemplateShare(item);
+    return share ? [share] : [];
+  });
+}
+
+/** A template by its link's ID; opening it also lists it under the viewer's templates. */
+export async function getGadgetTemplate(
+  templateId: string,
+  signal?: AbortSignal,
+): Promise<GadgetTemplateSummary> {
+  const body = await gadgetRequest(`${GADGETS_PATH}/templates/${encodeURIComponent(templateId)}`, {
+    signal,
+  });
+  const share = parseTemplateShare(body);
+  const revision = isRecord(body) && isRecord(body.revision) ? body.revision : null;
+  if (!share || !revision) throw malformed("gadget template");
+  const counts = isRecord(revision.default_records) ? revision.default_records : {};
+  return {
+    ...share,
+    capabilities: Array.isArray(revision.capabilities)
+      ? revision.capabilities.filter((item): item is string => typeof item === "string")
       : [],
-  );
+    collections: isRecord(revision.collections) ? Object.keys(revision.collections) : [],
+    default_records: Object.fromEntries(
+      Object.entries(counts).filter(
+        (entry): entry is [string, number] => typeof entry[1] === "number",
+      ),
+    ),
+    guide: typeof revision.guide === "string" ? revision.guide : null,
+  };
 }
 
 /**
- * Makes a gadget the viewer owns from a gadget shared with them as a template: its current
- * published code and starter data. Resolves the new gadget.
+ * Makes a gadget the viewer owns from a template: its published code, with the records it
+ * defines as defaults. Resolves the new gadget.
  */
-export async function createGadgetFromTemplate(appId: string): Promise<Gadget> {
+export async function createGadgetFromTemplate(templateId: string, name?: string): Promise<Gadget> {
+  const path = `${GADGETS_PATH}/templates/${encodeURIComponent(templateId)}/use`;
   return parseGadget(
-    await gadgetRequest(`${appPath(appId)}/from-template`, {
+    await gadgetRequest(path, {
       method: "POST",
-      body: JSON.stringify({}),
+      body: JSON.stringify(name === undefined ? {} : { name }),
+    }),
+  );
+}
+
+/** Shares the gadget as a gadget or as a template; refused while anyone has access. */
+export async function setGadgetShareMode(appId: string, mode: GadgetShareMode): Promise<Gadget> {
+  return parseGadget(
+    await gadgetRequest(`${appPath(appId)}/share-mode`, {
+      method: "PUT",
+      body: JSON.stringify({ mode }),
     }),
   );
 }

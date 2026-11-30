@@ -397,6 +397,8 @@ export interface ServerInfo {
   gadget_copy?: boolean;
   /** Gadgets can be shared as templates (``/v1/gadgets/templates``); absent on older servers (off). */
   gadget_templates?: boolean;
+  /** Share modes and template links (`/v1/gadgets/templates/<id>`); absent on older servers. */
+  gadget_template_links?: boolean;
   /**
    * The server lists the gadgets shared with the caller; when false, Shared with you holds the
    * ones they opened. Absent on older servers, which list them.
@@ -839,6 +841,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           gadget_sharing: data.gadget_sharing === true,
           gadget_copy: data.gadget_copy === true,
           gadget_templates: data.gadget_templates === true,
+          gadget_template_links: data.gadget_template_links === true,
           gadget_shared_listing: data.gadget_shared_listing !== false,
           gadget_shared_list: data.gadget_shared_list === true,
           session_title_instructions: data.session_title_instructions === true,

@@ -2127,67 +2127,116 @@ describe("PermissionsModal", () => {
       expect(grantMock).not.toHaveBeenCalled();
     });
 
-    const TEMPLATES = { features: { gadgets: true }, gadget_templates: true };
+    const TEMPLATES = {
+      features: { gadgets: true },
+      gadget_templates: true,
+      gadget_template_links: true,
+    };
 
-    it("shares it as a template, which nobody already holds", async () => {
+    it("in template mode grants only template use and offers the template link", async () => {
+      const template = { ...gadget, share_mode: "template" as const, template_id: "tpl-1" };
       listGadgetMock.mockResolvedValue(grantList([grantee("bob@example.com", 0, "Bob")]));
       grantShareMock.mockResolvedValue(grantee("carol@example.com", 0));
 
-      render(<PermissionsModal gadget={gadget} open onOpenChange={() => {}} />, {
+      render(<PermissionsModal gadget={template} open onOpenChange={() => {}} />, {
         wrapper: createInfoWrapper(TEMPLATES),
       });
 
+      expect(await screen.findByText("Bob")).toBeInTheDocument();
+      // The only level there, so it's shown, not chosen.
       expect(
-        await screen.findByRole("combobox", { name: "Permission level for bob@example.com" }),
-      ).toHaveTextContent("Can use as template");
+        screen.queryByRole("combobox", { name: "Permission level for bob@example.com" }),
+      ).toBeNull();
+      expect(screen.getAllByText("Can use as template").length).toBeGreaterThan(0);
+      expect(screen.getByRole("button", { name: "Copy template link" })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Copy link" })).toBeNull();
       fireEvent.change(screen.getByPlaceholderText("alice@example.com"), {
         target: { value: "carol@example.com" },
       });
-      await chooseLevel(
-        screen.getByRole("combobox", { name: "New user permission" }),
-        "Can use as template",
-      );
       fireEvent.click(screen.getByRole("button", { name: /grant/i }));
       await waitFor(() =>
         expect(grantShareMock).toHaveBeenCalledWith(gadgetTarget, "carol@example.com", 0, true),
       );
+      // A second grant in the same dialog is template use too.
+      grantShareMock.mockResolvedValue(grantee("dan@example.com", 0));
+      fireEvent.change(screen.getByPlaceholderText("alice@example.com"), {
+        target: { value: "dan@example.com" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: /grant/i }));
+      await waitFor(() =>
+        expect(grantShareMock).toHaveBeenCalledWith(gadgetTarget, "dan@example.com", 0, true),
+      );
     });
 
-    it("moves someone else down to template-only by sending the change", async () => {
+    it.each(["read_only", "restricted_read_only"] as const)(
+      "doesn't offer template mode where sharing is %s",
+      async (mode) => {
+        listGadgetMock.mockResolvedValue(grantList([]));
+        render(<PermissionsModal gadget={gadget} open onOpenChange={() => {}} />, {
+          wrapper: createInfoWrapper({ ...TEMPLATES, sharing_mode: mode }),
+        });
+        expect(
+          await screen.findByRole("heading", { name: "Share this gadget" }),
+        ).toBeInTheDocument();
+        expect(screen.queryByRole("combobox", { name: "Share as" })).toBeNull();
+      },
+    );
+
+    it.each(["read_only", "restricted_read_only"] as const)(
+      "keeps an existing template's link where sharing is %s",
+      async (mode) => {
+        const template = { ...gadget, share_mode: "template" as const, template_id: "tpl-1" };
+        listGadgetMock.mockResolvedValue(grantList([grantee("bob@example.com", 0, "Bob")]));
+        render(<PermissionsModal gadget={template} open onOpenChange={() => {}} />, {
+          wrapper: createInfoWrapper({ ...TEMPLATES, sharing_mode: mode }),
+        });
+        const writeText = vi.fn().mockResolvedValue(undefined);
+        Object.assign(navigator, { clipboard: { writeText } });
+        expect(await screen.findByText("Bob")).toBeInTheDocument();
+        fireEvent.click(screen.getByRole("button", { name: "Copy template link" }));
+        await waitFor(() =>
+          expect(writeText).toHaveBeenCalledWith(
+            expect.stringMatching(/\/gadget\/template\/tpl-1$/),
+          ),
+        );
+        expect(screen.queryByPlaceholderText("alice@example.com")).toBeNull();
+      },
+    );
+
+    it("offers the mode and template link where grants aren't kept here", async () => {
+      listGadgetMock.mockClear();
+      const template = { ...gadget, share_mode: "template" as const, template_id: "tpl-1" };
+      render(<PermissionsModal gadget={template} open onOpenChange={() => {}} />, {
+        wrapper: createInfoWrapper({ ...TEMPLATES, gadget_sharing: false }),
+      });
+      expect(await screen.findByRole("combobox", { name: "Share as" })).toHaveTextContent(
+        "Template",
+      );
+      expect(screen.getByRole("button", { name: "Copy template link" })).toBeInTheDocument();
+      expect(screen.queryByPlaceholderText("alice@example.com")).toBeNull();
+      expect(listGadgetMock).not.toHaveBeenCalled();
+    });
+
+    it("in gadget mode offers view, edit and manage, not template use", async () => {
       listGadgetMock.mockResolvedValue(grantList([grantee("bob@example.com", 1, "Bob")]));
-      grantShareMock.mockResolvedValue(grantee("bob@example.com", 0));
-      render(<PermissionsModal gadget={gadget} open onOpenChange={() => {}} />, {
-        wrapper: createInfoWrapper(TEMPLATES),
-      });
+      render(
+        <PermissionsModal
+          gadget={{ ...gadget, share_mode: "gadget" }}
+          open
+          onOpenChange={() => {}}
+        />,
+        {
+          wrapper: createInfoWrapper(TEMPLATES),
+        },
+      );
 
-      await chooseLevel(
-        await screen.findByRole("combobox", { name: "Permission level for bob@example.com" }),
-        "Can use as template",
-      );
-      await waitFor(() =>
-        expect(grantShareMock).toHaveBeenCalledWith(gadgetTarget, "bob@example.com", 0),
-      );
-    });
-
-    it("keeps a manager's own access as a template when they choose it, not removes it", async () => {
-      const managed = { ...gadget, owner_id: "alice@example.com", viewer_id: "bob@example.com" };
-      listGadgetMock.mockResolvedValue(grantList([grantee("bob@example.com", 3, "Bob")]));
-      grantShareMock.mockResolvedValue(grantee("bob@example.com", 0));
-      render(<PermissionsModal gadget={managed} open onOpenChange={() => {}} />, {
-        wrapper: createInfoWrapper(TEMPLATES),
-      });
-
-      await chooseLevel(
-        await screen.findByRole("combobox", { name: "Permission level for bob@example.com" }),
-        "Can use as template",
-      );
-      const confirm = screen.getByRole("alertdialog", { name: "Change your own access" });
-      expect(within(confirm).queryByRole("button", { name: "Remove my access" })).toBeNull();
-      fireEvent.click(within(confirm).getByRole("button", { name: "Give up Can manage" }));
-      await waitFor(() =>
-        expect(grantShareMock).toHaveBeenCalledWith(gadgetTarget, "bob@example.com", 0),
-      );
-      expect(revokeShareMock).not.toHaveBeenCalled();
+      expect(await screen.findByRole("combobox", { name: "Share as" })).toHaveTextContent("Gadget");
+      const trigger = await screen.findByRole("combobox", { name: "New user permission" });
+      await waitFor(() => expect(trigger).toBeEnabled());
+      trigger.focus();
+      fireEvent.keyDown(trigger, { key: "Enter" });
+      expect(await screen.findByRole("option", { name: "Can manage" })).toBeInTheDocument();
+      expect(screen.queryByRole("option", { name: "Can use as template" })).toBeNull();
     });
 
     it("doesn't offer template sharing on a server that doesn't say it supports it", async () => {
