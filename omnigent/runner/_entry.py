@@ -2134,16 +2134,15 @@ async def _run_tunnel_from_env() -> None:
 
     :returns: None.
     """
-    from concurrent.futures import ThreadPoolExecutor
-
     from omnigent.runner.identity import get_stable_runner_id
     from omnigent.runner.transports.ws_tunnel.serve import serve_tunnel
+    from omnigent.util.thread_pool import ResourceTolerantThreadPoolExecutor
     from omnigent.util.thread_pool_watchdog import watch_thread_pool
 
     # Bound the asyncio default executor before anything uses it (create_app,
     # telemetry, and every to_thread offload). Setting it here means Python's
     # lazy min(32, cpu+4)-thread default pool is never created.
-    runner_executor = ThreadPoolExecutor(
+    runner_executor = ResourceTolerantThreadPoolExecutor(
         max_workers=_runner_threadpool_max_workers(),
         thread_name_prefix="runner",
     )
