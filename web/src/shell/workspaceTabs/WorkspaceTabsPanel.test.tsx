@@ -2365,6 +2365,14 @@ describe("a tab shown as a pane", () => {
     // Only one: the sidebar shows a tab again, so nothing more opens.
     await act(async () => {});
     expect(session.store.tabs()).toHaveLength(2);
+    // It's the sidebar's only tab, so it offers no close or dismiss that would just reopen it.
+    expect(screen.queryByRole("button", { name: /^Close New tab/ })).toBeNull();
+    const field = screen.getByRole("combobox");
+    act(() => {
+      field.focus();
+    });
+    fireEvent.keyDown(field, { key: "Escape", code: "Escape" });
+    expect(session.store.tabs()).toHaveLength(2);
     act(() => setAppPaneHost(conversationId, tabId, null));
   });
 

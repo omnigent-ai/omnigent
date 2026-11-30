@@ -863,7 +863,8 @@ function WorkspaceTabsPanelImpl({
   /** Why `tab` can't close: the only empty New tab stays, and a shell needs edit access. */
   const closeRefusalFor = (tab: WorkspaceTabRecord | undefined): string | undefined => {
     if (!tab) return undefined;
-    if (isOnlyEmptyNewTab(tabs, tab.id)) return LAST_NEW_TAB_REASON;
+    // Counted among the tabs the sidebar shows: one shown as a pane doesn't make room to close it.
+    if (isOnlyEmptyNewTab(sidebarTabs, tab.id)) return LAST_NEW_TAB_REASON;
     if (!isUnknownTab(tab) && tab.binding?.kind === "terminal" && !canCloseShells) {
       return TAB_NOT_CLOSABLE_REASON;
     }
@@ -1398,7 +1399,7 @@ function WorkspaceTabsPanelImpl({
               const result = store.openRecent(tab.id, identity);
               if (!result.ok) toast.error(result.reason);
             }}
-            onDismiss={tabs.length > 1 ? () => closeTab(tab.id) : undefined}
+            onDismiss={sidebarTabs.length > 1 ? () => closeTab(tab.id) : undefined}
             sandbox={sandboxStatus}
             notice={
               <SandboxResumeNotice
