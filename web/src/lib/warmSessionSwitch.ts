@@ -62,6 +62,10 @@ export function switchSessionBeforeNavigate(
   void useChatStore.getState().switchTo(conversationId);
 }
 
+// Waiting for a stalled desktop process beats a native view floating over the next screen;
+// the cap only guards shells that never reply.
+export const BROWSER_DETACH_WAIT_MS = 2000;
+
 export function detachBrowserViewBeforeNavigate():
   { ready: Promise<void>; restore: () => void } | undefined {
   const bridge = (
@@ -81,9 +85,9 @@ export function detachBrowserViewBeforeNavigate():
       resolve();
     };
     const timeout = window.setTimeout(() => {
-      logBrowserView("click-defer", "cap", { waitMs: 750 });
+      logBrowserView("click-defer", "cap", { waitMs: BROWSER_DETACH_WAIT_MS });
       finish();
-    }, 750);
+    }, BROWSER_DETACH_WAIT_MS);
     try {
       void traceBrowserView("click-defer", "browserSetActive", [null], () => setActive(null))!.then(
         finish,

@@ -5,6 +5,7 @@ import { basenamedRouting, reactRouterRouting } from "@/lib/routing";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { useChatStore } from "@/store/chatStore";
 import {
+  BROWSER_DETACH_WAIT_MS,
   detachBrowserViewBeforeNavigate,
   isWarmSwitchPending,
   switchSessionBeforeNavigate,
@@ -210,7 +211,7 @@ describe("detachBrowserViewBeforeNavigate", () => {
         expect(ready).not.toHaveBeenCalled();
         if (outcome === "ack") acknowledge({ ok: true });
         if (outcome === "timeout") {
-          await vi.advanceTimersByTimeAsync(749);
+          await vi.advanceTimersByTimeAsync(BROWSER_DETACH_WAIT_MS - 1);
           expect(ready).not.toHaveBeenCalled();
           await vi.advanceTimersByTimeAsync(1);
         }
