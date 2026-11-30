@@ -2593,6 +2593,8 @@ def create_scheduled_tasks_router(
             limit=limit,
             after=after,
         )
+        if LOOP_TIMER_SUPERSEDED_LABEL_KEY in labels:
+            return {"loops": [], "next_cursor": None}
         tasks = await asyncio.to_thread(store.get_many, list(labels.values()))
         loops = []
         for key, timer_id in labels.items():
@@ -2838,7 +2840,7 @@ def create_scheduled_tasks_router(
         """
         if origin != "loop":
             raise OmnigentError("origin must be 'loop'", code=ErrorCode.INVALID_INPUT)
-        user_id, conv = await _timer_session(request, session_id)
+        user_id, conv = await _timer_session(request, session_id, label_keys=())
         label = loop_timer_label_key(user_id)
         # Clear the label only while it still names the loop read, then cancel that loop;
         # an arm that moved the label meanwhile keeps its loop and the stop looks again.

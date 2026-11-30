@@ -10341,14 +10341,16 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         if (at < 0 && named !== undefined) {
           // Managed first inputs have no id; expired server entries lose theirs.
           // Only a unique, accepted local command may use the text fallback.
-          const text = `/${event.name} ${event.arguments}`.replace(/\s+/g, " ").trim();
+          const texts = [event.name, event.name.split(":").at(-1)!].map((name) =>
+            `/${name} ${event.arguments}`.replace(/\s+/g, " ").trim(),
+          );
           const matches = s.pendingUserMessages.flatMap((p, i) =>
             p.posted &&
             !p.replayed &&
             !p.initialDraft &&
             (named === null || p.pendingId === undefined) &&
             (event.createdBy === undefined || event.createdBy === p.author) &&
-            messageContentText(p.content) === text
+            texts.includes(messageContentText(p.content))
               ? [i]
               : [],
           );
