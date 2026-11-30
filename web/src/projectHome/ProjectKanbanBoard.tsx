@@ -77,7 +77,7 @@ import {
   statusBucket,
   type StatusBucket,
 } from "@/shell/sidebarNav";
-import { useSessionActions } from "@/shell/useSessionActions";
+import { SessionActionsProvider, useSessionActions } from "@/shell/useSessionActions";
 import { showsUnreadFor, useMutedProjects } from "@/lib/sessionMute";
 import {
   SessionEnvironmentLabel,
@@ -91,6 +91,7 @@ import {
   KANBAN_COLUMNS,
   kanbanColumns,
   kanbanDropAction,
+  nestedAttentionLabel,
   projectBoardRows,
   takeArrivals,
   type KanbanCard,
@@ -514,12 +515,14 @@ function DraggableKanbanCard({
       </Link>
       {/* Siblings of the card's link, since links can't nest interactive content. */}
       {!isDragging && (
-        <KanbanCardMenu
-          card={card}
-          projectName={projectName}
-          alwaysShown={menuAlwaysShown}
-          onLeave={selected ? onCloseQuickView : undefined}
-        />
+        <SessionActionsProvider>
+          <KanbanCardMenu
+            card={card}
+            projectName={projectName}
+            alwaysShown={menuAlwaysShown}
+            onLeave={selected ? onCloseQuickView : undefined}
+          />
+        </SessionActionsProvider>
       )}
       {quickViewHref !== undefined && !isDragging && (
         <Tooltip>
@@ -656,7 +659,7 @@ function useLastResponsePreview(conversation: Conversation): string | undefined 
   return data ? leadingSentences(data, RESPONSE_PREVIEW_SENTENCES) : undefined;
 }
 
-function KanbanCardBody({
+export function KanbanCardBody({
   card,
   hideAwaitingTag = false,
   reserveCornerAction = false,
@@ -696,6 +699,17 @@ function KanbanCardBody({
   }
   if (nestedCount > 0) {
     metaParts.push({ key: "nested", icon: ListChevronsUpDownIcon, value: `${nestedCount} nested` });
+  }
+  const attentionLabel = nestedAttentionLabel(card);
+  if (attentionLabel !== null) {
+    metaParts.push({
+      key: "nested-attention",
+      value: (
+        <span title={card.attentionMembers.map(conversationDisplayLabel).join(", ")}>
+          {attentionLabel}
+        </span>
+      ),
+    });
   }
   if (show.includes("environment")) {
     metaParts.push({
