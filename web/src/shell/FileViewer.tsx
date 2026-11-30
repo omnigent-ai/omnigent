@@ -9,6 +9,7 @@
 //   │  - gutter icon → add comment    │                  │
 //   └──────────────────────────────────┴──────────────────┘
 
+import { WarmWorkspaceSuspendedContext } from "./warmWorkspacePanel";
 import { DEFAULT_FILES_PANEL_PREFERENCES } from "@/lib/filesPanelPreferences";
 import { FileViewerContext, useWorkspacePaths, type FilePosition } from "./FileViewerContext";
 import {
@@ -523,6 +524,7 @@ function FileViewerBody({
   // shows when the session's agent will open the attached path.
   const sessionHarness = useChatStore((s) => s.sessionHarness);
   const attachToAgent = harnessSupportsFileMentions(sessionHarness, useFileMentionHarnesses());
+  const suspended = useContext(WarmWorkspaceSuspendedContext);
   const [routeSearchParams, setRouteSearchParams] = useSearchParams();
   const searchParams = urlSearchParams ?? routeSearchParams;
   const setSearchParams = setUrlSearchParams ?? setRouteSearchParams;
@@ -696,20 +698,14 @@ function FileViewerBody({
   // refreshes, so a comment arriving while the panel is open is
   // marked seen too.
   useEffect(() => {
-    if (
-      !open ||
-      !commentsOpen ||
-      commentsQuery.data === undefined ||
-      viewerRootRef.current?.closest("[data-workspace-switch-hidden]")
-    )
-      return;
+    if (!open || !commentsOpen || commentsQuery.data === undefined || suspended) return;
     markCommentsSeen(commentsQuery.data.filter(isFileComment).map((c) => c.id));
-  }, [open, commentsOpen, commentsQuery.data]);
+  }, [suspended, open, commentsOpen, commentsQuery.data]);
   // Notify parent when comments panel opens or closes (e.g. so the parent
   // can widen the inline panel to fit both the code viewer and comments).
   useEffect(() => {
-    onCommentsOpenChange?.(commentsOpen);
-  }, [commentsOpen, onCommentsOpenChange]);
+    if (!suspended) onCommentsOpenChange?.(commentsOpen);
+  }, [suspended, commentsOpen, onCommentsOpenChange]);
   // Warn on browser close/refresh while there are unsaved changes.
   useEffect(() => {
     if (!isEditorDirty) return;
@@ -924,7 +920,7 @@ function FileViewerBody({
 
   // Keyboard shortcut: Alt+← / Alt+→ to navigate between changed files.
   useEffect(() => {
-    if (!open || !onNavigateTo || currentNavIdx === -1) return;
+    if (suspended || !open || !onNavigateTo || currentNavIdx === -1) return;
     const handler = (e: KeyboardEvent) => {
       if (!syncUrl && !viewerIsActiveSurfaceRef.current) return;
       if (!e.altKey) return;
@@ -947,12 +943,12 @@ function FileViewerBody({
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [syncUrl, open, onNavigateTo, currentNavIdx, prevPath, nextPath, guardDirty]);
+  }, [suspended, syncUrl, open, onNavigateTo, currentNavIdx, prevPath, nextPath, guardDirty]);
 
   // Escape exits full screen, keeping the tab open, or else closes the active
   // file tab (when search is not open).
   useEffect(() => {
-    if (!open || (!onCloseTab && !onExitFullScreen)) return;
+    if (suspended || !open || (!onCloseTab && !onExitFullScreen)) return;
     const handler = (e: KeyboardEvent) => {
       // Full screen hides the chat, so the viewer keeps Escape wherever the user clicked last.
       if (!syncUrl && !viewerIsActiveSurfaceRef.current && !onExitFullScreen) return;
@@ -972,7 +968,7 @@ function FileViewerBody({
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [syncUrl, open, onCloseTab, onExitFullScreen, searchOpen, guardDirty]);
+  }, [suspended, syncUrl, open, onCloseTab, onExitFullScreen, searchOpen, guardDirty]);
 
   // View mode toggle — markdown defaults to the rich-text editor, HTML and
   // notebooks to their rendered preview, and everything else to source.
@@ -1232,7 +1228,7 @@ function FileViewerBody({
 
   const registerNavigationGuard = useContext(FileViewerContext)?.registerNavigationGuard;
   useLayoutEffect(() => {
-    if (!open || !registerNavigationGuard) return;
+    if (suspended || !open || !registerNavigationGuard) return;
     return registerNavigationGuard((destination, options, navigate) => {
       if (destination !== path || (options?.line && viewMode === "editor")) {
         guardDirty(navigate);
@@ -1240,7 +1236,7 @@ function FileViewerBody({
         navigate();
       }
     });
-  }, [open, path, viewMode, guardDirty, registerNavigationGuard]);
+  }, [suspended, open, path, viewMode, guardDirty, registerNavigationGuard]);
 
   useEffect(() => {
     const last = lastNavigationRef.current;
@@ -1333,7 +1329,7 @@ function FileViewerBody({
     };
   }, [open]);
   useEffect(() => {
-    if (!open || !isMonacoFindSurface) return;
+    if (suspended || !open || !isMonacoFindSurface) return;
     const handler = (e: KeyboardEvent) => {
       if (!(hasCommandModifier(e) && !e.altKey && !e.shiftKey && e.key === "f")) return;
       if (!viewerIsActiveSurfaceRef.current) return;
@@ -1347,7 +1343,7 @@ function FileViewerBody({
     // host page, not the file).
     window.addEventListener("keydown", handler, true);
     return () => window.removeEventListener("keydown", handler, true);
-  }, [open, isMonacoFindSurface, setSearchOpen]);
+  }, [suspended, open, isMonacoFindSurface, setSearchOpen]);
 
   // Reset the toggle when find is closed from inside Monaco (Escape or the
   // widget's ✕) so the next Cmd+F re-opens it instead of no-opping. Shared by
@@ -1398,13 +1394,7 @@ function FileViewerBody({
   // that AppShell writes (React Router v7 BrowserRouter defers via startTransition,
   // so stale searchParams seen here could emit a navigate("?") that strips it).
   useEffect(() => {
-    if (
-      !syncUrl ||
-      !open ||
-      !isActiveViewport ||
-      viewerRootRef.current?.closest("[data-workspace-switch-hidden]")
-    )
-      return;
+    if (!syncUrl || !open || !isActiveViewport || suspended) return;
     const wantDiff = diffActive && !commentLinkFileView && isDiffAvailable;
     const hasDiff = searchParams.has("diff");
     if (wantDiff === hasDiff) return; // already in sync — no navigate needed
@@ -1421,6 +1411,7 @@ function FileViewerBody({
       { replace: true },
     );
   }, [
+    suspended,
     syncUrl,
     diffActive,
     commentLinkFileView,

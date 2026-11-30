@@ -31,6 +31,7 @@ import {
   useState,
 } from "react";
 import { cn } from "@/lib/utils";
+import { WarmWorkspaceSuspendedContext } from "./warmWorkspacePanel";
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import {
   CompactShortcutKeys,
@@ -1142,6 +1143,9 @@ interface ReturnPoint {
  * right side) lives in AppShell — this component assumes it should
  * render when mounted.
  */
+export const WORKSPACE_RAIL_CLASS =
+  "workspace-panel-motion @container/rail relative z-40 hidden md:flex md:min-h-0 md:flex-col md:overflow-hidden md:border-l md:border-border md:bg-card";
+
 function WorkspacePanelImpl({
   conversationId,
   syncFileViewerUrl = true,
@@ -1210,16 +1214,18 @@ function WorkspacePanelImpl({
   onHasSideChatTabsChange,
   subagentPanelOpener,
 }: WorkspacePanelProps) {
+  const suspended = useContext(WarmWorkspaceSuspendedContext);
   const contentSearchInputRef = useRef<HTMLInputElement>(null);
   const [contentSearchFocusSession, setContentSearchFocusSession] = useState<string | null>(null);
   const railRef = useRef<HTMLElement | null>(null);
   const railContentRef = useRef<HTMLDivElement | null>(null);
-  const browsers = useBrowserTabs(conversationId);
+  const browsers = useBrowserTabs(conversationId, !suspended);
   const sideChats = useSideChats(conversationId);
   const mobileViewport = useIsMobileViewport();
   const isMobile = mobileViewport && !contained;
   // The gadgets shown beside the session, as tabs after its side chats.
   const gadgetRail = useGadgetRailTabState(conversationId, {
+    suspended,
     readOnly: pending || !isEditorLevel(permissionLevel),
     showing: rightRailTab === "gadget" && selectedFilePath === null && selectedTerminalKey === null,
     onShow: () => onRightRailTabChange("gadget"),
@@ -1415,7 +1421,9 @@ function WorkspacePanelImpl({
   };
   useDesktopCommand(
     "new-browser-tab",
-    showBrowserTab && !pending && !contained ? (event) => addBrowser(event.browserViewId) : null,
+    showBrowserTab && !suspended && !pending && !contained
+      ? (event) => addBrowser(event.browserViewId)
+      : null,
   );
 
   // ── Side chats: rail tabs backed by forked child conversations. ──────────
@@ -1443,7 +1451,7 @@ function WorkspacePanelImpl({
   // fork) announces itself via `sideChatToOpen`. If a pending tab is awaiting,
   // rekey it in place; otherwise open a fresh tab. AppShell reveals the rail.
   useEffect(() => {
-    if (sideChatToOpen === null) return;
+    if (suspended || sideChatToOpen === null) return;
     // Only the parent that owns this side chat consumes (and clears) the signal
     // — a fork that resolves after the user navigated elsewhere waits for its
     // own parent's rail rather than landing in whatever conversation is on
@@ -1470,7 +1478,14 @@ function WorkspacePanelImpl({
     }
     onRightRailTabChange("sidechat");
     clearSideChatToOpen();
-  }, [sideChatToOpen, conversationId, sideChats, onRightRailTabChange, clearSideChatToOpen]);
+  }, [
+    suspended,
+    sideChatToOpen,
+    conversationId,
+    sideChats,
+    onRightRailTabChange,
+    clearSideChatToOpen,
+  ]);
   // "New side chat" opens an EMPTY tab; the fork isn't created until the first
   // message is sent in it (startPendingSideChat below). Offered on every harness
   // that supports side chat.
@@ -1493,10 +1508,10 @@ function WorkspacePanelImpl({
   });
   const restoreSideChats = sideChats.restore;
   useEffect(() => {
-    if (savedSideChats && discoverSideChats) {
+    if (!suspended && savedSideChats && discoverSideChats) {
       restoreSideChats(savedSideChats.map((chat) => chat.id));
     }
-  }, [savedSideChats, discoverSideChats, restoreSideChats]);
+  }, [suspended, savedSideChats, discoverSideChats, restoreSideChats]);
   const onNewSideChat = supportsSideChat(sideChatHarness, canStartSideChat)
     ? () => {
         useChatStore.getState().requestSideChatFocus(sideChats.openPending());
@@ -1519,7 +1534,7 @@ function WorkspacePanelImpl({
   // The selected side chat's pane, shown in the rail or the mobile drawer. A
   // `pending:` tab has no child yet; its first send creates the fork.
   useEffect(() => {
-    if (!showContentSearch || !showFilesPanel || pending || isMobile) return;
+    if (suspended || !showContentSearch || !showFilesPanel || pending || isMobile) return;
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
       if (
         event.code !== "KeyF" ||
@@ -1540,6 +1555,7 @@ function WorkspacePanelImpl({
     window.addEventListener("keydown", handleKeyDown, true);
     return () => window.removeEventListener("keydown", handleKeyDown, true);
   }, [
+    suspended,
     showContentSearch,
     showFilesPanel,
     pending,
@@ -1549,7 +1565,7 @@ function WorkspacePanelImpl({
     conversationId,
   ]);
   useEffect(() => {
-    if (contentSearchFocusSession === null) return;
+    if (suspended || contentSearchFocusSession === null) return;
     if (
       contentSearchFocusSession !== conversationId ||
       rightRailTab !== "content-search" ||
@@ -1563,6 +1579,7 @@ function WorkspacePanelImpl({
     contentSearchInputRef.current?.focus();
     setContentSearchFocusSession(null);
   }, [
+    suspended,
     contentSearchFocusSession,
     conversationId,
     open,
@@ -1709,6 +1726,7 @@ function WorkspacePanelImpl({
   // and the rail comes back to show it. Any other tab opening ends the wait.
   const hiddenForShellsRef = useRef<string[]>([]);
   useEffect(() => {
+    if (suspended) return;
     const previous = previousTabsRef.current;
     previousTabsRef.current = { conversationId, signature: openTabsSignature };
     const intents = closeIntentsRef.current;
@@ -1733,7 +1751,7 @@ function WorkspacePanelImpl({
       hiddenForShellsRef.current = removed.filter((key) => key.startsWith("terminal:"));
       onHide();
     }
-  }, [conversationId, openTabsSignature, onHide, onReveal]);
+  }, [suspended, conversationId, openTabsSignature, onHide, onReveal]);
   const showOpenTabs =
     !pending &&
     (visibleOpenPanels.length > 0 ||
@@ -1780,7 +1798,7 @@ function WorkspacePanelImpl({
   const workspaceTabHotkeyRef = useRef<(index: number) => boolean>(() => false);
   workspaceTabHotkeyRef.current = (index) => {
     const tab = visiblePermanentTabs[index];
-    if (!tab || pending || !keyboardTarget) return false;
+    if (!tab || suspended || pending || !keyboardTarget) return false;
     selectPermanentTab(tab);
     onReveal?.();
     return true;
@@ -1789,6 +1807,7 @@ function WorkspacePanelImpl({
   const browserFallbackTab = visibleOpenPanels.at(-1) ?? visiblePermanentTabs[0] ?? null;
   useEffect(() => {
     if (
+      !suspended &&
       ((rightRailTab === "browser" && browsers.selected === null) ||
         (rightRailTab === "sidechat" && sideChats.selected === null) ||
         // A saved gadget tab waits for the session's gadgets before it counts as gone.
@@ -1799,6 +1818,7 @@ function WorkspacePanelImpl({
       onRightRailTabChange(browserFallbackTab);
     }
   }, [
+    suspended,
     rightRailTab,
     browsers.selected,
     sideChats.selected,
@@ -1918,41 +1938,44 @@ function WorkspacePanelImpl({
   // Otherwise AppShell's handler leaves the session.
   useDesktopCommand(
     "close",
-    (event) => {
-      const browserFocused =
-        event.browserViewId !== null && event.browserViewId === browsers.viewId;
-      if (!browserFocused && !railRef.current?.contains(document.activeElement)) return false;
-      if (pending) return true;
-      // Like the tab strip, a page counts as selected only with no shell selected.
-      const openPanel =
-        selectedTerminalKey === null
-          ? visibleOpenPanels.find((tab) => tab === rightRailTab)
-          : undefined;
-      if (terminalShown && selectedTerminalKey !== null) {
-        // Viewers can't close shells; the tab shows no close button for them either.
-        if (!isEditorLevel(permissionLevel)) return true;
-        // A terminal already closing gets no second request.
-        if (!closingTerminalKeys.includes(selectedTerminalKey)) closeTerminal(selectedTerminalKey);
-      } else if (selectedFilePath !== null) {
-        handleCloseTab();
-      } else if (scopeView === "sidechat" && sideChats.selected !== null) {
-        void closeSideChat(sideChats.selected);
-      } else if (scopeView === "gadget" && gadgetRail.selected !== null) {
-        closeGadget(gadgetRail.selected);
-      } else if (scopeView === "browser" && browsers.selected !== null) {
-        void closeBrowserTab(browsers.selected);
-      } else if (openPanel !== undefined) {
-        closePanel(openPanel);
-      } else if (onHide) {
-        onHide();
-        return true;
-      } else {
-        return false;
-      }
-      // Keep focus in the rail, so the next Close closes the tab shown next.
-      railContentRef.current?.focus({ preventScroll: true });
-      return true;
-    },
+    suspended
+      ? null
+      : (event) => {
+          const browserFocused =
+            event.browserViewId !== null && event.browserViewId === browsers.viewId;
+          if (!browserFocused && !railRef.current?.contains(document.activeElement)) return false;
+          if (pending) return true;
+          // Like the tab strip, a page counts as selected only with no shell selected.
+          const openPanel =
+            selectedTerminalKey === null
+              ? visibleOpenPanels.find((tab) => tab === rightRailTab)
+              : undefined;
+          if (terminalShown && selectedTerminalKey !== null) {
+            // Viewers can't close shells; the tab shows no close button for them either.
+            if (!isEditorLevel(permissionLevel)) return true;
+            // A terminal already closing gets no second request.
+            if (!closingTerminalKeys.includes(selectedTerminalKey))
+              closeTerminal(selectedTerminalKey);
+          } else if (selectedFilePath !== null) {
+            handleCloseTab();
+          } else if (scopeView === "sidechat" && sideChats.selected !== null) {
+            void closeSideChat(sideChats.selected);
+          } else if (scopeView === "gadget" && gadgetRail.selected !== null) {
+            closeGadget(gadgetRail.selected);
+          } else if (scopeView === "browser" && browsers.selected !== null) {
+            void closeBrowserTab(browsers.selected);
+          } else if (openPanel !== undefined) {
+            closePanel(openPanel);
+          } else if (onHide) {
+            onHide();
+            return true;
+          } else {
+            return false;
+          }
+          // Keep focus in the rail, so the next Close closes the tab shown next.
+          railContentRef.current?.focus({ preventScroll: true });
+          return true;
+        },
     { priority: 10 },
   );
   // Back to the tab, and the focus, that a just-opened browser tab came from.
@@ -2048,11 +2071,11 @@ function WorkspacePanelImpl({
   const panelOptionsRef = useRef(panelOptions);
   panelOptionsRef.current = panelOptions;
   useEffect(() => {
-    if (pendingSelectKey === null) return;
+    if (suspended || pendingSelectKey === null) return;
     setPendingSelectKey(null);
     const option = panelOptionsRef.current.find((candidate) => candidate.key === pendingSelectKey);
     if (option && !option.active) option.select();
-  }, [pendingSelectKey]);
+  }, [suspended, pendingSelectKey]);
   // Closes every bulk-closable tab except `keepKey`, which is then shown. Only Close all
   // (no keeper) may hide the rail: a kept pinned page leaves no open tab but stays shown.
   const closeTabsExcept = (keepKey: string | null) => {
@@ -2166,7 +2189,7 @@ function WorkspacePanelImpl({
       onReveal?.();
     });
   };
-  const tabCommandsActive = !pending && !contained;
+  const tabCommandsActive = !suspended && !pending && !contained;
   useDesktopCommand("previous-tab", tabCommandsActive ? () => showAdjacentTab(-1) : null);
   useDesktopCommand("next-tab", tabCommandsActive ? () => showAdjacentTab(1) : null);
   useDesktopCommand("reopen-closed-tab", tabCommandsActive ? reopenClosedTab : null);
@@ -2198,7 +2221,7 @@ function WorkspacePanelImpl({
       data-animate-visibility={animateVisibility || undefined}
       data-resizing={resizing || undefined}
       className={cn(
-        "workspace-panel-motion @container/rail relative z-40 hidden md:flex md:min-h-0 md:flex-col md:overflow-hidden md:border-l md:border-border md:bg-card",
+        WORKSPACE_RAIL_CLASS,
         maximized ? "md:absolute md:inset-0" : "md:shrink-0",
         // A full screen gadget meets the window's edge with the sidebar closed.
         gadgetFullScreen && !sidebarOpen && "md:border-l-0",

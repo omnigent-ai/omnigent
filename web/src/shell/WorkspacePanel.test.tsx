@@ -42,6 +42,7 @@ import {
 } from "@/lib/workspaceTabPreferences";
 import { resetDesktopCommandsForTests, useDesktopCommand } from "@/lib/desktopCommands";
 import { WorkspacePanel } from "./WorkspacePanel";
+import { WarmWorkspaceSuspendedContext } from "./warmWorkspacePanel";
 
 // The rail's content children are exercised by their own suites; stub them so
 // these tests focus on WorkspacePanel's own logic (the open-file/shell tab
@@ -256,6 +257,7 @@ function fileViewerContextWithGuard(guardFileNavigation: FileNavigationGuard) {
 function renderWorkspace(
   initialOverrides: {
     conversationId?: string;
+    suspended?: boolean;
     contained?: boolean;
     width?: number;
     keyboardTarget?: boolean;
@@ -303,59 +305,61 @@ function renderWorkspace(
   const onHide = vi.fn();
   const tree = () => (
     <TooltipProvider delayDuration={0}>
-      <WorkspacePanel
-        conversationId={overrides.conversationId ?? "conv_ws"}
-        contained={overrides.contained}
-        keyboardTarget={overrides.keyboardTarget}
-        width={overrides.width ?? 360}
-        open={overrides.open}
-        animateVisibility={overrides.animateVisibility}
-        resizing={overrides.resizing}
-        inert={overrides.inert}
-        handleProps={{
-          tabIndex: 0,
-          role: "separator",
-          "aria-label": "Resize panel",
-          onMouseDown: vi.fn(),
-          onKeyDown: vi.fn(),
-        }}
-        rightRailTab={overrides.rightRailTab === undefined ? "files" : overrides.rightRailTab}
-        onRightRailTabChange={onRightRailTabChange}
-        openPanels={overrides.openPanels ?? []}
-        onClosePanel={onClosePanel}
-        showFilesPanel={overrides.showFilesPanel ?? true}
-        showContentSearch={overrides.showContentSearch}
-        showGithubTab={overrides.showGithubTab ?? false}
-        showBrowserTab={overrides.showBrowserTab ?? false}
-        onReveal={onReveal}
-        onHide={overrides.withHide === false ? undefined : onHide}
-        changedCount={overrides.changedCount ?? 0}
-        subagentsWorking={0}
-        agentCount={1}
-        rootSessionId={null}
-        selectedFilePath={overrides.selectedFilePath ?? null}
-        openFiles={overrides.openFiles ?? []}
-        openFileViewer={openFileViewer}
-        onCloseFile={onCloseFile}
-        onShowScopeView={vi.fn()}
-        onCommentsOpenChange={vi.fn()}
-        openTerminalTab={openTerminalTab}
-        openTerminals={overrides.openTerminals ?? []}
-        selectedTerminalKey={overrides.selectedTerminalKey ?? null}
-        onCloseTerminal={onCloseTerminal}
-        onCloseTerminals={onCloseTerminals}
-        maximized={overrides.maximized ?? false}
-        onToggleMaximized={onToggleMaximized}
-        permissionLevel={overrides.permissionLevel ?? null}
-        filesPanelSort={"recent" as ChangedSort}
-        onSortChange={vi.fn()}
-        filesPanelShowHidden={false}
-        onShowHiddenChange={vi.fn()}
-        liveness={overrides.liveness}
-        pending={overrides.pending}
-        mobileSideChatsOpen={overrides.mobileSideChatsOpen}
-        onMobileSideChatsOpenChange={onMobileSideChatsOpenChange}
-      />
+      <WarmWorkspaceSuspendedContext.Provider value={overrides.suspended ?? false}>
+        <WorkspacePanel
+          conversationId={overrides.conversationId ?? "conv_ws"}
+          contained={overrides.contained}
+          keyboardTarget={overrides.keyboardTarget}
+          width={overrides.width ?? 360}
+          open={overrides.open}
+          animateVisibility={overrides.animateVisibility}
+          resizing={overrides.resizing}
+          inert={overrides.inert}
+          handleProps={{
+            tabIndex: 0,
+            role: "separator",
+            "aria-label": "Resize panel",
+            onMouseDown: vi.fn(),
+            onKeyDown: vi.fn(),
+          }}
+          rightRailTab={overrides.rightRailTab === undefined ? "files" : overrides.rightRailTab}
+          onRightRailTabChange={onRightRailTabChange}
+          openPanels={overrides.openPanels ?? []}
+          onClosePanel={onClosePanel}
+          showFilesPanel={overrides.showFilesPanel ?? true}
+          showContentSearch={overrides.showContentSearch}
+          showGithubTab={overrides.showGithubTab ?? false}
+          showBrowserTab={overrides.showBrowserTab ?? false}
+          onReveal={onReveal}
+          onHide={overrides.withHide === false ? undefined : onHide}
+          changedCount={overrides.changedCount ?? 0}
+          subagentsWorking={0}
+          agentCount={1}
+          rootSessionId={null}
+          selectedFilePath={overrides.selectedFilePath ?? null}
+          openFiles={overrides.openFiles ?? []}
+          openFileViewer={openFileViewer}
+          onCloseFile={onCloseFile}
+          onShowScopeView={vi.fn()}
+          onCommentsOpenChange={vi.fn()}
+          openTerminalTab={openTerminalTab}
+          openTerminals={overrides.openTerminals ?? []}
+          selectedTerminalKey={overrides.selectedTerminalKey ?? null}
+          onCloseTerminal={onCloseTerminal}
+          onCloseTerminals={onCloseTerminals}
+          maximized={overrides.maximized ?? false}
+          onToggleMaximized={onToggleMaximized}
+          permissionLevel={overrides.permissionLevel ?? null}
+          filesPanelSort={"recent" as ChangedSort}
+          onSortChange={vi.fn()}
+          filesPanelShowHidden={false}
+          onShowHiddenChange={vi.fn()}
+          liveness={overrides.liveness}
+          pending={overrides.pending}
+          mobileSideChatsOpen={overrides.mobileSideChatsOpen}
+          onMobileSideChatsOpenChange={onMobileSideChatsOpenChange}
+        />
+      </WarmWorkspaceSuspendedContext.Provider>
     </TooltipProvider>
   );
   const fileViewerContext =
@@ -1019,6 +1023,20 @@ describe("WorkspacePanel surface presentation", () => {
     expect(pressTabNumber(2)).toBe(calls === 0);
     expect(onRightRailTabChange).toHaveBeenCalledTimes(calls);
     expect(onReveal).toHaveBeenCalledTimes(calls);
+  });
+
+  it("does not claim tab shortcuts while suspended", () => {
+    writeDefaultWorkspaceTab("changes");
+    const { rerender, onRightRailTabChange, onReveal } = renderWorkspace({
+      suspended: true,
+      rightRailTab: "changes",
+    });
+    expect(pressTabNumber(2)).toBe(true);
+    expect(onRightRailTabChange).not.toHaveBeenCalled();
+    expect(onReveal).not.toHaveBeenCalled();
+    rerender({ suspended: false });
+    expect(pressTabNumber(2)).toBe(false);
+    expect(onRightRailTabChange).toHaveBeenCalledWith("files");
   });
 
   it("compresses numeric positions around unavailable permanent tabs", () => {

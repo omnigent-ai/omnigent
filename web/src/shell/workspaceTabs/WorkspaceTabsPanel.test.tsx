@@ -55,6 +55,8 @@ import { OWNER_RECONNECT_HINT, VIEWER_RESUME_HINT } from "./TerminalTabStatus";
 import type * as UseRecentPullRequestFacts from "./useRecentPullRequestFacts";
 import { resetSessionResumes } from "./useTerminalTabConnection";
 import { WorkspaceTabsPanel, type WorkspaceTabsPanelProps } from "./WorkspaceTabsPanel";
+import { WarmWorkspaceSuspendedContext } from "../warmWorkspacePanel";
+import { useChatStore } from "@/store/chatStore";
 import {
   openWorkspaceFile,
   openWorkspaceNewTab,
@@ -240,6 +242,41 @@ afterEach(() => {
   resetTerminalOpenRequestsForTests();
   resetTerminalGroupsCache();
   window.localStorage.clear();
+});
+
+describe("suspended workspace tabs", () => {
+  it("leaves side-chat events and shortcuts for the active owner", async () => {
+    const onReveal = vi.fn();
+    const tree = (suspended: boolean) => (
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <TooltipProvider delayDuration={0}>
+            <WarmWorkspaceSuspendedContext.Provider value={suspended}>
+              {panel({ conversationId: "conv_a", onReveal })}
+            </WarmWorkspaceSuspendedContext.Provider>
+          </TooltipProvider>
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+    const view = render(tree(true));
+    try {
+      const before = browserTabCount("conv_a");
+      act(pressNewBrowser);
+      expect(browserTabCount("conv_a")).toBe(before);
+      act(() =>
+        useChatStore.setState({
+          sideChatToOpen: { parentId: "conv_a", childId: "pending:example" },
+        }),
+      );
+      expect(useChatStore.getState().sideChatToOpen).not.toBeNull();
+      expect(onReveal).not.toHaveBeenCalled();
+      view.rerender(tree(false));
+      await waitFor(() => expect(useChatStore.getState().sideChatToOpen).toBeNull());
+      expect(onReveal).toHaveBeenCalled();
+    } finally {
+      act(() => useChatStore.setState({ sideChatToOpen: null }));
+    }
+  });
 });
 
 describe("WorkspaceTabsPanel keyboard target", () => {

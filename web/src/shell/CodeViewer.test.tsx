@@ -190,37 +190,6 @@ function viewerElement(content: string, panelOpen: boolean, path: string, opts: 
   );
 }
 
-describe("editor session ownership", () => {
-  it("replaces both editable surfaces when the session changes on the same path", async () => {
-    const view = renderViewer("saved content", true, "notes.md", {
-      viewMode: "editor",
-      conversationId: "conv_a",
-    });
-    const first = screen.getByTestId("markdown-editor-stub");
-    view.rerender(
-      viewerElement("saved content", true, "notes.md", {
-        viewMode: "editor",
-        conversationId: "conv_b",
-      }),
-    );
-    expect(screen.getByTestId("markdown-editor-stub")).not.toBe(first);
-    view.rerender(
-      viewerElement("saved content", true, "source.ts", {
-        viewMode: "editor",
-        conversationId: "conv_a",
-      }),
-    );
-    const monaco = await screen.findByTestId("monaco-editor-stub");
-    view.rerender(
-      viewerElement("saved content", true, "source.ts", {
-        viewMode: "editor",
-        conversationId: "conv_b",
-      }),
-    );
-    expect(await screen.findByTestId("monaco-editor-stub")).not.toBe(monaco);
-  });
-});
-
 describe("Cmd+F on a rendered preview", () => {
   it.each([
     ["the viewer is where the user is working", true],

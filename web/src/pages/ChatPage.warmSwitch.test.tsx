@@ -929,6 +929,15 @@ describe("ChatPage warm switch", () => {
     await screen.findByText("alpha document");
     const viewer = document.querySelector('[data-testid="file-viewer"]');
     expect(viewer).not.toBeNull();
+    vi.useFakeTimers();
+    const scheduled = new Map<number, FrameRequestCallback>();
+    let nextFrame = 0;
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      const id = ++nextFrame;
+      scheduled.set(id, callback);
+      return id;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => scheduled.delete(id));
     frames.length = 0;
     fireEvent.click(screen.getByRole("link", { name: "open beta" }));
     const pending = frames.filter(
@@ -939,9 +948,123 @@ describe("ChatPage warm switch", () => {
       expect(frame.railText).toContain("Loading workspace");
       expect(frame.railText).not.toContain("alpha document");
     }
-    fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
-    await screen.findByText("beta document");
     expect(document.querySelector('[data-testid="file-viewer"]')).toBe(viewer);
+    fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+    expect(headerSnapshot().railText).toContain("Loading workspace");
+    expect(document.querySelector('[data-testid="file-viewer"]')).toBe(viewer);
+    const callbacks = [...scheduled.values()];
+    expect(callbacks.length).toBeGreaterThan(0);
+    act(() => callbacks.forEach((callback) => callback(performance.now())));
+    act(() => vi.advanceTimersByTime(0));
+    expect(screen.getByText("beta document")).toBeInTheDocument();
+    expect(document.querySelector('[data-testid="file-viewer"]')).toBe(viewer);
+  });
+
+  it("does not consume an outgoing side chat after the incoming route commits", async () => {
+    for (const [id, file] of [
+      ["conv_a", "alpha.txt"],
+      ["conv_b", "beta.txt"],
+    ]) {
+      writeSessionWorkspaceState(id, {
+        open: true,
+        rightRailTab: "files",
+        openFiles: [file],
+        selectedFilePath: file,
+      });
+    }
+    const frames: ReturnType<typeof headerSnapshot>[] = [];
+    renderHeaderPage(false, frames, true, undefined, undefined, "?file=beta.txt&line=3");
+    await screen.findByText("alpha transcript");
+    await waitFor(() => expect(headerSnapshot().railSelectedFile).toBe("alpha.txt"));
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      "requestAnimationFrame",
+      vi.fn(() => 1),
+    );
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+    expect(headerSnapshot()).toMatchObject({
+      urlConvId: "conv_b",
+      search: "?file=beta.txt&line=3",
+      railSelectedFile: "beta.txt",
+    });
+    expect(headerSnapshot().railText).toContain("Loading workspace");
+    const before = readSessionWorkspaceState("conv_b");
+    act(() =>
+      useChatStore.setState({ sideChatToOpen: { parentId: "conv_a", childId: "conv_side" } }),
+    );
+    expect(useChatStore.getState().sideChatToOpen).toEqual({
+      parentId: "conv_a",
+      childId: "conv_side",
+    });
+    expect(headerSnapshot()).toMatchObject({
+      urlConvId: "conv_b",
+      search: "?file=beta.txt&line=3",
+      railSelectedFile: "beta.txt",
+    });
+    expect(readSessionWorkspaceState("conv_b")).toEqual(before);
+  });
+
+  it("keeps a citation opened after collapsing the pending rail", async () => {
+    writeSessionWorkspaceState("conv_a", { open: true });
+    writeSessionWorkspaceState("conv_b", { open: true });
+    const frames: ReturnType<typeof headerSnapshot>[] = [];
+    renderHeaderPage(false, frames, true, undefined, undefined, "?file=target.txt");
+    await screen.findByText("alpha transcript");
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    fireEvent.click(screen.getByRole("button", { name: /collapse right panel/i }));
+    fireEvent.click(screen.getByRole("button", { name: "open cited file" }));
+    fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+    await waitFor(() => expect(headerSnapshot().search).toContain("file=linked.txt"));
+    expect(headerSnapshot()).toMatchObject({ railState: "open" });
+    expect(headerSnapshot().search).toContain("line=12");
+    expect(readSessionWorkspaceState("conv_b").selectedFilePath).toBe("linked.txt");
+  });
+
+  it("opens a file on the committed route when a pending switch is cancelled", async () => {
+    writeSessionWorkspaceState("conv_a", { open: true });
+    writeSessionWorkspaceState("conv_b", { open: true });
+    const frames: ReturnType<typeof headerSnapshot>[] = [];
+    renderHeaderPage(false, frames);
+    await screen.findByText("alpha transcript");
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    expect(headerSnapshot()).toMatchObject({ urlConvId: "conv_a", activeConversationId: "conv_b" });
+    window.history.replaceState({}, "", "/c/conv_a");
+    fireEvent.click(screen.getByRole("button", { name: "open cited file" }));
+    await waitFor(() => expect(headerSnapshot().search).toContain("file=linked.txt"));
+    expect(headerSnapshot().search).toContain("line=12");
+    expect(readSessionWorkspaceState("conv_a").selectedFilePath).toBe("linked.txt");
+    expect(readSessionWorkspaceState("conv_b").selectedFilePath).not.toBe("linked.txt");
+  });
+
+  it("closes the mobile side-chat drawer for a pending citation", async () => {
+    const matchMedia = window.matchMedia;
+    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      ...matchMedia(query),
+      matches:
+        query.includes("max-width: 1180") ||
+        (!query.includes("min-width: 1181") && matchMedia(query).matches),
+    }));
+    writeSessionWorkspaceState("conv_a", { open: true });
+    writeSessionWorkspaceState("conv_b", { open: true });
+    const frames: ReturnType<typeof headerSnapshot>[] = [];
+    renderHeaderPage(false, frames);
+    await screen.findByText("alpha transcript");
+    act(() =>
+      useChatStore.setState({ sideChatToOpen: { parentId: "conv_a", childId: "pending:example" } }),
+    );
+    expect(screen.getByTestId("side-chats-panel-drawer")).toHaveAttribute("data-state", "open");
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    fireEvent.click(screen.getByRole("button", { name: "open cited file" }));
+    expect(screen.getByTestId("side-chats-panel-drawer")).toHaveAttribute("data-state", "closed");
+    expect(readSessionWorkspaceState("conv_b")).toMatchObject({
+      selectedFilePath: "linked.txt",
+      open: true,
+    });
+    fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+    await waitFor(() => expect(headerSnapshot().search).toContain("line=12"));
   });
 
   it("persists a pending file selection to the incoming session", async () => {
@@ -1047,6 +1170,10 @@ describe("ChatPage warm switch", () => {
     fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
     expect(shell).not.toHaveAttribute("data-sidebar-open");
     fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    // The collapsed incoming placeholder must not take the outgoing maximized layout.
+    const placeholder = document.querySelector('aside[data-state="closed"]');
+    expect(placeholder).not.toBeNull();
+    expect(placeholder?.className).not.toContain("md:absolute");
     fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
     await waitFor(() => expect(shell).toHaveAttribute("data-sidebar-open", "true"));
     expect(readSessionWorkspaceState("conv_b").open).toBe(false);

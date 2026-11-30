@@ -2,7 +2,8 @@
 // rail's host doesn't provide, which are the shell close question, ending a shell, and Back
 // and Forward. Loaded on demand, so the classic sidebar never downloads it.
 
-import { useCallback, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useContext, useMemo, useSyncExternalStore } from "react";
+import { WarmWorkspaceSuspendedContext } from "../warmWorkspacePanel";
 
 import { useWarmSharedDiffWorkers } from "@/components/diff-review/sharedDiffWorkers";
 import {
@@ -50,6 +51,7 @@ export function WorkspaceTabsHost({
   ...panelProps
 }: WorkspaceTabsHostProps) {
   const { conversationId, onReveal } = panelProps;
+  const suspended = useContext(WarmWorkspaceSuspendedContext);
   // Diffs finds the highlighting workers already started, rather than waiting for its own.
   useWarmSharedDiffWorkers();
   // Going inert restyles everything in the rail, so a collapse takes it in a frame of its own,
@@ -65,7 +67,7 @@ export function WorkspaceTabsHost({
     deleteTerminal: deleteTerminalAsync,
   });
 
-  const historySessionId = bindsHistory ? conversationId : null;
+  const historySessionId = bindsHistory && !suspended ? conversationId : null;
   const history = useWorkspaceHistory(historySessionId);
   const { go: goInHistory } = history;
   // Back and Forward work while the sidebar is closed, opening it first.
@@ -86,7 +88,9 @@ export function WorkspaceTabsHost({
   // A drawer and a grid cell never fill the window, so their pages keep ⇧⌘F.
   const canFullScreen = panelProps.placement !== "drawer" && !panelProps.contained;
   useBrowserForwardedChords(
-    bindsHistory ? tabsSidebarForwardedShortcuts(canReopen, canFullScreen) : NO_FORWARDED_SHORTCUTS,
+    bindsHistory && !suspended
+      ? tabsSidebarForwardedShortcuts(canReopen, canFullScreen)
+      : NO_FORWARDED_SHORTCUTS,
   );
   const historyProps = useMemo(
     () => (bindsHistory ? { historyCommands, onHistoryGo: go } : {}),

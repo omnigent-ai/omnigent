@@ -355,7 +355,7 @@ export function useBrowserPageLabels(conversationId: string, tabIds: readonly st
   return { labelFor, pageFor };
 }
 
-export function useBrowserTabs(conversationId: string) {
+export function useBrowserTabs(conversationId: string, active = true) {
   const [state, setState] = useState(() => readBrowserTabsState(conversationId));
   // Reload on a conversation switch during render, so the session's first frame
   // (and the rail's tab fallback) never sees the previous session's tabs.
@@ -399,6 +399,7 @@ export function useBrowserTabs(conversationId: string) {
   };
 
   useEffect(() => {
+    if (!active) return;
     const selectBrowser = (sourceConversationId: string, tabId: string) => {
       if (sourceConversationId === conversationId) {
         noteBrowserSelection(conversationId);
@@ -415,7 +416,7 @@ export function useBrowserTabs(conversationId: string) {
       unsubscribeAction();
       unsubscribeLink();
     };
-  }, [conversationId]);
+  }, [conversationId, active]);
 
   // Re-read when an agent changes this session's tabs (browser_tabs), here or in another window.
   useBrowserTabsChanged(conversationId, () => setState(readBrowserTabsState(conversationId)));

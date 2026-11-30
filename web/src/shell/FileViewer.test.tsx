@@ -220,6 +220,7 @@ import { getSeenCommentIds } from "@/hooks/useSeenComments";
 import { useWorkspaceChangedFiles } from "@/hooks/useWorkspaceChangedFiles";
 import { AskUserQuestionForm } from "@/components/blocks/AskUserQuestionForm";
 import { classifyAndRemapComments, FileViewer } from "./FileViewer";
+import { WarmWorkspaceSuspendedContext } from "./warmWorkspacePanel";
 import { FileViewerContext, type FileNavigationGuard } from "./FileViewerContext";
 import { encodePdfAnchor } from "./pdfCommentHelpers";
 import {
@@ -272,6 +273,7 @@ function LocationDisplay() {
 }
 
 interface RenderProps {
+  suspended?: boolean;
   conversationId?: string;
   urlSearchParams?: URLSearchParams;
   registerLeaveGuard?: ComponentProps<typeof FileViewer>["registerLeaveGuard"];
@@ -319,6 +321,7 @@ interface RenderProps {
  * the current params after state changes.
  */
 function viewerTree({
+  suspended = false,
   conversationId = "conv_1",
   urlSearchParams,
   syncUrl,
@@ -352,32 +355,34 @@ function viewerTree({
     <QueryClientProvider client={queryClient}>
       <MemoryRouter initialEntries={[url]}>
         <LocationDisplay />
-        <FileViewer
-          syncUrl={syncUrl}
-          urlSearchParams={urlSearchParams}
-          frameless={frameless}
-          besideSidebar={besideSidebar}
-          toolbarLeading={toolbarLeading}
-          toolbarTrailing={toolbarTrailing}
-          mobileOverlay={mobileOverlay}
-          position={position}
-          open={open}
-          mediaActive={mediaActive}
-          viewport={viewport}
-          conversationId={conversationId}
-          path={path}
-          onClose={onClose}
-          onCloseTab={onCloseTab ?? (escapeCloses ? onClose : undefined)}
-          onExitFullScreen={onExitFullScreen}
-          sort={sort}
-          onNavigateTo={onNavigateTo}
-          onShare={onShare}
-          shareDisabledReason={shareDisabledReason}
-          registerLeaveGuard={registerLeaveGuard}
-          linkedCommentId={linkedCommentId}
-          comparisonDiff={comparisonDiff}
-          onShowChanges={onShowChanges}
-        />
+        <WarmWorkspaceSuspendedContext.Provider value={suspended}>
+          <FileViewer
+            syncUrl={syncUrl}
+            urlSearchParams={urlSearchParams}
+            frameless={frameless}
+            besideSidebar={besideSidebar}
+            toolbarLeading={toolbarLeading}
+            toolbarTrailing={toolbarTrailing}
+            mobileOverlay={mobileOverlay}
+            position={position}
+            open={open}
+            mediaActive={mediaActive}
+            viewport={viewport}
+            conversationId={conversationId}
+            path={path}
+            onClose={onClose}
+            onCloseTab={onCloseTab ?? (escapeCloses ? onClose : undefined)}
+            onExitFullScreen={onExitFullScreen}
+            sort={sort}
+            onNavigateTo={onNavigateTo}
+            onShare={onShare}
+            shareDisabledReason={shareDisabledReason}
+            registerLeaveGuard={registerLeaveGuard}
+            linkedCommentId={linkedCommentId}
+            comparisonDiff={comparisonDiff}
+            onShowChanges={onShowChanges}
+          />
+        </WarmWorkspaceSuspendedContext.Provider>
       </MemoryRouter>
     </QueryClientProvider>
   );
@@ -774,6 +779,23 @@ describe("FileViewer comment seen marking", () => {
     expect(getSeenCommentIds().has("c1")).toBe(false);
   });
 
+  it("marks a linked comment seen when a suspended viewer becomes visible", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+    const queryClient = new QueryClient();
+    const view = renderViewer({
+      open: true,
+      initialSearch: "comment=c1",
+      suspended: true,
+      queryClient,
+    });
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+    expect(getSeenCommentIds().has("c1")).toBe(false);
+    view.rerender(
+      viewerTree({ open: true, initialSearch: "comment=c1", suspended: false, queryClient }),
+    );
+    expect(getSeenCommentIds().has("c1")).toBe(true);
+  });
+
   it("marks comments seen when the panel is opened", () => {
     useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
     renderViewer({ open: true, path: "file1.py" });
@@ -1138,6 +1160,17 @@ describe("FileViewer URL sync — diff param", () => {
       expect(useFileDiff).toHaveBeenLastCalledWith("conv_1", path, { requested: false });
     },
   );
+
+  it("syncs a suspended viewer's diff URL when it becomes visible", async () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    writeFileViewPreferences({ ...readFileViewPreferences(), diffActive: true });
+    const queryClient = new QueryClient();
+    const view = renderViewer({ open: true, suspended: true, queryClient });
+    expect(await screen.findByTestId("diff-viewer")).toBeInTheDocument();
+    expect(screen.getByTestId("url-params")).not.toHaveTextContent("diff=1");
+    view.rerender(viewerTree({ open: true, suspended: false, queryClient }));
+    expect(screen.getByTestId("url-params")).toHaveTextContent("diff=1");
+  });
 
   it("writes ?diff=1 to the URL when the diff toggle button is clicked", async () => {
     // Start with no URL params and diff inactive.

@@ -904,6 +904,23 @@ describe("browser soft tabs", () => {
     expect(result.current.agentBrowser).toBe(true);
   });
 
+  it("does not consume browser actions while its rail is suspended", () => {
+    const { result, rerender } = renderHook(({ active }) => useBrowserTabs("session-a", active), {
+      initialProps: { active: false },
+    });
+    const event = {
+      type: "browser_action_request" as const,
+      actionId: "navigate-1",
+      action: "navigate",
+      args: {},
+    };
+    act(() => emitBrowserActionRequest(event, "session-a"));
+    expect(result.current.tabs).toEqual([]);
+    rerender({ active: true });
+    act(() => emitBrowserActionRequest(event, "session-a"));
+    expect(result.current.selected).toBe(AGENT_BROWSER_TAB_ID);
+  });
+
   it("opens each Cmd/Ctrl-clicked page link once as a background tab of the clicked session", async () => {
     let openTab!: (request: { conversationId: string; url: string }) => void;
     const stopOpenTabs = vi.fn();

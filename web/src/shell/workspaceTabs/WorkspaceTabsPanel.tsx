@@ -1,5 +1,6 @@
 // The workspace sidebar's tab strip and the selected place's content.
 
+import { WarmWorkspaceSuspendedContext } from "../warmWorkspacePanel";
 import { WorkspacePlaceView } from "./placeViews/WorkspacePlaceView";
 import { TerminalTabStatus } from "./TerminalTabStatus";
 import { type TerminalTabConnection, terminalTabSpins } from "./terminalTabConnection";
@@ -49,6 +50,7 @@ import {
   type ReactNode,
   type RefObject,
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -338,6 +340,7 @@ function WorkspaceTabsPanelImpl({
   historyCommands = NO_HISTORY_COMMANDS,
   onHistoryGo,
 }: WorkspaceTabsPanelProps) {
+  const suspended = useContext(WarmWorkspaceSuspendedContext);
   const { session, tabs, selectedTabId } = useWorkspaceTabs(conversationId);
   // The header keeps its toggle while this sidebar is too narrow to show its own Collapse.
   const reportControlsWidth = useCallback(
@@ -397,8 +400,9 @@ function WorkspaceTabsPanelImpl({
     .map((tab) => tab.id)
     .join(" ");
   useEffect(() => {
-    if (pinnedInSplitsSignature) store.setPinned(pinnedInSplitsSignature.split(" "), false);
-  }, [store, pinnedInSplitsSignature]);
+    if (!suspended && pinnedInSplitsSignature)
+      store.setPinned(pinnedInSplitsSignature.split(" "), false);
+  }, [suspended, store, pinnedInSplitsSignature]);
   // The strip's entries as a drag sees them, keyed as the strip renders them.
   const reorderEntries: StripReorderEntry<TabId>[] = stripEntries.map((entry) =>
     entry.kind === "group"
@@ -509,17 +513,17 @@ function WorkspaceTabsPanelImpl({
       );
   };
   // A pane's shell moving here, or a sidebar split's survivor, opens through the shell tab opener.
-  useTerminalOpenRequests(contained ? null : conversationId, (request) =>
+  useTerminalOpenRequests(contained || suspended ? null : conversationId, (request) =>
     openTerminalTab(request.key, { focus: request.focus }),
   );
   useEffect(() => {
-    if (pending) return;
+    if (suspended || pending) return;
     store.setTerminalInventory(
       terminalsLoaded && terminalsKnown
         ? { status: "loaded", keys: terminalSignature ? terminalSignature.split("\n") : [] }
         : { status: "unknown" },
     );
-  }, [store, terminalsLoaded, terminalsKnown, terminalSignature, pending]);
+  }, [suspended, store, terminalsLoaded, terminalsKnown, terminalSignature, pending]);
 
   // Side-chat and sub-agent tabs go once their session is known not to exist; a
   // lookup that fails for any other reason keeps them.
@@ -532,7 +536,7 @@ function WorkspaceTabsPanelImpl({
     .sort()
     .join("\n");
   useEffect(() => {
-    if (pending || !sessionIdsSignature) return;
+    if (suspended || pending || !sessionIdsSignature) return;
     let active = true;
     for (const sessionId of sessionIdsSignature.split("\n")) {
       getSessionSlim(sessionId).then(
@@ -547,7 +551,7 @@ function WorkspaceTabsPanelImpl({
     return () => {
       active = false;
     };
-  }, [store, sessionIdsSignature, pending]);
+  }, [suspended, store, sessionIdsSignature, pending]);
 
   const terminalLabel = useCallback(
     (key: string) => {
@@ -702,7 +706,7 @@ function WorkspaceTabsPanelImpl({
   // A grid cell keeps its own layout, as the floating styles leave it.
   const floatingPanes = useFloatingPanesShown() && !inDrawer && !contained;
   // Hotkeys and ⌘K rows act only while this panel is the keyboard target.
-  const commandsActive = !pending && keyboardTarget;
+  const commandsActive = !suspended && !pending && keyboardTarget;
   useNewBrowserHotkey(() => addBrowser(), showBrowserTab && commandsActive);
   const shellLauncher = useShellLauncher(conversationId, {
     liveness,
@@ -725,7 +729,7 @@ function WorkspaceTabsPanelImpl({
   const clearSideChatToOpen = useChatStore((state) => state.clearSideChatToOpen);
   const awaitingDrafts = useRef<string[]>([]);
   useEffect(() => {
-    if (sideChatToOpen === null || sideChatToOpen.parentId !== conversationId) return;
+    if (suspended || sideChatToOpen === null || sideChatToOpen.parentId !== conversationId) return;
     const { childId } = sideChatToOpen;
     const subagentId = subagentSessionIdFromTab(childId);
     if (subagentId !== null) {
@@ -754,7 +758,7 @@ function WorkspaceTabsPanelImpl({
     }
     onReveal?.();
     clearSideChatToOpen();
-  }, [sideChatToOpen, conversationId, store, onReveal, clearSideChatToOpen]);
+  }, [suspended, sideChatToOpen, conversationId, store, onReveal, clearSideChatToOpen]);
 
   // The New tab's "Search text" opens the same finder as ⌘K and its shortcut, where offered.
   const textSearchAvailable = useTextSearchAvailable(conversationId);
@@ -919,10 +923,10 @@ function WorkspaceTabsPanelImpl({
   // A tab closing makes room for a pinned page that didn't fit; an unchanged apply does nothing.
   const tabCount = tabs.length;
   useEffect(() => {
-    if (pending) return;
+    if (suspended || pending) return;
     const pages = new Set(openablePages.split(","));
     store.applyTabSettings(tabSettings, (page) => pages.has(page));
-  }, [store, tabSettings, openablePages, pending, tabCount]);
+  }, [suspended, store, tabSettings, openablePages, pending, tabCount]);
   const facts: WorkspaceCommandFacts = {
     openablePanels,
     browser: showBrowserTab,

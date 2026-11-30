@@ -94,6 +94,7 @@ function Rail({
   onShow = showTab,
   onReveal,
   mobile = false,
+  suspended = false,
 }: {
   conversationId: string;
   readOnly?: boolean;
@@ -101,6 +102,7 @@ function Rail({
   onShow?: () => boolean | void;
   onReveal?: () => void;
   mobile?: boolean;
+  suspended?: boolean;
 }) {
   const [showing, setShowing] = useState(false);
   const [maximized, setMaximized] = useState(false);
@@ -108,6 +110,7 @@ function Rail({
   const [toolbar, setToolbar] = useState<HTMLElement | null>(null);
   const state = useGadgetRailTabState(conversationId, {
     readOnly,
+    suspended,
     showing,
     onShow: () => {
       if (onShow() !== false) setShowing(true);
@@ -196,6 +199,18 @@ describe("gadget tabs in a session's side panel", () => {
 
     act(() => queryClient.setQueryData(["gadgets", "session", "conv_1"], [BOARD]));
     await waitFor(() => expect(onReveal).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("region", { name: "content" })).toHaveTextContent("shows Board");
+  });
+
+  it("leaves a gadget request queued while the panel is suspended", async () => {
+    const onReveal = vi.fn();
+    const view = renderWithGadgets(<Rail conversationId="conv_1" onReveal={onReveal} suspended />);
+    await screen.findByRole("tab", { name: "Board" });
+    act(() => requestGadgetRailTab("conv_1", "gadget:1"));
+    expect(onReveal).not.toHaveBeenCalled();
+    expect(useGadgetRailRequest.getState().requested).not.toBeNull();
+    view.rerender(<Rail conversationId="conv_1" onReveal={onReveal} />);
+    await waitFor(() => expect(onReveal).toHaveBeenCalled());
     expect(screen.getByRole("region", { name: "content" })).toHaveTextContent("shows Board");
   });
 

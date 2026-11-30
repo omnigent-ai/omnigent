@@ -367,6 +367,7 @@ export function useGadgetRailTabState(
   conversationId: string,
   {
     readOnly,
+    suspended = false,
     showing,
     onShow,
     onReveal,
@@ -376,6 +377,7 @@ export function useGadgetRailTabState(
     routed = true,
   }: {
     readOnly: boolean;
+    suspended?: boolean;
     /** Whether the panel shows its gadget tab mode now. */
     showing: boolean;
     /** Makes the panel show its gadget tab mode. */
@@ -488,7 +490,8 @@ export function useGadgetRailTabState(
     maximized: false,
   });
   useEffect(() => {
-    if (requested === null || requested.conversationId !== conversationId) return undefined;
+    if (suspended || requested === null || requested.conversationId !== conversationId)
+      return undefined;
     if (!tabs.some((tab) => tab.key === requested.key)) return undefined;
     if (attemptsRef.current.request !== requested)
       attemptsRef.current = { request: requested, count: 0, maximized: false };
@@ -518,24 +521,26 @@ export function useGadgetRailTabState(
     if (requested.maximize && !attemptsRef.current.maximized)
       onMaximizedChangeRef.current?.(true, { keepSidebar: requested.keepSidebar });
     return undefined;
-  }, [requested, conversationId, tabs, showing, chosen, maximized, mobile, choose]);
+  }, [suspended, requested, conversationId, tabs, showing, chosen, maximized, mobile, choose]);
 
   // Gadget code takes its tab out of full screen when it hands the session something to see,
   // such as a quote in the composer.
   const exitFullScreen = useGadgetRailRequest((state) => state.exitFullScreen);
   useEffect(() => {
-    if (exitFullScreen === null || exitFullScreen.conversationId !== conversationId) return;
+    if (suspended || exitFullScreen === null || exitFullScreen.conversationId !== conversationId)
+      return;
     useGadgetRailRequest.setState({ exitFullScreen: null });
     if (fullScreenRef.current) leaveFullScreen();
-  }, [exitFullScreen, conversationId, leaveFullScreen]);
+  }, [suspended, exitFullScreen, conversationId, leaveFullScreen]);
 
   // Saves the tab that took a gone gadget's place, and leaves its full screen.
   useEffect(() => {
+    if (suspended) return;
     if (!loading) lastTabsRef.current = { conversationId, keys: tabs.map((tab) => tab.key) };
     if (!gone) return;
     if (panelFullScreenRef.current) leaveFullScreen();
     choose(selected);
-  }, [tabs, loading, conversationId, gone, selected, choose, leaveFullScreen]);
+  }, [suspended, tabs, loading, conversationId, gone, selected, choose, leaveFullScreen]);
 
   // The URL names the gadget filling the screen: a link, reload or Forward to it opens it so.
   const location = useLocation();
@@ -551,12 +556,13 @@ export function useGadgetRailTabState(
   const urlGadgetUnavailable =
     urlGadget !== null && !loading && !tabKeys.includes(gadgetRailKey(urlGadget));
   useEffect(() => {
-    if (!routed) return;
+    if (suspended || !routed) return;
     noteGadgetFullScreenUnavailable(
       urlGadgetUnavailable && urlGadget !== null ? { conversationId, gadgetId: urlGadget } : null,
     );
-  }, [routed, urlGadgetUnavailable, urlGadget, conversationId]);
+  }, [suspended, routed, urlGadgetUnavailable, urlGadget, conversationId]);
   useEffect(() => {
+    if (suspended) return;
     if (urlGadget === null) {
       handledUrlRef.current = null;
       return;
@@ -579,10 +585,20 @@ export function useGadgetRailTabState(
     handledUrlRef.current = marker;
     if (fullScreenGadgetId === urlGadget) return;
     requestGadgetRailTab(conversationId, key, { maximize: true, keepSidebar });
-  }, [urlGadget, location.key, conversationId, fullScreenGadgetId, keepSidebar, loading, tabKeys]);
+  }, [
+    suspended,
+    urlGadget,
+    location.key,
+    conversationId,
+    fullScreenGadgetId,
+    keepSidebar,
+    loading,
+    tabKeys,
+  ]);
   // Entering or leaving full screen updates the URL in place; the history entry stays the same.
   const shownFullScreenRef = useRef<string | null>(null);
   useEffect(() => {
+    if (suspended) return;
     const previous = shownFullScreenRef.current;
     shownFullScreenRef.current = fullScreenGadgetId;
     if (!routed || previous === fullScreenGadgetId) return;
@@ -596,11 +612,11 @@ export function useGadgetRailTabState(
       replaceSearchParams(params);
     }
     // Only a change of the full screen gadget writes the URL.
-  }, [fullScreenGadgetId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [suspended, fullScreenGadgetId]); // eslint-disable-line react-hooks/exhaustive-deps
   // The sidebar marks the gadget filling the screen.
   useEffect(() => {
-    if (routed) setFullScreenGadget(fullScreenGadgetId);
-  }, [routed, fullScreenGadgetId]);
+    if (!suspended && routed) setFullScreenGadget(fullScreenGadgetId);
+  }, [suspended, routed, fullScreenGadgetId]);
   useEffect(
     () => () => {
       if (routed) setFullScreenGadget(null);

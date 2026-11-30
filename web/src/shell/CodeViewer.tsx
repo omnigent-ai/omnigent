@@ -1087,7 +1087,6 @@ export function CodeViewer({
   if (isMarkdownEditor) {
     return (
       <MarkdownRichTextViewer
-        key={conversationId}
         content={content}
         conversationId={conversationId}
         path={path}
@@ -1161,7 +1160,6 @@ export function CodeViewer({
         }
       >
         <MonacoCodeEditor
-          key={conversationId}
           position={position}
           content={content}
           conversationId={conversationId}

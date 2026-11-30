@@ -1096,6 +1096,31 @@ describe("workspace_sidebar_v2", () => {
     expect(shell).toHaveAttribute("data-sidebar-open", "true");
   });
 
+  it("rejects callbacks captured by a previous session's panel", async () => {
+    setViewport(DESKTOP);
+    renderShell(withFlag(true));
+    await screen.findByTestId("tabs-host");
+    const oldToggle = tabs.host!.onToggleMaximized;
+    fireEvent.click(
+      screen.getByRole("button", { name: "Follow another session's full screen link" }),
+    );
+    await waitFor(() =>
+      expect(tabs.host).toMatchObject({ conversationId: "conv_other", maximized: true }),
+    );
+    act(() => oldToggle());
+    expect(tabs.host).toMatchObject({ conversationId: "conv_other", maximized: true });
+    act(() => tabs.host!.onToggleMaximized());
+    expect(tabs.host).toMatchObject({ maximized: false });
+    fireEvent.click(screen.getByRole("button", { name: "Get the real id" }));
+    await waitFor(() =>
+      expect(tabs.host).toMatchObject({ conversationId: "conv_ws", maximized: false }),
+    );
+    act(() => oldToggle());
+    expect(tabs.host).toMatchObject({ maximized: false });
+    act(() => tabs.host!.onToggleMaximized());
+    expect(tabs.host).toMatchObject({ maximized: true });
+  });
+
   it("shows the browser tab an agent selects in its tab", async () => {
     changeBrowserTabs("conv_ws", ["agent-browser", "t1"], "agent-browser");
     setViewport(DESKTOP);
