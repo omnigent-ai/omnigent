@@ -390,11 +390,14 @@ it("tells the bottom lock about virtualizer measurement corrections", async () =
   virtualizer.scrollDirection = "forward";
   rawScroll.mockClear();
   writes.length = 0;
+  const before = scrollEl.scrollTop;
   await act(async () => {
     virtualizer.resizeItem(Number(row.dataset.index), 100);
   });
   expect(rawScroll).not.toHaveBeenCalled();
-  expect(writes.length).toBeGreaterThan(0);
+  // A 140px row remeasured at 100px shifts everything below it by 40px; the
+  // lock's write must be exactly that correction, not a nudge of any other size.
+  expect(writes).toEqual([before - 40]);
 });
 
 it("repins a transient clamp from a code block replacement only while following", async () => {
@@ -459,6 +462,25 @@ it("repins a transient clamp from a code block replacement only while following"
     scrollEl.scrollTop = bottom - 100;
   });
   expect(scrollEl.scrollTop).toBe(bottom - 100);
+
+  // A replacement that changes the final bottom must not repin: the reader
+  // keeps the clamped position instead of one measured against the old height.
+  act(() => {
+    lock.state.isAtBottom = true;
+    lock.state.escapedFromLock = false;
+    scrollEl.scrollTop = bottom;
+    fireEvent.scroll(scrollEl);
+  });
+  await act(async () => {
+    block.firstChild!.remove();
+    // Simulate the browser clamping during a transient shrink before the replacement mounts.
+    scrollEl.scrollTop = bottom - 3;
+    // Grow the sizer so the replacement's final bottom differs from the saved one.
+    const wrapper = scrollEl.firstElementChild as HTMLElement;
+    wrapper.style.paddingBottom = `${parseFloat(wrapper.style.paddingBottom) + 120}px`;
+    block.append(document.createElement("div"));
+  });
+  expect(scrollEl.scrollTop).toBe(bottom - 3);
 });
 
 it("mounts a loaded deep-link target on the first switch commit", async () => {
