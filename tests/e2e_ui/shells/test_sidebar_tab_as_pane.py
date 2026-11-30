@@ -79,6 +79,9 @@ def test_a_sidebar_shell_opens_as_a_pane_from_its_tab_menu(
     _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
     sidebar, tab = _open_sidebar_shell(page)
     panes_before = panes.get_by_test_id("terminal-view").count()
+    # The shell the sidebar runs, by the runner's id for it.
+    shell_id = sidebar.get_by_test_id("terminal-view").last.get_attribute("data-terminal-id")
+    assert shell_id, "the sidebar's shell has no terminal id"
 
     tab.click(button="right")
     page.get_by_role("menuitem", name="Open as Pane").click()
@@ -86,7 +89,10 @@ def test_a_sidebar_shell_opens_as_a_pane_from_its_tab_menu(
     shell_pane = panes.locator(f"[data-terminal-pane]:not({_AGENT_PANE})")
     expect(shell_pane).to_have_count(1, timeout=30_000)
     expect(panes.get_by_test_id("terminal-view")).to_have_count(panes_before + 1, timeout=30_000)
-    _connected(shell_pane.get_by_test_id("terminal-view"))
+    pane_view = shell_pane.get_by_test_id("terminal-view")
+    _connected(pane_view)
+    # The pane runs that same shell, not a new one.
+    expect(pane_view).to_have_attribute("data-terminal-id", shell_id)
     expect(sidebar.get_by_role("tab", name=re.compile(r"^zsh"))).to_have_count(0)
 
 
