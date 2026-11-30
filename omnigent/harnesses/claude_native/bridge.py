@@ -6782,7 +6782,7 @@ def _claude_pane_state(socket_path: str, tmux_target: str) -> _ClaudePaneState:
     :param tmux_target: tmux pane target string, e.g. ``"main"``.
     :returns: A :class:`_ClaudePaneState` whose ``alive`` is ``True`` when
         tmux affirms the process is running, ``False`` when tmux affirms it
-        exited or rejects the query, and ``None`` when the probe went
+        exited or the target is gone, and ``None`` when the probe went
         unanswered or answered without a usable flag — a busy tmux server
         must not prematurely end the slow-boot wait. ``exited`` is set only
         for an affirmed ``#{pane_dead}``, with ``exit_status`` carrying the
@@ -6811,9 +6811,11 @@ def _claude_pane_state(socket_path: str, tmux_target: str) -> _ClaudePaneState:
     except (subprocess.SubprocessError, OSError):
         return _ClaudePaneState(None)
     if proc.returncode != 0:
-        # The target or the server is gone. That ends the wait, but tmux has
-        # told us nothing about how the process finished.
-        return _ClaudePaneState(False)
+        from omnigent.inner.terminal import _tmux_reports_target_gone
+
+        # Resource pressure can reject a query while the pane is still alive.
+        detail = proc.stderr.strip() or proc.stdout.strip()
+        return _ClaudePaneState(False if _tmux_reports_target_gone(detail) else None)
     fields = proc.stdout.split()
     if fields == ["missing"]:
         return _ClaudePaneState(False)
