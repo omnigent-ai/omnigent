@@ -707,6 +707,68 @@ def test_github_info_enumerates_accounts_only_when_repo_unreachable(
     assert "remotes" not in info and "default_remote" not in info
 
 
+def _two_accounts_unreachable_repo(monkeypatch: pytest.MonkeyPatch, *, saved: str | None) -> None:
+    """gh signed in as alice (active) and bob, a saved login, and a repo that can't be reached."""
+    hosts = {
+        "hosts": {
+            "github.com": [
+                {"login": "alice", "active": True, "state": "success"},
+                {"login": "bob", "active": False, "state": "success"},
+            ]
+        }
+    }
+    monkeypatch.setattr(github_resource, "_workspace_key", lambda _root: "/ws/x")
+    monkeypatch.setattr(github_resource._config, "github_account_preference", lambda _key: saved)
+
+    def fake_gh(
+        argv: Sequence[str], *, cwd: str, token: str | None = None
+    ) -> tuple[int, str, str]:
+        if list(argv[:4]) == ["auth", "status", "--json", "hosts"]:
+            return (0, json.dumps(hosts), "")
+        return (1, "", "no access")
+
+    monkeypatch.setattr(github_resource, "_gh", fake_gh)
+    monkeypatch.setattr(github_resource.shutil, "which", lambda _name: "/usr/bin/gh")
+
+
+def test_github_info_in_a_sandbox_names_only_the_account_its_writes_use(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sandbox writes as gh's active account whatever is saved, so the info names only it."""
+    _two_accounts_unreachable_repo(monkeypatch, saved="bob")
+    monkeypatch.setattr(github_resource, "_in_sandbox", lambda: True)
+
+    info = github_info(str(repo))
+
+    assert [a["login"] for a in info["accounts"]] == ["alice"]
+    assert info["selected_account"] == "alice"
+
+
+def test_github_info_outside_a_sandbox_names_the_saved_account(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _two_accounts_unreachable_repo(monkeypatch, saved="bob")
+    monkeypatch.setattr(github_resource, "_in_sandbox", lambda: False)
+
+    info = github_info(str(repo))
+
+    assert {a["login"] for a in info["accounts"]} == {"alice", "bob"}
+    assert info["selected_account"] == "bob"
+
+
+def test_reference_info_in_a_sandbox_names_only_the_account_its_writes_use(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _two_accounts_unreachable_repo(monkeypatch, saved="bob")
+    monkeypatch.setattr(github_resource, "_in_sandbox", lambda: True)
+    reference = PullRequestRef.from_url("https://github.com/example/app/pull/7")
+
+    info = github_resource._reference_info(str(repo), reference)
+
+    assert [a["login"] for a in info["accounts"]] == ["alice"]
+    assert info["selected_account"] == "alice"
+
+
 def test_github_info_skips_account_enumeration_on_happy_path(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

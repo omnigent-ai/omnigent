@@ -40,6 +40,7 @@ from omnigent.git_providers import (
     providers,
     resolve_remote,
 )
+from omnigent.host.identity_env import in_managed_sandbox
 from omnigent.runner import github_review_fields as review_fields
 from omnigent.runner import pr_reports
 from omnigent.runner.git_providers import (
@@ -59,6 +60,7 @@ from omnigent.runner.git_providers import (
     unsupported_remote_info,
     with_offered_capabilities,
 )
+from omnigent.runner.pull_request_errors import SandboxAccountError
 from omnigent.runner.session_prs import PullRequestRef, SessionPrRegistry, SessionPullRequest
 from omnigent.runtime.filesystem_registry import _git_timeout_seconds
 
@@ -917,7 +919,11 @@ def set_pr_preference(
     :param remote: Base remote to set, or ``None`` to leave the base unchanged.
     :param account_rights: Whether to include what the host's account may do with each comment.
     :returns: The refreshed :func:`pr_info` payload.
+    :raises SandboxAccountError: For an account choice on a sandbox host, before anything is read
+        or saved: its writes run as its own identity, whatever login is saved.
     """
+    if account is not None and in_managed_sandbox():
+        raise SandboxAccountError()
     reference = _selected_pr(session_id, pr_url) if pr_url and session_id else None
     resolution = _resolve(root, reference)
     facet = _facet(resolution.provider)
