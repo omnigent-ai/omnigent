@@ -137,6 +137,15 @@ describe("stackMemberStatuses", () => {
     expect([statuses.loaded, statuses.total, statuses.complete]).toEqual([3, 4, false]);
   });
 
+  it("reads an entry in another repository with no link as external, not unpushed", () => {
+    const outside = stack([node(null, { external: true }), node(100)], 1);
+    const statuses = stackMemberStatuses(outside, {
+      kind: "loaded",
+      answer: answer({ members: [member(100)] }),
+    });
+    expect(statuses.nodes.map((status) => status.kind)).toEqual(["external", "member"]);
+  });
+
   it("never counts an unread PR as known", () => {
     const statuses = stackMemberStatuses(parse, {
       kind: "loaded",

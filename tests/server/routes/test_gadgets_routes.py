@@ -200,6 +200,8 @@ async def test_requests_need_an_identity_and_a_json_body(
     assert info["gadgets"] is True and info["gadget_sharing"] is True
     assert info["gadget_copy"] is True
     assert info["gadget_templates"] is True
+    assert info["gadget_shared_listing"] is True
+    assert info["gadget_shared_list"] is True
 
 
 def _own_session(stores: SimpleNamespace, owner: str = ALICE) -> str:
@@ -1027,6 +1029,9 @@ async def test_template_routes_are_off_where_gadgets_cant_be_shared(
     async for client in _client(_app(unshared, tmp_path)):
         info = (await client.get("/v1/info")).json()
         assert info["gadget_sharing"] is False and info["gadget_templates"] is False
+        # Nothing lists shares there, so Shared with you is what the viewer has opened.
+        assert info["gadget_shared_listing"] is False
+        assert info["gadget_shared_list"] is False
         gadget = await _published(client)
         listed = await client.get("/v1/gadgets/templates", headers=_as(ALICE))
         made = await client.post(

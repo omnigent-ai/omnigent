@@ -8,10 +8,15 @@ keys, keeps its width across a reload, and returns to its default on a double-cl
 toggle all run the same toggle; on a narrow page they open the tree's popover. Seeded via
 the filesystem PUT endpoint (no agent run); the width rules are in the unit tests
 (``useRememberedPaneWidth``).
+
+On a real host's repository, the trees follow the rail: a 1280px window's default rail is too
+narrow to dock the Files tree, a wider rail docks it, both trees widen with the rail at the
+same share, and hiding the tree leaves the toolbar in place.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 
 import pytest
@@ -106,6 +111,10 @@ def _box_width(locator: Locator) -> float:
     return box["width"]
 
 
+def _share(tree: Locator, page_locator: Locator) -> float:
+    return _box_width(tree) / _box_width(page_locator)
+
+
 def test_the_tree_keeps_its_share_in_full_screen(
     page: Page, readme_session: tuple[str, str]
 ) -> None:
@@ -151,7 +160,8 @@ def test_the_diffs_tree_keeps_its_share_in_full_screen(
     page: Page,
     git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
 ) -> None:
-    """A Diffs tree widened from its left edge keeps that share in full screen, past 360px."""
+    """One drag of the rail's edge widens the Diffs tree with the review, at the same share; a
+    tree widened from its left edge keeps that share in full screen, past 360px."""
     base_url, session_id = git_session
     sidebar = open_workspace(page, base_url, session_id)
     page.set_viewport_size({"width": 1920, "height": 1000})
@@ -161,6 +171,15 @@ def test_the_diffs_tree_keeps_its_share_in_full_screen(
     )
     review = sidebar.locator('[data-testid="diff-review"]:visible').first
     tree = sidebar.locator("[data-diff-review-tree-column]:visible").first
+    set_rail_width(page, sidebar, 780)
+    expect(tree).to_be_visible(timeout=10_000)
+    narrow_tree, narrow_share = _box_width(tree), _share(tree, review)
+    set_rail_width(page, sidebar, 1000)
+    poll_until(lambda: _box_width(tree) > narrow_tree + 50, timeout_s=10, interval_s=0.1)
+    poll_until(
+        lambda: abs(_share(tree, review) - narrow_share) < 0.01, timeout_s=10, interval_s=0.1
+    )
+
     set_rail_width(page, sidebar, 820)
     edge = sidebar.get_by_role("separator", name="Resize changed files")
     expect(edge).to_have_count(1, timeout=10_000)
@@ -222,3 +241,89 @@ def test_a_narrow_page_opens_the_tree_popover_from_the_chord(
     expect(popover).to_have_count(0)
     run_palette(page, "Show Files Tree")
     expect(popover).to_be_visible()
+
+
+# --- The trees as the rail's width changes, on a real host's repository ---------------------
+
+
+def _open_base_file(page: Page, sidebar: Locator) -> Locator:
+    """Opens the repository's ``base.txt`` from the Files tab's tree and returns its page."""
+    _open_app(page, sidebar, "Files")
+    sidebar.get_by_role("treeitem", name="base.txt", exact=True).click(timeout=30_000)
+    place = sidebar.locator('[data-testid="workspace-files-place"]:visible')
+    expect(place.get_by_text("Add the base")).to_be_visible(timeout=30_000)
+    return place
+
+
+def test_the_default_layout_docks_no_files_tree_until_the_rail_is_widened(
+    page: Page,
+    git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
+) -> None:
+    """In a 1280px window the default rail is too narrow to dock the tree beside a file, so it
+    opens as a popover; a wider rail docks it."""
+    base_url, session_id = git_session
+    sidebar = open_workspace(page, base_url, session_id, viewport={"width": 1280, "height": 860})
+    place = _open_base_file(page, sidebar)
+    handle = page.get_by_role("separator", name=_HANDLE)
+    expect(handle).to_have_count(0)
+    # The toolbar's toggle opens the tree as a popover beside the file.
+    place.get_by_role("button", name="Show Files Tree").click()
+    popover = page.get_by_role("dialog", name="Workspace files")
+    expect(popover).to_be_visible(timeout=10_000)
+    page.keyboard.press("Escape")
+    expect(popover).to_have_count(0)
+
+    page.set_viewport_size({"width": 1920, "height": 1000})
+    set_rail_width(page, sidebar, 820)
+    expect(handle).to_have_count(1, timeout=10_000)
+    expect(place.get_by_test_id("files-page-tree-header")).to_be_visible()
+
+
+def test_the_files_tree_widens_with_the_rail_and_keeps_its_share(
+    page: Page,
+    git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
+) -> None:
+    """One drag of the rail's edge widens the docked Files tree with the page it's in."""
+    base_url, session_id = git_session
+    sidebar = open_workspace(page, base_url, session_id, viewport={"width": 1920, "height": 1000})
+    place = _open_base_file(page, sidebar)
+    set_rail_width(page, sidebar, 780)
+    handle = page.get_by_role("separator", name=_HANDLE)
+    expect(handle).to_have_count(1, timeout=10_000)
+    tree = handle.locator("xpath=..")
+    narrow_tree, narrow_share = _box_width(tree), _share(tree, place)
+
+    set_rail_width(page, sidebar, 1000)
+    poll_until(lambda: _box_width(tree) > narrow_tree + 50, timeout_s=10, interval_s=0.1)
+    poll_until(
+        lambda: abs(_share(tree, place) - narrow_share) < 0.01, timeout_s=10, interval_s=0.1
+    )
+
+
+def test_hiding_and_showing_the_tree_leaves_the_toolbar_in_place(
+    page: Page,
+    git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
+) -> None:
+    """The toolbar's tree toggle and the file's actions stay where they were as the docked
+    tree hides and shows."""
+    base_url, session_id = git_session
+    sidebar = open_workspace(page, base_url, session_id, viewport={"width": 1920, "height": 1000})
+    place = _open_base_file(page, sidebar)
+    set_rail_width(page, sidebar, 820)
+    header = place.get_by_test_id("files-page-tree-header")
+    expect(header).to_be_visible(timeout=10_000)
+    actions = place.get_by_role("button", name="File actions")
+
+    def edges() -> tuple[int, int]:
+        toggle = place.get_by_role("button", name=re.compile(r"^(Hide|Show) Files Tree$"))
+        toggle_box, actions_box = toggle.bounding_box(), actions.bounding_box()
+        assert toggle_box is not None and actions_box is not None
+        return (round(toggle_box["x"]), round(actions_box["x"] + actions_box["width"]))
+
+    before = edges()
+    place.get_by_role("button", name="Hide Files Tree").click()
+    expect(header).to_have_count(0)
+    assert edges() == before
+    place.get_by_role("button", name="Show Files Tree").click()
+    expect(header).to_be_visible()
+    assert edges() == before

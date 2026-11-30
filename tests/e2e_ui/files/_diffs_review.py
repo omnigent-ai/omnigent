@@ -99,3 +99,34 @@ def choose_in_tree(page: Page, sidebar: Locator, path: str) -> None:
     if popover.count():
         page.keyboard.press("Escape")
         expect(popover).to_be_hidden()
+
+
+# A 50 ms setTimeout heartbeat in the page, which only runs when the main thread is free: its
+# longest gap is the longest the page was blocked while it ran.
+_START_HEARTBEAT = """() => {
+  window.__heartbeat = { last: performance.now(), longest: 0, running: true };
+  const beat = () => {
+    const heartbeat = window.__heartbeat;
+    if (!heartbeat.running) return;
+    const now = performance.now();
+    heartbeat.longest = Math.max(heartbeat.longest, now - heartbeat.last);
+    heartbeat.last = now;
+    setTimeout(beat, 50);
+  };
+  setTimeout(beat, 50);
+}"""
+_STOP_HEARTBEAT = """() => {
+  const heartbeat = window.__heartbeat;
+  heartbeat.running = false;
+  return Math.max(heartbeat.longest, performance.now() - heartbeat.last);
+}"""
+
+
+def start_heartbeat(page: Page) -> None:
+    """Start timing how long the page's main thread stays blocked, before an expensive action."""
+    page.evaluate(_START_HEARTBEAT)
+
+
+def longest_block_ms(page: Page) -> float:
+    """Stop the heartbeat and return the longest the main thread was blocked since its start."""
+    return page.evaluate(_STOP_HEARTBEAT)

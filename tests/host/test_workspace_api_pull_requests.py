@@ -9,6 +9,7 @@ the PR reads that get past the host's scope check. The callers' gates are in
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -1469,6 +1470,31 @@ async def test_a_malformed_review_change_is_refused_before_the_vouch_as_invalid_
         )
 
     assert refused.value.code == Code.INVALID_ARGUMENT
+    assert _failure_reasons(refused.value) == ["invalid_input"]
+    assert store.reads == 0
+    assert host_calls == []
+
+
+@pytest.mark.parametrize("method", host_tests._BODY_METHODS)
+async def test_a_body_over_githubs_limit_is_refused_before_the_vouch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    host_calls: list[HostWorkspaceCallFrame],
+    method: str,
+) -> None:
+    store = _Store(_linked(_PR))
+    client = _client(tmp_path, monkeypatch, store)
+    valid, _function, _kwargs = host_tests._GITHUB_CHANGE_CALLS[method]
+    request = type(valid)()
+    request.CopyFrom(valid)
+    request.body = "x" * 65_537
+    call = getattr(client, re.sub(r"(?<!^)(?=[A-Z])", "_", method).lower())
+
+    with pytest.raises(ConnectError) as refused:
+        await call(request)
+
+    assert refused.value.code == Code.INVALID_ARGUMENT
+    assert refused.value.message == "A comment can be at most 65536 characters"
     assert _failure_reasons(refused.value) == ["invalid_input"]
     assert store.reads == 0
     assert host_calls == []

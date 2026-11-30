@@ -341,6 +341,19 @@ describe("usePullRequestStackRead arriving at another member", () => {
   beforeEach(() => vi.restoreAllMocks());
 
   it("shows GitHub's stack at once from the member read before, then its own read", () => {
+    // Another source's stack leaves no record for the other members to open with.
+    vi.mocked(usePullRequestNativeStack).mockReturnValue({
+      kind: "settled",
+      read: { viewer: "octo", answer: answerFor([100, 101, 102], 100), sourceId: "example" },
+      members: { viewer: "octo", members: [100, 101, 102].map(memberOf), missing: [], unread: [] },
+      readAt: Date.now(),
+      failed: false,
+    });
+    const external = renderStack(() => usePullRequestStackRead(memberPr(100), SELECT));
+    expect(external.result.current.stack?.parse.format).toBe("example");
+    external.unmount();
+    expect(arrivesWithStack(102)).toBeNull();
+
     openNative([100, 101, 102], 100);
     vi.mocked(usePullRequestNativeStack).mockReturnValue({ kind: "loading" });
     const { result, rerender } = renderStack(() =>
@@ -463,6 +476,21 @@ describe("usePullRequestStackRead arriving at another member", () => {
     expect(
       renderStack(() => usePullRequestStackRead(memberPr(101), SELECT)).result.current.arrival,
     ).toBeNull();
+  });
+
+  it("forgets a member whose newer read put it in another source's stack", () => {
+    const start = Date.now();
+    openNative([100, 101], 100, {}, start);
+    vi.mocked(usePullRequestNativeStack).mockReturnValue({
+      kind: "settled",
+      read: { viewer: "octo", answer: answerFor([101, 102], 101), sourceId: "example" },
+      members: { viewer: "octo", members: [101, 102].map(memberOf), missing: [], unread: [] },
+      readAt: start + 1_000,
+      failed: false,
+    });
+    renderStack(() => usePullRequestStackRead(memberPr(101), SELECT));
+    // GitHub's older record of 101 no longer counts, though the other source's stack leaves none.
+    expect(arrivesWithStack(101)).toBeNull();
   });
 
   describe("a description's stack", () => {

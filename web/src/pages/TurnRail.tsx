@@ -4,7 +4,7 @@
 // independently of the transcript, fades at its top edge to signal there's
 // more above, and pages in older history when scrolled near that top.
 
-import { type CSSProperties, useCallback, useEffect, useRef, useState } from "react";
+import { type CSSProperties, memo, useCallback, useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
 import { scrollToUserMessage } from "@/hooks/useUserMessageNav";
 import { useChatStore } from "@/store/chatStore";
@@ -29,7 +29,7 @@ const FETCH_TOP_PX = 40;
 // lockstep.
 const FADE = 32;
 
-export function TurnRail({
+export const TurnRail = memo(function TurnRail({
   turns,
   hasMoreHistory,
   loadingMoreHistory,
@@ -353,4 +353,4 @@ export function TurnRail({
       </div>
     </div>
   );
-}
+});

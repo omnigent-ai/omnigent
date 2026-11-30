@@ -1611,6 +1611,8 @@ export function DiffReview<A = undefined>({
       if (isForeignScroll(ownScrollWrite, view, details)) {
         yieldWidthRestore.current?.();
         yieldWidthRestore.current = null;
+        // The place it left is the reader's now: a width change that follows has none to restore.
+        widthAnchor.current.reset();
       }
       // Reading rows on every scroll event is wasted work; once per frame is enough.
       if (anchorFrame.current !== undefined) return;

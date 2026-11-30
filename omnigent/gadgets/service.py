@@ -96,6 +96,10 @@ _REVISION = re.compile(r"^[0-9a-f]{32}$")
 # The viewer's pins and session links, in their own files.
 SHELF_ROOT = "shelf"
 MAX_PINNED_GADGETS = 50
+# Other people's gadgets the viewer opened, newest first: "Shared with you" where the store
+# can't list shares. Reopening one within the interval doesn't rewrite the list.
+MAX_OPENED_GADGETS = 50
+OPENED_REFRESH_S = 3600
 # The most records "Make a copy" copies in one request, over all collections, and the most
 # listing pages it reads to find them: a collection's order keeps deleted records' entries,
 # so a page can hold none, and the pages bound the work however many were deleted.
@@ -691,9 +695,16 @@ class GadgetService:
 
     def shared(self, limit: Any = MAX_SHARED_GADGETS, cursor: Any = None) -> dict:
         """One page of other people's gadgets that reach the viewer through their own grant
-        or a group's: ``{"items", "next_cursor"}``."""
+        or a group's: ``{"items", "next_cursor"}``.
+
+        Where the access rules can't list shares (:attr:`GadgetAccess.lists_shared`), these
+        are the gadgets the viewer has opened, newest first, with ``opened_at``;
+        ones they can no longer read drop out, and the list forgets them.
+        """
         if cursor is not None and not isinstance(cursor, str):
             raise InvalidInput("Invalid cursor")
+        if not self.access.lists_shared:
+            return self._opened_shared(limit, cursor)
         page = self.access.shared_with(
             self.viewer.user_id, limit=_page_limit(limit, MAX_SHARED_GADGETS), cursor=cursor
         )
@@ -719,6 +730,82 @@ class GadgetService:
                 }
             )
         return {"items": items, "next_cursor": page.next_cursor}
+
+    def _opened(self) -> tuple[Any, list[dict]]:
+        current = self._shelf.get("opened", "all")
+        items = current.value.get("items") if current is not None else None
+        opened = (
+            [
+                item
+                for item in items
+                if isinstance(item, dict)
+                and isinstance(item.get("gadget_id"), str)
+                and isinstance(item.get("opened_at"), int)
+            ]
+            if isinstance(items, list)
+            else []
+        )
+        return current, opened
+
+    def _record_opened(self, gadget: Gadget) -> None:
+        """Note that the viewer opened someone else's gadget, newest first, capped. Best
+        effort: opening a gadget never fails because its shelf couldn't be written."""
+        if owned_by(gadget, self.viewer.user_id, self.viewer.registration):
+            return
+        try:
+            current, opened = self._opened()
+            now = int(time.time())
+            if opened and opened[0]["gadget_id"] == gadget.id:
+                if now - opened[0]["opened_at"] < OPENED_REFRESH_S:
+                    return
+            entries = [{"gadget_id": gadget.id, "opened_at": now}] + [
+                item for item in opened if item["gadget_id"] != gadget.id
+            ]
+            self._save_shelf("opened", "all", current, {"items": entries[:MAX_OPENED_GADGETS]})
+        except (StoreError, OSError):
+            _log.warning("could not record an opened gadget on the shelf", exc_info=True)
+
+    def _opened_shared(self, limit: Any, cursor: Any) -> dict:
+        current, opened = self._opened()
+        found = self.store.get_many([item["gadget_id"] for item in opened])
+        others = [
+            gadget
+            for gadget in found.values()
+            if not owned_by(gadget, self.viewer.user_id, self.viewer.registration)
+        ]
+        permissions = self.access.permissions_many(self.viewer.user_id, others)
+        readable = [
+            item
+            for item in opened
+            if item["gadget_id"] in found and permissions.get(item["gadget_id"], NO_ACCESS).read
+        ]
+        if len(readable) != len(opened):
+            # Revoked, deleted or now the viewer's own: forget them.
+            try:
+                self._save_shelf("opened", "all", current, {"items": readable})
+            except (StoreError, OSError):
+                _log.warning("could not prune the opened gadgets", exc_info=True)
+        start = _position_cursor(cursor)
+        page = readable[start : start + _page_limit(limit, MAX_SHARED_GADGETS)]
+        owners = sorted({found[item["gadget_id"]].owner_id for item in page})
+        names = self._display_names(owners) if self._display_names and owners else {}
+        following = start + len(page)
+        return {
+            "items": [
+                {
+                    **self._app(found[item["gadget_id"]], permissions[item["gadget_id"]]),
+                    # The values clients already know: it reached the viewer through a share
+                    # of theirs; opened_at says it is from the opened list.
+                    "shared_via": "user",
+                    "owner_email": names.get(
+                        found[item["gadget_id"]].owner_id, found[item["gadget_id"]].owner_id
+                    ),
+                    "opened_at": item["opened_at"],
+                }
+                for item in page
+            ],
+            "next_cursor": _encode_position(following) if following < len(readable) else None,
+        }
 
     def rename(self, app_id: str, body: dict) -> dict:
         """Renames the gadget for everyone; needs the same access as publishing it."""
@@ -1437,6 +1524,8 @@ class GadgetService:
 
     def content(self, app_id: str) -> dict:
         gadget, permissions, revision, publication = self._active(app_id)
+        # Where shares can't be listed, having opened one is how it reaches "Shared with you".
+        self._record_opened(gadget)
         granted = (
             set(revision["capabilities"])
             & _SUPPORTED_CAPABILITIES
