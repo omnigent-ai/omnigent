@@ -3983,7 +3983,8 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
     A fork rebuilds missing local history and resumes it in the chosen directory.
 
     A side chat's copied history is marked as reference only, once and right
-    after it, on its first launch and when a relaunch rebuilds its own turns.
+    after it, on its first launch, when a relaunch reuses the local transcript,
+    and when a relaunch rebuilds its own turns.
     """
     from unittest.mock import AsyncMock
 
@@ -4046,6 +4047,8 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
         }
     ]
 
+    history_unavailable = False
+
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "PATCH":
             external_id = json.loads(request.content).get("external_session_id")
@@ -4054,6 +4057,8 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
             return httpx.Response(200, json={})
         assert request.url.path == f"/v1/sessions/{session_id}/items"
         history_requests.append(request.url.path)
+        if history_unavailable:
+            return httpx.Response(500, json={"error": {"code": "internal_error"}})
         return httpx.Response(200, json={"data": history_items, "has_more": False})
 
     labels = {
@@ -4130,6 +4135,19 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
     else:
         assert transcript_texts() == copied + boundary
         assert not notice.exists()
+
+    # Without server history, the relaunch resumes the local transcript as it is.
+    local_texts = transcript_texts()
+    history_unavailable = True
+    spec = await launch(resume_id)
+    history_unavailable = False
+    assert spec.args[spec.args.index("--resume") + 1] == resume_id
+    assert transcript_texts() == local_texts
+    assert (notice.read_text(encoding="utf-8") if notice.exists() else None) == (
+        SIDE_REFERENCE_ONLY_INSTRUCTIONS
+        if side_chat and source_transcript == "available"
+        else None
+    )
 
     history_items.append(
         {

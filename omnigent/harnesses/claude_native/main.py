@@ -6146,6 +6146,22 @@ def _with_side_chat_reference_boundary(
     return [*items[:copied_count], boundary, *items[copied_count:]]
 
 
+def _claude_transcript_contains(transcript: Path, text: str) -> bool:
+    """
+    Return whether a local Claude transcript already includes *text*.
+
+    :param transcript: The JSONL transcript, e.g. ``.../<claude-sid>.jsonl``.
+    :param text: Text JSON leaves unescaped, e.g. the reference-only instruction.
+    :returns: ``True`` when a line contains *text*; ``False`` when none does or
+        the file cannot be read.
+    """
+    try:
+        with transcript.open(encoding="utf-8", errors="replace") as handle:
+            return any(text in line for line in handle)
+    except OSError:
+        return False
+
+
 def _claude_transcript_records_from_session_items(
     items: list[_JsonObject],
     *,

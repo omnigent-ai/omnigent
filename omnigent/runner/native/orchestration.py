@@ -9878,6 +9878,7 @@ async def _auto_create_claude_terminal(
     if server_client is not None and session_external_id is not None:
         from omnigent.harnesses.claude_native.main import (
             _claude_resume_session_id,
+            _claude_transcript_contains,
             _ensure_local_claude_resume_transcript,
         )
 
@@ -9899,6 +9900,11 @@ async def _auto_create_claude_terminal(
             if _transcript is not None:
                 resume_external_session_id = resume_session_id
                 resume_prefix_bytes = _measured_prefix_bytes(_transcript)
+                # A local transcript reused while history is unavailable may lack the boundary.
+                if reference_boundary and not _claude_transcript_contains(
+                    _transcript, reference_boundary
+                ):
+                    session_start_notice = reference_boundary
         except Exception:  # best-effort; launch fresh on failure
             _logger.warning(
                 "Could not synthesize Claude resume transcript for %s; launching without --resume",
