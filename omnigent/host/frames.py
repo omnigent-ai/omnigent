@@ -23,6 +23,7 @@ import base64
 import importlib.util
 import json
 import math
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -346,7 +347,8 @@ class HostHelloFrame:
         ``workspace_socket``; never logged.
     :param cli_command: Command that invokes the Omnigent CLI on this host, e.g.
         ``"omni"`` or a wrapper such as ``"acme omni"``, so UI hints name a
-        command the user can run there. ``None`` from older hosts.
+        command the user can run there. ``None`` from older hosts, or when the
+        value is not plain words (it is decoded as ``None``).
     """
 
     version: str
@@ -3007,7 +3009,7 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
         connection_id=_optional_nullable_str(msg, "connection_id"),
         workspace_socket=_optional_nullable_str(msg, "workspace_socket"),
         workspace_token_key=_optional_nullable_str(msg, "workspace_token_key"),
-        cli_command=_optional_nullable_str(msg, "cli_command"),
+        cli_command=_optional_cli_command(msg),
     )
 
 
@@ -4036,6 +4038,31 @@ def _optional_nullable_str(msg: _JsonObject, key: str) -> str | None:
     if not isinstance(val, str):
         raise ValueError(f"frame field must be a string or null: {key!r}")
     return val
+
+
+# Words of path/flag-safe characters separated by single spaces, e.g. "acme omni".
+_CLI_COMMAND_PATTERN = re.compile(r"[A-Za-z0-9._/+:=@~-]+( [A-Za-z0-9._/+:=@~-]+)*")
+_CLI_COMMAND_MAX_CHARS = 128
+
+
+def _optional_cli_command(msg: _JsonObject) -> str | None:
+    """Return the host's advertised CLI command, or ``None`` if unusable.
+
+    The value is shown as a copy-and-paste terminal command, so anything other
+    than plain words (shell metacharacters, control characters, over-long
+    text) is dropped rather than failing the whole hello.
+
+    :param msg: Decoded hello frame object.
+    :returns: The command, e.g. ``"acme omni"``, or ``None`` when absent or
+        not a plain command.
+    :raises ValueError: If the field is present and not a string or null.
+    """
+    command = _optional_nullable_str(msg, "cli_command")
+    if command is None:
+        return None
+    if len(command) > _CLI_COMMAND_MAX_CHARS or not _CLI_COMMAND_PATTERN.fullmatch(command):
+        return None
+    return command
 
 
 def _optional_positive_float(msg: _JsonObject, key: str) -> float | None:

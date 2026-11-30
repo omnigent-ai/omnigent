@@ -92,6 +92,13 @@ export async function fetchHosts(
   return body.hosts.filter((h) => !h.sandbox_provider || h.host_id === sourceHostId);
 }
 
+/** One host from `GET /v1/hosts/{id}`, served by the replica holding its tunnel. */
+export async function fetchHostDetail(hostId: string): Promise<Host> {
+  const res = await authenticatedFetch(`/v1/hosts/${encodeURIComponent(hostId)}`);
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  return (await res.json()) as Host;
+}
+
 interface UseHostsOptions {
   enabled?: boolean;
   includeSandbox?: boolean;

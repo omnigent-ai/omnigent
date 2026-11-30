@@ -184,6 +184,64 @@ describe("HarnessFixDialog", () => {
     expect(screen.queryByText("omni setup", { exact: true })).toBeNull();
   });
 
+  it("resolves the wrapper CLI from the host detail when the list entry has none", async () => {
+    let resolveDetail!: (response: Response) => void;
+    vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/v1/harnesses") return json(catalog);
+      if (url === "/v1/hosts/host%2F1") {
+        return new Promise<Response>((resolve) => {
+          resolveDetail = resolve;
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+    const user = userEvent.setup();
+    renderDialog({
+      mode: "install",
+      harness: "cursor-native",
+      harnessLabel: "Cursor",
+      host: { ...baseProps.host, cli_command: null },
+    });
+
+    // Pending: no command is offered, so the fallback never flashes first.
+    expect(await screen.findByRole("status")).toHaveTextContent("Looking up the setup command");
+    expect(screen.queryByRole("button", { name: /^Copy .* setup$/ })).toBeNull();
+    expect(screen.queryByText("omni setup")).toBeNull();
+
+    resolveDetail(json({ ...baseProps.host, cli_command: "acme omni" }));
+
+    expect(
+      await screen.findByText((_, element) =>
+        Boolean(
+          element?.tagName === "P" &&
+          element.textContent ===
+            "Run acme omni setup on Local laptop to finish setting up Cursor.",
+        ),
+      ),
+    ).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Copy acme omni setup" }));
+    expect(copyText).toHaveBeenCalledWith("acme omni setup");
+    expect(screen.queryByText("omni setup", { exact: true })).toBeNull();
+  });
+
+  it("falls back to omni setup when the host detail request fails", async () => {
+    vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/v1/harnesses") return json(catalog);
+      if (url === "/v1/hosts/host%2F1") return json({ detail: "gone" }, { status: 404 });
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+    renderDialog({
+      mode: "install",
+      harness: "cursor-native",
+      harnessLabel: "Cursor",
+      host: { ...baseProps.host, cli_command: null },
+    });
+
+    expect(await screen.findByRole("button", { name: "Copy omni setup" })).toBeVisible();
+  });
+
   it("shows the Isaac setup fallback without calling the credential endpoint", async () => {
     vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
       const url = String(input);

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CheckIcon,
   CircleIcon,
@@ -20,6 +20,7 @@ import {
 } from "@/components/ui/dialog";
 import { showToast } from "@/components/ui/toast";
 import {
+  fetchHostDetail,
   fetchHosts,
   fetchHarnessLogin,
   isSecureVerificationUrl,
@@ -106,7 +107,19 @@ export function HarnessFixDialog(props: HarnessFixDialogProps) {
   const { open, onOpenChange, mode: requestedMode, host, harness, harnessLabel, onFixed } = props;
   const hostId = host.host_id;
   const hostName = host.name;
-  const setupCommand = hostSetupCommand(host);
+  // Only the replica holding the host's tunnel reports `cli_command`, so a null
+  // list entry is resolved through the host-affine detail route. Older servers
+  // omit the field (undefined) and keep the `omni` fallback without a request.
+  const hostDetail = useQuery({
+    queryKey: ["host-detail", hostId],
+    queryFn: () => fetchHostDetail(hostId),
+    enabled: open && host.cli_command === null,
+    retry: false,
+  });
+  // `null` while resolving, so the command never flashes the fallback first.
+  const setupCommand = hostDetail.isLoading
+    ? null
+    : hostSetupCommand({ cli_command: hostDetail.data?.cli_command ?? host.cli_command });
   const queryClient = useQueryClient();
   const { mutateAsync: installHarness } = useInstallHarness(hostId);
   const info = useServerInfo();
@@ -1135,13 +1148,13 @@ function IsaacCommand({
 }: {
   harnessLabel: string;
   hostName: string;
-  setupCommand: string;
+  setupCommand: string | null;
   stillNotReady: boolean;
 }) {
   return (
     <>
       <DialogDescription>Run this in a terminal on {hostName}, then come back.</DialogDescription>
-      <CommandRow command={setupCommand} label={`Copy ${setupCommand}`} />
+      <SetupCommandRow setupCommand={setupCommand} />
       <p className="text-sm text-muted-foreground">
         Choose {harnessLabel}, then the Databricks Unity Gateway credential.
       </p>
@@ -1162,16 +1175,21 @@ function SetupCommand({
 }: {
   harnessLabel: string;
   hostName: string;
-  setupCommand: string;
+  setupCommand: string | null;
   stillNotReady: boolean;
 }) {
   return (
     <>
       <DialogDescription>
-        Run <code className="font-mono text-foreground">{setupCommand}</code> on {hostName} to
-        finish setting up {harnessLabel}.
+        Run{" "}
+        {setupCommand ? (
+          <code className="font-mono text-foreground">{setupCommand}</code>
+        ) : (
+          "the setup command"
+        )}{" "}
+        on {hostName} to finish setting up {harnessLabel}.
       </DialogDescription>
-      <CommandRow command={setupCommand} label={`Copy ${setupCommand}`} />
+      <SetupCommandRow setupCommand={setupCommand} />
       {stillNotReady && (
         <p role="status" className="text-sm text-destructive">
           {harnessLabel} still isn’t ready on {hostName}.
@@ -1272,7 +1290,7 @@ function ErrorState({
 }: {
   error: string;
   hostName: string;
-  setupCommand: string;
+  setupCommand: string | null;
 }) {
   return (
     <>
@@ -1282,8 +1300,24 @@ function ErrorState({
       <div className="rounded-xl border border-destructive/30 bg-destructive/5 px-3.5 py-2.5 text-ui text-destructive">
         {error}
       </div>
-      <CommandRow command={setupCommand} label={`Copy ${setupCommand}`} />
+      <SetupCommandRow setupCommand={setupCommand} />
     </>
+  );
+}
+
+/** The `<cli> setup` row, or a placeholder while the host's CLI is being resolved. */
+function SetupCommandRow({ setupCommand }: { setupCommand: string | null }) {
+  if (setupCommand !== null) {
+    return <CommandRow command={setupCommand} label={`Copy ${setupCommand}`} />;
+  }
+  return (
+    <div
+      role="status"
+      className="flex min-h-9 items-center gap-2 rounded-[10px] border border-border px-3 py-1.5 text-sm text-muted-foreground"
+    >
+      <Loader2Icon className="size-4 animate-spin" />
+      Looking up the setup command…
+    </div>
   );
 }
 
