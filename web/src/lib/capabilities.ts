@@ -16,6 +16,7 @@
  */
 
 import { hostFetch } from "./host";
+import { effectiveQuickPickEnabled, readUiFeatureOverrides } from "./uiFeatureOverrides";
 
 /**
  * Server session-sharing policy (mirrors the backend ``SharingMode``):
@@ -77,7 +78,12 @@ export type FeatureKey =
   | "workspace_api_server_access"
   | "quick_pick_palette"
   | "floating_composer"
-  | "workspace_sidebar_v2";
+  | "workspace_sidebar_v2"
+  | "sidebar_saved_views"
+  | "floating_panes"
+  | "gadgets"
+  | "pull_requests_v2"
+  | "shared_session_updates_socket";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;
@@ -274,6 +280,12 @@ export interface ServerInfo {
    */
   session_mute?: boolean;
   /**
+   * True when ``GET /v1/sessions/projects`` reports each project's ``muted``.
+   * Older servers drop it, so a saved project mute would never read back and
+   * the client offers Mute project only when this is set. Fails to ``false``.
+   */
+  project_mute?: boolean;
+  /**
    * True when scheduled tasks accept ``session_mode`` and ``session_id``.
    * Older servers reject the fields, so the automation dialog hides its
    * Session control there. Fails to ``false``.
@@ -281,6 +293,11 @@ export interface ServerInfo {
   scheduled_task_session_modes?: boolean;
   /** Scheduled tasks accept `mcp_services`; older servers reject it. */
   scheduled_task_mcp_services?: boolean;
+  /**
+   * Scheduled tasks accept `workflow_id` and `workflow_details`, and the server writes
+   * the prompt that runs the workflow; older servers reject them.
+   */
+  scheduled_task_workflow_id?: boolean;
   /**
    * True when a session create (and so ``sys_session_create``) accepts
    * ``permission_mode``. Older servers ignore the field, so trigger templates
@@ -301,6 +318,8 @@ export interface ServerInfo {
   scheduled_task_source_sessions?: boolean;
   /** Connected hosts and continued sandboxes accept ten-minute schedules. */
   scheduled_task_subhour?: boolean;
+  /** A sandbox starting a new session each run also accepts ten-minute schedules. */
+  scheduled_task_subhour_new_sandbox?: boolean;
   /** Runs drop a trigger prompt's header line before dispatch, so the form can save one. */
   scheduled_task_trigger_headers?: boolean;
   /** Server default for new trigger templates, from 10 to 240 minutes. */
@@ -370,6 +389,24 @@ export interface ServerInfo {
    */
   workflow_sharing?: boolean;
   /**
+   * The server keeps gadget grants (``/v1/gadgets/{id}/permissions``), so gadgets
+   * can be shared; absent on older servers and on stores without grants (off).
+   */
+  gadget_sharing?: boolean;
+  /** The server makes copies of gadgets (``/v1/gadgets/{id}/copy``); absent on older servers (off). */
+  gadget_copy?: boolean;
+  /** Gadgets can be shared as templates (``/v1/gadgets/templates``); absent on older servers (off). */
+  gadget_templates?: boolean;
+  /** Share modes and template links (`/v1/gadgets/templates/<id>`); absent on older servers. */
+  gadget_template_links?: boolean;
+  /**
+   * The server lists the gadgets shared with the caller; when false, Shared with you holds the
+   * ones they opened. Absent on older servers, which list them.
+   */
+  gadget_shared_listing?: boolean;
+  /** Gadgets can be shared with the caller at all (Shared with you); absent on older servers. */
+  gadget_shared_list?: boolean;
+  /**
    * True when the server stores each user's session title instructions
    * (``/v1/settings/session-title-instructions``); absent on older servers (off).
    */
@@ -390,6 +427,11 @@ export interface ServerInfo {
   scheduled_task_sharing?: boolean;
   /** Agents can post items to this caller's Inbox (``/v1/inbox/items``). */
   inbox_items_available?: boolean;
+  /**
+   * ``POST /v1/inbox/items/mark-read`` marks unread items read in bounded batches,
+   * repeated with the returned cursor until it is null; absent on older servers (off).
+   */
+  inbox_mark_all_read?: boolean;
   /**
    * Automations shared with the viewer can be listed (``/v1/scheduled-tasks/shared``);
    * absent on older servers (off), including some that advertise sharing.
@@ -554,12 +596,15 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   automations_enabled: true,
   session_search_scope: false,
   session_mute: false,
+  project_mute: false,
   scheduled_task_session_modes: false,
   session_create_permission_modes: false,
   session_create_workflow_id: false,
   scheduled_task_mcp_services: false,
+  scheduled_task_workflow_id: false,
   scheduled_task_source_sessions: false,
   scheduled_task_subhour: false,
+  scheduled_task_subhour_new_sandbox: false,
   scheduled_task_trigger_headers: false,
   scheduled_task_sandbox_workspaces: false,
   request_managed_sandbox_host_id: false,
@@ -601,7 +646,15 @@ function parseFeatures(raw: unknown, harnessInstallEnabled: boolean): FeatureVal
 
 /** Return whether a known release feature is enabled; missing/loading is off. */
 export function isFeatureEnabled(info: ServerInfo | "loading", feature: FeatureKey): boolean {
-  return info !== "loading" && info.features?.[feature] === true;
+  if (info === "loading") return false;
+  if (info.features && Object.hasOwn(info.features, feature)) {
+    const overrides = readUiFeatureOverrides();
+    if (feature === "quick_pick_palette" || effectiveQuickPickEnabled(info, overrides)) {
+      const override = overrides[feature];
+      if (override !== undefined) return override;
+    }
+  }
+  return info.features?.[feature] === true;
 }
 
 export function sandboxProfilesEnabled(info: ServerInfo | "loading"): boolean {
@@ -746,12 +799,15 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           automations_enabled: data.automations_enabled !== false,
           session_search_scope: data.session_search_scope === true,
           session_mute: data.session_mute === true,
+          project_mute: data.project_mute === true,
           scheduled_task_session_modes: data.scheduled_task_session_modes === true,
           session_create_permission_modes: data.session_create_permission_modes === true,
           session_create_workflow_id: data.session_create_workflow_id === true,
           scheduled_task_mcp_services: data.scheduled_task_mcp_services === true,
+          scheduled_task_workflow_id: data.scheduled_task_workflow_id === true,
           scheduled_task_source_sessions: data.scheduled_task_source_sessions === true,
           scheduled_task_subhour: data.scheduled_task_subhour === true,
+          scheduled_task_subhour_new_sandbox: data.scheduled_task_subhour_new_sandbox === true,
           scheduled_task_trigger_headers: data.scheduled_task_trigger_headers === true,
           session_message_max_chars:
             typeof data.session_message_max_chars === "number" &&
@@ -782,6 +838,12 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           session_journal: data.session_journal === true,
           workflows: data.workflows === true,
           workflow_sharing: data.workflow_sharing === true,
+          gadget_sharing: data.gadget_sharing === true,
+          gadget_copy: data.gadget_copy === true,
+          gadget_templates: data.gadget_templates === true,
+          gadget_template_links: data.gadget_template_links === true,
+          gadget_shared_listing: data.gadget_shared_listing !== false,
+          gadget_shared_list: data.gadget_shared_list === true,
           session_title_instructions: data.session_title_instructions === true,
           admin_view: data.admin_view === true,
           comment_anchor_metadata: data.comment_anchor_metadata === true,
@@ -790,6 +852,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           scheduled_task_inbox: data.scheduled_task_inbox === true,
           scheduled_task_sharing: data.scheduled_task_sharing === true,
           inbox_items_available: data.inbox_items_available === true,
+          inbox_mark_all_read: data.inbox_mark_all_read === true,
           scheduled_task_shared_with_me: data.scheduled_task_shared_with_me === true,
           scheduled_task_run_pull_requests: data.scheduled_task_run_pull_requests === true,
           scheduled_task_clone: data.scheduled_task_clone === true,

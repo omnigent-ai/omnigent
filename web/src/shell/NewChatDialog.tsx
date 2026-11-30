@@ -3,6 +3,7 @@ import {
   updateNestedSessionDraft,
   removeNestedSessionDraft,
 } from "@/lib/nestedSessionDrafts";
+import { GADGET_START_PARAM } from "@/gadgets/host/gadgetPages";
 import { useSiblingSessionDestinations } from "@/hooks/useSharing";
 import { useLoadedConversations } from "@/hooks/useSidebarData";
 import { useComposerContext } from "@/hooks/useComposerContext";
@@ -28,7 +29,7 @@ import { useNavigate, useReplaceSearchParams, useSearchParams } from "@/lib/rout
 import { MAIN_CANVAS_ID } from "@/canvas/canvasLayout";
 import { CANVAS_QUERY_PARAM, canvasLocation } from "@/canvas/canvasNavigation";
 import { projectHomePath } from "@/projectHome/projectHomeNavigation";
-import { MobileHeaderControlPortal } from "./MobileHeaderControlsSlot";
+import { MobileHeaderControlPortal, SessionControlPortal } from "./MobileHeaderControlsSlot";
 import { OmniGlassSurface } from "@/components/OmniGlassSurface";
 import {
   ComposerWorkspaceBar,
@@ -72,7 +73,10 @@ import {
   ComposerSendButton,
 } from "@/components/composer/ChatComposer";
 import { useRequestedComposerEngine } from "@/components/composer/engine/composerEnginePolicy";
-import type { ComposerTextTarget } from "@/components/composer/engine/composerInput";
+import {
+  isComposerTextarea,
+  type ComposerTextTarget,
+} from "@/components/composer/engine/composerInput";
 import {
   SHELL_MENTION_REFUSAL,
   useComposerHighlight,
@@ -105,7 +109,6 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
-import { LaptopDbcertBanner } from "@/components/DbcertBanner";
 import { iconForAgent } from "@/components/agentIcon";
 import claudeCodeLogo from "@/assets/claude-code-logo.svg";
 import { showToast } from "@/components/ui/toast";
@@ -207,6 +210,13 @@ import {
   setPendingInitialPrompt,
 } from "@/store/chatStore";
 import { markSessionCreated } from "@/store/interactionTelemetry";
+import {
+  beginSessionCreation,
+  noteSessionCreatedHere,
+  noteSessionCreationFailed,
+  noteFirstInputAccepted,
+} from "@/lib/sessionCreations";
+import { useGadgetRailRequest } from "@/lib/gadgetRailTabs";
 import { appendPromptHistoryEntry } from "@/hooks/usePromptHistory";
 import { DesktopWindowContext, useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { MODEL_PICKER_KEYS, useModelPickerHotkey } from "@/hooks/useModelPickerHotkey";
@@ -291,7 +301,6 @@ import {
   smartRoutingUnavailableReason,
   type SmartRoutingUnavailableCause,
 } from "@/lib/smartRoutingAvailability";
-import { CLAUDE_NATIVE_MODELS } from "@/lib/claudeNativeModels";
 import {
   partitionAgentsByKind,
   partitionPickerEntries,
@@ -328,14 +337,22 @@ import {
   DEVIN_NATIVE_PERMISSION_MODES,
 } from "@/lib/nativeHarnessModes";
 import { CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY } from "@/lib/codexPlanMode";
-import { fetchHosts, useHostModelOptions, useHosts, type Host } from "@/hooks/useHosts";
 import {
-  previewIsUnsupported,
+  fetchHostsNow,
+  useHostModelOptions,
+  useHosts,
+  withoutSandboxHosts,
+  type Host,
+} from "@/hooks/useHosts";
+import {
   sandboxModelOptionsKey,
-  useSandboxModelOptions,
   useSandboxUnsupportedAgents,
 } from "@/hooks/useSandboxModelOptions";
-import { useSavedSandboxSessionCatalog } from "@/hooks/useSandboxSessionCatalog";
+import {
+  newSandboxModelOptions,
+  noReachableModelsMessage,
+  useNewSandboxModelCatalog,
+} from "@/hooks/useNewSandboxModelCatalog";
 import { markSandboxLaunch } from "@/hooks/useSandboxLaunchSelectionCheck";
 import { useSkills } from "@/hooks/useSkills";
 import { useOnboardingRunnerHost } from "@/hooks/useOnboardingRunnerHost";
@@ -343,10 +360,8 @@ import { findConnectedArcaHost, readArcaHostId, writeArcaHostId } from "@/lib/ar
 import {
   connectArcaHost,
   controlHost,
-  checkDbcert,
   getDesktopFeatures,
   getHostIdentity,
-  hasDbcertPreflightBridge,
   isElectronShell,
   onHostStatusChanged,
   type HostIdentity,
@@ -1223,10 +1238,6 @@ function NewChatPickerLoading({
       <Spinner className="size-4" aria-hidden="true" />
     </span>
   );
-}
-
-function noReachableModelsMessage(name: string | undefined): string {
-  return `No models are available for ${name ?? "this harness"}. Ask an admin to enable model access.`;
 }
 
 /**
@@ -2295,20 +2306,11 @@ function forgetKeptLinkedPrompt(
   }
 }
 
-function NewChatWorkspaceControls({
-  children,
-  disabled,
-}: {
-  children: ReactNode;
-  disabled: boolean;
-}) {
+function NewChatWorkspaceControls({ children }: { children: ReactNode }) {
   const isMobile = useIsMobileViewport();
   if (!isMobile) return children;
   return (
-    <fieldset
-      disabled={disabled}
-      className="new-chat-workspace-controls relative isolate z-30 min-w-0 max-w-full self-center rounded-[20px] [--omni-glass-drop-shadow:0_0_#0000]"
-    >
+    <fieldset className="new-chat-workspace-controls relative isolate z-30 min-w-0 max-w-full self-center rounded-[20px] [--omni-glass-drop-shadow:0_0_#0000]">
       <OmniGlassSurface borderRadius={20} className="-z-10" />
       {children}
     </fieldset>
@@ -2730,7 +2732,6 @@ function NewChatLandingContent({
       return;
     writeLandingDraft(draftState, { ...draftRef.current, fromLink: true });
   }, [message, draftState, siblingSourceId]);
-  const [checkingDbcert, setCheckingDbcert] = useState(false);
   const [mcpAuthorizing, setMcpAuthorizing] = useState(false);
   // Composer text captured when voice dictation starts, so Esc can revert to it.
   const voiceSnapshotRef = useRef("");
@@ -2753,6 +2754,17 @@ function NewChatLandingContent({
   // shared hook continues to grow from the one-row minimum.
   useAutoGrowTextarea(textareaRef, message, 9);
 
+  // The chip inserter comes from useMentionBrowser, set up further down.
+  const attachPastedFilesRef = useRef<
+    (
+      files: File[],
+      target: ComposerTextTarget,
+      trayFiles: File[],
+    ) => { placed: File[]; refused: File[] }
+  >(() => ({ placed: [], refused: [] }));
+  const chipTokensRef = useRef<() => readonly string[]>(() => []);
+  const dechipFileRef = useRef<(file: File) => void>(() => {});
+
   // Attachments for the first message — same affordances as the in-session
   // composer (paperclip + paste); carried to ChatPage via the pending
   // initial prompt and sent with the auto-dispatched first turn. Validation
@@ -2771,8 +2783,31 @@ function NewChatLandingContent({
     clearError,
   } = useComposerAttachments({
     initialFiles: handoff?.files ?? restoredDraft?.files ?? [],
+    // A file leaving the tray turns its chips back into plain text.
+    onRemoved: (removed) => {
+      for (const file of removed) dechipFileRef.current(file);
+    },
+    onPasteChips:
+      composerEngine === "codemirror"
+        ? (pasted, target, trayFiles) => attachPastedFilesRef.current(pasted, target, trayFiles)
+        : undefined,
+    chipTokens: () => chipTokensRef.current(),
   });
   const fileInputRef = useRef<HTMLInputElement>(null);
+  // The panel's prompt takes the keyboard each time the panel does, after any kept draft.
+  useEffect(() => {
+    if (!floating) return;
+    return floating.subscribeShown(() => {
+      const input = textareaRef.current;
+      if (!input) return;
+      const end = input.value.length;
+      input.setSelectionRange(end, end);
+      input.focus({ preventScroll: true });
+      // Setting the caret doesn't scroll, so a long draft shows its end where typing goes.
+      if (isComposerTextarea(input)) input.scrollTop = input.scrollHeight;
+      else input.revealCaret();
+    });
+  }, [floating]);
   // A cancelled native picker fires `cancel`, which React has no prop for.
   useEffect(() => {
     const input = fileInputRef.current;
@@ -2784,9 +2819,7 @@ function NewChatLandingContent({
 
   // Drag-and-drop — as in the in-session composer, a file dropped anywhere on
   // the landing surface attaches here. Declared after ``landingSurface``.
-  const isDragActive = useFileDropTarget(landingSurface, (droppedFiles) => {
-    if (!checkingDbcert) addFiles(droppedFiles);
-  });
+  const isDragActive = useFileDropTarget(landingSurface, addFiles);
 
   // Gates the sandbox host option: only servers whose sandbox
   // config can actually serve a managed launch advertise it. "loading"
@@ -3108,9 +3141,7 @@ function NewChatLandingContent({
   // Controlled so selecting an existing worktree can close the popover.
   const [worktreePopoverOpen, setWorktreePopoverOpen] = useState(false);
   const [creating, setCreating] = useState(false);
-  const [dbcertRequired, setDbcertRequired] = useState(false);
   const createAttemptRef = useRef<symbol | null>(null);
-  const skipDbcertCheckRef = useRef<(() => void) | null>(null);
   const [createError, setCreateError] = useState<string | null>(null);
   // "Connect a host" instructions modal, opened from the host dropdown.
   const [connectOpen, setConnectOpen] = useState(false);
@@ -3778,26 +3809,24 @@ function NewChatLandingContent({
   const previewHarness = selectedNativeHarness ?? pickedHarness ?? selectedAgent?.harness ?? null;
   const previewSandboxProvider =
     sandboxProvider ?? (info !== "loading" ? info.sandbox_provider : null);
-  const sandboxModelCapabilities =
-    info !== "loading" && previewSandboxProvider !== null
-      ? info.sandbox_provider_capabilities?.[previewSandboxProvider]
-      : undefined;
-  const sandboxDefaultModelsOffered =
-    sandboxSelected &&
-    sandboxModelCapabilities?.default_models === true &&
-    sandboxModelCapabilities.inference_models !== true;
-  const sandboxPreviewsOffered =
-    sandboxSelected &&
-    previewSandboxProvider !== null &&
-    info !== "loading" &&
-    (sandboxModelCapabilities?.inference_models === true || sandboxDefaultModelsOffered);
-  const sandboxPreviewEnabled = sandboxPreviewsOffered && previewHarness !== null;
-  const sandboxModels = useSandboxModelOptions(
+  const {
+    preview: sandboxModels,
+    previewsOffered: sandboxPreviewsOffered,
+    previewEnabled: sandboxPreviewEnabled,
+    defaultModelsEnabled: sandboxDefaultModelsEnabled,
+    sessionCatalog: sandboxSessionCatalog,
+    inferenceConfigured: sandboxInferenceConfigured,
+    pending: sandboxCatalogPending,
+    unsupported: sandboxSelectedUnsupported,
+    boundCatalogError: sandboxBoundCatalogError,
+    defaultCatalogError: sandboxDefaultCatalogError,
+    catalog: sandboxCatalog,
+  } = useNewSandboxModelCatalog(
     previewSandboxProvider,
     previewHarness,
     effectiveAgentId,
     cacheUser,
-    sandboxPreviewEnabled,
+    sandboxSelected,
   );
   // Only harness rows gray out; agents can switch brains, so the submit check blocks them.
   const sandboxPreviewEntries = useMemo(
@@ -3826,62 +3855,14 @@ function NewChatLandingContent({
       ),
     [sandboxUnsupportedAgents, harnessEntries],
   );
-  // A harness the default catalog cannot serve keeps its ordinary picker.
-  const sandboxDefaultModelsEnabled =
-    sandboxDefaultModelsOffered && sandboxModels.data?.status !== "unconfigured";
-  // The agent's last sandbox session catalog is more accurate than the gateway preview.
-  const savedSandboxCatalog = useSavedSandboxSessionCatalog(
-    sandboxDefaultModelsOffered ? previewSandboxProvider : null,
-    previewHarness,
-    effectiveAgentId,
-  );
-  const sandboxSessionCatalog =
-    sandboxDefaultModelsEnabled && sandboxModels.data?.status !== "unsupported"
-      ? savedSandboxCatalog
-      : undefined;
-  const sandboxInferenceConfigured =
-    sandboxPreviewEnabled && sandboxModels.data?.configured === true;
   const sandboxHasModelCatalog = sandboxInferenceConfigured || sandboxDefaultModelsEnabled;
-  const sandboxCatalogPending =
-    sandboxPreviewEnabled && sandboxModels.data === undefined && sandboxModels.isLoading;
-  // Advisory catalogs never block launch; only a provider's certain "unsupported" does.
-  const sandboxSelectedUnsupported = sandboxPreviewEnabled && previewIsUnsupported(sandboxModels);
   const sandboxBlockedName =
     selectedNativeHarness === null && pickedHarness !== null
       ? (brainHarnessLabelsAll[pickedHarness] ?? pickedHarness)
       : selectedAgent?.display_name;
   const sandboxCatalogError = sandboxSelectedUnsupported
     ? (sandboxModels.data?.error ?? noReachableModelsMessage(sandboxBlockedName))
-    : sandboxPreviewEnabled && !sandboxDefaultModelsEnabled
-      ? (sandboxModels.error?.message ??
-        (sandboxModels.data?.configured && sandboxModels.data.status !== "ready"
-          ? (sandboxModels.data.error ?? "No usable models are available for this harness.")
-          : null))
-      : null;
-  const sandboxDefaultCatalogError =
-    sandboxDefaultModelsEnabled && sandboxSessionCatalog === undefined
-      ? (sandboxModels.error?.message ??
-        (sandboxModels.data !== undefined &&
-        ["unavailable", "empty"].includes(sandboxModels.data.status)
-          ? (sandboxModels.data.error ?? "Could not load AI Gateway models.")
-          : null))
-      : null;
-  const sandboxCatalog = useMemo(
-    () =>
-      sandboxDefaultModelsEnabled
-        ? (sandboxSessionCatalog ??
-          (sandboxDefaultCatalogError ? [] : (sandboxModels.data?.models ?? [])))
-        : sandboxInferenceConfigured
-          ? sandboxModels.data!.models
-          : undefined,
-    [
-      sandboxDefaultModelsEnabled,
-      sandboxSessionCatalog,
-      sandboxDefaultCatalogError,
-      sandboxInferenceConfigured,
-      sandboxModels.data,
-    ],
-  );
+    : sandboxBoundCatalogError;
   // Saved session rows keep the harness's in-session effort ladder.
   const sandboxEffortLevels = useCallback(
     (models: readonly NativeModelOption[], model: string | null | undefined): readonly string[] =>
@@ -3899,10 +3880,11 @@ function NewChatLandingContent({
   const claudeModelOptions = useMemo(
     () =>
       sandboxSelected
-        ? (sandboxCatalog ??
-          (sandboxCatalogPending || sandboxCatalogError
-            ? []
-            : CLAUDE_NATIVE_MODELS.map((model) => ({ id: model.id, displayName: model.id }))))
+        ? newSandboxModelOptions(
+            "claude-native",
+            sandboxCatalog,
+            sandboxCatalogPending || Boolean(sandboxCatalogError),
+          )
         : (availableClaudeModels ?? []).map((option) => ({
             id: option.id,
             model: option.model,
@@ -5044,6 +5026,33 @@ function NewChatLandingContent({
     selectedAgent?.harness,
     harnessWarningHost,
   );
+  // What Create session in a full screen gadget's menu sends: the composer's own text, which
+  // full screen hides, however it got there (typed, a prompt link, or the gadget). The menu
+  // shows it unless that same menu already shows the same text as one its gadget wrote.
+  const gadgetWrittenReview = useGadgetRailRequest((state) => state.createSessionReview);
+  const gadgetReviewShownFor = useGadgetRailRequest((state) => state.createSessionReviewShownFor);
+  const gadgetCreateDraft = message.trim();
+  const gadgetCreateDraftShown =
+    gadgetCreateDraft !== "" &&
+    !(
+      gadgetWrittenReview !== null &&
+      gadgetReviewShownFor === gadgetWrittenReview.gadgetId &&
+      gadgetWrittenReview.prompt.trim() === gadgetCreateDraft
+    );
+  // New session only warns about a harness the host can't run (the host re-checks at launch),
+  // but a full screen gadget's menu hides that warning: there Create session waits for one the
+  // host can run, and says why.
+  const gadgetCreateHarnessBlocker =
+    selectedAgentUnconfigured &&
+    harnessWarningHost != null &&
+    !harnessReadinessOnHost(selectedAgent?.harness, harnessWarningHost).selectable
+      ? harnessWarningMessage(
+          selectedAgent?.display_name,
+          harnessWarningHost.name,
+          harnessUnavailableReasonOnHost(selectedAgent?.harness, harnessWarningHost),
+          selectedAgent?.harness,
+        )
+      : null;
   // Smart Routing routes between native Claude Code and Codex, so both wrapper
   // agents must be registered and both CLIs ready on the target host — a router
   // with one arm is just that arm. The Claude wrapper is the placeholder the
@@ -5659,13 +5668,17 @@ function NewChatLandingContent({
     mentionOpen,
     sessionMenu,
     mentionedItems,
-    setMentionedItems,
     attachMention,
     openMentionDir,
     mentionedSessions,
-    setMentionedSessions,
     attachSession,
+    attachPastedFiles,
+    mentionedAttachments,
+    dechipFile,
     mentionTokens,
+    ownedChipTokens,
+    resetMentions,
+    noteTextChange: noteMentionTextChange,
     handleTokenBackspace,
     handleKeyDown: handleMentionKeyDown,
     dismiss: dismissMention,
@@ -5679,20 +5692,23 @@ function NewChatLandingContent({
     textareaRef,
     initialMentions: restoresDraftText ? restoredDraft?.mentions : undefined,
   });
-  clearTaggedMentionsRef.current = () => {
-    setMentionedItems([]);
-    setMentionedSessions([]);
-  };
+  clearTaggedMentionsRef.current = resetMentions;
   // The draft snapshot is built above the hook; add the tags it owns.
   draftRef.current.mentions = { files: mentionedItems, sessions: mentionedSessions };
+  attachPastedFilesRef.current = attachPastedFiles;
+  chipTokensRef.current = ownedChipTokens;
+  dechipFileRef.current = dechipFile;
   const skillCommandNames = useMemo(() => Object.keys(skillCommands), [skillCommands]);
   const taggedMentions = useMemo(
     () =>
       presentMentions(
-        composerInlineMentions(mentionedItems, mentionedSessions, selectedAgent?.harness ?? null),
+        composerInlineMentions(
+          { files: mentionedItems, sessions: mentionedSessions, attachments: mentionedAttachments },
+          selectedAgent?.harness ?? null,
+        ),
         [message],
       ),
-    [mentionedItems, mentionedSessions, selectedAgent?.harness, message],
+    [mentionedItems, mentionedSessions, mentionedAttachments, selectedAgent?.harness, message],
   );
   const highlight = useComposerHighlight({
     value: message,
@@ -6206,11 +6222,7 @@ function NewChatLandingContent({
       /* oxlint-disable no-await-in-loop */
       const deadline = Date.now() + 30_000;
       while (Date.now() < deadline) {
-        const hostList = await queryClient.fetchQuery({
-          queryKey: ["hosts", { includeSandbox: false }],
-          queryFn: () => fetchHosts(false),
-          staleTime: 0,
-        });
+        const hostList = withoutSandboxHosts(await fetchHostsNow(queryClient));
         const fresh = hostList.find((h) => h.status === "online" && !onlineBefore.has(h.host_id));
         if (fresh) {
           // Remember which host is the Arca instance so the picker can tag it.
@@ -6266,10 +6278,7 @@ function NewChatLandingContent({
       // they come back verbatim rather than through a re-validating replace.
       restoreFiles(returnedDraft.files);
       // Merged tags, so recovered tokens still expand to their own targets.
-      if (returnedDraft.mentions) {
-        setMentionedItems(returnedDraft.mentions.files);
-        setMentionedSessions(returnedDraft.mentions.sessions);
-      }
+      if (returnedDraft.mentions) resetMentions(returnedDraft.mentions);
     } else {
       writeLandingDraft(draftState, returnedDraft);
     }
@@ -6320,6 +6329,10 @@ function NewChatLandingContent({
       createToken: string;
     } | null = null;
     let createdSessionId: string | undefined;
+    // A page waiting on this create (a gadget's New session) learns of the session only once
+    // it took its first message; any other end of this call reports the attempt failed.
+    const creationAttempt = beginSessionCreation();
+    let creationNoted = false;
     let undeliveredPrompt: PendingInitialPrompt | null = null;
     // Single teardown for EVERY create-failure exit (the `catch` and the
     // `"error" in created` early return): drop the client-only conversation and,
@@ -6332,51 +6345,18 @@ function NewChatLandingContent({
       const wasViewing = removeLocalConversation(localConv.tempConvId);
       // Gated on `wasViewing` (not `onScreenRef` — the landing already unmounted).
       if (wasViewing && stillOnTempRoute) {
+        // Back where the create started, keeping a gadget's New session (and full screen):
+        // a failed create is not the viewer leaving the gadget behind.
         navigate(
-          returnToCanvas || siblingSourceId
+          returnToCanvas || siblingSourceId || searchParams.has(GADGET_START_PARAM)
             ? { pathname: "/", search: `?${searchParams.toString()}` }
             : "/",
         );
       }
     };
     try {
-      if (sandboxSelected && effectiveSandboxProvider === "arclet" && hasDbcertPreflightBridge()) {
-        const skipCheck = new Promise<null>((resolve) => {
-          skipDbcertCheckRef.current = () => resolve(null);
-        });
-        setCheckingDbcert(true);
-        setDbcertRequired(false);
-        const credentials = await Promise.race([
-          getDesktopFeatures().then((features) =>
-            createAttemptRef.current === createAttempt &&
-            skipDbcertCheckRef.current !== null &&
-            onScreenRef.current &&
-            window.location.href === createLocation &&
-            features?.databricksInternalFeatures === true &&
-            features.canRefreshDbcert === true
-              ? checkDbcert()
-              : null,
-          ),
-          skipCheck,
-        ]);
-        skipDbcertCheckRef.current = null;
-        if (
-          createAttemptRef.current !== createAttempt ||
-          !onScreenRef.current ||
-          window.location.href !== createLocation
-        )
-          return;
-        setCheckingDbcert(false);
-        if (credentials !== null && !credentials.ok) {
-          setCreateError(credentials.error);
-          return;
-        }
-        const needsDbcert = credentials !== null && !credentials.valid;
-        setDbcertRequired(needsDbcert);
-        if (needsDbcert) return;
-      }
       if (siblingSource && draftState.nestedProvisional !== nestedProvisional) return;
-      // Spend the draft only once provisioning starts, after the laptop credential check.
+      // Spend the draft only once provisioning starts.
       // A composer remounted in this commit would otherwise restore the submitted text.
       if (draftState.draft !== null) writeLandingDraft(draftState, null);
       submittedDraftRevisionRef.current = draftState.revision;
@@ -6548,7 +6528,9 @@ function NewChatLandingContent({
         : matchSkillInvocation(initialPrompt, availableSkills);
       const serverOwnsInitialInput =
         sandboxSelected && info !== "loading" && info.durable_initial_input === true;
-      if (!serverOwnsInitialInput) undeliveredPrompt = { text: initialPrompt, skill, files };
+      if (!serverOwnsInitialInput) {
+        undeliveredPrompt = { text: initialPrompt, skill, files: files };
+      }
       const initialInput =
         skill !== null
           ? {
@@ -6641,6 +6623,12 @@ function NewChatLandingContent({
         if (!siblingSourceId && !sandboxSelected && selectedHostId && workspaceTrimmed) {
           await launchRunner(selectedHostId, data.id, workspaceTrimmed, bundledGitOptions);
         }
+        // Only now does the session exist for this create: a runner that failed to launch
+        // leaves the draft with the viewer, and nothing counts it delivered.
+        noteSessionCreatedHere(data.id, initialPrompt, creationAttempt);
+        creationNoted = true;
+        // A create that carried the first message is its acceptance; otherwise the first send is.
+        if (serverOwnsInitialInput) noteFirstInputAccepted(data.id, initialPrompt);
         // Clear pending agent after successful creation.
         setPendingAgent(null);
       } else {
@@ -6864,6 +6852,9 @@ function NewChatLandingContent({
         // New Chat is the only create path that can produce a managed sandbox;
         // interactionTelemetry completes/settles the span once the session runs.
         markSessionCreated(created.id, sandboxSelected ? "sandbox" : "computer");
+        noteSessionCreatedHere(created.id, initialPrompt, creationAttempt);
+        creationNoted = true;
+        if (serverOwnsInitialInput) noteFirstInputAccepted(created.id, initialPrompt);
         if (sandboxSelected) {
           const launchedRow = sandboxCatalog?.find((row) => row.id === normalizedModelOverride);
           markSandboxLaunch(created.id, {
@@ -7019,12 +7010,12 @@ function NewChatLandingContent({
             sessionId: data.id,
             text: initialPrompt,
             skill,
-            files,
+            files: files,
             inputAccepted: serverOwnsInitialInput,
           });
         } else {
           if (!serverOwnsInitialInput)
-            setPendingInitialPrompt(data.id, { text: initialPrompt, skill, files });
+            setPendingInitialPrompt(data.id, { text: initialPrompt, skill, files: files });
           // Only the full chat delivers a pending prompt, so the project home hands off to it.
           if (
             (!onProjectHome || !serverOwnsInitialInput) &&
@@ -7063,10 +7054,9 @@ function NewChatLandingContent({
       if (localConv !== null) showToast(msg);
       else setCreateError(msg);
     } finally {
+      if (!creationNoted) noteSessionCreationFailed(creationAttempt);
       if (createAttemptRef.current === createAttempt) {
         createAttemptRef.current = null;
-        skipDbcertCheckRef.current = null;
-        setCheckingDbcert(false);
         setCreating(false);
       }
     }
@@ -7208,7 +7198,7 @@ function NewChatLandingContent({
   );
 
   const workspaceControls = (
-    <NewChatWorkspaceControls disabled={checkingDbcert}>
+    <NewChatWorkspaceControls>
       {/* Keep the tray mounted while the execution target changes. */}
       {sandboxSelected && (
         <ComposerWorkspaceBar
@@ -7579,6 +7569,8 @@ function NewChatLandingContent({
   let composerAppearance: "panel" | "glass" | "default" = "default";
   if (floating) composerAppearance = "panel";
   else if (isMobileViewport) composerAppearance = "glass";
+  // The panel's prompt sits under the window's top edge, so suggestions open below it.
+  const suggestionPlacement = floating ? "below" : "above";
 
   return (
     // Desktop keeps the centered composition; mobile docks the composer. The
@@ -7668,7 +7660,6 @@ function NewChatLandingContent({
         {/* Drop cue, spanning the landing surface. */}
         {isDragActive && landingSurface ? <FileDropOverlay container={landingSurface} /> : null}
         <fieldset
-          disabled={checkingDbcert}
           className={cn(
             "relative flex min-w-0 flex-col gap-0",
             floating ? "min-h-0 w-full flex-1" : COMPOSER_COLUMN_WIDTH,
@@ -7704,6 +7695,7 @@ function NewChatLandingContent({
                 mentionTokens,
                 onSelect: (e) => slashCompletion.onSelectionChange(e.currentTarget),
                 onChange: (e) => {
+                  noteMentionTextChange(e);
                   slashCompletion.onSelectionChange(e.currentTarget);
                   setMessage(e.currentTarget.value);
                   // A rejected attachment is never added, so there's no chip to
@@ -7769,6 +7761,7 @@ function NewChatLandingContent({
                       <SlashCommandMenu
                         query={slashCompletion.query}
                         activeIndex={slashCompletion.index}
+                        placement={suggestionPlacement}
                         onSelect={applySlashSelection}
                         commands={slashCompletion.commands}
                         builtinNames={slashCompletion.builtinNames}
@@ -7786,6 +7779,7 @@ function NewChatLandingContent({
                         query={mention?.query ?? ""}
                         fileQuery={mentionFilter}
                         activeIndex={mentionIndex}
+                        placement={suggestionPlacement}
                         entries={mentionEntries}
                         loading={mentionListingPending}
                         onOpenDir={openMentionDir}
@@ -7924,7 +7918,7 @@ function NewChatLandingContent({
                       )}
                     </div>
                     {/* Host chip */}
-                    <MobileHeaderControlPortal sessionId={null}>
+                    <MobileHeaderControlPortal sessionId={null} popoverSlot="host">
                       <DropdownMenu
                         onOpenChange={(open) => {
                           setHostMenuOpen(open);
@@ -7953,7 +7947,6 @@ function NewChatLandingContent({
                           <DropdownMenuTrigger asChild>
                             <ComposerHostTrigger
                               appearance={isMobileViewport ? "header" : "composer"}
-                              disabled={checkingDbcert}
                               label={hostChipLabel}
                               status={
                                 sandboxSelected ? undefined : (selectedHost?.status ?? "offline")
@@ -8164,49 +8157,51 @@ function NewChatLandingContent({
                       </DropdownMenu>
                     </MobileHeaderControlPortal>
 
-                    {noExecutionTargetSelected ? (
-                      <ComposerPermissionPicker
-                        label="Permission mode"
-                        value="No host selected"
-                        harness={selectedNativeHarness}
-                        disabled
-                        iconOnly
-                        options={directModeOptions}
-                        onSelect={selectDirectMode}
-                        testIdPrefix="new-chat-landing"
-                      />
-                    ) : pickerLoading && !interactiveWhileLoading && cachedPermission === null ? (
-                      <NewChatPickerLoading
-                        label="Loading permissions"
-                        testId="new-chat-landing-permission-loading"
-                      />
-                    ) : visiblePermissionRow ? (
-                      <ComposerPermissionPicker
-                        label={visiblePermissionRow.label}
-                        value={visiblePermissionRow.value}
-                        harness={selectedNativeHarness}
-                        selectedValue={
-                          selectedNativeHarness === "claude-native"
-                            ? permissionMode
-                            : selectedNativeHarness === "codex-native"
-                              ? bypassSandbox
-                                ? CODEX_NATIVE_BYPASS_APPROVAL_VALUE
-                                : approvalMode
-                              : selectedNativeHarness === "cursor-native"
-                                ? cursorExecMode
-                                : selectedNativeHarness === "antigravity-native"
-                                  ? agySkipMode
-                                  : selectedNativeHarness === "devin-native"
-                                    ? devinPermissionMode
-                                    : undefined
-                        }
-                        loading={pickerLoading}
-                        interactiveWhileLoading={interactiveWhileLoading}
-                        options={directModeOptions}
-                        onSelect={selectDirectMode}
-                        testIdPrefix="new-chat-landing"
-                      />
-                    ) : null}
+                    <SessionControlPortal sessionId={null} slot="permission">
+                      {noExecutionTargetSelected ? (
+                        <ComposerPermissionPicker
+                          label="Permission mode"
+                          value="No host selected"
+                          harness={selectedNativeHarness}
+                          disabled
+                          iconOnly
+                          options={directModeOptions}
+                          onSelect={selectDirectMode}
+                          testIdPrefix="new-chat-landing"
+                        />
+                      ) : pickerLoading && !interactiveWhileLoading && cachedPermission === null ? (
+                        <NewChatPickerLoading
+                          label="Loading permissions"
+                          testId="new-chat-landing-permission-loading"
+                        />
+                      ) : visiblePermissionRow ? (
+                        <ComposerPermissionPicker
+                          label={visiblePermissionRow.label}
+                          value={visiblePermissionRow.value}
+                          harness={selectedNativeHarness}
+                          selectedValue={
+                            selectedNativeHarness === "claude-native"
+                              ? permissionMode
+                              : selectedNativeHarness === "codex-native"
+                                ? bypassSandbox
+                                  ? CODEX_NATIVE_BYPASS_APPROVAL_VALUE
+                                  : approvalMode
+                                : selectedNativeHarness === "cursor-native"
+                                  ? cursorExecMode
+                                  : selectedNativeHarness === "antigravity-native"
+                                    ? agySkipMode
+                                    : selectedNativeHarness === "devin-native"
+                                      ? devinPermissionMode
+                                      : undefined
+                          }
+                          loading={pickerLoading}
+                          interactiveWhileLoading={interactiveWhileLoading}
+                          options={directModeOptions}
+                          onSelect={selectDirectMode}
+                          testIdPrefix="new-chat-landing"
+                        />
+                      ) : null}
+                    </SessionControlPortal>
                     {codexPlanModeSelectable && codexPlanMode && (
                       <span
                         data-testid="new-chat-landing-plan-mode"
@@ -8224,7 +8219,72 @@ function NewChatLandingContent({
                 ),
                 trailing: (
                   <>
-                    <MobileHeaderControlPortal sessionId={null}>
+                    {/* Create session, in the full screen gadget's menu: starts this session
+                    as the Start button does, while the gadget stays full screen. */}
+                    <SessionControlPortal sessionId={null} slot="create" inPlace={false}>
+                      <div className="flex flex-col gap-2">
+                        {createError && (
+                          <p role="alert" className="text-xs text-destructive">
+                            {createError}
+                          </p>
+                        )}
+                        {gadgetCreateDraftShown && (
+                          <div
+                            data-testid="gadget-create-session-draft"
+                            data-gadget-draft-review
+                            className="max-w-[min(36rem,calc(100vw-2rem))] rounded-md border bg-muted/50 p-2 text-sm"
+                          >
+                            <p className="mb-1 text-xs text-muted-foreground">
+                              Create session sends this to your agent.
+                            </p>
+                            <p className="max-h-48 overflow-y-auto break-words whitespace-pre-wrap">
+                              {message}
+                            </p>
+                          </div>
+                        )}
+                        {submitDisabledReason !== null && !creating && (
+                          <p className="text-xs text-muted-foreground">{submitDisabledReason}</p>
+                        )}
+                        {submitDisabledReason === null &&
+                          gadgetCreateHarnessBlocker !== null &&
+                          !creating && (
+                            <p
+                              className="text-xs text-muted-foreground"
+                              data-testid="gadget-create-session-harness"
+                            >
+                              {gadgetCreateHarnessBlocker} Pick another harness to start here.
+                            </p>
+                          )}
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="w-full"
+                          disabled={
+                            creating ||
+                            submitDisabledReason !== null ||
+                            gadgetCreateHarnessBlocker !== null
+                          }
+                          loading={creating}
+                          data-testid="gadget-create-session"
+                          onClick={() => void handleCreate()}
+                        >
+                          <PlusIcon className="size-4" aria-hidden />
+                          Create session
+                        </Button>
+                      </div>
+                    </SessionControlPortal>
+                    {/* The harness New session will start, on the full screen gadget's Open
+                    session button. */}
+                    {selectedAgent && (
+                      <SessionControlPortal sessionId={null} slot="icon" inPlace={false}>
+                        {smartRoutingHarnessSelected ? (
+                          <WandSparklesIcon aria-hidden="true" />
+                        ) : (
+                          <ComposerAgentIcon agent={selectedAgent} />
+                        )}
+                      </SessionControlPortal>
+                    )}
+                    <MobileHeaderControlPortal sessionId={null} popoverSlot="harness">
                       <div className="flex min-w-0 items-center rounded-lg">
                         {/* One trigger combines the harness glyph with model / effort;
                     the selected entry's submenu owns run configuration. */}
@@ -8253,13 +8313,7 @@ function NewChatLandingContent({
                           entriesFailed={agentsError}
                           loading={pickerLoading}
                           interactiveWhileLoading={pickerInteractiveWhileLoading}
-                          disabledLabel={
-                            checkingDbcert
-                              ? "Checking certificate"
-                              : noExecutionTargetSelected
-                                ? "No host selected"
-                                : undefined
-                          }
+                          disabledLabel={noExecutionTargetSelected ? "No host selected" : undefined}
                           cacheKey={pickerCacheKey}
                           host={harnessWarningHost}
                           onSelectAgent={handleSelectAgent}
@@ -8534,31 +8588,6 @@ function NewChatLandingContent({
             <p className="text-sm text-destructive" data-testid="new-chat-landing-error">
               {createError}
             </p>
-          )}
-
-          {checkingDbcert && (
-            <div
-              className="flex items-center gap-2 text-sm text-muted-foreground"
-              data-testid="new-chat-landing-dbcert-status"
-            >
-              <Spinner className="size-4 shrink-0" />
-              <p role="status">Checking laptop credentials…</p>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                onClick={() => skipDbcertCheckRef.current?.()}
-              >
-                Skip
-              </Button>
-            </div>
-          )}
-
-          {dbcertRequired && sandboxSelected && effectiveSandboxProvider === "arclet" && (
-            <LaptopDbcertBanner
-              onReady={() => setDbcertRequired(false)}
-              onDismiss={() => setDbcertRequired(false)}
-            />
           )}
 
           {connectError && (

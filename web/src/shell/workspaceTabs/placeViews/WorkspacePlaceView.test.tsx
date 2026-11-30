@@ -1,12 +1,13 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { ComponentProps } from "react";
+import { useState, type ComponentProps } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { isMacPlatform } from "@/lib/hotkeys";
 import type { PullRequestPageBody } from "@/pullRequestPage/PullRequestPageBody";
+import type * as ReviewLayout from "@/components/diff-review/reviewLayout";
 import type { ChangesReview } from "@/shell/ChangesReview";
 import type { PullRequestPanel } from "@/shell/PullRequestPanel";
 import { stopFilePosition } from "@/shell/filePositionState";
@@ -33,6 +34,13 @@ const captured = vi.hoisted(() => ({
   review: null as ComponentProps<typeof ChangesReview> | null,
 }));
 
+// Unmeasured counts as wide; a test sets a width to see the narrow page's popover tree.
+const pageWidth = vi.hoisted(() => ({ value: null as number | null }));
+vi.mock("@/components/diff-review/reviewLayout", async (importOriginal) => ({
+  ...(await importOriginal<typeof ReviewLayout>()),
+  useElementWidth: () => pageWidth.value,
+}));
+
 vi.mock("./FilesPageTree", () => ({
   FilesPageTree: (props: ComponentProps<typeof FilesPageTree>) => {
     captured.tree = props;
@@ -44,12 +52,37 @@ vi.mock("./FilesPageViewer", () => ({
     captured.viewer = props;
     return (
       <div data-testid="file-viewer">
-        {props.toolbarLeading}
+        {props.toolbarTrailing}
         {props.path}
       </div>
     );
   },
 }));
+// The session's PR page route; null (classic) unless a test gives one.
+const pageRoute = vi.hoisted(() => ({
+  value: null as { route: "direct" | "server"; key: string } | null | "loading",
+  asked: 0,
+}));
+vi.mock("@/pullRequestPage/pullRequestPageRoute", () => ({
+  usePullRequestPageRoute: () => {
+    pageRoute.asked += 1;
+    return pageRoute.value;
+  },
+}));
+// Pull Requests v2: off unless a test turns it on.
+const pullRequestsV2 = vi.hoisted(() => ({ on: false }));
+vi.mock("@/lib/workspaceSurfaces", () => ({ usePullRequestsV2: () => pullRequestsV2.on }));
+const newPage = vi.hoisted(() => ({ props: null as Record<string, unknown> | null, loads: 0 }));
+// The factory runs when the page's module is first imported, which `loads` counts.
+vi.mock("./PullRequestPlaceView", () => {
+  newPage.loads += 1;
+  return {
+    PullRequestPlaceView: (props: Record<string, unknown>) => {
+      newPage.props = props;
+      return <div data-testid="new-pull-request-place" />;
+    },
+  };
+});
 vi.mock("@/shell/PullRequestPanel", () => ({
   PullRequestPanel: (props: ComponentProps<typeof PullRequestPanel>) => {
     captured.list = props;
@@ -85,6 +118,7 @@ function renderView(
     registerLeaveGuard,
     permissionLevel,
     keyboardTarget,
+    files = {},
   }: Partial<
     Pick<
       WorkspacePlaceViewProps,
@@ -94,38 +128,61 @@ function renderView(
       | "position"
       | "registerLeaveGuard"
       | "keyboardTarget"
-    > & { permissionLevel: number | null }
+    > & {
+      permissionLevel: number | null;
+      files: Partial<WorkspacePlaceViewProps["files"]>;
+    }
   > = {},
 ) {
+  type FileSettings = WorkspacePlaceViewProps["files"];
+  const fileSettings = {
+    onSortChange: vi.fn<FileSettings["onSortChange"]>(),
+    onShowHiddenChange: vi.fn<FileSettings["onShowHiddenChange"]>(),
+  };
   const onNavigate = vi.fn();
   const onOpen = vi.fn();
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  // The settings follow each change, as the sidebar's preferences do.
+  function View() {
+    const [sort, setSort] = useState<FileSettings["sort"]>(files.sort ?? "recent");
+    const [showHidden, setShowHidden] = useState(files.showHidden ?? false);
+    return (
+      <WorkspacePlaceView
+        conversationId="conv_1"
+        place={place}
+        filesTab={filesTab}
+        active={active}
+        onNavigate={onNavigate}
+        onOpen={onOpen}
+        onCommentOnFile={onCommentOnFile}
+        files={{
+          permissionLevel,
+          ...files,
+          sort,
+          showHidden,
+          onSortChange: (next) => {
+            fileSettings.onSortChange(next);
+            setSort(next);
+          },
+          onShowHiddenChange: (next) => {
+            fileSettings.onShowHiddenChange(next);
+            setShowHidden(next);
+          },
+        }}
+        position={position}
+        registerLeaveGuard={registerLeaveGuard}
+        keyboardTarget={keyboardTarget}
+      />
+    );
+  }
   render(
     <QueryClientProvider client={client}>
       <TooltipProvider>
-        <WorkspacePlaceView
-          conversationId="conv_1"
-          place={place}
-          filesTab={filesTab}
-          active={active}
-          onNavigate={onNavigate}
-          onOpen={onOpen}
-          onCommentOnFile={onCommentOnFile}
-          files={{
-            sort: "recent",
-            onSortChange: vi.fn(),
-            showHidden: false,
-            onShowHiddenChange: vi.fn(),
-            permissionLevel,
-          }}
-          position={position}
-          registerLeaveGuard={registerLeaveGuard}
-          keyboardTarget={keyboardTarget}
-        />
+        <View />
       </TooltipProvider>
     </QueryClientProvider>,
   );
-  return { onNavigate, onOpen };
+  return { onNavigate, onOpen, fileSettings };
 }
 
 const toggleCommands = () =>
@@ -141,11 +198,25 @@ const pressToggleChord = (target: Element | Window = window) =>
   });
 
 beforeEach(() => {
+  pageWidth.value = null;
+  pageRoute.value = null;
+  pageRoute.asked = 0;
+  pullRequestsV2.on = false;
+  newPage.props = null;
   window.localStorage.clear();
   for (const key of Object.keys(captured) as (keyof typeof captured)[]) captured[key] = null;
   usePaletteCommandsStore.setState({ groups: {} });
 });
 afterEach(cleanup);
+
+// First in the file, before any test could import the page.
+describe("with Pull Requests v2 off", () => {
+  it("loads none of the new pull request page", () => {
+    renderView({ kind: "pulls" });
+    expect(screen.getByTestId("pull-request-list")).toBeInTheDocument();
+    expect(newPage.loads).toBe(0);
+  });
+});
 
 describe("Files tab", () => {
   it("shows the tree beside an Open a file state until a file is chosen", () => {
@@ -179,6 +250,13 @@ describe("Files tab", () => {
       { place: { kind: "files", path: "src/c.ts" } },
       { opener: "user", disposition: "new" },
     );
+    // A breadcrumb pick steps the same tab, through the navigation its unsaved-edit guard holds.
+    onNavigate.mockClear();
+    captured.viewer!.onOpenFile!("src/d.ts");
+    expect(onNavigate.mock.calls).toEqual([
+      [{ kind: "files", path: "src/d.ts" }, { replace: false }],
+    ]);
+    expect(onOpen).toHaveBeenCalledTimes(1);
   });
 
   it("shows the file at its cited lines and opens its changes there for Show changes", () => {
@@ -205,15 +283,25 @@ describe("Files tab", () => {
     );
   });
 
-  it("prefers the tab's own citation and passes its leave guard to the viewer", () => {
+  it("prefers the tab's own citation and passes its leave guard and linked comment to the viewer", () => {
     const citation = { line: 9 };
     const registerLeaveGuard = vi.fn(() => () => {});
     renderView(
-      { kind: "files", path: "a.ts", line: { start: 3 } },
+      { kind: "files", path: "a.ts", line: { start: 3 }, comment: "c1" },
       { position: citation, registerLeaveGuard },
     );
     expect(captured.viewer!.position).toBe(citation);
     expect(captured.viewer!.registerLeaveGuard).toBe(registerLeaveGuard);
+    expect(captured.viewer!.commentId).toBe("c1");
+  });
+
+  it("opens a comment's thread in the same tab, as a comment link does", () => {
+    const { onNavigate } = renderView({ kind: "files", path: "a.ts" });
+    captured.viewer!.onOpenComment!("c1");
+    expect(onNavigate).toHaveBeenCalledWith(
+      { kind: "files", path: "a.ts", comment: "c1" },
+      { replace: false },
+    );
   });
 
   it("gives the file's viewer the session's permission level, so a viewer can't edit", () => {
@@ -306,6 +394,96 @@ describe("Files tab", () => {
     expect(screen.getAllByRole("button", { name: "Hide Files Tree" })).toHaveLength(1);
   });
 
+  it("keeps the tree's options in the tree's own header, not the toolbar", () => {
+    const { fileSettings } = renderView({ kind: "files", path: "a.ts" });
+    expect(
+      within(screen.getByTestId("file-viewer")).queryByRole("button", {
+        name: /^Tree options/,
+      }),
+    ).toBeNull();
+    act(() => captured.tree!.onSortChange("size"));
+    expect(fileSettings.onSortChange).toHaveBeenCalledWith("size");
+    expect(captured.tree!.sort).toBe("size");
+  });
+
+  it("shows hidden files when an all-hidden workspace's tree asks", () => {
+    const { fileSettings } = renderView({ kind: "files", path: "a.ts" });
+    act(() => captured.tree!.onShowHiddenChange(true));
+    expect(fileSettings.onShowHiddenChange).toHaveBeenCalledTimes(1);
+    expect(fileSettings.onShowHiddenChange).toHaveBeenCalledWith(true);
+    expect(captured.tree!.showHidden).toBe(true);
+  });
+
+  it("leaves the options to ⌘K while the tree is hidden", async () => {
+    renderView({ kind: "files", path: "a.ts" });
+    await userEvent.click(screen.getByRole("button", { name: "Hide Files Tree" }));
+    expect(registeredPaletteCommands().some((row) => row.id === "files-tree-hidden")).toBe(true);
+  });
+
+  it("leaves the options to ⌘K on a narrow page, whose tree opens as a popover", async () => {
+    pageWidth.value = 400;
+    renderView({ kind: "files", path: "a.ts" });
+    await userEvent.click(screen.getByRole("button", { name: "Show Files Tree" }));
+    expect(screen.getByRole("dialog", { name: "Workspace files" })).toBeInTheDocument();
+    expect(registeredPaletteCommands().some((row) => row.id === "files-tree-hidden")).toBe(true);
+  });
+
+  it("sorts the tree and shows hidden files from ⌘K, for the keyboard target only", () => {
+    renderView({ kind: "files", path: "a.ts" }, { keyboardTarget: false });
+    const { fileSettings } = renderView(
+      { kind: "files", path: "b.ts" },
+      { files: { showHidden: true } },
+    );
+    const listed = registeredPaletteCommands().filter(
+      (row) => row.id.startsWith("files-tree-") && row.availability?.available !== false,
+    );
+    // The current order isn't offered again.
+    expect(listed.map((row) => row.label)).toEqual([
+      "Sort Files Tree by Filename",
+      "Sort Files Tree by Size",
+      "Sort Files Tree by Type",
+      "Hide Hidden Files",
+      "Show Git-Ignored Files",
+    ]);
+    act(() => listed.find((row) => row.label === "Sort Files Tree by Type")!.run());
+    expect(fileSettings.onSortChange).toHaveBeenCalledWith("type");
+    act(() => listed.find((row) => row.label === "Hide Hidden Files")!.run());
+    expect(fileSettings.onShowHiddenChange).toHaveBeenCalledWith(false);
+    // The rows follow: the new order isn't offered, and hidden files can be shown again.
+    expect(
+      registeredPaletteCommands()
+        .filter((row) => row.id.startsWith("files-tree-") && row.availability?.available !== false)
+        .map((row) => row.label),
+    ).toEqual([
+      "Sort Files Tree by Filename",
+      "Sort Files Tree by Last edited",
+      "Sort Files Tree by Size",
+      "Show Hidden Files",
+      "Show Git-Ignored Files",
+    ]);
+  });
+
+  it("shows git-ignored files from the tree and ⌘K, off by default and kept per device", () => {
+    renderView({ kind: "files", path: "a.ts" });
+    expect(captured.tree!.showIgnored).toBe(false);
+    act(() => captured.tree!.onShowIgnoredChange(true));
+    expect(captured.tree!.showIgnored).toBe(true);
+    expect(window.localStorage.getItem("omnigent:files-tree-show-ignored")).toBe("true");
+
+    const hide = registeredPaletteCommands().find((row) => row.id === "files-tree-ignored")!;
+    expect(hide.label).toBe("Hide Git-Ignored Files");
+    act(() => hide.run());
+    expect(captured.tree!.showIgnored).toBe(false);
+    expect(window.localStorage.getItem("omnigent:files-tree-show-ignored")).not.toBe("true");
+  });
+
+  it("gives the tree's ⌘K commands to the keyboard target only, while both trees stay on screen", () => {
+    renderView({ kind: "files", path: "a.ts" }, { keyboardTarget: false });
+    expect(captured.tree).toMatchObject({ active: true, commandsActive: false });
+    renderView({ kind: "files", path: "b.ts" }, { keyboardTarget: true });
+    expect(captured.tree).toMatchObject({ active: true, commandsActive: true });
+  });
+
   it("leaves ⌘K and ⇧⌘E to the keyboard target when two Files places are on screen", () => {
     renderView({ kind: "files", path: "a.ts" }, { keyboardTarget: false });
     renderView({ kind: "files", path: "b.ts" }, { keyboardTarget: true });
@@ -313,6 +491,70 @@ describe("Files tab", () => {
     pressToggleChord();
     expect(screen.getAllByRole("button", { name: "Show Files Tree" })).toHaveLength(1);
     expect(screen.getAllByRole("button", { name: "Hide Files Tree" })).toHaveLength(1);
+  });
+});
+
+describe("which pull request page a tab shows", () => {
+  const PULL = {
+    kind: "pull",
+    url: "https://github.com/acme/app/pull/7",
+    view: "summary",
+  } as const;
+
+  beforeEach(() => {
+    pullRequestsV2.on = true;
+  });
+
+  it.each([
+    ["the session's pull requests", { kind: "pulls" } as const],
+    ["one pull request", PULL],
+  ])("shows the new page for %s where the session's route serves it", async (_label, place) => {
+    pageRoute.value = { route: "server", key: "server:conv_1" };
+    renderView(place);
+    expect(await screen.findByTestId("new-pull-request-place")).toBeInTheDocument();
+    expect(newPage.props).toMatchObject({ conversationId: "conv_1", place, active: true });
+    expect(screen.queryByTestId("pull-request-list")).toBeNull();
+    expect(screen.queryByTestId("pull-request-page")).toBeNull();
+  });
+
+  it.each([
+    ["the session's pull requests", { kind: "pulls" } as const, "pull-request-list"],
+    ["one pull request", PULL, "pull-request-page"],
+  ])("shows the classic page for %s without such a route", async (_label, place, classic) => {
+    renderView(place);
+    expect(await screen.findByTestId(classic)).toBeInTheDocument();
+    expect(screen.queryByTestId("new-pull-request-place")).toBeNull();
+  });
+
+  it.each([
+    ["the session's pull requests", { kind: "pulls" } as const, "pull-request-list"],
+    ["one pull request", PULL, "pull-request-page"],
+  ])(
+    "shows the classic page for %s with Pull Requests v2 off, without asking for a route",
+    (_label, place, classic) => {
+      pullRequestsV2.on = false;
+      for (const route of [
+        { route: "server", key: "server:conv_1" } as const,
+        "loading" as const,
+      ]) {
+        pageRoute.value = route;
+        renderView(place);
+        expect(screen.getByTestId(classic)).toBeInTheDocument();
+        expect(screen.queryByTestId("new-pull-request-place")).toBeNull();
+        cleanup();
+      }
+      expect(pageRoute.asked).toBe(0);
+    },
+  );
+
+  it("shows neither page while the route is being decided", async () => {
+    pageRoute.value = "loading";
+    renderView(PULL);
+    // The lazy view's Suspense fallback looks the same; wait until the loaded view asks the route.
+    await waitFor(() => expect(pageRoute.asked).toBeGreaterThan(0));
+    expect(screen.getByTestId("workspace-pull-request-place")).toBeEmptyDOMElement();
+    expect(screen.queryByTestId("pull-request-page")).toBeNull();
+    expect(screen.queryByTestId("new-pull-request-place")).toBeNull();
   });
 });
 
@@ -353,6 +595,16 @@ describe("pull request tab", () => {
     );
     onNavigate.mockClear();
     captured.page!.onSectionChange("comments");
+    expect(onNavigate).not.toHaveBeenCalled();
+  });
+
+  it("opens or selects the session's pull requests tab from a pull request's page", () => {
+    const { onNavigate, onOpen } = renderView({ kind: "pull", url: PR, view: "summary" });
+    captured.page!.onShowAllPullRequests();
+    expect(onOpen).toHaveBeenCalledWith(
+      { place: { kind: "pulls" } },
+      { opener: "user", disposition: "focus" },
+    );
     expect(onNavigate).not.toHaveBeenCalled();
   });
 
@@ -405,6 +657,41 @@ describe("Changes tab", () => {
       { kind: "changes", path: "src/app.ts" },
       { replace: false },
     );
+  });
+
+  it("hands the review the visit's comparison, a linked range's too, and records what it shows", async () => {
+    const { onNavigate } = renderView({ kind: "changes", range: { base: "v1.2" } });
+    await screen.findByTestId("changes-review");
+    expect(captured.review?.comparison).toEqual({ kind: "typed", base: "v1.2", head: "" });
+    cleanup();
+
+    const saved = { kind: "saved", intent: "branch-point" } as const;
+    const view = renderView({ kind: "changes", path: "a.go", comparison: saved });
+    await screen.findByTestId("changes-review");
+    expect(captured.review?.comparison).toEqual(saved);
+    const typed = { kind: "typed", base: "main", head: "" } as const;
+    captured.review!.onComparisonShown!(typed, { step: true, root: null });
+    expect(view.onNavigate).toHaveBeenCalledWith(
+      { kind: "changes", path: "a.go", comparison: typed },
+      { replace: false },
+    );
+    // A worktree's review records its folder with the comparison.
+    captured.review!.onComparisonShown!(typed, { step: true, root: "/repo/.worktrees/wt" });
+    expect(view.onNavigate).toHaveBeenLastCalledWith(
+      { kind: "changes", path: "a.go", comparison: typed, comparisonRoot: "/repo/.worktrees/wt" },
+      { replace: false },
+    );
+    expect(onNavigate).not.toHaveBeenCalled();
+    cleanup();
+
+    // A visit recorded in a worktree hands the review that folder, and a workspace visit none.
+    renderView({ kind: "changes", comparison: typed, comparisonRoot: "/repo/.worktrees/wt" });
+    await screen.findByTestId("changes-review");
+    expect(captured.review?.comparisonRoot).toBe("/repo/.worktrees/wt");
+    cleanup();
+    renderView({ kind: "changes", comparison: typed });
+    await screen.findByTestId("changes-review");
+    expect(captured.review?.comparisonRoot).toBeNull();
   });
 
   it("opens a file from the review's tree in a Diffs tab of its own, keeping the range", async () => {
