@@ -162,6 +162,8 @@ class ProjectMemoryCaller:
     may_edit: bool
     main_session: bool = True
     branch_session_id: str | None = None
+    # The call came from the session itself, not a sub-agent acting for it.
+    own_session: bool = True
 
     def working_state(self) -> str | None:
         """The working-state document this caller keeps: its branch's copy, or the role's."""
@@ -227,6 +229,15 @@ def require_project_memory_write(caller: ProjectMemoryCaller, path: str) -> None
         if not caller.main_session and path == working_state_path(caller.identity_id):
             raise OmnigentError(
                 "Only the role's own session updates its working state", code=ErrorCode.FORBIDDEN
+            )
+        # Likewise a branch's copy: its sub-agents read it but leave it to the branch.
+        if (
+            caller.branch_session_id is not None
+            and not caller.own_session
+            and path == branch_working_state_path(caller.identity_id, caller.branch_session_id)
+        ):
+            raise OmnigentError(
+                "Only the branch itself updates its working state", code=ErrorCode.FORBIDDEN
             )
         branches = f"{identity_area(caller.identity_id)}/{BRANCHES}"
         own = (

@@ -436,6 +436,7 @@ def _load_ladders(now: float) -> dict[str, ProjectState]:
                     at=float(review["at"]),
                     activity_at=int(review["activity_at"]),
                     settled=bool(review.get("settled", True)),
+                    position=int(review.get("position", 0)),
                 )
                 for role_id, review in (entry.get("memory_reviews") or {}).items()
             }
@@ -1540,17 +1541,50 @@ class ReliabilityLoop:
                 state.memory_reviews.pop(role_id, None)
                 continue
             last = state.memory_reviews.get(role_id)
-            if last is not None:
-                memory_review.settle(last, status=view.status, activity_at=view.activity_at)
+            if last is None:
+                # Turning reviews on (or a new role) starts from here, not from old work.
+                state.memory_reviews[role_id] = memory_review.baseline(
+                    activity_at=view.activity_at, position=view.position
+                )
+                continue
+            if not last.settled and view.status == "idle" and view.position > last.position:
+                memory_review.settle(
+                    last,
+                    status=view.status,
+                    activity_at=view.activity_at,
+                    position=view.position,
+                    user_turns=await self._user_turns_since(view.id, last.at),
+                )
             if sent >= memory_review.MAX_PER_PASS or not memory_review.review_due(
-                last, review, status=view.status, activity_at=view.activity_at, now=now
+                last,
+                review,
+                status=view.status,
+                activity_at=view.activity_at,
+                position=view.position,
+                now=now,
             ):
                 continue
             await self._send(
-                view.id, memory_review.review_message(last.at if last else None), project.user_id
+                view.id, memory_review.review_message(last.at or None), project.user_id
             )
-            state.memory_reviews[role_id] = RoleReview(at=now, activity_at=view.activity_at)
+            state.memory_reviews[role_id] = RoleReview(
+                at=now, activity_at=view.activity_at, position=view.position
+            )
             sent += 1
+
+    async def _user_turns_since(self, session_id: str, since: float) -> int:
+        """How many user messages *session_id* got after *since*, newest first, up to 20."""
+        conversations = self._notifications.inputs.conversations
+        page = await asyncio.to_thread(
+            conversations.list_items, session_id, limit=20, order="desc", type="message"
+        )
+        # Item times are whole seconds, so the review prompt itself counts.
+        floor, count = int(since), 0
+        for item in getattr(page, "data", page) or []:
+            if (getattr(item, "created_at", 0) or 0) < floor:
+                break
+            count += getattr(item.data, "role", None) == "user"
+        return count
 
     # -- periodic review -----------------------------------------------------
 

@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import type { ProjectIdentityBranch } from "@/lib/projectsApi";
 
-import { SidebarBranchRows, branchName } from "./SidebarBranchRows";
+import { SidebarBranchRows, branchName, branchSessionIds } from "./SidebarBranchRows";
 
 afterEach(cleanup);
 
@@ -58,5 +58,13 @@ describe("a role's branches in the sidebar", () => {
     fireEvent.click(screen.getByTestId("sidebar-branch-more"));
     expect(screen.getAllByTestId("sidebar-branch-row")).toHaveLength(5);
     expect(screen.queryByTestId("sidebar-branch-more")).toBeNull();
+  });
+
+  it("collects every listed branch's session, so the folder lists none twice", () => {
+    const listed = new Map([
+      ["lead", { branches: [branch(1), branch(2)] }],
+      ["pm", { branches: [branch(3)] }],
+    ]);
+    expect(branchSessionIds(listed)).toEqual(new Set(["b1", "b2", "b3"]));
   });
 });

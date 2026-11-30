@@ -51,42 +51,60 @@ def review_settings(config: dict[str, Any]) -> ReviewSettings:
 
 @dataclass
 class RoleReview:
-    """When a role was last asked to review its memory, and its session's activity then.
+    """When a role was last asked to review its memory, and how far its session had got.
 
-    ``settled`` turns true once the review's own turn has finished; its activity is then
-    folded into ``activity_at``, so the review alone never makes the next one due.
+    ``position`` counts the session's items, so new work means new items; a rename or a
+    label edit moves ``activity_at`` but adds none. ``settled`` turns true once the
+    review's own turn has finished.
     """
 
     at: float = 0.0
     activity_at: int = 0
     settled: bool = False
+    position: int = 0
 
 
-def settle(last: RoleReview, *, status: str, activity_at: int) -> None:
-    """Absorb the review turn's own activity once the session is idle after it."""
-    if not last.settled and status == "idle" and activity_at > last.at:
-        last.activity_at, last.settled = activity_at, True
+def baseline(*, activity_at: int, position: int) -> RoleReview:
+    """Where a role stood when the loop first saw it with reviews on: no review is due
+    for work done before that, so turning reviews on doesn't review idle roles."""
+    return RoleReview(at=0.0, activity_at=activity_at, settled=True, position=position)
+
+
+def settle(
+    last: RoleReview, *, status: str, activity_at: int, position: int, user_turns: int
+) -> None:
+    """Absorb the review turn once the session is idle after it.
+
+    :param user_turns: User turns added since the review was sent. Only when the review
+        prompt is the one is the turn absorbed; when a person also wrote, nothing is,
+        so the next review (after the interval) covers what they asked.
+    """
+    if last.settled or status != "idle" or position <= last.position:
+        return
+    last.settled = True
+    if user_turns <= 1:
+        last.activity_at, last.position = activity_at, position
 
 
 def review_due(
-    last: RoleReview | None,
+    last: RoleReview,
     settings: ReviewSettings,
     *,
     status: str,
     activity_at: int,
+    position: int,
     now: float,
 ) -> bool:
     """Whether to ask a role to review its memory now.
 
-    Only an idle session whose work is new since the last review, finished at least
-    ``idle_s`` ago, and at least ``interval_s`` after the last review.
+    Only an idle session with new items since the last review (or its baseline), quiet
+    for at least ``idle_s``, and at least ``interval_s`` after the last review. A review
+    still running, or one that never ran, adds no new work of its own, so it isn't
+    retried until the role does more.
     """
     if status != "idle" or activity_at <= 0 or now - activity_at < settings.idle_s:
         return False
-    if last is None:
-        return True
-    # An unsettled review either is still running or never ran: retry after the interval.
-    return activity_at > last.activity_at and now - last.at >= settings.interval_s
+    return position > last.position and now - last.at >= settings.interval_s
 
 
 def review_message(since: float | None) -> str:

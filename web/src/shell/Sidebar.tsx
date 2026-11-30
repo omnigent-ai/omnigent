@@ -202,7 +202,7 @@ import {
 import { PersonaAvatar } from "@/components/PersonaAvatar";
 import type { ProjectIdentityBranch } from "@/lib/projectsApi";
 import { useProjectIdentities } from "@/projectHome/useProjectIdentities";
-import { SidebarBranchRows } from "./SidebarBranchRows";
+import { SidebarBranchRows, branchSessionIds } from "./SidebarBranchRows";
 import {
   sidebarPersonaName,
   useOrchestratorSessionIds,
@@ -1843,6 +1843,25 @@ function ProjectFolder({
   }, [expanded, name, watchedRows, registerFolder]);
   useEffect(() => () => registerFolder(name, null), [expanded, name, registerFolder]);
   const pinnedSet = useMemo(() => new Set(pinnedConversationIds), [pinnedConversationIds]);
+  // Each role's live branches, nested under its row in the Team group.
+  const identities = useProjectIdentities(expanded && !archived ? projectId : null);
+  const branchesByMainSession = useMemo(() => {
+    const byMain = new Map<string, { role: string; branches: ProjectIdentityBranch[] }>();
+    for (const identity of identities.data ?? []) {
+      if (identity.active_session_id && identity.branches?.length) {
+        byMain.set(identity.active_session_id, {
+          role: identity.builtin ? "Lead" : identity.name,
+          branches: identity.branches,
+        });
+      }
+    }
+    return byMain;
+  }, [identities.data]);
+  // An open branch is already listed under its role, not again as a session row.
+  const listedBranchIds = useMemo(
+    () => branchSessionIds(branchesByMainSession),
+    [branchesByMainSession],
+  );
   const conversations = useMemo(() => {
     // Union the folder's own pages with its members from the globally-loaded
     // window, window rows winning: those carry the move overlay
@@ -1869,6 +1888,7 @@ function ProjectFolder({
               mainSessionIds,
             ) &&
             (archived || !isSessionPinned(c, pinnedSet)) &&
+            !listedBranchIds.has(c.id) &&
             (!hideWorkers || c.id === activeConversationId || !isAgentCreatedWorker(c)),
         ),
         activeOverride,
@@ -1880,6 +1900,7 @@ function ProjectFolder({
   }, [
     hideWorkers,
     activeConversationId,
+    listedBranchIds,
     query.data,
     sharedPersonaRows,
     windowConversations,
@@ -1899,20 +1920,6 @@ function ProjectFolder({
   // Each expansion, archive switch or re-sort restarts the page count and auto-load
   // budget; when paginated, the open session is never left hidden.
   const listScope = JSON.stringify([expanded, archived, sortBy]);
-  // Each role's live branches, nested under its row in the Team group.
-  const identities = useProjectIdentities(expanded && !archived ? projectId : null);
-  const branchesByMainSession = useMemo(() => {
-    const byMain = new Map<string, { role: string; branches: ProjectIdentityBranch[] }>();
-    for (const identity of identities.data ?? []) {
-      if (identity.active_session_id && identity.branches?.length) {
-        byMain.set(identity.active_session_id, {
-          role: identity.builtin ? "Lead" : identity.name,
-          branches: identity.branches,
-        });
-      }
-    }
-    return byMain;
-  }, [identities.data]);
   const agentRow = useCallback(
     (row: Conversation) => isProjectAgentRow(row, mainSessionIds),
     [mainSessionIds],

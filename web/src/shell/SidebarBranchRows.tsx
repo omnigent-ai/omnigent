@@ -15,6 +15,15 @@ import {
 /** Branches shown under a role before the rest fold into "+N more". */
 export const VISIBLE_BRANCHES = 3;
 
+/** Every listed branch's session id, so the folder doesn't also list them as sessions. */
+export function branchSessionIds(
+  byMainSession: ReadonlyMap<string, { branches: readonly ProjectIdentityBranch[] }>,
+): Set<string> {
+  return new Set(
+    [...byMainSession.values()].flatMap(({ branches }) => branches.map((b) => b.session_id)),
+  );
+}
+
 /** A branch's name under its role, e.g. "Lead · 01". */
 export function branchName(role: string, number: number): string {
   return `${role} · ${String(number).padStart(2, "0")}`;

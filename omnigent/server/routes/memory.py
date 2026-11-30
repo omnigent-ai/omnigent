@@ -256,6 +256,7 @@ def create_memory_router(
             may_edit=False,
             main_session=role is not None and branch is None and root.id == source.id,
             branch_session_id=branch,
+            own_session=root.id == source.id,
         )
 
     def session_caller(

@@ -639,31 +639,51 @@ async def test_a_role_reviews_its_memory_once_after_finished_work(world) -> None
         SimpleNamespace(id="pm", name="PM", active_session_id="pm-session")
     ]
     pm = world.conversations.convs["pm-session"] = FakeConv("pm-session", updated_at=1000)
+    items: list[Any] = []
+    world.conversations.list_items = lambda *a, **k: SimpleNamespace(data=items[::-1])
     hour = 60 * MINUTE
 
     def reviews() -> list[str]:
         return [text for sid, text in world.inputs.sent if sid == "pm-session"]
 
-    # Not while the work is fresh, then once it has sat idle; the idle Lead has no new work.
-    await world.loop.check_project("p1", None, now=1000 + 10 * MINUTE)
-    assert reviews() == []
+    def turn(at: float, *roles: str) -> None:
+        """New items in the role's session: a user message, a reply, and so on."""
+        for role in roles:
+            items.append(SimpleNamespace(created_at=int(at), data=SimpleNamespace(role=role)))
+        pm.next_position += len(roles)
+        pm.updated_at = int(at)
+
+    # Turning reviews on reviews nothing done before: an idle role is left alone.
     await world.loop.check_project("p1", None, now=1000 + 16 * MINUTE)
+    await world.loop.check_project("p1", None, now=1000 + 25 * hour)
+    assert reviews() == []
+    # New work, once it has sat idle, gets a review.
+    turn(1000 + 25 * hour, "user", "assistant")
+    await world.loop.check_project("p1", None, now=1000 + 25 * hour + 10 * MINUTE)
+    assert reviews() == []
+    review_at = 1000 + 25 * hour + 16 * MINUTE
+    await world.loop.check_project("p1", None, now=review_at)
     assert len(reviews()) == 1 and reviews()[0].startswith("[System: Memory review]\n")
-    assert [sid for sid, _ in world.inputs.sent] == ["pm-session"]
-    # The review's own turn isn't new work, even a day later and after a restart.
-    pm.updated_at = int(1000 + 17 * MINUTE)
-    await world.loop.check_project("p1", None, now=1000 + 20 * MINUTE)
+    # The review's own turn isn't new work, even after a restart; a rename isn't either.
+    turn(review_at, "user", "assistant")
+    await world.loop.check_project("p1", None, now=review_at + MINUTE)
     restarted = world.new_loop()
-    restarted.app.state.memory_available = lambda: True
-    await restarted.check_project("p1", None, now=1000 + 25 * hour)
+    pm.updated_at = int(review_at + 2 * hour)  # renamed
+    await restarted.check_project("p1", None, now=review_at + 26 * hour)
     assert len(reviews()) == 1
     # New work after the interval gets the next review.
-    pm.updated_at = int(1000 + 26 * hour)
-    await restarted.check_project("p1", None, now=1000 + 26 * hour + 16 * MINUTE)
+    turn(review_at + 27 * hour, "user", "assistant")
+    second_at = review_at + 27 * hour + 16 * MINUTE
+    await restarted.check_project("p1", None, now=second_at)
     assert len(reviews()) == 2 and "since your last memory review" in reviews()[1]
+    # A person writing during the review isn't absorbed: the next review covers it.
+    turn(second_at, "user", "user", "assistant")
+    await restarted.check_project("p1", None, now=second_at + MINUTE)
+    await restarted.check_project("p1", None, now=second_at + 25 * hour)
+    assert len(reviews()) == 3
     # Turning it off forgets the schedule.
     project.config["memory_review"] = {"enabled": False}
-    await restarted.check_project("p1", None, now=1000 + 27 * hour)
+    await restarted.check_project("p1", None, now=second_at + 26 * hour)
     assert restarted.state["p1"].memory_reviews == {}
 
 

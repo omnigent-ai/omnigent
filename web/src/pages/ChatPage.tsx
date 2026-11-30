@@ -2683,7 +2683,12 @@ function ComposerImpl(
     () => composerContextFromLabels(composerSession?.labels),
     [composerSession?.labels],
   );
-  const sessionWorkspace = composerSession?.workspace;
+  // A side chat (a role's branch, say) runs on its parent's runner, in its workspace.
+  const ownWorkspace = composerSession?.workspace?.trim() ? composerSession.workspace : null;
+  const { session: sideChatParent } = useSession(
+    ownWorkspace === null ? (composerSession?.sideChatParentId ?? null) : null,
+  );
+  const sessionWorkspace = ownWorkspace ?? sideChatParent?.workspace;
   const composerWorkspace = sessionWorkspace?.trim()
     ? sessionWorkspace
     : hydratedComposerContext.workingDirectory.kind === "selected"
@@ -2693,7 +2698,7 @@ function ComposerImpl(
   // the branch comes from the host's `git worktree list`, never a PR head.
   const composerGit = useComposerGitStatus({
     sessionId: composerSessionId,
-    hostId: composerSession?.hostId ?? null,
+    hostId: composerSession?.hostId ?? sideChatParent?.hostId ?? null,
     workspace: composerWorkspace ?? null,
     creationBranch: composerSession?.gitBranch ?? composerBranch ?? null,
   });

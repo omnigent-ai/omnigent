@@ -369,6 +369,13 @@ async def test_a_roles_branch_keeps_its_own_working_state(client, db_uri):
     ).status_code == 403
     # It writes the role's other notes and reads the main document.
     assert (await put(branch_agent, "/notes/thread")).status_code == 200
+    # Its sub-agents read the copy but leave it to the branch, as the main session's do.
+    helper = store.create_conversation(parent_conversation_id=branch.id)
+    SqlAlchemyPermissionStore(db_uri).grant(ALICE, helper.id, LEVEL_OWNER)
+    helper_agent = _session_headers(db_uri, helper.id, ALICE)
+    refused = await put(helper_agent, "/working-state", "helper rewrite")
+    assert refused.status_code == 403 and "branch itself" in refused.text
+    assert (await put(helper_agent, "/notes/helper")).status_code == 200
     got = await client.get("/v1/memory/entry", params={"path": main_state}, headers=branch_agent)
     assert got.json()["content"] == "main focus"
     # The main session leaves branches alone.
