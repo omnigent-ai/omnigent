@@ -13572,8 +13572,8 @@ def test_a_message_overflowing_a_capped_input_box_is_delivered(
     """
     A message taller than the capped input box is submitted once its end shows.
 
-    The box hides the ``❯`` row under a "↑ N more" rule, which read as an
-    overlay: the draft wait and the composer wait timed out undelivered.
+    The box hides the ``❯`` row under a "↑ N more" rule, so the draft must be
+    read from the visible rows for the paste to be seen and verified.
     """
     bridge_dir = _picker_bridge_dir(tmp_path)
     composer = _EditableComposer(draft, cursor=len(draft), box_rows=3)
