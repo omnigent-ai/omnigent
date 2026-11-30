@@ -22,7 +22,15 @@ import type * as UseTerminalsModule from "@/hooks/useTerminals";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 import type { PullRequest, PullRequestAssociation } from "@/hooks/usePullRequests";
 import type * as PanesViewGateModule from "../panesViewGate";
-import { resetPaneSplitsCache, updatePaneSplit } from "../paneSplitStore";
+import {
+  appPaneTabActions,
+  openTabAsPane,
+  resetAppPanes,
+  setAppPaneHost,
+  usePendingAppPaneDrop,
+} from "../appPanes";
+import { paneDividerDrag } from "../paneDividerDrag";
+import { readPaneSplit, resetPaneSplitsCache, updatePaneSplit } from "../paneSplitStore";
 import { useFileFinderStore } from "@/store/fileFinder";
 import type { TerminalGroup } from "@/lib/terminalGroups";
 import {
@@ -50,6 +58,7 @@ import { registeredPaletteCommands } from "@/test/paletteCommands";
 import type { WorkspacePlaceViewProps } from "./placeViews/WorkspacePlaceView";
 import { treeFileChosen } from "./placeViews/placeViewActions";
 import type { RecentPullRequestFacts } from "./recentPullRequestRow";
+import type * as UseTabStripWidth from "./useTabStripWidth";
 import { SHELL_LIST_LIMIT_MS } from "./terminalTabConnection";
 import { OWNER_RECONNECT_HINT, VIEWER_RESUME_HINT } from "./TerminalTabStatus";
 import type * as UseRecentPullRequestFacts from "./useRecentPullRequestFacts";
@@ -137,6 +146,19 @@ vi.mock("../useFloatingPanes", () => ({
   useFloatingPanes: () => floatingPanes.on,
   useFloatingPanesShown: () => floatingPanes.on && floatingPanes.wide,
 }));
+
+// How many strip entries the strip shares its width among, as the panel last said.
+const stripWidthCounts = vi.hoisted(() => ({ latest: -1 }));
+vi.mock("./useTabStripWidth", async (importOriginal) => {
+  const actual = await importOriginal<typeof UseTabStripWidth>();
+  return {
+    ...actual,
+    useTabStripWidth: (...args: Parameters<typeof actual.useTabStripWidth>) => {
+      stripWidthCounts.latest = args[0];
+      return actual.useTabStripWidth(...args);
+    },
+  };
+});
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 // A shell that couldn't end is still running, so its toast stays until the person dismisses it.
@@ -239,6 +261,7 @@ afterEach(() => {
   resetTerminalPlacement();
   resetTerminalOpenRequestsForTests();
   resetTerminalGroupsCache();
+  resetAppPanes();
   window.localStorage.clear();
 });
 
@@ -1948,5 +1971,522 @@ describe("WorkspaceTabsPanel warm-switch mask", () => {
     // Focus went back into the rail rather than falling to the page body.
     expect(rail.contains(document.activeElement)).toBe(true);
     expect(document.activeElement).not.toBe(document.body);
+  });
+});
+
+const PANE_AGENT_KEY = "terminal:terminal_claude_main";
+
+/** The runner lists shells `ids`, running, with a complete answer. */
+async function listRunningShells(ids: readonly string[]) {
+  const { useTerminals } = await import("@/hooks/useTerminals");
+  vi.mocked(useTerminals).mockReturnValue({
+    terminals: ids.map((id) => ({ id, name: "zsh", session: id, running: true })),
+    isLoading: false,
+    isFetching: false,
+    listCompleteAt: 1,
+    error: null,
+  } as unknown as ReturnType<typeof useTerminals>);
+}
+
+describe("dragging a tab onto the session's panes", () => {
+  const SPLIT: TerminalGroup = {
+    id: "g_drag",
+    split: {
+      layout: { axis: "columns", ratio: 0.5, children: ["terminal:a", "terminal:b"] },
+      focusedKey: "terminal:b",
+    },
+  };
+  const ENTRY_WIDTH = 80;
+  const entries = () => [...document.querySelectorAll<HTMLElement>("[data-tab-strip-entry]")];
+  const centerOf = (entry: HTMLElement) => ({
+    clientX: entries().indexOf(entry) * ENTRY_WIDTH + ENTRY_WIDTH / 2,
+    clientY: 12,
+  });
+  const roots: HTMLElement[] = [];
+
+  beforeEach(() => {
+    panesGate.shown = true;
+    // With floating panes only the main view's panes take a dropped tab, not the sidebar's split.
+    floatingPanes.on = true;
+    // jsdom has no layout: the strip's entries sit in a row for the drag's collisions.
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: Element,
+    ) {
+      const index = entries().indexOf(this as HTMLElement);
+      return index < 0
+        ? new DOMRect(0, 0, 0, 0)
+        : new DOMRect(index * ENTRY_WIDTH, 0, ENTRY_WIDTH, 24);
+    });
+  });
+  afterEach(() => {
+    for (const root of roots.splice(0)) root.remove();
+  });
+
+  /** The session's panes, to the right of the strip. */
+  function panesRoot(conversationId: string, box: DOMRect) {
+    const root = document.body.appendChild(document.createElement("div"));
+    root.dataset.splitPanes = conversationId;
+    root.getBoundingClientRect = () => box;
+    roots.push(root);
+    return root;
+  }
+
+  /** A session with a Diffs tab and a split of shells a and b, shown as one strip entry. */
+  async function openWithSplit(conversationId: string, endShell = vi.fn(async () => true)) {
+    await listRunningShells(["a", "b"]);
+    updateTerminalGroups(conversationId, () => [SPLIT]);
+    renderPanels([
+      {
+        conversationId,
+        appPaneAgentKey: PANE_AGENT_KEY,
+        terminalKeys: ["terminal:a", "terminal:b"],
+        endShell,
+        permissionLevel: LEVEL_OWNER,
+      },
+    ]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "changes" } }, { opener: "user" });
+      await store.open({ place: { kind: "terminal", key: "terminal:a" } }, { opener: "user" });
+      await store.open({ place: { kind: "terminal", key: "terminal:b" } }, { opener: "user" });
+    });
+    await waitFor(() => expect(entries()).toHaveLength(2));
+    return store;
+  }
+
+  function pickUp(entry: HTMLElement) {
+    const start = centerOf(entry);
+    fireEvent.mouseDown(entry.querySelector('[role="tab"]')!, { button: 0, ...start });
+    fireEvent.mouseMove(document, { clientX: start.clientX + 10, clientY: 12 });
+  }
+  const moveTo = async (point: { clientX: number; clientY: number }) =>
+    act(async () => {
+      fireEvent.pointerMove(window, point);
+      fireEvent.mouseMove(document, point);
+    });
+  const release = async (point: { clientX: number; clientY: number }) =>
+    act(async () => {
+      fireEvent.mouseUp(document, point);
+    });
+  const splitEntry = () => entries().find((entry) => /\+1/.test(entry.textContent ?? ""))!;
+
+  it("drags the split's focused shell onto the panes, leaving the other shell in the sidebar", async () => {
+    const conversationId = "s-drag-split-to-pane";
+    const endShell = vi.fn(async () => true);
+    await openWithSplit(conversationId, endShell);
+    panesRoot(conversationId, new DOMRect(1000, 0, 1000, 500));
+    pickUp(splitEntry());
+    const overPanes = { clientX: 1950, clientY: 250 };
+    await moveTo(overPanes);
+    await release(overPanes);
+
+    expect(readPaneSplit(conversationId)).toEqual({
+      layout: { axis: "columns", ratio: 0.5, children: [PANE_AGENT_KEY, "terminal:b"] },
+      focusedKey: "terminal:b",
+    });
+    expect(endShell).not.toHaveBeenCalled();
+  });
+
+  it("drops a shell dragged onto the panes on the side its preview shows, near a diagonal", async () => {
+    const conversationId = "s-drag-shell-keeps-preview-side";
+    await openWithSplit(conversationId);
+    // The agent's pane alone, tall: 1000 wide and 1600 high.
+    panesRoot(conversationId, new DOMRect(1000, 0, 1000, 1600));
+    pickUp(splitEntry());
+    // Half across and two thirds down: Bottom.
+    await moveTo({ clientX: 1500, clientY: 1056 });
+    // Just past the diagonal toward the right: the preview keeps Bottom, and so does the drop.
+    const nearDiagonal = { clientX: 1700, clientY: 1088 };
+    await moveTo(nearDiagonal);
+    await release(nearDiagonal);
+
+    expect(readPaneSplit(conversationId)).toEqual({
+      layout: { axis: "rows", ratio: 0.5, children: [PANE_AGENT_KEY, "terminal:b"] },
+      focusedKey: "terminal:b",
+    });
+  });
+
+  it("puts a tab back when Escape cancels its drag over the panes", async () => {
+    const conversationId = "s-drag-escape";
+    const store = await openWithSplit(conversationId);
+    const tabsBefore = store.tabs().map((tab) => tab.id);
+    panesRoot(conversationId, new DOMRect(1000, 0, 1000, 500));
+    const preview = renderHook(() => usePendingAppPaneDrop(conversationId));
+    const [diffs] = entries();
+    pickUp(diffs!);
+    const overPanes = { clientX: 1950, clientY: 250 };
+    await moveTo(overPanes);
+    // Mid-drag, the preview shows and frames stop taking the pointer.
+    expect(preview.result.current).toMatchObject({ targetKey: PANE_AGENT_KEY, side: "right" });
+    expect(paneDividerDrag.dragging()).toBe(true);
+
+    await act(async () => {
+      fireEvent.keyDown(document, { key: "Escape", code: "Escape" });
+    });
+    expect(preview.result.current).toBeNull();
+    expect(paneDividerDrag.dragging()).toBe(false);
+    // The release that follows drops nothing.
+    await release(overPanes);
+    expect(readPaneSplit(conversationId)).toBeUndefined();
+    expect(store.tabs().map((tab) => tab.id)).toEqual(tabsBefore);
+    expect(screen.getByRole("tab", { name: /^Diffs/ })).toBeVisible();
+  });
+});
+
+describe("a tab shown as a pane", () => {
+  const AGENT_KEY = PANE_AGENT_KEY;
+  const hosts: HTMLElement[] = [];
+  const newHost = () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    hosts.push(host);
+    return host;
+  };
+  beforeEach(() => {
+    panesGate.shown = true;
+  });
+  afterEach(() => {
+    for (const host of hosts.splice(0)) host.remove();
+  });
+
+  it("leaves the strip's width to the tabs it shows, so closing the pane doesn't widen them", async () => {
+    const conversationId = "s-app-pane-width";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY }]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "changes" } }, { opener: "user" });
+      await store.open({ place: { kind: "pulls" } }, { opener: "user", disposition: "new" });
+    });
+    const shownCount = () => screen.getAllByRole("tab").length;
+    const before = stripWidthCounts.latest;
+    expect(before).toBe(shownCount());
+    const paneTab = store.snapshot().selectedTabId!;
+    act(() => {
+      openTabAsPane(conversationId, paneTab, { agentKey: AGENT_KEY });
+      setAppPaneHost(conversationId, paneTab, newHost());
+    });
+    expect(screen.queryAllByRole("tab")).toHaveLength(before - 1);
+    expect(stripWidthCounts.latest).toBe(before - 1);
+    // Closing the pane's tab leaves the strip's tabs as they were.
+    await act(async () => {
+      await store.close(paneTab);
+    });
+    expect(stripWidthCounts.latest).toBe(before - 1);
+  });
+
+  it("renders in its pane while shown there, and back in the strip once its pane goes", async () => {
+    const conversationId = "s-app-pane";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY }]);
+    const session = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await session.store.open({ place: { kind: "changes" } }, { opener: "user" });
+    });
+    const tabId = session.store.snapshot().selectedTabId!;
+    act(() => void openTabAsPane(conversationId, tabId, { agentKey: AGENT_KEY }));
+    const host = newHost();
+    act(() => setAppPaneHost(conversationId, tabId, host));
+    expect(screen.queryByRole("tab", { name: /^Diffs/ })).toBeNull();
+    expect(host.querySelector(`[data-workspace-tab-panel="${tabId}"]`)).toBeTruthy();
+
+    act(() => setAppPaneHost(conversationId, tabId, null));
+    expect(screen.getByRole("tab", { name: /^Diffs/ })).toBeVisible();
+    expect(host.querySelector(`[data-workspace-tab-panel="${tabId}"]`)).toBeNull();
+  });
+
+  it("leaves a New tab behind when the sidebar's last tab becomes a pane, without the keyboard", async () => {
+    const conversationId = "s-app-pane-last-tab";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY }]);
+    const session = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await session.store.open({ place: { kind: "changes" } }, { opener: "user" });
+    });
+    const tabId = session.store.snapshot().selectedTabId!;
+    const outside = newHost().appendChild(document.createElement("button"));
+    outside.focus();
+    act(() => {
+      openTabAsPane(conversationId, tabId, { agentKey: AGENT_KEY });
+      setAppPaneHost(conversationId, tabId, newHost());
+    });
+    // The sidebar isn't left blank: a New tab opens there, and the Diffs pane stays put.
+    await waitFor(() => expect(screen.getByRole("tab", { name: /^New tab/ })).toBeVisible());
+    expect(screen.queryByRole("tab", { name: /^Diffs/ })).toBeNull();
+    expect(
+      session.store.tabs().map((tab) => ("place" in tab ? tab.place.kind : "unknown")),
+    ).toEqual(["changes", "new"]);
+    expect(document.activeElement).toBe(outside);
+    // Only one: the sidebar shows a tab again, so nothing more opens.
+    await act(async () => {});
+    expect(session.store.tabs()).toHaveLength(2);
+    act(() => setAppPaneHost(conversationId, tabId, null));
+  });
+
+  it("takes a closed tab's pane out of the split", async () => {
+    const conversationId = "s-app-pane-close";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY }]);
+    const session = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await session.store.open({ place: { kind: "changes" } }, { opener: "user" });
+    });
+    const tabId = session.store.snapshot().selectedTabId!;
+    act(() => void openTabAsPane(conversationId, tabId, { agentKey: AGENT_KEY }));
+    expect(readPaneSplit(conversationId)).toBeDefined();
+    await act(async () => void session.store.close(tabId));
+    await waitFor(() => expect(readPaneSplit(conversationId)).toBeUndefined());
+  });
+
+  it("keeps the pane when a New tab shown there becomes a tab already open", async () => {
+    const conversationId = "s-app-pane-fill";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY }]);
+    const session = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await session.store.open({ place: { kind: "files" } }, { opener: "user" });
+    });
+    const filesId = session.store.snapshot().selectedTabId!;
+    await act(async () => {
+      await session.store.open({ place: { kind: "new" } }, { opener: "user" });
+    });
+    const newId = session.store.snapshot().selectedTabId!;
+    expect(newId).not.toBe(filesId);
+    act(() => void openTabAsPane(conversationId, newId, { agentKey: AGENT_KEY }));
+    // Choosing Files on the New tab selects the open Files tab: the pane shows it instead.
+    act(() => void session.store.fillNewTab(newId, { kind: "files" }));
+    await waitFor(() =>
+      expect(readPaneSplit(conversationId)).toEqual({
+        layout: { axis: "columns", ratio: 0.5, children: [AGENT_KEY, `app:${filesId}`] },
+        focusedKey: `app:${filesId}`,
+      }),
+    );
+  });
+
+  const openMenuOf = (tabName: RegExp) =>
+    fireEvent.contextMenu(
+      screen.getByRole("tab", { name: tabName }).closest("[data-tab-strip-entry]")!,
+    );
+
+  it("opens beside the chat from its menu, then leaves the strip and renders in its pane", async () => {
+    const conversationId = "s-open-as-pane";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY, permissionLevel: LEVEL_OWNER }]);
+    const session = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await session.store.open({ place: { kind: "changes" } }, { opener: "user" });
+    });
+    const tabId = session.store.snapshot().selectedTabId!;
+    openMenuOf(/^Diffs/);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Open as Pane" }));
+    expect(readPaneSplit(conversationId)).toEqual({
+      layout: { axis: "columns", ratio: 0.5, children: [AGENT_KEY, `app:${tabId}`] },
+      focusedKey: `app:${tabId}`,
+    });
+
+    // The session's view shows the pane and registers its body: the tab moves there.
+    const host = newHost();
+    act(() => setAppPaneHost(conversationId, tabId, host));
+    expect(screen.queryByRole("tab", { name: /^Diffs/ })).toBeNull();
+    expect(host.querySelector(`[data-workspace-tab-panel="${tabId}"]`)).toBeTruthy();
+  });
+
+  it("opens the selected tab as a pane from ⌘K, through the same command", async () => {
+    const conversationId = "s-open-as-pane-palette";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY, permissionLevel: LEVEL_OWNER }]);
+    const session = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await session.store.open({ place: { kind: "changes" } }, { opener: "user" });
+    });
+    const tabId = session.store.snapshot().selectedTabId!;
+    const command = registeredPaletteCommands().find(
+      (each) => each.id === `workspace:${conversationId}:tab-action:open-as-pane`,
+    );
+    expect(command?.label).toBe("Open workspace tab as pane");
+    expect(isCommandAvailable(command!.availability)).toBe(true);
+    act(() => command!.run());
+    expect(readPaneSplit(conversationId)?.layout).toEqual({
+      axis: "columns",
+      ratio: 0.5,
+      children: [AGENT_KEY, `app:${tabId}`],
+    });
+  });
+
+  it("offers no Open as Pane where the session's view can't split", async () => {
+    panesGate.shown = false;
+    const conversationId = "s-no-open-as-pane";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY, permissionLevel: LEVEL_OWNER }]);
+    const session = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await session.store.open({ place: { kind: "changes" } }, { opener: "user" });
+    });
+    openMenuOf(/^Diffs/);
+    expect((await screen.findAllByRole("menuitem", { name: /^Close/ })).length).toBeGreaterThan(0);
+    expect(screen.queryByRole("menuitem", { name: "Open as Pane" })).toBeNull();
+    expect(
+      registeredPaletteCommands().some((each) => each.id.endsWith("tab-action:open-as-pane")),
+    ).toBe(false);
+  });
+
+  it("opens a shell tab beside the chat from its menu, as the same running shell", async () => {
+    const conversationId = "s-shell-open-as-pane";
+    await listRunningShells(["a"]);
+    const endShell = vi.fn(async () => true);
+    renderPanels([
+      {
+        conversationId,
+        appPaneAgentKey: AGENT_KEY,
+        terminalKeys: ["terminal:a"],
+        permissionLevel: LEVEL_OWNER,
+        endShell,
+      },
+    ]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "terminal", key: "terminal:a" } }, { opener: "user" });
+    });
+    openMenuOf(/zsh/);
+    const open = await screen.findByRole("menuitem", { name: "Open as Pane" });
+    expect(open).not.toHaveAttribute("data-disabled");
+    fireEvent.click(open);
+    expect(readPaneSplit(conversationId)).toEqual({
+      layout: { axis: "columns", ratio: 0.5, children: [AGENT_KEY, "terminal:a"] },
+      focusedKey: "terminal:a",
+    });
+    expect(endShell).not.toHaveBeenCalled();
+  });
+
+  it("offers Open as Pane, disabled, for a shell tab whose shell has ended", async () => {
+    const conversationId = "s-ended-shell-open-as-pane";
+    await listRunningShells([]);
+    renderPanels([
+      {
+        conversationId,
+        appPaneAgentKey: AGENT_KEY,
+        terminalKeys: [],
+        permissionLevel: LEVEL_OWNER,
+      },
+    ]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "terminal", key: "terminal:a" } }, { opener: "user" });
+    });
+    fireEvent.contextMenu(screen.getAllByRole("tab")[0]!.closest("[data-tab-strip-entry]")!);
+    expect(await screen.findByRole("menuitem", { name: "Open as Pane" })).toHaveAttribute(
+      "data-disabled",
+    );
+    expect(readPaneSplit(conversationId)).toBeUndefined();
+  });
+
+  it("opens a sidebar split's focused shell as a pane from the split's menu", async () => {
+    const conversationId = "s-split-open-as-pane";
+    await listRunningShells(["a", "b"]);
+    updateTerminalGroups(conversationId, () => [
+      {
+        id: "g_ab",
+        split: {
+          layout: { axis: "columns", ratio: 0.5, children: ["terminal:a", "terminal:b"] },
+          focusedKey: "terminal:b",
+        },
+      },
+    ]);
+    renderPanels([
+      {
+        conversationId,
+        appPaneAgentKey: AGENT_KEY,
+        terminalKeys: ["terminal:a", "terminal:b"],
+        permissionLevel: LEVEL_OWNER,
+      },
+    ]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "terminal", key: "terminal:a" } }, { opener: "user" });
+      await store.open({ place: { kind: "terminal", key: "terminal:b" } }, { opener: "user" });
+    });
+    await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(1));
+    openMenuOf(/\+1/);
+    expect(await screen.findByRole("menuitem", { name: "Close split" })).toBeVisible();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Open as Pane" }));
+    expect(readPaneSplit(conversationId)?.layout).toEqual({
+      axis: "columns",
+      ratio: 0.5,
+      children: [AGENT_KEY, "terminal:b"],
+    });
+    updateTerminalGroups(conversationId, () => []);
+  });
+
+  /** One shell tab, shown as a pane of a split the main view shows. */
+  async function loneShellAsPane(conversationId: string) {
+    await listRunningShells(["a"]);
+    const endShell = vi.fn(async () => true);
+    renderPanels([
+      {
+        conversationId,
+        appPaneAgentKey: AGENT_KEY,
+        terminalKeys: ["terminal:a"],
+        permissionLevel: LEVEL_OWNER,
+        endShell,
+      },
+    ]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "terminal", key: "terminal:a" } }, { opener: "user" });
+    });
+    expect(screen.getByRole("tab", { name: /zsh/ })).toBeVisible();
+    act(() =>
+      updatePaneSplit(conversationId, () => ({
+        layout: { axis: "columns", ratio: 0.5, children: [AGENT_KEY, "terminal:a"] },
+        focusedKey: "terminal:a",
+      })),
+    );
+    renderHook(() => usePublishMainTerminalKeys(conversationId, [AGENT_KEY, "terminal:a"]));
+    // The sidebar keeps a New tab in the shell's place.
+    await waitFor(() =>
+      expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+        expect.stringMatching(/^New tab/),
+      ]),
+    );
+    return { endShell };
+  }
+
+  it("shows no shell, and no tab command, for a lone shell tab while it's a pane", async () => {
+    const conversationId = "s-lone-shell-pane";
+    const { endShell } = await loneShellAsPane(conversationId);
+
+    // The sidebar shows no shell for it, and doesn't say where it is: it's in front of the user.
+    expect(screen.queryByTestId("terminal-view-stub")).toBeNull();
+    expect(screen.queryByText("This shell is open in the Terminal view.")).toBeNull();
+    // Nor do ⌘K's tab commands act on it, or list it: they act on the sidebar's New tab.
+    const closeTab = registeredPaletteCommands().find(
+      (command) => command.id === `workspace:${conversationId}:tab-action:close-tab`,
+    );
+    act(() => closeTab?.run());
+    expect(endShell).not.toHaveBeenCalled();
+    expect(listedPaletteCommands().filter((command) => command.label.includes("zsh"))).toEqual([]);
+  });
+
+  it("leaves a lone shell tab out of All tabs while it's a pane", async () => {
+    await loneShellAsPane("s-lone-shell-search");
+
+    await userEvent.click(screen.getByRole("button", { name: "All tabs" }));
+    // The New tab it left behind is listed; the shell, a pane now, isn't.
+    const options = screen.getAllByRole("option").map((option) => option.textContent ?? "");
+    expect(options.some((text) => text.startsWith("New tab"))).toBe(true);
+    expect(options.filter((text) => text.includes("zsh"))).toEqual([]);
+  });
+
+  it("moves a pane's tab back to the strip, selected, and closes it from the pane", async () => {
+    const conversationId = "s-app-pane-actions";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY }]);
+    const session = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await session.store.open({ place: { kind: "changes" } }, { opener: "user" });
+      await session.store.open({ place: { kind: "files" } }, { opener: "user" });
+    });
+    const [diffsId, filesId] = session.store.tabs().map((tab) => tab.id);
+    act(() => void openTabAsPane(conversationId, diffsId!, { agentKey: AGENT_KEY }));
+    act(() => setAppPaneHost(conversationId, diffsId!, newHost()));
+    expect(session.store.snapshot().selectedTabId).toBe(filesId);
+
+    act(() => appPaneTabActions(conversationId)!.moveToSidebar(diffsId!));
+    expect(readPaneSplit(conversationId)).toBeUndefined();
+    expect(session.store.snapshot().selectedTabId).toBe(diffsId);
+
+    act(() => void openTabAsPane(conversationId, filesId!, { agentKey: AGENT_KEY }));
+    act(() => appPaneTabActions(conversationId)!.close(filesId!));
+    await waitFor(() => expect(session.store.findTab(filesId!)).toBeUndefined());
   });
 });
