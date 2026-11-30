@@ -126,6 +126,33 @@ afterEach(() => {
 });
 
 describe("CodeMirrorFileEditor saving", () => {
+  it("saves a pending edit to its owner and mounts the next session clean", async () => {
+    const saveA = vi.fn().mockResolvedValue(undefined);
+    const saveB = vi.fn().mockResolvedValue(undefined);
+    const onDirtyChange = vi.fn();
+    vi.mocked(writeHook.useWriteFileContent).mockImplementation(
+      (session) =>
+        ({
+          isPending: false,
+          isError: false,
+          isSuccess: false,
+          reset: vi.fn(),
+          mutateAsync: session === "session-a" ? saveA : saveB,
+        }) as unknown as ReturnType<typeof writeHook.useWriteFileContent>,
+    );
+    const { view, rerender } = renderEditor({ conversationId: "session-a", onDirtyChange });
+    const editorA = view();
+    type(editorA, 0, "mine ");
+    rerender({ conversationId: "session-b" });
+    await advance(1000);
+
+    expect(saveB).not.toHaveBeenCalled();
+    expect(saveA).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: `mine ${SOURCE}` });
+    expect(view()).not.toBe(editorA);
+    expect(view().state.doc.toString()).toBe(SOURCE);
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+  });
+
   it("saves an edit after a pause", async () => {
     const { view } = renderEditor();
     expect(view().contentDOM).not.toHaveAttribute("aria-readonly", "true");

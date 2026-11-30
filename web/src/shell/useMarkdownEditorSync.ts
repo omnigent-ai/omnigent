@@ -6,6 +6,7 @@ import type { RefObject } from "react";
 
 interface Options {
   content: string;
+  conversationId?: string;
   path: string;
   /** True when the file query has settled (isSuccess). Used to defer the
    *  path-change remount until real content is available, avoiding an empty flash. */
@@ -65,6 +66,7 @@ interface Result {
 
 export function useMarkdownEditorSync({
   content,
+  conversationId,
   path,
   isSettled,
   onDirtyChange,
@@ -88,6 +90,7 @@ export function useMarkdownEditorSync({
   const lastSavedRef = useRef<string | null>(null);
 
   const prevContentRef = useRef(content);
+  const prevConversationIdRef = useRef(conversationId);
   const prevPathRef = useRef(path);
   // Counts server content the query delivered, so a pre-write check can tell
   // whether a refresh landed while its GET was in flight.
@@ -104,18 +107,19 @@ export function useMarkdownEditorSync({
     [onDirtyChange],
   );
 
-  // Path change → reset state and mark a pending remount.
-  // Don't remount immediately: content may still be "" while the new file loads.
+  // A session change already remounts the editor; a path change waits for content.
   useEffect(() => {
-    if (prevPathRef.current === path) return;
+    const sessionChanged = prevConversationIdRef.current !== conversationId;
+    if (!sessionChanged && prevPathRef.current === path) return;
+    prevConversationIdRef.current = conversationId;
     prevPathRef.current = path;
     prevContentRef.current = content; // suppress the content-change effect below
     pendingContentRef.current = null;
     lastSavedRef.current = null;
     setHasExternalUpdate(false);
     setDirty(false);
-    pendingRemountRef.current = true;
-  }, [path, content, setDirty]);
+    pendingRemountRef.current = !sessionChanged;
+  }, [conversationId, path, content, setDirty]);
 
   // Execute the pending remount once the new file's query is settled.
   // Including `path` in deps ensures this fires on the same commit as the

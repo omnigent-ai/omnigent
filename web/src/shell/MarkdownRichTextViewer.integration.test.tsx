@@ -181,13 +181,18 @@ function mockWrite(): void {
 // A fresh element each call: passing the same element reference to rerender()
 // makes React bail out (identical-element optimization), which would skip
 // re-reading the runner-online mock in the reconnect test.
-function makeViewer(content: string = INITIAL) {
+function makeViewer(
+  content: string = INITIAL,
+  conversationId = "conv_int",
+  onDirtyChange?: (dirty: boolean) => void,
+) {
   return (
     <MarkdownRichTextViewer
       content={content}
-      conversationId="conv_int"
+      conversationId={conversationId}
       path={PATH}
       isSettled={true}
+      onDirtyChange={onDirtyChange}
       comments={[]}
       activeSelection={null}
       onSetActiveSelection={() => {}}
@@ -220,6 +225,32 @@ afterEach(() => {
 });
 
 describe("MarkdownRichTextViewer auto-save wiring (integration)", () => {
+  it("clears the previous session's dirty and conflict state", async () => {
+    const onDirtyChange = vi.fn();
+    vi.mocked(fetchFileContent).mockResolvedValue({
+      object: "session.environment.filesystem.file_content",
+      path: PATH,
+      content_type: "text/markdown",
+      encoding: "utf-8",
+      content: "another writer\n",
+      bytes: 15,
+    });
+    const { rerender } = render(makeViewer(INITIAL, "session-a", onDirtyChange));
+    await act(async () => {
+      fakeEditor!.setMarkdown(EDITED);
+      fakeEditor!.emit("update");
+    });
+    await act(async () => vi.advanceTimersByTime(1000));
+    expect(screen.getByText(/modified externally/)).toBeInTheDocument();
+
+    fakeEditor = makeFakeEditor(INITIAL);
+    await act(async () => rerender(makeViewer(INITIAL, "session-b", onDirtyChange)));
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+    expect(screen.queryByText(/modified externally/)).toBeNull();
+    expect(fakeEditor.getMarkdown()).toBe(INITIAL);
+    expect(mutateAsync).not.toHaveBeenCalled();
+  });
+
   it("serializes once at save time, never for each keystroke or a clean blur", async () => {
     render(makeViewer());
     const serialize = vi.spyOn(fakeEditor!, "getMarkdown");

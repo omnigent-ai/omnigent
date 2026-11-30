@@ -6,7 +6,7 @@
 // / isEditorDirty / baselineRef — because that's intrinsically tied to the
 // editor instance (TipTap's getMarkdown() vs Monaco's tracked buffer).
 
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import type { RefObject } from "react";
 import { useWriteFileContent } from "@/hooks/useWriteFileContent";
 import { fetchFileContent } from "@/hooks/useFileContent";
@@ -81,12 +81,17 @@ export function useEditorAutoSave({
   getContent,
   isEditorDirty,
 }: UseEditorAutoSaveOptions): UseEditorAutoSaveResult {
-  const writeFile = useWriteFileContent(conversationId);
+  const owner = useRef({ conversationId, path }).current;
+  const ownsSyncRef = useRef(true);
+  useLayoutEffect(() => {
+    if (owner.conversationId !== conversationId || owner.path !== path) ownsSyncRef.current = false;
+  }, [owner, conversationId, path]);
+  const writeFile = useWriteFileContent(owner.conversationId);
   const writeFileRef = useRef(writeFile);
   writeFileRef.current = writeFile;
   // A reachable host lets the save endpoint reconnect a sleeping runner.
   // Only buffer edits when neither the runner nor its host is reachable.
-  const saveDisabled = useWorkspaceServeable(conversationId) === false;
+  const saveDisabled = useWorkspaceServeable(owner.conversationId) === false;
 
   // False once this editor instance unmounts (path switch / key remount / panel
   // close). A save in flight can resolve after teardown: the network write still
@@ -95,7 +100,7 @@ export function useEditorAutoSave({
   // saved-state into the file the hook now tracks. Set in setup (not just
   // cleanup) so StrictMode's mount→unmount→remount restores it to true.
   const mountedRef = useRef(true);
-  useEffect(() => {
+  useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -107,7 +112,7 @@ export function useEditorAutoSave({
   const handleSave = useCallback(
     async (value: string) => {
       if (value === baselineRef.current) {
-        setDirty(false);
+        if (mountedRef.current && ownsSyncRef.current) setDirty(false);
         return;
       }
       writeFileRef.current.reset();
@@ -120,16 +125,22 @@ export function useEditorAutoSave({
         const timer = window.setTimeout(() => checkTimeout.abort(), CONFLICT_CHECK_TIMEOUT_MS);
         let serverContent: string | null = null;
         try {
-          const fresh = await fetchFileContent(conversationId, path, checkTimeout.signal);
+          const fresh = await fetchFileContent(
+            owner.conversationId,
+            owner.path,
+            checkTimeout.signal,
+          );
           if (fresh.encoding === "utf-8") serverContent = fresh.content;
         } catch {
           // Best-effort: a failed or timed-out conflict-check GET must not block saving.
         } finally {
           window.clearTimeout(timer);
         }
-        // Torn down during the GET → don't touch the outer sync hook (it now
-        // tracks a different file); fall through and let the write land.
-        if (mountedRef.current) {
+        // After a file switch the outer sync state is no longer ours; compare
+        // against this editor's baseline before writing without that state.
+        if (!mountedRef.current || !ownsSyncRef.current) {
+          if (serverContent !== null && serverContent !== baselineRef.current) return;
+        } else {
           const outcome = finishCheck(serverContent);
           if (outcome === "conflict") return;
           // A refresh landed during the GET, so its response and `value` may be
@@ -142,11 +153,11 @@ export function useEditorAutoSave({
             return;
           }
         }
-        await writeFileRef.current.mutateAsync({ path, content: value });
+        await writeFileRef.current.mutateAsync({ path: owner.path, content: value });
+        baselineRef.current = value; // A trailing save can run after teardown.
         // The write lands regardless, but if this editor was torn down mid-write
         // the outer sync hook now tracks another file — skip the mutations below.
-        if (!mountedRef.current) return;
-        baselineRef.current = value;
+        if (!mountedRef.current || !ownsSyncRef.current) return;
         // Mark so the server echo is recognised as our own write, not an
         // external edit (which would falsely raise hasExternalUpdate).
         markSaved(value);
@@ -162,8 +173,7 @@ export function useEditorAutoSave({
       }
     },
     [
-      conversationId,
-      path,
+      owner,
       setDirty,
       dismissExternalUpdate,
       markSaved,
