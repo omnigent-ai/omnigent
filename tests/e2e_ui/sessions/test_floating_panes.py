@@ -857,7 +857,12 @@ def test_a_sidebar_shell_split_floats_as_pane_cards_on_the_backdrop(
     assert lone["bodyBorder"] == "1px", lone
     assert lone["cards"] == [], lone
 
-    panes.first.locator("textarea.xterm-helper-textarea").focus()
+    keyboard = panes.first.locator("textarea.xterm-helper-textarea")
+    keyboard.focus()
+    # ⌘D splits once the pane has the keyboard and its shells have loaded; Split Right shows then.
+    expect(keyboard).to_be_focused()
+    workspace = page.get_by_role("complementary", name="Workspace")
+    expect(workspace.get_by_test_id("pane-strip-split-right").first).to_be_attached(timeout=60_000)
     page.keyboard.press("Meta+d")
     expect(panes).to_have_count(2, timeout=30_000)
     for pane in panes.all():
@@ -886,7 +891,6 @@ def test_a_sidebar_shell_split_floats_as_pane_cards_on_the_backdrop(
     assert step <= _MAX_STEP, (between, beside)
 
     # Full screen, the cards span the box the chat's card has under it, beside the left sidebar.
-    workspace = page.get_by_role("complementary", name="Workspace")
     workspace.get_by_role("button", name="Full screen").click()
     expect(workspace).to_have_attribute("data-maximized", "true")
     _settle(page)
