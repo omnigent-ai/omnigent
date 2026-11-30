@@ -8154,7 +8154,8 @@ async def test_turning_timers_off_stops_new_ones_but_still_cancels_existing_ones
     timers_only = _build_app(db_uri, tmp_path, persistent=True, timers=True)
     async with _serve(timers_only, mock_llm, tmp_path) as client:
         info = (await client.get("/v1/info", headers=_headers())).json()
-        assert info["session_timers"] and not info["session_loops"]
+        assert info["session_timers"] and info["session_loops"]
+        assert info["session_loop_creation"] is False
         refused = await client.post(timers_url, json=loop_body, headers=_headers())
         assert refused.status_code == 400
         stopped = await client.delete(timers_url, params={"origin": "loop"}, headers=_headers())
@@ -8539,10 +8540,18 @@ async def test_supersession_fences_an_in_flight_loop_arm(
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
 async def test_loops_armed_at_once_in_one_session_leave_one_running(
-    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Two tabs arming together end with one loop: whichever saved second replaced the first."""
     session_id = _owned_session(db_uri)
+    barrier = threading.Barrier(2)
+    original = SqlAlchemyConversationStore.arm_loop
+
+    def overlap(self: Any, *args: Any, **kwargs: Any) -> str | None:
+        barrier.wait(10)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "arm_loop", overlap)
     responses = await asyncio.gather(
         *(
             auth_client.post(
@@ -8589,3 +8598,50 @@ async def test_the_automations_gate_does_not_hide_timers(
             f"/v1/sessions/{session_id}/timers/{created.json()['timer_id']}", headers=_headers()
         )
         assert cancelled.status_code == 200, cancelled.text
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+async def test_loop_arm_reports_pending_until_its_lost_acknowledgement_is_recovered(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.server.scheduled import loop_recovery
+
+    session_id = _owned_session(db_uri)
+    url = f"/v1/sessions/{session_id}/timers"
+    body = {"seconds": 300, "repeat": True, "note": "check CI", "origin": "loop"}
+    old = (await auth_client.post(url, json=body, headers=_headers())).json()["timer_id"]
+    request_id = uuid.uuid4().hex
+    arm = SqlAlchemyConversationStore.arm_loop
+
+    def commit_then_disconnect(self: Any, *args: Any, **kwargs: Any) -> str | None:
+        arm(self, *args, **kwargs)
+        raise OmnigentError("write acknowledgement lost", code=ErrorCode.INTERNAL_ERROR)
+
+    def unavailable(*args: Any, **kwargs: Any) -> Any:
+        raise OmnigentError("database unavailable", code=ErrorCode.INTERNAL_ERROR)
+
+    with monkeypatch.context() as failing:
+        failing.setattr(SqlAlchemyConversationStore, "arm_loop", commit_then_disconnect)
+        failing.setattr(SqlAlchemyConversationStore, "get_labels", unavailable)
+        response = await auth_client.post(
+            url, json={**body, "request_id": request_id}, headers=_headers()
+        )
+    assert response.status_code == 202, response.text
+    assert response.json() == {"status": "pending", "request_id": request_id}
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    operation = tasks.loop_operations.by_request(request_id)
+    assert operation is not None
+    monkeypatch.setattr(loop_recovery, "now_epoch", lambda: operation.deadline + 1)
+    await loop_recovery.recover_loop_operations(
+        tasks.loop_operations, SqlAlchemyConversationStore(db_uri), tasks
+    )
+    resolved = await auth_client.get(f"{url}/operations/{request_id}", headers=_headers())
+    assert resolved.status_code == 200, resolved.text
+    assert resolved.json()["timer_id"] == operation.target_id
+    assert resolved.json()["replaced_timer_id"] == old
+    replayed = await auth_client.post(
+        url, json={**body, "request_id": request_id}, headers=_headers()
+    )
+    assert replayed.json()["timer_id"] == operation.target_id
+    assert [task.id for task in tasks.list(kinds=("timer",))] == [operation.target_id]

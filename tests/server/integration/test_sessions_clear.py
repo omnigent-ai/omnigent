@@ -501,7 +501,15 @@ async def test_claude_sdk_clear_still_redirects_when_the_notice_is_lost(
     assert message_texts(store, source_id) == ["Q1", "A1", "Q2", "A2"]
 
 
-@pytest.mark.parametrize("failure", ["saving the mark", "releasing the source", "already marked"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "saving the mark",
+        "releasing the source",
+        "already marked",
+        "losing the mark acknowledgement",
+    ],
+)
 async def test_claude_sdk_clear_that_fails_leaves_the_source_running_its_loops(
     client: httpx.AsyncClient,
     db_uri: str,
@@ -527,7 +535,9 @@ async def test_claude_sdk_clear_that_fails_leaves_the_source_running_its_loops(
     def lose_the_mark(
         self: SqlAlchemyConversationStore, conversation_id: str, key: str, **kwargs: Any
     ) -> bool:
-        if key == LOOP_TIMER_SUPERSEDED_LABEL_KEY:
+        if key == LOOP_TIMER_SUPERSEDED_LABEL_KEY and kwargs.get("expected") is None:
+            if failure == "losing the mark acknowledgement":
+                change(self, conversation_id, key, **kwargs)
             raise OmnigentError("database unavailable", code=ErrorCode.INTERNAL_ERROR)
         return change(self, conversation_id, key, **kwargs)
 
@@ -539,7 +549,7 @@ async def test_claude_sdk_clear_that_fails_leaves_the_source_running_its_loops(
         return clear_runner_id(self, conversation_id, **kwargs)
 
     with monkeypatch.context() as store_down:
-        if failure == "saving the mark":
+        if failure in ("saving the mark", "losing the mark acknowledgement"):
             store_down.setattr(SqlAlchemyConversationStore, "replace_label_if", lose_the_mark)
         else:
             store_down.setattr(
@@ -829,3 +839,55 @@ async def test_claude_sdk_clear_refusals_create_no_session(
         assert clear_requests(auth_live_runner) == []
     # A refused clear leaves the session open to messages.
     assert not orchestration._session_is_moving(source_id)
+
+
+async def test_move_recovery_finishes_the_retained_fork_after_server_restart(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    live_runner: LiveRunner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.routes._sessions import helpers
+    from omnigent.server.scheduled import loop_recovery
+    from omnigent.stores.loop_operation_store import LoopOperationStore
+
+    monkeypatch.setattr(
+        helpers,
+        "_publish_session_superseded",
+        lambda source, target, *, reason: live_runner.superseded.append((source, target, reason)),
+    )
+    resolve_harness_as(monkeypatch, "claude-sdk")
+    store = SqlAlchemyConversationStore(db_uri)
+    source = await create_placed_session(client, store)
+    app.state.loop_operations = LoopOperationStore(db_uri)
+    change = SqlAlchemyConversationStore.replace_label_if
+
+    def fail_final_mark(self: Any, session: str, key: str, **kwargs: Any) -> bool:
+        if session == source and kwargs.get("expected") and kwargs.get("value"):
+            raise OmnigentError("storage unavailable", code=ErrorCode.INTERNAL_ERROR)
+        return change(self, session, key, **kwargs)
+
+    with monkeypatch.context() as failure:
+        failure.setattr(SqlAlchemyConversationStore, "replace_label_if", fail_final_mark)
+        response = await client.post(
+            f"/v1/sessions/{source}/events", json={"type": "clear", "data": {}}
+        )
+    assert response.status_code == 500, response.text
+    pending = store.get_labels(source, (LOOP_TIMER_SUPERSEDED_LABEL_KEY,))[
+        LOOP_TIMER_SUPERSEDED_LABEL_KEY
+    ]
+    target = pending.rsplit(":", 1)[1]
+    assert store.get_conversation(target) is not None
+    assert store.get_conversation(source).runner_id is None
+    restarted = LoopOperationStore(db_uri)
+    operation = restarted.get(target)
+    assert operation is not None
+    monkeypatch.setattr(loop_recovery, "now_epoch", lambda: operation.next_attempt_at + 1)
+    await loop_recovery.recover_loop_operations(
+        restarted, store, SqlAlchemyScheduledTaskStore(db_uri)
+    )
+    assert store.get_labels(source, (LOOP_TIMER_SUPERSEDED_LABEL_KEY,)) == {
+        LOOP_TIMER_SUPERSEDED_LABEL_KEY: target
+    }
+    assert live_runner.superseded == [(source, target, "clear")]

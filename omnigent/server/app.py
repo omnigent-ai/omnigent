@@ -370,6 +370,7 @@ class ServerInfoResponse(BaseModel):
     # A ``/loop`` timer replaces the caller's running loop in its session and
     # ``DELETE /v1/sessions/{id}/timers?origin=loop`` stops it; absent on older servers.
     session_loops: bool = False
+    session_loop_creation: bool = False
     automation_trigger_poll_minutes: int = 10
     # Longest session message this server delivers; older servers omit it and
     # deliver at most 8,000 characters.
@@ -2523,10 +2524,21 @@ def create_app(
                 executor = ClaimedRunExecutor(
                     fire_deps, fire_identity=dispatch_hooks.fire_identity
                 )
+
+                async def recover_loop_operations() -> None:
+                    from omnigent.server.scheduled.loop_recovery import (
+                        recover_loop_operations as recover,
+                    )
+
+                    operations = getattr(scheduled_task_store, "loop_operations", None)
+                    if operations is not None:
+                        await recover(operations, conversation_store, scheduled_task_store)
+
                 scheduled_task_scheduler = PersistentTaskScheduler(
                     store=scheduled_task_store,
                     on_fire=dispatch_hooks.on_fire or executor.fire,
                     on_expired=dispatch_hooks.on_expired or executor.recover,
+                    recover_operations=recover_loop_operations,
                     owned_hosts=dispatch_hooks.owned_hosts,
                     dispatch_enabled=dispatch_hooks.dispatch_enabled,
                     poll_interval=dispatch_hooks.poll_interval,
@@ -2696,6 +2708,7 @@ def create_app(
     app.state.permission_store = permission_store
     app.state.host_store = host_store
     app.state.scheduled_task_store = scheduled_task_store
+    app.state.loop_operations = getattr(scheduled_task_store, "loop_operations", None)
     app.state.mcp_gateway_backend = mcp_gateway_backend
     app.state.mcp_registry = mcp_registry
     app.state.mcp_registry_auth = auth_provider
@@ -4248,7 +4261,8 @@ def create_app(
                 "scheduled_task_clone": automations_enabled
                 and bool(app.state.scheduled_task_dispatch_enabled),
                 "session_timers": bool(app.state.session_timers_enabled),
-                "session_loops": scheduled_task_store is not None
+                "session_loops": scheduled_task_store is not None,
+                "session_loop_creation": scheduled_task_store is not None
                 and app.state.feature_flags.enabled(Feature.SESSION_LOOPS),
                 "session_move_source_checks": True,
                 "session_organize_source_checks": True,

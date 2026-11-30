@@ -459,6 +459,22 @@ sub-agent's session or a side chat, which the route answers with `durable: false
 instead of saving. Enable the separate `session_loops` feature once all schedulers
 sharing the database understand loop timers.
 
+Loop creation accepts a UUID `request_id`. The task and its `loop_operations`
+record commit together; the conversation slot and its commit receipt also commit
+together, including when the stores use different databases. An uncertain response
+returns `202` with the request ID. Clients can repeat that request or read
+`GET /v1/sessions/{id}/timers/operations/{request_id}` until it settles. Recovery
+leases expired operations in bounded batches, fences delayed arms, and preserves
+the committed slot. Results are retained for one day. A tick during preparation
+skips that occurrence without deleting the task.
+
+Session moves record their prepared successor before detaching the source, so
+recovery can finish the same move after a restart. Native bridges save pending
+supersession notifications on disk and retry them after outages and restarts.
+Apply the `loop_operations` migration before deploying this recovery code.
+`/v1/info.session_loops` reports API support even when creation is disabled;
+`session_loop_creation` reports the creation flag. Cancellation remains available.
+
 - **Schedule.** `FREQ=SECONDLY;INTERVAL=<n>`, plus `COUNT=1` for a one-shot, with `n`
   the delay rounded up to whole seconds. Firings fall at `created_at + k * n`
   (`next_timer_time`), skipping missed ones, and timers are exempt from the automation
