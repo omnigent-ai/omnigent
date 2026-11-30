@@ -942,6 +942,12 @@ interface WorkspacePanelProps {
   width: number;
   /** Whether the panel is closed/collapsed (hides it from keyboard nav + assistive tech). */
   inert?: boolean;
+  /**
+   * Hide the panel's contents behind a placeholder while a warm session switch
+   * is pending, so the outgoing session's tabs, file and tree never show under
+   * the incoming session's header. Purely visual: the tree stays mounted.
+   */
+  masked?: boolean;
   /** Visual presence state; false collapses the panel. */
   open?: boolean;
   /** Animate this open/close transition; false keeps width changes immediate. */
@@ -1148,6 +1154,7 @@ function WorkspacePanelImpl({
   width,
   handleProps,
   inert,
+  masked = false,
   open = true,
   animateVisibility = false,
   resizing = false,
@@ -1571,7 +1578,7 @@ function WorkspacePanelImpl({
   for (const tabId of sideChats.tabs) {
     chatTabLabels[tabId] = subagentTabLabels[tabId] ?? `Side chat ${++sideChatNumber}`;
   }
-  const railInertRef = useInertRef<HTMLElement>(inert ?? false, railRef);
+  const railInertRef = useInertRef<HTMLElement>((inert ?? false) || masked, railRef);
   const selectedSideChat = sideChats.selected;
   const selectedSubagentId =
     selectedSideChat === null ? null : subagentSessionIdFromTab(selectedSideChat);
@@ -2213,7 +2220,7 @@ function WorkspacePanelImpl({
     >
       <div
         data-workspace-panel-inner
-        className="relative flex h-full min-h-0 shrink-0 flex-col"
+        className={cn("relative flex h-full min-h-0 shrink-0 flex-col", masked && "invisible")}
         style={{ width: maximized ? "100%" : width }}
       >
         {/* Left-edge horizontal resize handle — suppressed while maximized. */}
@@ -2632,6 +2639,11 @@ function WorkspacePanelImpl({
             ) : null}
           </RenderErrorBoundary>
         </div>
+        {masked && (
+          <div className="visible absolute inset-0 flex items-center justify-center text-muted-foreground">
+            <span className="text-ui">Loading workspace…</span>
+          </div>
+        )}
       </div>
     </aside>
   );

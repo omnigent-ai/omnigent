@@ -179,6 +179,12 @@ export interface WorkspaceTabsPanelProps {
   inert?: boolean;
   /** The rail is about to go inert, which its host defers; focus is kept out until it does. */
   inertPending?: boolean;
+  /**
+   * Hide the sidebar's contents behind a placeholder while a warm session switch
+   * is pending, so the outgoing session's tabs never show under the incoming
+   * session's header. Purely visual: the tree stays mounted.
+   */
+  masked?: boolean;
   open?: boolean;
   animateVisibility?: boolean;
   resizing?: boolean;
@@ -301,6 +307,7 @@ function WorkspaceTabsPanelImpl({
   width,
   inert,
   inertPending,
+  masked = false,
   open = true,
   animateVisibility = false,
   resizing = false,
@@ -407,7 +414,7 @@ function WorkspaceTabsPanelImpl({
   );
   const stripValue = selectedGroup ? representativeOf(selectedGroup) : (selectedTabId ?? "");
   // The rail goes inert a frame late (WorkspaceTabsHost); focus stays out meanwhile.
-  const railInertRef = useInertRef<HTMLElement>(inert ?? false, undefined, {
+  const railInertRef = useInertRef<HTMLElement>((inert ?? false) || masked, undefined, {
     pending: inertPending ?? !open,
   });
 
@@ -1355,7 +1362,7 @@ function WorkspaceTabsPanelImpl({
     >
       <div
         data-workspace-panel-inner
-        className="relative flex h-full min-h-0 shrink-0 flex-col"
+        className={cn("relative flex h-full min-h-0 shrink-0 flex-col", masked && "invisible")}
         style={{ width: maximized || inDrawer ? "100%" : `calc(${width}px - 1px)` }}
       >
         {!maximized && !inDrawer && (
@@ -1607,6 +1614,11 @@ function WorkspaceTabsPanelImpl({
             </>
           )}
         </WorkspaceSidebarFrame>
+        {masked && (
+          <div className="visible absolute inset-0 flex items-center justify-center text-muted-foreground">
+            <span className="text-ui">Loading workspace…</span>
+          </div>
+        )}
       </div>
     </aside>
   );

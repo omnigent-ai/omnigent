@@ -1720,3 +1720,150 @@ describe("seeded warm switch race", () => {
     ),
   )("keeps pending commits isolated for seed %i", async (seed) => runPendingRace(seed), 30000);
 });
+
+/** The workspace rail's mask state: CSS-hidden contents, inert rail, placeholder. */
+function panelMaskSnapshot() {
+  const rail = document.querySelector<HTMLElement>('aside[aria-label="Workspace"]');
+  const inner = rail?.querySelector<HTMLElement>("[data-workspace-panel-inner]") ?? null;
+  return {
+    railState: rail?.getAttribute("data-state") ?? null,
+    maximized: rail?.hasAttribute("data-maximized") ?? false,
+    masked: inner?.classList.contains("invisible") ?? false,
+    inert: rail?.hasAttribute("inert") ?? false,
+    contentNode: rail?.querySelector<HTMLElement>("[data-workspace-panel-content]") ?? null,
+    stripText: rail?.querySelector<HTMLElement>(".workspace-tab-strip")?.textContent ?? "",
+  };
+}
+
+describe("warm switch panel mask", () => {
+  it("hides the outgoing panel contents while pending and reveals them on commit", async () => {
+    vi.stubGlobal("innerWidth", 1800);
+    writeSessionWorkspaceState("conv_a", {
+      open: true,
+      widthPx: 320,
+      selectedFilePath: "alpha.txt",
+      openFiles: ["alpha.txt"],
+    });
+    writeSessionWorkspaceState("conv_b", {
+      open: true,
+      widthPx: 420,
+      selectedFilePath: "beta.txt",
+      openFiles: ["beta.txt"],
+    });
+    renderHeaderPage(false, [], true, "?file=alpha.txt");
+    await screen.findByText("alpha transcript");
+    await waitFor(() => expect(panelMaskSnapshot().railState).toBe("open"));
+    const before = panelMaskSnapshot();
+    expect(before).toMatchObject({ masked: false, inert: false });
+
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+
+    // The contents stay mounted (same node) but are hidden, inert and behind a
+    // placeholder; the mask itself performs no URL or persistence work.
+    const pending = panelMaskSnapshot();
+    expect(pending).toMatchObject({ railState: "open", masked: true, inert: true });
+    expect(pending.contentNode).toBe(before.contentNode);
+    expect(screen.getByText("Loading workspace…")).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/c/conv_b");
+    expect(window.location.search).toBe("");
+    expect(readSessionWorkspaceState("conv_b")).toMatchObject({
+      open: true,
+      widthPx: 420,
+      selectedFilePath: "beta.txt",
+    });
+
+    fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+
+    const committed = panelMaskSnapshot();
+    expect(committed).toMatchObject({ railState: "open", masked: false, inert: false });
+    expect(committed.contentNode).toBe(before.contentNode);
+    expect(committed.stripText).toContain("beta.txt");
+    expect(screen.queryByText("Loading workspace…")).toBeNull();
+  });
+
+  it("skips the mask when both sessions restore the same file in the same workspace", async () => {
+    vi.stubGlobal("innerWidth", 1800);
+    writeSessionWorkspaceState("conv_a", {
+      open: true,
+      widthPx: 320,
+      selectedFilePath: "shared.txt",
+      openFiles: ["shared.txt"],
+    });
+    writeSessionWorkspaceState("conv_b", {
+      open: true,
+      widthPx: 420,
+      selectedFilePath: "shared.txt",
+      openFiles: ["shared.txt"],
+    });
+    renderHeaderPage(false, [], true, "?file=shared.txt", (client) => {
+      for (const id of ["conv_a", "conv_b"]) {
+        const session = client.getQueryData<Record<string, unknown>>(["session", id]);
+        client.setQueryData(["session", id], { ...session, workspace: "/tmp/example-repo" });
+      }
+    });
+    await screen.findByText("alpha transcript");
+    await waitFor(() => expect(panelMaskSnapshot().railState).toBe("open"));
+
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+
+    expect(panelMaskSnapshot()).toMatchObject({ railState: "open", masked: false, inert: false });
+    expect(screen.queryByText("Loading workspace…")).toBeNull();
+  });
+
+  it("leaves a collapsed incoming rail unmasked", async () => {
+    vi.stubGlobal("innerWidth", 1800);
+    writeSessionWorkspaceState("conv_a", {
+      open: true,
+      widthPx: 320,
+      selectedFilePath: "alpha.txt",
+      openFiles: ["alpha.txt"],
+    });
+    writeSessionWorkspaceState("conv_b", { open: false });
+    renderHeaderPage(false, [], true, "?file=alpha.txt");
+    await screen.findByText("alpha transcript");
+    await waitFor(() => expect(panelMaskSnapshot().railState).toBe("open"));
+
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+
+    expect(panelMaskSnapshot()).toMatchObject({ railState: "closed", masked: false });
+    expect(screen.queryByText("Loading workspace…")).toBeNull();
+  });
+
+  it("clears the mask when the user switches back before the commit, keeping the state", async () => {
+    vi.stubGlobal("innerWidth", 1800);
+    writeSessionWorkspaceState("conv_a", {
+      open: true,
+      widthPx: 320,
+      selectedFilePath: "alpha.txt",
+      openFiles: ["alpha.txt"],
+    });
+    writeSessionWorkspaceState("conv_b", {
+      open: true,
+      widthPx: 420,
+      selectedFilePath: "beta.txt",
+      openFiles: ["beta.txt"],
+    });
+    renderHeaderPage(false, [], true, "?file=alpha.txt");
+    await screen.findByText("alpha transcript");
+    await waitFor(() => expect(panelMaskSnapshot().railState).toBe("open"));
+    fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
+    expect(panelMaskSnapshot().maximized).toBe(true);
+
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    expect(panelMaskSnapshot()).toMatchObject({ masked: true });
+
+    fireEvent.click(screen.getByRole("link", { name: "open alpha" }));
+
+    const back = panelMaskSnapshot();
+    expect(back).toMatchObject({
+      railState: "open",
+      masked: false,
+      inert: false,
+      maximized: true,
+    });
+    expect(back.stripText).toContain("alpha.txt");
+    expect(screen.queryByText("Loading workspace…")).toBeNull();
+    expect(readSessionWorkspaceState("conv_a").widthPx).toBe(320);
+    expect(readSessionWorkspaceState("conv_b")).toMatchObject({ open: true, widthPx: 420 });
+  });
+});

@@ -1066,6 +1066,25 @@ function AppShellImpl() {
   const forkSourceSession = forkSourceSessionId ? scopedForkSourceSession : activeSession;
   const effectiveForkSourceSessionId = forkSourceSessionId ?? serverConversationId;
   const forkSourceReady = !forkSourceSessionId || scopedForkSourceSession !== null;
+  // While a warm switch pends (store switched, router not committed), the rail
+  // frame already shows the incoming session but its contents still render the
+  // outgoing session's tabs, file and tree — mask them until the commit lands.
+  const warmSwitchPending = headerConversationId !== conversationId;
+  const shownWorkspace = activeSession?.workspace ?? activeConv?.workspace ?? null;
+  const incomingWorkspace = header.activeSession?.workspace ?? header.activeConv?.workspace ?? null;
+  const incomingRailFile =
+    warmSwitchPending && headerConversationId
+      ? (readSessionWorkspaceState(headerConversationId).selectedFilePath ?? null)
+      : null;
+  // The same file in the same workspace renders identically, so it needs no mask.
+  const workspacePanelMasked =
+    warmSwitchPending &&
+    !(
+      selectedFilePath !== null &&
+      selectedFilePath === incomingRailFile &&
+      shownWorkspace !== null &&
+      shownWorkspace === incomingWorkspace
+    );
   useEffect(() => {
     if (
       !forkSourceSessionId ||
@@ -3921,6 +3940,10 @@ function AppShellImpl() {
                             : !workspacePanelVisible || inlinePanelWidth === 0
                         }
                         open={tabsInDrawer ? tabsDrawerOpen : workspacePanelVisible}
+                        masked={
+                          workspacePanelMasked &&
+                          (tabsInDrawer ? tabsDrawerOpen : workspacePanelVisible)
+                        }
                         resizing={inlinePanelResizing}
                         animateVisibility={rightPanelVisibilityAnimating}
                         handleProps={inlinePanelHandleProps}
@@ -3971,6 +3994,7 @@ function AppShellImpl() {
                     width={inlinePanelWidth}
                     inert={!workspacePanelVisible || inlinePanelWidth === 0}
                     open={workspacePanelVisible}
+                    masked={workspacePanelMasked && workspacePanelVisible}
                     resizing={inlinePanelResizing}
                     animateVisibility={rightPanelVisibilityAnimating}
                     handleProps={inlinePanelHandleProps}
