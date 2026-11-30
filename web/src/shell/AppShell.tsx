@@ -931,21 +931,25 @@ function AppShellImpl() {
   // Below md an open sidebar is a full-window drawer, so narrowing closes it
   // (except the settings menu) and remembers the desktop state for widening.
   const mobileViewport = useIsMobileViewport();
-  const [paintedPanelConversationId, setPaintedPanelConversationId] =
-    useState(headerConversationId);
-  useEffect(() => {
-    if (paintedPanelConversationId === headerConversationId) return;
-    let secondFrame: number | undefined;
+  const committedPanelConversationId = useRef(headerConversationId);
+  const paintedPanelConversationId = useRef<string | null | undefined>(headerConversationId);
+  const [, markPanelPaint] = useState(0);
+  useLayoutEffect(() => {
+    if (committedPanelConversationId.current === headerConversationId) return;
+    committedPanelConversationId.current = headerConversationId;
+    paintedPanelConversationId.current = null;
+    let afterPaint: number | undefined;
     const frame = requestAnimationFrame(() => {
-      secondFrame = requestAnimationFrame(() => {
-        startTransition(() => setPaintedPanelConversationId(headerConversationId));
-      });
+      afterPaint = window.setTimeout(() => {
+        paintedPanelConversationId.current = headerConversationId;
+        startTransition(() => markPanelPaint((version) => version + 1));
+      }, 0);
     });
     return () => {
       cancelAnimationFrame(frame);
-      if (secondFrame !== undefined) cancelAnimationFrame(secondFrame);
+      if (afterPaint !== undefined) window.clearTimeout(afterPaint);
     };
-  }, [headerConversationId, paintedPanelConversationId]);
+  }, [headerConversationId]);
   // The tabs host sits in the Workspace drawer once a narrow window has mounted it.
   const tabsInDrawer = mobileViewport && tabsDrawerTarget !== null;
   const railControlsWidth = useRailControlsWidth(conversationId);
@@ -3737,7 +3741,8 @@ function AppShellImpl() {
     !!headerConversationId &&
     !!conversationId &&
     (headerConversationId !== conversationId ||
-      (paintedPanelConversationId !== headerConversationId &&
+      ((committedPanelConversationId.current !== headerConversationId ||
+        paintedPanelConversationId.current !== headerConversationId) &&
         isConversationStreamCurrent(headerConversationId)));
   const panelConversationId =
     workspacePanelVisible && !mobileViewport ? headerConversationId : undefined;

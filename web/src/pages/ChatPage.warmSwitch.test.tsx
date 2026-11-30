@@ -603,6 +603,77 @@ describe("ChatPage warm switch", () => {
     },
   );
 
+  it.each([
+    { catchUpAfterPaint: false, rapidReturn: false },
+    { catchUpAfterPaint: true, rapidReturn: false },
+    { catchUpAfterPaint: false, rapidReturn: true },
+  ])(
+    "mounts the incoming panel after its switch frame: %o",
+    async ({ catchUpAfterPaint, rapidReturn }) => {
+      writeSessionWorkspaceState("conv_a", {
+        open: true,
+        rightRailTab: "files",
+        openFiles: ["alpha.txt"],
+        selectedFilePath: "alpha.txt",
+      });
+      writeSessionWorkspaceState("conv_b", {
+        open: true,
+        rightRailTab: "files",
+        openFiles: ["beta.txt"],
+        selectedFilePath: "beta.txt",
+      });
+      const frames: ReturnType<typeof headerSnapshot>[] = [];
+      renderHeaderPage(false, frames);
+      await screen.findByText("alpha transcript");
+      await waitFor(() => expect(headerSnapshot().railSelectedFile).toBe("alpha.txt"));
+      vi.useFakeTimers();
+      let nextFrame = 0;
+      const scheduled = new Map<number, FrameRequestCallback>();
+      vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+        const id = ++nextFrame;
+        scheduled.set(id, callback);
+        return id;
+      });
+      vi.stubGlobal("cancelAnimationFrame", (id: number) => scheduled.delete(id));
+      const runFrame = () => {
+        const callbacks = [...scheduled.values()];
+        scheduled.clear();
+        expect(callbacks.length).toBeGreaterThan(0);
+        act(() => callbacks.forEach((callback) => callback(performance.now())));
+      };
+      const rail = () => document.querySelector<HTMLElement>('aside[aria-label="Workspace"]');
+      const viewer = () => rail()?.querySelector('[data-testid="file-viewer"]') ?? null;
+      fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+      expect(headerSnapshot().transcript).toContain("beta transcript");
+      expect(headerSnapshot().railText).toContain("Loading workspace");
+      expect(viewer()).toBeNull();
+      if (rapidReturn) {
+        runFrame();
+        act(() => vi.advanceTimersByTime(0));
+        fireEvent.click(screen.getByRole("link", { name: "open alpha" }));
+        fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+        expect(headerSnapshot().transcript).toContain("beta transcript");
+        expect(viewer()).toBeNull();
+      }
+      if (catchUpAfterPaint) {
+        runFrame();
+        act(() => vi.advanceTimersByTime(0));
+        expect(headerSnapshot().urlConvId).toBe("conv_a");
+      }
+      fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+      expect(headerSnapshot().urlConvId).toBe("conv_b");
+      if (!catchUpAfterPaint) {
+        expect(viewer()).toBeNull();
+        runFrame();
+        expect(viewer()).toBeNull();
+        act(() => vi.advanceTimersByTime(0));
+      }
+      expect(viewer()).not.toBeNull();
+      expect(headerSnapshot().railSelectedFile).toBe("beta.txt");
+      expect(headerSnapshot().railText).not.toContain("alpha.txt");
+    },
+  );
+
   it.each([false, true])(
     "keeps the same fallback width through router catch-up when the target snapshot is missing (cached tree: %s)",
     async (cachedTree) => {
