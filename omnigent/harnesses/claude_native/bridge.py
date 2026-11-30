@@ -3438,58 +3438,62 @@ def record_hook_event(bridge_dir: Path, payload: _JsonObject) -> None:
             "recorded_at": time.time(),
             "payload": payload,
         }
-        with (bridge_dir / _HOOKS_FILE).open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(envelope, separators=(",", ":")) + "\n")
-
-        state = _read_json_file(bridge_dir / _STATE_FILE)
-        if not isinstance(state, dict):
-            state = {}
-        event_name = payload.get("hook_event_name")
-        if isinstance(event_name, str) and event_name:
-            state["last_hook_event_name"] = event_name
-        claude_session_id = payload.get("session_id")
-        transcript_path = payload.get("transcript_path")
-        agent_id = payload.get("agent_id")
-        child_identity = (isinstance(agent_id, str) and bool(agent_id)) or (
-            isinstance(transcript_path, str) and "subagents" in Path(transcript_path).parts
-        )
-        pinned = state.get("claude_session_id")
-        # Identity pin: only a SessionStart or an event from the already-pinned
-        # session may change transcript/session identity; a side-channel event
-        # (e.g. a background Task agent's edge) must not re-aim the forwarder.
-        identity_allowed = not child_identity and (
-            event_name == "SessionStart"
-            or (
-                isinstance(claude_session_id, str)
-                and claude_session_id != ""
-                and (not isinstance(pinned, str) or not pinned or claude_session_id == pinned)
+        try:
+            state = _read_json_file(bridge_dir / _STATE_FILE)
+            if not isinstance(state, dict):
+                state = {}
+            event_name = payload.get("hook_event_name")
+            if isinstance(event_name, str) and event_name:
+                state["last_hook_event_name"] = event_name
+            claude_session_id = payload.get("session_id")
+            transcript_path = payload.get("transcript_path")
+            agent_id = payload.get("agent_id")
+            child_identity = (isinstance(agent_id, str) and bool(agent_id)) or (
+                isinstance(transcript_path, str) and "subagents" in Path(transcript_path).parts
             )
-        )
-        if identity_allowed:
-            if isinstance(transcript_path, str) and transcript_path:
-                state["transcript_path"] = transcript_path
-            if isinstance(claude_session_id, str) and claude_session_id:
-                state["claude_session_id"] = claude_session_id
-                seen = read_seen_claude_session_ids(bridge_dir)
-                seen.add(claude_session_id)
-                state["seen_claude_session_ids"] = sorted(seen)
-            if event_name == "Stop":
-                turn_end = _turn_end(payload)
-                state["turn_end"] = None if _leaves_unsettled_work(payload) else turn_end
-                state["background_agents_after_turn"] = _background_agent_hold(payload, turn_end)
-            elif event_name in {"UserPromptSubmit", "StopFailure", "SessionStart"}:
-                state["turn_end"] = None
-                state["background_agents_after_turn"] = None
-        else:
-            _logger.debug(
-                "Ignoring identity fields from side-channel hook event; "
-                "event=%s session_id=%s pinned=%s",
-                event_name,
-                claude_session_id,
-                pinned,
+            pinned = state.get("claude_session_id")
+            # Identity pin: only a SessionStart or an event from the already-pinned
+            # session may change transcript/session identity; a side-channel event
+            # (e.g. a background Task agent's edge) must not re-aim the forwarder.
+            identity_allowed = not child_identity and (
+                event_name == "SessionStart"
+                or (
+                    isinstance(claude_session_id, str)
+                    and claude_session_id != ""
+                    and (not isinstance(pinned, str) or not pinned or claude_session_id == pinned)
+                )
             )
-        state["updated_at"] = time.time()
-        _write_json_file(bridge_dir / _STATE_FILE, state)
+            if identity_allowed:
+                if isinstance(transcript_path, str) and transcript_path:
+                    state["transcript_path"] = transcript_path
+                if isinstance(claude_session_id, str) and claude_session_id:
+                    state["claude_session_id"] = claude_session_id
+                    seen = read_seen_claude_session_ids(bridge_dir)
+                    seen.add(claude_session_id)
+                    state["seen_claude_session_ids"] = sorted(seen)
+                if event_name == "Stop":
+                    turn_end = _turn_end(payload)
+                    state["turn_end"] = None if _leaves_unsettled_work(payload) else turn_end
+                    state["background_agents_after_turn"] = _background_agent_hold(
+                        payload, turn_end
+                    )
+                elif event_name in {"UserPromptSubmit", "StopFailure", "SessionStart"}:
+                    state["turn_end"] = None
+                    state["background_agents_after_turn"] = None
+            else:
+                _logger.debug(
+                    "Ignoring identity fields from side-channel hook event; "
+                    "event=%s session_id=%s pinned=%s",
+                    event_name,
+                    claude_session_id,
+                    pinned,
+                )
+            state["updated_at"] = time.time()
+            _write_json_file(bridge_dir / _STATE_FILE, state)
+        finally:
+            # Settle before forwarding Stop; state failures must not lose the hook.
+            with (bridge_dir / _HOOKS_FILE).open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(envelope, separators=(",", ":")) + "\n")
 
 
 def read_transcript_path(bridge_dir: Path) -> Path | None:

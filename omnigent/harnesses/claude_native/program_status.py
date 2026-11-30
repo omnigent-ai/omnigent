@@ -125,7 +125,9 @@ class ClaudeProgramStatusPoller:
         report = self._reader.status
         if report is None:
             return self._fallback.reports_idle
-        return report.state not in _RUNNING_STATES
+        return report.state not in _RUNNING_STATES or (
+            report == self._last and self._settled_after_turn
+        )
 
     def tick(self) -> None:
         """Publish changed reports; never interpret silence as completion."""

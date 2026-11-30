@@ -756,6 +756,90 @@ def _append_entries(transcript_path: Path, *entries: dict[str, Any]) -> None:
 
 
 @pytest.mark.parametrize(
+    ("failure", "expected_error"),
+    [("write", OSError), ("invalid_utf8", UnicodeDecodeError)],
+)
+def test_record_hook_event_keeps_stop_when_state_update_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    expected_error: type[Exception],
+) -> None:
+    """State failures must not hide a Stop from the forwarder."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    if failure == "write":
+
+        def fail_state_write(_path: Path, _payload: dict[str, object]) -> None:
+            raise OSError(errno.ENOSPC, "state update failed")
+
+        monkeypatch.setattr(claude_native_bridge, "_write_json_file", fail_state_write)
+    else:
+        (bridge_dir / "state.json").write_bytes(b"\xff")
+    payload: dict[str, object] = {"hook_event_name": "Stop", "session_id": "claude-session"}
+
+    with pytest.raises(expected_error):
+        record_hook_event(bridge_dir, payload)
+
+    hooks_path = bridge_dir / "hooks.jsonl"
+    assert hooks_path.exists()
+    records = [json.loads(line) for line in hooks_path.read_text().splitlines()]
+    assert [record["payload"] for record in records] == [payload]
+
+
+def test_stop_record_cannot_replay_busy_before_its_mark_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A poll triggered by a visible Stop already sees the state that settles it."""
+    from omnigent.harnesses.claude_native import bridge
+    from omnigent.harnesses.claude_native.status_file import SessionStatusPoller
+
+    bridge_dir = tmp_path / "bridge"
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text('{"type":"assistant","message":{"content":[]}}\n')
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    (sessions / "1.json").write_text(
+        json.dumps({"pid": 1, "sessionId": "s", "kind": "interactive", "status": "busy"})
+    )
+    published: list[str] = []
+    turn_end = bridge.TurnEndReader(bridge_dir)
+    poller = SessionStatusPoller(
+        on_status=lambda status, _reason: published.append(status),
+        pane_pid_getter=lambda: 1,
+        session_id_getter=lambda: "s",
+        config_dir=tmp_path,
+        turn_ended=turn_end.read,
+    )
+    poller.tick()
+    observed_stop = False
+
+    def forward_visible_stop() -> None:
+        nonlocal observed_stop
+        if not observed_stop and bridge.stop_hook_seen_since(bridge_dir, 0):
+            observed_stop = True
+            poller.resync()
+            poller.tick()
+
+    write_json = bridge._write_json_file
+
+    def write_state(path: Path, payload: dict[str, object]) -> None:
+        # Force the unlocked reader into the gap before the atomic state write.
+        forward_visible_stop()
+        write_json(path, payload)
+
+    monkeypatch.setattr(bridge, "_write_json_file", write_state)
+    bridge.record_hook_event(
+        bridge_dir,
+        {"hook_event_name": "Stop", "session_id": "s", "transcript_path": str(transcript)},
+    )
+    forward_visible_stop()
+    poller.tick()
+    assert observed_stop
+    assert published == ["running", "idle"]
+
+
+@pytest.mark.parametrize(
     ("background_tasks", "agent_running", "turn_ended"),
     [
         ([{"id": "a1", "type": "subagent", "status": "running"}], True, True),

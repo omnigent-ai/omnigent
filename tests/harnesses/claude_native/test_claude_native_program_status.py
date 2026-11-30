@@ -55,6 +55,7 @@ def _poller(
     failures: list[str] | None = None,
     clock: Callable[[], float] = time.monotonic,
     background_agents_after_turn: Callable[[], bool] | None = None,
+    turn_ended: Callable[[], bool] | None = None,
 ) -> ClaudeProgramStatusPoller:
     def on_status(status: str, _reason: str | None) -> None:
         published.append(status)
@@ -73,7 +74,43 @@ def _poller(
         on_failure=failures.append if failures is not None else None,
         clock=clock,
         background_agents_after_turn=background_agents_after_turn,
+        turn_ended=turn_ended,
     )
+
+
+def test_working_after_a_stop_reads_idle_but_a_block_stays_running(tmp_path: Path) -> None:
+    """A turn-end mark settles stale activity, not a dialog that needs the user."""
+    path = tmp_path / "program-status.json"
+    _write_report(path, {"state": "working", "app": "claude-code"})
+    turn_over = [False]
+    published: list[str] = []
+    poller = _poller(tmp_path, path, published, turn_ended=lambda: turn_over[0])
+    poller.tick()
+    assert not poller.reports_idle
+    turn_over[0] = True
+    poller.tick()
+    assert published == ["running", "idle"]
+    assert poller.reports_idle
+
+    _write_report(path, {"state": "blocked", "kind": "permission", "message": "allow?"})
+    assert not poller.reports_idle
+    poller.tick()
+    assert published == ["running", "idle", "running"]
+    assert poller.blocked_on == "allow?"
+    assert not poller.reports_idle
+
+    _write_report(path, {"state": "working", "app": "claude-code"})
+    poller.tick()
+    assert poller.reports_idle
+    turn_over[0] = False
+    poller.tick()
+    assert published[-2:] == ["idle", "running"]
+    assert not poller.reports_idle
+
+    turn_over[0] = True
+    poller.tick()
+    poller.retire()
+    assert not poller.reports_idle
 
 
 def test_working_report_reads_waiting_while_a_settled_turn_runs_a_background_agent(

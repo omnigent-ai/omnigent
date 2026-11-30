@@ -641,7 +641,7 @@ class SessionStatusPoller:
         if self._exhausted:
             return False
         status = self._last_status
-        return status is not None and status.runner_status == IDLE
+        return status is not None and (status.runner_status == IDLE or self._settled_after_turn)
 
     def _read_and_publish(self, *, publish_status: bool, reassert: bool = False) -> None:
         """Read the resolved file and fire the callbacks on a change."""

@@ -586,6 +586,47 @@ def test_busy_left_by_a_background_agent_reads_waiting(tmp_path: Path) -> None:
     assert poller.holding_background_agents is False
 
 
+def test_busy_after_a_stop_reads_idle_but_a_dialog_stays_running(tmp_path: Path) -> None:
+    """A turn-end mark settles stale activity, not a dialog that needs the user."""
+    sessions = tmp_path / "sessions"
+    _write_session_file(sessions, pid=1, session_id="s", status="busy")
+    turn_over = [False]
+    published: list[tuple[str, str | None]] = []
+    poller = SessionStatusPoller(
+        on_status=lambda status, reason: published.append((status, reason)),
+        pane_pid_getter=_StubPidGetter(1),
+        session_id_getter=lambda: "s",
+        config_dir=tmp_path,
+        turn_ended=lambda: turn_over[0],
+    )
+    poller.tick()
+    assert not poller.reports_idle
+    turn_over[0] = True
+    poller.tick()
+    assert published == [(RUNNING, None), (IDLE, None)]
+    assert poller.reports_idle
+
+    _write_session_file(
+        sessions, pid=1, session_id="s", status="waiting", blocked_on="permission prompt"
+    )
+    poller.tick()
+    assert published == [(RUNNING, None), (IDLE, None), (RUNNING, "permission prompt")]
+    assert not poller.reports_idle
+
+    _write_session_file(sessions, pid=1, session_id="s", status="busy")
+    poller.tick()
+    assert poller.reports_idle
+    turn_over[0] = False
+    poller.tick()
+    assert published[-2:] == [(IDLE, None), (RUNNING, None)]
+    assert not poller.reports_idle
+
+    turn_over[0] = True
+    poller.tick()
+    poller.retire()
+    assert not poller.reports_idle
+
+
 def test_resync_does_not_revive_a_retired_poller(tmp_path: Path) -> None:
     """A retired poller stays retired across a reconnect.
 
