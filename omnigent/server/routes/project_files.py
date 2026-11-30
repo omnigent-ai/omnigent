@@ -29,6 +29,7 @@ from omnigent.server.routes._auth_helpers import attribution_user, require_user
 from omnigent.server.routes.comments import AddCommentRequest, UpdateCommentRequest
 from omnigent.server.routes.project_ticket_attachments import PROJECT_METADATA_KEY
 from omnigent.server.session_orchestration import require_private_bound_source
+from omnigent.server.system_turns import system_turn
 from omnigent.stores import ConversationStore, ProjectStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
@@ -553,7 +554,7 @@ def _add_comment_routes(
         if not open_rows:
             raise OmnigentError("There are no open comments to send", code=ErrorCode.INVALID_INPUT)
         recipients = await agents.recipients(project, stored, tickets, user_id)
-        text = _address_message(stored, open_rows, user_id)
+        text = system_turn(_address_message(stored, open_rows, user_id), "File comments")
         stable_id = hashlib.md5(
             "|".join(
                 [stored.id, *sorted(f"{row.id}:{row.updated_at}" for row in open_rows)]

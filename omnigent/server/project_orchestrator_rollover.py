@@ -394,7 +394,9 @@ async def build_handoff(
     text = "\n".join(lines)
     if len(text) > _HANDOFF_MAX_CHARS:
         text = text[: _HANDOFF_MAX_CHARS - 80] + "\n\n…(handoff truncated; see the old session)"
-    return text, last_item_id
+    from omnigent.server.system_turns import system_turn
+
+    return system_turn(text, "Lead handoff"), last_item_id
 
 
 # -- Creating the successor --------------------------------------------------

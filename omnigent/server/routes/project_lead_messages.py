@@ -28,6 +28,7 @@ from omnigent.server.persona_mentions import MentionRateLimiter
 from omnigent.server.role_side_chat import refuse_role_side_chat
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.session_orchestration import require_named_source_private
+from omnigent.server.system_turns import system_turn
 from omnigent.stores import ConversationStore, PermissionStore, ProjectStore
 from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
@@ -217,7 +218,11 @@ def create_project_lead_messages_router(
             recipient,
             target,
             stable_id=message_id,
-            text=lead_message_text(sender, sender_session_id, message_id, message, reply=reply),
+            # The other project's name stays in the body: it isn't ours to put in the marker.
+            text=system_turn(
+                lead_message_text(sender, sender_session_id, message_id, message, reply=reply),
+                "Lead message",
+            ),
         )
         return {
             "object": "project.lead_message",

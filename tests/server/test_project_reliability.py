@@ -648,7 +648,7 @@ async def test_a_role_reviews_its_memory_once_after_finished_work(world) -> None
     await world.loop.check_project("p1", None, now=1000 + 10 * MINUTE)
     assert reviews() == []
     await world.loop.check_project("p1", None, now=1000 + 16 * MINUTE)
-    assert len(reviews()) == 1 and reviews()[0].startswith("[Memory review]")
+    assert len(reviews()) == 1 and reviews()[0].startswith("[System: Memory review]\n")
     assert [sid for sid, _ in world.inputs.sent] == ["pm-session"]
     # The review's own turn isn't new work, even a day later and after a restart.
     pm.updated_at = int(1000 + 17 * MINUTE)
@@ -832,7 +832,7 @@ async def test_finished_branches_are_asked_merged_and_retired_with_their_copy(
     assert decided.archived and decided.labels[branches.BRANCH_RETIRED_LABEL] == "1"
     assert f"{root}/branches/b1/working-state" not in entries and f"{root}/merges/b1" in entries
     # Idle and never proposed: asked once to propose, and still listed as merging.
-    assert "[Branch merge]" in sent["b2"] and not idle.archived
+    assert sent["b2"].startswith("[System: Branch merge]\n") and not idle.archived
     assert branches.BRANCH_PROMPTED_LABEL in idle.labels
     # Archived with changes: the Lead gets its differences to decide on.
     assert "+Focus: launch. Budget 5k." in sent["lead"] and "branch_session_id=b3" in sent["lead"]

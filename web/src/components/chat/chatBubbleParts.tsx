@@ -1146,7 +1146,15 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
   // Another session's message is never one: it keeps its sender attribution.
   if (!origin && images.length === 0 && fileChips.length === 0) {
     const parsed = parseSystemMessage(text);
-    if (parsed) return <SystemMessageView message={parsed} />;
+    // A `[System: <label>]` note the server posts carries no author or the session
+    // owner, so a teammate who types one keeps their badge. Runtime notes (a sub-agent
+    // wake, a timer) carry whoever started the turn, and stay notes.
+    const fromServer =
+      parsed?.kind !== "generic" ||
+      bubble.createdBy === undefined ||
+      sessionOwner === null ||
+      bubble.createdBy === sessionOwner;
+    if (parsed && fromServer) return <SystemMessageView message={parsed} />;
     // The server's automatic ticket notifications read as ticket cards, including
     // one still queued or not delivered: nobody typed it, so it isn't their message.
     if (!isShellCommand) {

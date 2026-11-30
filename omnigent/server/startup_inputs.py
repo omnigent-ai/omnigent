@@ -1078,8 +1078,13 @@ class ManagedStartupInputs:
         if any(automatic_kind(item, session_id) == CATCH_UP for item in items):
             return
         since, count = ledger
-        text = catch_up_message(
-            since=since, count=count, now=time.time(), on_board=conv.project_id is not None
+        from omnigent.server.system_turns import system_turn
+
+        text = system_turn(
+            catch_up_message(
+                since=since, count=count, now=time.time(), on_board=conv.project_id is not None
+            ),
+            "Catch-up",
         )
         await self.enqueue(
             session_id,

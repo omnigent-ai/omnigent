@@ -7,6 +7,7 @@ import type { Bubble } from "@/lib/renderItems";
 import { AUTOMATION_CONTEXT_NOTE } from "@/lib/systemMessage";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { SessionOwnerContext } from "@/components/chat/chatBubbleParts";
 import { EditSentMessageContext, type SentMessage } from "@/components/chat/editSentMessage";
 import type * as IdentityModule from "@/lib/identity";
 import { BubbleView, buildPendingBubbles } from "./ChatPage";
@@ -554,16 +555,18 @@ describe("UserBubble copy button", () => {
 });
 
 describe("UserBubble edit button", () => {
-  function renderEditable(bubble: Bubble) {
+  function renderEditable(bubble: Bubble, sessionOwner: string | null = null) {
     const editMessage = vi.fn<(message: SentMessage) => void>();
     render(
       <QueryClientProvider client={new QueryClient()}>
         <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
           <EditSentMessageContext.Provider value={editMessage}>
             {/* Other contributors' messages carry a badge with a tooltip. */}
-            <TooltipProvider>
-              <BubbleView bubble={bubble} />
-            </TooltipProvider>
+            <SessionOwnerContext.Provider value={sessionOwner}>
+              <TooltipProvider>
+                <BubbleView bubble={bubble} />
+              </TooltipProvider>
+            </SessionOwnerContext.Provider>
           </EditSentMessageContext.Provider>
         </FileViewerContext.Provider>
       </QueryClientProvider>,
@@ -664,6 +667,48 @@ describe("UserBubble edit button", () => {
     it("leaves the viewer's own message unbadged", () => {
       renderEditable(userBubble("hello", { createdBy: "me@example.com" }));
       expect(screen.queryByTestId("message-author")).toBeNull();
+    });
+
+    it("shows a turn the server posted as a system note, never as its owner's message", () => {
+      // Stored with the session owner as its author, but nobody typed it.
+      renderEditable(
+        userBubble("[System: Reliability check]\nThe ticket has had no activity for 30 min.", {
+          createdBy: "corey.zumar@example.com",
+        }),
+      );
+      expect(screen.queryByTestId("message-author")).toBeNull();
+      expect(screen.getByText("Reliability check")).toBeInTheDocument();
+    });
+
+    it("keeps a teammate's badge when they type a system header themselves", () => {
+      const owner = "corey.zumar@example.com";
+      renderEditable(
+        userBubble("[System: Reliability check]\nAll clear.", { createdBy: "ann.lee@example.com" }),
+        owner,
+      );
+      // Only the server's turns (no author, or the owner's) read as system notes.
+      expect(screen.getByTestId("message-author")).toHaveTextContent("AL");
+      cleanup();
+      renderEditable(
+        userBubble("[System: Reliability check]\nAll clear.", { createdBy: owner }),
+        owner,
+      );
+      expect(screen.queryByTestId("message-author")).toBeNull();
+      expect(screen.getByText("Reliability check")).toBeInTheDocument();
+    });
+
+    it("keeps a sub-agent wake a note when the teammate who started the turn is its author", () => {
+      renderEditable(
+        userBubble(
+          "[System: sub-agent claude-native-ui/helper finished (completed) — 1 result waiting " +
+            "in inbox. Call sys_read_inbox to collect.]\nThe helper's summary.",
+          { createdBy: "ann.lee@example.com" },
+        ),
+        "corey.zumar@example.com",
+      );
+      // Still the runtime's note (which this view hides), never the teammate's bubble.
+      expect(screen.queryByTestId("message-author")).toBeNull();
+      expect(screen.queryByTestId("message-bubble")).toBeNull();
     });
 
     it("is absent on another contributor's message", () => {

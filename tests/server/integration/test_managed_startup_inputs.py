@@ -1433,7 +1433,7 @@ async def test_undeliverable_automatic_input_expires_into_one_catch_up_note(
         await recover_until_idle()
         assert sent()[0] == "Digest C"
         [note] = sent()[1:]
-        assert note.startswith("Catch-up:") and "1 automatic update " in note
+        assert note.startswith("[System: Catch-up]\nCatch-up:") and "1 automatic update " in note
         assert "Re-read the board" not in note
         assert EXPIRED_AUTOMATIC_LABEL not in env.conv_store.get_conversation(session_id).labels
         assert len((await startup.snapshot(session_id))[1]) == 3
@@ -1444,7 +1444,9 @@ async def test_undeliverable_automatic_input_expires_into_one_catch_up_note(
         monkeypatch.setattr("omnigent.server.startup_inputs.time.time", lambda: expired_at)
         await recover_until_idle()
         assert "Old digest" not in sent()
-        assert sent()[-1].startswith("Catch-up:") and "1 automatic update " in sent()[-1]
+        assert (
+            sent()[-1].startswith("[System: Catch-up]\n") and "1 automatic update " in sent()[-1]
+        )
     finally:
         await runner.aclose()
 

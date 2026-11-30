@@ -563,7 +563,10 @@ class ReliabilityLoop:
         from starlette.datastructures import Headers
 
         from omnigent.server.schemas import SessionEventInput
+        from omnigent.server.system_turns import system_turn
 
+        # The loop's turns are the server's, not the owner's, though they carry the owner.
+        text = system_turn(text, NOTE_PREFIX, own_headers=(memory_review.PREFIX, "Branch merge"))
         inputs = self._notifications.inputs
         await inputs.enqueue(
             session_id,

@@ -47,7 +47,9 @@ async def test_leads_exchange_attributed_messages_across_a_shared_project_and_no
     # Delivered to the receiver's Lead, marked with the sending project and session.
     session_id, text = delivered[-1]
     assert session_id == receiver["main_session_id"]
+    # A system turn: the other project's name stays in the body, not in the marker.
     assert text.startswith(
+        "[System: Lead message]\n"
         f"[Message from the Sender factory project's Lead (session {sender['main_session_id']})]"
     )
     assert question["message"] in text and f'reply_to="{message_id}"' in text
@@ -58,7 +60,7 @@ async def test_leads_exchange_attributed_messages_across_a_shared_project_and_no
     assert answered.status_code == 201, answered.text
     session_id, text = delivered[-1]
     assert session_id == sender["main_session_id"]
-    assert text.startswith("[Reply from the Receiver factory project's Lead")
+    assert text.startswith("[System: Lead message]\n[Reply from the Receiver factory project's Lead")
     # Each message takes one reply; the sender can answer the reply in turn.
     assert (await client.post(reply, json=question, headers=bob_lead)).status_code == 404
     back = f"/v1/projects/{sender['id']}/lead-messages/{answered.json()['id']}/reply"

@@ -477,7 +477,9 @@ class LandingQueue:
         from starlette.datastructures import Headers
 
         from omnigent.server.schemas import SessionEventInput
+        from omnigent.server.system_turns import system_turn
 
+        text = system_turn(text, NOTE_PREFIX)
         inputs = self._notifications.inputs
         try:
             await inputs.enqueue(

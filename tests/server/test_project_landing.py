@@ -237,7 +237,8 @@ async def test_an_approved_sha_lands_moves_the_ticket_and_restarts(world) -> Non
     await world.queue.run_batch()
     assert git(world.repo, "rev-parse", BRANCH) == sha
     assert world.tickets.ticket["stage_id"] == "review"
-    assert ("worker", f"[Landing queue] Ticket t1: `{sha}` landed on `{BRANCH}`.") in [
+    # The server's turn is marked as a system turn, not the owner's.
+    assert ("worker", f"[System: Landing queue]\nTicket t1: `{sha}` landed on `{BRANCH}`.") in [
         (sid, text.split(" The server")[0]) for sid, text in world.sent
     ]
     for _ in range(50):
@@ -363,7 +364,7 @@ async def test_the_queue_rebases_a_stale_approved_sha_itself(world) -> None:
     assert tip != approved and git(world.repo, "show", f"{tip}:a.txt") == "a"
     assert TRAILER in git(world.repo, "log", "-1", "--format=%B", tip)
     assert any("cherry-picked onto the tip" in note for note in world.tickets.notes)
-    assert ("worker", f"[Landing queue] Ticket t1: `{tip}` landed on `{BRANCH}`.") in [
+    assert ("worker", f"[System: Landing queue]\nTicket t1: `{tip}` landed on `{BRANCH}`.") in [
         (sid, text.split(" The server")[0]) for sid, text in world.sent
     ]
 

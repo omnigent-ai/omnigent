@@ -25,6 +25,7 @@ from omnigent.server.agent_session_scope import is_agent_connection
 from omnigent.server.persona_mentions import MentionRateLimiter
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.slack_watcher_prompt import REPLY_MARKER_PREFIX
+from omnigent.server.system_turns import system_turn
 from omnigent.stores.project_slack_relay_store import ANONYMOUS_AUTHOR, SlackEvent
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
@@ -348,7 +349,10 @@ def create_slack_relay_router(
                     project,
                     target,
                     stable_id=delivery_id(binding.id, event.ts),
-                    text=lead_turn_text(binding, event, follow_up=thread is not None),
+                    # A fixed label: the Slack author's name stays in the untrusted body.
+                    text=system_turn(
+                        lead_turn_text(binding, event, follow_up=thread is not None), "Slack"
+                    ),
                 )
                 if not delivered:
                     raise OmnigentError(
