@@ -45,6 +45,7 @@ from tests.e2e_ui.conftest import (
 )
 from tests.e2e_ui.github._gh_shim import (
     clear_gh_logs,
+    refuse_gh_calls_from,
     refused_gh_calls,
     stack_env,
     unexpected_gh_calls,
@@ -87,10 +88,9 @@ _PR_API_JSON = json.dumps(
         "state": "open",
     }
 )
-# The runner's own gh reads, refused as a signed-out gh would and only when the runner itself
-# makes them: whether gh is signed in, and the linked PR's details (any ``--json`` fields). The
-# PR stays linked when they fail, which the tests check.
-_RUNNER_PROCESS = "omnigent.runner._entry"
+# The runner's own gh reads, refused as a signed-out gh would and only when the runner process
+# itself makes them: whether gh is signed in, and the linked PR's details (any ``--json``
+# fields). The PR stays linked when they fail, which the tests check.
 _RUNNER_GH_REFUSED = [["auth", "status"], ["auth", "status", "--json", "hosts"]]
 _RUNNER_GH_REFUSED_PREFIXES = [["pr", "view", "42", "-R", "github.com/example/one", "--json"]]
 _GH_ANSWERS = [
@@ -152,7 +152,6 @@ def pr_probe_stack(
         [],
         refused=_RUNNER_GH_REFUSED,
         refused_prefixes=_RUNNER_GH_REFUSED_PREFIXES,
-        refused_caller=_RUNNER_PROCESS,
     )
     runtime = root / "runtime"
     runtime.mkdir()
@@ -161,6 +160,8 @@ def pr_probe_stack(
     env = stack_env(runner_gh, runtime, mock_llm_server_url)
     with server_runner(runtime, base_env=env, workspace=workspaces) as stack:
         stack.start_runner()
+        assert stack.runner is not None
+        refuse_gh_calls_from(runner_gh, stack.runner.pid)
         yield stack, runner_gh
 
 
@@ -334,6 +335,6 @@ def test_created_pr_remains_tracked(
     expect(page.get_by_test_id("composer-pr-link")).to_have_accessible_name("#42")
     assert unexpected_gh_calls(stub) == []
     assert unexpected_gh_calls(runner_gh) == []
-    # The runner reads for the open page, and the log was cleared after the last test's page
-    # closed, so these are this test's reads.
+    # The runner's reads reach its own gh. The runner is the file's, so a late read for the
+    # previous test's session could count here too; this checks the wiring, not this session.
     assert refused_gh_calls(runner_gh), "the runner's gh reads didn't reach its allow-listed gh"

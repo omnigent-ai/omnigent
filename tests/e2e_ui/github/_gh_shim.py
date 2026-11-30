@@ -97,9 +97,9 @@ def write_gh_shim(
 
 
 # Answers only the exact argv listed in ``answers.json``. Refuses ``refused.json``'s calls as a
-# signed-out gh would, but only when the calling process's command line names ``caller``.
+# signed-out gh would, but only when the process that ran gh has the recorded ``pid``.
 # Logs and fails anything else.
-ALLOWLISTED_GH = """import json, os, subprocess, sys
+ALLOWLISTED_GH = """import json, os, sys
 from pathlib import Path
 
 root = Path(__file__).parent
@@ -111,14 +111,10 @@ for allowed, out in json.loads((root / "answers.json").read_text()):
         sys.exit(0)
 refused = json.loads((root / "refused.json").read_text())
 listed = args in refused["exact"] or any(args[: len(p)] == p for p in refused["prefixes"])
-# The wrapper execs this script, so the parent is whatever ran gh: ps reads its command line
-# on Linux and macOS alike.
-caller = subprocess.run(
-    ["ps", "-o", "command=", "-p", str(os.getppid())], capture_output=True, text=True
-).stdout.strip()
-if listed and refused["caller"] and refused["caller"] in caller:
+# The wrapper execs this script, so its parent is the process that ran gh.
+if listed and refused["pid"] is not None and os.getppid() == refused["pid"]:
     with (root / "refused-gh.log").open("a") as log:
-        print(json.dumps({"args": args, "cwd": os.getcwd(), "caller": caller[:300]}), file=log)
+        print(json.dumps({"args": args, "cwd": os.getcwd(), "ppid": os.getppid()}), file=log)
     print("You are not logged into any GitHub hosts.", file=sys.stderr)
     sys.exit(1)
 with (root / "unexpected-gh.log").open("a") as log:
@@ -134,16 +130,15 @@ def write_allowlisted_gh(
     *,
     refused: list[list[str]] | None = None,
     refused_prefixes: list[list[str]] | None = None,
-    refused_caller: str | None = None,
 ) -> Path:
     """Install a ``gh`` into ``binary`` that prints each listed argv's output and fails the rest.
 
     A ``refused`` argv, or one starting with a ``refused_prefixes`` entry, fails as a signed-out
-    gh does and is recorded for :func:`refused_gh_calls`, but only when ``refused_caller`` is in
-    the calling process's command line. A runner runs gh directly, so its own calls have the
-    runner process as their parent, while an agent's call always comes from the shell running
-    its command, even when that shell inherited this gh on PATH. That holds whatever the agent's
-    environment carries, which a marker variable wouldn't. Any other call is recorded for
+    gh does and is recorded for :func:`refused_gh_calls`, but only once
+    :func:`refuse_gh_calls_from` has named the process allowed to make it, and only when that
+    process ran gh itself. A runner runs gh directly, so its own calls have the runner as their
+    parent, while an agent's call comes from the shell running its command: a different process,
+    whatever the command or its environment says. Any other call is recorded for
     :func:`unexpected_gh_calls`, so a test can fail on it even when the command that made it
     ignores gh's exit status.
     """
@@ -152,7 +147,7 @@ def write_allowlisted_gh(
     refusals = {
         "exact": [list(args) for args in refused or []],
         "prefixes": [list(prefix) for prefix in refused_prefixes or []],
-        "caller": refused_caller,
+        "pid": None,
     }
     (binary / "refused.json").write_text(json.dumps(refusals))
     impl = binary / "gh_allowlist.py"
@@ -161,6 +156,12 @@ def write_allowlisted_gh(
     gh.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, str(impl)]) + ' "$@"\n')
     gh.chmod(0o755)
     return gh
+
+
+def refuse_gh_calls_from(binary: Path, pid: int) -> None:
+    """Let the allow-listed ``gh`` in ``binary`` refuse its listed calls when ``pid`` runs it."""
+    config = binary / "refused.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "pid": pid}))
 
 
 def clear_gh_logs(binary: Path) -> None:
@@ -181,7 +182,7 @@ def unexpected_gh_calls(binary: Path) -> list[list[str]]:
 
 
 def refused_gh_calls(binary: Path) -> list[dict[str, Any]]:
-    """The calls the allow-listed ``gh`` in ``binary`` refused: ``args``, ``cwd``, ``caller``."""
+    """The calls the allow-listed ``gh`` in ``binary`` refused: ``args``, ``cwd`` and ``ppid``."""
     return _logged(binary / "refused-gh.log")
 
 
