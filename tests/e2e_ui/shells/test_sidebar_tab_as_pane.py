@@ -43,6 +43,13 @@ def _open_sidebar_shell(page: Page) -> tuple[Locator, Locator]:
     return sidebar, tab
 
 
+def _sidebar_shell_id(sidebar: Locator) -> str:
+    """The runner's id for the shell the sidebar shows, to find it again once it's a pane."""
+    shell_id = sidebar.get_by_test_id("terminal-view").last.get_attribute("data-terminal-id")
+    assert shell_id, "the sidebar's shell has no terminal id"
+    return shell_id
+
+
 def _box(locator: Locator) -> dict[str, float]:
     box = locator.bounding_box()
     assert box is not None
@@ -79,9 +86,7 @@ def test_a_sidebar_shell_opens_as_a_pane_from_its_tab_menu(
     _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
     sidebar, tab = _open_sidebar_shell(page)
     panes_before = panes.get_by_test_id("terminal-view").count()
-    # The shell the sidebar runs, by the runner's id for it.
-    shell_id = sidebar.get_by_test_id("terminal-view").last.get_attribute("data-terminal-id")
-    assert shell_id, "the sidebar's shell has no terminal id"
+    shell_id = _sidebar_shell_id(sidebar)
 
     tab.click(button="right")
     page.get_by_role("menuitem", name="Open as Pane").click()
@@ -110,6 +115,7 @@ def test_a_sidebar_shell_dragged_over_a_split_previews_once_in_the_main_column(
     _select_view(page, "chat")
     expect(panes.locator("[data-chat-pane-body]")).to_be_visible(timeout=30_000)
     sidebar, tab = _open_sidebar_shell(page)
+    shell_id = _sidebar_shell_id(sidebar)
 
     panes_before = panes.get_by_test_id("terminal-view").count()
     main_shell = panes.locator(f"[data-terminal-pane]:not({_AGENT_PANE})").first
@@ -131,7 +137,8 @@ def test_a_sidebar_shell_dragged_over_a_split_previews_once_in_the_main_column(
     page.mouse.up()
     expect(previews).to_have_count(0)
     expect(panes.get_by_test_id("terminal-view")).to_have_count(panes_before + 1, timeout=30_000)
-    # It left the strip for its pane.
+    # The dragged shell itself now runs in a pane, and left the strip for it.
+    _connected(panes.locator(f'[data-testid="terminal-view"][data-terminal-id="{shell_id}"]'))
     expect(sidebar.get_by_role("tab", name=re.compile(r"^zsh"))).to_have_count(0)
 
 
@@ -149,6 +156,7 @@ def test_a_sidebar_shell_dragged_over_a_lone_chat_previews_and_opens_beside_it(
     composer = page.get_by_placeholder("Send a message…")
     expect(composer).to_be_visible(timeout=30_000)
     sidebar, tab = _open_sidebar_shell(page)
+    shell_id = _sidebar_shell_id(sidebar)
 
     chat = _box(page.locator("[data-main-view] > main[data-session-id]").first)
     _drag_tab_over(page, tab, chat["x"] + chat["width"] * 0.85, chat["y"] + chat["height"] / 2)
@@ -162,7 +170,10 @@ def test_a_sidebar_shell_dragged_over_a_lone_chat_previews_and_opens_beside_it(
     panes = _main_panes(page)
     expect(panes.locator("[data-chat-pane-body]")).to_be_visible(timeout=30_000)
     # The shell's pane beside the chat's, and its tab out of the strip.
-    expect(panes.locator(f"[data-terminal-pane]:not({_AGENT_PANE})")).to_have_count(
-        1, timeout=30_000
+    shell_pane = panes.locator(f"[data-terminal-pane]:not({_AGENT_PANE})")
+    expect(shell_pane).to_have_count(1, timeout=30_000)
+    # That pane runs the dragged shell itself.
+    expect(shell_pane.get_by_test_id("terminal-view")).to_have_attribute(
+        "data-terminal-id", shell_id
     )
     expect(sidebar.get_by_role("tab", name=re.compile(r"^zsh"))).to_have_count(0)

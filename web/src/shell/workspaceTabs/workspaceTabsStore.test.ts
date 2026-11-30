@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { currentVisit } from "./workspaceHistory";
-import type { WorkspacePlace } from "./workspacePlace";
+import { placeIdentity, type WorkspacePlace } from "./workspacePlace";
 import type { WorkspaceTab } from "./workspaceTab";
 import {
   MAX_WORKSPACE_TABS,
@@ -831,6 +831,28 @@ describe("the new-tab page", () => {
     const third = makeStore({ initial: initial([pulls, blank], "N"), onTabReplaced });
     third.store.fillNewTab("N", { kind: "changes" });
     expect(onTabReplaced).not.toHaveBeenCalled();
+  });
+
+  it("says which tab took its place when a Recent row opens one, open or recently closed", async () => {
+    const onTabReplaced = vi.fn();
+    // Already open: the page gives way to the open Files tab.
+    const open = makeStore({ initial: initial([files, pulls, blank], "N"), onTabReplaced });
+    expect(open.store.openRecent("N", placeIdentity(files.place)!)).toEqual({
+      ok: true,
+      tabId: "F",
+    });
+    expect(onTabReplaced).toHaveBeenLastCalledWith("N", "F");
+
+    // Recently closed: the page gives way to the reopened tab.
+    const reopen = makeStore({ initial: initial([files, pulls], "F"), onTabReplaced });
+    await reopen.store.close("P");
+    const page = await reopen.store.open({ place: { kind: "new" } }, { opener: "user" });
+    expect(page.ok).toBe(true);
+    const pageId = page.ok ? page.tabId : "";
+    const result = reopen.store.openRecent(pageId, placeIdentity(pulls.place)!);
+    expect(result.ok).toBe(true);
+    expect(onTabReplaced).toHaveBeenLastCalledWith(pageId, result.ok ? result.tabId : "");
+    expectInvariant(reopen.store);
   });
 
   it("turns into an unbound app in place, and Back never returns to it", () => {

@@ -81,6 +81,7 @@ import {
   workspaceTabsSession,
 } from "./workspaceTabsSessions";
 import { MAX_WORKSPACE_TABS, saveWorkspaceTabsSession } from "./workspaceTabsPersistence";
+import { placeIdentity } from "./workspacePlace";
 
 // The tabs' content has its own suites; these tests cover which panel owns the keyboard, and
 // what the panel hands each place view.
@@ -2560,26 +2561,45 @@ describe("a tab shown as a pane", () => {
     await waitFor(() => expect(readPaneSplit(conversationId)).toBeUndefined());
   });
 
-  it("keeps the pane when a New tab shown there becomes a tab already open", async () => {
-    const conversationId = "s-app-pane-fill";
+  it.each([
+    ["chosen on the New tab", "open"],
+    ["picked from its Recent rows", "open"],
+    ["picked from its Recent rows once closed", "closed"],
+  ] as const)("keeps the pane when a New tab shown there becomes Files, %s", async (how, files) => {
+    const conversationId = `s-app-pane-fill-${how.replaceAll(" ", "-")}`;
     renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY }]);
-    const session = workspaceTabsSession(conversationId);
+    const { store } = workspaceTabsSession(conversationId);
     await act(async () => {
-      await session.store.open({ place: { kind: "files" } }, { opener: "user" });
+      await store.open({ place: { kind: "files" } }, { opener: "user" });
+      await store.open({ place: { kind: "changes" } }, { opener: "user", disposition: "new" });
     });
-    const filesId = session.store.snapshot().selectedTabId!;
+    const filesId = store.tabs()[0]!.id;
+    if (files === "closed") {
+      await act(async () => {
+        await store.close(filesId);
+      });
+    }
     await act(async () => {
-      await session.store.open({ place: { kind: "new" } }, { opener: "user" });
+      await store.open({ place: { kind: "new" } }, { opener: "user", disposition: "new" });
     });
-    const newId = session.store.snapshot().selectedTabId!;
-    expect(newId).not.toBe(filesId);
+    const newId = store.snapshot().selectedTabId!;
     act(() => void openTabAsPane(conversationId, newId, { agentKey: AGENT_KEY }));
-    // Choosing Files on the New tab selects the open Files tab: the pane shows it instead.
-    act(() => void session.store.fillNewTab(newId, { kind: "files" }));
+    let shownId = "";
+    act(() => {
+      if (how === "chosen on the New tab") {
+        shownId = store.fillNewTab(newId, { kind: "files" }) ?? "";
+        return;
+      }
+      const opened = store.openRecent(newId, placeIdentity({ kind: "files" })!);
+      shownId = opened.ok ? opened.tabId : "";
+    });
+    if (files === "open") expect(shownId).toBe(filesId);
+    expect(shownId).not.toBe("");
+    // The pane shows the tab its New tab became.
     await waitFor(() =>
       expect(readPaneSplit(conversationId)).toEqual({
-        layout: { axis: "columns", ratio: 0.5, children: [AGENT_KEY, `app:${filesId}`] },
-        focusedKey: `app:${filesId}`,
+        layout: { axis: "columns", ratio: 0.5, children: [AGENT_KEY, `app:${shownId}`] },
+        focusedKey: `app:${shownId}`,
       }),
     );
   });
@@ -2763,10 +2783,13 @@ describe("a tab shown as a pane", () => {
     });
   });
 
-  it("offers no Open as Pane where the session's view can't split", async () => {
-    panesGate.shown = false;
-    const conversationId = "s-no-open-as-pane";
-    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY, permissionLevel: LEVEL_OWNER }]);
+  it.each([
+    ["the session's view can't split", { panes: false, agentKey: AGENT_KEY }],
+    ["the panes can split but the session has no agent's pane", { panes: true, agentKey: null }],
+  ] as const)("offers no Open as Pane where %s", async (_case, { panes, agentKey }) => {
+    panesGate.shown = panes;
+    const conversationId = `s-no-open-as-pane-${String(panes)}`;
+    renderPanels([{ conversationId, appPaneAgentKey: agentKey, permissionLevel: LEVEL_OWNER }]);
     const session = workspaceTabsSession(conversationId);
     await act(async () => {
       await session.store.open({ place: { kind: "changes" } }, { opener: "user" });

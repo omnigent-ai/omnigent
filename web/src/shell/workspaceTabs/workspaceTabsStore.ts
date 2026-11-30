@@ -1069,7 +1069,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       (entry) => placeIdentity(entry.tab.place) === identity,
     );
     if (openTab) {
-      return transact(() => {
+      const shown = transact(() => {
         // Selected as any tab is (marked seen, a history step) before the page goes, so the
         // page isn't selected when it's removed and nothing else lands.
         if (!select(openTab.id)) return { ok: false as const, reason: MISSING_TAB_REASON };
@@ -1079,17 +1079,22 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
         commit();
         return { ok: true as const, tabId: openTab.id };
       });
+      // What held the page elsewhere, such as a pane, follows it to the tab it became.
+      if (shown.ok) onTabReplaced?.(pageTabId, shown.tabId);
+      return shown;
     }
     if (closedIndex === -1) return { ok: false, reason: RECENT_GONE_REASON };
     const refusal = closedEntryRefusal(closed[closedIndex]);
     if (refusal !== null) return { ok: false, reason: refusal };
     // No tab limit to check: the new-tab page gives way, so the count never grows.
-    return transact(() => {
+    const reopened = transact(() => {
       const tabId = reopenClosedEntry(closedIndex);
       removeTab(pageTabId, false);
       commit();
       return { ok: true as const, tabId };
     });
+    onTabReplaced?.(pageTabId, reopened.tabId);
+    return reopened;
   }
 
   function move(tabId: TabId, index: number) {
