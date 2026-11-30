@@ -1,4 +1,4 @@
-/** Parsing for the composer's `/loop <interval> <prompt>` and `/loop stop`. */
+/** Parsing for recurring prompt creation, inspection, and cancellation. */
 
 /** The server saves timers of at least this many seconds (its `DURABLE_TIMER_MIN_SECONDS`). */
 export const LOOP_MIN_SECONDS = 120;
@@ -11,14 +11,15 @@ export function looksLikeCommand(prompt: string): boolean {
 }
 
 export const LOOP_USAGE =
-  "Usage: /loop <interval> <prompt> (e.g. /loop 5m check the deploy), or /loop stop";
+  "Usage: /loop <interval> <prompt> (e.g. /loop 5m check the deploy), /loop list, or /loop stop [id]";
 
 const INTERVAL_PATTERN = /^(\d+)([smhd])$/i;
 const UNIT_SECONDS: Readonly<Record<string, number>> = { s: 1, m: 60, h: 3600, d: 86400 };
 
 export type LoopCommand =
   | { kind: "start"; seconds: number; interval: string; prompt: string }
-  | { kind: "stop" }
+  | { kind: "list" }
+  | { kind: "stop"; timerId?: string }
   | { kind: "error"; message: string };
 
 /**
@@ -47,16 +48,22 @@ export function formatLoopInterval(seconds: number): string {
 
 /**
  * Parse the text after `/loop`: a leading interval token followed by the prompt,
- * or the word `stop`.
+ * or `list` or `stop [id]` to manage the session's loops.
  */
 export function parseLoopCommand(args: string): LoopCommand {
   const text = args.trim();
   if (text === "") return { kind: "error", message: LOOP_USAGE };
   const [first, ...rest] = text.split(/\s+/);
-  if (first.toLowerCase() === "stop") {
+  if (first.toLowerCase() === "list") {
     return rest.length === 0
-      ? { kind: "stop" }
-      : { kind: "error", message: "/loop stop does not accept arguments" };
+      ? { kind: "list" }
+      : { kind: "error", message: "/loop list does not accept arguments" };
+  }
+  if (first.toLowerCase() === "stop") {
+    if (rest.length === 0) return { kind: "stop" };
+    return rest.length === 1
+      ? { kind: "stop", timerId: rest[0] }
+      : { kind: "error", message: "Usage: /loop stop [id]" };
   }
   const seconds = parseLoopInterval(first);
   if (seconds === null) {

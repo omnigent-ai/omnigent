@@ -4,6 +4,7 @@ import {
   cancelSessionTimer,
   INPUT_DENIED_CODE,
   INPUT_REJECTED_CODE,
+  listSessionLoops,
   LOOP_OUTCOME_UNKNOWN_CODE,
   runSessionTimerMutation,
   sendLoopPrompt,
@@ -178,6 +179,14 @@ describe("cancelSessionTimer", () => {
 });
 
 describe("stopSessionLoop", () => {
+  it("cancels a selected loop without selecting an ordinary timer", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ timer_id: "st_other", status: "cancelled" }));
+    await expect(stopSessionLoop("conv_a", "st_other")).resolves.toBe("st_other");
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("/v1/sessions/conv_a/timers/st_other?origin=loop");
+    expect(init.method).toBe("DELETE");
+  });
+
   it("throws the server's error when the stop is refused", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse({ error: "Session not found" }, 404));
     await expect(stopSessionLoop("conv_a")).rejects.toMatchObject({ status: 404 });
@@ -197,6 +206,41 @@ describe("stopSessionLoop", () => {
       expect(url).toBe("/v1/sessions/conv_a/timers?origin=loop");
       expect(init.method).toBe("DELETE");
     }
+  });
+});
+
+describe("listSessionLoops", () => {
+  it("reads shared prompts with their interval, creator and activation state", async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        loops: [
+          {
+            timer_id: "st_other",
+            prompt: "check CI",
+            interval_seconds: 300,
+            created_by: "other@example.com",
+            state: "paused",
+          },
+        ],
+      }),
+    );
+    await expect(listSessionLoops("conv_a")).resolves.toEqual([
+      {
+        timerId: "st_other",
+        prompt: "check CI",
+        intervalSeconds: 300,
+        createdBy: "other@example.com",
+        state: "paused",
+      },
+    ]);
+    expect(fetchMock.mock.calls[0][0]).toBe("/v1/sessions/conv_a/timers?origin=loop");
+  });
+
+  it("keeps a permission failure distinct from an empty list", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ error: "Session not found" }, 404));
+    await expect(listSessionLoops("conv_a")).rejects.toMatchObject({ status: 404 });
+    fetchMock.mockResolvedValueOnce(jsonResponse({ loops: [] }));
+    await expect(listSessionLoops("conv_a")).resolves.toEqual([]);
   });
 });
 

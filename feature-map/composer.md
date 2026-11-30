@@ -244,7 +244,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   that outlasts its interval accumulates ticks. One loop per user per session,
   kept by the server: a new `/loop` replaces the caller's running loop in that
   session however many tabs arm one, and `/loop stop` (no arguments) stops it
-  (`DELETE /v1/sessions/{id}/timers?origin=loop`). A loop ticks only while the
+  (`DELETE /v1/sessions/{id}/timers?origin=loop`). `/loop list` shows the session's
+  loops with their prompts, intervals, creators, and stop commands. Any session
+  editor can cancel a selected loop with `/loop stop <id>`, including another
+  creator's loop. A loop ticks only while the
   session still names it as the caller's loop, so one a failed replace or stop
   left behind retires itself at its next firing. A loop stays with its session:
   after `/clear` or `/rewind` successfully continues in a new session, best-effort
@@ -254,15 +257,15 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   from a session where its user had a loop shows a toast: "Your loop stopped when
   this chat moved to a new session. Run /loop again to restart it." (also when
   the scheduler had already retired the loop there). The agent's own
-  `sys_timer_set` timers are never touched, and in a shared session each
-  collaborator's loop is their own. Intervals are a leading `5m`, `2h` or `1d`
+  `sys_timer_set` timers are never touched. Creator slots determine replacement
+  and attribution; management follows session permissions. Intervals are a leading `5m`, `2h` or `1d`
   token, from 2 minutes (the server's saved-timer floor) to 7 days. A prompt
   starting with `/` or `$` is sent as a message like any other, so the hint
   warns it may not run as a command. Offered in Claude Code native, claude-sdk,
   Codex native and codex sessions, top-level only (a sub-agent's or side chat's
   timers aren't saved), when `/v1/info` reports `session_loops`; arming also
   needs `session_timers` and `session_loop_creation`. With either disabled, the
-  hint refuses new loops while `/loop stop` still works. An uncertain save restores
+  hint refuses new loops while `/loop list` and `/loop stop [id]` still work. An uncertain save restores
   the draft, sends no immediate prompt, and reports that the loop may be running;
   use `/loop stop`, then re-arm it after the server recovers. `/loop` is a non-critical
   convenience feature: automatic recovery for rare interruptions would add
@@ -278,7 +281,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   which carries no "Loop" label; it names the queued entry it settles, so it
   never clears a message the user has pending. Selecting **/loop** in Commands fills
   `/loop ` to complete. States: "Loop armed: every 5m, next run at …", "Loop
-  stopped.", "No loop is running in this session.", usage and interval errors
+  stopped.", "You have no loop in this session. Use /loop list to see all loops.", usage and interval errors
   under the composer with the text kept, a server refusal with the text
   restored (to the session's saved draft if the user has switched away), and a
   refused first run ("… The loop was not armed."), which cancels the timer just
@@ -549,6 +552,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   as a user bubble with a "Loop" label beside it; two minutes later the same
   labelled bubble appears again and the agent replies to it. Type `/loop stop`
   and press Enter to end it.
+- Share the session with another editor. In that editor's composer, run
+  `/loop list`, check the prompt and creator, then run its displayed
+  `/loop stop <id>` command. Listing again should omit that loop.
 - In a claude-sdk or Claude Code native session with a few prompts sent,
   type `/rew` and click **/rewind**, or type `/rewind` and press Enter, then
   pick a prompt (search, or **Load older prompts** in a long session). The new

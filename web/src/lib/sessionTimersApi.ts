@@ -24,6 +24,38 @@ export interface SetSessionTimerInput {
   origin: string;
 }
 
+export interface SessionLoop {
+  timerId: string;
+  prompt: string;
+  intervalSeconds: number;
+  createdBy: string | null;
+  state: "active" | "paused";
+}
+
+/** Inspect recurring prompts using the session's read permission. */
+export async function listSessionLoops(sessionId: string): Promise<SessionLoop[]> {
+  const res = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(sessionId)}/timers?origin=${LOOP_TIMER_ORIGIN}`,
+  );
+  if (!res.ok) throw await apiErrorFromResponse(res);
+  const body: {
+    loops: {
+      timer_id: string;
+      prompt: string;
+      interval_seconds: number;
+      created_by: string | null;
+      state: "active" | "paused";
+    }[];
+  } = await res.json();
+  return body.loops.map((loop) => ({
+    timerId: loop.timer_id,
+    prompt: loop.prompt,
+    intervalSeconds: loop.interval_seconds,
+    createdBy: loop.created_by,
+    state: loop.state,
+  }));
+}
+
 export const TIMER_NOT_SAVED_CODE = "timer_not_saved";
 export const LOOP_OUTCOME_UNKNOWN_CODE = "loop_outcome_unknown";
 
@@ -122,18 +154,20 @@ export async function cancelSessionTimer(sessionId: string, timerId: string): Pr
 
 async function deleteSessionLoop(
   sessionId: string,
+  timerId?: string,
 ): Promise<{ timer_id?: string | null; status?: string }> {
+  const target = timerId === undefined ? "" : `/${encodeURIComponent(timerId)}`;
   const res = await authenticatedFetch(
-    `/v1/sessions/${encodeURIComponent(sessionId)}/timers?origin=${LOOP_TIMER_ORIGIN}`,
+    `/v1/sessions/${encodeURIComponent(sessionId)}/timers${target}?origin=${LOOP_TIMER_ORIGIN}`,
     { method: "DELETE" },
   );
   if (!res.ok) throw await apiErrorFromResponse(res);
   return (await res.json()) as { timer_id?: string | null; status?: string };
 }
 
-/** Stop the caller's loop in the session: the cancelled timer's id, or `null` when none ran. */
-export async function stopSessionLoop(sessionId: string): Promise<string | null> {
-  const body = await deleteSessionLoop(sessionId);
+/** Stop a selected loop, or the caller's slot when no ID is supplied. Requires session edit access. */
+export async function stopSessionLoop(sessionId: string, timerId?: string): Promise<string | null> {
+  const body = await deleteSessionLoop(sessionId, timerId);
   return typeof body.timer_id === "string" ? body.timer_id : null;
 }
 

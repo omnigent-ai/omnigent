@@ -139,6 +139,7 @@ import { type ComposerSendOptions, shouldQueueSend } from "@/lib/messageQueue";
 import { formatLoopInterval, looksLikeCommand, parseLoopCommand } from "@/lib/loopCommand";
 import {
   cancelSessionTimer,
+  listSessionLoops,
   LOOP_TIMER_ORIGIN,
   runSessionTimerMutation,
   sendLoopPrompt,
@@ -3693,9 +3694,32 @@ function ComposerImpl(
           if (composerSessionIdRef.current === loopSessionId) setCommandError(hint);
         };
         void runSessionTimerMutation(loopSessionId, async () => {
+          if (command.kind === "list") {
+            const loops = await listSessionLoops(loopSessionId);
+            report(
+              loops.length === 0
+                ? "No loops are running in this session."
+                : loops
+                    .map(
+                      (loop) =>
+                        `${loop.prompt}\nEvery ${formatLoopInterval(loop.intervalSeconds)} · ` +
+                        `${loop.createdBy ?? "local user"}${loop.state === "paused" ? " · paused" : ""}\n` +
+                        `Stop: /loop stop ${loop.timerId}`,
+                    )
+                    .join("\n\n"),
+            );
+            return;
+          }
           if (command.kind === "stop") {
-            const stopped = await stopSessionLoop(loopSessionId);
-            report(stopped === null ? "No loop is running in this session." : "Loop stopped.");
+            const stopped =
+              command.timerId === undefined
+                ? await stopSessionLoop(loopSessionId)
+                : await stopSessionLoop(loopSessionId, command.timerId);
+            report(
+              stopped === null
+                ? "You have no loop in this session. Use /loop list to see all loops."
+                : "Loop stopped.",
+            );
             return;
           }
           // The server replaces the caller's running loop in this session, so one
