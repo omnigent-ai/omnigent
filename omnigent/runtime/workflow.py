@@ -367,10 +367,16 @@ def configure_agent_harness_with_ucode(
 
 def _connected_databricks_profile() -> str | None:
     """Return the host-only profile the managed connect flow wrote, if it has a broker."""
+    import configparser
+
     from omnigent.host.databricks_credential import HOST_DATABRICKS_PROFILE, broker_token_command
     from omnigent.inner.databricks_executor import _read_databrickscfg_host
 
-    host = _read_databrickscfg_host(HOST_DATABRICKS_PROFILE)
+    try:
+        host = _read_databrickscfg_host(HOST_DATABRICKS_PROFILE)
+    except (configparser.Error, OSError, UnicodeError):
+        # Parse errors can quote a credentials line; keep them out of the raised guidance.
+        return None
     if host and broker_token_command(host.rstrip("/")):
         return HOST_DATABRICKS_PROFILE
     return None

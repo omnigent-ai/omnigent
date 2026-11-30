@@ -27,6 +27,7 @@ import shlex
 import socket
 import sys
 import time
+import traceback
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1838,6 +1839,7 @@ def test_codex_legacy_databricks_profile_fails_without_broker_policy(
         ("worker_egress", "use model_egress"),
         ("profile", "Set the Databricks provider's 'profile'"),
         ("connection", "Connect Databricks"),
+        ("malformed_connection", "Connect Databricks"),
         ("state", "Codex setup"),
     ],
 )
@@ -1854,15 +1856,18 @@ def test_codex_signer_configuration_failures_keep_fixed_repair_guidance(
     provider = ProviderEntry(
         name="test-provider",
         kind="databricks",
-        profile=None if failure_kind in ("profile", "connection") else "test-profile",
-        connection="databricks" if failure_kind == "connection" else None,
+        profile=None if failure_kind.endswith(("profile", "connection")) else "test-profile",
+        connection="databricks" if failure_kind.endswith("connection") else None,
     )
     if failure_kind == "auth_command":
         monkeypatch.setenv("HARNESS_CODEX_GATEWAY_AUTH_COMMAND", "private-command")
     elif failure_kind == "worker_egress":
         policy.egress_rules = ["POST provider.example.test/**"]
-    elif failure_kind == "connection":
-        monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(tmp_path / ".databrickscfg"))
+    elif failure_kind.endswith("connection"):
+        cfg = tmp_path / ".databrickscfg"
+        monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg))
+        if failure_kind == "malformed_connection":
+            cfg.write_text("token = private-cfg-line\n")
 
     with pytest.raises(CodexSignerConfigurationError) as raised:
         _apply_codex_provider_env({}, spec, provider)
@@ -1872,6 +1877,7 @@ def test_codex_signer_configuration_failures_keep_fixed_repair_guidance(
     assert repair in raised.value.client_message
     assert "provider.example.test" not in raised.value.client_message
     assert "private-command" not in raised.value.client_message
+    assert "private-cfg-line" not in "".join(traceback.format_exception(raised.value))
 
 
 def test_legacy_profile_still_suppresses_global_default_provider(config_home: Path) -> None:
@@ -1912,15 +1918,20 @@ def test_codex_spec_databricks_auth_routes_via_synthesized_provider(
     from omnigent.onboarding.ucode_state import UcodeAgentState, UcodeWorkspaceState
 
     endpoint = "https://workspace.databricks.com/ai-gateway/codex/v1"
+    workspace = endpoint.removesuffix("/ai-gateway/codex/v1")
     profile = "test-dbx-ws"
+    workspace_lookup: dict[str, object] = {"return_value": workspace}
     if connection:
         from omnigent.host import databricks_credential as dc
+        from omnigent.onboarding import databricks_config
 
+        # The signer path supports only the default config location.
         profile = dc.HOST_DATABRICKS_PROFILE
-        workspace = endpoint.removesuffix("/ai-gateway/codex/v1")
-        cfg = config_home / "dbx" / ".databrickscfg"
-        cfg.parent.mkdir()
-        monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg))
+        cfg = config_home / ".databrickscfg"
+        monkeypatch.setenv("HOME", str(config_home))
+        monkeypatch.delenv("DATABRICKS_CONFIG_FILE", raising=False)
+        monkeypatch.setattr(databricks_config, "_DATABRICKSCFG_PATH", cfg)
+        workspace_lookup = {"wraps": databricks_config.get_workspace_url_for_profile}
         assert dc._write_profile(cfg, workspace)
         assert dc._write_sidecar(cfg, "https://srv.example.com", "hid", "launch-tok", workspace)
         provider = {"kind": "databricks", "connection": "databricks", "default": True}
@@ -1937,7 +1948,7 @@ def test_codex_spec_databricks_auth_routes_via_synthesized_provider(
     with (
         patch(
             "omnigent.runtime.workflow.get_workspace_url_for_profile",
-            return_value="https://workspace.databricks.com",
+            **workspace_lookup,
         ) as workspace_url_for_profile,
         patch(
             "omnigent.runtime.workflow.read_ucode_state",
@@ -1970,6 +1981,7 @@ def test_codex_spec_databricks_auth_routes_via_synthesized_provider(
         assert "private-route" not in raised.value.client_message
 
     workspace_url_for_profile.assert_called_with(profile)
+    read_provider_state.assert_any_call(workspace)
     assert env["HARNESS_CODEX_DATABRICKS_PROFILE"] == profile
     assert env["HARNESS_CODEX_SIGNER_PROVIDER"] == "databricks-ucode-v1"
     assert env["HARNESS_CODEX_SIGNER_ENDPOINT"] == endpoint
