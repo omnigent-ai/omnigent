@@ -2376,6 +2376,33 @@ describe("a tab shown as a pane", () => {
     act(() => setAppPaneHost(conversationId, tabId, null));
   });
 
+  it("lets a tab opened from ⌘K or a link take the placeholder's place while a tab is a pane", async () => {
+    const conversationId = "s-app-pane-placeholder-replaced";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY }]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "changes" } }, { opener: "user" });
+    });
+    const diffs = store.snapshot().selectedTabId!;
+    act(() => {
+      openTabAsPane(conversationId, diffs, { agentKey: AGENT_KEY });
+      setAppPaneHost(conversationId, diffs, newHost());
+    });
+    await waitFor(() => expect(screen.getByRole("tab", { name: /^New tab/ })).toBeVisible());
+
+    // Files opens as ⌘K's Show Files or a chat link opens it: in the placeholder's place.
+    await act(async () => {
+      await store.open({ place: { kind: "files" } }, { opener: "user" });
+    });
+    expect(store.tabs().map((tab) => ("place" in tab ? tab.place.kind : "unknown"))).toEqual([
+      "changes",
+      "files",
+    ]);
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+      expect.stringMatching(/^Files/),
+    ]);
+  });
+
   it("takes a closed tab's pane out of the split", async () => {
     const conversationId = "s-app-pane-close";
     renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY }]);
@@ -2687,6 +2714,59 @@ describe("a tab shown as a pane", () => {
     expect(item).toHaveAttribute("data-disabled");
     expect(item).toHaveAccessibleDescription("No room for another column.");
     expect(readPaneSplit(conversationId)?.layout).toEqual(split);
+  });
+
+  it("says why a sidebar split's focused shell can't open as a pane, in the split's menu", async () => {
+    const conversationId = "s-split-open-as-pane-refused";
+    await listRunningShells(["a", "b", "x"]);
+    // The session's split holds two panes, and its size rule has room for no more.
+    const mainLayout: TerminalLayout = {
+      axis: "columns",
+      ratio: 0.5,
+      children: [AGENT_KEY, "terminal:x"],
+    };
+    updatePaneSplit(conversationId, () => ({ layout: mainLayout, focusedKey: "terminal:x" }));
+    const sizing: PaneSizing = {
+      fits: (layout) => terminalLayoutKeys(layout).length <= 2,
+      keeps: (_before, after) => terminalLayoutKeys(after).length <= 2,
+      toward: (_target, from) => from,
+      refusal: () => "No room for another column.",
+    };
+    onTestFinished(registerSplitSizing(mainSplitTarget(conversationId).id, () => sizing));
+    updateTerminalGroups(conversationId, () => [
+      {
+        id: "g_refused",
+        split: {
+          layout: { axis: "columns", ratio: 0.5, children: ["terminal:a", "terminal:b"] },
+          focusedKey: "terminal:b",
+        },
+      },
+    ]);
+    renderPanels([
+      {
+        conversationId,
+        appPaneAgentKey: AGENT_KEY,
+        terminalKeys: ["terminal:a", "terminal:b"],
+        permissionLevel: LEVEL_OWNER,
+      },
+    ]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "terminal", key: "terminal:a" } }, { opener: "user" });
+      await store.open({ place: { kind: "terminal", key: "terminal:b" } }, { opener: "user" });
+    });
+    const splitEntry = await waitFor(() => {
+      const entry = [...document.querySelectorAll<HTMLElement>("[data-tab-strip-entry]")].find(
+        (candidate) => /\+1/.test(candidate.textContent ?? ""),
+      );
+      expect(entry).toBeDefined();
+      return entry!;
+    });
+    fireEvent.contextMenu(splitEntry);
+    const item = await screen.findByRole("menuitem", { name: "Open as Pane" });
+    expect(item).toHaveAttribute("data-disabled");
+    expect(item).toHaveAccessibleDescription("No room for another column.");
+    expect(readPaneSplit(conversationId)?.layout).toEqual(mainLayout);
   });
 
   it("opens a sidebar split's focused shell as a pane from the split's menu", async () => {

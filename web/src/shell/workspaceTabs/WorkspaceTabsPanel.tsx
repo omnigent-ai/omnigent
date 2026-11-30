@@ -426,6 +426,10 @@ function WorkspaceTabsPanelImpl({
   const isShownAsPane = (tabId: TabId): boolean =>
     appPaneHosts.has(tabId) || isShellInMainSplit(tabId);
   const sidebarTabs = tabs.filter((tab) => !isShownAsPane(tab.id));
+  // The store's placeholder rules leave out the same tabs the strip does.
+  const shownAsPane = useRef(isShownAsPane);
+  shownAsPane.current = isShownAsPane;
+  useEffect(() => store.setShownElsewhere((tabId) => shownAsPane.current(tabId)), [store]);
   const sidebarSelectedTabId =
     selectedTabId !== null && !isShownAsPane(selectedTabId) ? selectedTabId : null;
   const sidebarSelectedTab = sidebarSelectedTabId === null ? undefined : selectedTab;

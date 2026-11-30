@@ -27,7 +27,6 @@ import type { PullRequestsTarget, WorkspaceFileOpenOptions } from "./workspacePl
 import {
   createWorkspaceTabsStore,
   type GuardedResult,
-  isOnlyEmptyNewTab,
   type LeaveReason,
   type OpenResult,
   type WorkspaceTabsStore,
@@ -381,7 +380,7 @@ export function openWorkspaceNewTab(sessionId: string): Promise<OpenResult> {
 
 /** The sidebar holds only an empty New tab, so showing it focuses that tab's search. */
 export function showsOnlyEmptyNewTab(sessionId: string): boolean {
-  return isOnlyEmptyNewTab(workspaceTabsSession(sessionId).store.tabs());
+  return workspaceTabsSession(sessionId).store.showsOnlyEmptyNewTab();
 }
 
 /** Show a shell in its tab; a launch from a new-tab page turns that tab into the shell. */

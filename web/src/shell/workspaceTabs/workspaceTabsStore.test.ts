@@ -788,6 +788,28 @@ describe("side chat drafts", () => {
 describe("the new-tab page", () => {
   const blank: WorkspaceTab = { id: "N", place: { kind: "new" }, openedBy: "user" };
 
+  it("is the sidebar's placeholder beside tabs shown elsewhere: the next tab takes its place", async () => {
+    const { store } = makeStore({ initial: initial([pulls, blank], "N") });
+    store.setShownElsewhere((tabId) => tabId === "P");
+    expect(store.showsOnlyEmptyNewTab()).toBe(true);
+    // It can't close while it's all the sidebar shows.
+    expect(await store.close("N")).toMatchObject({ ok: false, reason: LAST_NEW_TAB_REASON });
+    await store.open({ place: { kind: "files" } }, { opener: "user" });
+    expect(store.tabs().map((tab) => ("place" in tab ? tab.place.kind : "unknown"))).toEqual([
+      "pulls",
+      "files",
+    ]);
+    expectInvariant(store);
+  });
+
+  it("forgets the tabs shown elsewhere only for the host that named them", () => {
+    const { store } = makeStore({ initial: initial([pulls, blank], "N") });
+    const stale = store.setShownElsewhere(() => true);
+    store.setShownElsewhere((tabId) => tabId === "P");
+    stale();
+    expect(store.showsOnlyEmptyNewTab()).toBe(true);
+  });
+
   it("says which tab took its place, so a pane showing it can follow", () => {
     const onTabReplaced = vi.fn();
     const { store } = makeStore({ initial: initial([files, pulls, blank], "N"), onTabReplaced });
