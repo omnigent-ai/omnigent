@@ -2308,7 +2308,7 @@ async def _supervise_opencode_forwarder(
     Run the OpenCode SSE forwarder, closing the server when it ends.
 
     Mirrors the codex forwarder task's ``finally``: when forwarding stops
-    (the SSE connection dropped or the task was cancelled on session
+    (``opencode serve`` exited or the task was cancelled on session
     teardown) the per-session ``opencode serve`` subprocess is ours to
     stop, else it orphans one process per session.
 
@@ -2317,8 +2317,9 @@ async def _supervise_opencode_forwarder(
     :param forwarder: The :class:`OpenCodeNativeForwarder` to run.
     :returns: None.
     """
+    process = server.process
     try:
-        await forwarder.run()
+        await forwarder.run(server_exit_code=process.poll if process is not None else None)
     finally:
         leftover = _AUTO_OPENCODE_SERVERS.pop(session_id, None)
         if leftover is not None:

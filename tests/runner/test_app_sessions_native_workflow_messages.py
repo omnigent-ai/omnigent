@@ -31,6 +31,7 @@ from tests.runner.conftest import (
     _BlockingHarnessClient,
     _build_lifecycle_app,
     _build_native_app,
+    _drain_session_event_queue,
     _FakeProcessManager,
     _interrupt_markers,
     _ordered_user_texts,
@@ -1453,6 +1454,150 @@ async def test_buffered_continuation_skips_transient_idle() -> None:
     assert "idle" not in statuses[:-1], (
         f"Expected no transient idle between turns; got statuses: {statuses}"
     )
+
+
+@pytest.mark.asyncio
+async def test_opencode_native_web_message_keeps_forwarded_running_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A web message injected into a busy OpenCode TUI turn must not publish idle."""
+    from unittest.mock import AsyncMock
+
+    import omnigent.runner.app as runner_app
+    from omnigent.runner.app import _session_event_queues_ref
+
+    monkeypatch.setattr(runner_app, "_launch_native_terminal", AsyncMock(return_value=True))
+
+    conv_id = "0c0de0c0de0c0de0c0de0c0de0c0de1"
+    spec = AgentSpec(
+        spec_version=1,
+        name="t",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "opencode-native"}),
+    )
+    harness = _ScriptedHarnessClient(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp_1"}}),
+            _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
+        ]
+    )
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return spec
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions",
+            json={"session_id": conv_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert created.status_code == 201, created.text
+        running = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={"type": "external_session_status", "data": {"status": "running"}},
+        )
+        assert running.status_code < 300, running.text
+        _drain_session_event_queue(_session_event_queues_ref.get(conv_id))
+        sent = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "model": "test-agent",
+                "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb",
+                "content": [{"type": "input_text", "text": "also reply from the web"}],
+            },
+        )
+        assert sent.status_code == 202, sent.text
+        await poll_until_async(
+            lambda: bool(harness.posted_bodies) and not app.state.active_turns,
+            timeout_s=budget(5),
+        )
+        await asyncio.sleep(0.1)
+        events = _drain_session_event_queue(_session_event_queues_ref.get(conv_id))
+
+    statuses = [e.get("status") for e in events if e.get("type") == "session.status"]
+    assert "running" in statuses and "idle" not in statuses, statuses
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_event", ["interrupt", "stop_session"])
+async def test_opencode_native_stop_before_serve_starts_publishes_idle(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stop_event: str
+) -> None:
+    """A Stop while ``opencode serve`` is still starting cancels the held turn and settles idle."""
+    from unittest.mock import AsyncMock
+
+    import omnigent.runner.app as runner_app
+    from omnigent.harnesses.opencode_native import bridge as opencode_native_bridge
+    from omnigent.runner.app import _session_event_queues_ref
+
+    monkeypatch.setattr(runner_app, "_launch_native_terminal", AsyncMock(return_value=True))
+    monkeypatch.setattr(opencode_native_bridge, "_BRIDGE_ROOT", tmp_path)
+
+    class _HarnessEndingOnInterrupt(_BlockingHarnessClient):
+        async def post(self, url: str, *, json: dict[str, Any], timeout: Any = None) -> Any:
+            response = await super().post(url, json=json, timeout=timeout)
+            if json == {"type": "interrupt"}:
+                self._gate.set()
+            return response
+
+    conv_id = "0c0de0c0de0c0de0c0de0c0de0c0de2"
+    spec = AgentSpec(
+        spec_version=1,
+        name="t",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "opencode-native"}),
+    )
+    harness = _HarnessEndingOnInterrupt(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp_held"}}),
+            _sse({"type": "response.cancelled", "response": {"id": "resp_held"}}),
+        ],
+        asyncio.Event(),
+    )
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return spec
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions",
+            json={"session_id": conv_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert created.status_code == 201, created.text
+        sent = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hello"}],
+            },
+        )
+        assert sent.status_code == 202, sent.text
+        await asyncio.wait_for(harness.post_seen.wait(), timeout=budget(5))
+        turn = app.state.active_turns[conv_id]
+        queue = _session_event_queues_ref.get(conv_id)
+        _drain_session_event_queue(queue)
+
+        stopped = await client.post(f"/v1/sessions/{conv_id}/events", json={"type": stop_event})
+        assert stopped.status_code == 204, stopped.text
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(turn, timeout=budget(5))
+        events = _drain_session_event_queue(queue)
+
+    assert {"type": "interrupt"} in harness.patched_events
+    statuses = [e.get("status") for e in events if e.get("type") == "session.status"]
+    assert statuses == ["idle"], events
 
 
 @pytest.mark.asyncio

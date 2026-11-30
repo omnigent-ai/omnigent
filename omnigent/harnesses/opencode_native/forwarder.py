@@ -27,7 +27,10 @@ from urllib.parse import quote
 
 import httpx
 
-from omnigent.harnesses.opencode_native.bridge import update_active_message_id
+from omnigent.harnesses.opencode_native.bridge import (
+    update_active_message_id,
+    update_opencode_session_id,
+)
 from omnigent.harnesses.opencode_native.client import (
     OpenCodeClient,
     OpenCodeEvent,
@@ -517,7 +520,9 @@ class OpenCodeNativeForwarder:
         default_decision: PolicyDecision = "reject",
     ) -> None:
         self._session_id = session_id
+        # The TUI's current root session; it moves when the TUI starts a new session.
         self._opencode_session_id = opencode_session_id
+        self._dedupe_scope = opencode_session_id
         self._opencode = opencode_client
         self._server = server_client
         self._bridge_dir = bridge_dir
@@ -552,7 +557,12 @@ class OpenCodeNativeForwarder:
         # Newest history message known settled; the reconnect catch-up cursor.
         self._last_seen_message_id: str | None = None
 
-    async def run(self, *, max_reconnects: int | None = None) -> None:
+    async def run(
+        self,
+        *,
+        max_reconnects: int | None = None,
+        server_exit_code: Callable[[], int | None] | None = None,
+    ) -> None:
         """
         Run the SSE consume loop with reconnect/backoff and gap-fill.
 
@@ -562,6 +572,9 @@ class OpenCodeNativeForwarder:
 
         :param max_reconnects: Reconnect cap (``None`` = unbounded); used by
             tests to bound the loop.
+        :param server_exit_code: Returns the ``opencode serve`` exit code, or
+            ``None`` while it runs. Once it has exited, active turns end as
+            failed and the loop stops instead of reconnecting.
         """
         attempt = 0
         backoff = 0.5
@@ -578,6 +591,12 @@ class OpenCodeNativeForwarder:
                         self._session_id,
                         exc_info=True,
                     )
+                exit_code = server_exit_code() if server_exit_code is not None else None
+                if exit_code is not None:
+                    await self._fail_active_turns(
+                        f"The OpenCode server exited unexpectedly (exit code {exit_code})."
+                    )
+                    return
                 attempt += 1
                 if max_reconnects is not None and attempt > max_reconnects:
                     return
@@ -585,6 +604,13 @@ class OpenCodeNativeForwarder:
                 backoff = min(backoff * 2, 5.0)
         finally:
             await self._cancel_background_tasks()
+
+    async def _fail_active_turns(self, message: str) -> None:
+        """End every mirrored turn still in flight as failed with *message*."""
+        _logger.warning("%s session=%s", message, self._session_id)
+        for turn in list(self._turns.values()):
+            if turn.turn_active and turn.conversation_id is not None:
+                await self._end_turn(turn, status=_STATUS_FAILED, extra={"output": message})
 
     async def _cancel_background_tasks(self) -> None:
         """Cancel and await every parked permission and form task."""
@@ -652,16 +678,16 @@ class OpenCodeNativeForwarder:
         Return whether *event* belongs to a mirrored session.
 
         Events carry ``data.sessionID`` (``form.created`` nests it under
-        ``form``). The root session and known subagent children pass; a
-        ``session.created`` whose ``parentID`` is mirrored passes so the child
-        can be registered. Events without a session id pass through.
+        ``form``). Mirrored sessions pass; a ``session.created`` passes for a
+        root or a child of a mirrored session so it can be registered. Events
+        without a session id pass through.
         """
         session_id = _event_session_id(event)
         if session_id is None or session_id in self._turns:
             return True
         if event.type == "session.created":
             parent_id = _str_field(event.data, "parentID")
-            return parent_id is not None and parent_id in self._turns
+            return parent_id is None or parent_id in self._turns
         return False
 
     async def _active_turn(self, event: OpenCodeEvent) -> _SessionTurn | None:
@@ -683,9 +709,9 @@ class OpenCodeNativeForwarder:
         Build a forwarder-scoped dedupe key.
 
         :param parts: Key segments, e.g. ``("tool-call", "call_1")``.
-        :returns: ``"opencode:<root sessionID>:<part>:..."``.
+        :returns: ``"opencode:<initial root sessionID>:<part>:..."``.
         """
-        return "opencode:" + ":".join((self._opencode_session_id, *parts))
+        return "opencode:" + ":".join((self._dedupe_scope, *parts))
 
     async def _post_event(
         self,
@@ -719,10 +745,19 @@ class OpenCodeNativeForwarder:
         self, turn: _SessionTurn, status: str, *, extra: _JsonMapping | None = None
     ) -> None:
         """Publish a coarse session status edge into *turn*'s conversation."""
+        if self._yields_to_current_root(turn):
+            return
         data: _JsonObject = {"status": status}
         if extra:
             data.update(extra)
         await self._post_event(_EXTERNAL_STATUS, data, conversation_id=turn.conversation_id)
+
+    def _yields_to_current_root(self, turn: _SessionTurn) -> bool:
+        """Whether *turn* is a previous root that must not override the current root's turn."""
+        if turn.conversation_id != self._session_id or self._is_root(turn):
+            return False
+        current = self._turns.get(self._opencode_session_id)
+        return current is not None and current.turn_active
 
     def _response_id(self, turn: _SessionTurn, message_id: str | None) -> str:
         """Per-turn ``response_id``: the running edge's id, else the message id."""
@@ -1294,7 +1329,7 @@ class OpenCodeNativeForwarder:
         turn = await self._active_turn(event)
         if turn is None:
             return
-        if event.data.get("reason") != "user":
+        if event.data.get("reason") != "user" and not self._yields_to_current_root(turn):
             await self._post_event(
                 _EXTERNAL_SESSION_INTERRUPTED,
                 {"response_id": self._response_id(turn, turn.assistant_message_id)},
@@ -1409,6 +1444,17 @@ class OpenCodeNativeForwarder:
         payload = item.get("payload")
         if isinstance(payload, Mapping):
             self._inbox_items[inbox_id] = dict(payload)
+
+    def _switch_root(self, session_id: str) -> None:
+        """Make *session_id* the root session the web conversation mirrors and targets."""
+        _logger.info(
+            "OpenCode TUI started session=%s in opencode session=%s", self._session_id, session_id
+        )
+        self._opencode_session_id = session_id
+        # A new root has no settled history yet; the previous root's cursor does not apply.
+        self._last_seen_message_id = None
+        if self._bridge_dir is not None:
+            update_opencode_session_id(self._bridge_dir, session_id)
 
     async def _on_inbox_delivered(self, event: OpenCodeEvent) -> None:
         """Handle ``session.inbox.delivered`` — the prompt joined the transcript.
@@ -1737,10 +1783,17 @@ class OpenCodeNativeForwarder:
         await self._post_event(_EXTERNAL_ELICITATION_RESOLVED, {"elicitation_id": form_id})
 
     async def _on_session_created(self, event: OpenCodeEvent) -> None:
-        """Handle ``session.created {parentID}`` — register a subagent child session."""
+        """Handle ``session.created`` — register a subagent child or a TUI root session."""
         child_id = _str_field(event.data, "sessionID")
         parent_id = _str_field(event.data, "parentID")
-        if child_id is None or parent_id is None or child_id in self._turns:
+        if child_id is None or child_id in self._turns:
+            return
+        if parent_id is None:
+            # Only the TUI creates root sessions once the forwarder runs (``/new``).
+            self._turns[child_id] = _SessionTurn(
+                session_id=child_id, conversation_id=self._session_id
+            )
+            self._switch_root(child_id)
             return
         self._turns[child_id] = _SessionTurn(session_id=child_id, conversation_id=None)
         self._pending_children[child_id] = _PendingChild(
