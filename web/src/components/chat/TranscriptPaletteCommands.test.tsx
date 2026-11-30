@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, renderHook } from "@testing-library/react";
+import { act, cleanup, render, renderHook, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { StickToBottom } from "use-stick-to-bottom";
@@ -86,6 +86,7 @@ const command = (label: string) => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   scroll.state = null;
   vi.clearAllMocks();
   useChatStore.setState({ blocks: [], conversationId: null });
@@ -355,7 +356,8 @@ describe("Transcript message steps", () => {
     },
   );
 
-  it("steps from ⌘K and the keyboard through one shared position", () => {
+  it("steps from ⌘K and the keyboard before the deferred rail is ready", () => {
+    vi.useFakeTimers();
     useChatStore.setState({
       conversationId: "c1",
       blocks: [
@@ -368,6 +370,7 @@ describe("Transcript message steps", () => {
       landedOn.push(this.closest<HTMLElement>("[data-user-message-id]")?.dataset.userMessageId);
     });
     renderTranscript(true);
+    expect(screen.queryByLabelText("Jump to: Fix the parser")).not.toBeInTheDocument();
 
     act(() => command("Go to previous message").run());
     act(() => {
