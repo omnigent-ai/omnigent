@@ -200,6 +200,7 @@ def _import_runner_graph() -> None:
     from omnigent.runner.background_titles import (  # noqa: F401
         claude_native,
         codex_native,
+        pi_native,
         sdk,
     )
     from omnigent.runtime.harnesses import _runner as _harness_runner  # noqa: F401
