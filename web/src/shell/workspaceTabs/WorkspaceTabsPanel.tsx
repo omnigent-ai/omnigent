@@ -5,7 +5,7 @@ import { TerminalTabStatus } from "./TerminalTabStatus";
 import { type TerminalTabConnection, terminalTabSpins } from "./terminalTabConnection";
 import { useTerminalTabConnections } from "./useTerminalTabConnection";
 import { isPinnedTab } from "./pinnedTabs";
-import { reorderStripEntries, type StripReorderEntry } from "./stripReorder";
+import { reorderStripEntries, type StripReorderEntry, withUnshownInPlace } from "./stripReorder";
 import { pinnedTabsMaxWidth, TAB_GAP } from "./tabStripWidth";
 import { useTabStripWidth } from "./useTabStripWidth";
 import { publishRailControlsWidth } from "./railControlsWidth";
@@ -467,6 +467,14 @@ function WorkspaceTabsPanelImpl({
     if (pinnedInSplitsSignature) store.setPinned(pinnedInSplitsSignature.split(" "), false);
   }, [store, pinnedInSplitsSignature]);
   // The strip's entries as a drag sees them, keyed as the strip renders them.
+  // The strip's new order, with tabs it doesn't show, such as ones shown as panes, in place.
+  const reorderShown = (shownOrder: readonly TabId[]) => {
+    const order = withUnshownInPlace(
+      store.tabs().map((tab) => tab.id),
+      shownOrder,
+    );
+    if (order) store.reorder(order);
+  };
   const reorderEntries: StripReorderEntry<TabId>[] = stripEntries.map((entry) =>
     entry.kind === "group"
       ? { key: `group:${entry.group.id}`, tabIds: entry.memberIds }
@@ -1019,7 +1027,7 @@ function WorkspaceTabsPanelImpl({
       if (from === -1) return false;
       const over = reorderEntries[from + delta];
       const order = over && reorderStripEntries(reorderEntries, reorderEntries[from].key, over.key);
-      if (order) store.reorder(order);
+      if (order) reorderShown(order);
       return true;
     },
     offers: {
@@ -1343,6 +1351,27 @@ function WorkspaceTabsPanelImpl({
     leaveGuardRegistrars.current.clear();
   }, [session]);
 
+  // One tab takes the panel's keyboard commands, though panes keep others on screen: a tab shown
+  // as a pane once focus moves into its pane, else the sidebar's selected tab.
+  const [focusedPaneTabId, setFocusedPaneTabId] = useState<TabId | null>(null);
+  useEffect(() => {
+    if (appPaneHosts.size === 0) return;
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target instanceof Node ? event.target : null;
+      let owner: TabId | null = null;
+      for (const [tabId, host] of appPaneHosts) {
+        if (target && host.contains(target)) owner = tabId;
+      }
+      setFocusedPaneTabId(owner);
+    };
+    document.addEventListener("focusin", onFocusIn);
+    return () => document.removeEventListener("focusin", onFocusIn);
+  }, [appPaneHosts]);
+  const keyboardTabId =
+    focusedPaneTabId !== null && appPaneHosts.has(focusedPaneTabId)
+      ? focusedPaneTabId
+      : sidebarSelectedTabId;
+
   const renderTabContent = (tab: WorkspaceTab, selected: boolean, inPane = false): ReactNode => {
     // A pane beside the chat is on screen whether or not the sidebar is.
     const active = inPane || (selected && open && !inert);
@@ -1402,7 +1431,7 @@ function WorkspaceTabsPanelImpl({
             place={place}
             filesTab={tab.role === "files"}
             active={active}
-            keyboardTarget={commandsActive}
+            keyboardTarget={commandsActive && tab.id === keyboardTabId}
             onNavigate={(next, navigateOptions) =>
               void store.navigate(tab.id, next, navigateOptions).then(reportRefusal)
             }
@@ -1644,7 +1673,7 @@ function WorkspaceTabsPanelImpl({
                   scope: conversationId,
                   onReorder: (activeKey, overKey) => {
                     const order = reorderStripEntries(reorderEntries, activeKey, overKey);
-                    if (order) store.reorder(order);
+                    if (order) reorderShown(order);
                   },
                   ...(dragOutOffered ? { dragOut: tabDragOut } : {}),
                   pinsStayPut: pinsStayPutIn(stripWidth.areaWidth),

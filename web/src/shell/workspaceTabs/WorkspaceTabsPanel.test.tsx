@@ -2193,6 +2193,64 @@ describe("dragging a tab onto the session's panes", () => {
     expect(preview.result.current).toBeNull();
   });
 
+  /** Shows `tabId` as a pane beside the agent's, its body in a host of its own. */
+  function showAsPane(conversationId: string, tabId: string) {
+    const host = document.body.appendChild(document.createElement("div"));
+    roots.push(host);
+    act(() => {
+      openTabAsPane(conversationId, tabId, { agentKey: PANE_AGENT_KEY });
+      setAppPaneHost(conversationId, tabId, host);
+    });
+  }
+
+  it("reorders the strip by a drag while another tab shows as a pane", async () => {
+    const conversationId = "s-drag-reorder-with-pane";
+    renderPanels([
+      { conversationId, appPaneAgentKey: PANE_AGENT_KEY, permissionLevel: LEVEL_OWNER },
+    ]);
+    const { store } = workspaceTabsSession(conversationId);
+    const ids: Record<string, string> = {};
+    await act(async () => {
+      for (const kind of ["changes", "pulls", "files"] as const) {
+        // oxlint-disable-next-line no-await-in-loop -- each tab opens after the one before
+        const opened = await store.open(
+          { place: { kind } },
+          { opener: "user", disposition: "new" },
+        );
+        if (opened.ok) ids[kind] = opened.tabId;
+      }
+    });
+    showAsPane(conversationId, ids.pulls);
+    await waitFor(() => expect(entries()).toHaveLength(2));
+    const [diffs, files] = entries();
+    pickUp(files!);
+    const overDiffs = centerOf(diffs!);
+    await moveTo(overDiffs);
+    await release(overDiffs);
+    // Files moves before Diffs; the pane's tab keeps its place in the order.
+    expect(store.tabs().map((tab) => tab.id)).toEqual([ids.files, ids.pulls, ids.changes]);
+  });
+
+  it("moves a tab past a sidebar split from its menu while another tab shows as a pane", async () => {
+    const conversationId = "s-move-split-with-pane";
+    const store = await openWithSplit(conversationId);
+    let pullsTab = "";
+    await act(async () => {
+      const opened = await store.open(
+        { place: { kind: "pulls" } },
+        { opener: "user", disposition: "new" },
+      );
+      if (opened.ok) pullsTab = opened.tabId;
+    });
+    showAsPane(conversationId, pullsTab);
+    const [diffsTab, shellA, shellB] = store.tabs().map((tab) => tab.id);
+    await waitFor(() => expect(entries()).toHaveLength(2));
+    fireEvent.contextMenu(entries()[0]!);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Move right" }));
+    // Diffs moves past the split as one entry; the pane's tab keeps its place.
+    expect(store.tabs().map((tab) => tab.id)).toEqual([shellA, shellB, diffsTab, pullsTab]);
+  });
+
   it("puts a tab back when Escape cancels its drag over the panes", async () => {
     const conversationId = "s-drag-escape";
     const store = await openWithSplit(conversationId);
@@ -2344,6 +2402,31 @@ describe("a tab shown as a pane", () => {
     );
   });
 
+  it("shows a running shell in the pane once a New tab shown there becomes that shell", async () => {
+    const conversationId = "s-app-pane-fill-shell";
+    await listRunningShells(["k"]);
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY, terminalKeys: ["terminal:k"] }]);
+    const session = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await session.store.open({ place: { kind: "files" } }, { opener: "user" });
+      await session.store.open({ place: { kind: "new" } }, { opener: "user" });
+    });
+    const newId = session.store.snapshot().selectedTabId!;
+    act(() => void openTabAsPane(conversationId, newId, { agentKey: AGENT_KEY }));
+    // Starting a shell on the New tab makes a shell tab: the pane is that shell's own.
+    let shellTab: string | null = null;
+    act(() => {
+      shellTab = session.store.fillNewTab(newId, { kind: "terminal", key: "terminal:k" });
+    });
+    expect(shellTab).not.toBe(newId);
+    await waitFor(() =>
+      expect(readPaneSplit(conversationId)).toEqual({
+        layout: { axis: "columns", ratio: 0.5, children: [AGENT_KEY, "terminal:k"] },
+        focusedKey: "terminal:k",
+      }),
+    );
+  });
+
   const openMenuOf = (tabName: RegExp) =>
     fireEvent.contextMenu(
       screen.getByRole("tab", { name: tabName }).closest("[data-tab-strip-entry]")!,
@@ -2407,6 +2490,44 @@ describe("a tab shown as a pane", () => {
       ratio: 0.5,
       children: [AGENT_KEY, `app:${ids.pulls}`],
     });
+  });
+
+  it("gives the keyboard's commands to one Files view: the focused pane's, else the sidebar's", async () => {
+    const conversationId = "s-pane-keyboard-owner";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY, permissionLevel: LEVEL_OWNER }]);
+    const { store } = workspaceTabsSession(conversationId);
+    let fileTab = "";
+    await act(async () => {
+      const opened = await store.open(
+        { place: { kind: "files", path: "src/a.ts" } },
+        { opener: "user", disposition: "new" },
+      );
+      if (opened.ok) fileTab = opened.tabId;
+      await store.open({ place: { kind: "files" } }, { opener: "user", disposition: "new" });
+    });
+    const host = newHost();
+    act(() => {
+      openTabAsPane(conversationId, fileTab, { agentKey: AGENT_KEY });
+      setAppPaneHost(conversationId, fileTab, host);
+    });
+    const sidebarFiles = () => placeViews.latest.get("files:")!;
+    const paneFile = () => placeViews.latest.get("files:src/a.ts")!;
+    // Both show, but only the sidebar's selected Files view takes the keyboard's commands.
+    await waitFor(() => expect(paneFile().active).toBe(true));
+    expect(sidebarFiles().active).toBe(true);
+    expect(sidebarFiles().keyboardTarget).toBe(true);
+    expect(paneFile().keyboardTarget).toBe(false);
+
+    // Focus moves into the pane: its view takes them instead.
+    const inPane = host.appendChild(document.createElement("button"));
+    act(() => inPane.focus());
+    expect(paneFile().keyboardTarget).toBe(true);
+    expect(sidebarFiles().keyboardTarget).toBe(false);
+
+    // And back to the sidebar.
+    act(() => screen.getByRole("tab", { name: /^Files/ }).focus());
+    expect(sidebarFiles().keyboardTarget).toBe(true);
+    expect(paneFile().keyboardTarget).toBe(false);
   });
 
   it("opens the selected tab as a pane from ⌘K, through the same command", async () => {
