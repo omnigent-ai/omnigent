@@ -390,10 +390,11 @@ the header menu), and each place is a separate entry point.
   `OMNIGENT_FEATURES=-sidebar_grouping_ui`, the Sessions header keeps a flat
   Display filter and the tooltip keeps its plain layout.
 - `mobile-drawer-swipe`: on phone layouts, swiping left on the open sidebar
-  drawer or the dimmed chat strip beside it drags the drawer shut. Lifting past
-  a third of its width, or after a quick flick, closes it; a shorter drag springs
-  back. List scrolling, row taps, long-press reordering and horizontal scrollers
-  keep their own touch handling.
+  drawer or the dimmed chat strip beside it drags the drawer shut. In docked
+  wide-mobile layouts, the gesture can also start within 24px on the content
+  side of the divider. Lifting past a third of its width, or after a quick flick,
+  closes it; a shorter drag springs back. List scrolling, row taps, long-press
+  reordering and horizontal scrollers keep their own touch handling.
 - `session-overview`: behind the `session_overview` release flag (off by
   default), the desktop chat header shows the session cost as a `$x.xx` chip
   beside the right-panel toggle, styled as selected while the card shows.
@@ -1131,6 +1132,10 @@ plain `uv run pytest`, which starts a private server for the test.
   These touch-drive the built SPA in desktop Chromium at a phone viewport with
   mocked APIs and a stubbed iOS bridge. Thresholds, multi-touch and long-press
   hand-off are covered in `web/src/hooks/useSidebarSwipeToClose.test.tsx`.
+  In landscape and other wide mobile viewports, the same gestures resize the
+  docked sidebar under the finger before settling it open or closed, and a close
+  swipe may begin within 24px on the content side of its divider. Component
+  coverage lives in `web/src/shell/Sidebar.mobileDrawer.test.tsx`.
 - **`archive`:**
   `tests/e2e_ui/sessions/test_sidebar_bulk_actions.py::test_bulk_archive_moves_session_to_archived`,
   `tests/e2e_ui/sessions/test_archived_project_filter.py::test_archived_project_filter_narrows_and_resets`,
