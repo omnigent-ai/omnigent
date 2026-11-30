@@ -892,7 +892,10 @@ function inboxBadgeLabel(count: number, incomplete: boolean, capped: boolean): s
   return incomplete ? `${label}; more automations not yet checked` : label;
 }
 
-function isPlainPrimaryClick(event: MouseEvent<HTMLAnchorElement>): boolean {
+const BROWSER_DETACH_WAIT_MS = 2000;
+const replayedSidebarClicks = new WeakSet<Event>();
+
+function isPlainPrimaryClick(event: MouseEvent<HTMLElement>): boolean {
   return (
     !event.defaultPrevented &&
     event.button === 0 &&
@@ -1050,6 +1053,85 @@ function SidebarImpl({
     scrollContainerRef.current = node;
     setHasScrolled((node?.scrollTop ?? 0) > 0);
   }, []);
+
+  const pendingNavigation = useRef<{ element: HTMLElement; restore: () => void } | null>(null);
+  useEffect(
+    () => () => {
+      pendingNavigation.current?.element.removeAttribute("data-browser-pending");
+      pendingNavigation.current = null;
+    },
+    [],
+  );
+  const deferBrowserNavigation = useStableCallback(async (event: MouseEvent<HTMLElement>) => {
+    if (
+      replayedSidebarClicks.has(event.nativeEvent) ||
+      !isPlainPrimaryClick(event) ||
+      !(event.target instanceof Element)
+    )
+      return;
+    const clicked = event.target;
+    if (clicked.closest("[data-section-toggle]")) return;
+    const element = clicked.closest<HTMLElement>("a[href], [data-sidebar-href]");
+    const href = element?.getAttribute("href") ?? element?.dataset.sidebarHref;
+    if (
+      !element ||
+      !href ||
+      href.startsWith("#") ||
+      element.matches('a[download], a[target]:not([target="_self"])')
+    )
+      return;
+    const url = new URL(href, window.location.href);
+    if (url.origin !== window.location.origin) return;
+    const previous = pendingNavigation.current;
+    previous?.element.removeAttribute("data-browser-pending");
+    pendingNavigation.current = null;
+    if (url.pathname === window.location.pathname) {
+      previous?.restore();
+      return;
+    }
+    const bridge = window as unknown as {
+      omnigentDesktop?: { browserSetActive?: (id: string | null) => Promise<unknown> };
+    };
+    const setActive = bridge.omnigentDesktop?.browserSetActive;
+    const viewId = document
+      .querySelector("[data-native-browser-view]")
+      ?.getAttribute("data-native-browser-view");
+    if (!setActive || !viewId) return;
+    const replay = new window.MouseEvent("click", event.nativeEvent);
+    event.preventDefault();
+    event.stopPropagation();
+    const request = {
+      element,
+      restore: () => {
+        void Promise.resolve()
+          .then(() => setActive(viewId))
+          .catch(() => {});
+      },
+    };
+    pendingNavigation.current = request;
+    element.dataset.browserPending = "";
+    const source = window.location.pathname;
+    await new Promise<void>((resolve) => {
+      const timer = window.setTimeout(resolve, BROWSER_DETACH_WAIT_MS);
+      const finish = () => {
+        window.clearTimeout(timer);
+        resolve();
+      };
+      void Promise.resolve()
+        .then(() => setActive(null))
+        .then(finish, finish);
+    });
+    if (pendingNavigation.current !== request) return;
+    pendingNavigation.current = null;
+    element.removeAttribute("data-browser-pending");
+    if (window.location.pathname !== source) return;
+    if (!clicked.isConnected) {
+      request.restore();
+      return;
+    }
+    replayedSidebarClicks.add(replay);
+    clicked.dispatchEvent(replay);
+  });
 
   // Row-Link click handler. The Link navigates natively (so modifier/middle
   // clicks open tabs); we only close the drawer on a plain primary click on
@@ -1359,6 +1441,7 @@ function SidebarImpl({
       <aside
         ref={sidebarInertRef}
         aria-label="Conversations"
+        onClickCapture={deferBrowserNavigation}
         onAnimationEnd={(event) => {
           if (event.target === event.currentTarget) setPeekInteractive(true);
         }}
@@ -1383,6 +1466,7 @@ function SidebarImpl({
           // shell, where it pushes the card below the traffic lights
           // (see the [data-electron-mac] rules in index.css).
           "conversations-sidebar flex flex-col md:bg-card md:select-none",
+          "[&_[data-browser-pending]]:bg-[var(--sidebar-active)] [&_[data-browser-pending]]:text-[var(--sidebar-active-foreground)]",
           nativeSidebarSurface ? "omnigent-native-sidebar-surface" : "omnigent-sidebar-panel",
           !isElectronShell() && !nativeSidebarSurface && (open || peek) && "md:pl-1",
           // Mobile (default): a fixed drawer that slides in via translate-x
@@ -4566,6 +4650,7 @@ function SectionHeader({
       }}
       data-project-order-name={headerDrag ? title : undefined}
       type="button"
+      data-sidebar-href={onActivate ? projectHomePath(title) : undefined}
       aria-expanded={!collapsed}
       aria-current={active ? "page" : undefined}
       onClick={(event) => {
