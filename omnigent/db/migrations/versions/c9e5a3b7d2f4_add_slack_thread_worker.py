@@ -32,5 +32,8 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_column("project_slack_bindings", "thread_sync_cursor")
-    op.drop_column("project_slack_threads", "worker_session_id")
+    # DROP COLUMN needs batch_alter_table on older SQLite.
+    with op.batch_alter_table("project_slack_bindings") as batch_op:
+        batch_op.drop_column("thread_sync_cursor")
+    with op.batch_alter_table("project_slack_threads") as batch_op:
+        batch_op.drop_column("worker_session_id")
