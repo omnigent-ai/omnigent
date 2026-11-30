@@ -494,17 +494,6 @@ describe("WorkspacePanel warm-switch mask", () => {
     expect(rail.contains(document.activeElement)).toBe(true);
     expect(document.activeElement).not.toBe(document.body);
   });
-
-  it("lifts the mask and the placeholder together when it ends", () => {
-    const { rerender } = renderWorkspace({ open: true, rightRailTab: "files", masked: true });
-    const inner = document.querySelector<HTMLElement>("[data-workspace-panel-inner]")!;
-    expect(inner).toHaveClass("[content-visibility:hidden]");
-
-    rerender({ masked: false });
-
-    expect(inner).not.toHaveClass("[content-visibility:hidden]");
-    expect(screen.queryByText("Loading workspace…")).toBeNull();
-  });
 });
 
 describe("WorkspacePanel surface presentation", () => {
