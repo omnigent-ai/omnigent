@@ -4171,7 +4171,7 @@ def test_populate_codex_skills_uses_junction_fallback_for_linked_skills(
     tmp_path: Path, linked_entry: str, copy_skills: bool
 ) -> None:
     """Linked skills use the directory-link fallback, never a materializing copy."""
-    from omnigent.inner import codex_staging
+    from omnigent import _platform
     from omnigent.inner.codex_executor import _populate_codex_skills
 
     source = tmp_path / "source"
@@ -4182,7 +4182,7 @@ def test_populate_codex_skills_uses_junction_fallback_for_linked_skills(
     with (
         patch.object(Path, "is_junction", lambda path: path == linked_path),
         patch.object(Path, "symlink_to", side_effect=OSError(1314, "privilege not held")),
-        patch.object(codex_staging, "sys", SimpleNamespace(platform="win32")),
+        patch.object(_platform, "sys", SimpleNamespace(platform="win32")),
         patch.dict(
             sys.modules,
             {
@@ -4204,7 +4204,7 @@ def test_populate_codex_skills_never_copies_linked_sources_when_links_fail(
     tmp_path: Path, copy_skills: bool
 ) -> None:
     """Failure to preserve a directory link cannot authorize copying its target."""
-    from omnigent.inner import codex_staging
+    from omnigent import _platform
     from omnigent.inner.codex_executor import _populate_codex_skills
 
     source = tmp_path / "source"
@@ -4212,7 +4212,7 @@ def test_populate_codex_skills_never_copies_linked_sources_when_links_fail(
     with (
         patch.object(Path, "is_junction", lambda path: path == skill),
         patch.object(Path, "symlink_to", side_effect=OSError("links unavailable")),
-        patch.object(codex_staging, "sys", SimpleNamespace(platform="linux")),
+        patch.object(_platform, "sys", SimpleNamespace(platform="linux")),
         patch("omnigent.inner.codex_executor.shutil.copytree") as copy,
     ):
         _populate_codex_skills(tmp_path / "granted", "all", [source], copy_skills=copy_skills)
@@ -6583,7 +6583,7 @@ class TestCodexAppServerSessionHomeStaging(unittest.TestCase):
         """Windows without Developer Mode refuses symlinks. Startup must still
         succeed, with the published skill path inside the session's grant.
         """
-        from omnigent.inner import codex_staging
+        from omnigent import _platform
 
         def _junction(target: str, link: str) -> None:
             os.symlink(target, link, target_is_directory=True)
@@ -6598,7 +6598,7 @@ class TestCodexAppServerSessionHomeStaging(unittest.TestCase):
             _mk_codex_skill(bundle / "skills", "alpha")
             with (
                 patch.object(Path, "symlink_to", side_effect=OSError(1314, "privilege not held")),
-                patch.object(codex_staging, "sys", SimpleNamespace(platform="win32")),
+                patch.object(_platform, "sys", SimpleNamespace(platform="win32")),
                 patch.dict(sys.modules, {"_winapi": SimpleNamespace(CreateJunction=_junction)}),
             ):
                 self._start_until_worker_spawn(_check, bundle_dir=bundle, skills_filter=["alpha"])
@@ -6607,7 +6607,7 @@ class TestCodexAppServerSessionHomeStaging(unittest.TestCase):
         """Without any directory link, Codex must still start and discover the
         bundle's skills, and the degraded sandbox visibility must be reported.
         """
-        from omnigent.inner import codex_staging
+        from omnigent import _platform
 
         def _check(codex_home: Path) -> None:
             skills = codex_home / "skills"
@@ -6619,7 +6619,7 @@ class TestCodexAppServerSessionHomeStaging(unittest.TestCase):
             _mk_codex_skill(bundle / "skills", "alpha")
             with (
                 patch.object(Path, "symlink_to", side_effect=OSError(1314, "privilege not held")),
-                patch.object(codex_staging, "sys", SimpleNamespace(platform="linux")),
+                patch.object(_platform, "sys", SimpleNamespace(platform="linux")),
                 self.assertLogs("omnigent.inner.codex_executor", level="WARNING") as logs,
             ):
                 self._start_until_worker_spawn(_check, bundle_dir=bundle, skills_filter=["alpha"])
