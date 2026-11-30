@@ -96,7 +96,8 @@ def write_gh_shim(
     return gh
 
 
-# Answers only the exact argv listed in ``answers.json``; logs any other call and fails it.
+# Answers only the exact argv listed in ``answers.json``, refuses the argv prefixes in
+# ``refused.json`` as a signed-out gh would, and logs and fails anything else.
 ALLOWLISTED_GH = """import json, sys
 from pathlib import Path
 
@@ -107,6 +108,12 @@ for allowed, out in json.loads((root / "answers.json").read_text()):
         if out:
             print(out)
         sys.exit(0)
+for prefix in json.loads((root / "refused.json").read_text()):
+    if args[: len(prefix)] == prefix:
+        with (root / "refused-gh.log").open("a") as log:
+            print(json.dumps(args), file=log)
+        print("You are not logged into any GitHub hosts.", file=sys.stderr)
+        sys.exit(1)
 with (root / "unexpected-gh.log").open("a") as log:
     print(json.dumps(args), file=log)
 print("gh stub: unexpected command " + json.dumps(args), file=sys.stderr)
@@ -114,14 +121,20 @@ sys.exit(1)
 """
 
 
-def write_allowlisted_gh(binary: Path, answers: list[tuple[list[str], str]]) -> Path:
+def write_allowlisted_gh(
+    binary: Path,
+    answers: list[tuple[list[str], str]],
+    refused: list[list[str]] | None = None,
+) -> Path:
     """Install a ``gh`` into ``binary`` that prints each listed argv's output and fails the rest.
 
-    An unlisted call is recorded for :func:`unexpected_gh_calls`, so a test can fail on it even
-    when the command that made it ignores gh's exit status.
+    A call starting with a ``refused`` prefix fails as a signed-out gh does and is recorded for
+    :func:`refused_gh_calls`. Any other unlisted call is recorded for :func:`unexpected_gh_calls`,
+    so a test can fail on it even when the command that made it ignores gh's exit status.
     """
     binary.mkdir(parents=True, exist_ok=True)
     (binary / "answers.json").write_text(json.dumps([[list(args), out] for args, out in answers]))
+    (binary / "refused.json").write_text(json.dumps([list(prefix) for prefix in refused or []]))
     impl = binary / "gh_allowlist.py"
     impl.write_text(ALLOWLISTED_GH)
     gh = binary / "gh"
@@ -130,12 +143,20 @@ def write_allowlisted_gh(binary: Path, answers: list[tuple[list[str], str]]) -> 
     return gh
 
 
-def unexpected_gh_calls(binary: Path) -> list[list[str]]:
-    """Each argv the allow-listed ``gh`` in ``binary`` refused, oldest first."""
-    log = binary / "unexpected-gh.log"
+def _logged_argv(log: Path) -> list[list[str]]:
     if not log.exists():
         return []
     return [json.loads(line) for line in log.read_text().splitlines() if line]
+
+
+def unexpected_gh_calls(binary: Path) -> list[list[str]]:
+    """Each argv the allow-listed ``gh`` in ``binary`` didn't expect, oldest first."""
+    return _logged_argv(binary / "unexpected-gh.log")
+
+
+def refused_gh_calls(binary: Path) -> list[list[str]]:
+    """Each argv the allow-listed ``gh`` in ``binary`` refused as signed out, oldest first."""
+    return _logged_argv(binary / "refused-gh.log")
 
 
 def make_checkout(workspace: Path, *, branch: str, remote: str) -> None:
