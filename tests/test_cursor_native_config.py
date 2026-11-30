@@ -243,3 +243,24 @@ def test_rejects_a_chat_link_to_a_different_store(cursor_home: Path, dangling: b
     (target / "chats").symlink_to(elsewhere, target_is_directory=True)
     with pytest.raises(RuntimeError, match="must remain shared"):
         config.prepare_cursor_config_env("session")
+
+
+@pytest.mark.parametrize("explicit_env", [False, True])
+def test_auxiliary_cli_env_strips_runner_credentials_but_preserves_cursor_auth(
+    cursor_home: Path, monkeypatch: pytest.MonkeyPatch, explicit_env: bool
+) -> None:
+    from omnigent.runner.identity import RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR
+
+    overrides = {
+        RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR: "private-runner-binding",
+        "HOME": str(cursor_home.parent),
+        "CURSOR_API_KEY": "cursor-test-credential",
+        "CURSOR_DATA_DIR": str(cursor_home.parent / "data"),
+    }
+    for name, value in overrides.items():
+        monkeypatch.setenv(name, value)
+    env = config.prepare_cursor_config_env("session", env=overrides if explicit_env else None)
+    assert RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR not in env
+    assert env["CURSOR_API_KEY"] == "cursor-test-credential"
+    assert env["HOME"] == str(cursor_home.parent)
+    assert env["CURSOR_DATA_DIR"] == str(cursor_home.parent / "data")

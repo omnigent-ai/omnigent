@@ -86,7 +86,10 @@ def prepare_cursor_config_env(
     supplies native Codex's private homes. Existing session settings survive every
     preparation. Auth uses platform-specific paths independent of this directory.
     """
-    environ = dict(os.environ if env is None else env)
+    from omnigent.inner.terminal import terminal_pane_environment
+
+    # Auxiliary CLI probes get the same credential boundary as the native TUI.
+    environ = terminal_pane_environment(inherit_env=env is None, env=env or {}, env_unset=())
     source = cursor_config_dir(environ)
     target = session_cursor_config_dir(session_id)
     # Nested launches can inherit an Omnigent session's config. Its chats link
