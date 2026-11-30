@@ -864,7 +864,8 @@ def test_a_sidebar_shell_split_floats_as_pane_cards_on_the_backdrop(
         expect(pane.get_by_test_id("terminal-view")).to_have_attribute(
             "data-state", "connected", timeout=30_000
         )
-    page.wait_for_timeout(500)  # custom-lint: disable=sleep-then-assert -- the split settles
+    expect(page.locator("[data-workspace-panel-content][data-panes-float]")).to_have_count(1)
+    _settle(page)
     image = _capture(page, f"sidebar-split-{scheme}")
     split = page.evaluate(_SIDEBAR_SPLIT_JS)
     assert split["floats"], split
@@ -888,7 +889,7 @@ def test_a_sidebar_shell_split_floats_as_pane_cards_on_the_backdrop(
     workspace = page.get_by_role("complementary", name="Workspace")
     workspace.get_by_role("button", name="Full screen").click()
     expect(workspace).to_have_attribute("data-maximized", "true")
-    page.wait_for_timeout(500)  # custom-lint: disable=sleep-then-assert -- the expansion
+    _settle(page)
     _capture(page, f"sidebar-split-full-screen-{scheme}")
     full = page.evaluate(_SIDEBAR_SPLIT_JS)
     assert full["floats"], full

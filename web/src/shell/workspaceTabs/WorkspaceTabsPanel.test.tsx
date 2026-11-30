@@ -1064,13 +1064,31 @@ describe("a shell's tab", () => {
   });
 
   it.each([
-    { name: "floats its body while a shown split's panes are cards", floating: true, cards: true },
-    { name: "keeps its body's card without floating panes", floating: false, cards: false },
-  ])("$name", async ({ floating, cards }) => {
+    {
+      name: "floats its body while a shown split's panes are cards",
+      floating: true,
+      contained: false,
+      cards: true,
+    },
+    {
+      name: "keeps its body's card without floating panes",
+      floating: false,
+      contained: false,
+      cards: false,
+    },
+    {
+      // A grid's sidebar keeps flush panes even with floating panes on.
+      name: "keeps its body's card in a contained grid with floating panes",
+      floating: true,
+      contained: true,
+      cards: false,
+    },
+  ])("$name", async ({ floating, contained, cards }) => {
     panesGate.shown = true;
     floatingPanes.on = floating;
     const { select } = await openShells("s-split-cards", ["term_a", "term_b", "term_c"], {
       permissionLevel: LEVEL_OWNER,
+      contained,
     });
     select("term_c");
     const host = screen

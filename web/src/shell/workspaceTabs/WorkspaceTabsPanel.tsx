@@ -1926,6 +1926,7 @@ function WorkspaceTabsPanelImpl({
                     visible={selectedShellKey !== null && open && !inert}
                     autoFocusKey={autoFocusTerminalKey}
                     onFocusShell={selectFocusedShell}
+                    floatingCards={floatingPanes}
                     onCardsChange={setShellCardsShown}
                   />
                 </div>

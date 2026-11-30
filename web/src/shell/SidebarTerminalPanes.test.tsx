@@ -117,6 +117,7 @@ function Sidebar({
   mainSplitsShown = true,
   readOnly = false,
   autoFocusKey = null,
+  floatingCards = false,
   onCardsChange,
 }: {
   conversationId: string;
@@ -125,6 +126,7 @@ function Sidebar({
   mainSplitsShown?: boolean;
   readOnly?: boolean;
   autoFocusKey?: string | null;
+  floatingCards?: boolean;
   onCardsChange?: (carded: boolean) => void;
 }) {
   const mainSplitMembers = useMainSplitMembers(conversationId, mainSplitsShown);
@@ -137,6 +139,7 @@ function Sidebar({
       visible
       autoFocusKey={autoFocusKey}
       mainSplitMembers={mainSplitMembers}
+      floatingCards={floatingCards}
       onCardsChange={onCardsChange}
     />
   );
@@ -542,16 +545,40 @@ describe("SidebarTerminalPanes", () => {
   });
 
   it.each([
-    { name: "a split with floating panes shown", floating: true, split: true, cards: true },
-    { name: "a lone shell with floating panes shown", floating: true, split: false, cards: false },
-    { name: "a split without floating panes shown", floating: false, split: true, cards: false },
-  ])("draws panes as floating cards only for $name", async ({ floating, split, cards }) => {
+    { name: "a split the host floats", floating: true, host: true, split: true, cards: true },
+    {
+      name: "a lone shell the host floats",
+      floating: true,
+      host: true,
+      split: false,
+      cards: false,
+    },
+    {
+      name: "a split in a host that keeps flush panes, such as a grid's",
+      floating: true,
+      host: false,
+      split: true,
+      cards: false,
+    },
+    {
+      name: "a split without floating panes shown",
+      floating: false,
+      host: false,
+      split: true,
+      cards: false,
+    },
+  ])("draws panes as floating cards only for $name", async ({ floating, host, split, cards }) => {
     floatingPanes.shown = floating;
     const id = nextSession();
     if (split) updateTerminalGroups(id, () => [PAIR]);
     const onCardsChange = vi.fn();
     const { container, unmount } = render(
-      <Sidebar conversationId={id} shownKey="terminal:a" onCardsChange={onCardsChange} />,
+      <Sidebar
+        conversationId={id}
+        shownKey="terminal:a"
+        floatingCards={host}
+        onCardsChange={onCardsChange}
+      />,
     );
 
     const terminal = await screen.findByTestId("terminal-a");

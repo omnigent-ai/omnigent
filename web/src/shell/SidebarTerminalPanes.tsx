@@ -43,7 +43,6 @@ import { usePaneShellExit } from "./paneShellExit";
 import { useTerminalPaneActions } from "./terminalPaneActions";
 import { unzoomPane, useZoomedPaneKey } from "./terminalPaneZoom";
 import { NO_MAIN_SPLIT_MEMBERS, useMainOwnedTerminalKeys } from "./terminalPlacement";
-import { useFloatingPanesShown } from "./useFloatingPanes";
 import { useTerminalStatuses } from "./useTerminalStatuses";
 
 export interface SidebarTerminalPanesProps {
@@ -61,6 +60,11 @@ export interface SidebarTerminalPanesProps {
   onFocusShell?: (shellKey: string) => void;
   /** The shells of the main view's split where that view shows it; they never mount here. */
   mainSplitMembers?: ReadonlySet<string>;
+  /**
+   * Whether the host floats its panes here, as its own floating-panes gate decides: a grid's or a
+   * drawer's sidebar keeps flush panes even with floating panes on.
+   */
+  floatingCards?: boolean;
   /** Whether the shown panes are floating cards, so the host can drop its own card around them. */
   onCardsChange?: (carded: boolean) => void;
 }
@@ -98,11 +102,11 @@ export function SidebarTerminalPanes({
   autoFocusKey,
   onFocusShell,
   mainSplitMembers = NO_MAIN_SPLIT_MEMBERS,
+  floatingCards = false,
   onCardsChange,
 }: SidebarTerminalPanesProps) {
   const { terminals, listCompleteAt, isFetching } = useTerminals(conversationId);
   const listGeneration = useTerminalListGeneration(conversationId, terminals.length);
-  const floatingPanes = useFloatingPanesShown();
   const { setTerminalConnectionState, markTerminalActive } = useTerminalStatuses(terminals);
   // Splits are managed only by desktop owners; everyone else sees one shell per tab.
   const splitAllowed = usePanesSplitsAllowed(readOnly);
@@ -294,9 +298,9 @@ export function SidebarTerminalPanes({
           commands: () => paneCommands(paneKey),
         }
       : undefined;
-  // With floating panes a split's panes are cards on the backdrop, as in the main view; a lone
-  // shell stays flush in the sidebar's card. Told before paint, so the two cards never show together.
-  const carded = floatingPanes && shownPanesOf(split, shownKey).length > 1;
+  // Where the host floats its panes, a split's panes are cards on the backdrop, as in the main
+  // view; a lone shell stays flush in the sidebar's card. Told before paint, so the two cards never show together.
+  const carded = floatingCards && shownPanesOf(split, shownKey).length > 1;
   const latestCardsChange = useRef(onCardsChange);
   latestCardsChange.current = onCardsChange;
   useLayoutEffect(() => latestCardsChange.current?.(carded), [carded]);
