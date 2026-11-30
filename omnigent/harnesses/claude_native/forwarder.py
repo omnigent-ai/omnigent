@@ -1555,12 +1555,7 @@ async def forward_claude_transcript_to_session(
                         session_id = rotation
                         state = None
                         hook_state = None
-                        # A child still running keeps writing under the rotated
-                        # session's ``subagents/`` dir, so keep tailing it there.
-                        subagent_state = _subagents_continuing_after_rotation(
-                            await asyncio.to_thread(_read_subagent_forward_state, bridge_dir)
-                        )
-                        await _write_subagent_forward_state_async(bridge_dir, subagent_state)
+                        subagent_state = await _carry_subagents_across_rotation(bridge_dir)
                         item_retries = _PostRetryTracker()
                         status_retries = _PostRetryTracker()
                         compaction_retries = _PostRetryTracker()
@@ -1598,12 +1593,7 @@ async def forward_claude_transcript_to_session(
                         session_id = rotation
                         state = None
                         hook_state = None
-                        # A child still running keeps writing under the rotated
-                        # session's ``subagents/`` dir, so keep tailing it there.
-                        subagent_state = _subagents_continuing_after_rotation(
-                            await asyncio.to_thread(_read_subagent_forward_state, bridge_dir)
-                        )
-                        await _write_subagent_forward_state_async(bridge_dir, subagent_state)
+                        subagent_state = await _carry_subagents_across_rotation(bridge_dir)
                         item_retries = _PostRetryTracker()
                         status_retries = _PostRetryTracker()
                         compaction_retries = _PostRetryTracker()
@@ -1907,23 +1897,26 @@ def _subagents_dir_for_transcript(transcript_path: Path) -> Path:
     return transcript_path.parent / transcript_path.stem / "subagents"
 
 
-def _subagents_continuing_after_rotation(state: SubagentForwardState) -> SubagentForwardState:
+async def _carry_subagents_across_rotation(bridge_dir: Path) -> SubagentForwardState:
     """
-    Move sub-agent cursors to the rotated session's ``subagents/`` directory.
+    Move persisted sub-agent cursors to the rotated session's ``subagents/`` directory.
 
     A child that outlives ``/clear`` or ``/fork`` appends its remaining records
     to a new ``agent-<id>.jsonl`` under the rotated session, so each cursor
     restarts at that file's beginning. The child stays in its original chat.
 
-    :param state: Cursor map for the superseded session.
-    :returns: The same entries with ``byte_offset`` reset to ``0``.
+    :param bridge_dir: Native Claude bridge directory.
+    :returns: The persisted entries, each with ``byte_offset`` reset to ``0``.
     """
-    return SubagentForwardState(
+    state = await asyncio.to_thread(_read_subagent_forward_state, bridge_dir)
+    carried = SubagentForwardState(
         subagents={
             subagent_id: replace(entry, byte_offset=0)
             for subagent_id, entry in state.subagents.items()
         }
     )
+    await _write_subagent_forward_state_async(bridge_dir, carried)
+    return carried
 
 
 def _read_subagent_forward_state(bridge_dir: Path) -> SubagentForwardState:

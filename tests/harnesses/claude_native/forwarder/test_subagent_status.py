@@ -901,7 +901,11 @@ async def test_subagent_carried_across_rotation_settles_in_its_original_chat(
         await tick(old_transcript)
         assert statuses() == ["running"]
 
-        state = forwarder._subagents_continuing_after_rotation(state)
+        assert state.subagents["worker"].byte_offset > 0
+        forwarder._write_subagent_forward_state(bridge_dir, state)
+        state = await forwarder._carry_subagents_across_rotation(bridge_dir)
+        assert state.subagents["worker"].byte_offset == 0
+        assert forwarder._read_subagent_forward_state(bridge_dir) == state
         new_transcript = tmp_path / "new.jsonl"
         new_transcript.touch()
         if child_writes_again:
