@@ -397,11 +397,6 @@ def _codex_mcp_server_config_section(
     )
 
 
-# Top-level ``model_reasoning_effort = "<value>"`` line, capturing the value so
-# it can be clamped to one the pinned model accepts. Tolerates a trailing comment.
-_EFFORT_KEY_RE = re.compile(r'^(\s*model_reasoning_effort\s*=\s*")([^"]*)("\s*(?:#.*)?)$')
-
-
 def _pin_codex_config_model(codex_home: Path, model: str) -> None:
     """
     Write *model* as the top-level ``model`` key in the session config.toml.
@@ -423,27 +418,14 @@ def _pin_codex_config_model(codex_home: Path, model: str) -> None:
     config_path = codex_home / "config.toml"
     _materialize_config_symlink(config_path)
     existing = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
-    pin_line = f"model = {json.dumps(model)}"
-    lines = existing.splitlines()
-    replaced = False
-    for i, line in enumerate(lines):
-        if line.startswith("["):
-            break
-        if re.match(r"^model\s*=", line):
-            lines[i] = pin_line
-            replaced = True
-            continue
-        # The config copies the user's default effort (e.g. xhigh), which the
-        # pinned model may reject (GLM has no xhigh). Clamp it to a value the
-        # model accepts rather than 400 the turn.
-        effort_match = _EFFORT_KEY_RE.match(line)
-        if effort_match:
-            clamped = clamp_effort_for_model(effort_match.group(2), model)
-            if clamped and clamped != effort_match.group(2):
-                lines[i] = f"{effort_match.group(1)}{clamped}{effort_match.group(3)}"
-    if not replaced:
-        lines.insert(0, pin_line)
-    config_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    document = tomlkit.parse(existing)
+    document["model"] = model
+    effort = document.get("model_reasoning_effort")
+    if isinstance(effort, str):
+        clamped = clamp_effort_for_model(effort, model)
+        if clamped and clamped != effort:
+            document["model_reasoning_effort"] = clamped
+    _write_private_config(config_path, tomlkit.dumps(document))
 
 
 def _pin_codex_config_effort(codex_home: Path, effort: str, model: str | None) -> None:
@@ -469,27 +451,9 @@ def _pin_codex_config_effort(codex_home: Path, effort: str, model: str | None) -
     _materialize_config_symlink(config_path)
     existing = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
     clamped = clamp_effort_for_model(effort, model) or effort
-    pin_line = f"model_reasoning_effort = {json.dumps(clamped)}"
-    lines = existing.splitlines()
-    replaced = False
-    for i, line in enumerate(lines):
-        if line.startswith("["):
-            break
-        # Rewrite the value in place so the line's indentation and trailing
-        # comment survive, as the model pin's clamp does; a value the regex
-        # cannot parse (e.g. single-quoted) is replaced wholesale.
-        effort_match = _EFFORT_KEY_RE.match(line)
-        if effort_match:
-            lines[i] = f"{effort_match.group(1)}{clamped}{effort_match.group(3)}"
-            replaced = True
-            break
-        if re.match(r"^\s*model_reasoning_effort\s*=", line):
-            lines[i] = pin_line
-            replaced = True
-            break
-    if not replaced:
-        lines.insert(0, pin_line)
-    config_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    document = tomlkit.parse(existing)
+    document["model_reasoning_effort"] = clamped
+    _write_private_config(config_path, tomlkit.dumps(document))
 
 
 def _materialize_config_symlink(config_path: Path) -> None:
