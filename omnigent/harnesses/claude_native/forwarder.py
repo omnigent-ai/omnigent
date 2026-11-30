@@ -72,8 +72,6 @@ from omnigent.native._native_post_delivery import (
 )
 from omnigent.native._native_supersession import (
     clear_replacement_create_body,
-    queue_native_supersession,
-    retry_native_supersessions,
     unfiled_clear_replacement_body,
 )
 from omnigent.native._native_supersession import (
@@ -1489,7 +1487,6 @@ async def forward_claude_transcript_to_session(
             timeout=subagent_timeout,
             event_dispatcher=event_dispatcher,
         ) as subagent_client,
-        retry_native_supersessions(client, bridge_dir),
     ):
         loop_failures = 0
         loop_failure_logged_at = 0.0
@@ -1547,7 +1544,6 @@ async def forward_claude_transcript_to_session(
                             old_session_id=session_id,
                             new_session_id=rotation,
                             agent_name=agent_name,
-                            bridge_dir=bridge_dir,
                         )
                         session_id = rotation
                         state = None
@@ -3998,7 +3994,6 @@ async def _create_clear_replacement_session(
     )
     transfer_resp.raise_for_status()
 
-    queue_native_supersession(bridge_dir, old_session_id, new_session_id)
     write_active_session_id(bridge_dir, new_session_id)
     clear_resp = await client.patch(
         f"/v1/sessions/{url_component(old_session_id)}",

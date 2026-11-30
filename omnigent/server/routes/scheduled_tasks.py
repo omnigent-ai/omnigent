@@ -80,7 +80,6 @@ from omnigent.server.scheduled.harness_settings import (
     validate_scheduled_permission_mode,
     validate_scheduled_permission_support,
 )
-from omnigent.server.scheduled.loop_recovery import settle_loop_arm
 from omnigent.server.scheduled.rrule import (
     RRuleSearchError,
     RRuleValidationError,
@@ -123,14 +122,8 @@ from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
-    LoopOperationAbortedError,
     LoopSessionSupersededError,
     loop_timer_label_key,
-)
-from omnigent.stores.loop_operation_store import (
-    LoopOperation,
-    LoopOperationPhase,
-    LoopOperationStore,
 )
 from omnigent.stores.permission_store import MAX_SHARED_SCHEDULED_TASKS_PAGE_SIZE
 from omnigent.stores.project_store import ProjectStore
@@ -2558,72 +2551,13 @@ def create_scheduled_tasks_router(
         if (
             task is None
             or task.kind != "timer"
-            or task.state != "active"
+            or task.state not in ("active", "paused")
             or task.session_id != conv.id
             or task.user_id != user_id
             or timer_origin(task.name) != "loop"
         ):
             return None
         return task
-
-    operations: LoopOperationStore | None = getattr(store, "loop_operations", None)
-
-    def pending_loop(request_id: str) -> JSONResponse:
-        return JSONResponse({"status": "pending", "request_id": request_id}, status_code=202)
-
-    async def loop_result(operation: LoopOperation) -> dict[str, Any] | JSONResponse:
-        if operation.phase == LoopOperationPhase.PREPARING:
-            return pending_loop(operation.request_id)
-        if operation.phase == LoopOperationPhase.ABORTED:
-            raise OmnigentError(
-                "The loop could not be armed; its previous loop was preserved",
-                code=ErrorCode.CONFLICT,
-            )
-        task = await asyncio.to_thread(store.get, operation.target_id)
-        label = loop_timer_label_key(operation.user_id)
-        labels = await asyncio.to_thread(
-            conversation_store.get_labels, operation.session_id, (label,)
-        )
-        if task is None or task.state != "active" or labels.get(label) != operation.target_id:
-            raise OmnigentError("This loop was stopped or replaced", code=ErrorCode.CONFLICT)
-        from omnigent.server.scheduled.schedule import timer_interval
-
-        interval = timer_interval(task.rrule)
-        return {
-            "durable": True,
-            "timer_id": task.id,
-            "status": "scheduled",
-            "fire_at": datetime.fromtimestamp(
-                task.next_run_at or task.created_at, UTC
-            ).isoformat(),
-            "interval_seconds": interval,
-            "seconds": interval,
-            "repeat": True,
-            "note": task.prompt,
-            "origin": "loop",
-            "replaced_timer_id": operation.previous_timer_id,
-            "request_id": operation.request_id,
-        }
-
-    @timers.get(
-        "/sessions/{session_id}/timers/operations/{request_id}",
-        include_in_schema=False,
-        response_model=None,
-    )
-    async def get_loop_operation(
-        request: Request, session_id: str, request_id: str
-    ) -> dict[str, Any] | JSONResponse:
-        user_id, conv = await _timer_session(request, session_id)
-        try:
-            request_id = uuid.UUID(request_id).hex
-        except ValueError as exc:
-            raise OmnigentError("Invalid loop request ID", code=ErrorCode.INVALID_INPUT) from exc
-        operation = (
-            await asyncio.to_thread(operations.by_request, request_id) if operations else None
-        )
-        if operation is None or operation.session_id != conv.id or operation.user_id != user_id:
-            raise OmnigentError("Loop request not found", code=ErrorCode.NOT_FOUND)
-        return await loop_result(operation)
 
     # Called by the runner's timer tools, so hidden from the public API reference.
     @timers.post(
@@ -2668,31 +2602,19 @@ def create_scheduled_tasks_router(
                 "session_timers feature",
                 code=ErrorCode.INVALID_INPUT,
             )
-        unknown = sorted(set(body) - {"seconds", "repeat", "note", "origin", "request_id"})
+        unknown = sorted(set(body) - {"seconds", "repeat", "note", "origin"})
         if unknown:
             raise OmnigentError(
                 f"unknown timer fields: {', '.join(unknown)}", code=ErrorCode.INVALID_INPUT
             )
         origin = body.get("origin")
-        request_id = uuid.uuid4().hex
-        if "request_id" in body:
-            try:
-                request_id = uuid.UUID(str(body["request_id"])).hex
-            except ValueError as exc:
-                raise OmnigentError(
-                    "Invalid loop request ID", code=ErrorCode.INVALID_INPUT
-                ) from exc
-            if origin != "loop":
-                raise OmnigentError("Only loops accept a request ID", code=ErrorCode.INVALID_INPUT)
         if origin == "loop" and not request.app.state.feature_flags.enabled(Feature.SESSION_LOOPS):
             raise OmnigentError(
                 "Loop creation is disabled on this server", code=ErrorCode.INVALID_INPUT
             )
         if origin is not None and origin != "loop":
             raise OmnigentError("origin must be 'loop'", code=ErrorCode.INVALID_INPUT)
-        validated = validate_timer_set_args(
-            {k: v for k, v in body.items() if k not in ("origin", "request_id")}
-        )
+        validated = validate_timer_set_args({k: v for k, v in body.items() if k != "origin"})
         if isinstance(validated, str):
             raise OmnigentError(validated, code=ErrorCode.INVALID_INPUT)
         seconds, repeat, note = validated
@@ -2716,14 +2638,6 @@ def create_scheduled_tasks_router(
                 code=ErrorCode.INVALID_INPUT,
             )
         user_id, conv = await _timer_session(request, session_id)
-        if origin is not None:
-            if operations is None:
-                raise OmnigentError("Loop recovery is unavailable", code=ErrorCode.INVALID_INPUT)
-            earlier = await asyncio.to_thread(operations.by_request, request_id)
-            if earlier is not None:
-                if earlier.session_id != conv.id or earlier.user_id != user_id:
-                    raise OmnigentError("Loop request ID is already used", code=ErrorCode.CONFLICT)
-                return await loop_result(earlier)
         if conv.archived:
             raise OmnigentError(
                 "This session is archived, so it can't take timers",
@@ -2777,79 +2691,68 @@ def create_scheduled_tasks_router(
                     kind="timer",
                     # Firings fall at the anchor plus whole intervals, the first at fire_at.
                     schedule_anchor=fire_at - interval,
-                    loop_request_id=request_id if origin else None,
+                    # A candidate must not fire before the session names it.
+                    state="paused" if origin else "active",
                 )
 
-        replaced_id: str | None = None
-        try:
-            task = await save()
-        except Exception:
-            if origin is None or operations is None:
-                raise
-            # The insert and recovery record share a transaction. A retry identifies
-            # a committed insert even when the database lost its acknowledgement.
-            try:
-                existing = await asyncio.to_thread(operations.by_request, request_id)
-            except Exception:
-                _logger.warning("Loop request %s awaits recovery", request_id, exc_info=True)
-                return pending_loop(request_id)
-            if existing is not None:
-                if existing.session_id != conv.id or existing.user_id != user_id:
-                    raise OmnigentError(
-                        "Loop request ID is already used", code=ErrorCode.CONFLICT
-                    ) from None
-                return await loop_result(existing)
-            raise
+        replaced: ScheduledTask | None = None
+        task = await save()
         if origin is not None:
-            assert operations is not None
-            try:
-                operation = await asyncio.to_thread(operations.get, task.id)
-            except Exception:
-                _logger.warning("Loop request %s awaits recovery", request_id, exc_info=True)
-                return pending_loop(request_id)
-            assert operation is not None
-            try:
-                await asyncio.to_thread(
-                    conversation_store.arm_loop,
-                    conv.id,
-                    user_id,
-                    task.id,
-                    deadline=operation.deadline,
-                )
-            except Exception as exc:
+            # Keep cleanup in the worker: cancelling the await cannot undo a committed arm.
+            def record() -> str | None:
                 try:
-                    result = await settle_loop_arm(
-                        operation, operations, conversation_store, store
-                    )
-                except Exception:
-                    _logger.warning("Loop request %s awaits recovery", request_id, exc_info=True)
-                    return pending_loop(request_id)
-                if result.phase == LoopOperationPhase.COMMITTED:
-                    return await loop_result(result)
-                if isinstance(exc, LoopSessionSupersededError):
+                    return conversation_store.arm_loop(conv.id, user_id, task.id)
+                except LoopSessionSupersededError as exc:
+                    store.delete(task.id)
                     raise OmnigentError(_LOOP_SUPERSEDED, code=ErrorCode.INVALID_INPUT) from exc
-                if isinstance(exc, LoopOperationAbortedError):
-                    raise OmnigentError(
-                        "The loop request expired; try again", code=ErrorCode.CONFLICT
-                    ) from exc
-                raise
+                except Exception:
+                    # A lost commit acknowledgement leaves the outcome unknown. Only delete
+                    # an unreferenced task. If the read fails too, leave the candidate paused.
+                    key = loop_timer_label_key(user_id)
+                    if conversation_store.get_labels(conv.id, (key,)).get(key) == task.id:
+                        return None
+                    store.delete(task.id)
+                    raise
+
+            previous_id = await asyncio.to_thread(record)
             try:
-                result = await settle_loop_arm(operation, operations, conversation_store, store)
-                replaced_id = result.previous_timer_id
+                active = await asyncio.to_thread(store.update, task.id, state="active")
             except Exception:
-                _logger.warning("Loop request %s awaits recovery", request_id, exc_info=True)
-                return pending_loop(request_id)
+                _logger.warning("Could not confirm loop activation %s", task.id, exc_info=True)
+                return JSONResponse({"status": "unknown", "timer_id": task.id}, status_code=202)
+            if active is None:
+                raise OmnigentError("This loop was stopped or replaced", code=ErrorCode.CONFLICT)
+            task = active
+            # The label names the new loop, so it is armed whatever happens next. Retiring
+            # the loop it replaced is best-effort: one the label no longer names retires
+            # itself at its next firing, which never sends.
+            try:
+                replaced = await _running_loop(conv, user_id, previous_id)
+                if replaced is not None:
+                    await asyncio.to_thread(store.delete, replaced.id)
+            except Exception:
+                _logger.warning(
+                    "loop %s replaced %s in session %s, which its next firing retires instead",
+                    task.id,
+                    previous_id,
+                    conv.id,
+                    exc_info=True,
+                )
         return {
             "durable": True,
             "timer_id": task.id,
             "status": "scheduled",
-            "fire_at": datetime.fromtimestamp(fire_at, UTC).isoformat(),
+            "fire_at": datetime.fromtimestamp(task.next_run_at or fire_at, UTC).isoformat(),
             "interval_seconds": interval if repeat else None,
             "seconds": seconds,
             "repeat": repeat,
             "note": note,
             "origin": origin,
-            **({"replaced_timer_id": replaced_id, "request_id": request_id} if origin else {}),
+            **(
+                {"replaced_timer_id": replaced.id if replaced is not None else None}
+                if origin
+                else {}
+            ),
         }
 
     @timers.delete("/sessions/{session_id}/timers", include_in_schema=False)

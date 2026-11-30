@@ -163,7 +163,6 @@ class ScheduledTaskStore(ABC):
         first_run_at: int | None = None,
         kind: str = "automation",
         schedule_anchor: int | None = None,
-        loop_request_id: str | None = None,
     ) -> ScheduledTask:
         """
         Insert a new scheduled task.

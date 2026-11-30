@@ -1798,41 +1798,6 @@ class SqlScheduledTask(OmnigentBase):
     )
 
 
-class SqlLoopOperation(OmnigentBase):
-    """Recoverable loop arms and session handoffs, independently of request lifetime."""
-
-    __tablename__ = "loop_operations"
-
-    workspace_id: Mapped[int] = mapped_column(
-        BigInteger,
-        primary_key=True,
-        nullable=False,
-        server_default="0",
-        default=current_workspace_id,
-    )
-    id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
-    request_id: Mapped[str] = mapped_column(Uuid16(), nullable=False)
-    session_id: Mapped[str] = mapped_column(Uuid16(), nullable=False)
-    user_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
-    # Stable codes: arm=1, move=2; preparing=1, handing_off=2, committed=3, aborted=4.
-    kind: Mapped[int] = mapped_column(SmallInteger, nullable=False)
-    phase: Mapped[int] = mapped_column(SmallInteger, nullable=False)
-    target_id: Mapped[str] = mapped_column(Uuid16(), nullable=False)
-    previous_timer_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
-    source_runner_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    marker: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    deadline: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    next_attempt_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    lease_token: Mapped[str] = mapped_column(Uuid16(), nullable=False)
-    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
-
-    __table_args__ = (
-        Index("uq_loop_operations_request", "workspace_id", "request_id", unique=True),
-        Index("ix_loop_operations_due", "phase", "next_attempt_at", "workspace_id", "id"),
-    )
-
-
 class SqlScheduledTaskRun(OmnigentBase):
     """
     SQLAlchemy model for the ``scheduled_task_runs`` table.
