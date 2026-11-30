@@ -3,7 +3,11 @@ import { renderHook } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { pullRequestRecordKey, sessionRecordOwner } from "@/lib/pullRequestRecord";
+import {
+  pullRequestRecordKey,
+  pullRequestRecordUrl,
+  sessionRecordOwner,
+} from "@/lib/pullRequestRecord";
 
 import { SHARED_SESSION_PULL_REQUEST_READS } from "./sharedSessionPullRequestReads";
 import { usePullRequestInfos } from "./usePullRequests";
@@ -68,7 +72,8 @@ describe("the composer's Pull Requests v2 details", () => {
     );
     const records = client
       .getQueryCache()
-      .findAll({ predicate: (query) => query.queryKey.includes(PR) });
+      // Any record of the PR, by the URL its key names, whatever its family or owner.
+      .findAll({ predicate: (query) => pullRequestRecordUrl(query.queryKey) === PR });
     expect(records.map((query) => query.queryKey)).toEqual([
       pullRequestRecordKey("pr-page-github-info", PR, sessionRecordOwner("conv_1")),
     ]);
