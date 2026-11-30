@@ -276,6 +276,16 @@ def _fresh_terminal_sample(
         errors.clear()
 
 
+def _wait_for_composer_text(session: _Session, text: str) -> None:
+    """Return once the TUI shows the typed prompt; an Enter sent before that is dropped."""
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if text in session.tmux("capture-pane", "-p"):
+            return
+        time.sleep(0.1)
+    pytest.fail(f"Codex never showed the typed prompt {text!r} in its composer")
+
+
 def _wait_for_fresh_terminal_request(
     model: httpx.Client, session: _Session
 ) -> CodexNativeBridgeState:
@@ -879,7 +889,7 @@ def test_fresh_terminal_turn_reports_running_before_first_model_output(
         else:
             pytest.fail("The fresh native thread never reached its no-rollout subscription wait")
         session.tmux("send-keys", "-l", f"Reply with {marker}")
-        time.sleep(0.5)
+        _wait_for_composer_text(session, marker)
         session.tmux("send-keys", "Enter")
         try:
             state = _wait_for_fresh_terminal_request(rig.model, session)
