@@ -40,7 +40,13 @@ import { absoluteTime, relativeTime } from "@/lib/relativeTime";
 import { getCurrentUserId } from "@/lib/identity";
 import type { ProjectTicket, TicketStage } from "@/lib/projectTicketsApi";
 import { PersonAvatar, personLabel, RequesterName } from "./TicketActor";
-import { boardLanes, OPEN_LANE_LIMIT, useBoardGrouping, type BoardGrouping } from "./boardGrouping";
+import {
+  boardLanes,
+  OPEN_LANE_LIMIT,
+  ticketLane,
+  useBoardGrouping,
+  type BoardGrouping,
+} from "./boardGrouping";
 import { BoardGroupMenu } from "./BoardGroupMenu";
 import { markdownPlainText } from "@/lib/markdownPlainText";
 import { cn } from "@/lib/utils";
@@ -296,6 +302,15 @@ function TicketBoard({
             stalledOnly={stalledOnly}
             phoneStageId={isPhone ? phoneLane : undefined}
             onShownCountChange={isPhone ? reportShownCount : undefined}
+            // The board's own collapsed columns; width doesn't collapse them here, since
+            // the lanes scroll sideways and a collapsed column takes its tickets out of them.
+            collapsedStageIds={collapsedLanes(
+              stages,
+              lanePreferences,
+              configuration.data?.initial_stage_id,
+              null,
+            )}
+            onCollapsedChange={setLaneCollapsed}
             selectedTicketId={selectedTicketId}
             dragging={dragged !== null}
             disabled={update.isPending}
@@ -426,6 +441,8 @@ function GroupedTicketBoard({
   stalledOnly,
   phoneStageId,
   onShownCountChange,
+  collapsedStageIds,
+  onCollapsedChange,
   selectedTicketId,
   dragging,
   disabled,
@@ -443,6 +460,9 @@ function GroupedTicketBoard({
   /** Phones show one stage, picked from the lane tabs. */
   phoneStageId?: string;
   onShownCountChange?: (stageId: string, count: string) => void;
+  /** Columns shown as narrow strips, as on the ungrouped board. */
+  collapsedStageIds: ReadonlySet<string>;
+  onCollapsedChange: (stageId: string, collapsed: boolean) => void;
   selectedTicketId: string | null;
   dragging: boolean;
   disabled: boolean;
@@ -478,17 +498,39 @@ function GroupedTicketBoard({
       if (count !== null) onShownCountChange(stage.id, count);
     }
   });
+  // Lanes form from the open columns only, so finished work in a collapsed column doesn't
+  // add a lane for everyone who once asked for something.
+  const isStrip = (stage: TicketStage) => !phoneStageId && collapsedStageIds.has(stage.id);
+  const openStages = shownStages.filter((stage) => !isStrip(stage));
+  const stripStages = shownStages.filter(isStrip);
   const lanes = boardLanes(
-    shownStages.flatMap((stage) => stageTickets(stage.id)),
+    openStages.flatMap((stage) => stageTickets(stage.id)),
     grouping,
     viewerId,
   );
+  const laneKeys = new Set(lanes.map((lane) => lane.key));
+  // How many of each lane's tickets sit in each collapsed column, and the lanes found only there.
+  const stripCounts = new Map<string, Map<string, number>>();
+  const stripOnlyLanes = new Set<string>();
+  for (const stage of stripStages) {
+    const counts = new Map<string, number>();
+    for (const ticket of stageTickets(stage.id)) {
+      const key = ticketLane(ticket, grouping, viewerId).key;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+      if (!laneKeys.has(key)) stripOnlyLanes.add(key);
+    }
+    stripCounts.set(stage.id, counts);
+  }
   const pending = stages.some(
     (stage) => loads[stage.id]?.tickets == null && !loads[stage.id]?.error,
   );
   // Lanes cover what has loaded; "+" says a stage still has more, as its header does.
-  const moreToLoad = shownStages.some((stage) => loads[stage.id]?.hasNextPage);
-  const columns = { gridTemplateColumns: `repeat(${shownStages.length}, minmax(13rem, 1fr))` };
+  const moreToLoad = openStages.some((stage) => loads[stage.id]?.hasNextPage);
+  const columns = {
+    gridTemplateColumns: shownStages
+      .map((stage) => (isStrip(stage) ? "3rem" : "minmax(13rem, 1fr)"))
+      .join(" "),
+  };
   return (
     <div
       data-testid="ticket-board-lanes"
@@ -509,18 +551,63 @@ function GroupedTicketBoard({
           className="sticky top-0 z-10 grid gap-3 bg-background/95 pb-1 backdrop-blur-sm"
           style={columns}
         >
-          {shownStages.map((stage) => (
-            <h2
-              key={stage.id}
-              className={cn(
-                "flex items-center justify-between px-1.5 py-1.5 text-sm font-medium text-muted-foreground",
-                phoneStageId && "sr-only",
-              )}
-            >
-              <TicketStageBadge stage={stage} showInstructionsOnHover />
-              <span className="tabular-nums">{stageCount(stage)}</span>
-            </h2>
-          ))}
+          {shownStages.map((stage) =>
+            isStrip(stage) ? (
+              <h2
+                key={stage.id}
+                className="flex flex-col items-center gap-2 py-1 text-sm font-medium text-muted-foreground"
+              >
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="size-7"
+                  aria-label={`Expand ${stage.name}`}
+                  title={`Expand ${stage.name}`}
+                  onClick={() => onCollapsedChange(stage.id, false)}
+                >
+                  <ChevronLeftIcon />
+                </Button>
+                <span className="tabular-nums">{stageCount(stage)}</span>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onClick={() => onCollapsedChange(stage.id, false)}
+                  className="[writing-mode:vertical-rl]"
+                >
+                  {stage.name}
+                </button>
+              </h2>
+            ) : (
+              <h2
+                key={stage.id}
+                className={cn(
+                  "group/stage flex items-center justify-between px-1.5 py-1.5 text-sm font-medium text-muted-foreground",
+                  phoneStageId && "sr-only",
+                )}
+              >
+                <TicketStageBadge stage={stage} showInstructionsOnHover />
+                <span className="flex h-5 items-center gap-1 tabular-nums">
+                  {stageCount(stage)}
+                  {!phoneStageId && (
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className={cn(
+                        "size-6",
+                        !stage.is_complete &&
+                          "opacity-0 group-hover/stage:opacity-100 focus-visible:opacity-100",
+                      )}
+                      aria-label={`Collapse ${stage.name}`}
+                      title={`Collapse ${stage.name}`}
+                      onClick={() => onCollapsedChange(stage.id, true)}
+                    >
+                      <ChevronRightIcon />
+                    </Button>
+                  )}
+                </span>
+              </h2>
+            ),
+          )}
         </div>
         {shownStages.map((stage) => (
           <TicketLoadError
@@ -533,7 +620,7 @@ function GroupedTicketBoard({
         {pending && lanes.length === 0 && (
           <Spinner aria-label="Loading tickets" className="mx-auto my-4" />
         )}
-        {!pending && lanes.length === 0 && (
+        {!pending && lanes.length === 0 && stripOnlyLanes.size === 0 && (
           <p className="px-2 py-4 text-sm text-muted-foreground">No tickets</p>
         )}
         {lanes.map((lane, index) => {
@@ -569,30 +656,52 @@ function GroupedTicketBoard({
               </h3>
               {open && (
                 <div className="grid gap-3 px-2 pb-2" style={columns}>
-                  {shownStages.map((stage) => (
-                    <LaneCell
-                      key={stage.id}
-                      laneKey={lane.key}
-                      stage={stage}
-                      tickets={lane.tickets.filter((ticket) => ticket.stage_id === stage.id)}
-                      dragging={dragging}
-                      disabled={disabled}
-                      selectedTicketId={selectedTicketId}
-                      suppressClick={suppressClick}
-                      relatedIds={relatedIds}
-                      onHover={onHover}
-                      onFocus={onFocus}
-                    />
-                  ))}
+                  {shownStages.map((stage) =>
+                    isStrip(stage) ? (
+                      <LaneStripCell
+                        key={stage.id}
+                        laneKey={lane.key}
+                        stage={stage}
+                        count={stripCounts.get(stage.id)?.get(lane.key) ?? 0}
+                        dragging={dragging}
+                        disabled={disabled}
+                      />
+                    ) : (
+                      <LaneCell
+                        key={stage.id}
+                        laneKey={lane.key}
+                        stage={stage}
+                        tickets={lane.tickets.filter((ticket) => ticket.stage_id === stage.id)}
+                        dragging={dragging}
+                        disabled={disabled}
+                        selectedTicketId={selectedTicketId}
+                        suppressClick={suppressClick}
+                        relatedIds={relatedIds}
+                        onHover={onHover}
+                        onFocus={onFocus}
+                      />
+                    ),
+                  )}
                 </div>
               )}
             </section>
           );
         })}
+        {!pending && stripOnlyLanes.size > 0 && (
+          <p
+            data-testid="ticket-board-strip-only-lanes"
+            className="sticky left-0 w-fit px-3 py-2 text-sm text-muted-foreground"
+          >
+            {stripOnlyLanes.size === 1
+              ? "1 more lane has tickets"
+              : `${stripOnlyLanes.size} more lanes have tickets`}{" "}
+            only in {stripStages.length === 1 ? stripStages[0]!.name : "collapsed columns"}.
+          </p>
+        )}
         {moreToLoad && (
           <div className="grid gap-3" style={columns}>
             {shownStages.map((stage) =>
-              loads[stage.id]?.hasNextPage ? (
+              !isStrip(stage) && loads[stage.id]?.hasNextPage ? (
                 <Button
                   key={stage.id}
                   variant="ghost"
@@ -608,6 +717,40 @@ function GroupedTicketBoard({
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+/** A lane's slot in a collapsed column: how many of its tickets are there; a drop target too. */
+function LaneStripCell({
+  laneKey,
+  stage,
+  count,
+  dragging,
+  disabled,
+}: {
+  laneKey: string;
+  stage: TicketStage;
+  count: number;
+  dragging: boolean;
+  disabled: boolean;
+}) {
+  const { setNodeRef, isOver } = useDroppable({
+    id: `lane:${laneKey}:${stage.id}`,
+    data: { stageId: stage.id },
+    disabled,
+  });
+  return (
+    <div
+      ref={setNodeRef}
+      aria-label={`${stage.name}: ${count} ${count === 1 ? "ticket" : "tickets"}`}
+      className={cn(
+        "flex min-h-12 items-start justify-center rounded-xl border border-transparent pt-2 text-sm text-muted-foreground tabular-nums transition-colors",
+        dragging && "border-dashed border-muted-foreground/50",
+        dragging && isOver && "border-primary bg-primary/10",
+      )}
+    >
+      {count > 0 ? count : null}
     </div>
   );
 }

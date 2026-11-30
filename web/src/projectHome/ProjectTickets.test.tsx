@@ -566,6 +566,50 @@ describe("Project ticket board", () => {
     expect(within(card).queryByText("Moved to Review")).toBeNull();
   });
 
+  it("keeps the board's collapsed columns in lane view, with lanes only from open columns", async () => {
+    // WHY: dozens of past requesters whose work is all finished shouldn't each get a lane.
+    const user = userEvent.setup();
+    const finished: ProjectTicket = {
+      ...ticket,
+      id: "finished",
+      title: "Old work",
+      stage_id: "done",
+      labels: [],
+      requested_by: "ann.lee@example.com",
+    };
+    ticket = { ...ticket, labels: [], requested_by: "bob.ray@example.com" };
+    vi.mocked(api.listTickets).mockImplementation(async (_projectId, options) => ({
+      data: [ticket, finished].filter((item) => item.stage_id === options?.stage_id),
+      has_more: false,
+      last_id: null,
+    }));
+    renderBoard(
+      <ProjectTicketBoard projectName="Shipping" selectedTicketId={null} />,
+      "/?group=requester",
+    );
+    // The completed column starts collapsed, as on the ungrouped board.
+    const expand = await screen.findByRole("button", { name: "Expand Done" });
+    await waitFor(() =>
+      expect(screen.getByTestId("ticket-board-strip-only-lanes")).toHaveTextContent(
+        "1 more lane has tickets only in Done.",
+      ),
+    );
+    expect(
+      screen.getAllByTestId("ticket-board-lane").map((lane) => lane.getAttribute("aria-label")),
+    ).toEqual(["Bob lane"]);
+    expect(screen.queryByRole("link", { name: "Open ticket: Old work" })).toBeNull();
+
+    await user.click(expand);
+    expect(await screen.findByRole("link", { name: "Open ticket: Old work" })).toBeInTheDocument();
+    expect(localStorage.getItem("omnigent.ticketBoard.collapsed.project.done")).toBe("0");
+    expect(screen.queryByTestId("ticket-board-strip-only-lanes")).toBeNull();
+
+    // Collapsing from lane view is the same choice the ungrouped board reads.
+    await user.click(screen.getByRole("button", { name: "Collapse Open" }));
+    expect(localStorage.getItem("omnigent.ticketBoard.collapsed.project.open")).toBe("1");
+    expect(screen.getByRole("button", { name: "Expand Open" })).toBeInTheDocument();
+  });
+
   it("groups the board into swim lanes by requester, and remembers the choice", async () => {
     const user = userEvent.setup();
     const other: ProjectTicket = {
