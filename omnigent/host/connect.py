@@ -715,6 +715,7 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Discovery and invocation must read the same harness config directories.
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",
+        "GENIE_HOME",
         # Forge CLI config selectors must agree across CLI, daemon, and runner.
         # Forward paths and hosts; bearer-token environment variables remain excluded.
         "GLAB_CONFIG_DIR",
@@ -929,6 +930,7 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # passthrough list is only applied at the second boundary.
         "OMNIGENT_CLAUDE_PATH",
         "OMNIGENT_CODEX_PATH",
+        "OMNIGENT_GENIE_PATH",
         "OMNIGENT_PI_PATH",
         # Credential-env denylists must survive both daemon and runner hops.
         # This carries variable names only; their values still follow normal forwarding.
