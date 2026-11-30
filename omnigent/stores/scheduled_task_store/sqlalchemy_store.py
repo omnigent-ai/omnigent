@@ -9,9 +9,9 @@ from collections.abc import Callable
 from functools import partial
 from typing import Any, cast
 
-from sqlalchemy import and_, asc, desc, or_, select, tuple_, update
+from sqlalchemy import and_, asc, desc, exists, or_, select, tuple_, update
 from sqlalchemy.engine import CursorResult
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 from sqlalchemy.sql.elements import ColumnElement
 
 from omnigent.db.account_authority import require_active_account
@@ -51,6 +51,8 @@ from omnigent.server.scheduled.run_reconciler import (
     STALE_RUN_MAX_AGE_SECONDS,
 )
 from omnigent.server.scheduled.schedule import (
+    SCHEDULED_TRIGGER_PREFIX,
+    catch_up_trigger_key,
     continued_sandbox_host_id,
     fits_reminder,
     is_trigger_automation,
@@ -88,6 +90,15 @@ _PENDING_RUN_FILTER = (
     SqlScheduledTaskRun.lease_expires_at.is_(None),
     SqlScheduledTaskRun.trigger_key.is_not(None),
 )
+
+
+# A scheduled firing that failed because its pinned host was offline.
+def _missed_firing(run: Any) -> tuple[ColumnElement[bool], ...]:
+    return (
+        run.status == encode_scheduled_task_run_status("failed"),
+        run.error_code == "host_offline",
+        run.trigger_key.startswith(SCHEDULED_TRIGGER_PREFIX, autoescape=True),
+    )
 
 
 def _purge_finished_deleted_task(
@@ -158,6 +169,7 @@ def _to_entity(row: SqlScheduledTask) -> ScheduledTask:
         project_id=row.project_id,
         delegation_ref=row.delegation_ref,
         project_identity_id=row.project_identity_id,
+        catch_up_window_seconds=row.catch_up_window_seconds,
     )
 
 
@@ -270,6 +282,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         first_run_at: int | None = None,
         kind: str = "automation",
         project_identity_id: str | None = None,
+        catch_up_window_seconds: int | None = None,
     ) -> ScheduledTask:
         """Insert a new scheduled task with a required recurring ``rrule``."""
         encoded_kind = encode_scheduled_task_kind(kind)
@@ -316,6 +329,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 host_id=host_id,
                 project_id=project_id,
                 project_identity_id=project_identity_id,
+                catch_up_window_seconds=catch_up_window_seconds,
                 delegation_ref=delegation_ref,
                 state=encode_scheduled_task_state(state),
                 last_run_at=None,
@@ -480,6 +494,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         host_id: str | None = _UNSET,
         project_id: str | None = _UNSET,
         project_identity_id: str | None = _UNSET,
+        catch_up_window_seconds: int | None = _UNSET,
         execution_target: str | None = None,
         state: str | None = None,
         last_run_at: int | None = None,
@@ -492,7 +507,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         ``None`` leaves most fields unchanged. For the per-task overrides
         (``model_override``, ``reasoning_effort``, ``permission_mode``),
         ``workspace``, ``base_branch``, ``host_id``, ``project_id``, ``max_cost_usd``,
-        ``session_id``, and ``last_run_conversation_id``, the sentinel default means
+        ``catch_up_window_seconds``, ``session_id``, and ``last_run_conversation_id``, the
+        sentinel default means
         "not provided / leave unchanged"; passing ``None`` explicitly sets the column to NULL —
         so resetting an override to the agent default actually clears it (a set
         ``bypassPermissions`` can be turned back off), and clearing both
@@ -612,6 +628,12 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 and row.project_identity_id != project_identity_id
             ):
                 row.project_identity_id = project_identity_id
+                changed = True
+            if (
+                catch_up_window_seconds is not _UNSET
+                and row.catch_up_window_seconds != catch_up_window_seconds
+            ):
+                row.catch_up_window_seconds = catch_up_window_seconds
                 changed = True
             if execution_target is not None:
                 encoded_target = encode_scheduled_task_execution_target(execution_target)
@@ -1629,6 +1651,105 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             return _run_to_entity(run)
 
         return run_write_transaction(self._session_immediate, "request_manual_run", write)
+
+    def list_catch_up_candidates(
+        self, now: int, *, after: TaskCursor | None = None, limit: int = 100
+    ) -> builtins.list[tuple[ScheduledTask, int]]:
+        """Seek the catch-up index; the newest-run check uses the per-task run index."""
+        if limit < 1:
+            raise ValueError("The page size (limit) for fetching catch-ups must be at least 1.")
+        missed = aliased(SqlScheduledTaskRun)
+        newer = aliased(SqlScheduledTaskRun)
+        with self._session("discover_catch_up_tasks") as session:
+            columns = (SqlScheduledTask.workspace_id, SqlScheduledTask.id)
+            stmt = (
+                select(SqlScheduledTask, missed.scheduled_at)
+                .join(
+                    missed,
+                    and_(
+                        missed.workspace_id == SqlScheduledTask.workspace_id,
+                        missed.scheduled_task_id == SqlScheduledTask.id,
+                    ),
+                )
+                .where(
+                    SqlScheduledTask.catch_up_window_seconds.is_not(None),
+                    SqlScheduledTask.state == encode_scheduled_task_state("active"),
+                    SqlScheduledTask.execution_target
+                    == encode_scheduled_task_execution_target("connected_host"),
+                    SqlScheduledTask.host_id.is_not(None),
+                    *_missed_firing(missed),
+                    missed.scheduled_at + SqlScheduledTask.catch_up_window_seconds >= now,
+                    ~exists().where(
+                        newer.workspace_id == missed.workspace_id,
+                        newer.scheduled_task_id == missed.scheduled_task_id,
+                        newer.scheduled_at >= missed.scheduled_at,
+                        newer.id != missed.id,
+                    ),
+                )
+                .order_by(*columns)
+                .limit(limit)
+            )
+            if after is not None:
+                stmt = stmt.where(self._cursor_after(columns, after))
+            return [(_to_entity(row), missed_at) for row, missed_at in session.execute(stmt)]
+
+    def request_catch_up_run(
+        self, task: ScheduledTask, *, now: int, missed_at: int
+    ) -> ScheduledTaskRun | None:
+        """Recheck the candidate under the task lock, so racing polls record one run."""
+        if task.workspace_id != current_workspace_id():
+            return None
+        run_id = uuid.uuid4().hex
+
+        def write(session: Session) -> ScheduledTaskRun | None:
+            row = session.get(SqlScheduledTask, (task.workspace_id, task.id), with_for_update=True)
+            if row is None:
+                return None
+            current = _to_entity(row)
+            window = current.catch_up_window_seconds
+            if (
+                current.state != "active"
+                or window is None
+                or current.execution_target != "connected_host"
+                or current.host_id is None
+                or missed_at + window < now
+            ):
+                return None
+            scope = (
+                SqlScheduledTaskRun.workspace_id == task.workspace_id,
+                SqlScheduledTaskRun.scheduled_task_id == task.id,
+            )
+            missed_id = session.scalar(
+                select(SqlScheduledTaskRun.id).where(
+                    *scope,
+                    *_missed_firing(SqlScheduledTaskRun),
+                    SqlScheduledTaskRun.trigger_key == scheduled_trigger_key(missed_at),
+                )
+            )
+            newer = session.scalar(
+                select(SqlScheduledTaskRun.id)
+                .where(
+                    *scope,
+                    SqlScheduledTaskRun.scheduled_at >= missed_at,
+                    SqlScheduledTaskRun.id != missed_id,
+                )
+                .limit(1)
+            )
+            if missed_id is None or newer is not None:
+                return None
+            run = SqlScheduledTaskRun(
+                workspace_id=task.workspace_id,
+                id=run_id,
+                scheduled_task_id=task.id,
+                status=encode_scheduled_task_run_status("scheduled"),
+                scheduled_at=now,
+                trigger_key=catch_up_trigger_key(missed_at),
+                host_id=current.host_id,
+            )
+            session.add(run)
+            return _run_to_entity(run)
+
+        return run_write_transaction(self._session_immediate, "request_catch_up_run", write)
 
     def list_pending_runs(
         self, *, after: TaskCursor | None = None, limit: int = 100

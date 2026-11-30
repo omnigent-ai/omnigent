@@ -162,6 +162,7 @@ class ScheduledTaskStore(ABC):
         first_run_at: int | None = None,
         kind: str = "automation",
         project_identity_id: str | None = None,
+        catch_up_window_seconds: int | None = None,
     ) -> ScheduledTask:
         """
         Insert a new scheduled task.
@@ -204,6 +205,8 @@ class ScheduledTaskStore(ABC):
             the same write. ``None`` skips the check.
         :param kind: ``"automation"`` (default), or ``"reminder"`` for a one-time
             (``COUNT=1``) task that continues ``session_id``.
+        :param catch_up_window_seconds: How long after a firing missed while the
+            pinned host was offline it still runs once; ``None`` disables catch-up.
         :returns: The newly created :class:`ScheduledTask`.
         :raises ScheduledTaskFirstRunMismatchError: If ``first_run_at`` is set and
             the first run differs; nothing is saved.
@@ -331,6 +334,7 @@ class ScheduledTaskStore(ABC):
         host_id: str | None = _UNSET,
         project_id: str | None = _UNSET,
         project_identity_id: str | None = _UNSET,
+        catch_up_window_seconds: int | None = _UNSET,
         execution_target: str | None = None,
         state: str | None = None,
         last_run_at: int | None = None,
@@ -344,7 +348,8 @@ class ScheduledTaskStore(ABC):
         Most parameters use ``None`` to mean "leave unchanged". For the per-task
         overrides (``model_override``, ``reasoning_effort``,
         ``permission_mode``), ``base_branch``, ``host_id``, ``project_id``, ``max_cost_usd``,
-        ``session_id``, and ``last_run_conversation_id``, the sentinel default means
+        ``catch_up_window_seconds``, ``session_id``, and ``last_run_conversation_id``, the
+        sentinel default means
         "not provided / leave unchanged"; passing ``None`` explicitly sets the column to NULL —
         so resetting an override to the agent default actually clears it (e.g.
         turning a set ``bypassPermissions`` back off), and clearing a host

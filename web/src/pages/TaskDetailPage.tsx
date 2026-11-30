@@ -90,6 +90,7 @@ import { formatStatusEffortLabel, formatStatusModelLabel } from "@/lib/composerM
 import { formatSessionCostUsd } from "@/lib/formatCost";
 import {
   describeRunFailure,
+  describeCatchUp,
   describeSchedule,
   formatNextRunAt,
   formatRunDuration,
@@ -707,6 +708,13 @@ function TaskDetail({ taskId }: { taskId: string }) {
               value={task.maxCostUsd == null ? "No limit" : formatSessionCostUsd(task.maxCostUsd)}
               testId="task-detail-cost-limit"
             />
+            {task.executionTarget === "connected_host" && (
+              <ConfigField
+                label="Missed runs"
+                value={describeCatchUp(task.catchUpWindowSeconds)}
+                testId="task-detail-catch-up"
+              />
+            )}
           </dl>
           {task.sessionMode === "continue" && task.sessionId && (
             <p className="mt-3 text-xs text-muted-foreground">
@@ -903,6 +911,8 @@ function RunRow({
   pullRequests?: readonly ScheduledTaskRunPullRequest[];
 }) {
   const timestamp = formatRunTimestamp(run.firedAt ?? run.scheduledAt, now);
+  // When the firing a catch-up run stands in for was due.
+  const caughtUp = formatRunTimestamp(run.caughtUpScheduledAt, now);
   // A workflow run's tasks, as the workflow's page shows them.
   const working = useSessionWorking(
     steps?.isCurrent === true ? run.conversationId : null,
@@ -990,6 +1000,11 @@ function RunRow({
           {run.sessionCostUsd != null && (
             <span className="text-xs text-muted-foreground" data-testid="run-cost">
               Session cost {formatSessionCostUsd(run.sessionCostUsd)}
+            </span>
+          )}
+          {run.trigger === "catch_up" && (
+            <span className="text-xs text-muted-foreground" data-testid="run-catch-up">
+              {caughtUp ? `Catch-up for the run due ${caughtUp}` : "Catch-up"}
             </span>
           )}
           {inFlightLabel && !(run.conversationPendingApprovals ?? 0) && (

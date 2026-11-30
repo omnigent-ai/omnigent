@@ -228,6 +228,18 @@ class SysScheduledTaskCreateTool(Tool):
                                 "collide. Sets the agent and session for you."
                             ),
                         },
+                        "catch_up_window_seconds": {
+                            "type": "integer",
+                            "minimum": 3600,
+                            "maximum": 604800,
+                            "description": (
+                                "Optional, for a connected host: when its host was offline "
+                                "at a firing and comes back within this many seconds of it, "
+                                "run once to catch up, e.g. 43200 for 12 hours. Several "
+                                "missed firings catch up as one run. Omit to leave missed "
+                                "firings missed."
+                            ),
+                        },
                     },
                     "required": [
                         "name",
@@ -423,6 +435,16 @@ class SysScheduledTaskUpdateTool(Tool):
                                 "name or id. Null stops running it as a role."
                             ),
                         },
+                        "catch_up_window_seconds": {
+                            "type": ["integer", "null"],
+                            "minimum": 3600,
+                            "maximum": 604800,
+                            "description": (
+                                "Catch up a firing missed while the connected host was "
+                                "offline, once, if the host is back within this many seconds "
+                                "of it. Null turns catch-up off."
+                            ),
+                        },
                         "clear": {
                             "type": "array",
                             "items": {
@@ -436,6 +458,7 @@ class SysScheduledTaskUpdateTool(Tool):
                                     "workspace",
                                     "project_id",
                                     "run_as_role",
+                                    "catch_up_window_seconds",
                                 ],
                             },
                             "description": (

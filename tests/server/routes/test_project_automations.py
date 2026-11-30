@@ -235,3 +235,24 @@ async def test_a_single_user_server_lists_its_project_automations(
     assert listed.status_code == 200, listed.text
     [row] = listed.json()["data"]
     assert (row["name"], row["can_manage"]) == ("Daily summary", True)
+
+
+async def test_an_automation_opts_into_catching_up_missed_runs(
+    automations_app: FastAPI, client: httpx.AsyncClient
+) -> None:
+    store = automations_app.state.scheduled_task_store
+    task = _task(store, None, ALICE, "Weekly refresh")
+    url = f"/v1/scheduled-tasks/{task.id}"
+    assert (await client.get(url, headers=_as_user(ALICE))).json()["catch_up_window_seconds"] is None
+
+    on = await client.patch(url, json={"catch_up_window_seconds": 43200}, headers=_as_user(ALICE))
+    assert on.status_code == 200, on.text
+    assert on.json()["catch_up_window_seconds"] == 43200
+    assert store.get(task.id).catch_up_window_seconds == 43200
+    too_short = await client.patch(
+        url, json={"catch_up_window_seconds": 60}, headers=_as_user(ALICE)
+    )
+    assert too_short.status_code == 422
+    off = await client.patch(url, json={"catch_up_window_seconds": None}, headers=_as_user(ALICE))
+    assert off.status_code == 200, off.text
+    assert store.get(task.id).catch_up_window_seconds is None

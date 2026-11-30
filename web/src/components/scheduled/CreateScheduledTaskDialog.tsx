@@ -11,6 +11,7 @@ import {
   ClockIcon,
   FolderIcon,
   FolderOpenIcon,
+  HistoryIcon,
   MonitorIcon,
   PlugIcon,
   RefreshCwIcon,
@@ -155,7 +156,7 @@ import {
   splitSandboxWorkspace,
 } from "@/lib/sandboxRepositories";
 import { localTimezone } from "@/lib/timezones";
-import { describeSchedule } from "@/lib/scheduleText";
+import { CATCH_UP_WINDOW_CHOICES, describeCatchUp, describeSchedule } from "@/lib/scheduleText";
 import { Link } from "@/lib/routing";
 import { inferHostSshTarget } from "@/lib/editorLinks";
 import { useSession } from "@/hooks/useSession";
@@ -167,6 +168,17 @@ import type { Session } from "@/lib/types";
 
 const PROVIDER_DEFAULT = "provider-default";
 const PERMISSION_SELECT_DEFAULT = "__agent_default__";
+const CATCH_UP_OFF = "off";
+const AUTOMATION_CATCH_UP_HELP =
+  "If the host is offline when a run is due and comes back within this time, the automation runs once when it's back. Several missed runs catch up as one. Runs missed for longer stay missed.";
+
+/** The offered windows, plus a saved one the form doesn't offer, in order. */
+function catchUpWindowChoices(saved: number | null): number[] {
+  if (saved === null || CATCH_UP_WINDOW_CHOICES.includes(saved)) {
+    return [...CATCH_UP_WINDOW_CHOICES];
+  }
+  return [...CATCH_UP_WINDOW_CHOICES, saved].sort((left, right) => left - right);
+}
 const AUTOMATION_COST_LIMIT_HELP =
   "Each run gets a fresh budget, including when continuing an existing session: its recorded spend at the start of the run plus this amount. Reaching that threshold blocks further model requests and tool calls, but an in-progress response can overshoot it. Leave blank for no automation cost limit. Changes apply to future runs.";
 const AUTOMATION_CONTROL_TRIGGER_CLASS_NAME =
@@ -369,6 +381,8 @@ export function CreateScheduledTaskDialog({
   const [schedule, setSchedule] = useState<ScheduleModel>(DEFAULT_SCHEDULE_MODEL);
   const [timezone, setTimezone] = useState(localTimezone);
   const [costLimit, setCostLimit] = useState("");
+  // Seconds after a firing its offline host missed that the run still happens once.
+  const [catchUpWindow, setCatchUpWindow] = useState<number | null>(null);
 
   // Empty overrides use the agent's configured defaults when a run starts.
   const [pickedAgentId, setPickedAgentId] = useState<string | null>(null);
@@ -665,6 +679,7 @@ export function CreateScheduledTaskDialog({
       setSystemPrompt(parts.systemPrompt);
       setTimezone(editingTask?.timezone ?? localTimezone());
       setCostLimit(editingTask?.maxCostUsd == null ? "" : String(editingTask.maxCostUsd));
+      setCatchUpWindow(editingTask?.catchUpWindowSeconds ?? null);
       if (editingTask) {
         const parsedSchedule = savedSchedule;
         setName(editingTask.name);
@@ -1239,6 +1254,8 @@ export function CreateScheduledTaskDialog({
     (sessionMode === "continue" && (editingTemplateTrigger || isTriggerPrompt(effectivePrompt)));
   const usesTriggerSchedule =
     triggerMode || triggerType !== "schedule" || editedTriggerSource !== null;
+  // A scheduled run on a connected host can miss a firing while the host is offline.
+  const catchUpShown = !usesTriggerSchedule && !sandboxMode;
   const compatibleTriggerSchedule =
     validateSchedule(defaultTriggerSchedule, {
       sessionMode,
@@ -1685,6 +1702,10 @@ export function CreateScheduledTaskDialog({
         rrule: buildRRule(schedule),
         timezone,
         ...(maxCostUsd !== (editingTask?.maxCostUsd ?? null) ? { maxCostUsd } : {}),
+        // A sandbox never misses a run for an offline host; the server clears it on a switch.
+        ...(catchUpShown && catchUpWindow !== (editingTask?.catchUpWindowSeconds ?? null)
+          ? { catchUpWindowSeconds: catchUpWindow }
+          : {}),
         ...(executionTargetChanged ? { executionTarget } : {}),
         ...(worktreesSupported && baseBranch !== (editingTask?.baseBranch ?? null)
           ? { baseBranch }
@@ -2523,6 +2544,51 @@ export function CreateScheduledTaskDialog({
                             </div>
                           )}
 
+                          {catchUpShown && (
+                            <div className="flex min-h-9 items-center justify-between gap-4 py-px">
+                              <span className="text-ui text-muted-foreground">Missed runs</span>
+                              <Select
+                                value={
+                                  catchUpWindow === null ? CATCH_UP_OFF : String(catchUpWindow)
+                                }
+                                onValueChange={(value) =>
+                                  setCatchUpWindow(value === CATCH_UP_OFF ? null : Number(value))
+                                }
+                                onOpenChange={handleSelectOpenChange}
+                                componentId="tasks.scheduled.catch_up"
+                              >
+                                <Tooltip>
+                                  <TooltipTrigger asChild>
+                                    <span className="inline-flex">
+                                      <SelectTrigger asChild hideIcon>
+                                        <ComposerHarnessTrigger
+                                          label="Missed runs"
+                                          model={describeCatchUp(catchUpWindow)}
+                                          icon={<HistoryIcon className="size-4 shrink-0" />}
+                                          className={AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME}
+                                          data-testid="task-catch-up-trigger"
+                                        />
+                                      </SelectTrigger>
+                                    </span>
+                                  </TooltipTrigger>
+                                  <TooltipContent className="max-w-xs">
+                                    {AUTOMATION_CATCH_UP_HELP}
+                                  </TooltipContent>
+                                </Tooltip>
+                                <SelectContent position="popper" align="end">
+                                  <SelectItem value={CATCH_UP_OFF}>
+                                    {describeCatchUp(null)}
+                                  </SelectItem>
+                                  {catchUpWindowChoices(catchUpWindow).map((seconds) => (
+                                    <SelectItem key={seconds} value={String(seconds)}>
+                                      {describeCatchUp(seconds)}
+                                    </SelectItem>
+                                  ))}
+                                </SelectContent>
+                              </Select>
+                            </div>
+                          )}
+
                           {(!sandboxMode || sandboxRepoCatalog.length > 0) && (
                             <div className="flex min-h-9 items-center justify-between gap-4 py-px">
                               <span className="text-ui text-muted-foreground">
@@ -2723,7 +2789,10 @@ export function CreateScheduledTaskDialog({
                           )}
                           {!sandboxMode && selectedHost?.status === "offline" && (
                             <p className="text-sm text-muted-foreground">
-                              This host is offline. Runs fail until it reconnects.
+                              {catchUpShown && catchUpWindow !== null
+                                ? "This host is offline. Runs fail until it reconnects, then " +
+                                  "one run catches up what it missed."
+                                : "This host is offline. Runs fail until it reconnects."}
                             </p>
                           )}
                           {sandboxMode && sandboxAutomationNotice && (

@@ -101,6 +101,9 @@ class ScheduledTask:
     :param kind: ``"automation"``, or ``"reminder"`` for a one-time message an
         agent set for its own session. Clients list reminders apart from
         automations; scheduling and firing ignore it.
+    :param catch_up_window_seconds: How long after a firing missed while the
+        pinned host was offline the task still runs it once, when the host is
+        back. ``None`` leaves a missed firing missed.
     """
 
     id: str
@@ -134,6 +137,7 @@ class ScheduledTask:
     project_id: str | None = None
     delegation_ref: str | None = None
     project_identity_id: str | None = None
+    catch_up_window_seconds: int | None = None
 
     @property
     def continues_session(self) -> bool:

@@ -5339,6 +5339,7 @@ _SCHEDULED_TASK_CREATE_FIELDS = (
     "execution_target",
     "project_id",
     "run_as_role",
+    "catch_up_window_seconds",
 )
 # Fields the update tool forwards to PATCH /v1/scheduled-tasks/{id}.
 _SCHEDULED_TASK_UPDATE_FIELDS = (
@@ -5360,6 +5361,7 @@ _SCHEDULED_TASK_UPDATE_FIELDS = (
     "state",
     "project_id",
     "run_as_role",
+    "catch_up_window_seconds",
 )
 _SCHEDULED_TASK_UUID_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 # IDs a deployment allocates in another form, limited to characters safe in one path segment.

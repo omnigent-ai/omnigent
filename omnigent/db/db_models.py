@@ -2348,6 +2348,9 @@ class SqlScheduledTask(OmnigentBase):
     # The project role each run takes the persona of, in a fresh side chat of the
     # role's current session. Relates to project_identities.id. No DB foreign key.
     project_identity_id: Mapped[str | None] = mapped_column(Uuid16, nullable=True)
+    # How long after a firing missed while the pinned host was offline the task
+    # still runs it once, when the host is back. NULL = a missed firing stays missed.
+    catch_up_window_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # Stable int code: automation=1, reminder=2. Defaults to automation so
     # existing tasks keep listing as automations.
     kind: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="1")
@@ -2370,6 +2373,8 @@ class SqlScheduledTask(OmnigentBase):
         ),
         # Pages one agent's tasks across owners, e.g. every proactive-agent task.
         Index("ix_scheduled_tasks_agent", "workspace_id", "agent_id", "id"),
+        # Finds the tasks that catch up missed runs.
+        Index("ix_scheduled_tasks_catch_up", "catch_up_window_seconds", "workspace_id", "id"),
     )
 
 

@@ -362,6 +362,8 @@ PollInterval = Callable[[], float]
 # Given the current time, when a trigger automation's busy session should next be checked,
 # skipping this poll unrecorded; ``None`` polls now. Asked only for trigger automations.
 BusyUntil = Callable[[ScheduledTask, int], Awaitable[int | None]]
+# Whether a connected host, by workspace and ID, is online on this server.
+HostOnline = Callable[[int, str], bool]
 
 # With a busy check, the server tries to poll a trigger automation this often instead of
 # following the trigger's saved schedule.
@@ -428,6 +430,7 @@ class PersistentTaskScheduler:
         dispatch_enabled: DispatchEnabled = _always_enabled,
         poll_interval: PollInterval | None = None,
         busy_until: BusyUntil | None = None,
+        host_online: HostOnline | None = None,
         now: Callable[[], float] = time.time,
         poll_seconds: float = DEFAULT_SCHEDULER_CONFIG.poll_seconds,
         renewal_seconds: float = DEFAULT_SCHEDULER_CONFIG.renewal_seconds,
@@ -454,6 +457,8 @@ class PersistentTaskScheduler:
         self._dispatch_enabled = dispatch_enabled
         self._poll_interval = poll_interval
         self._busy_until = busy_until
+        # Without it, missed runs are never caught up.
+        self._host_online = host_online
         self._now = now
         self._poll_seconds = config.poll_seconds
         self._renewal_seconds = config.renewal_seconds
@@ -560,6 +565,7 @@ class PersistentTaskScheduler:
                     extra=debug_event("scheduled_task_operation_failed", operation="initialize"),
                 )
             await self._claim_due()
+            await self._request_catch_ups()
             await self._claim_pending()
 
     async def run_now(self, task: ScheduledTask) -> ScheduledTaskRun | None:
@@ -579,6 +585,67 @@ class PersistentTaskScheduler:
                 trigger_key=trigger_key,
                 host_id=host_id,
             )
+
+    async def _request_catch_ups(self) -> None:
+        """Queue one catch-up run for each task whose host is back after a missed firing.
+
+        The run joins the Run now requests, so the host's owner starts it. A task
+        whose host is still offline is checked again on the next poll.
+        """
+        if self._host_online is None:
+            return
+        now = int(self._now())
+        cursor: TaskCursor | None = None
+        while not self._stopped:
+            candidates = await asyncio.to_thread(
+                self._store.list_catch_up_candidates, now, after=cursor, limit=self._batch_size
+            )
+            if not candidates:
+                return
+            cursor = (candidates[-1][0].workspace_id, candidates[-1][0].id)
+            owned = await self._owned_host_keys(
+                [host_ownership_key(task.workspace_id, task.host_id) for task, _ in candidates],
+                operation="catch_up",
+            )
+            for task, missed_at in candidates:
+                if self._stopped:
+                    return
+                if task.host_id is None or (
+                    host_ownership_key(task.workspace_id, task.host_id) not in owned
+                ):
+                    continue
+                try:
+                    if not self._host_online(task.workspace_id, task.host_id):
+                        continue
+                    with workspace_scope(task.workspace_id):
+                        run = await asyncio.to_thread(
+                            self._store.request_catch_up_run, task, now=now, missed_at=missed_at
+                        )
+                except Exception:
+                    _logger.exception(
+                        "Could not queue a catch-up run for task %s; will check it again "
+                        "on a later poll",
+                        task.id,
+                        extra=debug_event(
+                            "scheduled_task_operation_failed",
+                            operation="catch_up",
+                            task_id=task.id,
+                        ),
+                    )
+                    continue
+                if run is not None:
+                    _log_event(
+                        _logger.info,
+                        "Queued catch-up run %s for task %s, missed at %s",
+                        run.id,
+                        task.id,
+                        missed_at,
+                        extra=_run_event(
+                            "scheduled_run_catch_up_requested", run, missed_at=missed_at
+                        ),
+                    )
+            if len(candidates) < self._batch_size:
+                return
 
     async def _claim_pending(self) -> None:
         """Start Run now requests whose host this replica owns, one page per poll.

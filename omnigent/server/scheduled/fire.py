@@ -565,6 +565,21 @@ BUSY_RECHECK_SECONDS = 2 * 60
 BUSY_SKIP_MAX_SECONDS = 10 * 60
 
 
+def build_host_online(deps: FireDeps) -> Callable[[int, str], bool] | None:
+    """Build the persistent scheduler's check that a pinned host is connected here.
+
+    ``None`` without a host registry, so no missed run is caught up.
+    """
+    registry = deps.host_registry
+    if registry is None:
+        return None
+
+    def host_online(workspace_id: int, host_id: str) -> bool:
+        return registry.get(host_id, workspace_id) is not None
+
+    return host_online
+
+
 def build_busy_until(deps: FireDeps) -> Callable[[ScheduledTask, int], Awaitable[int | None]]:
     """Build the persistent scheduler's check for when to poll a trigger automation.
 

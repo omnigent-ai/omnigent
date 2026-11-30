@@ -50,14 +50,50 @@ def next_scheduled_time(task: ScheduledTask, after: int) -> int | None:
     return int(occurrence.timestamp()) if occurrence is not None else None
 
 
+SCHEDULED_TRIGGER_PREFIX = "schedule:"
+CATCH_UP_TRIGGER_PREFIX = "catch_up:"
+
+
 def scheduled_trigger_key(scheduled_at: int) -> str:
     """Canonical occurrence key, distinct from manual requests and event deliveries."""
-    return f"schedule:{scheduled_at}"
+    return f"{SCHEDULED_TRIGGER_PREFIX}{scheduled_at}"
 
 
 def manual_trigger_key() -> str:
     """A fresh key for one Run now request; each request is its own occurrence."""
     return f"manual:{uuid.uuid4().hex}"
+
+
+# A catch-up window runs from an hour to a week after the missed firing.
+CATCH_UP_WINDOW_MIN_SECONDS = 3600
+CATCH_UP_WINDOW_MAX_SECONDS = 7 * 86400
+
+
+def catch_up_trigger_key(missed_at: int) -> str:
+    """The one catch-up run for the firing missed at ``missed_at``."""
+    return f"{CATCH_UP_TRIGGER_PREFIX}{missed_at}"
+
+
+def run_trigger(trigger_key: str | None) -> str | None:
+    """What started a run: ``schedule``, ``manual`` or ``catch_up``; None for legacy runs."""
+    for prefix, trigger in (
+        (SCHEDULED_TRIGGER_PREFIX, "schedule"),
+        ("manual:", "manual"),
+        (CATCH_UP_TRIGGER_PREFIX, "catch_up"),
+    ):
+        if trigger_key is not None and trigger_key.startswith(prefix):
+            return trigger
+    return None
+
+
+def caught_up_scheduled_at(trigger_key: str | None) -> int | None:
+    """The missed firing a catch-up run stands in for, or None for other runs."""
+    if trigger_key is None or not trigger_key.startswith(CATCH_UP_TRIGGER_PREFIX):
+        return None
+    try:
+        return int(trigger_key.removeprefix(CATCH_UP_TRIGGER_PREFIX))
+    except ValueError:
+        return None
 
 
 # Namespace for task IDs that are not UUIDs, such as ones a deployment allocates.

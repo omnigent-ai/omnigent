@@ -33,6 +33,9 @@ export type ScheduledTaskSessionMode = "new" | "continue";
 /** The caller's role on a task: its owner, or someone it is shared with, who may only read it. */
 export type ScheduledTaskViewerRole = "owner" | "viewer";
 
+/** `catch_up` runs once for firings missed while the host was offline. */
+export type ScheduledTaskRunTrigger = "schedule" | "manual" | "catch_up";
+
 /** Terminal + in-flight statuses a single run can hold. */
 export type ScheduledTaskRunStatus =
   "scheduled" | "starting" | "running" | "succeeded" | "failed" | "skipped" | "incomplete";
@@ -81,6 +84,11 @@ export interface ScheduledTask {
   executionTarget: ScheduledTaskExecutionTarget;
   /** Project every fired session is filed into, or `null` to leave them unfiled. */
   projectId: string | null;
+  /**
+   * How long after a firing its offline host missed the automation still runs once,
+   * when the host is back; `null` leaves missed firings missed.
+   */
+  catchUpWindowSeconds?: number | null;
   /**
    * The session every run copies: a session the server copied when
    * the automation was created from a session. Each run starts a new session
@@ -133,6 +141,10 @@ export interface ScheduledTaskRun {
    * steps, capped server-side; `null` when the run recorded none.
    */
   errorDetail: string | null;
+  /** What started the run; `null` for older runs and servers. */
+  trigger?: ScheduledTaskRunTrigger | null;
+  /** For a catch-up run, when the firing it stands in for was due. */
+  caughtUpScheduledAt?: number | null;
   /** Epoch seconds of the conversation's last update; `null` for runs without a conversation. */
   conversationUpdatedAt: number | null;
   /**
@@ -199,6 +211,8 @@ export interface CreateScheduledTaskInput {
   executionTarget?: ScheduledTaskExecutionTarget;
   /** File every fired session into this existing project. */
   projectId?: string | null;
+  /** Catch up a firing missed while the host was offline, within this many seconds. */
+  catchUpWindowSeconds?: number | null;
   /**
    * Create the automation from this session: the server copies it into the
    * automation's project, and every run starts a new
@@ -248,6 +262,8 @@ export interface UpdateScheduledTaskInput {
   state?: ScheduledTaskState;
   /** File future fired sessions into this existing project; `null` unfiles them. */
   projectId?: string | null;
+  /** Omit to keep the catch-up window; `null` turns catch-up off. */
+  catchUpWindowSeconds?: number | null;
 }
 
 /** Wire shape of a task row (snake_case), matching `_to_response`. */
@@ -274,6 +290,8 @@ interface ScheduledTaskWire {
   execution_target: ScheduledTaskExecutionTarget;
   // Absent on servers that predate task projects.
   project_id?: string | null;
+  // Absent on servers that predate catching up missed runs.
+  catch_up_window_seconds?: number | null;
   source_session_id?: string | null;
   state: ScheduledTaskState;
   last_run_at: number | null;
@@ -300,6 +318,8 @@ interface ScheduledTaskRunWire {
   finished_at: number | null;
   error_code: string | null;
   error_detail?: string | null;
+  trigger?: ScheduledTaskRunTrigger | null;
+  caught_up_scheduled_at?: number | null;
   conversation_updated_at: number | null;
   conversation_status: string | null;
   viewer_last_seen: number | null;
@@ -369,6 +389,7 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
     hostId: wire.host_id,
     executionTarget: wire.execution_target,
     projectId: wire.project_id ?? null,
+    catchUpWindowSeconds: wire.catch_up_window_seconds ?? null,
     sourceSessionId: wire.source_session_id ?? null,
     state: wire.state,
     lastRunAt: wire.last_run_at,
@@ -394,6 +415,8 @@ function runFromWire(wire: ScheduledTaskRunWire): ScheduledTaskRun {
     finishedAt: wire.finished_at,
     errorCode: wire.error_code,
     errorDetail: wire.error_detail ?? null,
+    trigger: wire.trigger ?? null,
+    caughtUpScheduledAt: wire.caught_up_scheduled_at ?? null,
     conversationUpdatedAt: wire.conversation_updated_at ?? null,
     conversationStatus: wire.conversation_status ?? null,
     viewerLastSeen: wire.viewer_last_seen ?? null,
@@ -590,6 +613,7 @@ export async function createScheduledTask(input: CreateScheduledTaskInput): Prom
   if (input.hostId != null) body.host_id = input.hostId;
   if (input.executionTarget !== undefined) body.execution_target = input.executionTarget;
   if (input.projectId != null) body.project_id = input.projectId;
+  if (input.catchUpWindowSeconds != null) body.catch_up_window_seconds = input.catchUpWindowSeconds;
   if (input.sourceSessionId != null) body.source_session_id = input.sourceSessionId;
   const templateId = input.templateId ?? "custom";
   const interaction = startTimedInteraction("create_scheduled_task", undefined, templateId);
@@ -642,6 +666,9 @@ export async function updateScheduledTask(
   if (input.executionTarget !== undefined) body.execution_target = input.executionTarget;
   if (input.state !== undefined) body.state = input.state;
   if (input.projectId !== undefined) body.project_id = input.projectId;
+  if (input.catchUpWindowSeconds !== undefined) {
+    body.catch_up_window_seconds = input.catchUpWindowSeconds;
+  }
   const res = await authenticatedFetch(`/v1/scheduled-tasks/${encodeURIComponent(id)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },

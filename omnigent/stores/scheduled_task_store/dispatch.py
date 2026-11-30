@@ -96,6 +96,27 @@ class ScheduledTaskDispatchStore(Protocol):
         """
         ...
 
+    def list_catch_up_candidates(
+        self, now: int, *, after: TaskCursor | None = None, limit: int = 100
+    ) -> list[tuple[ScheduledTask, int]]:
+        """Tasks whose newest run is a firing missed while the pinned host was offline.
+
+        Only active connected-host tasks with a catch-up window whose missed
+        firing is still inside it. Each comes with the missed firing's scheduled
+        time, keyset-paged by ``(workspace_id, id)`` across workspaces.
+        """
+        ...
+
+    def request_catch_up_run(
+        self, task: ScheduledTask, *, now: int, missed_at: int
+    ) -> ScheduledTaskRun | None:
+        """Record one pending run that stands in for the firing missed at ``missed_at``.
+
+        Returns None, recording nothing, unless the task still catches up and that
+        missed firing is still its newest run and inside the window.
+        """
+        ...
+
     def list_pending_runs(
         self, *, after: TaskCursor | None = None, limit: int = 100
     ) -> list[ScheduledTaskRun]:

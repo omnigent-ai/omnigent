@@ -2741,3 +2741,103 @@ async def test_without_a_busy_check_a_trigger_keeps_its_saved_schedule(store) ->
     await _drain(scheduler)
     fire.assert_awaited_once()
     assert store.get(task.id).next_run_at == task.next_run_at + 600
+
+
+class _PinnedHost:
+    """A pinned host the test takes offline and brings back; fires fail while it's off."""
+
+    def __init__(self, *, online: bool = False) -> None:
+        self.online = online
+        self.fired: list[str | None] = []
+
+    def is_online(self, workspace_id: int, host_id: str) -> bool:
+        return self.online
+
+    async def fire(self, snapshot, lease) -> None:
+        self.fired.append(lease.run.trigger_key)
+        if not self.online:
+            await lease.finish("failed", error_code="host_offline")
+            return
+        await lease.attach_session(uuid.uuid4().hex)
+        await lease.finish("running")
+
+
+def _catch_up_task(store, seed: str, *, window: int | None, rrule: str = "FREQ=HOURLY"):
+    return _task(
+        store, seed, rrule=rrule, host_id=uuid.uuid4().hex, catch_up_window_seconds=window
+    )
+
+
+async def _poll(*schedulers: PersistentTaskScheduler) -> None:
+    await asyncio.gather(*(scheduler.poll_once() for scheduler in schedulers))
+    await asyncio.gather(*(_drain(scheduler) for scheduler in schedulers))
+
+
+async def _miss_firings(store, task, clock: FakeClock, scheduler, count: int) -> list[int]:
+    """Let ``count`` firings fall due while the host is offline."""
+    missed = []
+    for _ in range(count):
+        due = store.get(task.id).next_run_at
+        clock.advance(due - clock.now())
+        await _poll(scheduler)
+        missed.append(due)
+    return missed
+
+
+@pytest.mark.parametrize("misses", [1, 3])
+async def test_missed_firings_inside_the_window_catch_up_as_one_run(store, misses) -> None:
+    task = _catch_up_task(store, f"catch-up-{misses}", window=12 * 3600)
+    clock = FakeClock(task.next_run_at - 60)
+    host = _PinnedHost()
+    schedulers = [
+        PersistentTaskScheduler(
+            store, host.fire, AsyncMock(), host_online=host.is_online, now=clock.now
+        )
+        for _ in range(2)
+    ]
+    missed = await _miss_firings(store, task, clock, schedulers[0], misses)
+    clock.advance(600)
+    # Still offline: nothing to catch up yet.
+    await _poll(schedulers[0])
+    assert host.fired == [scheduled_trigger_key(at) for at in missed]
+
+    host.online = True
+    await _poll(*schedulers)
+    assert host.fired[misses:] == [f"catch_up:{missed[-1]}"]
+    [catch_up, *rest] = store.list_runs(task.id)[0]
+    assert (catch_up.status, catch_up.trigger_key) == ("running", f"catch_up:{missed[-1]}")
+    assert [run.error_code for run in rest] == ["host_offline"] * misses
+    clock.advance(60)
+    await _poll(*schedulers)
+    assert len(host.fired) == misses + 1
+
+
+async def test_a_firing_missed_outside_the_window_stays_missed(store) -> None:
+    task = _catch_up_task(store, "catch-up-late", window=3600, rrule="FREQ=DAILY")
+    clock = FakeClock(task.next_run_at - 60)
+    host = _PinnedHost()
+    scheduler = PersistentTaskScheduler(
+        store, host.fire, AsyncMock(), host_online=host.is_online, now=clock.now
+    )
+    [missed] = await _miss_firings(store, task, clock, scheduler, 1)
+    clock.advance(2 * 3600)
+    host.online = True
+    await _poll(scheduler)
+    assert host.fired == [scheduled_trigger_key(missed)]
+    [run] = store.list_runs(task.id)[0]
+    assert (run.status, run.error_code) == ("failed", "host_offline")
+
+
+@pytest.mark.parametrize("window", [None, 12 * 3600], ids=["opted-out", "no-misses"])
+async def test_a_reconnect_runs_nothing_extra_without_catch_up_or_misses(store, window) -> None:
+    task = _catch_up_task(store, f"catch-up-none-{window}", window=window)
+    clock = FakeClock(task.next_run_at - 60)
+    host = _PinnedHost(online=window is not None)
+    scheduler = PersistentTaskScheduler(
+        store, host.fire, AsyncMock(), host_online=host.is_online, now=clock.now
+    )
+    [due] = await _miss_firings(store, task, clock, scheduler, 1)
+    clock.advance(600)
+    host.online = True
+    await _poll(scheduler)
+    assert host.fired == [scheduled_trigger_key(due)]

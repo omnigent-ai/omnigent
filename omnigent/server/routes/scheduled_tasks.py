@@ -84,7 +84,13 @@ from omnigent.server.scheduled.rrule import (
 )
 from omnigent.server.scheduled.run_reconciler import force_fail_stale_runs
 from omnigent.server.scheduled.run_sharing import delete_task_grants
-from omnigent.server.scheduled.schedule import continued_sandbox_host_id
+from omnigent.server.scheduled.schedule import (
+    CATCH_UP_WINDOW_MAX_SECONDS,
+    CATCH_UP_WINDOW_MIN_SECONDS,
+    caught_up_scheduled_at,
+    continued_sandbox_host_id,
+    run_trigger,
+)
 from omnigent.server.scheduled.telemetry import log_task_created
 from omnigent.server.scheduled.workflow_automations import workflow_session_reuse_error
 from omnigent.server.session_mcp_selection import (
@@ -122,6 +128,10 @@ _MANAGED_SANDBOX_WITH_HOST_MSG = (
     "a managed_sandbox task runs in a fresh sandbox each fire; do not set host_id"
 )
 _SESSION_ID_WITHOUT_CONTINUE_MSG = "session_id requires session_mode 'continue'"
+_CATCH_UP_ON_SANDBOX_MSG = (
+    "catch_up_window_seconds applies to a connected host; a managed_sandbox task never "
+    "misses a run for an offline host"
+)
 _SOURCE_SESSION_CONTINUE_MSG = (
     "an automation with source_session_id starts each run in a new session; "
     "session_mode must be 'new'"
@@ -187,6 +197,11 @@ class CreateScheduledTaskRequest(BaseModel):
     # "reminder" marks a one-time message into session_id, which clients can list
     # apart from automations.
     kind: Literal["automation", "reminder"] = "automation"
+    # How long after a firing missed while the pinned host was offline it still runs
+    # once, when the host is back. Omitted or null: a missed firing stays missed.
+    catch_up_window_seconds: int | None = Field(
+        default=None, ge=CATCH_UP_WINDOW_MIN_SECONDS, le=CATCH_UP_WINDOW_MAX_SECONDS
+    )
 
     @model_validator(mode="after")
     def _validate_create(self) -> CreateScheduledTaskRequest:
@@ -194,6 +209,8 @@ class CreateScheduledTaskRequest(BaseModel):
             raise ValueError("execution_target must be 'connected_host' or 'managed_sandbox'")
         if self.execution_target == "managed_sandbox" and self.host_id is not None:
             raise ValueError(_MANAGED_SANDBOX_WITH_HOST_MSG)
+        if self.execution_target == "managed_sandbox" and self.catch_up_window_seconds is not None:
+            raise ValueError(_CATCH_UP_ON_SANDBOX_MSG)
         if self.session_id is not None and self.session_mode != "continue":
             raise ValueError(_SESSION_ID_WITHOUT_CONTINUE_MSG)
         if self.source_session_id is not None and self.session_mode != "new":
@@ -239,6 +256,9 @@ class UpdateScheduledTaskRequest(BaseModel):
     state: str | None = None
     project_id: str | None = None  # null unfiles future runs
     run_as_role: str | None = Field(default=None, min_length=1, max_length=256)  # null unbinds
+    catch_up_window_seconds: int | None = Field(  # null turns catch-up off
+        default=None, ge=CATCH_UP_WINDOW_MIN_SECONDS, le=CATCH_UP_WINDOW_MAX_SECONDS
+    )
 
     @model_validator(mode="after")
     def _validate_patch(self) -> UpdateScheduledTaskRequest:
@@ -265,6 +285,18 @@ def _validate_worktree_target(
         execution_target != "connected_host" or host_id is None or workspace is None
     ):
         raise ValueError("random worktree requires a connected host and repository workspace")
+
+
+def _require_catch_up_supported(request: Request, window: int | None) -> None:
+    """Only the database scheduler catches up missed runs; refuse a window it would ignore."""
+    if window is not None and not getattr(
+        request.app.state, "scheduled_task_dispatch_enabled", False
+    ):
+        raise OmnigentError(
+            "Catching up missed runs needs the database scheduler (automations_v2), "
+            "which this server has turned off.",
+            code=ErrorCode.INVALID_INPUT,
+        )
 
 
 def _next_run_at(task: ScheduledTask, request: Request) -> str | None:
@@ -330,6 +362,7 @@ def _to_response(
         "execution_target": task.execution_target,
         "project_id": task.project_id,
         "project_identity_id": task.project_identity_id,
+        "catch_up_window_seconds": task.catch_up_window_seconds,
         "state": task.state,
         "last_run_at": task.last_run_at,
         "last_run_status": last_run_status,
@@ -398,6 +431,10 @@ def _run_to_response(
         "error_detail": (
             run.error[:_RUN_ERROR_DETAIL_MAX_CHARS] if include_error_detail and run.error else None
         ),
+        # "catch_up" for a run standing in for the firing at caught_up_scheduled_at,
+        # which its host missed.
+        "trigger": run_trigger(run.trigger_key),
+        "caught_up_scheduled_at": caught_up_scheduled_at(run.trigger_key),
         "conversation_updated_at": conversation_updated_at,
         "conversation_status": conversation_status,
         "viewer_last_seen": viewer_last_seen,
@@ -1171,6 +1208,7 @@ def create_scheduled_tasks_router(
             conversations=conversation_store,
             projects=project_store,
         )
+        _require_catch_up_supported(request, body.catch_up_window_seconds)
         role_id: str | None = None
         if body.run_as_role is not None:
             role_id, role_session, role_agent = await _role_binding(
@@ -1304,6 +1342,7 @@ def create_scheduled_tasks_router(
                     first_run_at=body.first_run_at,
                     kind=body.kind,
                     project_identity_id=role_id,
+                    catch_up_window_seconds=body.catch_up_window_seconds,
                 )
             except Exception as exc:
                 if source_copy is not None:
@@ -1980,6 +2019,7 @@ def create_scheduled_tasks_router(
         if body.timezone is not None:
             _validate_timezone_or_400(body.timezone)
         fields = body.model_dump(exclude_unset=True)
+        _require_catch_up_supported(request, fields.get("catch_up_window_seconds"))
         if "run_as_role" in fields:
             role = fields.pop("run_as_role")
             if role is None:
@@ -2116,9 +2156,13 @@ def create_scheduled_tasks_router(
                 _MANAGED_SANDBOX_WITH_HOST_MSG,
                 code=ErrorCode.INVALID_INPUT,
             )
+        if switching_to_managed and fields.get("catch_up_window_seconds") is not None:
+            raise OmnigentError(_CATCH_UP_ON_SANDBOX_MSG, code=ErrorCode.INVALID_INPUT)
         target_changed = target_execution != existing.execution_target
         if switching_to_managed and fields.get("base_branch") is None:
             fields["base_branch"] = None
+        if switching_to_managed and existing.catch_up_window_seconds is not None:
+            fields["catch_up_window_seconds"] = None
         try:
             _validate_worktree_target(
                 fields.get("base_branch", existing.base_branch),

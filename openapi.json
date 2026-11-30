@@ -2748,6 +2748,20 @@
             ],
             "title": "Base Branch"
           },
+          "catch_up_window_seconds": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "maximum": 604800.0,
+                "minimum": 3600.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Catch Up Window Seconds"
+          },
           "execution_target": {
             "default": "connected_host",
             "title": "Execution Target",
@@ -19664,6 +19678,20 @@
               }
             ],
             "title": "Base Branch"
+          },
+          "catch_up_window_seconds": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "maximum": 604800.0,
+                "minimum": 3600.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Catch Up Window Seconds"
           },
           "execution_target": {
             "anyOf": [

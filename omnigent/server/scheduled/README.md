@@ -282,6 +282,21 @@ wrong:
 - Teardown only applies to server-managed sandbox hosts, and is safe to repeat, so
   two replicas can recover the same run.
 
+### Catching up missed runs
+
+A connected-host task can set `catch_up_window_seconds` (an hour to a week; off
+by default). Each poll, the scheduler lists active tasks with a window whose
+newest run is a scheduled firing that failed with `host_offline` inside it. When
+this server owns that pinned host and the host is connected here, it queues one
+`scheduled` run keyed `catch_up:<missed time>`, which Run now's claim path then
+starts. That run stands in for every earlier miss; a miss outside the window
+stays recorded as failed, with no run. The run is newer than the miss, so it is
+never caught up again, even if it fails too. The store rechecks the candidate
+under the task lock and the occurrence key is unique, so racing polls or replicas
+queue one run. Runs report `trigger` (`schedule`, `manual` or `catch_up`) and,
+for a catch-up, `caught_up_scheduled_at`. The legacy timer scheduler rejects a
+window, and a custom `on_fire` leaves catch-up off.
+
 ## Run states and interruptions
 
 These diagrams cover the database scheduler with the built-in executor. They show

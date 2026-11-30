@@ -6,6 +6,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  describeCatchUp,
   describeRunFailure,
   describeSchedule,
   formatClockTime,
@@ -605,5 +606,20 @@ describe("describeRunFailure", () => {
       stage: null,
       reason: "Run failed.",
     });
+  });
+});
+
+describe("describeCatchUp", () => {
+  it("says a missed run stays missed when catch-up is off", () => {
+    expect(describeCatchUp(null)).toBe("Don't catch up");
+    expect(describeCatchUp(undefined)).toBe("Don't catch up");
+  });
+
+  it("names the window in hours, or in days from two days up", () => {
+    expect(describeCatchUp(3600)).toBe("Catch up within 1 hour");
+    expect(describeCatchUp(12 * 3600)).toBe("Catch up within 12 hours");
+    expect(describeCatchUp(24 * 3600)).toBe("Catch up within 24 hours");
+    expect(describeCatchUp(3 * 86400)).toBe("Catch up within 3 days");
+    expect(describeCatchUp(5400)).toBe("Catch up within 1.5 hours");
   });
 });
