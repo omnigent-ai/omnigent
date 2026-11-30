@@ -4,9 +4,25 @@ Omnigent agents can have long-term memory that persists across sessions,
 harnesses, models and forks. Something saved from a Claude Code session can be
 recalled from a later Codex session, or after forking to another model.
 
-Memory is off by default. Turn it on for a server with `OMNIGENT_FEATURES=memory`.
-While it is off, agents get no memory tools and no startup note, and runners make
-no calls to the memory routes.
+Project memory and personal memory are switched separately:
+
+- **A project's agent memory** is on by default, for existing and new projects. A
+  project turns it off in its Project settings (*Agent memory*, for the owner and
+  editors; agents can't change it), stored as `config.memory = {"enabled": false}`.
+  The switch takes effect without a restart: new sessions pick it up, and running
+  sessions on their next reload. It covers the project's shared and role memory,
+  working-state notes, role branches, merge-back and the daily memory review (*Daily
+  memory review*, off until turned on, and only while agent memory is on). Turning it
+  off keeps every memory; they come back when it's turned on again. While it's off the
+  project's sessions get no memory tools and no startup note, the branch route
+  refuses, and its branches are left alone. `OMNIGENT_FEATURES=-memory` turns memory
+  off for every project on the server; the switch then shows as disabled.
+- **Personal memory**, a user's own memory outside projects, is off by default and on
+  for a server with `OMNIGENT_FEATURES=memory`. While it is off, sessions outside
+  projects get no memory tools and no startup note.
+
+`/v1/info` reports `memory` (personal memory is on) and `project_memory` (projects have
+theirs unless they switch it off).
 
 ## Tools
 

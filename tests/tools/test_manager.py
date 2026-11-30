@@ -1870,3 +1870,15 @@ def test_tool_groups_all_false_keeps_the_load_bearing_tools() -> None:
         "sys_session_rename",
         "sys_cancel_task",
     } <= names
+
+
+def test_a_project_with_memory_off_gets_no_branch_or_merge_tools() -> None:
+    from dataclasses import replace
+
+    from omnigent.memory_availability import PROJECT_MEMORY_TOOL_NAMES
+
+    spec = _grouped_spec()
+    assert _tool_names(spec) >= PROJECT_MEMORY_TOOL_NAMES
+    remaining = _tool_names(replace(spec, project_memory_tools=False))
+    assert not PROJECT_MEMORY_TOOL_NAMES & remaining
+    assert "sys_project_identity_session" in remaining

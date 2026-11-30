@@ -459,8 +459,11 @@ class ServerInfoResponse(BaseModel):
     # An agent's create that names a project other than its source's project makes a
     # standalone session; older servers refuse it while sibling sessions are on.
     sibling_other_project_standalone: bool = False
-    # ``/v1/memory`` is mounted and enabled; the runner offers the memory_* tools only then.
+    # Personal memory: ``/v1/memory`` outside projects, on with the deployment's flag.
     memory: bool = False
+    # Projects have agent memory unless one switches it off in Project settings: the
+    # deployment didn't turn memory off with ``-memory``.
+    project_memory: bool = False
     branding: BrandingInfo
     picker: PickerInfo = PickerInfo()
 
@@ -2867,6 +2870,13 @@ def create_app(
     app.state.memory_search_available = lambda: (
         app.state.memory_available() and memory_store is not None and memory_store.supports_search
     )
+    from omnigent.server.project_memory import project_memory_available, session_memory_state
+
+    # Project memory follows each project's own switch; see project_memory.
+    app.state.project_memory_available = lambda: project_memory_available(app)
+    app.state.session_memory_state = lambda conversation, user_id: session_memory_state(
+        app, conversation_store, project_store, conversation, user_id=user_id
+    )
     app.state.scheduled_task_dispatch_enabled = automations_v2_enabled
     # Separate from dispatch: schedulers accept one-time rules from this release on,
     # and creating them waits until every scheduler on the database does.
@@ -4357,6 +4367,8 @@ def create_app(
                 "session_organize_source_checks": True,
                 "sibling_other_project_standalone": True,
                 "memory": app.state.memory_available(),
+                # Whether projects may turn their agent memory on (no -memory kill switch).
+                "project_memory": app.state.project_memory_available(),
                 "automations_enabled": automations_enabled,
                 "inbox_items_available": app.state.inbox_items_available(),
                 "proactive_agent_available": app.state.proactive_agent_available(),

@@ -1387,11 +1387,13 @@ class ReliabilityLoop:
     async def _retire_branches(self, project: Any, now: float) -> None:
         """Merge each finished branch back into its role, then retire it; see project_branches."""
         from omnigent.server import project_branches as branches
+        from omnigent.server.project_memory import project_memory_enabled
 
+        if not project_memory_enabled(self.app, project):
+            # Branches are built on project memory; while it's off they're left alone.
+            return
         conversations = self._notifications.inputs.conversations
         memory = getattr(self.app.state, "memory_store", None)
-        available = getattr(self.app.state, "memory_available", None)
-        memory = memory if available is not None and available() else None
         identities = await asyncio.to_thread(
             self._notifications.projects.list_identities, project.id, user_id=project.user_id
         )
@@ -1519,9 +1521,10 @@ class ReliabilityLoop:
 
     async def _check_memory_reviews(self, project: Any, state: ProjectState, now: float) -> None:
         """Ask each role whose finished work is new to review its memory; see the module."""
+        from omnigent.server.project_memory import project_memory_enabled
+
         review = memory_review.review_settings(project.config)
-        available = getattr(self.app.state, "memory_available", None)
-        if not review.enabled or available is None or not available():
+        if not review.enabled or not project_memory_enabled(self.app, project):
             state.memory_reviews.clear()
             return
         identities = await asyncio.to_thread(

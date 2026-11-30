@@ -4549,3 +4549,41 @@ async def test_runner_rejects_malformed_policy_modules_header(tmp_path: Path, ra
             "example_org.policies.configured_gate",
             {POLICY_MODULES_HEADER: raw},
         )
+
+
+@pytest.mark.asyncio
+async def test_runner_drops_branch_and_merge_tools_when_the_project_has_memory_off(tmp_path):
+    from omnigent.memory_availability import MEMORY_HEADER, PROJECT_MEMORY_HEADER
+    from tests.server.helpers import build_agent_bundle
+
+    bundle = build_agent_bundle("project-agent")
+    # "0" turns them off; "1" and no header (an older server) keep them.
+    gate_headers = [
+        {MEMORY_HEADER: "0", PROJECT_MEMORY_HEADER: "0"},
+        {MEMORY_HEADER: "1", PROJECT_MEMORY_HEADER: "1"},
+        {MEMORY_HEADER: "1"},
+    ]
+
+    def handler(request):
+        return httpx.Response(
+            200,
+            content=bundle,
+            headers={
+                "X-Agent-Version": "1",
+                "X-Agent-Session-Scoped": "true",
+                **gate_headers.pop(0),
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server.test"
+    ) as client:
+        results = [
+            await _resolve_agent_spec_from_server(
+                client, _AgentSpecCache(tmp_path), "ag_project", session_id="session"
+            )
+            for _ in range(3)
+        ]
+
+    assert [result.spec.project_memory_tools for result in results] == [False, True, True]
+    assert all(not child.project_memory_tools for child in results[0].spec.sub_agents)

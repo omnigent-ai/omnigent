@@ -5878,7 +5878,10 @@ _MEMORY_UNAVAILABLE = (
 
 async def _server_has_memory(server_client: httpx.AsyncClient) -> bool:
     """
-    Whether the server advertises ``memory`` in ``/v1/info``.
+    Whether the server serves ``/v1/memory``: ``memory`` or ``project_memory`` in ``/v1/info``.
+
+    Which memory a session gets, and whether its project's is on, the server decides
+    per call; the bundle download already left the tools out where it's off.
 
     :param server_client: HTTP client pointed at the Omnigent server.
     :returns: ``True`` when ``/v1/memory`` is mounted and enabled.
@@ -5886,7 +5889,10 @@ async def _server_has_memory(server_client: httpx.AsyncClient) -> bool:
     if server_client in _memory_capable_clients:
         return True
     info = await server_client.get("/v1/info", timeout=30.0)
-    if info.status_code >= 400 or info.json().get("memory") is not True:
+    if info.status_code >= 400:
+        return False
+    body = info.json()
+    if body.get("memory") is not True and body.get("project_memory") is not True:
         return False
     _memory_capable_clients.add(server_client)
     return True

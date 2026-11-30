@@ -125,6 +125,8 @@ export function ProjectSettingsDialog({
     pinnedAgentIds: [stored?.agent_id, launch?.agentId].filter((id): id is string => id != null),
   });
   const info = useServerInfo();
+  // A deployment's -memory (or an older server) leaves every project's memory off.
+  const memoryKilled = info !== "loading" && info.project_memory !== true;
   // Sandbox is only a real default when the server can provision managed
   // sandbox hosts — mirror the composer's gate so we don't offer a target that
   // can only fail on create.
@@ -153,6 +155,10 @@ export function ProjectSettingsDialog({
   // effort ladder; NONE stores no default (unset key).
   const [effort, setEffort] = useState<string>(NONE);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
+  // Agent memory for the project's roles, on unless switched off, and the daily review
+  // built on it, off unless turned on. A deployment's -memory turns memory off everywhere.
+  const [memoryOn, setMemoryOn] = useState(true);
+  const [memoryReviewOn, setMemoryReviewOn] = useState(false);
 
   // The agent picker and the host Select portal their dropdowns OUTSIDE
   // DialogContent, so their dismiss (pick an option / click the body while
@@ -204,6 +210,8 @@ export function ProjectSettingsDialog({
     setModel(c.model ?? NONE);
     // The server stores config untyped, so ignore a malformed effort.
     setEffort(typeof c.effort === "string" && c.effort ? c.effort : NONE);
+    setMemoryOn(c.memory?.enabled !== false);
+    setMemoryReviewOn(c.memory_review?.enabled === true);
     setWorkspaceOpen(false);
   }, [open, stored, loadFailed, launch]);
 
@@ -255,6 +263,15 @@ export function ProjectSettingsDialog({
     else if (!agentUnresolved) delete config.model;
     if (supportsEffortDefault && effortValue !== NONE) config.effort = effortValue;
     else if (!agentUnresolved) delete config.effort;
+    if (!defaultsOnly) {
+      // On is the default, so only off is stored; the memories are kept either way.
+      if (memoryOn) delete config.memory;
+      else config.memory = { enabled: false };
+      // The review keeps its schedule while switched off.
+      const review = { ...(stored?.memory_review ?? {}), enabled: memoryOn && memoryReviewOn };
+      if (review.enabled || Object.keys(review).length > 1) config.memory_review = review;
+      else delete config.memory_review;
+    }
 
     updateConfig.mutate(
       { id: projectId, name: projectName, config },
@@ -665,6 +682,43 @@ export function ProjectSettingsDialog({
                 </SelectContent>
               </Select>
             </Field>
+          )}
+
+          {!defaultsOnly && (
+            <>
+              <Field
+                label="Agent memory"
+                hint={
+                  memoryKilled
+                    ? "Memory is turned off for this whole server."
+                    : "Lets this project's roles keep memories and working notes across sessions, and branch for one thread of work."
+                }
+              >
+                <div className="flex sm:justify-end">
+                  <Switch
+                    data-testid="project-settings-memory"
+                    aria-label="Agent memory"
+                    checked={memoryOn && !memoryKilled}
+                    onCheckedChange={setMemoryOn}
+                    disabled={isLoading || memoryKilled}
+                  />
+                </div>
+              </Field>
+              <Field
+                label="Daily memory review"
+                hint="Once a day, after new work, each role is asked to save what's worth keeping. It asks you when a new fact contradicts a memory."
+              >
+                <div className="flex sm:justify-end">
+                  <Switch
+                    data-testid="project-settings-memory-review"
+                    aria-label="Daily memory review"
+                    checked={memoryOn && memoryReviewOn && !memoryKilled}
+                    onCheckedChange={setMemoryReviewOn}
+                    disabled={isLoading || memoryKilled || !memoryOn}
+                  />
+                </div>
+              </Field>
+            </>
           )}
 
           {loadFailed && (

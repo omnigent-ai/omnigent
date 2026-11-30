@@ -43,8 +43,12 @@ function pickerAgent(overrides: Record<string, unknown> = {}) {
     ...overrides,
   };
 }
+// Hoisted so the mock reads it; a test sets `project_memory` to offer agent memory.
+const serverInfo = vi.hoisted(() => ({
+  value: { managed_sandboxes_enabled: false, sandbox_provider: null } as Record<string, unknown>,
+}));
 vi.mock("@/lib/CapabilitiesContext", () => ({
-  useServerInfo: () => ({ managed_sandboxes_enabled: false, sandbox_provider: null }),
+  useServerInfo: () => serverInfo.value,
 }));
 // The filesystem browser owns its own data-fetching; stub its explicit commit
 // action so this suite can drive the shared dialog without filesystem plumbing.
@@ -80,6 +84,7 @@ function renderDialog(projectId: string | null = "p_1") {
 }
 
 beforeEach(() => {
+  serverInfo.value = { managed_sandboxes_enabled: false, sandbox_provider: null };
   getProjectMock.mockReset();
   updateMock.mockReset();
   createMock.mockReset();
@@ -788,5 +793,63 @@ describe("ProjectSettingsDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(updateMock).not.toHaveBeenCalled();
     expect(readProjectLaunchDefaults("p_1", {})).toEqual(launch);
+  });
+
+  describe("agent memory", () => {
+    async function openWith(config: Record<string, unknown>, projectMemory = true) {
+      serverInfo.value = { ...serverInfo.value, project_memory: projectMemory };
+      getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config });
+      renderDialog();
+      await waitFor(() =>
+        expect((screen.getByTestId("project-settings-save") as HTMLButtonElement).disabled).toBe(
+          false,
+        ),
+      );
+    }
+
+    it("has memory on by default, and turns the daily review on beside it", async () => {
+      await openWith({});
+      expect(screen.getByTestId("project-settings-memory")).toHaveAttribute(
+        "data-state",
+        "checked",
+      );
+      const review = screen.getByTestId("project-settings-memory-review");
+      expect(review).toHaveAttribute("data-state", "unchecked");
+      fireEvent.click(review);
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      // On is the default, so nothing is stored for memory itself.
+      await waitFor(() =>
+        expect(updateMock).toHaveBeenCalledWith("p_1", { memory_review: { enabled: true } }),
+      );
+    });
+
+    it("turning memory off stores it, and keeps the review's schedule but switches it off", async () => {
+      await openWith({ memory_review: { enabled: true, hours: 12 } });
+      fireEvent.click(screen.getByTestId("project-settings-memory"));
+      // The review is built on memory, so it waits for memory to be on.
+      expect(screen.getByTestId("project-settings-memory-review")).toBeDisabled();
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(updateMock).toHaveBeenCalledWith("p_1", {
+          memory: { enabled: false },
+          memory_review: { enabled: false, hours: 12 },
+        }),
+      );
+    });
+
+    it("turning memory back on drops the stored off", async () => {
+      await openWith({ memory: { enabled: false } });
+      const memory = screen.getByTestId("project-settings-memory");
+      expect(memory).toHaveAttribute("data-state", "unchecked");
+      fireEvent.click(memory);
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() => expect(updateMock).toHaveBeenCalledWith("p_1", {}));
+    });
+
+    it("is disabled with a note when the server turned memory off", async () => {
+      await openWith({}, false);
+      expect(screen.getByTestId("project-settings-memory")).toBeDisabled();
+      expect(screen.getByText("Memory is turned off for this whole server.")).toBeInTheDocument();
+    });
   });
 });

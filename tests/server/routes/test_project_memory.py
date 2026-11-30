@@ -10,6 +10,7 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 
+from omnigent.memory_availability import MEMORY_HEADER, PROJECT_MEMORY_HEADER
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
@@ -78,7 +79,9 @@ def _session_headers(db_uri: str, session_id: str, user: str) -> dict[str, str]:
 
 async def test_roles_write_their_own_and_the_shared_area_and_read_everything(client, db_uri):
     project = (
-        await client.post("/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE))
+        await client.post(
+            "/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE)
+        )
     ).json()
     base = f"/v1/projects/{project['id']}/memory"
     await client.post(
@@ -152,7 +155,9 @@ async def test_roles_write_their_own_and_the_shared_area_and_read_everything(cli
     # Strangers, sessions of another project and unbound runners are refused.
     assert (await client.get(f"{base}/entries", headers=_as_user(CAROL))).status_code == 404
     other = (
-        await client.post("/v1/projects", json={"name": "Other"}, headers=_as_user(ALICE))
+        await client.post(
+            "/v1/projects", json={"name": "Other"}, headers=_as_user(ALICE)
+        )
     ).json()
     outsider = _session_headers(db_uri, other["main_session_id"], ALICE)
     assert (await client.get(f"{base}/entries", headers=outsider)).status_code == 404
@@ -166,7 +171,9 @@ async def test_roles_write_their_own_and_the_shared_area_and_read_everything(cli
 
 async def test_a_project_sessions_memory_tools_use_the_projects_memory(client, db_uri):
     project = (
-        await client.post("/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE))
+        await client.post(
+            "/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE)
+        )
     ).json()
     identities = f"/v1/projects/{project['id']}/identities"
     pm = (
@@ -238,7 +245,9 @@ async def test_a_project_sessions_memory_tools_use_the_projects_memory(client, d
 
 async def test_a_role_sessions_sub_agent_uses_project_memory_not_personal(client, db_uri):
     project = (
-        await client.post("/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE))
+        await client.post(
+            "/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE)
+        )
     ).json()
     pm = (
         await client.post(
@@ -271,7 +280,9 @@ async def test_a_role_sessions_sub_agent_uses_project_memory_not_personal(client
 
 async def test_a_runner_call_without_its_session_never_reaches_personal_memory(client, db_uri):
     project = (
-        await client.post("/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE))
+        await client.post(
+            "/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE)
+        )
     ).json()
     token_only = {
         key: value
@@ -285,7 +296,9 @@ async def test_a_runner_call_without_its_session_never_reaches_personal_memory(c
 
 async def test_only_the_roles_own_session_updates_its_working_state(client, db_uri):
     project = (
-        await client.post("/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE))
+        await client.post(
+            "/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE)
+        )
     ).json()
     pm = (
         await client.post(
@@ -317,7 +330,9 @@ async def test_only_the_roles_own_session_updates_its_working_state(client, db_u
 
 async def test_a_roles_branch_keeps_its_own_working_state(client, db_uri):
     project = (
-        await client.post("/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE))
+        await client.post(
+            "/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE)
+        )
     ).json()
     pm = (
         await client.post(
@@ -368,7 +383,9 @@ async def test_branching_a_role_starts_a_side_chat_with_a_copy_of_its_working_st
     client, db_uri
 ):
     project = (
-        await client.post("/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE))
+        await client.post(
+            "/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE)
+        )
     ).json()
     identities = f"/v1/projects/{project['id']}/identities"
     pm = (
@@ -427,3 +444,126 @@ async def test_branching_a_role_starts_a_side_chat_with_a_copy_of_its_working_st
         f"{identities}/{pm['id']}/branches", json={}, headers=_as_user(CAROL)
     )
     assert stranger.status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("features", "personal"),
+    [("memory", True), ("", False), ("-memory", False)],
+    ids=["flag-on", "no-flag", "kill-switch"],
+)
+async def test_each_project_can_turn_its_own_agent_memory_off(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    project_agents: SqlAlchemyAgentStore,
+    features: str,
+    personal: bool,
+):
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    app = create_app(
+        agent_store=project_agents,
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        project_store=SqlAlchemyProjectStore(db_uri),
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        permission_store=SqlAlchemyPermissionStore(db_uri),
+        memory_store=SqlAlchemyMemoryStore(db_uri),
+        feature_flags=resolve_feature_flags({FEATURES_ENV_VAR: features} if features else {}),
+    )
+    killed = features == "-memory"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        projects = []
+        for name in ("Mem", "Other"):
+            created = await client.post(
+                "/v1/projects", json={"name": name}, headers=_as_user(ALICE)
+            )
+            projects.append(created.json())
+        project, other = projects
+        identities = f"/v1/projects/{project['id']}/identities"
+        pm = (
+            await client.post(
+                identities, json={"name": "PM", "instructions": "Plan."}, headers=_as_user(ALICE)
+            )
+        ).json()
+        pm_agent = _session_headers(db_uri, pm["active_session_id"], ALICE)
+        base = f"/v1/projects/{project['id']}/memory"
+
+        def write(headers):
+            return client.put(
+                "/v1/memory/entry",
+                json={"path": "/working-state", "content": "Focus: launch"},
+                headers=headers,
+            )
+
+        async def switch(on: bool, headers=None):
+            config = {**project.get("config", {}), "memory": {"enabled": on}}
+            return await client.patch(
+                f"/v1/projects/{project['id']}",
+                json={"config": config},
+                headers=headers or _as_user(ALICE),
+            )
+
+        async def tool_headers() -> tuple[str, str]:
+            bundle = await client.get(
+                f"/v1/sessions/{pm['active_session_id']}/agent/contents", headers=_as_user(ALICE)
+            )
+            assert bundle.status_code == 200, bundle.text
+            return bundle.headers[MEMORY_HEADER], bundle.headers[PROJECT_MEMORY_HEADER]
+
+        info = (await client.get("/v1/info")).json()
+        assert (info["memory"], info["project_memory"]) == (personal, not killed)
+        # Personal memory keeps the deployment flag.
+        mine = await client.get("/v1/memory/entries", headers=_as_user(ALICE))
+        assert mine.status_code == (200 if personal else 404)
+        if killed:
+            # The deployment's -memory turns memory off for every project, whatever its
+            # switch: the memory routes are gone, and branching and the tools with them.
+            assert (await write(pm_agent)).status_code == 404
+            assert (await client.get(f"{base}/entries", headers=_as_user(ALICE))).status_code == 404
+            branched = await client.post(
+                f"{identities}/{pm['id']}/branches", json={}, headers=_as_user(ALICE)
+            )
+            assert branched.status_code == 403
+            assert await tool_headers() == ("0", "0")
+            assert (await switch(True)).status_code == 200
+            assert (await write(pm_agent)).status_code == 404
+            return
+
+        # On by default, for a project that never touched the switch.
+        assert (await write(pm_agent)).status_code == 200
+        assert await tool_headers() == ("1", "1")
+        branched = await client.post(
+            f"{identities}/{pm['id']}/branches", json={}, headers=_as_user(ALICE)
+        )
+        assert branched.status_code == 200 and branched.json()["working_state_copied"] is True
+        listed = (await client.get(identities, headers=_as_user(ALICE))).json()["data"]
+        assert len(next(r for r in listed if r["id"] == pm["id"])["branches"]) == 1
+
+        # Agents can't turn it off; a person can, with no restart.
+        assert (await switch(False, pm_agent)).status_code == 403
+        assert (await switch(False)).status_code == 200
+        off = await write(pm_agent)
+        assert off.status_code == 403 and "Project settings" in off.text
+        assert (await client.get(f"{base}/entries", headers=_as_user(ALICE))).status_code == 403
+        branched = await client.post(
+            f"{identities}/{pm['id']}/branches", json={}, headers=_as_user(ALICE)
+        )
+        assert branched.status_code == 403
+        # The role's runner is told to leave out the memory, branch and merge tools.
+        assert await tool_headers() == ("0", "0")
+        listed = (await client.get(identities, headers=_as_user(ALICE))).json()["data"]
+        assert next(r for r in listed if r["id"] == pm["id"])["branches"] == []
+        # The other project keeps its memory.
+        other_entries = f"/v1/projects/{other['id']}/memory/entries"
+        assert (await client.get(other_entries, headers=_as_user(ALICE))).status_code == 200
+
+        # Back on: the memories and the branch were kept.
+        assert (await switch(True)).status_code == 200
+        kept = (await client.get(f"{base}/entries", headers=_as_user(ALICE))).json()["entries"]
+        assert f"/identities/{pm['id']}/working-state" in [entry["path"] for entry in kept]
+        listed = (await client.get(identities, headers=_as_user(ALICE))).json()["data"]
+        assert len(next(r for r in listed if r["id"] == pm["id"])["branches"]) == 1

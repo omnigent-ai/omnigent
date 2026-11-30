@@ -21,7 +21,11 @@ from omnigent.entities import Conversation
 from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCode, OmnigentError
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
 from omnigent.mcp_selection import MCP_SELECTION_HEADER, MCP_SELECTION_PREFIX, selected_mcp_spec
-from omnigent.memory_availability import MEMORY_HEADER, MEMORY_SEARCH_HEADER
+from omnigent.memory_availability import (
+    MEMORY_HEADER,
+    MEMORY_SEARCH_HEADER,
+    PROJECT_MEMORY_HEADER,
+)
 from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
 from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER, POLICY_MODULES_HEADER
 from omnigent.runner.routing import RunnerRouter
@@ -231,6 +235,7 @@ def register_agent_routes(
         """
         managed_token = request.headers.get(MANAGED_HOST_TOKEN_HEADER)
         redacted = False
+        user_id: str | None = None
         if managed_token:
             # A sandbox host can read only bundles for sessions bound to it.
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
@@ -332,14 +337,31 @@ def register_agent_routes(
                 )
                 inbox_on = False
             selection_headers[USER_INBOX_HEADER] = "1" if inbox_on else "0"
-        memory_available = getattr(request.app.state, "memory_available", None)
-        selection_headers[MEMORY_HEADER] = (
-            "1" if memory_available is not None and memory_available() else "0"
-        )
-        memory_search_available = getattr(request.app.state, "memory_search_available", None)
+        # A project session follows its project's memory switch; others the server flag.
+        session_memory_state = getattr(request.app.state, "session_memory_state", None)
+        if session_memory_state is not None:
+            # A sandbox host fetches by token; its session's owner reads the project.
+            reader = user_id
+            if managed_token and permission_store is not None:
+                reader = await asyncio.to_thread(
+                    conversation_store.get_session_owner,
+                    conv.root_conversation_id,
+                    owner_only=True,
+                )
+            memory_on, project_memory_on = await asyncio.to_thread(
+                session_memory_state, conv, reader
+            )
+        else:
+            memory_available = getattr(request.app.state, "memory_available", None)
+            memory_on = memory_available is not None and memory_available()
+            project_memory_on = None
+        memory_store = getattr(request.app.state, "memory_store", None)
+        selection_headers[MEMORY_HEADER] = "1" if memory_on else "0"
         selection_headers[MEMORY_SEARCH_HEADER] = (
-            "1" if memory_search_available is not None and memory_search_available() else "0"
+            "1" if memory_on and getattr(memory_store, "supports_search", False) else "0"
         )
+        if project_memory_on is not None:
+            selection_headers[PROJECT_MEMORY_HEADER] = "1" if project_memory_on else "0"
         return Response(
             content=bundle_bytes,
             media_type="application/gzip",

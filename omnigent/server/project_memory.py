@@ -14,12 +14,84 @@ all of it. The project and role always come from the URL and the calling session
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.stores.memory_store import ACTOR_TYPE_PROJECT, MemoryActor, path_in_prefix
 
 SHARED_AREA = "/project"
 IDENTITIES_AREA = "/identities"
+
+
+# The Project settings switch: on by default, ``config["memory"] = {"enabled": false}``
+# turns a project's agent memory off.
+MEMORY_CONFIG_KEY = "memory"
+MEMORY_OFF_MESSAGE = "Agent memory is off for this project; turn it on in Project settings"
+
+
+def memory_switch_on(config: dict[str, Any] | None) -> bool:
+    """Whether a project's settings leave its agent memory on: only an explicit
+    ``{"enabled": false}`` turns it off."""
+    raw = (config or {}).get(MEMORY_CONFIG_KEY)
+    return not (isinstance(raw, dict) and raw.get("enabled") is False)
+
+
+def project_memory_available(app: Any) -> bool:
+    """Whether this deployment can serve project memory: a store, and no ``-memory``."""
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+
+    flags = getattr(app.state, "feature_flags", FeatureFlags())
+    store = getattr(app.state, "memory_store", None)
+    return store is not None and not flags.explicitly_disabled(Feature.MEMORY)
+
+
+def project_memory_enabled(app: Any, project: Any) -> bool:
+    """Whether *project*'s agent memory is on: its settings switch, unless the deployment
+    turned memory off. Personal memory keeps the deployment's ``memory`` flag instead."""
+    return project_memory_available(app) and memory_switch_on(getattr(project, "config", None))
+
+
+# Sub-agents carry no project; their nearest filed ancestor's applies, as in /v1/memory.
+_MAX_LINEAGE_DEPTH = 32
+
+
+def session_project_id(conversations: Any, conversation: Any) -> str | None:
+    """The project *conversation* or its nearest ancestor is filed in, or ``None``."""
+    current, depth = conversation, 0
+    while current is not None and depth <= _MAX_LINEAGE_DEPTH:
+        if getattr(current, "project_id", None):
+            return current.project_id
+        parent = getattr(current, "parent_conversation_id", None)
+        if not parent:
+            return None
+        current, depth = conversations.get_conversation(parent), depth + 1
+    return None
+
+
+def session_memory_state(
+    app: Any, conversations: Any, projects: Any, conversation: Any, *, user_id: str | None
+) -> tuple[bool, bool | None]:
+    """Whether *conversation* gets the memory tools, and its project's memory switch.
+
+    A project session follows its project's switch; any other session the deployment's
+    ``memory`` flag. The second value is ``None`` outside a project.
+    """
+    project_id = session_project_id(conversations, conversation)
+    if project_id is None:
+        available = getattr(app.state, "memory_available", None)
+        return bool(available is not None and available()), None
+    project = projects.get(project_id, user_id=user_id) if projects is not None else None
+    enabled = project is not None and project_memory_enabled(app, project)
+    return enabled, enabled
+
+
+def require_project_memory(app: Any, project: Any) -> None:
+    """Refuse a project memory call while the project's memory is off.
+
+    :raises OmnigentError: ``FORBIDDEN`` saying how to turn it on.
+    """
+    if not project_memory_enabled(app, project):
+        raise OmnigentError(MEMORY_OFF_MESSAGE, code=ErrorCode.FORBIDDEN)
 
 
 def project_memory_actor(project_id: str) -> MemoryActor:

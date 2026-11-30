@@ -624,8 +624,11 @@ class ToolManager:
         self._tools[SysSessionLinkPrTool.name()] = SysSessionLinkPrTool()
         self._tools[SysSessionUpdateTool.name()] = SysSessionUpdateTool()
         self._tools[SysProjectUpdateTool.name()] = SysProjectUpdateTool()
+        from omnigent.memory_availability import PROJECT_MEMORY_TOOL_NAMES
+
         for tool in TICKET_TOOL_CLASSES:
-            self._tools[tool.name()] = tool()
+            if self._spec.project_memory_tools or tool.name() not in PROJECT_MEMORY_TOOL_NAMES:
+                self._tools[tool.name()] = tool()
 
     def _register_task_lifecycle_tools(self) -> None:
         """

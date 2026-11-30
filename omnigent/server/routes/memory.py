@@ -31,6 +31,8 @@ from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import Feature
 from omnigent.server.project_memory import (
     ProjectMemoryCaller,
+    project_memory_available,
+    require_project_memory,
     require_project_memory_write,
     session_path,
 )
@@ -176,7 +178,16 @@ class _MemoryRoute(APIRoute):
         handler = super().get_route_handler()
 
         async def memory_handler(request: Request) -> Response:
-            if not request.app.state.feature_flags.enabled(Feature.MEMORY):
+            # Personal memory needs the deployment flag. A project's needs its own switch,
+            # which the handler checks once it knows the project; only a project route or
+            # a session's tool call can reach one.
+            maybe_project = request.url.path.startswith("/v1/projects/") or (
+                ORCHESTRATION_SOURCE_HEADER in request.headers
+            )
+            if not (
+                request.app.state.feature_flags.enabled(Feature.MEMORY)
+                or (maybe_project and project_memory_available(request.app))
+            ):
                 raise OmnigentError("Memory is disabled", code=ErrorCode.NOT_FOUND)
             return await handler(request)
 
@@ -247,15 +258,28 @@ def create_memory_router(
             branch_session_id=branch,
         )
 
-    def session_caller(source: Any, user_id: str | None) -> ProjectMemoryCaller | None:
-        """A project session's caller for its project's memory, or ``None`` outside one."""
+    def session_caller(
+        request: Request, source: Any, user_id: str | None
+    ) -> ProjectMemoryCaller | None:
+        """A project session's caller for its project's memory, or ``None`` outside one.
+
+        :raises OmnigentError: ``FORBIDDEN`` while the project's memory is off; the
+            session never falls back to personal memory.
+        """
         root = project_root(source)
         if root is None or project_store is None:
             return None
         project = project_store.get(root.project_id, user_id=user_id)
         if project is None:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        require_project_memory(request.app, project)
         return caller_for(project, source, root)
+
+    def personal(request: Request, user_id: str | None) -> MemoryActor:
+        """The caller's own memory, which only the deployment's ``memory`` flag turns on."""
+        if not request.app.state.feature_flags.enabled(Feature.MEMORY):
+            raise OmnigentError("Memory is disabled", code=ErrorCode.NOT_FOUND)
+        return actor_for_user(user_id)
 
     def resolve_scope(request: Request) -> MemoryActor | ProjectMemoryCaller:
         """Whose memory a ``/v1/memory`` call reaches.
@@ -274,13 +298,13 @@ def create_memory_router(
                     "An agent's memory call must come from its session's memory tools",
                     code=ErrorCode.FORBIDDEN,
                 )
-            return actor_for_user(user_id)
+            return personal(request, user_id)
         if user_id is None:
             try:
                 source = conversation_store.get_conversation(uuid_to_bytes(source_id).hex())
             except InvalidUuidError:
                 source = None
-            return session_caller(source, user_id) or actor_for_user(user_id)
+            return session_caller(request, source, user_id) or personal(request, user_id)
         # A tool call: the session must be the owner's on the caller's bound runner.
         # Without sharing state that cannot be checked, so the call is refused.
         if permission_store is None:
@@ -291,12 +315,12 @@ def create_memory_router(
         source = require_bound_source(
             request, user_id, conversation_store, permission_store, private=False
         )
-        caller = session_caller(source, user_id)
+        caller = session_caller(request, source, user_id)
         if caller is not None:
             return caller
         # The user's own memory: a session shared with editors would run their turns on it.
         require_private_bound_source(request, user_id, conversation_store, permission_store)
-        return actor_for_user(user_id)
+        return personal(request, user_id)
 
     def resolve_project_caller(request: Request, project_id: str) -> ProjectMemoryCaller:
         """The project memory caller: a person on the project, or one of its sessions."""
@@ -310,6 +334,7 @@ def create_memory_router(
         project = project_store.get(project_id, user_id=user_id)
         if project is None:
             raise missing
+        require_project_memory(request.app, project)
         source_id = (request.headers.get(ORCHESTRATION_SOURCE_HEADER) or "").strip()
         if not source_id:
             # A runner's own call (say, an agent's shell curl) must name its session;

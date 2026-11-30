@@ -393,6 +393,11 @@ export interface ServerInfo {
   /** Agents can post items to this caller's Inbox (``/v1/inbox/items``). */
   inbox_items_available?: boolean;
   /**
+   * Projects have agent memory unless one switches it off in Project settings; false
+   * when the deployment turned memory off (``-memory``) or is older.
+   */
+  project_memory?: boolean;
+  /**
    * Automations shared with the viewer can be listed (``/v1/scheduled-tasks/shared``);
    * absent on older servers (off), including some that advertise sharing.
    */
@@ -797,6 +802,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           session_attention: data.session_attention === true,
           scheduled_task_sharing: data.scheduled_task_sharing === true,
           inbox_items_available: data.inbox_items_available === true,
+          project_memory: data.project_memory === true,
           scheduled_task_shared_with_me: data.scheduled_task_shared_with_me === true,
           scheduled_task_run_pull_requests: data.scheduled_task_run_pull_requests === true,
           proactive_agent_available: data.proactive_agent_available === true,

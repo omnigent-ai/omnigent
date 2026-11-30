@@ -164,7 +164,11 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     ),
     FeatureDefinition(
         feature=Feature.MEMORY,
-        description="Long-term memory: the memory_* tools and the /v1/memory routes",
+        description=(
+            "Long-term personal memory: the memory_* tools and /v1/memory outside projects. "
+            "Projects turn their own memory on in Project settings; -memory turns it off "
+            "for every project"
+        ),
         owner="server",
         review_by_release="0.24.0",
         frontend_visible=False,
@@ -327,10 +331,16 @@ class FeatureFlags:
     """Immutable feature values for one server or runner process."""
 
     enabled_features: frozenset[Feature] = frozenset()
+    # Turned off by name (``-memory``), as opposed to off by default.
+    disabled_features: frozenset[Feature] = frozenset()
 
     def enabled(self, feature: Feature) -> bool:
         """Return whether *feature* is enabled in this snapshot."""
         return feature in self.enabled_features
+
+    def explicitly_disabled(self, feature: Feature) -> bool:
+        """Return whether the deployment turned *feature* off by name, e.g. ``-memory``."""
+        return feature in self.disabled_features
 
     def frontend_dict(self) -> dict[str, bool]:
         """Return every frontend-visible feature and its resolved value."""
@@ -436,4 +446,4 @@ def resolve_feature_flags(environ: Mapping[str, str] | None = None) -> FeatureFl
             f"unknown feature(s) in {FEATURES_ENV_VAR}: {invalid}; known features: {known}"
         )
 
-    return FeatureFlags(frozenset(enabled - disabled))
+    return FeatureFlags(frozenset(enabled - disabled), frozenset(disabled))

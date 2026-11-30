@@ -11067,6 +11067,11 @@
             "title": "Project Mandate",
             "type": "boolean"
           },
+          "project_memory": {
+            "default": false,
+            "title": "Project Memory",
+            "type": "boolean"
+          },
           "project_ticket_agent_involvement": {
             "default": false,
             "title": "Project Ticket Agent Involvement",

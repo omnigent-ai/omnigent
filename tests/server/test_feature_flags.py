@@ -318,3 +318,15 @@ def test_memory_is_opt_in_and_backend_only() -> None:
     assert not resolve_feature_flags({}).enabled(Feature.MEMORY)
     assert resolve_feature_flags({FEATURES_ENV_VAR: "memory"}).enabled(Feature.MEMORY)
     assert "memory" not in resolve_feature_flags({FEATURES_ENV_VAR: "memory"}).frontend_dict()
+
+
+def test_a_feature_turned_off_by_name_is_told_apart_from_off_by_default() -> None:
+    from omnigent.server.feature_flags import Feature
+
+    default = resolve_feature_flags({})
+    killed = resolve_feature_flags({FEATURES_ENV_VAR: "-memory"})
+
+    assert not default.enabled(Feature.MEMORY) and not killed.enabled(Feature.MEMORY)
+    # Projects may still turn their own memory on unless the deployment said -memory.
+    assert not default.explicitly_disabled(Feature.MEMORY)
+    assert killed.explicitly_disabled(Feature.MEMORY)

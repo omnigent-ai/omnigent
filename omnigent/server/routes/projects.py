@@ -201,6 +201,26 @@ def _refuse_owner_config_write(
         )
 
 
+# Settings that decide whether the project's agents keep memory; only people change them.
+MEMORY_SETTING_KEYS = ("memory", "memory_review")
+
+
+def _refuse_agent_memory_setting_write(
+    request: Request, requested: dict[str, Any] | None, current: dict[str, Any] | None
+) -> None:
+    """Agents can't turn a project's memory or its memory review on or off."""
+    if requested is None or not is_agent_call(request):
+        return
+    changed = [
+        key for key in MEMORY_SETTING_KEYS if requested.get(key) != (current or {}).get(key)
+    ]
+    if changed:
+        raise OmnigentError(
+            "Only a person on the project can change " + ", ".join(f"`{k}`" for k in changed),
+            code=ErrorCode.FORBIDDEN,
+        )
+
+
 # Session settings that decide what runs in the owner's own Lead and persona sessions.
 OWNER_SESSION_CONFIG_KEYS = ("agent_id", "harness", "permission_mode", "terminal_launch_args")
 
@@ -494,6 +514,7 @@ def create_projects_router(
             request, None, body.description, user_id=user_id, conversation_store=None
         )
         _refuse_owner_config_write(request, body.config, None, is_owner=True)
+        _refuse_agent_memory_setting_write(request, body.config, None)
         validate_board_readers(body.config, None)
         key = creation_key(request) if "Idempotency-Key" in request.headers else None
         project_id = creation_id("project", user_id, key) if key else uuid.uuid4().hex
@@ -668,6 +689,9 @@ def create_projects_router(
             )
             _refuse_member_session_config_write(
                 body.config, stored.config if stored else None, is_owner=is_owner
+            )
+            _refuse_agent_memory_setting_write(
+                request, body.config, stored.config if stored else None
             )
             validate_board_readers(body.config, project_id)
         session_id = None
@@ -869,10 +893,14 @@ def create_projects_router(
     async def _with_branches(request: Request, project: Any, data: list[dict[str, Any]]) -> None:
         """Add each role's live branches, which the Team lists under it."""
         from omnigent.server.project_branches import team_branches
+        from omnigent.server.project_memory import project_memory_enabled
 
+        if not project_memory_enabled(request.app, project):
+            # Branches are built on project memory: they stay, but aren't offered.
+            for entry in data:
+                entry["branches"] = []
+            return
         memory = getattr(request.app.state, "memory_store", None)
-        available = getattr(request.app.state, "memory_available", lambda: False)
-        memory = memory if memory is not None and available() else None
         for entry in data:
             main_id = (
                 project.main_session_id
@@ -1637,6 +1665,9 @@ def create_projects_router(
         await _require_private_source(request, user_id)
         await _refuse_role_side_chat(request, user_id, "Branching roles")
         project = await _owned_project(project_id, user_id)
+        from omnigent.server.project_memory import require_project_memory
+
+        require_project_memory(request.app, project)
         branch = getattr(request.app.state, "project_session_branch", None)
         if branch is None:
             raise OmnigentError("Sessions are unavailable", code=ErrorCode.RUNNER_UNAVAILABLE)
@@ -1673,8 +1704,7 @@ def create_projects_router(
         # The branch's private copy of the role's working state; the main one stays put.
         copied = False
         memory = getattr(request.app.state, "memory_store", None)
-        available = getattr(request.app.state, "memory_available", lambda: False)
-        if memory is not None and available():
+        if memory is not None:
             actor = project_memory_actor(project.id)
             state = await asyncio.to_thread(memory.get, actor, working_state_path(role_id))
             if state is not None:

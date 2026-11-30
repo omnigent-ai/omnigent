@@ -526,3 +526,22 @@ async def test_a_branch_starts_from_the_roles_working_state_and_keeps_its_own_co
     # A branch proposes changes; only the main session is told to resolve them.
     assert "sys_project_working_state_propose" in text
     assert "sys_project_working_state_resolve" not in text
+
+
+@pytest.mark.parametrize(
+    ("info", "expected"),
+    [
+        ({"memory": True, "project_memory": False}, True),
+        ({"memory": False, "project_memory": True}, True),
+        ({"memory": False}, False),
+        ({}, False),
+    ],
+)
+async def test_the_runner_uses_memory_when_projects_can_turn_it_on(info, expected) -> None:
+    import httpx
+
+    from omnigent.runner.tool_dispatch import _server_has_memory
+
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=info))
+    async with httpx.AsyncClient(transport=transport, base_url="http://server.test") as client:
+        assert await _server_has_memory(client) is expected

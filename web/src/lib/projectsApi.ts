@@ -69,6 +69,10 @@ export interface ProjectConfig {
    * model's ladder. Unset = the harness's own configured effort.
    */
   effort?: string;
+  /** Agent memory for the project's roles; on unless `enabled` is false. People only. */
+  memory?: { enabled?: boolean };
+  /** A daily memory review for each role, on top of agent memory. People only. */
+  memory_review?: { enabled?: boolean; hours?: number; idle_minutes?: number };
 }
 
 /** A first-class project. Mirrors the `ProjectObject` response shape. */

@@ -1613,6 +1613,9 @@ class AgentSpec:  # type: ignore[explicit-any]  # params: dict[str, Any] field (
     :param memory_search_available: Whether the server's memory backend can
         search, so ``memory_search`` is offered with the other memory tools.
         Set by the runner from the bundle download, never from YAML.
+    :param project_memory_tools: Whether the session's project has agent memory on,
+        so its branch and working-state merge tools are offered. Set by the runner
+        from the bundle download, never from YAML.
     :param agent_session_sharing: Authority for the agent to share the
         session it is running in, via ``sys_session_share``. YAML key is
         ``agent_session_sharing:`` (top-level, like ``spawn:``). This
@@ -1678,6 +1681,8 @@ class AgentSpec:  # type: ignore[explicit-any]  # params: dict[str, Any] field (
     # Not read from YAML: the runner clears it when the server's memory backend
     # has no search, which drops ``memory_search`` from the memory tools.
     memory_search_available: bool = True
+    # Not read from YAML either: cleared when the session's project has memory off.
+    project_memory_tools: bool = True
     agent_session_sharing: SharePolicy = SharePolicy.NONE
     source_rel_dir: str | None = field(default=None, compare=False)
 

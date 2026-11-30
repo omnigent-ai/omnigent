@@ -634,7 +634,7 @@ async def test_a_role_reviews_its_memory_once_after_finished_work(world) -> None
         "reliability": {"enabled": False},
         "memory_review": {"enabled": True, "hours": 24, "idle_minutes": 15},
     }
-    world.loop.app.state.memory_available = lambda: True
+    world.loop.app.state.memory_store = object()
     world.projects.list_identities = lambda *a, **k: [
         SimpleNamespace(id="pm", name="PM", active_session_id="pm-session")
     ]
@@ -912,3 +912,28 @@ async def test_the_lead_hears_once_when_an_automation_stops_running_when_expecte
     assert len(notices()) == 2
     assert notices()[1].count("Automations that haven't run when expected:") == 1
     assert "just failed to run" not in notices()[1]
+
+
+async def test_with_project_memory_off_branches_are_left_alone(world) -> None:
+    from omnigent.server import project_branches as branches
+
+    project = world.projects.get()
+    project.config = {
+        "reliability": {"enabled": False},
+        "memory": {"enabled": False},
+        "branch_idle_hours": 1,
+    }
+    world.loop.app.state.memory_store = object()
+    idle = FakeConv(
+        "b1",
+        updated_at=0,
+        side_chat_parent_id="lead",
+        labels={branches.BRANCH_NUMBER_LABEL: "1"},
+    )
+    world.conversations.convs["b1"] = idle
+
+    await world.loop.check_project("p1", None, now=10 * 60 * MINUTE)
+
+    # Not asked, merged or archived: it comes back when the project turns memory back on.
+    assert world.inputs.sent == [] and not idle.archived
+    assert branches.BRANCH_RETIRED_LABEL not in idle.labels
