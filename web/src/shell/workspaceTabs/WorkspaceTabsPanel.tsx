@@ -50,6 +50,7 @@ import {
   type RefObject,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -64,6 +65,7 @@ import { SideChatPane } from "@/components/chat/SideChatPane";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { useInertRef } from "@/hooks/useInertRef";
+import { SuppressBrowserView } from "@/hooks/useSuppressBrowserView";
 import { useSandboxResume } from "@/hooks/useSandboxResume";
 import { useNewBrowserHotkey } from "@/hooks/useNewBrowserHotkey";
 import type { SessionLiveness } from "@/hooks/useSessionLiveness";
@@ -414,9 +416,19 @@ function WorkspaceTabsPanelImpl({
   );
   const stripValue = selectedGroup ? representativeOf(selectedGroup) : (selectedTabId ?? "");
   // The rail goes inert a frame late (WorkspaceTabsHost); focus stays out meanwhile.
-  const railInertRef = useInertRef<HTMLElement>(inert ?? false, undefined, {
+  const railRef = useRef<HTMLElement | null>(null);
+  const railInertRef = useInertRef<HTMLElement>(inert ?? false, railRef, {
     pending: inertPending ?? !open,
   });
+  const maskPlaceholderRef = useRef<HTMLDivElement>(null);
+  // Keyboard focus can sit in the outgoing session's contents when the mask
+  // begins; skipped contents can't hold it, so park it on the placeholder.
+  useLayoutEffect(() => {
+    if (!masked) return;
+    if (railRef.current?.contains(document.activeElement) === true) {
+      maskPlaceholderRef.current?.focus();
+    }
+  }, [masked]);
 
   const terminalsKnown = terminalKeys !== null;
   const terminalSignature = terminalKeys?.join("\n") ?? "";
@@ -1621,8 +1633,16 @@ function WorkspaceTabsPanelImpl({
         </WorkspaceSidebarFrame>
       </div>
       {masked && (
-        <div className="absolute inset-0 flex items-center justify-center text-muted-foreground">
+        <div
+          ref={maskPlaceholderRef}
+          role="status"
+          aria-busy="true"
+          tabIndex={-1}
+          className="absolute inset-0 flex items-center justify-center text-muted-foreground focus:outline-none"
+        >
           <span className="text-ui">Loading workspace…</span>
+          {/* The native browser view paints above the DOM, so it must hide too. */}
+          <SuppressBrowserView />
         </div>
       )}
     </aside>

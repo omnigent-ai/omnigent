@@ -26,6 +26,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
@@ -1579,6 +1580,15 @@ function WorkspacePanelImpl({
     chatTabLabels[tabId] = subagentTabLabels[tabId] ?? `Side chat ${++sideChatNumber}`;
   }
   const railInertRef = useInertRef<HTMLElement>(inert ?? false, railRef);
+  const maskPlaceholderRef = useRef<HTMLDivElement>(null);
+  // Keyboard focus can sit in the outgoing session's contents when the mask
+  // begins; skipped contents can't hold it, so park it on the placeholder.
+  useLayoutEffect(() => {
+    if (!masked) return;
+    if (railRef.current?.contains(document.activeElement) === true) {
+      maskPlaceholderRef.current?.focus();
+    }
+  }, [masked]);
   const selectedSideChat = sideChats.selected;
   const selectedSubagentId =
     selectedSideChat === null ? null : subagentSessionIdFromTab(selectedSideChat);
@@ -2646,8 +2656,16 @@ function WorkspacePanelImpl({
         </div>
       </div>
       {masked && (
-        <div className="absolute inset-0 flex items-center justify-center text-muted-foreground">
+        <div
+          ref={maskPlaceholderRef}
+          role="status"
+          aria-busy="true"
+          tabIndex={-1}
+          className="absolute inset-0 flex items-center justify-center text-muted-foreground focus:outline-none"
+        >
           <span className="text-ui">Loading workspace…</span>
+          {/* The native browser view paints above the DOM, so it must hide too. */}
+          <SuppressBrowserView />
         </div>
       )}
     </aside>

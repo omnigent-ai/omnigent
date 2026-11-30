@@ -1781,7 +1781,7 @@ describe("warm switch panel mask", () => {
     expect(screen.queryByText("Loading workspace…")).toBeNull();
   });
 
-  it("skips the mask when both sessions restore the same file in the same workspace", async () => {
+  it("masks the panel contents even when both sessions restore the same file", async () => {
     vi.stubGlobal("innerWidth", 1800);
     writeSessionWorkspaceState("conv_a", {
       open: true,
@@ -1795,19 +1795,80 @@ describe("warm switch panel mask", () => {
       selectedFilePath: "shared.txt",
       openFiles: ["shared.txt"],
     });
-    renderHeaderPage(false, [], true, "?file=shared.txt", (client) => {
-      for (const id of ["conv_a", "conv_b"]) {
-        const session = client.getQueryData<Record<string, unknown>>(["session", id]);
-        client.setQueryData(["session", id], { ...session, workspace: "/tmp/example-repo" });
-      }
-    });
+    renderHeaderPage(false, [], true, "?file=shared.txt");
     await screen.findByText("alpha transcript");
     await waitFor(() => expect(panelMaskSnapshot().railState).toBe("open"));
 
     fireEvent.click(screen.getByRole("link", { name: "open beta" }));
 
-    expect(panelMaskSnapshot()).toMatchObject({ railState: "open", masked: false, inert: false });
-    expect(screen.queryByText("Loading workspace…")).toBeNull();
+    // A matching file alone doesn't clear the mask: the tabs, shells and
+    // workspace behind it can still belong to the outgoing session.
+    expect(panelMaskSnapshot()).toMatchObject({ railState: "open", masked: true });
+    expect(screen.getByText("Loading workspace…")).toBeInTheDocument();
+  });
+
+  it("suppresses the native browser view while masked and restores it after", async () => {
+    vi.stubGlobal("innerWidth", 1800);
+    writeSessionWorkspaceState("conv_a", {
+      open: true,
+      widthPx: 320,
+      selectedFilePath: "alpha.txt",
+      openFiles: ["alpha.txt"],
+    });
+    writeSessionWorkspaceState("conv_b", {
+      open: true,
+      widthPx: 420,
+      selectedFilePath: "beta.txt",
+      openFiles: ["beta.txt"],
+    });
+    const browserSetSuppressed = vi.fn().mockResolvedValue({ ok: true });
+    (window as unknown as { omnigentDesktop?: unknown }).omnigentDesktop = {
+      browserSetSuppressed,
+    };
+    renderHeaderPage(false, [], true, "?file=alpha.txt");
+    await screen.findByText("alpha transcript");
+    await waitFor(() => expect(panelMaskSnapshot().railState).toBe("open"));
+    // The shell's mount resync already pushed the resting state; watch the mask
+    // window in isolation.
+    browserSetSuppressed.mockClear();
+
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    // The retained view hides in place during the pending window...
+    expect(browserSetSuppressed.mock.calls).toEqual([[true]]);
+
+    fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+    // ...and reappears once the commit lifts the mask.
+    expect(browserSetSuppressed.mock.calls).toEqual([[true], [false]]);
+    delete (window as unknown as { omnigentDesktop?: unknown }).omnigentDesktop;
+  });
+
+  it("keeps focus out of the masked contents while pending", async () => {
+    vi.stubGlobal("innerWidth", 1800);
+    writeSessionWorkspaceState("conv_a", {
+      open: true,
+      widthPx: 320,
+      selectedFilePath: "alpha.txt",
+      openFiles: ["alpha.txt"],
+    });
+    writeSessionWorkspaceState("conv_b", {
+      open: true,
+      widthPx: 420,
+      selectedFilePath: "beta.txt",
+      openFiles: ["beta.txt"],
+    });
+    renderHeaderPage(false, [], true, "?file=alpha.txt");
+    await screen.findByText("alpha transcript");
+    await waitFor(() => expect(panelMaskSnapshot().railState).toBe("open"));
+    const rail = document.querySelector<HTMLElement>('aside[aria-label="Workspace"]');
+    const strip = rail?.querySelector<HTMLElement>(".workspace-tab-strip");
+    strip?.focus();
+    expect(document.activeElement).toBe(strip);
+
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+
+    // The panel parks rail focus on its placeholder; the composer's own
+    // switch effect may also claim it — either way nothing masked keeps it.
+    expect(rail?.contains(document.activeElement)).toBe(false);
   });
 
   it("leaves a collapsed incoming rail unmasked", async () => {
