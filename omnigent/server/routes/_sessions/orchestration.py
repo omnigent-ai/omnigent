@@ -5955,6 +5955,10 @@ async def _maybe_relaunch_managed_sandbox(
         )
         if keyed_wake is None:
             keyed_wake = _managed_wake_is_keyed(conv, request)
+        # The guard can wait on the provider, so another request may have kicked a
+        # wake meanwhile; join it rather than replace its tracker entry.
+        launch = tracker.get(session_id)
+    if launch is None or launch.settled.is_set():
         # A resumable managed host whose sandbox merely idle-stopped is WOKEN
         # in place (resume: same sandbox + workspace volume) rather than
         # relaunched onto a fresh empty sandbox — same gate the wake itself

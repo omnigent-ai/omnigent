@@ -7,6 +7,7 @@ list, so a test can assert both that a wake was kicked and where it ended.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Callable
 from typing import Any
@@ -326,6 +327,46 @@ async def test_host_keyed_request_wakes_a_paused_host_whose_row_still_reads_live
 
 
 @pytest.mark.parametrize("two_replica_stack", ["managed"], indirect=True)
+async def test_concurrent_requests_waiting_on_the_provider_share_one_wake(
+    two_replica_stack: Any, managed_wake: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two requests that both wait on a slow provider status start one wake and both settle."""
+    from starlette.requests import Request
+
+    arrange, events = managed_wake
+    session_id = await arrange(keyed=True)
+    HostStore(db_uri).upsert_on_connect(HOST_ID, "managed-wake-host", OWNER)
+    conv = two_replica_stack.conv_store.get_conversation(session_id)
+    assert conv is not None
+
+    def slow_stopped(_host: object, _config: object) -> bool:
+        time.sleep(0.3)
+        return False
+
+    monkeypatch.setattr(orchestration, "host_sandbox_is_running", slow_stopped)
+
+    def host_keyed_request() -> Request:
+        header = (OMNIGENT_SLICE_KEY_HEADER.lower().encode(), HOST_ID.encode())
+        return Request({"type": "http", "method": "POST", "path": "/", "headers": [header]})
+
+    settled = await asyncio.gather(
+        *(
+            orchestration._maybe_relaunch_managed_sandbox(
+                session_id=session_id,
+                conv=conv,
+                app_state=two_replica_stack.tunnel_replica.state,
+                conversation_store=two_replica_stack.conv_store,
+                request=host_keyed_request(),
+            )
+            for _ in range(2)
+        )
+    )
+
+    assert settled == [True, True], (settled, events)
+    assert events.count("resume") == 1, events
+
+
+@pytest.mark.parametrize("two_replica_stack", ["managed"], indirect=True)
 async def test_host_keyed_retry_after_a_failed_wake_of_a_stale_local_tunnel_wakes_again(
     two_replica_stack: Any, managed_wake: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -380,7 +421,10 @@ async def test_mismatched_key_is_rerouted_without_asking_the_provider(
     session_id = await arrange(keyed=True)
     HostStore(db_uri).upsert_on_connect(HOST_ID, "managed-wake-host", OWNER)
 
-    def provider_down(_host: object, _config: object) -> bool:
+    asked: list[object] = []
+
+    def provider_down(host: object, _config: object) -> bool:
+        asked.append(host)
         raise RuntimeError("provider status API down")
 
     monkeypatch.setattr(orchestration, "host_sandbox_is_running", provider_down)
@@ -392,6 +436,7 @@ async def test_mismatched_key_is_rerouted_without_asking_the_provider(
     assert _wrong_replica(response), response.text
     assert response.json()["error"]["slice_key"] == HOST_ID
     assert "resume" not in events, events
+    assert asked == []
 
 
 @pytest.mark.parametrize("two_replica_stack", ["managed"], indirect=True)
