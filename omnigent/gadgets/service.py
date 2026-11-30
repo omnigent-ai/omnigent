@@ -910,6 +910,20 @@ class GadgetService:
             self.store, self.viewer.user_id, self.viewer.registration
         )
 
+    @contextlib.contextmanager
+    def _writing_own_files(self) -> Iterator[None]:
+        """Around a write to the viewer's own files (their folder for a gadget, its marker):
+        their account's deletion removes them, so a write that lands after it, even one that
+        then fails part-way, queues that cleanup again. A failure there doesn't hide the
+        write's own."""
+        try:
+            yield
+        finally:
+            try:
+                self._after_owned_write()
+            except Exception:  # noqa: BLE001 - logged; the write's outcome stands
+                _log.warning("could not queue a deleted account's cleanup", exc_info=True)
+
     def list_owned(self, limit: Any = 100, cursor: Any = None) -> dict:
         """One page of the viewer's own gadgets, in the store's order.
 
@@ -1098,8 +1112,13 @@ class GadgetService:
                 self._save_settings(gadget, mode=mode)
                 # A store whose grants don't take this lock (one backed by folder permissions)
                 # can land a grant of the old mode between the check and the save: checked
-                # again once saved, and the switch undone if one did.
-                if self.access.has_grants_outside_mode(gadget.id, mode):
+                # again once saved, and the switch undone if one did or the check failed.
+                try:
+                    mismatched = self.access.has_grants_outside_mode(gadget.id, mode)
+                except BaseException:
+                    self._save_settings(gadget, mode=previous)
+                    raise
+                if mismatched:
                     self._save_settings(gadget, mode=previous)
                     raise Conflict(
                         "Someone was given access while the share mode was changing; try again",
@@ -1856,9 +1875,10 @@ class GadgetService:
             raise CapacityExceeded("The revision, with its defaults, exceeds its size limit")
         # A draft until published, in the uploader's own folder for the gadget: no one else
         # reads it, other editors included.
-        files = self._own(gadget, writing=True)
-        files.mkdirs(DRAFTS_ROOT)
-        files.create_json(f"{DRAFTS_ROOT}/{revision_id}.json", _stored_revision(value))
+        with self._writing_own_files():
+            files = self._own(gadget, writing=True)
+            files.mkdirs(DRAFTS_ROOT)
+            files.create_json(f"{DRAFTS_ROOT}/{revision_id}.json", _stored_revision(value))
         # Naming the scopes back lets a client tell a server that kept them from an older one
         # that dropped the field and would make every collection shared.
         return {
@@ -1947,11 +1967,8 @@ class GadgetService:
         operation_id = "publish-" + _digest(
             {"revision": revision["id"], "expected": expected, "actor": self.viewer.user_id}
         )
-        # Copied before the publication names it, since only the publisher can read their
-        # draft: readers find every published revision in code/. Only when the version check
-        # below can pass: a stale publish copies nothing, and a retry of one that landed was
-        # copied the first time. One that loses a race to another publish between the two
-        # leaves its copy there, unpublished.
+        # Copied first, so readers find the code; only when the version check below can pass.
+        # A later loss of that check leaves an unpublished shared copy.
         current = store.get("publication", "current")
         if expected is None:
             can_land = current is None
@@ -2186,7 +2203,7 @@ class GadgetService:
         return self._register_gadget_session(gadget, session_id)
 
     def _register_gadget_session(self, gadget: Gadget, session_id: str) -> dict:
-        with self._lifecycle(gadget):
+        with self._lifecycle(gadget), self._writing_own_files():
             return self._register_gadget_session_locked(gadget, session_id)
 
     def _register_gadget_session_locked(self, gadget: Gadget, session_id: str) -> dict:
@@ -2223,23 +2240,24 @@ class GadgetService:
     def _save_viewer(
         self, gadget: Gadget, current: Any, open_records: list[dict], operation_id: str
     ) -> None:
-        store = self._own_session(gadget, writing=True)
         value = {
             "session_id": current.value.get("session_id") if current is not None else None,
             "viewer": self.viewer.user_id,
             "open": open_records,
         }
-        if current is None:
-            store.create("session", "current", value, operation_id, self.viewer.user_id)
-        else:
-            store.replace(
-                "session",
-                "current",
-                value,
-                current.version,
-                operation_id,
-                self.viewer.user_id,
-            )
+        with self._writing_own_files():
+            store = self._own_session(gadget, writing=True)
+            if current is None:
+                store.create("session", "current", value, operation_id, self.viewer.user_id)
+            else:
+                store.replace(
+                    "session",
+                    "current",
+                    value,
+                    current.version,
+                    operation_id,
+                    self.viewer.user_id,
+                )
 
     def _progress(self, gadget: Gadget, open_records: list[dict]) -> dict[str, dict]:
         """Each open action's ledger entry and progress, derived from its sessions' state."""
@@ -2526,17 +2544,9 @@ class GadgetService:
             and isinstance(params.get("collection"), str)
             and params["collection"] in revision.get("collection_scopes", {})
         )
-        try:
+        # Viewer records are in the viewer's own files.
+        with self._writing_own_files() if viewer_write else contextlib.nullcontext():
             result = self._rpc(gadget, permissions, revision, publication, method, params)
-        finally:
-            if viewer_write:
-                # Viewer records are the viewer's own files, which their account's deletion
-                # removes: a write that lands after it, even one that then fails part-way,
-                # queues that cleanup again. A failure here must not hide the write's own.
-                try:
-                    self._after_owned_write()
-                except Exception:  # noqa: BLE001 - logged; the write's outcome stands
-                    _log.warning("could not queue a deleted account's cleanup", exc_info=True)
         return self._for_gadget_code(gadget, result)
 
     def _rpc(

@@ -88,6 +88,8 @@ def test_an_editor_publishes_their_own_draft_and_no_one_elses(gadgets: Fixture) 
     with pytest.raises(Conflict):
         bob.publish(app["id"], {"revision_id": his["id"], "if_version": app["version"]})
     assert bob.get(app["id"])["published_revision"] == hers["id"]
+    # Already stale, it copied nothing into the gadget's code/.
+    assert not gadgets.revision_path(app, his["id"]).exists()
 
 
 def test_a_viewer_reaches_no_ones_drafts_or_gadget_session(gadgets: Fixture) -> None:
@@ -238,3 +240,18 @@ def test_the_permission_store_checks_grant_levels_against_a_mode(
     grants.grant_for_gadget(person(2), gadget.id, LEVEL_GADGET_TEMPLATE)
     assert access.has_grants_outside_mode(gadget.id, "gadget")
     assert not access.has_grants_outside_mode(gadget.id, "template")
+
+
+def test_a_mode_change_whose_recheck_fails_is_undone(tmp_path: Path) -> None:
+    class FailingCheck(GrantedAccess):
+        def has_grants_outside_mode(self, gadget_id: str, mode: str) -> bool:
+            raise OSError("grants unreadable")
+
+    gadgets = Fixture(tmp_path / "gadgets")
+    gadgets.access = FailingCheck(gadgets.store)
+    owner = gadgets.service(1)
+    app = owner.create("Synthetic board")
+
+    with pytest.raises(OSError):
+        owner.set_share_mode(app["id"], {"mode": "template"})
+    assert owner.get(app["id"])["share_mode"] == "gadget"

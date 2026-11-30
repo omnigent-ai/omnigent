@@ -345,12 +345,16 @@ owner nor another editor reads someone's drafts, viewer records or gadget sessio
 a folder-permission store's grant on the gadget's own folder covers.
 
 - **Drafts.** Creating a revision writes it to the caller's `drafts/`. A caller reads, builds
-  on (`base_revision_id`) and publishes only their own drafts or a published revision.
+  on (`base_revision_id`) and publishes only their own drafts or a revision in the gadget's
+  `code/revisions/`, published or copied there by a publish attempt (below).
   Publishing copies the caller's draft into the gadget's `code/revisions/` and then moves the
   publication with the usual version check, so a second editor publishing from a stale
   version is refused; readers find every published revision in `code/`. A publish refused at
   that check copies nothing, except one that loses a race to another publish between the two
-  steps, whose copy stays in `code/revisions/` unpublished.
+  steps: its copy stays in `code/revisions/` unpublished, readable by whoever reads the
+  gadget's code (other publishers, and on a store backed by folder permissions template
+  users). Attempting to publish a revision is choosing to share it; the gadget's lifecycle
+  lock makes such races rare where the store honours it.
 - **Gadget session.** Registering one, and the actions it has open, are the caller's alone.
 - **Shared on purpose**, so in the gadget's files: shared records, comments, rule state, the
   action ledger (everyone it is shared with sees each other's actions, each marked `yours` or
@@ -402,7 +406,8 @@ The owner and managers keep full access in either mode. A store whose grants don
 gadget's lifecycle lock (one backed by folder permissions) can land a grant of the old mode
 between a mode change's check and its save, so the change checks again once saved
 (`GadgetAccess.has_grants_outside_mode`) and is undone, answering a retryable conflict, if
-one landed.
+one landed or the check fails. It catches the grants visible at that check, not one a grant
+writer commits after it; closing that needs grant writers to check the mode again too.
 
 Under the `read_only` and `restricted_read_only` sharing modes a gadget takes Can view and
 "Can use as template" grants, since template use gives less than Can view, so both share modes
