@@ -369,42 +369,10 @@ _MCP_CONFIG_DIR = "config"
 _MCP_CONFIG_FILE = "mcp_config.json"
 _BRIDGE_CONFIG_FILE = "bridge.json"
 _MCP_SERVER_NAME = "omnigent"
-# agy auto-approves a relay tool when it is named in the server's ``enabledTools``
-# allowlist (agy's per-server MCP schema; mirrors cursor's ``autoApprove``).
-# Omnigent's own TOOL_CALL policy + elicitation gate still applies on the server
-# side, so auto-approving the agy-side MCP gate only avoids a hidden in-terminal
-# prompt blocking the call before Omnigent ever sees it.
-_AGY_ENABLED_TOOLS = [
-    "list_comments",
-    "sys_add_policy",
-    "sys_agent_download",
-    "sys_agent_get",
-    "sys_agent_list",
-    "sys_call_async",
-    "sys_cancel_async",
-    "sys_cancel_task",
-    "sys_list_models",
-    "sys_os_edit",
-    "sys_os_read",
-    "sys_os_shell",
-    "sys_os_write",
-    "sys_policy_registry",
-    "sys_project_list",
-    "sys_project_update",
-    "sys_session_close",
-    "sys_session_create",
-    "sys_session_get_history",
-    "sys_session_get_info",
-    "sys_session_list",
-    "sys_session_send",
-    "sys_session_update",
-    "sys_terminal_close",
-    "sys_terminal_launch",
-    "sys_terminal_list",
-    "sys_terminal_read",
-    "sys_terminal_send",
-    "update_comment",
-]
+# agy auto-approves MCP calls via ``permissions.allow`` in settings.json (NOT
+# ``enabledTools`` in mcp_config.json, which is a visibility allowlist that
+# hides omitted tools). Omnigent's server-side policy/elicitation stays active.
+_AGY_MCP_ALLOW_RULE = f"mcp({_MCP_SERVER_NAME}/*)"
 
 # Files copied from the user's real ``~/.gemini`` into the per-session isolated
 # Gemini dir for platforms whose agy auth provider uses file-backed credentials,
@@ -500,10 +468,12 @@ def build_mcp_config(
 ) -> dict[str, object]:
     """Build agy's ``mcp_config.json`` payload for the Omnigent relay server.
 
-    Mirrors cursor #742's :func:`omnigent.harnesses.cursor_native.bridge.build_mcp_config`
-    but emits agy's per-server MCP schema (lowercase ``command`` / ``args`` /
-    ``env`` keys plus ``enabledTools``, agy's auto-approve allowlist — verified
-    against agy 1.0.12's config struct) under the top-level ``mcpServers`` key.
+    Mirrors cursor's :func:`omnigent.harnesses.cursor_native.bridge.build_mcp_config`
+    using agy's per-server MCP schema (lowercase ``command`` / ``args`` / ``env``)
+    under top-level ``mcpServers``. ``enabledTools`` is intentionally omitted so
+    agy exposes every tool dynamically advertised by ``serve-mcp``; agy-side
+    auto-approval is configured separately in isolated ``settings.json`` via
+    :data:`_AGY_MCP_ALLOW_RULE`.
     The server command is the SAME shared relay claude/codex/cursor use:
     ``<python> -I -m omnigent.harnesses.claude_native.bridge serve-mcp --bridge-dir <dir>``.
 
@@ -534,7 +504,6 @@ def build_mcp_config(
                     "--bridge-dir",
                     str(bridge_dir),
                 ],
-                "enabledTools": list(_AGY_ENABLED_TOOLS),
                 "env": {
                     "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
                     # Pin the relay to the RUNNER's real home and data dir so its
@@ -545,6 +514,36 @@ def build_mcp_config(
             }
         }
     }
+
+
+def write_agent_instructions(bridge_dir: Path, instructions: str | None) -> Path | None:
+    """Write composed startup text as a private, always-on agy rule."""
+    gemini_dir = agy_gemini_dir(bridge_dir)
+    path = gemini_dir / "config" / "rules" / "omnigent_instructions.md"
+    try:
+        contained = gemini_dir.resolve().is_relative_to(bridge_dir.resolve()) and (
+            path.parent.resolve().is_relative_to(gemini_dir.resolve())
+        )
+    except RuntimeError:
+        contained = False
+    if not contained:
+        raise ValueError("Antigravity startup rules must stay inside the isolated Gemini dir.")
+    if instructions is None or not instructions.strip():
+        path.unlink(missing_ok=True)
+        return None
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix="omnigent_instructions.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write("---\ntrigger: always_on\n---\n\n")
+            handle.write(instructions)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        Path(tmp_name).unlink(missing_ok=True)
+    return path
 
 
 def write_mcp_bridge_config(bridge_dir: Path) -> None:
@@ -676,6 +675,7 @@ def seed_isolated_agy_home(
             os.chmod(dst, 0o600)
 
     _seed_isolated_agy_settings(real_home, iso_gemini)
+    _seed_isolated_agy_mcp_permissions(bridge_dir)
     _seed_isolated_agy_onboarding_marker(real_home, iso_gemini)
 
     # Seed the migration marker so agy does not churn a from-scratch migration on
@@ -712,6 +712,105 @@ def _seed_isolated_agy_settings(real_home: Path, iso_gemini: Path) -> None:
         with contextlib.suppress(OSError):
             iso_settings.write_bytes(real_settings.read_bytes())
             os.chmod(iso_settings, 0o600)
+
+
+def _seed_isolated_agy_mcp_permissions(bridge_dir: Path) -> None:
+    """Ensure ``permissions.allow`` in isolated ``settings.json`` permits the Omnigent relay.
+
+    Merges :data:`_AGY_MCP_ALLOW_RULE` without disturbing existing permission
+    rules or other keys. Malformed or non-object files are left untouched.
+
+    :param bridge_dir: The session-owned bridge directory.
+    """
+    iso_gemini = agy_gemini_dir(bridge_dir)
+    settings_path = iso_gemini / "antigravity-cli" / "settings.json"
+    try:
+        contained = iso_gemini.resolve().is_relative_to(bridge_dir.resolve()) and (
+            settings_path.parent.resolve().is_relative_to(iso_gemini.resolve())
+        )
+    except (OSError, RuntimeError):
+        contained = False
+    if not contained:
+        _logger.warning("Skipping agy relay permissions outside the isolated session")
+        return
+    data: dict[str, object] = {}
+    if settings_path.is_file():
+        try:
+            raw = settings_path.read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            _logger.warning(
+                "Could not read agy settings.json at %s; leaving permissions untouched",
+                settings_path,
+            )
+            return
+        if raw.strip():
+            try:
+                loaded = json.loads(raw)
+            except ValueError:
+                _logger.warning(
+                    "Could not parse agy settings.json at %s; leaving permissions untouched",
+                    settings_path,
+                )
+                return
+            if not isinstance(loaded, dict):
+                _logger.warning(
+                    "agy settings.json at %s is not a JSON object; leaving permissions untouched",
+                    settings_path,
+                )
+                return
+            data = loaded
+
+    raw_perms = data.get("permissions")
+    if raw_perms is None:
+        perms: dict[str, object] = {}
+    elif isinstance(raw_perms, dict):
+        perms = dict(raw_perms)
+    else:
+        _logger.warning(
+            "agy settings.json permissions at %s is not a JSON object; leaving untouched",
+            settings_path,
+        )
+        return
+
+    raw_allow = perms.get("allow")
+    if raw_allow is None:
+        allow: list[object] = []
+    elif isinstance(raw_allow, list):
+        allow = list(raw_allow)
+    else:
+        _logger.warning(
+            "agy settings.json permissions.allow at %s is not a list; leaving untouched",
+            settings_path,
+        )
+        return
+
+    if _AGY_MCP_ALLOW_RULE in allow:
+        return
+    allow.append(_AGY_MCP_ALLOW_RULE)
+    perms["allow"] = allow
+    data["permissions"] = perms
+
+    try:
+        settings_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix="settings.json.", dir=str(settings_path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, indent=2, sort_keys=True)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, settings_path)
+        finally:
+            with contextlib.suppress(OSError):
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+    except OSError:
+        _logger.warning(
+            "Could not write agy settings.json at %s to allow Omnigent MCP tools",
+            settings_path,
+            exc_info=True,
+        )
 
 
 def _seed_isolated_agy_onboarding_marker(real_home: Path, iso_gemini: Path) -> None:
@@ -1229,6 +1328,7 @@ _AGY_ACTIVE_MARKER = "esc to cancel"
 # so both the render gate and the submit verification key off the placeholder
 # appearing and then leaving the composer.
 _AGY_PASTE_PLACEHOLDER_RE = re.compile(r"\[Pasted text #\d+[^\]]*\]")
+_AGY_SCROLL_INDICATOR_RE = re.compile(r"^[> ]*[↑↓]\s*\d+\s+more\s+lines", re.IGNORECASE)
 # agy's notice when a turn is submitted before its startup account-eligibility
 # check settles. The composer footer mounts ~3s after launch but eligibility is
 # not settled for ~7-9s, and a turn landing in that window is CONSUMED (the draft
@@ -1460,6 +1560,21 @@ def _paste_payload_bytes(text: str) -> bytes:
     return bytes(body)
 
 
+def _submit_needles(content: str) -> list[str]:
+    """Sample both ends of the draft so a scrolled composer can confirm a paste."""
+    lines = [line.strip() for line in content.splitlines() if len(line.strip()) >= 4]
+    if not lines:
+        stripped = content.strip()
+        return [stripped[:24]] if len(stripped) >= 4 else []
+    needles: list[str] = []
+    for line in (lines[0], lines[-1]):
+        for sample in (line[:24], line[-24:]):
+            sample = sample.strip()
+            if len(sample) >= 4 and sample not in needles:
+                needles.append(sample)
+    return needles
+
+
 def _submit_needle(content: str) -> str:
     """
     A stable single-line substring used to confirm the paste rendered in the pane.
@@ -1469,12 +1584,8 @@ def _submit_needle(content: str) -> str:
         or ``""`` when no such line exists (the caller then skips the
         paste-commit poll and submits after the settle pause).
     """
-    for line in content.splitlines():
-        stripped = line.strip()
-        if len(stripped) >= 4:
-            return stripped[:24]
-    stripped = content.strip()
-    return stripped[:24] if len(stripped) >= 4 else ""
+    needles = _submit_needles(content)
+    return needles[0] if needles else ""
 
 
 def _redact_pane_secrets(text: str) -> str:
@@ -1511,12 +1622,22 @@ def _agy_input_region(pane: str) -> str:
     agy renders the editable composer between horizontal separator lines. After
     a successful submit, the submitted prompt remains in transcript history
     above a fresh empty composer, so checking the full pane would falsely think
-    the draft is still present. The last separator pair scopes matching to the
-    currently editable input box, mirroring Kiro's input-region guard.
+    the draft is still present. Scans candidate separator sections from the bottom
+    up looking for the active prompt box (> ...), properly skipping any background
+    task or subagent status widgets below it.
     """
     lines = pane.splitlines()
     separator_indexes = [index for index, line in enumerate(lines) if _agy_separator_line(line)]
     if len(separator_indexes) >= 2:
+        for index in range(len(separator_indexes) - 2, -1, -1):
+            start = separator_indexes[index] + 1
+            end = separator_indexes[index + 1]
+            candidate = lines[start:end]
+            if any(
+                line.strip().startswith(">") or _AGY_PASTE_PLACEHOLDER_RE.search(line)
+                for line in candidate
+            ):
+                return "\n".join(candidate)
         start = separator_indexes[-2] + 1
         end = separator_indexes[-1]
         return "\n".join(lines[start:end])
@@ -1537,36 +1658,52 @@ def _agy_separator_line(line: str) -> bool:
     return all(char in _AGY_BOX_GLYPHS for char in stripped if not char.isspace())
 
 
-def _draft_in_input_region(pane: str, needle: str, baseline_region: str) -> bool:
+def _collapse_ws(text: str) -> str:
+    """Collapse all whitespace runs to single spaces for wrap-tolerant compares."""
+    return " ".join(text.split())
+
+
+def _needle_matches_candidates(needle: str, candidates: list[str]) -> bool:
+    """Match one needle against composer lines, tolerating terminal word-wrap."""
+    collapsed = _collapse_ws(needle)
+    if not collapsed:
+        return False
+    for line in candidates:
+        if needle in line or collapsed in _collapse_ws(line):
+            return True
+    joined_space = _collapse_ws(" ".join(candidates))
+    joined_bare = _collapse_ws("".join(candidates))
+    return bool(joined_space and collapsed in joined_space) or bool(
+        joined_bare and collapsed in joined_bare
+    )
+
+
+def _draft_in_input_region(
+    pane: str,
+    needle: str,
+    baseline_region: str,
+    extra_needles: tuple[str, ...] = (),
+) -> bool:
     """
     Return whether the pasted draft is still visible in agy's composer.
 
     The baseline region prevents matching the empty prompt or stale text that was
     already present before this paste. Candidate lines are normalized by removing
     agy's leading ``>`` prompt glyph.
-
-    When *needle* is empty (a message too short for a stable needle, e.g.
-    ``"ok"``), any draft-like content in a composer that differs from the
-    pre-paste baseline counts as present — so short messages are still render- and
-    submit-verified by composer state instead of being submitted blind.
     """
     region = _agy_input_region(pane)
     if region == baseline_region:
         return False
     candidates = _agy_draft_candidate_lines(region)
-    # A collapsed paste hides the text behind a placeholder, so no needle can
-    # match; the placeholder itself IS the draft (see _AGY_PASTE_PLACEHOLDER_RE).
     if any(_AGY_PASTE_PLACEHOLDER_RE.search(line) for line in candidates):
         return True
-    normalized_needle = needle.strip() if needle else ""
-    if not normalized_needle:
+    if any(_AGY_SCROLL_INDICATOR_RE.search(line) for line in candidates):
+        return True
+    needles = [needle.strip() if needle else "", *(n.strip() for n in extra_needles)]
+    needles = [n for n in needles if n]
+    if not needles:
         return bool(candidates)
-    return any(
-        line == normalized_needle
-        or line.startswith(normalized_needle)
-        or normalized_needle in line
-        for line in candidates
-    )
+    return any(_needle_matches_candidates(n, candidates) for n in needles)
 
 
 def _agy_draft_candidate_lines(region: str) -> list[str]:
@@ -1630,6 +1767,7 @@ def _submit_and_verify(
     needle: str = "",
     baseline_region: str = "",
     draft_seen: bool = False,
+    extra_needles: tuple[str, ...] = (),
 ) -> None:
     """
     Press Enter to submit the pasted draft, verifying by composer state.
@@ -1691,10 +1829,14 @@ def _submit_and_verify(
                 )
             pane = _capture_pane(socket_path, tmux_target)
             last_pane = pane or last_pane
-            if pane and not _draft_in_input_region(pane, needle, baseline_region):
+            if pane and not _draft_in_input_region(
+                pane, needle, baseline_region, extra_needles=extra_needles
+            ):
                 return
             time.sleep(_TMUX_POLL_INTERVAL_S)
-    draft_visible = _draft_in_input_region(last_pane, needle, baseline_region)
+    draft_visible = _draft_in_input_region(
+        last_pane, needle, baseline_region, extra_needles=extra_needles
+    )
     raise RuntimeError(
         "agy did not accept the submitted message; the draft is still visible "
         "in the input box; "
@@ -1788,7 +1930,9 @@ def _paste_and_submit(
     # runs for EVERY message — including short ones with no stable needle — so a
     # paste that never lands in the composer is caught rather than submitted blind
     # (``_draft_in_input_region`` keys off composer change when the needle is "").
-    needle = _submit_needle(content)
+    needles = _submit_needles(content)
+    needle = needles[0] if needles else ""
+    extra_needles = tuple(needles[1:]) if len(needles) > 1 else ()
     # A mid-turn steer (agy already running a turn) is delivered best-effort: agy
     # queues it as the next turn and may not surface the draft in the composer the
     # same way an idle turn does, so a non-render is NOT a swallowed message here.
@@ -1802,7 +1946,7 @@ def _paste_and_submit(
     while time.monotonic() < commit_deadline:
         pane = _capture_pane(socket_path, tmux_target)
         last_commit_pane = pane or last_commit_pane
-        if _draft_in_input_region(pane, needle, baseline_region):
+        if _draft_in_input_region(pane, needle, baseline_region, extra_needles=extra_needles):
             draft_seen = True
             break
         time.sleep(_TMUX_POLL_INTERVAL_S)
@@ -1818,6 +1962,7 @@ def _paste_and_submit(
         needle=needle,
         baseline_region=baseline_region,
         draft_seen=draft_seen,
+        extra_needles=extra_needles,
     )
 
 

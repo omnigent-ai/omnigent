@@ -1,4 +1,5 @@
 import userEvent from "@testing-library/user-event";
+import type { Element as HastElement, Root as HastRoot } from "hast";
 import {
   cleanup,
   fireEvent,
@@ -12,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AskUserQuestionForm } from "@/components/blocks/AskUserQuestionForm";
 import { useApproveHotkey } from "@/hooks/useApproveHotkey";
 import type { AnyBlock } from "@/lib/blocks";
+import { CODE_BLOCK_WORD_WRAP_STORAGE_KEY, readCodeBlockWordWrap } from "@/lib/codeWrapPreferences";
 import { setEmbedRoot } from "@/lib/host";
 import { useChatStore } from "@/store/chatStore";
 import { MermaidPreview } from "@/shell/MermaidPreview";
@@ -30,6 +32,7 @@ const clipboardDescriptor = Object.getOwnPropertyDescriptor(Navigator.prototype,
 const execCommandDescriptor = Object.getOwnPropertyDescriptor(Document.prototype, "execCommand");
 
 afterEach(() => {
+  localStorage.removeItem(CODE_BLOCK_WORD_WRAP_STORAGE_KEY);
   setEmbedRoot(null);
   vi.unstubAllGlobals();
   cleanup();
@@ -122,6 +125,46 @@ describe("MessageResponse", () => {
 
     expect(document.querySelector('img[src^="https://attacker.example"]')).toBeNull();
     expect(await screen.findByText("[Image blocked: leak]")).toBeTruthy();
+  });
+
+  describe("rehypePluginsAfterSanitizing", () => {
+    // Puts a remote image where the text says IMAGE, which hardening would otherwise block.
+    const addImage = () => (tree: HastRoot) => {
+      const replace = (parent: HastRoot | HastElement) => {
+        parent.children = parent.children.map((child) =>
+          child.type === "text" && child.value === "IMAGE"
+            ? {
+                type: "element",
+                tagName: "img",
+                properties: { src: "https://example.com/added.png", alt: "added" },
+                children: [],
+              }
+            : child,
+        ) as typeof parent.children;
+        for (const child of parent.children) if (child.type === "element") replace(child);
+      };
+      replace(tree);
+    };
+    const PLUGINS = [addImage];
+
+    it("runs the caller's plugins once sanitizing and hardening are done", async () => {
+      render(<MessageResponse rehypePluginsAfterSanitizing={PLUGINS}>IMAGE</MessageResponse>);
+      expect(await screen.findByRole("img", { name: "added" })).toHaveAttribute(
+        "src",
+        "https://example.com/added.png",
+      );
+    });
+
+    // Without the prop, "blocks external image markdown and renders a placeholder" covers this.
+    it("keeps blocking external images with an empty list", async () => {
+      render(
+        <MessageResponse rehypePluginsAfterSanitizing={[]}>
+          {"![leak](https://attacker.example/pixel.png) IMAGE"}
+        </MessageResponse>,
+      );
+      expect(await screen.findByText("[Image blocked: leak]")).toBeTruthy();
+      expect(screen.queryByRole("img")).toBeNull();
+    });
   });
 
   describe("allowGitHubAttachmentImages", () => {
@@ -380,8 +423,10 @@ describe.each([true, false])("Mermaid fullscreen (embedded=%s)", (embedded) => {
         const overlay = exit.parentElement!;
         expect(overlay.parentElement).toBe(embedded ? root : document.body);
         expect(overlay.querySelector('svg[id^="mermaid-"]')?.outerHTML).toBe(svg.outerHTML);
+        expect(document.documentElement).toHaveAttribute("data-fullscreen-overlay-open");
         fireEvent.click(exit);
         expect(screen.queryByTitle("Exit fullscreen")).toBeNull();
+        expect(document.documentElement).not.toHaveAttribute("data-fullscreen-overlay-open");
         fireEvent.click(screen.getByTitle("View fullscreen"));
         fireEvent.keyDown(window, { key: "Escape" });
         expect(screen.queryByTitle("Exit fullscreen")).toBeNull();
@@ -572,10 +617,14 @@ describe("MessageResponse table fullscreen", () => {
     fireEvent.click(await screen.findByRole("button", { name: "View fullscreen" }));
 
     const dialog = within(embedRoot).getByRole("dialog", { name: "View fullscreen" });
+    // Marks a full-window view, which clears the window's top inset (index.css).
+    expect(dialog).toHaveAttribute("data-fullscreen-overlay");
+    expect(document.documentElement).toHaveAttribute("data-fullscreen-overlay-open");
     expect(within(dialog).getByRole("cell", { name: "Alpha" })).toBeInTheDocument();
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Exit fullscreen" }));
     expect(within(embedRoot).queryByRole("dialog", { name: "View fullscreen" })).toBeNull();
+    expect(document.documentElement).not.toHaveAttribute("data-fullscreen-overlay-open");
     embedRoot.remove();
   });
 
@@ -627,6 +676,26 @@ describe("MessageResponse code-block copy", () => {
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-pressed", "true");
     expect(block).toHaveClass("chat-code-wrap");
+  });
+
+  it("applies one block's wrap toggle to every code block and keeps it after a remount", async () => {
+    const markdown = "```ts\nconst first = 1;\n```\n\n```py\nsecond = 2\n```";
+    const firstRender = render(<MessageResponse>{markdown}</MessageResponse>);
+    const toggles = await screen.findAllByRole("button", { name: "Toggle word wrap" });
+    expect(toggles).toHaveLength(2);
+
+    fireEvent.click(toggles[0]!);
+    for (const toggle of toggles) expect(toggle).toHaveAttribute("aria-pressed", "false");
+    for (const block of firstRender.container.querySelectorAll(".chat-code-block")) {
+      expect(block).not.toHaveClass("chat-code-wrap");
+    }
+
+    // A fresh render stands in for a refresh or another session's transcript.
+    firstRender.unmount();
+    render(<MessageResponse>{"```sh\necho later\n```"}</MessageResponse>);
+    const laterToggle = await screen.findByRole("button", { name: "Toggle word wrap" });
+    expect(laterToggle).toHaveAttribute("aria-pressed", "false");
+    expect(readCodeBlockWordWrap()).toBe(false);
   });
 
   it("copies the exact fenced code text through the fallback path", async () => {
