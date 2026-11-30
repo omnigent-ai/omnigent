@@ -95,6 +95,17 @@ export function StripDragContext({
   const latestDragOut = useRef(dragOut);
   latestDragOut.current = dragOut;
   const stopFollowing = useRef<(() => void) | null>(null);
+  // dnd-kit reports no end when the strip unmounts mid-drag, as on a session switch: stop
+  // following the pointer and tell the drop target the drag is over.
+  useEffect(
+    () => () => {
+      stopFollowing.current?.();
+      stopFollowing.current = null;
+      if (pointer.current) latestDragOut.current?.over(pointer.current.key, null);
+      pointer.current = null;
+    },
+    [],
+  );
   const endDrag = () => {
     travel.current = null;
     setDragging(false);

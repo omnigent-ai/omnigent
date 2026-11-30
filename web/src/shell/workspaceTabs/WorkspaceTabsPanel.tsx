@@ -1269,6 +1269,18 @@ function WorkspaceTabsPanelImpl({
   // A strip tab dragged out over the session's panes opens there as a pane, on the side it meets.
   // Frames stop taking the pointer meanwhile, as for a divider, so the drag reaches the panes.
   const framesPaused = useRef<(() => void) | null>(null);
+  const dragOutOffered = paneAgentKey !== null;
+  // A drag over the panes whose strip can no longer drop there, as when the agent's pane goes
+  // or the session switches, lets the frames take the pointer again and drops its preview.
+  useEffect(() => {
+    if (!dragOutOffered) return;
+    return () => {
+      if (!framesPaused.current) return;
+      framesPaused.current();
+      framesPaused.current = null;
+      setPendingAppPaneDrop(conversationId, null);
+    };
+  }, [conversationId, dragOutOffered]);
   const paneDropAt = (tabId: TabId | null, point: { x: number; y: number }) => {
     if (tabId === null) return null;
     const shellKey = shellKeyOfTab(tabId);
@@ -1634,7 +1646,7 @@ function WorkspaceTabsPanelImpl({
                     const order = reorderStripEntries(reorderEntries, activeKey, overKey);
                     if (order) store.reorder(order);
                   },
-                  ...(paneAgentKey !== null ? { dragOut: tabDragOut } : {}),
+                  ...(dragOutOffered ? { dragOut: tabDragOut } : {}),
                   pinsStayPut: pinsStayPutIn(stripWidth.areaWidth),
                   entries: tabs
                     .map((tab, index): WorkspaceSidebarStripEntry | null => {

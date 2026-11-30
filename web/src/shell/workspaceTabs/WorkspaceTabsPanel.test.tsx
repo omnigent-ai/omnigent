@@ -2127,6 +2127,72 @@ describe("dragging a tab onto the session's panes", () => {
     });
   });
 
+  it("stops following the pointer and lets the frames go when the strip unmounts mid-drag", async () => {
+    const conversationId = "s-drag-unmount";
+    await listRunningShells(["a", "b"]);
+    updateTerminalGroups(conversationId, () => [SPLIT]);
+    const view = renderPanels([
+      {
+        conversationId,
+        appPaneAgentKey: PANE_AGENT_KEY,
+        terminalKeys: ["terminal:a", "terminal:b"],
+        permissionLevel: LEVEL_OWNER,
+      },
+    ]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "changes" } }, { opener: "user" });
+    });
+    panesRoot(conversationId, new DOMRect(1000, 0, 1000, 500));
+    const preview = renderHook(() => usePendingAppPaneDrop(conversationId));
+    const removed = vi.spyOn(window, "removeEventListener");
+    pickUp(entries()[0]!);
+    const overPanes = { clientX: 1950, clientY: 250 };
+    await moveTo(overPanes);
+    expect(preview.result.current).not.toBeNull();
+    expect(paneDividerDrag.dragging()).toBe(true);
+
+    // The sidebar goes mid-drag, as on a session switch: dnd-kit reports no end.
+    act(() => view.rerender([]));
+    expect(removed).toHaveBeenCalledWith("pointermove", expect.any(Function), true);
+    expect(paneDividerDrag.dragging()).toBe(false);
+    expect(preview.result.current).toBeNull();
+    // A later move reaches nothing that's gone.
+    await moveTo({ clientX: 1900, clientY: 200 });
+    expect(paneDividerDrag.dragging()).toBe(false);
+    expect(preview.result.current).toBeNull();
+  });
+
+  it("lets the frames go and takes the preview down once the panes can't take a tab mid-drag", async () => {
+    const conversationId = "s-drag-key-gone";
+    await listRunningShells(["a", "b"]);
+    updateTerminalGroups(conversationId, () => [SPLIT]);
+    const withPanes = {
+      conversationId,
+      appPaneAgentKey: PANE_AGENT_KEY as string | null,
+      terminalKeys: ["terminal:a", "terminal:b"],
+      permissionLevel: LEVEL_OWNER,
+    };
+    const view = renderPanels([withPanes]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "changes" } }, { opener: "user" });
+    });
+    panesRoot(conversationId, new DOMRect(1000, 0, 1000, 500));
+    const preview = renderHook(() => usePendingAppPaneDrop(conversationId));
+    pickUp(entries()[0]!);
+    await moveTo({ clientX: 1950, clientY: 250 });
+    expect(paneDividerDrag.dragging()).toBe(true);
+
+    // The agent's pane goes, so the strip's drag can't land on the panes any more.
+    act(() => view.rerender([{ ...withPanes, appPaneAgentKey: null }]));
+    expect(paneDividerDrag.dragging()).toBe(false);
+    expect(preview.result.current).toBeNull();
+    await moveTo({ clientX: 1900, clientY: 200 });
+    expect(paneDividerDrag.dragging()).toBe(false);
+    expect(preview.result.current).toBeNull();
+  });
+
   it("puts a tab back when Escape cancels its drag over the panes", async () => {
     const conversationId = "s-drag-escape";
     const store = await openWithSplit(conversationId);
