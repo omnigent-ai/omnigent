@@ -247,9 +247,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   (`DELETE /v1/sessions/{id}/timers?origin=loop`). A loop ticks only while the
   session still names it as the caller's loop, so one a failed replace or stop
   left behind retires itself at its next firing. A loop stays with its session:
-  when `/clear` or `/rewind` continues in a new session the old one's loops stop
-  and it takes no new one ("This chat continued in a new session, so a loop
-  can't run here; run /loop there"), and a fork starts with none. A tab moved on
+  after `/clear` or `/rewind` successfully continues in a new session, best-effort
+  cleanup stops the old one's loops and refuses new ones there ("This chat continued
+  in a new session, so a loop can't run here; run /loop there"). Cleanup failure
+  does not fail the move and can leave the old loop running. A fork starts with none. A tab moved on
   from a session where its user had a loop shows a toast: "Your loop stopped when
   this chat moved to a new session. Run /loop again to restart it." (also when
   the scheduler had already retired the loop there). The agent's own
@@ -267,9 +268,11 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   convenience feature: automatic recovery for rare interruptions would add
   disproportionate complexity and ongoing overhead. An interrupted setup can leave
   a paused timer, and the previous loop is not automatically restored. Stop may
-  still allow a prompt already in flight. An interrupted clear/rewind may need a
-  retry; an exhausted native bridge notification can require stopping the old
-  loop from the old session. Without loop support, a typed `/loop` is sent as text, so Claude
+  still allow a prompt already in flight, including during a session move; this
+  avoids coordinated cancellation with the runner. Failed clear/rewind cleanup or
+  a lost native move notification can require stopping the old loop in the old
+  session. Best-effort cleanup avoids persistent move phases, loop rollback, and
+  cleanup errors failing clear/rewind. Without loop support, a typed `/loop` is sent as text, so Claude
   Code's own `/loop` runs in a native session. A prompt that a native harness
   records as a command (`/loop 5m /some-skill`) comes back as a command item,
   which carries no "Loop" label; it names the queued entry it settles, so it
