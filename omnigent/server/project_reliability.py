@@ -436,7 +436,9 @@ def _load_ladders(now: float) -> dict[str, ProjectState]:
                     at=float(review["at"]),
                     activity_at=int(review["activity_at"]),
                     settled=bool(review.get("settled", True)),
-                    position=int(review.get("position", 0)),
+                    # Saved before positions were kept: given a baseline on the next pass.
+                    position=int(review.get("position", memory_review.NEEDS_BASELINE)),
+                    seen_at=float(review.get("seen_at", review["at"])),
                 )
                 for role_id, review in (entry.get("memory_reviews") or {}).items()
             }
@@ -1541,10 +1543,11 @@ class ReliabilityLoop:
                 state.memory_reviews.pop(role_id, None)
                 continue
             last = state.memory_reviews.get(role_id)
-            if last is None:
-                # Turning reviews on (or a new role) starts from here, not from old work.
+            if last is None or last.position == memory_review.NEEDS_BASELINE:
+                # Turning reviews on, a new role or a review saved before positions were
+                # kept starts from here, not from old work.
                 state.memory_reviews[role_id] = memory_review.baseline(
-                    activity_at=view.activity_at, position=view.position
+                    activity_at=view.activity_at, position=view.position, now=now
                 )
                 continue
             if not last.settled and view.status == "idle" and view.position > last.position:
@@ -1553,7 +1556,7 @@ class ReliabilityLoop:
                     status=view.status,
                     activity_at=view.activity_at,
                     position=view.position,
-                    user_turns=await self._user_turns_since(view.id, last.at),
+                    new_turns=await self._new_work_turns_since(view.id, last.seen_at),
                 )
             if sent >= memory_review.MAX_PER_PASS or not memory_review.review_due(
                 last,
@@ -1564,27 +1567,48 @@ class ReliabilityLoop:
                 now=now,
             ):
                 continue
+            if not await self._new_work_turns_since(view.id, last.seen_at):
+                # Only the server's housekeeping notes since: nothing new to remember.
+                memory_review.absorb_housekeeping(
+                    last, activity_at=view.activity_at, position=view.position, now=now
+                )
+                continue
             await self._send(
                 view.id, memory_review.review_message(last.at or None), project.user_id
             )
             state.memory_reviews[role_id] = RoleReview(
-                at=now, activity_at=view.activity_at, position=view.position
+                at=now, activity_at=view.activity_at, position=view.position, seen_at=now
             )
             sent += 1
 
-    async def _user_turns_since(self, session_id: str, since: float) -> int:
-        """How many user messages *session_id* got after *since*, newest first, up to 20."""
+    async def _new_work_turns_since(self, session_id: str, since: float) -> int:
+        """User turns *session_id* got after *since* that count as new work, up to 20.
+
+        The server's housekeeping notes (a reliability check, the review prompt itself)
+        don't count; a person's message, a ticket update or a sub-agent's result does.
+        """
+        from omnigent.server.system_turns import is_housekeeping_turn
+
         conversations = self._notifications.inputs.conversations
         page = await asyncio.to_thread(
             conversations.list_items, session_id, limit=20, order="desc", type="message"
         )
-        # Item times are whole seconds, so the review prompt itself counts.
-        floor, count = int(since), 0
-        for item in getattr(page, "data", page) or []:
+        # Item times are whole seconds, so a turn in the same second counts.
+        floor, count, limit = int(since), 0, 20
+        items = list(getattr(page, "data", page) or [])
+        for item in items:
             if (getattr(item, "created_at", 0) or 0) < floor:
-                break
-            count += getattr(item.data, "role", None) == "user"
-        return count
+                return count
+            if getattr(item.data, "role", None) != "user":
+                continue
+            text = "".join(
+                block.get("text", "")
+                for block in getattr(item.data, "content", None) or []
+                if isinstance(block, dict)
+            )
+            count += not is_housekeeping_turn(text)
+        # More turns than one page reaches back: assume one of the older ones was work.
+        return max(count, 1) if len(items) >= limit else count
 
     # -- periodic review -----------------------------------------------------
 

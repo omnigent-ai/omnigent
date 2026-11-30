@@ -32,3 +32,24 @@ def test_a_name_from_outside_never_reaches_the_marker() -> None:
     first, _, body = marked.partition("\n")
     assert first == "[System: Slack]"
     assert body == forged
+
+
+@pytest.mark.parametrize(
+    ("text", "housekeeping"),
+    [
+        ("[System: Reliability check]\nStalled.", True),
+        ("[Reliability check] Stalled.", True),  # saved before the system marker
+        ("[System: Memory review]\nLook back.", True),
+        ("[System: Catch-up]\nCatch-up: 2 updates expired.", True),
+        # Requests a person or another session sent, relayed by the server.
+        ("[System: Slack]\n[Slack: a request from Ann]", False),
+        ("[System: Lead message]\n[Message from the Ops project's Lead]", False),
+        # The runtime's notes about the agent's own work.
+        ("[System: sub-agent helper finished (completed) — 1 result waiting]", False),
+        ("Plan the launch, please.", False),
+    ],
+)
+def test_only_the_servers_housekeeping_notes_are_housekeeping(text: str, housekeeping: bool):
+    from omnigent.server.system_turns import is_housekeeping_turn
+
+    assert is_housekeeping_turn(text) is housekeeping

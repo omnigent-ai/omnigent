@@ -628,7 +628,8 @@ def test_memory_review_is_off_unless_the_project_turns_it_on() -> None:
     assert on.enabled and on.interval_s == 24 * 3600 and on.idle_s == 15 * MINUTE
 
 
-async def test_a_role_reviews_its_memory_once_after_finished_work(world) -> None:
+def _review_world(world) -> tuple[Any, Any, list[Any]]:
+    """A project with memory and daily reviews on, and one role, PM, whose items are listed."""
     project = world.projects.get()
     project.config = {
         "reliability": {"enabled": False},
@@ -640,44 +641,60 @@ async def test_a_role_reviews_its_memory_once_after_finished_work(world) -> None
     ]
     pm = world.conversations.convs["pm-session"] = FakeConv("pm-session", updated_at=1000)
     items: list[Any] = []
-    world.conversations.list_items = lambda *a, **k: SimpleNamespace(data=items[::-1])
+    world.conversations.list_items = lambda *a, **k: SimpleNamespace(data=items[::-1][:20])
+    return project, pm, items
+
+
+def _turn(pm: Any, items: list[Any], at: float, *messages: tuple[str, str]) -> None:
+    """New messages in the role's session: (role, text) pairs."""
+    for role, text in messages:
+        content = [{"type": "input_text", "text": text}]
+        items.append(
+            SimpleNamespace(created_at=int(at), data=SimpleNamespace(role=role, content=content))
+        )
+    pm.next_position += len(messages)
+    pm.updated_at = int(at)
+
+
+PERSON = ("user", "Can you plan the launch?")
+REPLY = ("assistant", "Planned.")
+REVIEW = ("user", "[System: Memory review]\nLook back over your work.")
+NUDGE = ("user", "[System: Reliability check]\nThe ticket has had no activity.")
+WAKE = ("user", "[System: sub-agent claude/helper finished (completed) — 1 result waiting]")
+
+
+async def test_a_role_reviews_its_memory_once_after_finished_work(world) -> None:
+    project, pm, items = _review_world(world)
     hour = 60 * MINUTE
 
     def reviews() -> list[str]:
         return [text for sid, text in world.inputs.sent if sid == "pm-session"]
-
-    def turn(at: float, *roles: str) -> None:
-        """New items in the role's session: a user message, a reply, and so on."""
-        for role in roles:
-            items.append(SimpleNamespace(created_at=int(at), data=SimpleNamespace(role=role)))
-        pm.next_position += len(roles)
-        pm.updated_at = int(at)
 
     # Turning reviews on reviews nothing done before: an idle role is left alone.
     await world.loop.check_project("p1", None, now=1000 + 16 * MINUTE)
     await world.loop.check_project("p1", None, now=1000 + 25 * hour)
     assert reviews() == []
     # New work, once it has sat idle, gets a review.
-    turn(1000 + 25 * hour, "user", "assistant")
+    _turn(pm, items, 1000 + 25 * hour, PERSON, REPLY)
     await world.loop.check_project("p1", None, now=1000 + 25 * hour + 10 * MINUTE)
     assert reviews() == []
     review_at = 1000 + 25 * hour + 16 * MINUTE
     await world.loop.check_project("p1", None, now=review_at)
     assert len(reviews()) == 1 and reviews()[0].startswith("[System: Memory review]\n")
     # The review's own turn isn't new work, even after a restart; a rename isn't either.
-    turn(review_at, "user", "assistant")
+    _turn(pm, items, review_at, REVIEW, REPLY)
     await world.loop.check_project("p1", None, now=review_at + MINUTE)
     restarted = world.new_loop()
     pm.updated_at = int(review_at + 2 * hour)  # renamed
     await restarted.check_project("p1", None, now=review_at + 26 * hour)
     assert len(reviews()) == 1
     # New work after the interval gets the next review.
-    turn(review_at + 27 * hour, "user", "assistant")
+    _turn(pm, items, review_at + 27 * hour, PERSON, REPLY)
     second_at = review_at + 27 * hour + 16 * MINUTE
     await restarted.check_project("p1", None, now=second_at)
     assert len(reviews()) == 2 and "since your last memory review" in reviews()[1]
     # A person writing during the review isn't absorbed: the next review covers it.
-    turn(second_at, "user", "user", "assistant")
+    _turn(pm, items, second_at, REVIEW, PERSON, REPLY)
     await restarted.check_project("p1", None, now=second_at + MINUTE)
     await restarted.check_project("p1", None, now=second_at + 25 * hour)
     assert len(reviews()) == 3
@@ -685,6 +702,51 @@ async def test_a_role_reviews_its_memory_once_after_finished_work(world) -> None
     project.config["memory_review"] = {"enabled": False}
     await restarted.check_project("p1", None, now=second_at + 26 * hour)
     assert restarted.state["p1"].memory_reviews == {}
+
+
+async def test_the_servers_own_notes_are_not_new_work_for_a_review(world) -> None:
+    _, pm, items = _review_world(world)
+    hour = 60 * MINUTE
+    await world.loop.check_project("p1", None, now=1000.0)  # the baseline
+
+    def reviews() -> int:
+        return sum(1 for sid, _ in world.inputs.sent if sid == "pm-session")
+
+    # Only reliability nudges and the role's replies to them: nothing to remember.
+    _turn(pm, items, 1000 + hour, NUDGE, REPLY)
+    _turn(pm, items, 1000 + 2 * hour, NUDGE, REPLY)
+    await world.loop.check_project("p1", None, now=1000 + 30 * hour)
+    assert reviews() == 0
+    # A sub-agent's result is the role's own work going on, so it counts.
+    _turn(pm, items, 1000 + 31 * hour, WAKE, REPLY)
+    await world.loop.check_project("p1", None, now=1000 + 31 * hour + 16 * MINUTE)
+    assert reviews() == 1
+
+
+async def test_a_review_saved_before_positions_gets_a_baseline_not_a_review(
+    world, tmp_path
+) -> None:
+    import json
+
+    _, pm, items = _review_world(world)
+    _turn(pm, items, 900, PERSON, REPLY)
+    # A review an older server saved, with no position: its role has done nothing since.
+    saved = {
+        "p1": {
+            "tickets": {},
+            "escalated": [],
+            "memory_reviews": {"pm": {"at": 500.0, "activity_at": 900}},
+        }
+    }
+    reliability._state_path().parent.mkdir(parents=True, exist_ok=True)
+    reliability._state_path().write_text(json.dumps(saved))
+    loop = world.new_loop()
+    assert loop.state["p1"].memory_reviews["pm"].position == memory_review.NEEDS_BASELINE
+
+    await loop.check_project("p1", None, now=1000 + 30 * 60 * MINUTE)
+
+    assert world.inputs.sent == []
+    assert loop.state["p1"].memory_reviews["pm"].position == pm.next_position
 
 
 async def test_the_lead_hears_once_when_a_project_automation_starts_failing(world) -> None:

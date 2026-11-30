@@ -62,28 +62,41 @@ class RoleReview:
     activity_at: int = 0
     settled: bool = False
     position: int = 0
+    # When this review or baseline was recorded: new work is counted from here.
+    seen_at: float = 0.0
 
 
-def baseline(*, activity_at: int, position: int) -> RoleReview:
+# A saved review from before positions were kept; the next pass sets a baseline for it.
+NEEDS_BASELINE = -1
+
+
+def baseline(*, activity_at: int, position: int, now: float) -> RoleReview:
     """Where a role stood when the loop first saw it with reviews on: no review is due
     for work done before that, so turning reviews on doesn't review idle roles."""
-    return RoleReview(at=0.0, activity_at=activity_at, settled=True, position=position)
+    return RoleReview(
+        at=0.0, activity_at=activity_at, settled=True, position=position, seen_at=now
+    )
 
 
 def settle(
-    last: RoleReview, *, status: str, activity_at: int, position: int, user_turns: int
+    last: RoleReview, *, status: str, activity_at: int, position: int, new_turns: int
 ) -> None:
     """Absorb the review turn once the session is idle after it.
 
-    :param user_turns: User turns added since the review was sent. Only when the review
-        prompt is the one is the turn absorbed; when a person also wrote, nothing is,
-        so the next review (after the interval) covers what they asked.
+    :param new_turns: Turns since the review was sent that count as new work (see
+        ``is_housekeeping_turn``). With none, the turn is absorbed; when a person also
+        wrote, nothing is, so the next review (after the interval) covers what they asked.
     """
     if last.settled or status != "idle" or position <= last.position:
         return
     last.settled = True
-    if user_turns <= 1:
+    if new_turns == 0:
         last.activity_at, last.position = activity_at, position
+
+
+def absorb_housekeeping(last: RoleReview, *, activity_at: int, position: int, now: float) -> None:
+    """Fold turns that are only the server's housekeeping notes into the baseline."""
+    last.activity_at, last.position, last.seen_at = activity_at, position, now
 
 
 def review_due(

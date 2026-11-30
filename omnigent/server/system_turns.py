@@ -36,3 +36,26 @@ def system_turn(text: str, label: str, *, own_headers: Iterable[str] = ()) -> st
         if text.startswith(opening) and text[len(opening) : len(opening) + 1] in (" ", "\n"):
             return f"{SYSTEM_HEADER_PREFIX}{header}]\n{text[len(opening) + 1 :].lstrip(chr(10))}"
     return f"{SYSTEM_HEADER_PREFIX}{label}]\n{text}"
+
+
+# Labels of the server's housekeeping notes: they carry nothing a person or another
+# session said, so they aren't new work for a role (a memory review skips them).
+# Relayed Slack and Lead messages and file-comment hand-offs do carry requests.
+HOUSEKEEPING_LABELS = frozenset(
+    {
+        "Reliability check",
+        "Memory review",
+        "Branch merge",
+        "Landing queue",
+        "Catch-up",
+        "Lead handoff",
+    }
+)
+
+
+def is_housekeeping_turn(text: str) -> bool:
+    """Whether *text* is one of the server's housekeeping notes, marked or from before."""
+    return any(
+        text.startswith((f"{SYSTEM_HEADER_PREFIX}{label}]", f"[{label}]"))
+        for label in HOUSEKEEPING_LABELS
+    )
