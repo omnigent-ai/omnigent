@@ -38,6 +38,61 @@ const settle = () =>
     setTimeout(resolve, 0);
   });
 
+/**
+ * A PR overview read through the real priority layer: a list row watches it as a background
+ * read and the page as an interactive one. Each read records its priority and signal.
+ */
+function prioritizedRead(client: QueryClient, queryKey: readonly unknown[]) {
+  const reads: { priority: CodeHostReadPriority; signal: AbortSignal }[] = [];
+  const answers: ((value: string) => void)[] = [];
+  const options = (listRow: boolean) => ({
+    queryKey,
+    queryFn: ({ signal }: { signal: AbortSignal }) =>
+      readAtObservedPriority(
+        client,
+        queryKey,
+        (priority) =>
+          new Promise<string>((resolve) => {
+            reads.push({ priority, signal });
+            answers.push(resolve);
+          }),
+      ),
+    meta: infoReadMeta(listRow),
+    retry: false,
+  });
+  const observe = (listRow: boolean) =>
+    new QueryObserver(client, options(listRow)).subscribe(() => {});
+  return {
+    reads,
+    priorities: () => reads.map(({ priority }) => priority),
+    observeRow: () => observe(true),
+    observePage: () => observe(false),
+    answerLatest: (value: string) => answers.at(-1)!(value),
+  };
+}
+
+/** A read of `url` that waits its turn in the host's queue, recording when it starts. */
+function queuedRead(
+  client: QueryClient,
+  url: string,
+  log: { started: string[]; answers: (() => void)[] },
+) {
+  return new QueryObserver(client, {
+    queryKey: ["pr-page-github-info", "conv_1", url],
+    queryFn: ({ signal }) =>
+      pullRequestReads.run(
+        pullRequestReadKey("conv_1", url),
+        signal,
+        () =>
+          new Promise<string>((resolve) => {
+            log.started.push(url);
+            log.answers.push(() => resolve(url));
+          }),
+      ),
+    retry: false,
+  }).subscribe(() => {});
+}
+
 describe("holdPullRequestReads", () => {
   let client: QueryClient;
   beforeEach(() => {
@@ -132,68 +187,108 @@ describe("holdPullRequestReads", () => {
   });
 
   it("keeps the read running as the page's own watch would read it again at a higher priority", async () => {
-    // A list row's overview read goes out as a background one; the page wants it interactive.
     const key = ["pr-page-github-info", "conv_1", PR];
-    const reads: { priority: CodeHostReadPriority; signal: AbortSignal }[] = [];
-    let answer: (value: string) => void = () => {};
-    const options = (listRow: boolean) => ({
-      queryKey: key,
-      queryFn: ({ signal }: { signal: AbortSignal }) =>
-        readAtObservedPriority(
-          client,
-          key,
-          (priority) =>
-            new Promise<string>((resolve) => {
-              reads.push({ priority, signal });
-              answer = resolve;
-            }),
-        ),
-      meta: infoReadMeta(listRow),
-      retry: false,
-    });
-    const stopRow = new QueryObserver(client, options(true)).subscribe(() => {});
+    const read = prioritizedRead(client, key);
+    const stopRow = read.observeRow();
     await settle();
     holdPullRequestReads(client, "conv_1", PR);
     stopRow();
-    const stopPage = new QueryObserver(client, options(false)).subscribe(() => {});
+    const stopPage = read.observePage();
     await settle();
-    expect(reads.map(({ priority }) => priority)).toEqual(["background"]);
-    expect(reads[0]!.signal.aborted).toBe(false);
-    answer("answer");
+    expect(read.priorities()).toEqual(["background"]);
+    expect(read.reads[0]!.signal.aborted).toBe(false);
+    read.answerLatest("answer");
     await settle();
     expect(client.getQueryData(key)).toBe("answer");
     stopPage();
   });
 
-  it("moves a held read still waiting in the host's queue to its front", async () => {
-    const started: string[] = [];
-    const answers: (() => void)[] = [];
-    const queued = (url: string) =>
-      new QueryObserver(client, {
-        queryKey: ["pr-page-github-info", "conv_1", url],
-        queryFn: ({ signal }) =>
-          pullRequestReads.run(
-            pullRequestReadKey("conv_1", url),
-            signal,
-            () =>
-              new Promise<string>((resolve) => {
-                started.push(url);
-                answers.push(() => resolve(url));
-              }),
-          ),
-        retry: false,
-      }).subscribe(() => {});
-    // Two background reads take the queue's slots, so the PR's waits behind them.
-    const busy = [queued(OTHER), queued("https://github.com/acme/app/pull/9")];
-    const stopRow = queued(PR);
+  it("lets the page's watch promote the PR's next read once the held one has answered", async () => {
+    const key = ["pr-page-github-info", "conv_1", PR];
+    const read = prioritizedRead(client, key);
+    const stopRow = read.observeRow();
     await settle();
-    expect(started).not.toContain(PR);
+    holdPullRequestReads(client, "conv_1", PR);
+    stopRow();
+    const stopPage = read.observePage();
+    await settle();
+    read.answerLatest("first");
+    await settle();
+    stopPage();
+    // The row reads the PR again later, and the page opens while that read is out.
+    const stopNextRow = read.observeRow();
+    await settle();
+    expect(read.priorities()).toEqual(["background", "background"]);
+    const stopNextPage = read.observePage();
+    await settle();
+    expect(read.priorities()).toEqual(["background", "background", "interactive"]);
+    expect(read.reads[1]!.signal.aborted).toBe(true);
+    read.answerLatest("second");
+    await settle();
+    stopNextRow();
+    stopNextPage();
+  });
+
+  it("lets the page's watch promote the held read once the hold has run out", async () => {
+    const key = ["pr-page-github-info", "conv_1", PR];
+    const read = prioritizedRead(client, key);
+    const stopRow = read.observeRow();
+    await settle();
+    holdPullRequestReads(client, "conv_1", PR, 10);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 20);
+    });
+    const stopPage = read.observePage();
+    await settle();
+    expect(read.priorities()).toEqual(["background", "interactive"]);
+    expect(read.reads[0]!.signal.aborted).toBe(true);
+    read.answerLatest("answer");
+    await settle();
+    stopRow();
+    stopPage();
+  });
+
+  it("moves a held read still waiting in the host's queue to its front", async () => {
+    const log = { started: [] as string[], answers: [] as (() => void)[] };
+    // Two background reads take the queue's slots, so the PR's waits behind them.
+    const busy = [
+      queuedRead(client, OTHER, log),
+      queuedRead(client, "https://github.com/acme/app/pull/9", log),
+    ];
+    const stopRow = queuedRead(client, PR, log);
+    await settle();
+    expect(log.started).not.toContain(PR);
     holdPullRequestReads(client, "conv_1", PR);
     stopRow();
     await settle();
-    expect(started).toContain(PR);
-    for (const answerRead of answers) answerRead();
+    expect(log.started).toContain(PR);
+    for (const answer of log.answers) answer();
     await settle();
+    for (const stop of busy) stop();
+  });
+
+  it("gives up the PR's place at the front of the queue once its held read answers", async () => {
+    const log = { started: [] as string[], answers: [] as (() => void)[] };
+    const first = queuedRead(client, PR, log);
+    await settle();
+    holdPullRequestReads(client, "conv_1", PR);
+    log.answers.shift()!();
+    await settle();
+    first();
+    // With the queue's slots taken, a later background read of the PR waits its turn.
+    const busy = [
+      queuedRead(client, OTHER, log),
+      queuedRead(client, "https://github.com/acme/app/pull/9", log),
+    ];
+    await settle();
+    log.started.length = 0;
+    client.removeQueries({ queryKey: ["pr-page-github-info", "conv_1", PR] });
+    const later = queuedRead(client, PR, log);
+    await settle();
+    expect(log.started).not.toContain(PR);
+    for (const answer of log.answers) answer();
+    await settle();
+    later();
     for (const stop of busy) stop();
   });
 
