@@ -15,7 +15,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { MemoryRouter, useLocation } from "react-router-dom";
+import { Link, MemoryRouter, useLocation } from "react-router-dom";
 import type * as IdentityApi from "@/lib/identity";
 import { PANE_CORNERS_STORAGE_KEY, paneCornersPreference } from "@/lib/paneCornersPreference";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -95,8 +95,12 @@ const mocks = vi.hoisted(() => ({
   // The search text each list fetch was keyed by, kept apart from conversationQuery.
   conversationSearch: vi.fn(),
   listError: false,
+  listLoading: false,
+  nextPageError: false,
   refetch: vi.fn(),
   archiveFails: false,
+  // When set, unarchive requests settle only once this resolves.
+  archiveGate: null as Promise<void> | null,
 }));
 
 vi.mock("next-themes", () => ({
@@ -190,20 +194,20 @@ vi.mock("@/hooks/useConversations", async () => {
       // otherwise serve a single page of `mocks.conversations`.
       const source = mocks.pages ?? [mocks.conversations];
       const [shown, setShown] = useState(1);
-      // Mirrors the server's case-insensitive title match for ?search_query=.
+      // Approximates the server's case-insensitive ?search_query= match using titles only.
       const matches = (c: Conversation) =>
         !searchQuery || (c.title ?? "").toLowerCase().includes(searchQuery.toLowerCase());
-      const pages = mocks.listError
-        ? []
-        : source.slice(0, shown).map((rows) => ({
-            data: rows.filter(
-              (c) => (!project || c.labels?.["omni_project"] === project) && matches(c),
-            ),
-          }));
+      // A failed fetch keeps the pages already loaded, as useInfiniteQuery does.
+      const pages = source.slice(0, shown).map((rows) => ({
+        data: rows.filter(
+          (c) => (!project || c.labels?.["omni_project"] === project) && matches(c),
+        ),
+      }));
       return {
-        data: { pages },
-        isLoading: false,
-        isError: mocks.listError,
+        data: mocks.listLoading ? undefined : { pages },
+        isLoading: mocks.listLoading,
+        isError: mocks.listError || mocks.nextPageError,
+        isFetchNextPageError: mocks.nextPageError,
         refetch: mocks.refetch,
         hasNextPage: shown < source.length || mocks.hasNextPage,
         isFetchingNextPage: false,
@@ -220,11 +224,11 @@ vi.mock("@/hooks/useConversations", async () => {
     // Only mutateAsync: per-call mutate callbacks never run in the app, because the
     // unarchived row unmounts before the request settles.
     useArchiveConversation: () => ({
-      mutateAsync: (vars: { id: string; archived: boolean }) => {
+      mutateAsync: async (vars: { id: string; archived: boolean }) => {
         mocks.archiveMutate(vars);
-        return mocks.archiveFails
-          ? Promise.reject(new Error("PATCH failed"))
-          : Promise.resolve({ id: vars.id, archived: vars.archived, updated_at: 1 });
+        await mocks.archiveGate;
+        if (mocks.archiveFails) throw new Error("PATCH failed");
+        return { id: vars.id, archived: vars.archived, updated_at: 1 };
       },
       isPending: false,
     }),
@@ -341,7 +345,7 @@ function expectSearchToMatchAdminViewSwitch() {
   expect(screen.getByTestId("search-offers-admin-view")).toHaveTextContent(String(shown));
 }
 
-function renderPage(path = "/settings") {
+function renderPage(path = "/settings", extra?: ReactNode) {
   // The Appearance section lists the agent catalog (picker visibility), so the
   // page needs a query client like it has in the real app. Retries off so a
   // failed fetch surfaces as an empty list instead of hanging the test.
@@ -357,6 +361,7 @@ function renderPage(path = "/settings") {
             <SettingsPage />
             <LocationProbe />
             <AdminViewSearchProbe />
+            {extra}
           </MemoryRouter>
         </Embed>
       </TooltipProvider>
@@ -397,7 +402,10 @@ beforeEach(() => {
   mocks.hasNextPage = false;
   mocks.conversationSearch.mockReset();
   mocks.listError = false;
+  mocks.listLoading = false;
+  mocks.nextPageError = false;
   mocks.archiveFails = false;
+  mocks.archiveGate = null;
   mocks.refetch.mockReset();
   delete (window as unknown as Record<string, unknown>).omnigentDesktop;
 });
@@ -2257,33 +2265,6 @@ describe("SettingsPage", () => {
     ).toContain("Databricks status is unavailable.");
   });
 
-  it("lists archived sessions and unarchives on click", async () => {
-    mocks.conversations = [
-      conv("conv_active"),
-      conv("conv_archived", { archived: true, title: "Old chat" }),
-    ];
-    renderPage("/settings/archived");
-
-    expect(mocks.conversationQuery).toHaveBeenLastCalledWith({
-      includeArchived: true,
-      project: undefined,
-      visibility: "archived",
-    });
-    const rows = screen.getAllByTestId("archived-row");
-    expect(rows).toHaveLength(1);
-    expect(within(rows[0]).getByText("Old chat")).toBeInTheDocument();
-
-    fireEvent.click(screen.getByTestId("unarchive-conversation"));
-    expect(mocks.archiveMutate.mock.calls[0][0]).toEqual({
-      id: "conv_archived",
-      archived: false,
-    });
-    // Unarchiving opens the restored session once the request settles.
-    await waitFor(() =>
-      expect(screen.getByTestId("location").textContent).toBe("/c/conv_archived"),
-    );
-  });
-
   it("stays on Archived when unarchiving fails", async () => {
     mocks.archiveFails = true;
     mocks.conversations = [conv("conv_archived", { archived: true, title: "Old chat" })];
@@ -2293,6 +2274,20 @@ describe("SettingsPage", () => {
     await waitFor(() => expect(mocks.archiveMutate).toHaveBeenCalled());
     await act(async () => {});
     expect(screen.getByTestId("location").textContent).toBe("/settings/archived");
+  });
+
+  it("leaves the user where they went if they move on before unarchiving finishes", async () => {
+    let settle!: () => void;
+    mocks.archiveGate = new Promise<void>((resolve) => {
+      settle = resolve;
+    });
+    mocks.conversations = [conv("conv_archived", { archived: true, title: "Old chat" })];
+    renderPage("/settings/archived", <Link to="/settings/appearance">Leave</Link>);
+
+    fireEvent.click(screen.getByTestId("unarchive-conversation"));
+    fireEvent.click(screen.getByRole("link", { name: "Leave" }));
+    await act(async () => settle());
+    expect(screen.getByTestId("location").textContent).toBe("/settings/appearance");
   });
 
   it("deletes an archived session after confirming, with no row-click navigation", () => {
@@ -2427,31 +2422,57 @@ describe("SettingsPage", () => {
     expect(mocks.fetchNextPage).toHaveBeenCalled();
   });
 
-  it("searches archived sessions and unarchives a match", async () => {
+  it("lists archived sessions, searches them once typing pauses, and unarchives a match", async () => {
     mocks.conversations = [
+      conv("conv_active", { title: "Deploy notes" }),
       conv("conv_deploy", { archived: true, title: "Deploy checklist" }),
       conv("conv_lunch", { archived: true, title: "Lunch plans" }),
     ];
+    vi.useFakeTimers();
+    try {
+      renderPage("/settings/archived");
+      expect(mocks.conversationQuery).toHaveBeenLastCalledWith({
+        includeArchived: true,
+        project: undefined,
+        visibility: "archived",
+      });
+      // Active sessions stay out of the Archived list.
+      expect(screen.getAllByTestId("archived-row")).toHaveLength(2);
+
+      fireEvent.change(screen.getByRole("searchbox", { name: "Search archived sessions" }), {
+        target: { value: "  deploy " },
+      });
+      act(() => vi.advanceTimersByTime(299));
+      expect(mocks.conversationSearch).toHaveBeenLastCalledWith("");
+      // The trimmed query reaches the list once typing pauses.
+      act(() => vi.advanceTimersByTime(1));
+      expect(mocks.conversationSearch).toHaveBeenLastCalledWith("deploy");
+      const rows = screen.getAllByTestId("archived-row");
+      expect(rows).toHaveLength(1);
+      expect(within(rows[0]).getByText("Deploy checklist")).toBeInTheDocument();
+
+      fireEvent.click(within(rows[0]).getByTestId("unarchive-conversation"));
+      expect(mocks.archiveMutate.mock.calls[0][0]).toEqual({
+        id: "conv_deploy",
+        archived: false,
+      });
+      // Unarchiving opens the restored session once the request settles.
+      await act(async () => {});
+      expect(screen.getByTestId("location").textContent).toBe("/c/conv_deploy");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("says it's searching while a search loads", async () => {
+    mocks.listLoading = true;
     renderPage("/settings/archived");
-    expect(screen.getAllByTestId("archived-row")).toHaveLength(2);
+    expect(screen.getByText("Loading…")).toBeInTheDocument();
 
     fireEvent.change(screen.getByRole("searchbox", { name: "Search archived sessions" }), {
-      target: { value: "  deploy " },
+      target: { value: "deploy" },
     });
-    // The trimmed query reaches the list once typing pauses.
-    await waitFor(() => expect(mocks.conversationSearch).toHaveBeenLastCalledWith("deploy"));
-    const rows = screen.getAllByTestId("archived-row");
-    expect(rows).toHaveLength(1);
-    expect(within(rows[0]).getByText("Deploy checklist")).toBeInTheDocument();
-    expect(mocks.conversationQuery).toHaveBeenLastCalledWith({
-      includeArchived: true,
-      project: undefined,
-      visibility: "archived",
-    });
-
-    fireEvent.click(within(rows[0]).getByTestId("unarchive-conversation"));
-    expect(mocks.archiveMutate.mock.calls[0][0]).toEqual({ id: "conv_deploy", archived: false });
-    await waitFor(() => expect(screen.getByTestId("location").textContent).toBe("/c/conv_deploy"));
+    expect(await screen.findByText("Searching…")).toBeInTheDocument();
   });
 
   it("names the query when nothing matches and restores the list on clear", async () => {
@@ -2495,13 +2516,36 @@ describe("SettingsPage", () => {
     renderPage("/settings/archived");
     mocks.listError = true;
     fireEvent.change(screen.getByRole("searchbox", { name: "Search archived sessions" }), {
-      target: { value: "alpha" },
+      target: { value: "zebra" },
     });
 
     expect(await screen.findByText("Couldn't search archived sessions.")).toBeInTheDocument();
     expect(screen.queryByText(/No archived sessions/)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(mocks.refetch).toHaveBeenCalled();
+  });
+
+  it("flags a failed refresh above the results it still shows", () => {
+    mocks.listError = true;
+    mocks.conversations = [conv("conv_a", { archived: true, title: "Alpha chat" })];
+    renderPage("/settings/archived");
+
+    expect(screen.getByText("Couldn't refresh archived sessions.")).toBeInTheDocument();
+    expect(screen.getByTestId("archived-row")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(mocks.refetch).toHaveBeenCalled();
+  });
+
+  it("retries loading the next page when that is what failed", () => {
+    mocks.nextPageError = true;
+    mocks.hasNextPage = true;
+    mocks.conversations = [conv("conv_a", { archived: true, title: "Alpha chat" })];
+    renderPage("/settings/archived");
+
+    expect(screen.getByText("Couldn't load more archived sessions.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(mocks.fetchNextPage).toHaveBeenCalled();
+    expect(mocks.refetch).not.toHaveBeenCalled();
   });
 
   it("keeps Load more available when page 1 has only active rows, then pages to archived", () => {

@@ -161,7 +161,8 @@ the header menu), and each place is a separate entry point.
 - `archive`: archived sessions leave the main list and appear in the archived
   view (Settings › Archived), which can be searched by title or message text,
   filtered by project, and paged. A search with no match names the query;
-  clearing it restores the list. On a server with worktree
+  clearing it restores the list. A failed load or search shows Retry instead
+  of an empty list. On a server with worktree
   cleanup, archiving a session that has a git worktree first asks whether to
   also delete the worktree (the branch is kept); Remember my choice saves the
   answer, which Settings → Git can change later. Archiving a session whose agent
@@ -197,7 +198,7 @@ the header menu), and each place is a separate entry point.
   Live side chats accept pasted images in every reply text field.
 - `unarchive`: offered on archived rows, in bulk selection, and in the header
   menu of an archived session. Unarchiving a row in Settings › Archived opens
-  the restored session. An archived session opened from ⌘K search or a
+  the restored session, unless you have moved on before it finishes. An archived session opened from ⌘K search or a
   link also gets its row on the live sidebar views while it is open, outside
   Pinned and project folders, so you can unarchive it from that row. A shared
   session opened from search lists on All and Shared, without Unarchive unless

@@ -221,7 +221,7 @@ import {
 } from "@/hooks/useConversations";
 import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { absoluteTime } from "@/lib/relativeTime";
-import { useNavigate } from "@/lib/routing";
+import { useLocation, useNavigate } from "@/lib/routing";
 import { useSettingsRoute } from "@/shell/settingsNav";
 import { ImportSessionsPanel } from "@/shell/ImportSessionsPanel";
 import { isThemeMode, normalizeThemeMode, type ThemeMode } from "@/components/theme/themeMode";
@@ -3358,12 +3358,50 @@ function archivedEmptyMessage(searchQuery: string, project: string | undefined):
   return project ? "No archived sessions in this project." : "No archived sessions.";
 }
 
+/** The Archived list's message when the loaded page holds no archived rows but more pages exist. */
+function archivedPageEmptyMessage(searchQuery: string, project: string | undefined): string {
+  if (searchQuery) return "No matching archived sessions on this page.";
+  return project
+    ? "No archived sessions in this project on this page."
+    : "No archived sessions on this page.";
+}
+
+/** What went wrong loading the Archived list, given what it still shows. */
+function archivedLoadErrorMessage(
+  searchQuery: string,
+  hasRows: boolean,
+  loadingMore: boolean,
+): string {
+  if (loadingMore) return "Couldn't load more archived sessions.";
+  if (hasRows) {
+    return searchQuery ? "Couldn't refresh this search." : "Couldn't refresh archived sessions.";
+  }
+  return searchQuery ? "Couldn't search archived sessions." : "Couldn't load archived sessions.";
+}
+
+/** `checkpoint()` returns a check that holds while the user stays put and this stays mounted. */
+function useLocationCheckpoint(): () => () => boolean {
+  const { key } = useLocation();
+  const currentKey = useRef<string | null>(key);
+  useEffect(() => {
+    currentKey.current = key;
+    return () => {
+      currentKey.current = null;
+    };
+  }, [key]);
+  return useCallback(() => {
+    const keyAtCheckpoint = currentKey.current;
+    return () => keyAtCheckpoint !== null && currentKey.current === keyAtCheckpoint;
+  }, []);
+}
+
 function ArchivedSection() {
   // `undefined` = all projects; a name scopes the list to that project.
   const [project, setProject] = useState<string | undefined>(undefined);
   // Matches titles and message text server-side, as the sidebar and ⌘K search do.
   const [searchInput, setSearchInput] = useState("");
   const searchQuery = useDebouncedValue(searchInput.trim(), ARCHIVED_SEARCH_DEBOUNCE_MS);
+  const locationCheckpoint = useLocationCheckpoint();
   const [retentionDays, setRetentionDays] = useState<number | null>(() => readRetentionDays());
   const [deleteExpiredOpen, setDeleteExpiredOpen] = useState(false);
   const bulkDelete = useBulkDeleteConversations();
@@ -3480,6 +3518,27 @@ function ArchivedSection() {
       return next.size === prev.size ? prev : next;
     });
   }, [archived]);
+
+  // A failed search must not read as "no matches", nor stale rows as current ones.
+  const loadError = listQuery.isError && (
+    <div className="mb-3 flex items-center gap-3">
+      <p className="text-ui text-muted-foreground">
+        {archivedLoadErrorMessage(searchQuery, archived.length > 0, listQuery.isFetchNextPageError)}
+      </p>
+      <Button
+        {...settingsControlProps(ARCHIVED_SESSIONS_ENTRY, "retry")}
+        type="button"
+        variant="outline"
+        size="sm"
+        data-testid="archived-retry"
+        onClick={() =>
+          void (listQuery.isFetchNextPageError ? listQuery.fetchNextPage() : listQuery.refetch())
+        }
+      >
+        Retry
+      </Button>
+    </div>
+  );
 
   return (
     <SettingsItem entry={ARCHIVED_SESSIONS_ENTRY}>
@@ -3669,24 +3728,7 @@ function ArchivedSection() {
         {listQuery.isLoading ? (
           <p className="text-ui text-muted-foreground">{searchQuery ? "Searching…" : "Loading…"}</p>
         ) : listQuery.isError && archived.length === 0 ? (
-          // A timed-out search must not read as "no matches".
-          <div className="flex items-center gap-3">
-            <p className="text-ui text-muted-foreground">
-              {searchQuery
-                ? "Couldn't search archived sessions."
-                : "Couldn't load archived sessions."}
-            </p>
-            <Button
-              {...settingsControlProps(ARCHIVED_SESSIONS_ENTRY, "retry")}
-              type="button"
-              variant="outline"
-              size="sm"
-              data-testid="archived-retry"
-              onClick={() => void listQuery.refetch()}
-            >
-              Retry
-            </Button>
-          </div>
+          loadError
         ) : archived.length === 0 && !listQuery.hasNextPage ? (
           // Definitive empty only when there are no archived rows AND no further
           // pages to fetch.
@@ -3695,6 +3737,7 @@ function ArchivedSection() {
           </p>
         ) : (
           <>
+            {loadError}
             {archived.length > 0 && (
               <div className="flex flex-col gap-4">
                 {groupedArchived.map((group) => (
@@ -3712,6 +3755,7 @@ function ArchivedSection() {
                             selectionMode={selectionMode}
                             isSelected={selectedIds.has(conv.id)}
                             onToggleSelected={toggleSelected}
+                            locationCheckpoint={locationCheckpoint}
                           />
                         ))}
                       </ul>
@@ -3726,11 +3770,7 @@ function ArchivedSection() {
               // onto later pages, so a page with none isn't the end. Offer to page
               // forward instead of dead-ending on the definitive empty state.
               <p className="text-ui text-muted-foreground">
-                {searchQuery
-                  ? "No matching archived sessions on this page."
-                  : project
-                    ? "No archived sessions in this project on this page."
-                    : "No archived sessions on this page."}
+                {archivedPageEmptyMessage(searchQuery, project)}
               </p>
             )}
             {/* Keep the pager visible whenever more pages exist, independent of the
@@ -3946,12 +3986,15 @@ function ArchivedRow({
   selectionMode,
   isSelected,
   onToggleSelected,
+  locationCheckpoint,
 }: {
   conversation: Conversation;
   cutoff: number | null;
   selectionMode: boolean;
   isSelected: boolean;
   onToggleSelected: (id: string) => void;
+  /** From the Archived list, which stays mounted after this row leaves it. */
+  locationCheckpoint: () => () => boolean;
 }) {
   const isExpired = cutoff !== null && archivedAtSeconds(conversation) < cutoff;
   const navigate = useNavigate();
@@ -4020,15 +4063,18 @@ function ArchivedRow({
             className="gap-1.5 dark:bg-secondary dark:hover:bg-secondary/80"
             data-testid="unarchive-conversation"
             disabled={busy}
-            // Unarchiving drops this row from the list before the request settles, and
-            // react-query skips mutate's own callbacks once the row unmounts.
-            onClick={() =>
+            onClick={() => {
+              // The row leaves the list before the request settles, so react-query would skip
+              // mutate's callbacks. Open the session only if the user is still on Archived.
+              const stillOnArchived = locationCheckpoint();
               void archive.mutateAsync({ id: conversation.id, archived: false }).then(
-                () => navigate(`/c/${conversation.id}`),
+                () => {
+                  if (stillOnArchived()) navigate(`/c/${conversation.id}`);
+                },
                 // useArchiveConversation already reports the failure.
                 () => undefined,
-              )
-            }
+              );
+            }}
           >
             <ArchiveRestoreIcon className="size-3.5" />
             Unarchive

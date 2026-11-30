@@ -19,16 +19,19 @@ def test_search_finds_an_archived_session_and_unarchives_it(
     deploy = f"Deploy checklist {uniq}"
     deploy_in_project = f"Deploy rollback notes {uniq}"
     lunch = f"Lunch plans {uniq}"
-    session_ids = [
-        seed_archived_session(live_server, title=deploy, project=None),
-        seed_archived_session(live_server, title=deploy_in_project, project=project),
-        seed_archived_session(live_server, title=lunch, project=None),
-    ]
+    session_ids: list[str] = []
     try:
+        session_ids.append(seed_archived_session(live_server, title=deploy, project=None))
+        session_ids.append(
+            seed_archived_session(live_server, title=deploy_in_project, project=project)
+        )
+        session_ids.append(seed_archived_session(live_server, title=lunch, project=None))
         page: Page = request.getfixturevalue("page")
-        page.goto(f"{live_server}/settings/archived")
+        # A link to the search part, as Settings search sends, opens Archived focused on it.
+        page.goto(f"{live_server}/settings/archived#archived-sessions:search")
         rows = page.get_by_test_id("archived-row")
         search = page.get_by_role("searchbox", name="Search archived sessions")
+        expect(search).to_be_focused()
         for title in (deploy, deploy_in_project, lunch):
             expect(rows.filter(has_text=title)).to_have_count(1)
 

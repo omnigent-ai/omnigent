@@ -33,11 +33,10 @@ def archived_title(live_server: str) -> Iterator[str]:
         # A hidden part falls back to the row's first control, the search box.
         ("archived-sessions:exitSelection", "Search archived sessions"),
         ("archived-sessions:retention", "Mark archived sessions as expired after"),
-        ("archived-sessions:search", "Search archived sessions"),
         # Select shows only once the archived list arrives, and takes focus over then.
         ("archived-sessions:select", "Select"),
     ],
-    ids=["row", "hidden-part-falls-back", "part", "search-part", "part-shown-once-loaded"],
+    ids=["row", "hidden-part-falls-back", "part", "part-shown-once-loaded"],
 )
 def test_a_link_to_archived_sessions_opens_it_at_its_control(
     page: Page, live_server: str, archived_title: str, target: str, focused: str
