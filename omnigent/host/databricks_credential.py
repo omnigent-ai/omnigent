@@ -100,16 +100,17 @@ def _fetch(server: str, host_id: str, host_token: str) -> dict | None:
             )
         except httpx.TransportError:
             continue
-        except httpx.HTTPError:
+        except (httpx.HTTPError, httpx.InvalidURL):
             return None
         if resp.status_code == 429 or resp.status_code >= 500:
             continue
         if resp.status_code != 200:
             return None
         try:
-            return resp.json()
+            data = resp.json()
         except ValueError:
             return None
+        return data if isinstance(data, dict) else None
     return None
 
 

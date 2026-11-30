@@ -1832,6 +1832,17 @@ def test_codex_legacy_databricks_profile_fails_without_broker_policy(
         _build_codex_spawn_env(spec, workdir=None)
 
 
+def _use_default_databrickscfg(monkeypatch: pytest.MonkeyPatch, home: Path) -> Path:
+    """Point the default Databricks config, the only one the Codex signer path reads, at *home*."""
+    from omnigent.onboarding import databricks_config
+
+    cfg = home / ".databrickscfg"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("DATABRICKS_CONFIG_FILE", raising=False)
+    monkeypatch.setattr(databricks_config, "_DATABRICKSCFG_PATH", cfg)
+    return cfg
+
+
 @pytest.mark.parametrize(
     "failure_kind,repair",
     [
@@ -1840,6 +1851,7 @@ def test_codex_legacy_databricks_profile_fails_without_broker_policy(
         ("profile", "Set the Databricks provider's 'profile'"),
         ("connection", "Connect Databricks"),
         ("malformed_connection", "Connect Databricks"),
+        ("override_connection", "Connect Databricks"),
         ("state", "Codex setup"),
     ],
 )
@@ -1864,10 +1876,17 @@ def test_codex_signer_configuration_failures_keep_fixed_repair_guidance(
     elif failure_kind == "worker_egress":
         policy.egress_rules = ["POST provider.example.test/**"]
     elif failure_kind.endswith("connection"):
-        cfg = tmp_path / ".databrickscfg"
-        monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg))
+        from omnigent.host import databricks_credential as dc
+
+        cfg = _use_default_databrickscfg(monkeypatch, tmp_path)
         if failure_kind == "malformed_connection":
             cfg.write_text("token = private-cfg-line\n")
+        elif failure_kind == "override_connection":
+            override = tmp_path / "custom" / ".databrickscfg"
+            workspace = "https://workspace.example.com"
+            assert dc._write_profile(override, workspace)
+            assert dc._write_sidecar(override, "https://srv.example.com", "hid", "tok", workspace)
+            monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(override))
 
     with pytest.raises(CodexSignerConfigurationError) as raised:
         _apply_codex_provider_env({}, spec, provider)
@@ -1925,12 +1944,8 @@ def test_codex_spec_databricks_auth_routes_via_synthesized_provider(
         from omnigent.host import databricks_credential as dc
         from omnigent.onboarding import databricks_config
 
-        # The signer path supports only the default config location.
         profile = dc.HOST_DATABRICKS_PROFILE
-        cfg = config_home / ".databrickscfg"
-        monkeypatch.setenv("HOME", str(config_home))
-        monkeypatch.delenv("DATABRICKS_CONFIG_FILE", raising=False)
-        monkeypatch.setattr(databricks_config, "_DATABRICKSCFG_PATH", cfg)
+        cfg = _use_default_databrickscfg(monkeypatch, config_home)
         workspace_lookup = {"wraps": databricks_config.get_workspace_url_for_profile}
         assert dc._write_profile(cfg, workspace)
         assert dc._write_sidecar(cfg, "https://srv.example.com", "hid", "launch-tok", workspace)

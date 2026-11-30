@@ -584,7 +584,8 @@ class CodexSignerConfigurationError(OmnigentError):
             ),
             "connection": (
                 "signer-backed Codex with connection: databricks requires the session owner's "
-                "Databricks connection on this host. Connect Databricks and retry."
+                "Databricks connection in ~/.databrickscfg on this host. "
+                "Connect Databricks and retry."
             ),
             "state": (
                 "signer-backed Codex requires configured provider state. "

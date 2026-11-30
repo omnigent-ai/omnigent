@@ -9,6 +9,7 @@ import stat
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 
 from omnigent.inner._proc import process_alive
@@ -454,28 +455,45 @@ printf 'opaque-token-value\\n'
     assert f"NETRC={os.devnull}" in child_env
 
 
+_OTHER_WORKSPACE = "https://other-workspace.example.com"
+_CONNECTED = {"connected": True, "token": "broker-bearer"}
+
+
 @pytest.mark.parametrize(
-    ("broker_workspace", "expected"),
-    [(_HOST, "broker-bearer"), ("https://other-workspace.example.com", "helper-token")],
+    ("sidecar_workspace", "broker_response", "expected"),
+    [
+        (_HOST, {**_CONNECTED, "workspace_host": _HOST}, "broker-bearer"),
+        (_HOST, {**_CONNECTED, "workspace_host": _OTHER_WORKSPACE}, "helper-token"),
+        (_HOST, {"connected": False}, "helper-token"),
+        (_HOST, ["unexpected"], "helper-token"),
+        (_HOST, httpx.InvalidURL("Invalid port"), "helper-token"),
+        (_OTHER_WORKSPACE, {**_CONNECTED, "workspace_host": _HOST}, "helper-token"),
+    ],
+    ids=["match", "broker-other", "disconnected", "non-object", "invalid-url", "sidecar-other"],
 )
 async def test_connect_profile_mints_from_broker_for_its_workspace(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    broker_workspace: str,
+    sidecar_workspace: str,
+    broker_response: object,
     expected: str,
 ) -> None:
     from omnigent.host import databricks_credential as dc
 
     cfg = tmp_path / ".databrickscfg"
     assert dc._write_profile(cfg, _HOST)
-    assert dc._write_sidecar(cfg, "https://srv.example.com", "hid", "launch-tok", _HOST)
-    fetches: list[tuple[str, str, str]] = []
+    assert dc._write_sidecar(
+        cfg, "https://srv.example.com", "hid", "launch-tok", sidecar_workspace
+    )
+    requests: list[str] = []
 
-    def _fetch(server: str, host_id: str, host_token: str) -> tuple[str, str]:
-        fetches.append((server, host_id, host_token))
-        return broker_workspace, "broker-bearer"
+    def _get(url: str, **_kwargs: object) -> httpx.Response:
+        requests.append(url)
+        if isinstance(broker_response, Exception):
+            raise broker_response
+        return httpx.Response(200, json=broker_response)
 
-    monkeypatch.setattr(dc, "fetch_broker_bearer", _fetch)
+    monkeypatch.setattr(dc.httpx, "get", _get)
     helper = tmp_path / "profile-auth"
     helper.write_text("#!/bin/sh\nprintf 'helper-token\\n'\n", encoding="utf-8")
     helper.chmod(0o700)
@@ -489,7 +507,8 @@ async def test_connect_profile_mints_from_broker_for_its_workspace(
     )
 
     assert token == expected
-    assert fetches == [("https://srv.example.com", "hid", "launch-tok")]
+    broker_url = "https://srv.example.com/v1/hosts/hid/credentials/databricks"
+    assert requests == ([] if sidecar_workspace != _HOST else [broker_url])
 
 
 async def test_ucode_helper_gets_an_owned_process_group(

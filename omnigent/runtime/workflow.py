@@ -370,8 +370,12 @@ def _connected_databricks_profile() -> str | None:
     import configparser
 
     from omnigent.host.databricks_credential import HOST_DATABRICKS_PROFILE, broker_token_command
-    from omnigent.inner.databricks_executor import _read_databrickscfg_host
+    from omnigent.inner.databricks_executor import _databrickscfg_path, _read_databrickscfg_host
+    from omnigent.onboarding.databricks_config import _DATABRICKSCFG_PATH
 
+    # The workspace lookup and the signer child read only the default config file.
+    if _databrickscfg_path() != _DATABRICKSCFG_PATH:
+        return None
     try:
         host = _read_databrickscfg_host(HOST_DATABRICKS_PROFILE)
     except (configparser.Error, OSError, UnicodeError):
