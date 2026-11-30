@@ -1066,6 +1066,10 @@ function AppShellImpl() {
   const forkSourceSession = forkSourceSessionId ? scopedForkSourceSession : activeSession;
   const effectiveForkSourceSessionId = forkSourceSessionId ?? serverConversationId;
   const forkSourceReady = !forkSourceSessionId || scopedForkSourceSession !== null;
+  // While a warm switch pends (store switched, router not committed), the rail
+  // frame already shows the incoming session but its contents still render the
+  // outgoing session's — mask them until the commit lands, matching file or not.
+  const workspacePanelMasked = headerConversationId !== conversationId;
   useEffect(() => {
     if (
       !forkSourceSessionId ||
@@ -3921,6 +3925,10 @@ function AppShellImpl() {
                             : !workspacePanelVisible || inlinePanelWidth === 0
                         }
                         open={tabsInDrawer ? tabsDrawerOpen : workspacePanelVisible}
+                        masked={
+                          workspacePanelMasked &&
+                          (tabsInDrawer ? tabsDrawerOpen : workspacePanelVisible)
+                        }
                         resizing={inlinePanelResizing}
                         animateVisibility={rightPanelVisibilityAnimating}
                         handleProps={inlinePanelHandleProps}
@@ -3971,6 +3979,7 @@ function AppShellImpl() {
                     width={inlinePanelWidth}
                     inert={!workspacePanelVisible || inlinePanelWidth === 0}
                     open={workspacePanelVisible}
+                    masked={workspacePanelMasked && workspacePanelVisible}
                     resizing={inlinePanelResizing}
                     animateVisibility={rightPanelVisibilityAnimating}
                     handleProps={inlinePanelHandleProps}
