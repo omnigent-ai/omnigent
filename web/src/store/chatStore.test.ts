@@ -4514,33 +4514,53 @@ describe("chatStore — navigate-first first send (B1/B2 regressions)", () => {
     expect(posts).toHaveLength(1);
   });
 
-  it("binds an accepted managed first input without posting or retaining an unsent draft", async () => {
-    seedSession("conv_real");
-    const { tempConvId, pendingMsgTempId } = beginLocalConversation("saved on server", undefined)!;
-    hydrateLocalConversation(
-      tempConvId,
-      "conv_real",
-      "agent_xyz",
-      "saved on server",
-      undefined,
-      pendingMsgTempId,
-      null,
-      noopNavigate,
-      undefined,
-      undefined,
-      true,
-    );
-    await settle();
+  it.each(["pending_first", null])(
+    "binds an accepted managed first input without posting or retaining an unsent draft",
+    async (clearedPendingId) => {
+      seedSession("conv_real");
+      const { tempConvId, pendingMsgTempId } = beginLocalConversation(
+        "/review the parser",
+        undefined,
+      )!;
+      hydrateLocalConversation(
+        tempConvId,
+        "conv_real",
+        "agent_xyz",
+        "/review the parser",
+        undefined,
+        pendingMsgTempId,
+        null,
+        noopNavigate,
+        undefined,
+        undefined,
+        true,
+      );
+      await settle();
 
-    const posts = fetchMock.mock.calls.filter(
-      ([u, init]) => String(u).endsWith("/events") && init?.method === "POST",
-    );
-    expect(posts).toHaveLength(0);
-    expect(fetchMock.mock.calls.some(([u]) => String(u).endsWith("/conv_real/stream"))).toBe(true);
-    expect(useChatStore.getState().pendingUserMessages).toEqual([
-      expect.objectContaining({ posted: true, initialDraft: undefined }),
-    ]);
-  });
+      const posts = fetchMock.mock.calls.filter(
+        ([u, init]) => String(u).endsWith("/events") && init?.method === "POST",
+      );
+      expect(posts).toHaveLength(0);
+      expect(fetchMock.mock.calls.some(([u]) => String(u).endsWith("/conv_real/stream"))).toBe(
+        true,
+      );
+      expect(useChatStore.getState().pendingUserMessages).toEqual([
+        expect.objectContaining({ posted: true, initialDraft: undefined }),
+      ]);
+      handleSessionEvent({
+        type: "slash_command",
+        kind: "skill",
+        name: "review",
+        arguments: "the parser",
+        output: null,
+        agentName: "claude-native-ui",
+        itemId: "managed_command",
+        responseId: "managed_response",
+        clearedPendingId,
+      });
+      expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+    },
+  );
 
   it("B1: a failed first message settles to idle (not stuck streaming)", async () => {
     seedSession("conv_real");
@@ -12228,6 +12248,46 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       handleSessionEvent(command("pending_command"));
 
       expect(useChatStore.getState().pendingUserMessages).toEqual([mine]);
+    });
+
+    it("uses only a unique posted local command after correlation expires", () => {
+      const typed = {
+        ...mine,
+        content: [{ type: "input_text" as const, text: "/review the parser" }],
+      };
+      const draft = {
+        ...typed,
+        tempId: "draft",
+        initialDraft: { text: "/review the parser", files: [] },
+      };
+      const inflight = { ...typed, tempId: "inflight", posted: false };
+      useChatStore.setState({ pendingUserMessages: [mine, queuedRun, draft, inflight, typed] });
+      handleSessionEvent(command(null));
+      expect(useChatStore.getState().pendingUserMessages).toEqual([
+        mine,
+        queuedRun,
+        draft,
+        inflight,
+      ]);
+      // A duplicate receipt cannot settle the next identical submission.
+      useChatStore.setState({ pendingUserMessages: [typed] });
+      handleSessionEvent(command(null));
+      expect(useChatStore.getState().pendingUserMessages).toEqual([typed]);
+    });
+
+    it("leaves ambiguous duplicates and another author's command alone", () => {
+      const typed = {
+        ...mine,
+        author: "owner@example.com",
+        content: [{ type: "input_text" as const, text: "/review the parser" }],
+      };
+      const later = { ...typed, tempId: "later", pendingId: "pending_later" };
+      useChatStore.setState({ pendingUserMessages: [typed, later] });
+      handleSessionEvent(command(null));
+      expect(useChatStore.getState().pendingUserMessages).toEqual([typed, later]);
+      useChatStore.setState({ settledCommandIds: [], pendingUserMessages: [typed] });
+      handleSessionEvent({ ...command(null), createdBy: "editor@example.com" } as StreamEvent);
+      expect(useChatStore.getState().pendingUserMessages).toEqual([typed]);
     });
 
     it("settles a command whose receipt beat its POST acknowledgement", async () => {
@@ -20410,7 +20470,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
           {
             tempId: "pending_loop",
             replayed: true,
-            content: [{ type: "input_text", text: "check CI" }],
+            content: [{ type: "input_text", text: "check\r\nCI" }],
           },
         ],
       ],
@@ -20424,27 +20484,35 @@ describe("chatStore — startStreamPump reconnect loop", () => {
         const extras = new Map<string, Record<string, unknown>>([[id, { host_id: null }]]);
         routeKeyedStreamOpens({ snapshotExtras: extras });
         const controller = new AbortController();
+        const waiting = {
+          tempId: "pending_waiting",
+          replayed: true,
+          content: [{ type: "input_text" as const, text: "check\r\nCI" }],
+        };
         const mine = postedBubble("pend_mine", "still on its way");
         useChatStore.setState({
           conversationId: id,
           abortController: controller,
           blocks: itemsToBlocks([before]),
-          pendingUserMessages: [...queued, mine],
+          pendingUserMessages: [...queued, waiting, mine],
         });
 
         const loop = startStreamPump(id, controller, setState, getState);
         await drainAsync();
 
         // The run was delivered while this stream sat on the wrong replica.
-        const run = { ...userMessage("loop_gap", "check CI"), origin: "loop" };
+        const run = { ...userMessage("loop_gap", "[attachment]\ncheck\nCI"), origin: "loop" };
         seedSessionItems(id, [before, run]);
-        extras.set(id, { host_id: "host_b" });
+        extras.set(id, {
+          host_id: "host_b",
+          pending_inputs: [{ pending_id: "pending_waiting", content: waiting.content }],
+        });
         setSessionHost(id, "host_b");
         await drainAsync(50);
 
         // The run settles its own replayed entry, if this tab had one, and nothing else.
         const state = useChatStore.getState();
-        expect(state.pendingUserMessages).toEqual([mine]);
+        expect(state.pendingUserMessages).toEqual([waiting, mine]);
         expect(state.blocks.map((b) => b.ctx.itemId)).toEqual([before.id, run.id]);
 
         await teardown(controller, loop);
