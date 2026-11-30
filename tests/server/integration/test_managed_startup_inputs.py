@@ -1231,11 +1231,20 @@ async def test_input_saved_while_startup_finishes_is_still_delivered(
     assert delivered == [saved.id]
 
 
+async def _listed_status(env: _Env, session_id: str) -> str:
+    response = await env.client.get("/v1/sessions")
+    assert response.status_code == 200, response.text
+    [listed] = [row for row in response.json()["data"] if row["id"] == session_id]
+    return listed["status"]
+
+
 async def test_failed_create_launch_is_visible_to_every_replica(
     startup_env: _Env,
 ) -> None:
     env = startup_env
     session_id = await _create(env)
+    # Lists keep a launching sandbox session working rather than done.
+    assert await _listed_status(env, session_id) == "running"
     host_id = uuid4().hex
     env.conv_store.set_host_id(session_id, host_id, "/tmp/managed-workspace")
     startup = env.app.state.startup_inputs
@@ -1247,6 +1256,7 @@ async def test_failed_create_launch_is_visible_to_every_replica(
     assert pending.status == "failed"
     [error] = env.conv_store.list_items(session_id).data
     assert isinstance(error.data, ErrorData) and "spend limit reached" in error.data.message
+    assert await _listed_status(env, session_id) == "failed"
     # The snapshot keeps the undelivered message so the client can show it.
     snapshot = (await env.client.get(f"/v1/sessions/{session_id}")).json()
     assert snapshot["pending_inputs"] == []
