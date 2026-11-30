@@ -280,8 +280,8 @@ class DaytonaSandboxLauncher(SandboxLauncher):
             lingers before Daytona deletes it server-side —
             ``sandbox.daytona.auto_delete_interval``. ``None`` leaves
             Daytona's default (auto-delete disabled); ``0`` deletes on
-            stop. Lets a deployment whose API key has no delete
-            permission shed stopped sandboxes instead of leaking them.
+            stop. The interval starts only once the sandbox is stopped;
+            a failed delete request does not stop a running sandbox.
         """
         self._image_ref = image
         self._env_names = tuple(env) if env is not None else None

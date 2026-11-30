@@ -165,10 +165,13 @@ the tests start cannot get memory, and specs fail with no `oom_kill`
 to point at.
 
 `auto_delete_interval` makes Daytona delete a sandbox that has stayed
-stopped for that many minutes (`0` deletes on stop). Set it when the
-deployment's API key has no delete permission: teardown's `delete`
-call then returns 403 and every session leaks a stopped sandbox, while
-a server-side reap keeps the account clean without widening the key.
+stopped for that many minutes (`0` deletes on stop). It does not stop a
+running sandbox or clean it up after a failed delete request.
+
+With `sandbox.stop_on_archive: true`, archived sandboxes can expire too.
+Resuming after expiry creates a fresh workspace, losing uncommitted changes.
+Sizing and auto-delete settings apply only to new sandboxes; resumed sandboxes
+keep the settings they were created with.
 
 A top-level `sandbox.host_config:` (provider-agnostic) holds verbatim
 in-sandbox `~/.omnigent/config.yaml` content — e.g. a `providers:`

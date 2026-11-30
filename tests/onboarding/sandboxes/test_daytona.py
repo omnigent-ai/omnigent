@@ -508,9 +508,8 @@ def test_provision_applies_configured_sizing_and_auto_delete(
 ) -> None:
     """
     Configured ``cpu`` / ``memory`` / ``disk`` reach ``Resources`` and
-    ``auto_delete_interval`` reaches the create params — the sizing a
-    build/test workload needs, and the server-side reaper that keeps
-    stopped sandboxes from leaking when the API key cannot delete.
+    ``auto_delete_interval`` reaches the create params for stopped-sandbox
+    cleanup.
     """
     DaytonaSandboxLauncher(cpu=4, memory=8, disk=20, auto_delete_interval=60).provision(
         "managed-big"
