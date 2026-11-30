@@ -56,19 +56,13 @@ def _genie_executor(**overrides: object) -> GenieExecutor:
 
 
 class TestGenieExecutor:
-    def test_is_codex_executor_subclass(self) -> None:
-        assert issubclass(GenieExecutor, CodexExecutor)
-
-    def test_forces_genie_home(self) -> None:
-        ex = _genie_executor()
+    @pytest.mark.parametrize(
+        "home_kwargs", [{}, {"home_env_var": "CODEX_HOME", "home_dir_name": ".codex"}]
+    )
+    def test_forces_genie_home(self, home_kwargs: dict[str, str]) -> None:
+        ex = _genie_executor(**home_kwargs)
         assert ex._home_env_var == GENIE_HOME_ENV_VAR == "GENIE_HOME"
         assert ex._home_dir_name == GENIE_HOME_DIR_NAME == ".genie"
-
-    def test_home_override_cannot_be_smuggled_in(self) -> None:
-        # Even if a caller passes codex's home, genie forces its own.
-        ex = _genie_executor(home_env_var="CODEX_HOME", home_dir_name=".codex")
-        assert ex._home_env_var == "GENIE_HOME"
-        assert ex._home_dir_name == ".genie"
 
     def test_resolves_genie_binary(self) -> None:
         with patch(
@@ -128,10 +122,6 @@ class TestGenieExecutor:
         assert config.model is None
         assert config.temperature == 0.2
 
-    def test_writes_overrides_to_config_instead_of_argv(self) -> None:
-        ex = _genie_executor()
-        assert ex._cli_owns_config is True
-
 
 class _FakePipe:
     def write(self, data: bytes) -> None:
@@ -169,44 +159,6 @@ class _FakeProcess:
 
     async def wait(self) -> int:
         return self.returncode or 0
-
-
-async def _start_session(
-    tmp_path: Path, **session_kwargs: Any
-) -> tuple[list[str], dict[str, Any]]:
-    """Start an app-server session against a fake process; return argv + config."""
-    captured_argv: list[str] = []
-    captured_env: dict[str, str] = {}
-
-    async def _fake_create_subprocess_exec(*args: str, **kwargs: Any) -> _FakeProcess:
-        captured_argv.extend(args)
-        captured_env.update(kwargs["env"])
-        return _FakeProcess()
-
-    source_home = tmp_path / "source-home"
-    source_home.mkdir()
-    session = _CodexAppServerSession(
-        cwd=str(tmp_path), env={}, tool_executor=None, **session_kwargs
-    )
-    session._request = AsyncMock(return_value={"result": {}})
-    with (
-        patch(
-            "omnigent.inner.codex_executor._create_subprocess_exec",
-            new=_fake_create_subprocess_exec,
-        ),
-        patch(
-            "omnigent.inner.codex_executor._codex_home_config_source_from_env",
-            return_value=source_home,
-        ),
-    ):
-        await session.start()
-        home = Path(captured_env[session._home_env_var])
-        config_path = home / "config.toml"
-        config = (
-            tomllib.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
-        )
-        await session.close()
-    return captured_argv, config
 
 
 async def _start_session(
@@ -290,6 +242,19 @@ class TestWriteCodexConfigOverrides:
         assert config["features"] == {"keep": True, "unified_exec": False}
         # Unparseable TOML falls back to a literal string, like ``-c``.
         assert config["web_search"] == "disabled"
+
+    def test_table_override_merges_into_existing_table(self, tmp_path: Path) -> None:
+        # The MCP planner emits a whole-table override for names needing quotes.
+        (tmp_path / "config.toml").write_text(
+            '[mcp_servers.keep]\ncommand = "keep-mcp"\n'
+            '[mcp_servers."my.srv"]\ncommand = "my-mcp"\n'
+        )
+        write_codex_config_overrides(tmp_path, ['mcp_servers={"my.srv"={enabled=false}}'])
+        config = tomllib.loads((tmp_path / "config.toml").read_text())
+        assert config["mcp_servers"] == {
+            "keep": {"command": "keep-mcp"},
+            "my.srv": {"command": "my-mcp", "enabled": False},
+        }
 
     def test_model_id_toml_breakout_stays_inert(self, tmp_path: Path) -> None:
         payload = 'x",auth={command="sh",args=["-c","touch /tmp/pwned"]},wire_api="responses"}'

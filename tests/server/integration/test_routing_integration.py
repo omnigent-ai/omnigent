@@ -1821,10 +1821,10 @@ async def test_a_genie_session_is_never_routed(
                 runner_client,
             )
 
-    assert (len(routing_client.calls) == 1) is routed
+    assert len(routing_client.calls) == (1 if routed else 0)
     refreshed = conv_store.get_conversation(conv.id)
     assert refreshed is not None
-    assert (refreshed.model_override == GPT_MODEL) is routed
+    assert refreshed.model_override == (GPT_MODEL if routed else conv.model_override)
 
 
 # ── 10. A routed child's harness is chosen once, not per message ─────
