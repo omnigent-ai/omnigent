@@ -2525,7 +2525,11 @@ def create_scheduled_tasks_router(
     timers = APIRouter()
 
     async def _timer_session(
-        request: Request, session_id: str, *, level: int = LEVEL_EDIT
+        request: Request,
+        session_id: str,
+        *,
+        level: int = LEVEL_EDIT,
+        label_keys: tuple[str, ...] | None = None,
     ) -> tuple[str | None, Conversation]:
         """Authorize timer access using the session's permissions.
 
@@ -2534,10 +2538,10 @@ def create_scheduled_tasks_router(
         """
         user_id = require_user(request, auth_provider)
         access = await require_access_and_level(
-            user_id, session_id, level, permission_store, conversation_store
+            user_id, session_id, level, permission_store, conversation_store, label_keys=label_keys
         )
         conv = access.conversation or await asyncio.to_thread(
-            conversation_store.get_conversation, session_id
+            conversation_store.get_conversation, session_id, label_keys=label_keys
         )
         if conv is None:
             raise OmnigentError("Session not found", code=ErrorCode.NOT_FOUND)
@@ -2568,29 +2572,49 @@ def create_scheduled_tasks_router(
 
     @timers.get("/sessions/{session_id}/timers", include_in_schema=False)
     async def list_session_loops(
-        request: Request, session_id: str, origin: str | None = None
+        request: Request,
+        session_id: str,
+        origin: str | None = None,
+        limit: int = Query(default=50, ge=1, le=100),
+        after: str | None = Query(default=None, max_length=256),
     ) -> dict[str, Any]:
-        """Let session readers inspect the recurring prompts its editors can cancel."""
+        """Page the recurring prompts that session readers may inspect."""
         if origin != "loop":
             raise OmnigentError("origin must be 'loop'", code=ErrorCode.INVALID_INPUT)
-        _, conv = await _timer_session(request, session_id, level=LEVEL_READ)
+        _, conv = await _timer_session(
+            request, session_id, level=LEVEL_READ, label_keys=(LOOP_TIMER_SUPERSEDED_LABEL_KEY,)
+        )
+        if LOOP_TIMER_SUPERSEDED_LABEL_KEY in conv.labels:
+            return {"loops": [], "next_cursor": None}
+        labels, cursor = await asyncio.to_thread(
+            conversation_store.list_labels,
+            session_id,
+            prefix=LOOP_TIMER_LABEL_PREFIX,
+            limit=limit,
+            after=after,
+        )
+        tasks = await asyncio.to_thread(store.get_many, list(labels.values()))
         loops = []
-        if LOOP_TIMER_SUPERSEDED_LABEL_KEY not in conv.labels:
-            for key, timer_id in conv.labels.items():
-                if not key.startswith(LOOP_TIMER_LABEL_PREFIX):
-                    continue
-                task = await _running_loop(conv, timer_id)
-                if task is not None and key == loop_timer_label_key(task.user_id):
-                    loops.append(
-                        {
-                            "timer_id": task.id,
-                            "prompt": task.prompt,
-                            "interval_seconds": timer_interval(task.rrule),
-                            "created_by": task.user_id,
-                            "state": task.state,
-                        }
-                    )
-        return {"loops": loops}
+        for key, timer_id in labels.items():
+            task = tasks.get(timer_id)
+            if (
+                task is not None
+                and task.kind == "timer"
+                and task.state in ("active", "paused")
+                and task.session_id == session_id
+                and timer_origin(task.name) == "loop"
+                and key == loop_timer_label_key(task.user_id)
+            ):
+                loops.append(
+                    {
+                        "timer_id": task.id,
+                        "prompt": task.prompt,
+                        "interval_seconds": timer_interval(task.rrule),
+                        "created_by": task.user_id,
+                        "state": task.state,
+                    }
+                )
+        return {"loops": loops, "next_cursor": cursor}
 
     # Called by the runner's timer tools, so hidden from the public API reference.
     @timers.post(
@@ -2690,6 +2714,11 @@ def create_scheduled_tasks_router(
         from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY
 
         if conv.parent_conversation_id is not None or conv.labels.get(SIDE_CHAT_LABEL_KEY):
+            if origin == "loop":
+                raise OmnigentError(
+                    "Recurring prompts are not supported in sub-agents or side chats",
+                    code=ErrorCode.INVALID_INPUT,
+                )
             # It runs on another session's runner, so its timers stay in that runner.
             return JSONResponse(
                 {"durable": False, "reason": "a sub-agent's or side chat's timers aren't saved"}
@@ -2750,6 +2779,9 @@ def create_scheduled_tasks_router(
             previous_id = await asyncio.to_thread(record)
             try:
                 active = await asyncio.to_thread(store.update, task.id, state="active")
+            except OmnigentError:
+                # Domain validation rejects before writing, so the result is definite.
+                raise
             except Exception:
                 _logger.warning("Could not confirm loop activation %s", task.id, exc_info=True)
                 return JSONResponse({"status": "unknown", "timer_id": task.id}, status_code=202)

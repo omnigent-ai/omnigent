@@ -4251,7 +4251,7 @@ def create_app(
                 and bool(app.state.scheduled_task_dispatch_enabled),
                 "session_timers": bool(app.state.session_timers_enabled),
                 "session_loops": scheduled_task_store is not None,
-                "session_loop_creation": scheduled_task_store is not None
+                "session_loop_creation": bool(app.state.session_timers_enabled)
                 and app.state.feature_flags.enabled(Feature.SESSION_LOOPS),
                 "session_move_source_checks": True,
                 "session_organize_source_checks": True,

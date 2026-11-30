@@ -1487,7 +1487,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         ):
             pass
 
-    def get_conversation(self, conversation_id: str) -> Conversation | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         """
         Fetch a conversation by its unique ID.
 
@@ -1501,6 +1503,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         :param conversation_id: Unique conversation identifier,
             e.g. ``"conv_abc123"``.
+        :param label_keys: Exact label keys to load; ``None`` loads all labels.
         :returns: The :class:`Conversation` if found, otherwise
             ``None``.
         """
@@ -1509,7 +1512,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             if row is None:
                 return None
             meta = self._get_meta(conversation_id)
-            return _to_conversation(row, meta, _fetch_labels(session, conversation_id))
+            return _to_conversation(
+                row, meta, _fetch_labels(session, conversation_id, keys=label_keys)
+            )
 
     def find_conversation_by_external_session_id(
         self,
@@ -4038,6 +4043,29 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
         run_write_transaction(self._conv_session_immediate, "delete_label", write)
+
+    def list_labels(
+        self, conversation_id: str, *, prefix: str, limit: int, after: str | None = None
+    ) -> tuple[dict[str, str], str | None]:
+        if not prefix or limit < 1:
+            raise ValueError("A nonempty prefix and positive limit are required")
+        upper = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+        with self._conv_session("list_conversation_labels") as session:
+            statement = select(SqlConversationLabel.key, SqlConversationLabel.value).where(
+                SqlConversationLabel.workspace_id == current_workspace_id(),
+                SqlConversationLabel.conversation_id == conversation_id,
+                SqlConversationLabel.key >= prefix,
+                SqlConversationLabel.key < upper,
+            )
+            if after is not None:
+                statement = statement.where(SqlConversationLabel.key > after)
+            rows = (
+                session.execute(statement.order_by(SqlConversationLabel.key).limit(limit + 1))
+                .tuples()
+                .all()
+            )
+        page = rows[:limit]
+        return dict(page), page[-1][0] if len(rows) > limit else None
 
     def get_labels(self, conversation_id: str, keys: tuple[str, ...]) -> dict[str, str]:
         """Select only the named label rows. See base class for contract."""
