@@ -68,6 +68,7 @@ async def generate_background_title(context: BackgroundTitleContext) -> str | No
     from omnigent.inference_config import binding_for_harness, load_runtime_inference_config
     from omnigent.inner import _proc
     from omnigent.inner.pi_gateway import pi_gateway_extension_args
+    from omnigent.inner.terminal import terminal_pane_environment
     from omnigent.runner.native.orchestration import _pi_native_model_from_spec
 
     try:
@@ -105,9 +106,11 @@ async def generate_background_title(context: BackgroundTitleContext) -> str | No
         title_workdir = temp_root / "workspace"
         title_workdir.mkdir()
 
-        env = dict(os.environ)
-        for name in pi_native_env_unset(os.environ):
-            env.pop(name, None)
+        env = terminal_pane_environment(
+            inherit_env=True,
+            env={},
+            env_unset=pi_native_env_unset(os.environ),
+        )
 
         provider_args: list[str] = []
         if provider is not None:
