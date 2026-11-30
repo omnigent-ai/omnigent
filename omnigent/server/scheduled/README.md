@@ -459,24 +459,26 @@ sub-agent's session or a side chat, which the route answers with `durable: false
 instead of saving. Enable the separate `session_loops` feature once all schedulers
 sharing the database understand loop timers.
 
-`/loop` is a non-critical convenience feature. Durable operation journals, worker
-leases, and background recovery would add disproportionate complexity and ongoing
-overhead to handle rare interruption cases. Loops reuse the existing timer rows
-and conversation labels, with these tradeoffs:
+`/loop` is a non-critical convenience feature. Extra complexity and ongoing
+overhead are not worth handling rare interruptions. Successfully armed loops
+survive server and runner restarts using existing timer rows and conversation
+labels. A candidate stays paused until the session names it, then becomes active.
 
-- Successfully armed loops survive server and runner restarts. Creating a loop
-  first saves a paused timer, names it in the caller's session slot, then activates
-  it. The scheduler cannot claim the candidate before it is named.
-- An interrupted arm or replacement may leave a paused timer or an unknown result.
-  There is no automatic completion or restoration of the previous loop. Stop and
-  re-arm the loop after the server recovers. An unnamed paused row may remain and
-  can be removed through the existing timer-by-ID endpoint.
-- A stop prevents later firings; a prompt already being delivered may still arrive.
-  Failed firings follow existing timer behavior and are not retried individually.
-- An interrupted clear/rewind may require retrying the command. A native bridge
-  retries its notification a bounded number of times while running; an outage that
-  outlasts those retries or a bridge restart can leave the old loop running until
-  the user stops it in the old session.
+| Accepted limitation | Complexity and overhead avoided |
+| --- | --- |
+| Interrupted setup can leave an unknown result or paused timer; stop and re-arm after recovery. | An operation journal, recovery workers, a status API, and client polling. |
+| An unnamed paused timer may need manual cleanup by ID. | A background orphan-discovery and cleanup job. |
+| Failed replacement or a refused first prompt does not restore the previous loop. | Rollback across the session slot, timer storage, and prompt delivery. |
+| A prompt already in flight may arrive after stop or during a session move. | Coordinated cancellation and a wait for runner acknowledgements. |
+| Failed occurrences are not individually retried. | A per-occurrence retry queue and delivery deduplication. |
+| Clear/rewind completes even if loop cleanup fails; stop any surviving loop in the old session. | Persistent move phases, loop-specific rollback, and required cleanup writes that can fail core session commands. |
+| Native move notifications can be lost after bounded retries or a bridge restart. | A persistent notification outbox and replay worker. |
+
+After placement succeeds, clear/rewind attempts one superseded-label write before
+redirecting. It logs and ignores cleanup errors, including in sessions without
+loops. This still adds one best-effort database write; it adds no persisted
+in-progress state or new reason to reject ordinary messages. If the move itself
+fails, cleanup is not attempted and the existing loop can continue.
 
 `/v1/info.session_loops` reports API support, and `session_loop_creation` reports
 whether new loops are enabled. Cancellation remains available when creation is off.
@@ -493,9 +495,9 @@ whether new loops are enabled. Cancellation remains available when creation is o
   `/loop` timer fires only while the session's per-user loop label still names it;
   one the label no longer names, left behind when replacing or stopping it failed
   partway, retires itself instead (`loop_superseded`). So does every loop in a
-  session that `/clear` or `/rewind` superseded, which is marked for it before its
-  viewers are redirected. A tick claimed during a pending handoff skips that occurrence
-  and retains the recurring task so the same loop can resume if the handoff fails.
+  session whose successful `/clear` or `/rewind` recorded the best-effort cleanup
+  mark. A tick can overlap the move before cleanup; cleanup failure leaves the old
+  loop running until it is stopped manually.
   The wake meets the session's REQUEST-phase input policies first: a deny, or an ASK
   no one can answer, skips that firing (`timer_policy_denied`). A runner that can't
   be reached or declines the wake fails the firing (`launch_failed`), which is not

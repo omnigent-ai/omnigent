@@ -21,8 +21,7 @@ _logger = logging.getLogger(__name__)
 
 _PROJECT_CREATE_FIELDS = ("project_id", "workspace", "git")
 
-# The server refuses the redirect when it could not end the old session's loops,
-# so a few tries ride out a brief storage failure there.
+# A few tries ride out transient server errors while reporting the completed move.
 _REDIRECT_POST_ATTEMPTS = 3
 _REDIRECT_RETRY_SECONDS = 1.0
 
@@ -125,8 +124,9 @@ async def post_clear_supersession(
     3. A transient ``external_session_superseded`` event the server
        republishes as ``session.superseded``, so a client *actively*
        viewing the old conversation auto-redirects to the new one. It
-       also ends the old session's ``/loop`` timers, so a server error
-       (a 5xx reply) is retried up to ``_REDIRECT_POST_ATTEMPTS`` times.
+       also attempts to end the old session's ``/loop`` timers. A server error
+       (a 5xx reply) is retried up to ``_REDIRECT_POST_ATTEMPTS`` times;
+       loop cleanup failures are logged server-side and do not refuse the redirect.
 
     Each failure is logged and swallowed: the rotation has already
     completed and reset forwarder state, and a notification error must
