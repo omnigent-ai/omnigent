@@ -12,7 +12,11 @@ import { registeredPaletteCommands } from "@/test/paletteCommands";
 
 import { WorkspaceTabsHost, type WorkspaceTabsHostProps } from "./WorkspaceTabsHost";
 import type { WorkspaceTabsPanel } from "./WorkspaceTabsPanel";
-import { resetWorkspaceTabsSessionsForTests, workspaceTabsSession } from "./workspaceTabsSessions";
+import {
+  openWorkspaceNewTab,
+  resetWorkspaceTabsSessionsForTests,
+  workspaceTabsSession,
+} from "./workspaceTabsSessions";
 
 const captured = vi.hoisted(() => ({
   panel: null as ComponentProps<typeof WorkspaceTabsPanel> | null,
@@ -327,17 +331,61 @@ describe("WorkspaceTabsHost moving through an agent tree", () => {
     expect(selectedKind(CHILD)).toBe("agents");
   });
 
-  it("keeps a tab picked while the chat's root was still loading", async () => {
+  const openFiles = async (sessionId: string) => {
+    await workspaceTabsSession(sessionId).store.open(
+      { place: { kind: "files" } },
+      { opener: "user" },
+    );
+  };
+  it.each<[string, () => Promise<unknown>]>([
+    ["picks another tab", () => openFiles(CHILD)],
+    [
+      "fills its New tab in place",
+      async () => {
+        const { store } = workspaceTabsSession(CHILD);
+        const newTab = store.selectedTabId()!;
+        expect(store.fillNewTab(newTab, { kind: "changes" })).toBe(newTab);
+      },
+    ],
+    [
+      "switches to another tab and back",
+      async () => {
+        const { store } = workspaceTabsSession(CHILD);
+        const arrived = store.selectedTabId()!;
+        await store.open({ place: { kind: "changes" } }, { opener: "user" });
+        expect(store.selectedTabId()).not.toBe(arrived);
+        expect(store.select(arrived)).toBe(true);
+      },
+    ],
+  ])("keeps the chat's tabs once the user %s while its root is loading", async (_case, act_) => {
+    // The chat it moves to was left on Files, beside its New tab.
+    await act(async () => {
+      await openFiles(CHILD);
+      await openWorkspaceNewTab(CHILD);
+    });
     const { rerender } = host({ conversationId: ROOT, rootSessionId: ROOT });
     await onAgentsTab(ROOT);
     await act(async () => rerender({ conversationId: CHILD, rootSessionId: CHILD }));
+    const shown = () => workspaceTabsSession(CHILD).store.selectedTab()?.place.kind;
     await act(async () => {
-      await workspaceTabsSession(CHILD).store.open(
-        { place: { kind: "files" } },
-        { opener: "user" },
-      );
+      await act_();
     });
+    const before = { kind: shown(), id: workspaceTabsSession(CHILD).store.selectedTabId() };
     await act(async () => rerender({ conversationId: CHILD, rootSessionId: ROOT }));
+    expect(agentsTabs(CHILD)).toHaveLength(0);
+    expect({ kind: shown(), id: workspaceTabsSession(CHILD).store.selectedTabId() }).toEqual(
+      before,
+    );
+  });
+
+  it("keeps a tab picked while the chat it moved to was still loading", async () => {
+    const { rerender } = host({ conversationId: ROOT, rootSessionId: ROOT });
+    await onAgentsTab(ROOT);
+    await act(async () => rerender({ conversationId: CHILD, rootSessionId: ROOT, pending: true }));
+    await act(async () => {
+      await openFiles(CHILD);
+    });
+    await act(async () => rerender({ conversationId: CHILD, rootSessionId: ROOT, pending: false }));
     expect(selectedKind(CHILD)).toBe("files");
     expect(agentsTabs(CHILD)).toHaveLength(0);
   });
