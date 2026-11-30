@@ -16,9 +16,11 @@ import pytest
 
 from omnigent.entities import ScheduledTask
 from omnigent.server.scheduled.workflow_automations import (
+    _POSTING_INSTRUCTIONS,
     CONTINUED_SESSION_MESSAGE,
     TASK_SESSION_MESSAGE,
     SavedWorkflowRun,
+    _trigger_instructions,
     _workflow_reading,
     saved_workflow_id,
     saved_workflow_run,
@@ -106,6 +108,21 @@ def test_reads_instructions_that_keep_the_prompt_from_splitting() -> None:
     assert workflow_session_reuse_error(prompt, "continue") == TASK_SESSION_MESSAGE
     # The same layout with other instructions runs no saved workflow.
     assert _workflow_reading(prompt.replace(WORKFLOW_RUN, "Triage the ticket.")) == (False, True)
+
+
+@pytest.mark.parametrize("mode", ["task_session", "per_match"])
+@pytest.mark.parametrize("source", ["jira", "linear", "pagerduty"])
+def test_reads_instructions_above_current_and_earlier_posting_instructions(
+    source: str, mode: str
+) -> None:
+    prompt = PROMPTS[f"{source}_{mode}"]
+    assert prompt.endswith(f"\n{_POSTING_INSTRUCTIONS}")
+    earlier = (
+        "Anything you post for this, such as a comment, reply, message, issue or pull request, "
+        'ends with a line "Sent with Omnigent", since it posts with the owner\'s account.'
+    )
+    for saved in (prompt, prompt.replace(_POSTING_INSTRUCTIONS, earlier)):
+        assert _trigger_instructions(saved) == f"{WORKFLOW_RUN}\n\nOnly bugs"
 
 
 @pytest.mark.parametrize(

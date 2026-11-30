@@ -672,7 +672,13 @@ function triggerPromptHeadings(prompt: string): TriggerPromptHeadings {
   return isTaskSessionTriggerPrompt(prompt) ? TASK_SESSION_HEADINGS : PER_ITEM_HEADINGS;
 }
 
-const POSTING_INSTRUCTIONS = `Anything you post for this, such as a comment, reply, message, issue or pull request, ends with a line "${OMNIGENT_ATTRIBUTION}", since it posts with the owner's account.`;
+const POSTING_INSTRUCTIONS = `Anything you post to another service for this, such as a comment, reply, message, issue or pull request, ends with a line "${OMNIGENT_ATTRIBUTION}", since it posts with the owner's account. Your replies in this Omnigent session aren't posts, so they don't end with that line.`;
+
+/** The posting instructions earlier templates rendered, which saved prompts can still end with. */
+const LEGACY_POSTING_INSTRUCTIONS = `Anything you post for this, such as a comment, reply, message, issue or pull request, ends with a line "${OMNIGENT_ATTRIBUTION}", since it posts with the owner's account.`;
+
+/** Posting instructions a prompt can render below the instructions, without a heading. */
+const UNHEADED_POSTING_INSTRUCTIONS = [POSTING_INSTRUCTIONS, LEGACY_POSTING_INSTRUCTIONS];
 
 /** How a Slack worker replies: one start reply with its session link, then only new results. */
 function slackWorkerPostingInstructions(linkBack: boolean, sessionLink: string): string {
@@ -704,17 +710,19 @@ export function splitTriggerPrompt(prompt: string): {
     return unsplit;
   }
   const [systemPrompt, instructions] = sections;
-  const suffix = `\n${POSTING_INSTRUCTIONS}`;
+  const unheadedPosting = UNHEADED_POSTING_INSTRUCTIONS.find((posting) =>
+    instructions.endsWith(`\n${posting}`),
+  );
   const postingSections = instructions.split(headings.posting);
   let userPrompt: string;
   let postingInstructions: string;
   if (postingSections.length === 2) {
     // A legacy prompt may contain the new heading inside the user's instructions.
-    if (instructions.endsWith(suffix)) return unsplit;
+    if (unheadedPosting !== undefined) return unsplit;
     [userPrompt, postingInstructions] = postingSections;
-  } else if (postingSections.length === 1 && instructions.endsWith(suffix)) {
-    userPrompt = instructions.slice(0, -suffix.length);
-    postingInstructions = POSTING_INSTRUCTIONS;
+  } else if (postingSections.length === 1 && unheadedPosting !== undefined) {
+    userPrompt = instructions.slice(0, -(unheadedPosting.length + 1));
+    postingInstructions = unheadedPosting;
   } else {
     return unsplit;
   }
@@ -755,7 +763,9 @@ export function combineTriggerPrompt(userPrompt: string, systemPrompt: string | 
   if (sections.length !== 2) return `${systemPrompt}${headings.instructions}${userPrompt}`;
   const [managerInstructions, postingInstructions] = sections;
   // Keep legacy text unchanged; edited worker rules retain an explicit boundary.
-  const postingSeparator = postingInstructions === POSTING_INSTRUCTIONS ? "\n" : headings.posting;
+  const postingSeparator = UNHEADED_POSTING_INSTRUCTIONS.includes(postingInstructions)
+    ? "\n"
+    : headings.posting;
   return `${managerInstructions}${headings.instructions}${userPrompt}${postingSeparator}${postingInstructions}`;
 }
 

@@ -43,12 +43,21 @@ _JS_WHITESPACE = "\t\n\v\f\r \xa0" + "".join(
     map(chr, (0x1680, *range(0x2000, 0x200B), 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF))
 )
 
-# Keep the text below in sync with POSTING_INSTRUCTIONS, PER_ITEM_HEADINGS,
-# TASK_SESSION_HEADINGS and taskSessionPromptOpening in triggerTemplates.ts.
+# Keep the text below in sync with POSTING_INSTRUCTIONS, LEGACY_POSTING_INSTRUCTIONS,
+# PER_ITEM_HEADINGS, TASK_SESSION_HEADINGS and taskSessionPromptOpening in triggerTemplates.ts.
 _POSTING_INSTRUCTIONS = (
+    "Anything you post to another service for this, such as a comment, reply, message, issue "
+    'or pull request, ends with a line "Sent with Omnigent", since it posts with the owner\'s '
+    "account. Your replies in this Omnigent session aren't posts, so they don't end with that "
+    "line."
+)
+# What earlier templates rendered, which saved prompts can still end with.
+_LEGACY_POSTING_INSTRUCTIONS = (
     "Anything you post for this, such as a comment, reply, message, issue or pull request, "
     'ends with a line "Sent with Omnigent", since it posts with the owner\'s account.'
 )
+# Posting instructions a prompt can render below the instructions, without a heading.
+_UNHEADED_POSTING_INSTRUCTIONS = (_POSTING_INSTRUCTIONS, _LEGACY_POSTING_INSTRUCTIONS)
 # (instructions heading, posting heading) of a prompt that starts a session per match,
 # then of one that sends every match to one task session.
 _PER_MATCH_HEADINGS = (
@@ -239,15 +248,22 @@ def _trigger_instructions(prompt: str) -> str | None:
     if len(sections) != 2:
         return None
     manager, instructions = sections
-    suffix = f"\n{_POSTING_INSTRUCTIONS}"
+    unheaded_posting = next(
+        (
+            posting
+            for posting in _UNHEADED_POSTING_INSTRUCTIONS
+            if instructions.endswith(f"\n{posting}")
+        ),
+        None,
+    )
     posting_sections = instructions.split(posting_heading)
     if len(posting_sections) == 2:
         # A legacy prompt may contain the new heading inside the user's instructions.
-        if instructions.endswith(suffix):
+        if unheaded_posting is not None:
             return None
         user_prompt, posting = posting_sections
-    elif len(posting_sections) == 1 and instructions.endswith(suffix):
-        user_prompt, posting = instructions[: -len(suffix)], _POSTING_INSTRUCTIONS
+    elif len(posting_sections) == 1 and unheaded_posting is not None:
+        user_prompt, posting = instructions[: -len(unheaded_posting) - 1], unheaded_posting
     else:
         return None
     # Like the form, read only a layout that renders back to the same prompt.
@@ -265,5 +281,5 @@ def _combine_trigger_prompt(user_prompt: str, system_prompt: str) -> str:
     if len(sections) != 2:
         return f"{system_prompt}{instructions_heading}{user_prompt}"
     manager, posting = sections
-    separator = "\n" if posting == _POSTING_INSTRUCTIONS else posting_heading
+    separator = "\n" if posting in _UNHEADED_POSTING_INSTRUCTIONS else posting_heading
     return f"{manager}{instructions_heading}{user_prompt}{separator}{posting}"

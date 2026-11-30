@@ -1691,6 +1691,7 @@ describe("renderTriggerPrompt", () => {
         expect(worker).toContain("Do not send an acknowledgement or a session link.");
       }
       expect(worker).toContain('ends with a line "Sent with Omnigent"');
+      expect(worker).toContain("Your replies in this Omnigent session aren't posts");
       expect(worker).toContain(
         "Reply in the same thread when you have a useful result or a blocker",
       );
@@ -1730,7 +1731,7 @@ describe("renderTriggerPrompt", () => {
     );
     expect(
       prompt.endsWith(
-        'Investigate the ticket.\nAnything you post for this, such as a comment, reply, message, issue or pull request, ends with a line "Sent with Omnigent", since it posts with the owner\'s account.',
+        "Investigate the ticket.\nAnything you post to another service for this, such as a comment, reply, message, issue or pull request, ends with a line \"Sent with Omnigent\", since it posts with the owner's account. Your replies in this Omnigent session aren't posts, so they don't end with that line.",
       ),
     ).toBe(true);
     expect(prompt).toContain(
