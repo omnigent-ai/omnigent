@@ -397,8 +397,8 @@ class MessageData(BaseModel):
         client-settable by convention, not a trust signal. Also exempts the
         message from legacy markup cleanup on import.
     :param origin: What sent a user message no human typed, e.g. ``"loop"`` for
-        a run of the web composer's ``/loop``. Display-only and client-settable
-        by convention, like ``user_authored``; ``None`` for ordinary input.
+        a recurring prompt. Client-settable presentation and acknowledgement
+        metadata, never an authorization signal; ``None`` for ordinary input.
     :param subagent_return_id: Native task id of an explicitly completed child.
     :param phase: Assistant-only harness label for the message, e.g. Codex
         ``"commentary"`` (progress), ``"partial_answer"`` or ``"final_answer"``.
