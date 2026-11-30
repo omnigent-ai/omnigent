@@ -435,8 +435,17 @@ export function gadgetCopyAvailable(info: ServerInfo | "loading"): boolean {
 }
 
 /** Whether gadgets can be shared as templates: gadget sharing, on a server that says it can. */
+/**
+ * Whether templates can be shared with the viewer: the server says so, through its own grants
+ * or a deployment's access rules, so not only where it keeps gadget grants (gadget_sharing).
+ */
 export function gadgetTemplatesAvailable(info: ServerInfo | "loading"): boolean {
-  return gadgetSharingAvailable(info) && info !== "loading" && info.gadget_templates === true;
+  return (
+    isFeatureEnabled(info, "gadgets") &&
+    info !== "loading" &&
+    info.gadget_template_links === true &&
+    !isSingleUserMode(info)
+  );
 }
 
 export function gadgetSharingAvailable(info: ServerInfo | "loading"): boolean {

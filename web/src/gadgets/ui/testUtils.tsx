@@ -32,6 +32,7 @@ export const GADGETS_INFO: ServerInfo = {
   gadget_sharing: true,
   gadget_copy: true,
   gadget_templates: true,
+  gadget_template_links: true,
 };
 
 /** Shows the router's current location, for asserting where a click navigated. */

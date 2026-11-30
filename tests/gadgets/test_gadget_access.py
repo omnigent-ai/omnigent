@@ -259,3 +259,23 @@ def test_a_gadget_belongs_to_its_owner_only_in_the_workspace_it_was_made_in(
             other.delete(made["id"])
     with workspace_scope(1):
         assert service().get(made["id"])["id"] == made["id"]
+
+
+def test_a_template_of_an_old_registration_isnt_usable_after_the_owner_registers_again(
+    setup: tuple[LocalGadgetStore, _GroupStore],
+) -> None:
+    """A template stored with no owner registration (an account without one) stops being
+    usable once the username has a new registration, as ordinary access does."""
+    store, grants = setup
+    access = PermissionStoreGadgetAccess(store, grants)
+    template_id = "0" * 32
+    grants.grant_for_gadget(BOB, template_id, LEVEL_GADGET_TEMPLATE)
+    assert access.can_use_template(BOB, template_id, ALICE, None) is True
+
+    # Alice's username registered again: a live account with a registration now.
+    real = grants.account_registrations
+    grants.account_registrations = lambda ids: {  # type: ignore[method-assign]
+        **real(ids),
+        **({ALICE: "r1767225600"} if ALICE in ids else {}),
+    }
+    assert access.can_use_template(BOB, template_id, ALICE, None) is False

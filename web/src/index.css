@@ -2050,6 +2050,15 @@ html[data-electron-mac] .breadcrumb-folder {
   padding-right: min(var(--omnigent-safe-right), var(--omnigent-lateral-inset-cap));
 }
 
+/* The left sidebar ends at an internal divider. Match the shared safe-area
+ * rule's specificity so the right inset is removed. */
+:is([data-ios-native], [data-android-native])
+  aside.conversations-sidebar:not(aside[aria-label="Workspace"] *):not([data-collapsed]):not(
+    .is-peek
+  ) {
+  padding-right: 0;
+}
+
 /* At phone widths the open drawer's Search bubble pairs with the chat
  * header's overflow bubble in the exposed chat strip beside it. The chat
  * header sits at safe-top - 0.5rem (rule above), so mirror that offset here

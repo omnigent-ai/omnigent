@@ -325,6 +325,9 @@ class ServerInfoResponse(BaseModel):
     automations_enabled: bool = False
     # Whether agents can post to this caller's Inbox (``/v1/inbox/items``).
     inbox_items_available: bool = False
+    # Whether ``POST /v1/inbox/items/mark-read`` marks unread items read in bounded
+    # batches; a caller repeats it with the returned cursor until that is null.
+    inbox_mark_all_read: bool = False
     # Whether the deployment offers the proactive agent to this caller; each
     # user's own on/off state is at ``GET /v1/proactive-agent/settings``.
     proactive_agent_available: bool = False
@@ -447,6 +450,15 @@ class ServerInfoResponse(BaseModel):
     # (/v1/gadgets/templates, /v1/gadgets/{id}/from-template): needs ``gadget_sharing``.
     # Absent on older servers, which clients treat as unsupported.
     gadget_templates: bool = False
+    # Share modes and template links; absent on older servers, which offer neither.
+    gadget_template_links: bool = False
+    # The server can list the gadgets shared with a viewer; without it, "Shared with you"
+    # holds the gadgets the viewer has opened. Absent on older servers (clients treat it as
+    # listing).
+    gadget_shared_listing: bool = True
+    # The server can have gadgets shared with the caller at all (Shared with you); absent on
+    # older servers, where gadget_sharing says it.
+    gadget_shared_list: bool = False
     # GET/PUT /v1/settings/session-title-instructions; absent on older servers,
     # which clients treat as unsupported.
     session_title_instructions: bool = False
@@ -4273,6 +4285,26 @@ def create_app(
                 "gadget_copy": app.state.gadgets_available(),
                 "gadget_templates": app.state.gadgets_available()
                 and stores_gadget_grants(permission_store),
+                # Share modes, template links and collection defaults (/v1/gadgets/templates/
+                # {id}, .../use, /v1/gadgets/{id}/share-mode).
+                "gadget_template_links": app.state.gadgets_available()
+                and (
+                    stores_gadget_grants(permission_store)
+                    or not isinstance(
+                        getattr(app.state, "gadget_access", None), PermissionStoreGadgetAccess
+                    )
+                ),
+                "gadget_shared_listing": getattr(app.state, "gadget_access", None) is None
+                or app.state.gadget_access.lists_shared,
+                # Something can reach the viewer as shared: grants in the permission store, or
+                # a deployment's own access rules.
+                "gadget_shared_list": app.state.gadgets_available()
+                and (
+                    stores_gadget_grants(permission_store)
+                    or not isinstance(
+                        getattr(app.state, "gadget_access", None), PermissionStoreGadgetAccess
+                    )
+                ),
                 "session_title_instructions": user_settings_store is not None,
                 "admin_view": admin_view_supported,
                 "filesystem_attachments": {
@@ -4295,6 +4327,7 @@ def create_app(
                 "memory": app.state.memory_available(),
                 "automations_enabled": automations_enabled,
                 "inbox_items_available": app.state.inbox_items_available(),
+                "inbox_mark_all_read": app.state.inbox_items_available(),
                 "proactive_agent_available": app.state.proactive_agent_available(),
                 "automation_trigger_poll_minutes": trigger_poll_minutes,
                 "branding": branding_snapshot.config(),
@@ -4669,6 +4702,7 @@ def create_app(
         resolved_gadget_access = gadget_access or PermissionStoreGadgetAccess(
             gadget_store, permission_store
         )
+        app.state.gadget_access = resolved_gadget_access
         # Deleting an account deletes its gadgets, which live outside the database.
         if account_store is not None and hasattr(account_store, "attach_gadgets"):
             app.state.deleted_account_gadgets = DeletedAccountGadgets(

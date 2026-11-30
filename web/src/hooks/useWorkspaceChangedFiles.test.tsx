@@ -3,6 +3,7 @@ import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-libr
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useEffect } from "react";
 import type { ReactNode } from "react";
+import { create } from "zustand";
 
 vi.mock(import("@/lib/workspaceApi"), async (original) => ({
   ...(await original()),
@@ -32,6 +33,7 @@ import {
   browseLocationBase,
   browseLocationSegment,
   finderQueryPrefix,
+  isRunnerNotConnected,
   isRunnerUnavailable503,
   listingCutOff,
   looksLikeWorkspaceFilePath,
@@ -99,12 +101,15 @@ function stubChatStore(conversationId: string | null = null, sessionStatus: Stub
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
-  return {
+  const response = {
     ok: status >= 200 && status < 300,
     status,
     statusText: status === 200 ? "OK" : "Error",
     json: async () => body,
-  } as unknown as Response;
+    // The body can be read again, so a clone is the same response.
+    clone: () => response,
+  };
+  return response as unknown as Response;
 }
 
 function environmentResponse(root = "/workspace"): Response {
@@ -118,6 +123,20 @@ function changedFilesResponse(): Response {
 function filesystemListResponse(): Response {
   return jsonResponse({ object: "list", data: [], has_more: false });
 }
+
+/** Another 409 the same routes answer: a session whose agent bundle can't be loaded. */
+const BUNDLE_CONFLICT_ERROR = {
+  code: "conflict",
+  message:
+    "Cannot verify runtime support because this session's agent bundle could not be loaded. Restore or replace the bundle and retry.",
+};
+
+/** The server's 409 for a session whose sandbox is still launching. */
+const UNBOUND_RUNNER_ERROR = {
+  code: "conflict",
+  message:
+    "conversation 'conv_fresh' is not bound to a runner; resume the session to bind a registered runner",
+};
 
 function Wrap({ children }: { children: ReactNode }) {
   // retry: false — otherwise mocked 503s spin past the assertion
@@ -291,6 +310,24 @@ describe("useWorkspaceChangedFiles gating", () => {
     expect(result.current.data?.data[1].repository_root).toBeUndefined();
     // Runners that predate untracked line counts omit the field.
     expect(result.current.data?.data[1].untracked_lines).toBeNull();
+  });
+
+  it("keeps the server's explanation of a 409 that isn't an unbound runner", async () => {
+    onlineMock.mockReturnValue(true);
+    fetchMock.mockResolvedValueOnce(environmentResponse()).mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: BUNDLE_CONFLICT_ERROR }), {
+        status: 409,
+        statusText: "Conflict",
+      }),
+    );
+
+    const { result } = renderHook(() => useWorkspaceChangedFiles("conv_bundle"), {
+      wrapper: Wrap,
+    });
+
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.error).not.toBeInstanceOf(RunnerOfflineError);
+    expect(result.current.error?.message).toBe(BUNDLE_CONFLICT_ERROR.message);
   });
 
   it("does not fetch when the runner is offline and the host is also down", async () => {
@@ -854,6 +891,17 @@ describe("useWorkspaceEnvironment gating", () => {
     await flushMicrotasks();
 
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("reports a runner that isn't bound yet as offline, not as a bare 409", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ error: UNBOUND_RUNNER_ERROR }, 409));
+
+    const { result } = renderHook(() => useWorkspaceEnvironment("conv_launching"), {
+      wrapper: Wrap,
+    });
+
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.error).toBeInstanceOf(RunnerOfflineError);
   });
 });
 
@@ -1789,6 +1837,31 @@ describe("isRunnerUnavailable503", () => {
   });
 });
 
+describe("isRunnerNotConnected", () => {
+  it.each([
+    ["the runner-offline 503", 503, { code: "runner_unavailable" }],
+    ["the 409 for a runner not bound yet", 409, UNBOUND_RUNNER_ERROR],
+  ])("is true for %s", async (_case, status, error) => {
+    expect(await isRunnerNotConnected(jsonResponse({ error }, status))).toBe(true);
+  });
+
+  it.each([
+    ["a different 503 code", 503, { code: "runner_capability_mismatch" }],
+    ["another conflict, such as an agent bundle that can't be loaded", 409, BUNDLE_CONFLICT_ERROR],
+    ["a different 409 code", 409, { ...UNBOUND_RUNNER_ERROR, code: "already_exists" }],
+    ["another failure", 500, { code: "internal_error" }],
+  ])("is false for %s", async (_case, status, error) => {
+    expect(await isRunnerNotConnected(jsonResponse({ error }, status))).toBe(false);
+  });
+
+  it("leaves the body of another 409 for the caller to read", async () => {
+    const res = new Response(JSON.stringify({ error: BUNDLE_CONFLICT_ERROR }), { status: 409 });
+
+    expect(await isRunnerNotConnected(res)).toBe(false);
+    expect(await res.json()).toEqual({ error: BUNDLE_CONFLICT_ERROR });
+  });
+});
+
 describe("looksLikeWorkspaceFilePath", () => {
   it.each([
     // [input, expected, why]
@@ -2492,12 +2565,15 @@ describe("runner-offline retry liveness gate", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("retries while a fresh session is cold-booting", async () => {
+  it.each([
+    ["is offline", 503, { code: "runner_unavailable" }],
+    ["isn't bound yet", 409, UNBOUND_RUNNER_ERROR],
+  ])("retries while a fresh session is cold-booting (runner %s)", async (_case, status, error) => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-06-23T00:00:00Z"));
     onlineMock.mockReturnValue(undefined);
     stubSession({ createdAtSecondsAgo: 1 });
-    fetchMock.mockResolvedValue(jsonResponse({ error: { code: "runner_unavailable" } }, 503));
+    fetchMock.mockResolvedValue(jsonResponse({ error }, status));
 
     renderEnvironment("conv_fresh");
     await vi.advanceTimersByTimeAsync(0);
@@ -2805,6 +2881,65 @@ it.each([false, true])("gates background workspace activity on grid flag %s", (e
   expect(view.result.current).toBe(enabled);
   act(() => entry.setState({ sessionStatus: "idle" }));
   expect(view.result.current).toBe(false);
+  view.unmount();
+  conversationRegistry.clear();
+});
+
+it.each([false, true])("scopes activity renders to its session with grid flag %s", (enabled) => {
+  interface ActivityState {
+    conversationId: string | null;
+    sessionStatus: StubStatus | null;
+  }
+  const store = create<ActivityState>(() => ({
+    conversationId: "other-session",
+    sessionStatus: "idle",
+  }));
+  chatStoreMock.mockImplementation((selector: unknown) =>
+    store(selector as (state: ActivityState) => unknown),
+  );
+  const entry = conversationRegistry.acquire("row-session");
+  const renders = vi.fn();
+  const view = renderHook(
+    ({ id }: { id: string | undefined }) => {
+      const active = useSessionActive(id);
+      renders();
+      return active;
+    },
+    {
+      initialProps: { id: "row-session" as string | undefined },
+      wrapper: ({ children }) => (
+        <CapabilitiesProvider
+          info={{ ...FALLBACK_SERVER_INFO, features: { grid_sessions_display_ui: enabled } }}
+        >
+          {children}
+        </CapabilitiesProvider>
+      ),
+    },
+  );
+  expect(view.result.current).toBe(false);
+  renders.mockClear();
+  act(() => store.setState({ conversationId: "another-session", sessionStatus: "running" }));
+  act(() => store.setState({ sessionStatus: "waiting" }));
+  expect(renders).not.toHaveBeenCalled();
+  expect(view.result.current).toBe(false);
+
+  act(() => store.setState({ conversationId: "row-session", sessionStatus: "running" }));
+  expect(view.result.current).toBe(true);
+  renders.mockClear();
+  act(() => store.setState({ sessionStatus: "waiting" }));
+  expect(view.result.current).toBe(true);
+  expect(renders).not.toHaveBeenCalled();
+  act(() => store.setState({ sessionStatus: null }));
+  expect(view.result.current).toBe(false);
+  act(() => entry.setState({ sessionStatus: "running" }));
+  expect(view.result.current).toBe(false);
+  act(() => store.setState({ conversationId: "another-session" }));
+  expect(view.result.current).toBe(enabled);
+  view.rerender({ id: undefined });
+  expect(view.result.current).toBe(false);
+  renders.mockClear();
+  act(() => store.setState({ conversationId: "other-session", sessionStatus: "running" }));
+  expect(renders).not.toHaveBeenCalled();
   view.unmount();
   conversationRegistry.clear();
 });

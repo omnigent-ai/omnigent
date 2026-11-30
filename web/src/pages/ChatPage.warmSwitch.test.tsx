@@ -1,9 +1,17 @@
 // Warm session switches: a sidebar-style click switches the store with the navigation,
 // so the commit landing `/c/:id` skips the hydrating placeholder and the surface stays mounted.
-import { forwardRef, Profiler, useLayoutEffect } from "react";
+import { forwardRef, Profiler, useContext, useLayoutEffect } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { BrowserRouter, MemoryRouter, Outlet, Route, Routes, useParams } from "react-router-dom";
+import {
+  BrowserRouter,
+  MemoryRouter,
+  Outlet,
+  Route,
+  Routes,
+  useLocation,
+  useParams,
+} from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getBasePath, withBasePath } from "@/lib/basePath";
 import {
@@ -19,7 +27,9 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import type * as HeaderConversationMenuModule from "@/shell/HeaderConversationMenu";
 import { AppShell } from "@/shell/AppShell";
 import { useCommandContext } from "@/shell/commandContext";
+import { SubagentPanelOpenerContext } from "@/shell/subagentPanelOpener";
 import { writeWorkspacePanelDefault } from "@/lib/workspacePanelPreferences";
+import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { Sidebar } from "@/shell/Sidebar";
 import { conversation } from "@/test/sidebarMockHelpers";
 import { sessionRowsPage } from "@/lib/sidebarData";
@@ -29,6 +39,7 @@ import * as capabilities from "@/lib/capabilities";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { switchSessionBeforeNavigate, isWarmSwitchPending } from "@/lib/warmSessionSwitch";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
+import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import {
   consumePendingInitialPrompt,
@@ -86,6 +97,7 @@ const transcriptNode = () => document.querySelector(".session-chat-transcript");
 
 interface CommitShape {
   urlConvId: string | undefined;
+  search: string;
   activeConversationId: string | null;
   loadingConversation: boolean;
   commandConversationId?: string;
@@ -95,12 +107,14 @@ const commitLog: CommitShape[] = [];
 /** Records what each commit of the route saw, so placeholder commits are observable. */
 function RouteCommitLog() {
   const { conversationId: urlConvId } = useParams<{ conversationId: string }>();
+  const { search } = useLocation();
   const activeConversationId = useChatStore((s) => s.conversationId);
   const loadingConversation = useChatStore((s) => s.loadingConversation);
   const command = useCommandContext();
   useLayoutEffect(() => {
     commitLog.push({
       urlConvId,
+      search,
       activeConversationId,
       loadingConversation,
       commandConversationId: command.session?.id,
@@ -115,26 +129,37 @@ function SessionLink({
   label,
   cancelNavigation = false,
   deferNavigation = false,
+  search = "",
 }: {
   id: string;
   label: string;
   cancelNavigation?: boolean;
   deferNavigation?: boolean;
+  search?: string;
 }) {
   const rebasePath = useRebasePath();
   return (
     <Link
-      to={`/c/${id}`}
+      to={`/c/${id}${search}`}
       onClick={(event) => {
         switchSessionBeforeNavigate(id, rebasePath);
         if (cancelNavigation || deferNavigation) event.preventDefault();
         if (deferNavigation && !cancelNavigation) {
-          window.history.pushState({}, "", withBasePath(rebasePath(`/c/${id}`)));
+          window.history.pushState({}, "", withBasePath(rebasePath(`/c/${id}${search}`)));
         }
       }}
     >
       {label}
     </Link>
+  );
+}
+
+function SubagentRevealProbe() {
+  const open = useContext(SubagentPanelOpenerContext);
+  return (
+    <button type="button" onClick={() => open?.("conv_worker")}>
+      reveal subagent
+    </button>
   );
 }
 
@@ -158,20 +183,23 @@ function renderPage(
   qc = new QueryClient(),
   options: {
     cancelBetaNavigation?: boolean;
+    betaSearch?: string;
     deferNavigation?: boolean;
     initialConversationId?: string;
+    initialSearch?: string;
     info?: Partial<capabilities.ServerInfo>;
     routing?: RoutingApi;
     sidebar?: boolean;
     shell?: boolean;
+    revealProbe?: boolean;
     onCommit?: () => void;
   } = {},
 ) {
   const info = { ...FALLBACK_SERVER_INFO, ...options.info };
   const routing = options.routing ?? reactRouterRouting;
-  const initialPath = withBasePath(
-    routing.rebasePath(`/c/${options.initialConversationId ?? "conv_a"}`),
-  );
+  const initialPath =
+    withBasePath(routing.rebasePath(`/c/${options.initialConversationId ?? "conv_a"}`)) +
+    (options.initialSearch ?? "");
   window.history.replaceState({}, "", initialPath);
   const Router = options.deferNavigation ? MemoryRouter : BrowserRouter;
   vi.spyOn(capabilities, "getCachedServerInfo").mockReturnValue(info);
@@ -200,6 +228,7 @@ function renderPage(
                     element={
                       <>
                         <RouteCommitLog />
+                        {options.revealProbe && <SubagentRevealProbe />}
                         {options.sidebar && (
                           <TooltipProvider>
                             <Sidebar open onClose={() => {}} />
@@ -215,6 +244,7 @@ function renderPage(
                           label="open beta"
                           cancelNavigation={options.cancelBetaNavigation}
                           deferNavigation={options.deferNavigation}
+                          search={options.betaSearch}
                         />
                         <SessionLink
                           id="conv_c"
@@ -222,7 +252,9 @@ function renderPage(
                           deferNavigation={options.deferNavigation}
                         />
                         <Link to="/c/conv_a">finish alpha navigation</Link>
-                        <Link to="/c/conv_b">finish beta navigation</Link>
+                        <Link to={`/c/conv_b${options.betaSearch ?? ""}`}>
+                          finish beta navigation
+                        </Link>
                         <Link to="/c/conv_c">finish gamma navigation</Link>
                         <ChatPage />
                       </>
@@ -273,6 +305,7 @@ function headerSnapshot() {
   const breadcrumb = document.querySelector(".conversation-breadcrumb");
   const title = breadcrumb?.querySelector('[data-testid="header-title"], .breadcrumb-parent-link');
   const project = breadcrumb?.querySelector('[aria-label^="Project: "]');
+  const rail = document.querySelector<HTMLElement>('aside[aria-label="Workspace"]');
   return {
     ...commitLog.at(-1),
     title: title?.textContent ?? null,
@@ -285,6 +318,10 @@ function headerSnapshot() {
         ?.querySelector("[data-header-menu-target]")
         ?.getAttribute("data-header-menu-target") ?? null,
     transcript: transcriptNode()?.textContent ?? "",
+    railState: rail?.getAttribute("data-state") ?? null,
+    railWidth: rail?.style.getPropertyValue("--omnigent-reserved-width") ?? null,
+    railResizeDisabled:
+      rail?.querySelector('[aria-label="Resize panel"]')?.getAttribute("aria-disabled") ?? null,
   };
 }
 
@@ -292,6 +329,10 @@ function renderHeaderPage(
   child: boolean,
   frames: ReturnType<typeof headerSnapshot>[],
   deferNavigation = true,
+  initialSearch?: string,
+  configureQueries?: (client: QueryClient) => void,
+  betaSearch?: string,
+  revealProbe = false,
 ) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   initChatStore(qc);
@@ -337,6 +378,7 @@ function renderHeaderPage(
       terminals: [],
     });
   }
+  configureQueries?.(qc);
   useChatStore.setState({ boundAgentId: "agent_conv_a" });
   writeWorkspacePanelDefault("collapsed");
   vi.stubGlobal(
@@ -352,6 +394,9 @@ function renderHeaderPage(
   renderPage(qc, {
     shell: true,
     deferNavigation,
+    initialSearch,
+    betaSearch,
+    revealProbe,
     onCommit: () => frames.push(headerSnapshot()),
   });
 }
@@ -505,6 +550,286 @@ describe("ChatPage warm switch", () => {
       ).toEqual([]);
     },
   );
+
+  it.each([
+    [true, false, false],
+    [false, true, false],
+    [false, true, true],
+  ])(
+    "updates the rail with the transcript in a pending warm commit (%s to %s, child: %s)",
+    async (from, to, child) => {
+      vi.stubGlobal("innerWidth", 1800);
+      writeSessionWorkspaceState("conv_a", { open: from, widthPx: 320 });
+      writeSessionWorkspaceState("conv_b", { open: to, widthPx: child ? 360 : 420 });
+      if (child) writeSessionWorkspaceState("conv_parent", { widthPx: 420 });
+      const frames: ReturnType<typeof headerSnapshot>[] = [];
+      renderHeaderPage(child, frames);
+      await screen.findByText("alpha transcript");
+      await waitFor(() => expect(headerSnapshot().railState).toBe(from ? "open" : "closed"));
+      frames.length = 0;
+
+      fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+
+      const pending = frames.filter(
+        (frame) => frame.urlConvId === "conv_a" && frame.activeConversationId === "conv_b",
+      );
+      expect(pending.length).toBeGreaterThan(0);
+      for (const frame of pending) {
+        expect(frame.transcript).toContain("beta transcript");
+        expect(frame.railState).toBe(to ? "open" : "closed");
+        expect(frame.railWidth).toBe("420px");
+      }
+      fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+      expect(headerSnapshot()).toMatchObject({
+        urlConvId: "conv_b",
+        railState: to ? "open" : "closed",
+        railWidth: "420px",
+      });
+    },
+  );
+
+  it.each([false, true])(
+    "keeps the same fallback width through router catch-up when the target snapshot is missing (cached tree: %s)",
+    async (cachedTree) => {
+      vi.stubGlobal("innerWidth", 1800);
+      writeSessionWorkspaceState("conv_a", { open: true, widthPx: 320 });
+      writeSessionWorkspaceState("conv_b", { open: true, widthPx: 420 });
+      const frames: ReturnType<typeof headerSnapshot>[] = [];
+      renderHeaderPage(true, frames, true, undefined, (client) => {
+        client.removeQueries({ queryKey: ["session", "conv_b"], exact: true });
+        if (cachedTree) {
+          client.setQueryData<ChildSessionInfo[]>(childSessionsQueryKey("conv_a"), [
+            {
+              id: "conv_b",
+              title: null,
+              task_summary: null,
+              tool: null,
+              session_name: null,
+              current_task_status: null,
+              busy: false,
+              last_message_preview: null,
+              pending_elicitations_count: 0,
+            },
+          ]);
+        }
+      });
+      await screen.findByText("alpha transcript");
+      frames.length = 0;
+
+      fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+      const expectedWidth = cachedTree ? "320px" : "420px";
+      expect(headerSnapshot()).toMatchObject({
+        urlConvId: "conv_a",
+        activeConversationId: "conv_b",
+        railWidth: expectedWidth,
+        railResizeDisabled: "true",
+      });
+      fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+      expect(headerSnapshot()).toMatchObject({ urlConvId: "conv_b", railWidth: expectedWidth });
+      expect(frames.filter((frame) => frame.transcript.includes("beta transcript"))).toEqual(
+        expect.arrayContaining([expect.objectContaining({ railWidth: expectedWidth })]),
+      );
+      expect(
+        frames
+          .filter((frame) => frame.transcript.includes("beta transcript"))
+          .every((frame) => frame.railWidth === expectedWidth),
+      ).toBe(true);
+      if (!cachedTree) expect(headerSnapshot().railResizeDisabled).toBe("true");
+      expect(readSessionWorkspaceState("conv_a").widthPx).toBe(320);
+      expect(readSessionWorkspaceState("conv_b").widthPx).toBe(420);
+    },
+  );
+
+  it("keeps the tentative parent width until an uncached root resolves", async () => {
+    vi.stubGlobal("innerWidth", 1800);
+    writeSessionWorkspaceState("conv_a", { open: true, widthPx: 320 });
+    writeSessionWorkspaceState("conv_b", { open: true });
+    writeSessionWorkspaceState("conv_parent", { widthPx: 420 });
+    writeSessionWorkspaceState("conv_root", { widthPx: 480 });
+    const frames: ReturnType<typeof headerSnapshot>[] = [];
+    let client: QueryClient | undefined;
+    renderHeaderPage(true, frames, true, undefined, (queryClient) => {
+      client = queryClient;
+      queryClient.removeQueries({ queryKey: ["session", "conv_parent"], exact: true });
+    });
+    await screen.findByText("alpha transcript");
+    frames.length = 0;
+
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    expect(headerSnapshot()).toMatchObject({ railWidth: "420px", railResizeDisabled: "true" });
+    fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+    expect(headerSnapshot()).toMatchObject({ railWidth: "420px", railResizeDisabled: "true" });
+    expect(
+      frames
+        .filter((frame) => frame.transcript.includes("beta transcript"))
+        .every((frame) => frame.railWidth === "420px"),
+    ).toBe(true);
+    fireEvent.keyDown(screen.getByRole("separator", { name: "Resize panel" }), {
+      key: "ArrowLeft",
+    });
+    expect(readSessionWorkspaceState("conv_parent").widthPx).toBe(420);
+
+    act(() => client?.setQueryData(["rootSessionId", "conv_b"], "conv_root"));
+    await waitFor(() =>
+      expect(headerSnapshot()).toMatchObject({ railWidth: "480px", railResizeDisabled: "false" }),
+    );
+    fireEvent.keyDown(screen.getByRole("separator", { name: "Resize panel" }), {
+      key: "ArrowLeft",
+    });
+    expect(readSessionWorkspaceState("conv_root").widthPx).toBe(500);
+    expect(readSessionWorkspaceState("conv_a").widthPx).toBe(320);
+    expect(readSessionWorkspaceState("conv_parent").widthPx).toBe(420);
+  });
+
+  it("does not apply the outgoing file link to the incoming rail", async () => {
+    writeSessionWorkspaceState("conv_a", { open: false });
+    writeSessionWorkspaceState("conv_b", { open: false });
+    const frames: ReturnType<typeof headerSnapshot>[] = [];
+    renderHeaderPage(false, frames, true, "?file=example.txt");
+    await screen.findByText("alpha transcript");
+    await waitFor(() => expect(headerSnapshot().railState).toBe("open"));
+    frames.length = 0;
+
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+
+    const pending = frames.filter(
+      (frame) => frame.urlConvId === "conv_a" && frame.activeConversationId === "conv_b",
+    );
+    expect(pending.length).toBeGreaterThan(0);
+    expect(pending.every((frame) => frame.railState === "closed")).toBe(true);
+  });
+
+  it.each(["?file=target.txt&line=3&comment=abc&keep=yes", "?panel=agents&keep=yes"])(
+    "removes an incoming workspace link when the pending rail is collapsed (%s)",
+    async (search) => {
+      writeSessionWorkspaceState("conv_a", { open: false });
+      writeSessionWorkspaceState("conv_b", { open: false });
+      const frames: ReturnType<typeof headerSnapshot>[] = [];
+      renderHeaderPage(false, frames, true, undefined, undefined, search);
+      await screen.findByText("alpha transcript");
+      fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+      expect(headerSnapshot()).toMatchObject({ urlConvId: "conv_a", railState: "open" });
+
+      fireEvent.click(screen.getByRole("button", { name: /collapse right panel/i }));
+      expect(headerSnapshot()).toMatchObject({
+        urlConvId: "conv_a",
+        search: "",
+        railState: "closed",
+      });
+      fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+
+      await waitFor(() =>
+        expect(headerSnapshot()).toMatchObject({
+          urlConvId: "conv_b",
+          search: "?keep=yes",
+          railState: "closed",
+        }),
+      );
+      expect(readSessionWorkspaceState("conv_b").open).toBe(false);
+      expect(
+        frames
+          .filter((frame) => frame.urlConvId === "conv_b")
+          .every((frame) => frame.railState === "closed"),
+      ).toBe(true);
+    },
+  );
+
+  it("does not clear a newer file link arriving during the pending switch", async () => {
+    writeSessionWorkspaceState("conv_a", { open: false });
+    writeSessionWorkspaceState("conv_b", { open: false });
+    const frames: ReturnType<typeof headerSnapshot>[] = [];
+    renderHeaderPage(false, frames, true, undefined, undefined, "?file=second.txt");
+    await screen.findByText("alpha transcript");
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    window.history.replaceState({}, "", "/c/conv_b?file=first.txt");
+    fireEvent.click(screen.getByRole("button", { name: /collapse right panel/i }));
+    fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+
+    expect(headerSnapshot()).toMatchObject({
+      urlConvId: "conv_b",
+      search: "?file=second.txt",
+      railState: "open",
+    });
+  });
+
+  it("forgets a pending collapse when the user switches away", async () => {
+    writeSessionWorkspaceState("conv_a", { open: false });
+    writeSessionWorkspaceState("conv_b", { open: false });
+    const frames: ReturnType<typeof headerSnapshot>[] = [];
+    renderHeaderPage(false, frames, true, undefined, undefined, "?file=target.txt");
+    await screen.findByText("alpha transcript");
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    fireEvent.click(screen.getByRole("button", { name: /collapse right panel/i }));
+    fireEvent.click(screen.getByRole("link", { name: "open alpha" }));
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+
+    expect(headerSnapshot()).toMatchObject({
+      urlConvId: "conv_b",
+      search: "?file=target.txt",
+      railState: "open",
+    });
+  });
+
+  it("keeps the incoming file link if the panel is reopened before navigation catches up", async () => {
+    writeSessionWorkspaceState("conv_a", { open: false });
+    writeSessionWorkspaceState("conv_b", { open: false });
+    const frames: ReturnType<typeof headerSnapshot>[] = [];
+    renderHeaderPage(false, frames, true, undefined, undefined, "?file=target.txt");
+    await screen.findByText("alpha transcript");
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    fireEvent.click(screen.getByRole("button", { name: /collapse right panel/i }));
+    fireEvent.click(screen.getByRole("button", { name: /expand right panel/i }));
+    fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+
+    expect(headerSnapshot()).toMatchObject({
+      urlConvId: "conv_b",
+      search: "?file=target.txt",
+      railState: "open",
+    });
+  });
+
+  it("keeps the rail open when a subagent reveal follows a pending collapse", async () => {
+    writeSessionWorkspaceState("conv_a", { open: false });
+    writeSessionWorkspaceState("conv_b", { open: false });
+    const frames: ReturnType<typeof headerSnapshot>[] = [];
+    renderHeaderPage(false, frames, true, undefined, undefined, "?file=target.txt", true);
+    await screen.findByText("alpha transcript");
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    fireEvent.click(screen.getByRole("button", { name: /collapse right panel/i }));
+    fireEvent.click(screen.getByRole("button", { name: "reveal subagent" }));
+    expect(headerSnapshot().railState).toBe("open");
+    fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+
+    expect(headerSnapshot()).toMatchObject({
+      urlConvId: "conv_b",
+      search: "?file=target.txt",
+      railState: "open",
+    });
+    expect(readSessionWorkspaceState("conv_b").open).toBe(true);
+  });
+
+  it("persists a rail toggle to the incoming session while navigation is pending", async () => {
+    writeSessionWorkspaceState("conv_a", { open: true, selectedFilePath: "source.txt" });
+    writeSessionWorkspaceState("conv_b", { open: false });
+    const frames: ReturnType<typeof headerSnapshot>[] = [];
+    renderHeaderPage(false, frames, true, "?filter=source");
+    await screen.findByText("alpha transcript");
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    expect(headerSnapshot().railState).toBe("closed");
+
+    fireEvent.click(screen.getByRole("button", { name: /expand right panel/i }));
+
+    expect(window.location.pathname).toBe("/c/conv_b");
+    const sourceCommits = frames.filter((frame) => frame.urlConvId === "conv_a");
+    expect(sourceCommits.length).toBeGreaterThan(0);
+    expect(sourceCommits.every((frame) => frame.search === "?filter=source")).toBe(true);
+    expect(readSessionWorkspaceState("conv_a").open).toBe(true);
+    expect(readSessionWorkspaceState("conv_b").open).toBe(true);
+    expect(headerSnapshot().railState).toBe("open");
+    fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+    expect(headerSnapshot().railState).toBe("open");
+  });
 
   it.each(["share", "fork"] as const)(
     "pins the pending header's %s dialog to B",
