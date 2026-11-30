@@ -202,6 +202,16 @@ describe("PaneSplitDivider drags", () => {
     expect(onCommit).not.toHaveBeenCalled();
   });
 
+  it("drops its sizes on a move with the button up where the handle can't say it lost the capture", () => {
+    const { element, onCommit, onAbort } = renderDivider();
+    // No hasPointerCapture and no lostpointercapture: no sign the capture ended.
+    Object.defineProperty(element, "hasPointerCapture", { value: undefined });
+    fireEvent.pointerDown(element, { pointerId: 1 });
+    fireEvent.pointerMove(element, { pointerId: 1, buttons: 0 });
+    expect(onAbort).toHaveBeenCalledExactlyOnceWith("button-up-move");
+    expect(onCommit).not.toHaveBeenCalled();
+  });
+
   it("keeps its drag through another finger's press, lifting or cancelling", () => {
     const { element, onCommit, onAbort } = renderDivider();
     fireEvent.pointerDown(element, { pointerId: 1, button: 0 });
