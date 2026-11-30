@@ -42,6 +42,9 @@ _OMNIGENT_USER_AGENT_SURFACES = {
     "omnigent-client/": "sdk",
     "omnigent-slack/": "slack",
 }
+# The iOS app's native requests (e.g. sign-in) carry Apple's default User-Agent,
+# ``Omnigent/<build> CFNetwork/<version> Darwin/<version>``, which names no device.
+_IOS_APP_NATIVE_USER_AGENT_PREFIX = "Omnigent/"
 
 
 def resolve_client_surface(headers: Mapping[str, str]) -> str:
@@ -163,6 +166,7 @@ def classify_surface(user_agent: str | None) -> str:
       CLIs, hosts and runners send only httpx, but so do custom scripts
     * ``"Electron"`` in UA → ``"desktop"``
     * ``"iPhone"`` or ``"iPad"`` in UA → ``"ios"``
+    * ``"Omnigent/<build> CFNetwork/"`` (the iOS app's native requests) → ``"ios"``
     * ``"Android"`` in UA → ``"android"``
     * a browser (``"Mozilla/"``) → ``"web"``
     * anything else (``Python-urllib``, ``node``, ``Bun``, ``curl``, ...)
@@ -183,6 +187,8 @@ def classify_surface(user_agent: str | None) -> str:
     if "Electron" in user_agent:
         return "desktop"
     if "iPhone" in user_agent or "iPad" in user_agent:
+        return "ios"
+    if user_agent.startswith(_IOS_APP_NATIVE_USER_AGENT_PREFIX) and " CFNetwork/" in user_agent:
         return "ios"
     if "Android" in user_agent:
         return "android"

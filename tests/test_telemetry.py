@@ -41,6 +41,19 @@ def test_classify_surface_ipad() -> None:
     assert classify_surface("Mozilla/5.0 (iPad; CPU OS 17_0)") == "ios"
 
 
+@pytest.mark.parametrize(
+    ("user_agent", "surface"),
+    [
+        ("Omnigent/202611291012 CFNetwork/3860.700.1 Darwin/25.6.0", "ios"),
+        ("Omnigent%20Beta/1 CFNetwork/3860.700.1 Darwin/25.6.0", "script"),
+        ("OtherApp/1 CFNetwork/3860.700.1 Darwin/25.6.0", "script"),
+    ],
+)
+def test_classify_surface_ios_app_native_requests(user_agent: str, surface: str) -> None:
+    """The iOS app's URLSession User-Agent → ``"ios"``; other CFNetwork apps stay ``script``."""
+    assert classify_surface(user_agent) == surface
+
+
 def test_classify_surface_android() -> None:
     """Android UA → ``"android"``."""
     assert classify_surface("Mozilla/5.0 (Linux; Android 14) Mobile Safari/537.36") == "android"
