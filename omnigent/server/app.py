@@ -115,6 +115,8 @@ from omnigent.server.feature_flags import (
     Feature,
     FeatureFlags,
     deployment_gate_enabled,
+    factory_beta_enabled,
+    factory_enabled,
     harness_install_enabled,
     resolve_feature_flags,
 )
@@ -2844,8 +2846,26 @@ def create_app(
             return False
         return all(proactive_agent_settings_store.read(user_id))
 
+    def factory_enabled_for(_owner_id: str | None) -> bool:
+        """Whether Factory is on for a project owned by *_owner_id*.
+
+        There is no per-user setting: evaluate it in the caller's request scope, or
+        for background work in the project owner's identity scope, since an embedded
+        deployment's ``FeatureFlags.enabled`` may read the current user.
+        """
+        return factory_enabled(app.state.feature_flags)
+
+    def factory_beta_enabled_for(_owner_id: str | None) -> bool:
+        """Whether Factory beta is on for *_owner_id*'s project; needs Factory too.
+
+        Evaluated in the same scope as :func:`factory_enabled_for`.
+        """
+        return factory_beta_enabled(app.state.feature_flags)
+
     app.state.inbox_items_available = inbox_items_available
     app.state.inbox_items_enabled_for = inbox_items_enabled_for
+    app.state.factory_enabled_for = factory_enabled_for
+    app.state.factory_beta_enabled_for = factory_beta_enabled_for
     app.state.proactive_agent_available = proactive_agent_available
     app.state.proactive_agent_enabled_for = proactive_agent_enabled_for
 
