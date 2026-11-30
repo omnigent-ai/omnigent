@@ -1268,21 +1268,32 @@ function WorkspaceTabsPanelImpl({
       });
     }
   });
-  // A tab closed while it's a pane takes its pane with it.
+  // A tab closed here while it's a pane takes its pane with it. Only a tab this window has held
+  // can close here: the split is shared with the session's other windows, whose tabs this one
+  // doesn't have, so a pane for a tab it never had stays.
   const knownTabIds = new Set(tabs.map((tab) => tab.id));
-  const goneAppPanes = appPaneTabIds(splitKeys)
-    .filter((tabId) => !knownTabIds.has(tabId))
+  const heldTabIds = useRef(new Map<string, Set<TabId>>());
+  const held = heldTabIds.current.get(conversationId);
+  const closedAppPanes = appPaneTabIds(splitKeys)
+    .filter((tabId) => !knownTabIds.has(tabId) && held?.has(tabId))
     .join("\n");
   useEffect(() => {
-    if (pending || !goneAppPanes) return;
-    for (const tabId of goneAppPanes.split("\n")) {
+    if (pending) return;
+    const ids = heldTabIds.current.get(conversationId) ?? new Set<TabId>();
+    for (const tab of tabs) ids.add(tab.id);
+    heldTabIds.current.set(conversationId, ids);
+  });
+  useEffect(() => {
+    if (pending || !closedAppPanes) return;
+    for (const tabId of closedAppPanes.split("\n")) {
       removeSplitPane(mainSplitTarget(conversationId), appPaneKey(tabId));
     }
-  }, [pending, goneAppPanes, conversationId]);
+  }, [pending, closedAppPanes, conversationId]);
   // A strip tab dragged out over the session's panes opens there as a pane, on the side it meets.
   // Frames stop taking the pointer meanwhile, as for a divider, so the drag reaches the panes.
   const framesPaused = useRef<(() => void) | null>(null);
-  const dragOutOffered = paneAgentKey !== null;
+  // A maximized sidebar covers the panes, so a tab dragged over it stays in the sidebar.
+  const dragOutOffered = paneAgentKey !== null && !maximized;
   // A drag over the panes whose strip can no longer drop there, as when the agent's pane goes
   // or the session switches, lets the frames take the pointer again and drops its preview.
   useEffect(() => {

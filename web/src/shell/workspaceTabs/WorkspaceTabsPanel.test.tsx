@@ -30,7 +30,12 @@ import {
   usePendingAppPaneDrop,
 } from "../appPanes";
 import { paneDividerDrag } from "../paneDividerDrag";
-import { readPaneSplit, resetPaneSplitsCache, updatePaneSplit } from "../paneSplitStore";
+import {
+  PANE_SPLITS_KEY,
+  readPaneSplit,
+  resetPaneSplitsCache,
+  updatePaneSplit,
+} from "../paneSplitStore";
 import type { PaneSizing } from "../paneSizing";
 import { registerSplitSizing } from "../splitTargetActions";
 import { mainSplitTarget } from "../terminalSplitTarget";
@@ -2255,6 +2260,41 @@ describe("dragging a tab onto the session's panes", () => {
     expect(store.tabs().map((tab) => tab.id)).toEqual([shellA, shellB, diffsTab, pullsTab]);
   });
 
+  it("keeps a tab dragged inside a maximized sidebar out of the panes it covers", async () => {
+    const conversationId = "s-drag-maximized";
+    renderPanels([
+      {
+        conversationId,
+        appPaneAgentKey: PANE_AGENT_KEY,
+        permissionLevel: LEVEL_OWNER,
+        maximized: true,
+      },
+    ]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "changes" } }, { opener: "user" });
+      await store.open({ place: { kind: "files" } }, { opener: "user", disposition: "new" });
+    });
+    // The main view's panes lie under the maximized sidebar, across the whole window.
+    panesRoot(conversationId, new DOMRect(0, 0, 2000, 1000));
+    const preview = renderHook(() => usePendingAppPaneDrop(conversationId));
+    const [diffs, files] = entries();
+    pickUp(diffs!);
+    const overSidebarContent = { clientX: 1500, clientY: 600 };
+    await moveTo(overSidebarContent);
+    expect(preview.result.current).toBeNull();
+    expect(paneDividerDrag.dragging()).toBe(false);
+    await release(overSidebarContent);
+    expect(readPaneSplit(conversationId)).toBeUndefined();
+    // The strip still reorders.
+    const before = store.tabs().map((tab) => tab.id);
+    pickUp(files!);
+    const overDiffs = centerOf(diffs!);
+    await moveTo(overDiffs);
+    await release(overDiffs);
+    expect(store.tabs().map((tab) => tab.id)).toEqual([before[1], before[0]]);
+  });
+
   it("puts a tab back when Escape cancels its drag over the panes", async () => {
     const conversationId = "s-drag-escape";
     const store = await openWithSplit(conversationId);
@@ -2401,6 +2441,48 @@ describe("a tab shown as a pane", () => {
     expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
       expect.stringMatching(/^Files/),
     ]);
+  });
+
+  it("keeps a pane another window opened for a tab this window doesn't have", async () => {
+    const conversationId = "s-app-pane-other-window";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY }]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "changes" } }, { opener: "user" });
+      await store.open({ place: { kind: "files" } }, { opener: "user", disposition: "new" });
+    });
+    const diffs = store.tabs()[0]!.id;
+    act(() => void openTabAsPane(conversationId, diffs, { agentKey: AGENT_KEY }));
+    // Another window of the session shows its own tab as a pane too; the split syncs here.
+    const layout = {
+      axis: "columns",
+      ratio: 0.5,
+      children: [
+        { axis: "columns", ratio: 0.5, children: [AGENT_KEY, `app:${diffs}`] },
+        "app:tab-from-another-window",
+      ],
+    };
+    const newValue = JSON.stringify({
+      sessions: { [conversationId]: { layout, focusedKey: "app:tab-from-another-window" } },
+    });
+    window.localStorage.setItem(PANE_SPLITS_KEY, newValue);
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", { key: PANE_SPLITS_KEY, newValue }));
+    });
+    await act(async () => {});
+    expect(terminalLayoutKeys(readPaneSplit(conversationId)!.layout)).toContain(
+      "app:tab-from-another-window",
+    );
+    // Closing this window's own pane tab still takes its pane out, and leaves the other.
+    await act(async () => {
+      await store.close(diffs);
+    });
+    await waitFor(() =>
+      expect(terminalLayoutKeys(readPaneSplit(conversationId)!.layout)).toEqual([
+        AGENT_KEY,
+        "app:tab-from-another-window",
+      ]),
+    );
   });
 
   it("takes a closed tab's pane out of the split", async () => {
