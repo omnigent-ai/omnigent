@@ -775,3 +775,14 @@ def test_the_watcher_link_opens_its_page_on_the_managed_server(db_uri: str) -> N
     assert provisioner.config.automation_link(active) == (
         f"https://automation.example.com/omnigent/tasks/{active.automation_id}"
     )
+
+
+def test_the_app_falls_back_to_the_hack_automation_url_unless_one_is_set(monkeypatch) -> None:
+    from omnigent.server.slack_provisioning import HACK_DEFAULT_AUTOMATION_API_URL
+
+    monkeypatch.delenv("OMNIGENT_SLACK_AUTOMATION_API_URL", raising=False)
+    assert SlackAutomationConfig.from_env().api_url == HACK_DEFAULT_AUTOMATION_API_URL
+    monkeypatch.setenv("OMNIGENT_SLACK_AUTOMATION_API_URL", " ")  # a blank deploy flag
+    assert SlackAutomationConfig.from_env().api_url == HACK_DEFAULT_AUTOMATION_API_URL
+    monkeypatch.setenv("OMNIGENT_SLACK_AUTOMATION_API_URL", API)
+    assert SlackAutomationConfig.from_env().api_url == API
