@@ -308,6 +308,11 @@ def test_a_floating_pane_shows_its_handle_on_hover_and_lifts_when_pressed(
     _select_view(page, "terminal")
     panes = _main_panes(page)
     agent = _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+    # Alone, the agent's pane row is the card's one toolbar: its split buttons and the switch.
+    lone_row = panes.locator("[data-pane-strip]")
+    expect(lone_row.get_by_role("button", name=re.compile("^Split Right"))).to_be_visible()
+    expect(lone_row.get_by_role("group", name="Switch between chat and terminal")).to_be_visible()
+    expect(page.get_by_role("group", name="Chat pane")).to_be_hidden()
     _split_from(page, panes, agent)
     # The panes are the cards: the session's column draws no card of its own around them.
     expect(page.locator('[data-main-view="terminal"]')).to_have_count(1)

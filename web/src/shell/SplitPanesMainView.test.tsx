@@ -302,6 +302,17 @@ describe("SplitPanesMainView", () => {
     expect(toggleHosts()).toHaveLength(1);
   });
 
+  it("with floating panes, puts the switch in a lone pane's row in Terminal, not in Chat", async () => {
+    const conversationId = nextConversation();
+    const toggleHosts = () => document.querySelectorAll("[data-pane-strip-view-toggle-host]");
+    const { rerender } = render(<View conversationId={conversationId} cards />);
+    expect(await screen.findByTestId(`terminal-${AGENT_ID}`)).toBeInTheDocument();
+    // The chat card's own row gives the switch up, so the card has one toolbar.
+    expect(toggleHosts()).toHaveLength(1);
+    rerender(<View conversationId={conversationId} cards chatShown visible={false} />);
+    expect(toggleHosts()).toHaveLength(0);
+  });
+
   it("keeps a saved split up while the list briefly lacks the agent's terminal", async () => {
     const conversationId = nextConversation();
     updatePaneSplit(conversationId, () => SIDE_BY_SIDE);
