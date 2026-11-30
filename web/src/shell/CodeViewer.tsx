@@ -26,6 +26,7 @@ import {
   useRef,
   useState,
   type ComponentPropsWithoutRef,
+  type ReactElement,
   type ReactNode,
   type RefObject,
   type UIEvent,
@@ -68,6 +69,7 @@ import {
   detectLang,
   getSelectionOffsets,
   indexToLine,
+  createLruCache,
   hasRawHtmlNode,
   isBinaryPath,
   isImageFile,
@@ -75,6 +77,7 @@ import {
   isNotebookPath,
   isPdfFile,
   lineOverlapsSelection,
+  rehypeChunkBlocks,
 } from "./codeViewerHelpers";
 import { NotebookPreview } from "./NotebookPreview";
 import { DataTablePreview } from "./DataTablePreview";
@@ -170,7 +173,7 @@ function rehypeRawWhenPresent() {
 // iframe. Order matters: alerts transform before sanitize, slug adds IDs to
 // headings, and sanitize runs after raw parsing and GFM — only KaTeX comes
 // later, rendering math from the already-sanitized tree.
-const MARKDOWN_REHYPE_PLUGINS: Options["rehypePlugins"] = [
+const MARKDOWN_REHYPE_PLUGINS: NonNullable<Options["rehypePlugins"]> = [
   rehypeRawWhenPresent,
   rehypeSlug,
   rehypeGithubAlerts,
@@ -180,6 +183,8 @@ const MARKDOWN_REHYPE_PLUGINS: Options["rehypePlugins"] = [
   // output. Running KaTeX before sanitize would strip its MathML/spans as unknown.
   MATH_PLUGIN.rehypePlugin,
 ];
+// Deferred previews also chunk their blocks (last, so sanitize can't strip the wrappers).
+const MARKDOWN_CHUNKED_REHYPE_PLUGINS = [...MARKDOWN_REHYPE_PLUGINS, rehypeChunkBlocks];
 
 // Tailwind Preflight applies `img { height: auto }`, which overrides the HTML
 // `width`/`height` *attributes* (presentational hints lose to any author CSS).
@@ -274,6 +279,30 @@ const MARKDOWN_COMPONENTS: Components = {
   },
 };
 
+// Parsing a large document takes hundreds of ms and a session switch remounts its preview,
+// so keep the last few built previews (capped by count and by total source characters).
+const MARKDOWN_CACHE_MIN_CHARS = 64 * 1024;
+const MARKDOWN_CACHE_MAX_ENTRIES = 4;
+const MARKDOWN_CACHE_MAX_CHARS = 4 * 1024 * 1024;
+const cachedMarkdown = createLruCache<ReactElement>(
+  MARKDOWN_CACHE_MAX_ENTRIES,
+  MARKDOWN_CACHE_MAX_CHARS,
+);
+
+function renderMarkdown(content: string, chunked: boolean): ReactElement {
+  const render = () =>
+    // ReactMarkdown is hook-free, so its element tree can outlive this mount.
+    ReactMarkdown({
+      remarkPlugins: MARKDOWN_REMARK_PLUGINS,
+      rehypePlugins: chunked ? MARKDOWN_CHUNKED_REHYPE_PLUGINS : MARKDOWN_REHYPE_PLUGINS,
+      components: MARKDOWN_COMPONENTS,
+      children: normalizeExplicitMathDelimiters(content),
+    });
+  return content.length < MARKDOWN_CACHE_MIN_CHARS
+    ? render()
+    : cachedMarkdown(`${chunked ? "chunked" : "plain"}:${content}`, render);
+}
+
 function MarkdownPreview({
   content,
   path,
@@ -296,16 +325,8 @@ function MarkdownPreview({
   // Rewrite `\(…\)`/`\[…\]` to `$$…$$` as chat does; remark-math only honours `$`.
   // Memoized so resizes and toolbar re-renders skip re-parsing the document.
   const markdown = useMemo(
-    () => (
-      <ReactMarkdown
-        remarkPlugins={MARKDOWN_REMARK_PLUGINS}
-        rehypePlugins={MARKDOWN_REHYPE_PLUGINS}
-        components={MARKDOWN_COMPONENTS}
-      >
-        {normalizeExplicitMathDelimiters(content)}
-      </ReactMarkdown>
-    ),
-    [content],
+    () => renderMarkdown(content, deferOffscreen),
+    [content, deferOffscreen],
   );
   return (
     <div className="flex h-full">
@@ -315,8 +336,10 @@ function MarkdownPreview({
         onScroll={onScroll}
         className={cn(
           "markdown-preview flex-1 px-6 py-4 overflow-auto prose dark:prose-invert prose-sm max-w-none",
+          // A chunk contains its edge blocks' margins, so margins no longer collapse across
+          // chunks: drop each last block's bottom margin and the first block's top margin.
           deferOffscreen &&
-            "[&>*]:[content-visibility:auto] [&>*]:[contain-intrinsic-size:auto_2.5rem]",
+            "[&>[data-md-chunk]]:[content-visibility:auto] [&>[data-md-chunk]:first-child>:first-child]:mt-0 [&>[data-md-chunk]>:last-child]:mb-0",
         )}
       >
         <MarkdownPreviewPathContext.Provider value={path}>
