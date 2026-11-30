@@ -17,6 +17,7 @@ import { isFeatureEnabled } from "@/lib/capabilities";
 // `useOptionalCommentSender` in `CommentSenderContext.tsx`.
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback } from "react";
 import { authenticatedFetch } from "@/lib/identity";
 import { useChatStore } from "@/store/chatStore";
 
@@ -212,23 +213,24 @@ export function useUpdateComment(sessionId: string) {
   });
 }
 
-/**
- * POST /v1/sessions/{id}/comments/send
- *
- * Requires a non-null `agentId` — without an agent there is nowhere to
- * dispatch the formatted message. Callers that may not have an agent
- * should mount this hook only inside `CommentSenderProvider`, which
- * hides the mutation when no agent is registered. Consumers
- * then read the sender via `useOptionalCommentSender()` and treat
- * `null` as "no agent, hide the button".
- */
+interface SendCommentsPayload {
+  comment_ids: string[];
+  instruction?: string;
+}
+const sendBinding = Symbol("sendBinding");
+interface BoundSend extends SendCommentsPayload {
+  [sendBinding]: { sessionId: string; agentId: string; gridEnabled: boolean };
+}
+
+/** POST comments and deliver the result to the agent bound when sending. */
 export function useSendCommentsToAgent(sessionId: string, agentId: string) {
   const gridEnabled = isFeatureEnabled(useServerInfo(), "grid_sessions_display_ui");
   const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async (payload: { comment_ids: string[]; instruction?: string }) => {
+  const mutation = useMutation({
+    mutationFn: async ({ [sendBinding]: binding, ...payload }: BoundSend) => {
+      if (!binding.agentId) throw new Error("No agent is available to receive comments");
       const res = await authenticatedFetch(
-        `/v1/sessions/${encodeURIComponent(sessionId)}/comments/send`,
+        `/v1/sessions/${encodeURIComponent(binding.sessionId)}/comments/send`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -241,15 +243,31 @@ export function useSendCommentsToAgent(sessionId: string, agentId: string) {
         sent_comment_ids: string[];
       };
     },
-    onSuccess: (data) => {
-      if (gridEnabled)
-        void useChatStore
-          .getState()
-          .send(data.formatted_message, agentId, undefined, { pinnedConversationId: sessionId });
-      else void useChatStore.getState().send(data.formatted_message, agentId);
+    onSuccess: (data, variables) => {
+      const binding = variables[sendBinding];
+      if (binding.gridEnabled)
+        void useChatStore.getState().send(data.formatted_message, binding.agentId, undefined, {
+          pinnedConversationId: binding.sessionId,
+        });
+      else void useChatStore.getState().send(data.formatted_message, binding.agentId);
       void queryClient.invalidateQueries({
-        queryKey: ["comments", sessionId],
+        queryKey: ["comments", binding.sessionId],
       });
     },
   });
+  const { mutate: sendMutation, mutateAsync: sendMutationAsync } = mutation;
+  const mutate = useCallback(
+    (payload: SendCommentsPayload, options?: Parameters<typeof sendMutation>[1]) =>
+      sendMutation({ ...payload, [sendBinding]: { sessionId, agentId, gridEnabled } }, options),
+    [sendMutation, sessionId, agentId, gridEnabled],
+  );
+  const mutateAsync = useCallback(
+    (payload: SendCommentsPayload, options?: Parameters<typeof sendMutationAsync>[1]) =>
+      sendMutationAsync(
+        { ...payload, [sendBinding]: { sessionId, agentId, gridEnabled } },
+        options,
+      ),
+    [sendMutationAsync, sessionId, agentId, gridEnabled],
+  );
+  return { ...mutation, mutate, mutateAsync };
 }

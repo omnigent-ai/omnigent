@@ -391,6 +391,76 @@ describe("useSendCommentsToAgent", () => {
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["comments", "conv_1"] });
   });
 
+  it.each([
+    [false, ""],
+    [true, ""],
+    [false, "ag_2"],
+    [true, "ag_2"],
+  ])(
+    "uses the binding and session captured at send time (grid: %s, next agent: %s)",
+    async (gridEnabled, nextAgent) => {
+      let finish!: (response: Response) => void;
+      fetchMock.mockReturnValueOnce(
+        new Promise<Response>((resolve) => {
+          finish = resolve;
+        }),
+      );
+      const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+      const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+      let currentGrid = gridEnabled;
+      const wrapper = ({ children }: { children: ReactNode }) =>
+        wrapperWith(queryClient, currentGrid)({ children });
+      const { result, rerender } = renderHook(
+        ({ session, agent }) => useSendCommentsToAgent(session, agent),
+        { wrapper, initialProps: { session: "conv_1", agent: "ag_1" } },
+      );
+      result.current.mutate({ comment_ids: ["c1"] });
+      currentGrid = !gridEnabled;
+      rerender({ session: "conv_2", agent: nextAgent });
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+      expect(fetchMock.mock.calls[0]![0]).toBe("/v1/sessions/conv_1/comments/send");
+      finish(mockResponse({ formatted_message: "msg", sent_comment_ids: ["c1"] }));
+      await waitFor(() => expect(sendMock).toHaveBeenCalledOnce());
+      expect(sendMock).toHaveBeenCalledWith(
+        "msg",
+        "ag_1",
+        ...(gridEnabled ? [undefined, { pinnedConversationId: "conv_1" }] : []),
+      );
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["comments", "conv_1"] });
+    },
+  );
+
+  it("preserves the binding for mutateAsync", async () => {
+    let finish!: (response: Response) => void;
+    fetchMock.mockReturnValueOnce(
+      new Promise<Response>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const { result, rerender } = renderHook(
+      ({ agent }) => useSendCommentsToAgent("conv_1", agent),
+      { wrapper: wrapperWith(queryClient), initialProps: { agent: "ag_1" } },
+    );
+    const sending = result.current.mutateAsync({ comment_ids: ["c1"] });
+    rerender({ agent: "ag_2" });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    finish(mockResponse({ formatted_message: "msg", sent_comment_ids: ["c1"] }));
+    await expect(sending).resolves.toEqual({ formatted_message: "msg", sent_comment_ids: ["c1"] });
+    expect(sendMock).toHaveBeenCalledWith("msg", "ag_1");
+  });
+
+  it("does not send or mark comments sent without an agent", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const { result } = renderHook(() => useSendCommentsToAgent("conv_1", ""), {
+      wrapper: wrapperWith(queryClient),
+    });
+    result.current.mutate({ comment_ids: ["c1"] });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(sendMock).not.toHaveBeenCalled();
+  });
+
   it("throws on non-2xx and never dispatches to the agent", async () => {
     // A failed send must NOT call the chat store, or the user sees a
     // message dispatched while the comments stay unsent server-side.

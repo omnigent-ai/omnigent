@@ -19,7 +19,7 @@ import {
 } from "@/components/ui/dialog";
 import { useInertRef } from "@/hooks/useInertRef";
 
-type GuardLeave = (apply: () => void, cancel?: () => void) => void;
+type GuardLeave = (apply: (discard: () => void) => void, cancel?: () => void) => void;
 type RenderEditor = (
   onDirtyChange: (dirty: boolean) => void,
   visible: boolean,
@@ -34,8 +34,7 @@ interface Entry {
   dirty: boolean;
 }
 interface PendingLeave {
-  entries: { slot: number; label: string }[];
-  apply: () => void;
+  apply: (discard: () => void) => void;
   cancel?: () => void;
 }
 
@@ -114,15 +113,15 @@ export function RetainedFileEditors({
   const guardLeave = useCallback<GuardLeave>(
     (apply, cancel) => {
       const committed = stateRef.current;
-      const entries = committed.entries
-        .filter((entry) => entry.slot !== committed.currentSlot && entry.dirty)
-        .map((entry) => ({ slot: entry.slot, label: entry.label }));
-      if (entries.length === 0) {
-        apply();
+      const hasHidden = committed.entries.some(
+        (entry) => entry.slot !== committed.currentSlot && entry.dirty,
+      );
+      if (!hasHidden) {
+        apply(() => {});
         return;
       }
       pendingRef.current?.cancel?.();
-      showPending({ entries, apply, cancel });
+      showPending({ apply, cancel });
     },
     [showPending],
   );
@@ -149,10 +148,17 @@ export function RetainedFileEditors({
       () =>
         new Promise((resolve) => {
           guardLeave(
-            () => {
+            (discard) => {
               const guard = visibleGuardRef.current;
-              if (guard) void guard().then(resolve);
-              else resolve("leave");
+              if (guard) {
+                void guard().then((answer) => {
+                  if (answer === "leave") discard();
+                  resolve(answer);
+                });
+              } else {
+                discard();
+                resolve("leave");
+              }
             },
             () => resolve("cancel"),
           );
@@ -191,9 +197,11 @@ export function RetainedFileEditors({
             </DialogDescription>
           </DialogHeader>
           <ul className="list-inside list-disc text-sm">
-            {pending?.entries.map((entry) => (
-              <li key={entry.slot}>{entry.label}</li>
-            ))}
+            {state.entries
+              .filter((entry) => entry.slot !== state.currentSlot && entry.dirty)
+              .map((entry) => (
+                <li key={entry.slot}>{entry.label}</li>
+              ))}
           </ul>
           <DialogFooter>
             <Button variant="outline" onClick={cancelLeave}>
@@ -204,17 +212,23 @@ export function RetainedFileEditors({
               onClick={() => {
                 const leaving = pendingRef.current;
                 if (!leaving) return;
-                const slots = new Set(leaving.entries.map((entry) => entry.slot));
                 const committed = stateRef.current;
-                stateRef.current = {
-                  ...committed,
-                  entries: committed.entries.filter(
-                    (entry) => entry.slot === committed.currentSlot || !slots.has(entry.slot),
-                  ),
-                };
-                refresh((version) => version + 1);
+                const slots = new Set(
+                  committed.entries
+                    .filter((entry) => entry.slot !== committed.currentSlot && entry.dirty)
+                    .map((entry) => entry.slot),
+                );
                 showPending(null);
-                leaving.apply();
+                leaving.apply(() => {
+                  const latest = stateRef.current;
+                  stateRef.current = {
+                    ...latest,
+                    entries: latest.entries.filter(
+                      (entry) => entry.slot === latest.currentSlot || !slots.has(entry.slot),
+                    ),
+                  };
+                  refresh((version) => version + 1);
+                });
               }}
             >
               Discard changes
