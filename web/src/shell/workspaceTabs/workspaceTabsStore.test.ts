@@ -802,12 +802,18 @@ describe("the new-tab page", () => {
     expectInvariant(store);
   });
 
-  it("forgets the tabs shown elsewhere only for the host that named them", () => {
+  it.each([
+    ["the first host goes first", "first"],
+    ["the later host goes first", "later"],
+  ] as const)("keeps another host's tabs shown elsewhere when %s", (_case, goes) => {
     const { store } = makeStore({ initial: initial([pulls, blank], "N") });
-    const stale = store.setShownElsewhere(() => true);
-    store.setShownElsewhere((tabId) => tabId === "P");
-    stale();
+    const first = store.setShownElsewhere((tabId) => tabId === "P");
+    const later = store.setShownElsewhere((tabId) => tabId === "P");
+    (goes === "first" ? first : later)();
+    // The host still mounted still shows the pull request elsewhere.
     expect(store.showsOnlyEmptyNewTab()).toBe(true);
+    (goes === "first" ? later : first)();
+    expect(store.showsOnlyEmptyNewTab()).toBe(false);
   });
 
   it("says which tab took its place, so a pane showing it can follow", () => {

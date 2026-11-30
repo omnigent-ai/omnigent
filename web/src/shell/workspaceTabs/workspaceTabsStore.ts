@@ -270,10 +270,11 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   // Most recently selected first, for "the most recently selected tab showing that file".
   let recentlySelected: TabId[] = selectedTabId === null ? [] : [selectedTabId];
   const listeners = new Set<() => void>();
-  // Tabs a host shows elsewhere, such as panes beside the chat: the sidebar's own placeholder
-  // rules count only the others.
-  let shownElsewhere: (tabId: TabId) => boolean = () => false;
-  const sidebarTabs = () => tabs.filter((tab) => !shownElsewhere(tab.id));
+  // Tabs hosts show elsewhere, such as panes beside the chat, one check per host: the sidebar's
+  // own placeholder rules count only the others.
+  const shownElsewhere = new Set<(tabId: TabId) => boolean>();
+  const isShownElsewhere = (tabId: TabId) => [...shownElsewhere].some((shown) => shown(tabId));
+  const sidebarTabs = () => tabs.filter((tab) => !isShownElsewhere(tab.id));
   // Inside a transaction, commits wait for its end, so a step and its landing publish once.
   let transactionDepth = 0;
   let commitPending = false;
@@ -1426,9 +1427,11 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
      * call. A New tab beside only those is the sidebar's placeholder: the next tab takes its place.
      */
     setShownElsewhere(predicate: (tabId: TabId) => boolean): () => void {
-      shownElsewhere = predicate;
+      // Its own check, so hosts that come and go in any order keep each other's.
+      const check = (tabId: TabId) => predicate(tabId);
+      shownElsewhere.add(check);
       return () => {
-        if (shownElsewhere === predicate) shownElsewhere = () => false;
+        shownElsewhere.delete(check);
       };
     },
     select,
