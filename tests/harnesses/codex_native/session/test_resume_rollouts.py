@@ -682,11 +682,13 @@ def test_rollout_records_replay_deleted_files_without_their_contents(compacted: 
         {
             "path": "/workspace/fixtures/big.json",
             "kind": {"type": "delete"},
-            "diff": "deleted line\n" * 5_000,
+            # Past the replay limit, so stubbing before blanking would lose the update.
+            "diff": "-deleted line\n" * 70_000,
         },
     ]
 
     arguments = json.dumps({"changes": changes}, ensure_ascii=False)
+    assert len(arguments) > codex_native._MAX_REPLAYED_ARGUMENTS_CHARS
 
     call, _output = _replayed_function_calls(arguments, compacted=compacted)
 

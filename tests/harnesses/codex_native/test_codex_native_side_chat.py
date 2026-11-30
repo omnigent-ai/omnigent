@@ -895,18 +895,26 @@ async def test_side_effort_reset_without_live_model_does_not_submit() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("lost", "reference_boundary"),
+    ("lost", "reference_boundary", "saved_usage"),
     [
-        (False, "parent-before"),
-        (True, "parent-before"),
-        (True, ""),
-        (True, None),
-        (True, "missing"),
+        (False, "parent-before", True),
+        (True, "parent-before", True),
+        (True, "parent-before", False),
+        (True, "", True),
+        (True, None, True),
+        (True, "missing", True),
     ],
-    ids=["live", "runner-restarted", "empty-parent", "legacy", "missing-boundary"],
+    ids=[
+        "live",
+        "runner-restarted",
+        "no-saved-usage",
+        "empty-parent",
+        "legacy",
+        "missing-boundary",
+    ],
 )
 async def test_resume_side_chat_keeps_its_thread_and_saved_context(
-    tmp_path: Path, lost: bool, reference_boundary: str | None
+    tmp_path: Path, lost: bool, reference_boundary: str | None, saved_usage: bool
 ) -> None:
     thread_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
     child = {
@@ -928,6 +936,8 @@ async def test_resume_side_chat_keeps_its_thread_and_saved_context(
     }
     if reference_boundary is not None:
         child["labels"][side_chat.PARENT_REFERENCE_ITEM_LABEL] = reference_boundary
+    if not saved_usage:
+        del child["native_usage_baseline"]
     _write_parent_settings(tmp_path, "gpt-6-sol", "medium")
     write_bridge_state(
         tmp_path,
@@ -966,11 +976,12 @@ async def test_resume_side_chat_keeps_its_thread_and_saved_context(
             )
         assert request.url.path == "/v1/sessions/conv_side/items"
         # Saved usage can advance during replay before the history fetch.
-        child["native_usage_baseline"] = {
-            "cumulative_input_tokens": 137,
-            "cumulative_output_tokens": 20,
-            "cumulative_cache_read_input_tokens": 30,
-        }
+        if saved_usage:
+            child["native_usage_baseline"] = {
+                "cumulative_input_tokens": 137,
+                "cumulative_output_tokens": 20,
+                "cumulative_cache_read_input_tokens": 30,
+            }
         if request.url.params.get("after") == "page-one":
             return httpx.Response(
                 200, json={"data": [message("side-second", 22)], "has_more": False}
@@ -1050,12 +1061,13 @@ async def test_resume_side_chat_keeps_its_thread_and_saved_context(
         ]
         assert len(usage) == 1
         assert usage[0]["type"] == "token_count"
+        input_tokens, cached_tokens, output_tokens = (137, 30, 20) if saved_usage else (0, 0, 0)
         assert usage[0]["info"]["total_token_usage"] == {
-            "input_tokens": 137,
-            "cached_input_tokens": 30,
-            "output_tokens": 20,
+            "input_tokens": input_tokens,
+            "cached_input_tokens": cached_tokens,
+            "output_tokens": output_tokens,
             "reasoning_output_tokens": 0,
-            "total_tokens": 157,
+            "total_tokens": input_tokens + output_tokens,
         }
         assert records[-1]["payload"] == usage[0]
         context_tokens = usage[0]["info"]["last_token_usage"]["input_tokens"]

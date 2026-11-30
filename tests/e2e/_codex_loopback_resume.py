@@ -13,6 +13,7 @@ import http.server
 import json
 import os
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -186,6 +187,7 @@ async def run_cold_resume_turn(
     thread_id: str,
     session_id: str,
     prompt: str,
+    config_overrides: Sequence[str] = (),
 ) -> ColdResumeTurn:
     """Preload ``thread_id`` from ``codex_home`` with real Codex and submit one turn."""
     provider = LoopbackResponsesProvider()
@@ -209,6 +211,7 @@ async def run_cold_resume_turn(
             "features.plugins=false",
             'otel.metrics_exporter="none"',
             "check_for_update_on_startup=false",
+            *config_overrides,
         ],
         cwd=workspace,
         bridge_dir=bridge_dir,
