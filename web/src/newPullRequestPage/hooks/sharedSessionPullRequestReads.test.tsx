@@ -1,9 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderHook } from "@testing-library/react";
 import type { ReactNode } from "react";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { pullRequestRecordKey, sessionRecordOwner } from "@/lib/pullRequestRecord";
 
 import { SHARED_SESSION_PULL_REQUEST_READS } from "./sharedSessionPullRequestReads";
+import { usePullRequestInfos } from "./usePullRequests";
 
 const PR = "https://github.com/acme/app/pull/1";
 
@@ -38,5 +41,38 @@ describe("the composer's Pull Requests v2 refresh", () => {
     client.setQueryData(["pr-page-github-info", "conv_1"], "cached");
     await refreshWith(client, undefined)();
     expect(client.getQueryState(["pr-page-github-info", "conv_1"])!.isInvalidated).toBe(false);
+  });
+});
+
+describe("the composer's Pull Requests v2 details", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("read a linked PR as the same record the list reads, one query between them", () => {
+    // The host never answers: only which queries the two readers share matters here.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => new Promise<Response>(() => {})),
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    renderHook(
+      () => {
+        SHARED_SESSION_PULL_REQUEST_READS.useDetails("conv_1", [PR]);
+        usePullRequestInfos("conv_1", [PR], { poll: "list" });
+      },
+      { wrapper },
+    );
+    const records = client
+      .getQueryCache()
+      .findAll({ predicate: (query) => query.queryKey.includes(PR) });
+    expect(records.map((query) => query.queryKey)).toEqual([
+      pullRequestRecordKey("pr-page-github-info", PR, sessionRecordOwner("conv_1")),
+    ]);
+    expect(records[0]!.getObserversCount()).toBe(2);
+    client.clear();
   });
 });

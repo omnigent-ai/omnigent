@@ -1,5 +1,6 @@
-// The composer's live git and PR status, read where Pull Requests v2 reads its PRs when it's on.
-// Each design's reads mount in their own component, so switching the flag swaps them whole.
+// The composer's live git and PR status, read where the new PR page reads its PRs: with Pull
+// Requests v2 on and a route whose host serves the page's reads, else the classic reads. Each
+// set of reads mounts in its own component, so a change of flag or route swaps them whole.
 
 import type { ReactNode } from "react";
 
@@ -10,14 +11,27 @@ import {
 } from "@/hooks/useComposerGitStatus";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import { SHARED_SESSION_PULL_REQUEST_READS } from "@/newPullRequestPage/hooks/sharedSessionPullRequestReads";
+import { usePullRequestPageRoute } from "@/pullRequestPage/pullRequestPageRoute";
 
 interface ComposerGitStatusSourceProps extends ComposerGitStatusArgs {
   children: (status: ComposerGitStatus) => ReactNode;
 }
 
 export function ComposerGitStatusSource(props: ComposerGitStatusSourceProps) {
-  // Each design's reads are their own component, so a flag change remounts them.
   return usePullRequestsV2() ? (
+    <RoutedComposerGitStatus {...props} />
+  ) : (
+    <ClassicComposerGitStatus {...props} />
+  );
+}
+
+/**
+ * The shared reads where the session's route serves the new page, as the page decides it; the
+ * classic reads on an older host, and while the route is still being asked.
+ */
+function RoutedComposerGitStatus(props: ComposerGitStatusSourceProps) {
+  const route = usePullRequestPageRoute(props.sessionId ?? "");
+  return route !== null && route !== "loading" ? (
     <SharedComposerGitStatus {...props} />
   ) : (
     <ClassicComposerGitStatus {...props} />
