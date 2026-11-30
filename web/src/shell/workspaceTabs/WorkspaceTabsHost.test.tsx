@@ -307,6 +307,31 @@ describe("WorkspaceTabsHost moving through an agent tree", () => {
     expect(agentsTabs(ROOT)).toHaveLength(1);
   });
 
+  it("opens the Agents tab once the chat it moved to finds its root in the same tree", async () => {
+    const { rerender } = host({ conversationId: ROOT, rootSessionId: ROOT });
+    await onAgentsTab(ROOT);
+    // A link to a sub-agent not loaded yet: its root reads as itself until its ancestry arrives.
+    await act(async () => rerender({ conversationId: CHILD, rootSessionId: CHILD }));
+    expect(agentsTabs(CHILD)).toHaveLength(0);
+    await act(async () => rerender({ conversationId: CHILD, rootSessionId: ROOT }));
+    expect(selectedKind(CHILD)).toBe("agents");
+  });
+
+  it("keeps a tab picked while the chat's root was still loading", async () => {
+    const { rerender } = host({ conversationId: ROOT, rootSessionId: ROOT });
+    await onAgentsTab(ROOT);
+    await act(async () => rerender({ conversationId: CHILD, rootSessionId: CHILD }));
+    await act(async () => {
+      await workspaceTabsSession(CHILD).store.open(
+        { place: { kind: "files" } },
+        { opener: "user" },
+      );
+    });
+    await act(async () => rerender({ conversationId: CHILD, rootSessionId: ROOT }));
+    expect(selectedKind(CHILD)).toBe("files");
+    expect(agentsTabs(CHILD)).toHaveLength(0);
+  });
+
   it("leaves the chat's own tab when the move leaves the tree or starts on another tab", async () => {
     const { rerender } = host({ conversationId: ROOT, rootSessionId: ROOT });
     await onAgentsTab(ROOT);
