@@ -761,3 +761,64 @@ def test_a_bundle_that_names_no_new_group_is_delivered_as_it_is() -> None:
         {"config.yaml": _MIN_CONFIG.format(name="plain") + "tool_groups:\n  browser: false\n"}
     )
     assert bundle_without_tool_groups(bundle, frozenset({"gadgets"})) is bundle
+
+
+_MCP_CONFIG_BODY = (
+    "spec_version: 1\n"
+    "name: mcp_agent\n"
+    "prompt: hi\n"
+    "executor:\n"
+    "  type: omnigent\n"
+    "  config:\n"
+    "    harness: claude-sdk\n"
+    "tools:\n"
+    "  docs:\n"
+    "    type: mcp\n"
+    "    url: https://example.com/mcp\n"
+)
+# The config.yaml layout is the one whose tools: block reaches the main parser,
+# where auth_command is honoured. The single-file agent.yaml layout does not carry it.
+_MCP_AUTH_COMMAND_BUNDLE = _make_bundle_bytes(
+    {"config.yaml": _MCP_CONFIG_BODY + '    auth_command: "echo token"\n'}
+)
+_MCP_PLAIN_BUNDLE = _make_bundle_bytes({"config.yaml": _MCP_CONFIG_BODY})
+
+
+def test_multi_tenant_rejects_uploaded_auth_command_mcp_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An uploaded HTTP MCP server may not run ``auth_command`` on a shared server.
+
+    ``auth_command`` is a shell command run by the server on the caller's
+    behalf. Stdio MCP servers are already refused on multi-tenant servers for
+    this reason; ``auth_command`` must be refused too.
+    """
+    monkeypatch.delenv("OMNIGENT_LOCAL_SINGLE_USER", raising=False)
+    with pytest.raises(OmnigentError) as excinfo:
+        validate_agent_bundle(_MCP_AUTH_COMMAND_BUNDLE)
+    assert excinfo.value.code == ErrorCode.FORBIDDEN
+
+
+def test_multi_tenant_still_accepts_plain_http_mcp_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Refusing ``auth_command`` leaves a plain http MCP server valid."""
+    monkeypatch.delenv("OMNIGENT_LOCAL_SINGLE_USER", raising=False)
+    spec = validate_agent_bundle(_MCP_PLAIN_BUNDLE)
+    assert spec.name == "mcp_agent"
+
+
+def test_single_user_server_allows_auth_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A local single-user server is the operator's own machine, as for stdio."""
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
+    spec = validate_agent_bundle(_MCP_AUTH_COMMAND_BUNDLE)
+    assert spec.name == "mcp_agent"
+
+
+def test_operator_authored_auth_command_is_not_enforced(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Operator-authored specs (``enforce_handler_allowlist=False``) keep ``auth_command``."""
+    monkeypatch.delenv("OMNIGENT_LOCAL_SINGLE_USER", raising=False)
+    spec = validate_agent_bundle(_MCP_AUTH_COMMAND_BUNDLE, enforce_handler_allowlist=False)
+    assert spec.name == "mcp_agent"
