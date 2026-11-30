@@ -2663,12 +2663,12 @@ def test_deletion_removes_the_accounts_own_records_in_other_peoples_gadgets(
     write(old_alice, "a1")
     write(bob, "b1")
     old_files = store.user_files("alice", owner_registration=old_alice.registration)
-    assert old_files.list_page("viewer-data", after=None, limit=1)[0] == [app["id"]]
+    assert old_files.list_page("gadgets", after=None, limit=1)[0] == [app["id"]]
 
     assert accounts.delete_user("alice") is True
     # The old registration's files are gone, not only out of the new one's reach.
     with pytest.raises(GadgetNotFound):
-        old_files.list_page("viewer-data", after=None, limit=1)
+        old_files.list_page("gadgets", after=None, limit=1)
     accounts.create_user_with_password("alice", "replacement-hash")
     permissions.grant_for_gadget("alice", app["id"], 1)
 
@@ -2728,4 +2728,4 @@ def test_a_viewer_write_that_lands_after_deletion_and_then_fails_is_still_cleane
     DeletedAccountGadgets(store, access).resume()
     files = store.user_files("alice", owner_registration=old_alice.registration)
     with pytest.raises(GadgetNotFound):
-        files.list_page("viewer-data", after=None, limit=1)
+        files.list_page("gadgets", after=None, limit=1)

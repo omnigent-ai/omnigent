@@ -197,19 +197,24 @@ def test_a_gadget_mode_gadget_is_no_template(gadgets: Fixture) -> None:
         gadgets.service(2).template(app["template_id"])
 
 
-def test_drafts_stay_out_of_code_until_published(gadgets: Fixture) -> None:
+def test_drafts_stay_in_the_uploaders_own_folder_until_published(gadgets: Fixture) -> None:
     owner = gadgets.service(1)
     app = owner.create("Synthetic board")
     created = revision(owner, app)
     root: Path = gadgets.root / "gadgets" / app["id"] / "files"
-    assert (root / "drafts" / f"{created['id']}.json").exists()
-    assert not (root / "code" / "revisions" / f"{created['id']}.json").exists()
+    mine = [
+        path
+        for path in (gadgets.root / "users").rglob(f"{created['id']}.json")
+        if f"gadgets/{app['id']}/drafts/" in str(path)
+    ]
+    assert len(mine) == 1
+    assert not list(root.rglob(f"{created['id']}.json"))
 
     owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
 
     assert (root / "code" / "revisions" / f"{created['id']}.json").exists()
     draft = revision(owner, app, html="<main>v2</main>")
-    assert not (root / "code" / "revisions" / f"{draft['id']}.json").exists()
+    assert not list(root.rglob(f"{draft['id']}.json"))
 
 
 def test_the_name_lives_in_the_settings_from_create(gadgets: Fixture) -> None:
@@ -368,11 +373,11 @@ def test_a_shelf_that_cant_be_written_never_fails_a_template_read(
     assert [item["template_id"] for item in user.templates()["items"]] == [kept["template_id"]]
 
 
-def test_a_template_being_published_stays_on_the_recipients_list(
+def test_a_publish_whose_copy_fails_changes_nothing_for_template_users(
     gadgets: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Listed while a publish has moved its pointer but not yet copied the revision out of
-    drafts/, a template is skipped for now, not forgotten."""
+    """Publishing copies the revision into code/ before naming it, so a copy that fails (a
+    full disk) leaves the template on its previous revision, listed and usable."""
     from omnigent.gadgets import service as service_module
     from tests.gadgets.test_gadget_opened import UnlistedAccess
 
@@ -383,23 +388,17 @@ def test_a_template_being_published_stays_on_the_recipients_list(
     owner, user = gadgets.service(1), gadgets.service(2)
     user.template(app["template_id"])
     newer = revision(owner, app, html="<main>v2</main>")
-    real_promote = service_module.GadgetService._promote_draft
-    monkeypatch.setattr(service_module.GadgetService, "_promote_draft", lambda *args: None)
-    owner.publish(app["id"], {"revision_id": newer["id"], "if_version": app["version"]})
 
-    assert user.templates()["items"] == []
-
-    # While the copy keeps failing (a full disk), the gadget itself still serves its draft.
     def full_disk(*args):  # type: ignore[no-untyped-def]
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(service_module.GadgetService, "_promote_draft", full_disk)
-    for _ in range(2):
-        assert owner.content(app["id"])["html"] == "<main>v2</main>"
-    monkeypatch.setattr(service_module.GadgetService, "_promote_draft", real_promote)
-    # The next read of the gadget finishes the publish; the template is listed again.
-    owner.content(app["id"])
+    with pytest.raises(OSError):
+        owner.publish(app["id"], {"revision_id": newer["id"], "if_version": app["version"]})
+
+    assert owner.get(app["id"])["published_revision"] == app["published_revision"]
     assert [item["template_id"] for item in user.templates()["items"]] == [app["template_id"]]
+    assert user.template(app["template_id"])["revision"]["id"] == app["published_revision"]
 
 
 def test_shared_templates_page_without_skipping_when_one_becomes_unavailable(
