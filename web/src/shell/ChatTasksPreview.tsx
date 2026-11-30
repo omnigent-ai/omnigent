@@ -1,5 +1,6 @@
 import { ChevronRightIcon, ListTodoIcon } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import type { SessionTasksView } from "@/hooks/useSessionTasks";
 import {
   finishedTaskCount,
@@ -11,14 +12,32 @@ import {
 import { cn } from "@/lib/utils";
 import { openTasksTab } from "@/store/sessionTasksActions";
 
+import { useFloatingPanesShown } from "./useFloatingPanes";
+
 /** Whether the chat shows its task preview: the session has tasks to show. */
 export function hasTaskPreview(tasks: SessionTasksView): boolean {
   return !tasks.loading && tasks.progress.length > 0;
 }
 
 /**
+ * Where the preview shows: pinned above the chat thread, or as a compact chip in the session
+ * header, where floating panes leave no room above the chat pane for a row of its own.
+ */
+export type ChatTasksPreviewPlacement = "thread" | "header";
+
+/**
+ * Where this window shows the preview, the one gate for the thread and the header: the header
+ * once the panes float and the header has its desktop layout, the thread otherwise.
+ */
+export function useTasksPreviewPlacement(): ChatTasksPreviewPlacement {
+  const floating = useFloatingPanesShown();
+  const mobileHeader = useIsMobileViewport();
+  return floating && !mobileHeader ? "header" : "thread";
+}
+
+/**
  * A one-line preview of the session's tasks, pinned to the top of the chat
- * thread: "Tasks 3/7 · Profiling the request". It counts finished tasks, failed
+ * thread or shown in the session header: "Tasks 3/7 · Profiling the request". It counts finished tasks, failed
  * ones included, and names a task waiting for the user ("Waiting for you" in
  * pink), else the task in progress, or the next one; a click opens the Tasks
  * tab, which shows the full list. Hovering it names the plan.
@@ -29,10 +48,12 @@ export function hasTaskPreview(tasks: SessionTasksView): boolean {
 export function ChatTasksPreview({
   conversationId,
   tasks,
+  placement = "thread",
   className,
 }: {
   conversationId: string;
   tasks: SessionTasksView;
+  placement?: ChatTasksPreviewPlacement;
   className?: string;
 }) {
   if (!hasTaskPreview(tasks)) return null;
@@ -48,11 +69,16 @@ export function ChatTasksPreview({
       onClick={() => openTasksTab(conversationId)}
       aria-label={`Tasks${name ? ` for ${name}` : ""}, ${finished} of ${progress.length} finished${text ? `: ${text}` : ""}. Open the Tasks tab`}
       className={cn(
-        "group mx-auto mb-1 flex w-full max-w-3xl cursor-pointer items-center gap-2 overflow-hidden rounded-xl border border-accent-foreground/20 bg-accent px-3 py-2 text-left text-ui text-accent-foreground shadow-sm transition-colors",
-        "hover:border-accent-foreground/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+        "group flex cursor-pointer items-center gap-2 overflow-hidden border text-left text-ui transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+        placement === "thread"
+          ? "mx-auto mb-1 w-full max-w-3xl rounded-xl border-accent-foreground/20 bg-accent px-3 py-2 text-accent-foreground shadow-sm hover:border-accent-foreground/35"
+          : "h-7 w-full rounded-md border-border bg-background/60 px-2 text-foreground hover:bg-accent hover:text-accent-foreground",
       )}
     >
-      <ListTodoIcon aria-hidden className="size-4 shrink-0" />
+      <ListTodoIcon
+        aria-hidden
+        className={cn("shrink-0", placement === "thread" ? "size-4" : "size-3.5")}
+      />
       <span className="shrink-0 font-medium">Tasks</span>
       <span className="shrink-0 tabular-nums opacity-70">
         {finished}/{progress.length}
@@ -83,7 +109,12 @@ export function ChatTasksPreview({
   return (
     // chat-tasks-preview is the stylesheet hook: index.css folds the native
     // shells' safe-area header shift into this row's top margin.
-    <div className={cn("chat-tasks-preview shrink-0 px-3 md:px-4", className)}>
+    <div
+      className={cn(
+        placement === "thread" ? "chat-tasks-preview shrink-0 px-3 md:px-4" : "min-w-0",
+        className,
+      )}
+    >
       {name ? (
         <TooltipProvider delayDuration={300}>
           <Tooltip>

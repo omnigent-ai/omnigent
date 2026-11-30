@@ -109,4 +109,17 @@ describe("ChatTasksPreview", () => {
     const { container } = render(<ChatTasksPreview conversationId="c" tasks={view(TODOS)} />);
     expect(container.firstElementChild).toHaveClass("chat-tasks-preview");
   });
+
+  it("fits the session header as one compact row, outside the thread's layout hook", () => {
+    const { container } = render(
+      <ChatTasksPreview conversationId="c" tasks={view(TODOS)} placement="header" />,
+    );
+    // The header places it, so no safe-area margin or thread padding applies.
+    expect(container.firstElementChild).not.toHaveClass("chat-tasks-preview");
+    const preview = screen.getByTestId("tasks-preview");
+    expect(preview).toHaveClass("h-7");
+    expect(preview.textContent).toBe("Tasks1/3·Documenting it");
+    fireEvent.click(preview);
+    expect(useSessionTasksActions.getState().tasksTabToOpen).toBe("c");
+  });
 });

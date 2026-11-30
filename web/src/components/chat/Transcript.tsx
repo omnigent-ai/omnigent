@@ -45,7 +45,11 @@ import { useMessageDeepLink } from "@/hooks/useMessageDeepLink";
 import { useMessageNavHotkeys } from "@/hooks/useMessageNavHotkeys";
 import { useUserMessageNav } from "@/hooks/useUserMessageNav";
 import { useQuickPickPaletteEnabled } from "@/shell/screenCommands/useQuickPickPaletteCommands";
-import { ChatTasksPreview, hasTaskPreview } from "@/shell/ChatTasksPreview";
+import {
+  ChatTasksPreview,
+  hasTaskPreview,
+  useTasksPreviewPlacement,
+} from "@/shell/ChatTasksPreview";
 import {
   RunnerStartingIndicator,
   McpStartupIndicator,
@@ -266,7 +270,9 @@ function TranscriptImpl({
   const mcpStartupActive = useChatStore((s) => s.mcpStartup !== null);
   const conversationId = useChatStore((s) => s.conversationId);
   const tasks = useSessionTasks(conversationId ?? undefined, true);
-  const hasTasks = hasTaskPreview(tasks);
+  // Where the header shows the preview, the thread pins nothing.
+  const tasksInHeader = useTasksPreviewPlacement() === "header";
+  const hasTasks = !tasksInHeader && hasTaskPreview(tasks);
   // Task markers link to the tasks in the Tasks tab now; keyed by their IDs so
   // the markers re-render only when that list changes.
   const taskIdsKey = tasks.progress.map((item) => item.step.id).join("\n");
@@ -469,7 +475,7 @@ function TranscriptImpl({
       {/* Task preview pinned above the thread. Sibling of the viewport (not an
       overlay) so it shrinks the scroll area rather than covering messages.
       Self-hides with no tasks. */}
-      {conversationId && (
+      {conversationId && !tasksInHeader && (
         <ChatTasksPreview
           conversationId={conversationId}
           tasks={tasks}

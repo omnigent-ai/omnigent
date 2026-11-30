@@ -53,6 +53,7 @@ import { HeaderConversationMenu } from "./HeaderConversationMenu";
 import { SessionActionMenuItem } from "@/components/SessionActionMenuItem";
 import { HeaderProjectTag } from "./HeaderProjectTag";
 import { HeaderTitle } from "./HeaderTitle";
+import { HeaderTasksPreview } from "./HeaderTasksPreview";
 import { UNTITLED_CONVERSATION_LABEL } from "./sidebarNav";
 import { PresenceAvatars } from "@/components/PresenceAvatars";
 import type { Agent } from "@/hooks/useAgents";
@@ -708,6 +709,7 @@ export function ChatHeader({
           />
         )}
         {hasPageTitle && pageTitle}
+        {conversationId && !pending && <HeaderTasksPreview conversationId={conversationId} />}
       </div>
 
       <MobileHeaderButtonGroup className="flex items-center gap-2 max-md:empty:hidden">

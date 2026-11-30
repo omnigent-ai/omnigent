@@ -22,7 +22,7 @@ from collections.abc import Callable
 
 import httpx
 import pytest
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Page, Route, expect
 
 from tests.e2e_ui.conftest import configure_mock_llm
 
@@ -151,6 +151,69 @@ def test_tasks_preview_opens_tasks_tab_tracks_updates_and_clears(
         [],
         lambda: expect(preview).to_have_count(0, timeout=3_000),
     )
+
+
+def _float_panes(page: Page) -> None:
+    """Answer ``/v1/info`` with the tabs sidebar and floating panes on."""
+
+    def answer(route: Route) -> None:
+        response = route.fetch()
+        info = response.json()
+        features = {"workspace_sidebar_v2": True, "floating_panes": True}
+        info["features"] = {**(info.get("features") or {}), **features}
+        route.fulfill(response=response, json=info)
+
+    page.route("**/v1/info", answer)
+
+
+def test_floating_panes_show_the_tasks_in_the_session_header(
+    page: Page,
+    seeded_session: tuple[str, str],
+) -> None:
+    """With floating panes, the preview is a chip in the session header, not a row above
+    the chat, so the thread keeps its height; it still opens the Tasks tab.
+
+    :param page: Playwright page fixture.
+    :param seeded_session: ``(base_url, session_id)`` from the local server.
+    :returns: None.
+    """
+    base_url, session_id = seeded_session
+    _float_panes(page)
+    page.set_viewport_size({"width": 1440, "height": 900})
+    _publish_todos(base_url, session_id, _PLAN)
+    page.goto(f"{base_url}/c/{session_id}")
+    expect(page.locator(".app-shell[data-floating-panes]")).to_have_count(1, timeout=30_000)
+    header_preview = page.locator(f"header.chat-header {_PREVIEW}")
+    expect(header_preview).to_be_visible(timeout=15_000)
+    expect(header_preview).to_contain_text("1/3")
+    expect(page.locator(_PREVIEW)).to_have_count(1)
+    expect(page.locator(".chat-tasks-preview")).to_have_count(0)
+
+    header_preview.click()
+    expect(page.locator(_TASKS_PANEL)).to_be_visible(timeout=10_000)
+
+
+def test_floating_panes_keep_the_tasks_in_the_thread_under_a_mobile_header(
+    page: Page,
+    seeded_session: tuple[str, str],
+) -> None:
+    """Between 48rem and the desktop header's width the panes float but the header has its
+    mobile layout, so the thread keeps the preview rather than neither showing it.
+
+    :param page: Playwright page fixture.
+    :param seeded_session: ``(base_url, session_id)`` from the local server.
+    :returns: None.
+    """
+    base_url, session_id = seeded_session
+    _float_panes(page)
+    page.set_viewport_size({"width": 1000, "height": 800})
+    _publish_todos(base_url, session_id, _PLAN)
+    page.goto(f"{base_url}/c/{session_id}")
+    expect(page.locator(".app-shell[data-floating-panes]")).to_have_count(1, timeout=30_000)
+    thread_preview = page.locator(f".chat-tasks-preview {_PREVIEW}")
+    expect(thread_preview).to_be_visible(timeout=15_000)
+    expect(thread_preview).to_contain_text("1/3")
+    expect(page.locator(f"header.chat-header {_PREVIEW}")).to_have_count(0)
 
 
 @pytest.mark.min_server_version("0.23.0")
