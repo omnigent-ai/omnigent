@@ -1865,11 +1865,10 @@ describe("warm switch panel mask", () => {
 
     // The panel parks rail focus on its placeholder; the composer's own
     // switch effect may also claim it — either way nothing masked keeps it.
-    expect(rail?.contains(document.activeElement)).toBe(false);
+    const inner = document.querySelector<HTMLElement>("[data-workspace-panel-inner]");
+    expect(inner?.contains(document.activeElement)).toBe(false);
     const composer = document.querySelector<HTMLElement>("[data-composer-input]");
-    expect([screen.queryByText("Loading workspace…")?.parentElement, composer]).toContain(
-      document.activeElement,
-    );
+    expect([screen.getByRole("status"), composer]).toContain(document.activeElement);
   });
 
   it("leaves a collapsed incoming rail unmasked", async () => {
