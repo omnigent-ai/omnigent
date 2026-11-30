@@ -100,12 +100,15 @@ function stubChatStore(conversationId: string | null = null, sessionStatus: Stub
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
-  return {
+  const response = {
     ok: status >= 200 && status < 300,
     status,
     statusText: status === 200 ? "OK" : "Error",
     json: async () => body,
-  } as unknown as Response;
+    // The body can be read again, so a clone is the same response.
+    clone: () => response,
+  };
+  return response as unknown as Response;
 }
 
 function environmentResponse(root = "/workspace"): Response {
@@ -119,6 +122,13 @@ function changedFilesResponse(): Response {
 function filesystemListResponse(): Response {
   return jsonResponse({ object: "list", data: [], has_more: false });
 }
+
+/** Another 409 the same routes answer: a session whose agent bundle can't be loaded. */
+const BUNDLE_CONFLICT_ERROR = {
+  code: "conflict",
+  message:
+    "Cannot verify runtime support because this session's agent bundle could not be loaded. Restore or replace the bundle and retry.",
+};
 
 /** The server's 409 for a session whose sandbox is still launching. */
 const UNBOUND_RUNNER_ERROR = {
@@ -299,6 +309,24 @@ describe("useWorkspaceChangedFiles gating", () => {
     expect(result.current.data?.data[1].repository_root).toBeUndefined();
     // Runners that predate untracked line counts omit the field.
     expect(result.current.data?.data[1].untracked_lines).toBeNull();
+  });
+
+  it("keeps the server's explanation of a 409 that isn't an unbound runner", async () => {
+    onlineMock.mockReturnValue(true);
+    fetchMock.mockResolvedValueOnce(environmentResponse()).mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: BUNDLE_CONFLICT_ERROR }), {
+        status: 409,
+        statusText: "Conflict",
+      }),
+    );
+
+    const { result } = renderHook(() => useWorkspaceChangedFiles("conv_bundle"), {
+      wrapper: Wrap,
+    });
+
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.error).not.toBeInstanceOf(RunnerOfflineError);
+    expect(result.current.error?.message).toBe(BUNDLE_CONFLICT_ERROR.message);
   });
 
   it("does not fetch when the runner is offline and the host is also down", async () => {
@@ -1818,15 +1846,18 @@ describe("isRunnerNotConnected", () => {
 
   it.each([
     ["a different 503 code", 503, { code: "runner_capability_mismatch" }],
-    [
-      "another conflict, such as an agent bundle that can't be loaded",
-      409,
-      { code: "conflict", message: "this session's agent bundle could not be loaded" },
-    ],
+    ["another conflict, such as an agent bundle that can't be loaded", 409, BUNDLE_CONFLICT_ERROR],
     ["a different 409 code", 409, { ...UNBOUND_RUNNER_ERROR, code: "already_exists" }],
     ["another failure", 500, { code: "internal_error" }],
   ])("is false for %s", async (_case, status, error) => {
     expect(await isRunnerNotConnected(jsonResponse({ error }, status))).toBe(false);
+  });
+
+  it("leaves the body of another 409 for the caller to read", async () => {
+    const res = new Response(JSON.stringify({ error: BUNDLE_CONFLICT_ERROR }), { status: 409 });
+
+    expect(await isRunnerNotConnected(res)).toBe(false);
+    expect(await res.json()).toEqual({ error: BUNDLE_CONFLICT_ERROR });
   });
 });
 

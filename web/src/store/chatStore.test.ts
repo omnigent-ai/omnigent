@@ -10486,11 +10486,19 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
     });
 
     it.each([
-      ["failed", () => Promise.reject(new Error("409 "))],
-      ["is still waiting", () => new Promise<never>(() => {})],
+      ["failed", false],
+      ["is still waiting", true],
     ])(
       "rereads the Files panel once the sandbox is ready, after a read that %s",
-      async (_case, readBeforeLaunch) => {
+      async (_case, pending) => {
+        // A still-waiting read is answered, with stale data, only after the reread lands.
+        const lateAnswers: (() => void)[] = [];
+        const readBeforeLaunch = () =>
+          pending
+            ? new Promise((resolve) => {
+                lateAnswers.push(() => resolve({ available: false }));
+              })
+            : Promise.reject(new Error("409 "));
         const observe = (queryKey: string[]) => {
           const read = vi
             .fn()
@@ -10525,6 +10533,12 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
             expect(client.getQueryData(queryKey)).toEqual({ available: true });
           }
         });
+        expect(lateAnswers).toHaveLength(pending ? keys.length + 1 : 0);
+        for (const answer of lateAnswers) answer();
+        await tick();
+        for (const queryKey of keys) {
+          expect(client.getQueryData(queryKey)).toEqual({ available: true });
+        }
         for (const read of reads) expect(read).toHaveBeenCalledTimes(2);
         expect(otherSessionRead).toHaveBeenCalledTimes(1);
       },

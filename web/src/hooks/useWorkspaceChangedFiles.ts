@@ -257,10 +257,12 @@ const UNBOUND_RUNNER_MESSAGE_FRAGMENT = "not bound to a runner";
 
 /** Whether `res` says no runner is connected: offline (503) or not bound yet (409). */
 export async function isRunnerNotConnected(res: Response): Promise<boolean> {
-  if (res.status === 503) return isRunnerUnavailable503(res);
-  if (res.status !== 409) return false;
+  if (res.status !== 503 && res.status !== 409) return false;
+  // Read a copy, so a caller can still read the error body when this returns false.
+  const copy = res.clone();
+  if (copy.status === 503) return isRunnerUnavailable503(copy);
   try {
-    const body = (await res.json()) as { error?: { code?: string; message?: string } };
+    const body = (await copy.json()) as { error?: { code?: string; message?: string } };
     return (
       body?.error?.code === "conflict" &&
       (body.error.message ?? "").includes(UNBOUND_RUNNER_MESSAGE_FRAGMENT)
