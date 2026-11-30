@@ -8,6 +8,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useReducer,
   useRef,
@@ -234,6 +235,13 @@ export function useResizableInlinePanel(
     loadSession(sessionId);
   }, [sessionId]);
 
+  // A drag cannot cross a session switch or a tentative width key.
+  useLayoutEffect(() => {
+    if (!isDragging) return;
+    setIsDragging(false);
+    if (sessionId === currentSessionId) setStoredWidthRaw(preferredWidth);
+  }, [sessionId, persistEnabled]); // eslint-disable-line react-hooks/exhaustive-deps
+
   // Re-clamp the saved choice to the new viewport (without one, the default tracks it).
   // No `reservedPx` here: the sidebar's squeeze is applied at render time only.
   useEffect(() => {
@@ -258,12 +266,13 @@ export function useResizableInlinePanel(
     (e: React.MouseEvent) => {
       if (!persistEnabled) return;
       e.preventDefault();
+      loadSession(sessionId);
       setIsDragging(true);
       addDragOverlay();
       document.body.style.cursor = "col-resize";
       document.body.style.userSelect = "none";
     },
-    [addDragOverlay, persistEnabled],
+    [addDragOverlay, persistEnabled, sessionId],
   );
 
   const onKeyDown = useCallback(
@@ -272,6 +281,7 @@ export function useResizableInlinePanel(
       const step = 20;
       if (e.key === "ArrowLeft") {
         e.preventDefault();
+        loadSession(sessionId);
         setStoredWidth(
           (prev) =>
             clamp(
@@ -284,6 +294,7 @@ export function useResizableInlinePanel(
         );
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
+        loadSession(sessionId);
         setStoredWidth(
           (prev) =>
             clamp(
@@ -296,7 +307,7 @@ export function useResizableInlinePanel(
         );
       }
     },
-    [persistEnabled, resolvedWidth],
+    [persistEnabled, resolvedWidth, sessionId],
   );
 
   // Drag listeners live only while a drag is active — no idle window-level

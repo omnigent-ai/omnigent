@@ -32,7 +32,11 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { copyText } from "@/lib/clipboard";
-import { gadgetCopyAvailable, gadgetSharingAvailable } from "@/lib/permissionsApi";
+import {
+  gadgetCopyAvailable,
+  gadgetSharingAvailable,
+  gadgetTemplatesAvailable,
+} from "@/lib/permissionsApi";
 import { useRebasePath } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import type { Gadget, GadgetContent } from "@/gadgets/api/gadgetApi";
@@ -352,7 +356,9 @@ export function GadgetActions({
   const [deleting, setDeleting] = useState(false);
   const [copying, setCopying] = useState(false);
   const menuTriggerRef = useRef<HTMLButtonElement>(null);
-  const canShare = gadget.permissions.manage && gadgetSharingAvailable(info);
+  // Templates can be shared through a deployment's own access rules without grants kept here.
+  const canShare =
+    gadget.permissions.manage && (gadgetSharingAvailable(info) || gadgetTemplatesAvailable(info));
   return (
     <>
       {canShare && !shareInMenu && (

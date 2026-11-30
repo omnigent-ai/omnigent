@@ -168,7 +168,7 @@ describe("Share and the ⋯ menu", () => {
 
   it("offers no Share on a multi-user server whose store keeps no gadget grants", async () => {
     renderWithGadgets(<GadgetActions gadget={BOARD} onDeleted={vi.fn()} shareInMenu={false} />, {
-      info: { ...GADGETS_INFO, gadget_sharing: false },
+      info: { ...GADGETS_INFO, gadget_sharing: false, gadget_template_links: false },
     });
     expect(screen.queryByRole("button", { name: "Share gadget" })).toBeNull();
     openMenu();

@@ -35,13 +35,19 @@ import { useChatStore } from "@/store/chatStore";
 
 /** True while this session’s agent loop is live, including visible grid panes. */
 export function useSessionActive(conversationId: string | undefined): boolean {
-  const focusedId = useChatStore((s) => s.conversationId);
-  const sessionStatus = useChatStore((s) => s.sessionStatus);
+  // Other sessions switching or streaming must not refresh this session's observers.
+  const focusedActive = useChatStore((s) =>
+    s.conversationId === conversationId
+      ? s.sessionStatus === "running" || s.sessionStatus === "waiting"
+      : undefined,
+  );
   const gridEnabled = isFeatureEnabled(useServerInfo(), "grid_sessions_display_ui");
   const scoped = useConversationEntryState(gridEnabled ? (conversationId ?? null) : null);
-  const status =
-    conversationId === focusedId ? sessionStatus : gridEnabled ? scoped.sessionStatus : null;
-  return !!conversationId && (status === "running" || status === "waiting");
+  return (
+    !!conversationId &&
+    (focusedActive ??
+      (gridEnabled && (scoped.sessionStatus === "running" || scoped.sessionStatus === "waiting")))
+  );
 }
 
 /**
@@ -137,8 +143,9 @@ export interface WorkspaceChangedFilesResult {
 }
 
 /**
- * The session's runner is bound but not currently connected (the server's
- * `runner_unavailable` error, HTTP 503). For host-bound sessions this is
+ * The session's runner is not currently connected: bound but offline (the
+ * server's `runner_unavailable` error, HTTP 503), or not bound yet while its
+ * sandbox launches (HTTP 409). For host-bound sessions this is
  * recoverable — sending a message wakes the runner — so callers render a
  * "reconnect" hint instead of a raw error. Distinct from a 404 (no OS
  * environment at all, e.g. a cloud-only agent), which degrades to
@@ -250,6 +257,27 @@ export async function isRunnerUnavailable503(res: Response): Promise<boolean> {
   }
 }
 
+// `conflict` is a generic code (an agent bundle that fails to load answers it too), so the
+// unbound-runner 409 is told apart by its message, as the harness wrappers do.
+const UNBOUND_RUNNER_MESSAGE_FRAGMENT = "not bound to a runner";
+
+/** Whether `res` says no runner is connected: offline (503) or not bound yet (409). */
+export async function isRunnerNotConnected(res: Response): Promise<boolean> {
+  if (res.status !== 503 && res.status !== 409) return false;
+  // Read a copy, so a caller can still read the error body when this returns false.
+  const copy = res.clone();
+  if (copy.status === 503) return isRunnerUnavailable503(copy);
+  try {
+    const body = (await copy.json()) as { error?: { code?: string; message?: string } };
+    return (
+      body?.error?.code === "conflict" &&
+      (body.error.message ?? "").includes(UNBOUND_RUNNER_MESSAGE_FRAGMENT)
+    );
+  } catch {
+    return false;
+  }
+}
+
 interface ChangedFilesResponse {
   object: "list";
   data: {
@@ -277,12 +305,10 @@ async function fetchWorkspaceChangedFiles(
   if (res.status === 404) {
     return { available: false, data: [] };
   }
-  // The bound runner isn't connected. Throw the typed error so the panel
-  // can show a reconnect hint — but only for the app's runner_unavailable
-  // code, and only after retries are exhausted (see the hook's retry):
-  // a new session whose runner is still spinning up also 503s, but its
-  // runner connects within the retry window, so the hint never shows.
-  if (res.status === 503 && (await isRunnerUnavailable503(res))) {
+  // No runner is connected: throw the typed error so the panel shows its
+  // reconnect hint. The hook retries it, so a runner that is still starting
+  // connects before the hint shows.
+  if (await isRunnerNotConnected(res)) {
     throw new RunnerOfflineError();
   }
   if (!res.ok) {
@@ -595,10 +621,10 @@ async function readAllFilesPage(res: Response): Promise<FilesystemListResponse |
       body.error?.reachable_roots ?? [],
     );
   }
-  // See fetchWorkspaceChangedFiles: only the app's runner_unavailable 503
-  // (not an infra/front-door 503) is the offline runner, and the hook
+  // See fetchWorkspaceChangedFiles: only the app's own codes (not an
+  // infra/front-door 503) mean no runner is connected, and the hook
   // retries so a still-connecting new session resolves before the hint.
-  if (res.status === 503 && (await isRunnerUnavailable503(res))) {
+  if (await isRunnerNotConnected(res)) {
     throw new RunnerOfflineError();
   }
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
@@ -846,7 +872,7 @@ async function fetchWorkspaceFileSearch(
   // results rather than surfacing an error.
   const unavailable = { files: [], truncated: false, hasMore: false, unavailable: true };
   if (res.status === 404) return unavailable;
-  if (await isRunnerUnavailable503(res)) return unavailable;
+  if (await isRunnerNotConnected(res)) return unavailable;
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
   const json = (await res.json()) as FilesystemListResponse;
   return {
@@ -1131,8 +1157,7 @@ async function fetchDirEntriesTolerant(
       if (res.status === 404 || res.status === 403) {
         return files.length ? { files, truncated: true } : { files: [], truncated: false };
       }
-      if (await isRunnerUnavailable503(res))
-        return files.length ? { files, truncated: true } : null;
+      if (await isRunnerNotConnected(res)) return files.length ? { files, truncated: true } : null;
       if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
       body = (await res.json()) as FilesystemListResponse;
       page = mapFilesystemEntries(body, "", hostBase ? dirPath : "");
@@ -1282,7 +1307,7 @@ async function fetchWorkspaceEnvironment(conversationId: string): Promise<Worksp
   if (res.status === 404) {
     return { available: false, root: null, home: null, reachable: null };
   }
-  if (res.status === 503 && (await isRunnerUnavailable503(res))) {
+  if (await isRunnerNotConnected(res)) {
     throw new RunnerOfflineError();
   }
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);

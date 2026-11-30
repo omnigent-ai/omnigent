@@ -2578,13 +2578,50 @@ describe("NewChatLandingScreen create flow", () => {
       clipboardData: { items, getData: () => "" },
     });
     expect(screen.getByTestId("composer-mention-token").textContent).toBe("@shot.png");
-    expect(screen.queryByAltText("shot.png")).toBeNull();
+    expect(screen.getByAltText("shot.png")).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
     await waitFor(() =>
       expect(setPendingInitialPromptMock).toHaveBeenCalledWith(
         "conv_new",
         expect.objectContaining({ files: [shot] }),
+      ),
+    );
+  });
+
+  it("leaves a pasted chip as plain text when its tile's X removes the file", async () => {
+    resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule);
+    onTestFinished(() => resetCodeMirrorComposerLoadForTests());
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as unknown as Response);
+    renderLanding([], { features: { chat_composer_codemirror: true } });
+    await waitFor(() =>
+      expect(document.querySelector('[data-composer-engine="codemirror"]')).not.toBeNull(),
+    );
+    await waitForWorkspaceSeed();
+    const shot = new File([new Uint8Array(10)], "shot.png", { type: "image/png" });
+    fireEvent.paste(screen.getByTestId("new-chat-landing-input"), {
+      clipboardData: {
+        items: [{ kind: "file", type: "image/png", getAsFile: () => shot }],
+        getData: () => "",
+      },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove shot.png" }));
+    expect(composerTargetOf(screen.getByTestId("new-chat-landing-input"))!.value).toBe(
+      "@shot.png ",
+    );
+    expect(screen.queryByTestId("composer-mention-token")).toBeNull();
+    expect(screen.queryByAltText("shot.png")).toBeNull();
+
+    // The first message carries the literal reference and no file.
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+    await waitFor(() =>
+      expect(setPendingInitialPromptMock).toHaveBeenCalledWith(
+        "conv_new",
+        expect.objectContaining({ text: "@shot.png", files: [] }),
       ),
     );
   });

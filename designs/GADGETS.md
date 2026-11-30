@@ -173,6 +173,17 @@ What a gadget keeps, and how long:
   deleted. A per-gadget byte quota and compaction of old revisions and order entries are the
   controls to add before gadgets see heavy, long-lived use.
 
+## Recently opened shared gadgets
+
+A store backed by folder permissions can check a viewer's access to one gadget but has
+nothing that lists what is shared with them. `GadgetAccess.lists_shared` says which kind a
+deployment has, and `/v1/info` reports it as `gadget_shared_listing`. Opening someone else's
+gadget records it on the viewer's shelf (`shelf/opened/all`, `{"items": [{"gadget_id",
+"opened_at"}]}`, newest first, at most 50; reopening one within an hour doesn't rewrite it).
+Where shares can't be listed, "Shared with you" is that list: each entry is checked for
+access like a pin, and ones revoked, deleted or now the viewer's own drop out and are
+forgotten. The web UI then says shared gadgets show up after you open their link.
+
 ## Permissions
 
 | Grant | read | write_data | publish | manage |
@@ -331,34 +342,68 @@ A copy is for changing the code, sharing it with one's own group, or keeping a g
 owner may delete. For using an app on one's own data, `viewer` collections are preferable:
 the publisher's fixes reach every user, and no one is left on an outdated copy.
 
-## Share as template
+## Share modes and templates
 
-Sharing a gadget as a template hands someone the app, not its data or its page: they make a
-gadget of their own from it and never open the original.
+Gadgets are unreleased and off by default, so this changes their storage and API without
+keeping older releases working: a deployment runs one release at a time, and mixed-version
+replicas or a rollback across this change aren't supported for gadget storage until the first
+production release. (Uploaded revisions moving to `drafts/` is one such change.)
 
-- **The grant.** "Can use as template" is a grant level of its own (`0` in
-  `gadget_shares.level`), below Can view and not combined with it: a grantee with it can't
-  open the gadget, read its revisions, records or comments, or see it in Shared with you. A
-  grant at another level, directly or through a group, gives more, as levels always do;
-  readers can make a gadget from it too. Like Share, it is offered only where the server keeps
-  gadget grants (`gadget_sharing`).
-- **Where it shows.** Under New gadget, beside the built-in templates, as "Shared with you"
-  (`GET /v1/gadgets/templates`), with the owner's name. Unpublished gadgets are left out.
-- **Create from template** (`POST /v1/gadgets/{id}/from-template`) makes a gadget the
-  grantee owns with the template's current published revision, published again, and empty
-  data, except the collections the publisher marked as starter data
-  (`starter_collections` in the revision; shared collections only), whose records are copied.
-  The new gadget records the template's ID and the revision it came from
-  (`code/state/template/source`), for a later "newer version available"; nothing reads it
-  yet.
-- **Independence.** Nothing else links the two: revoking the grant or deleting the template
-  leaves gadgets made from it as they are, and their owner changes them from their own gadget
-  session right away, as with any gadget they own.
-- **On the seam.** `GadgetPermissions.use_template` carries it, and `TEMPLATE_ONLY` is what a
-  template-only grantee gets. The server reads the published revision and the starter
-  collections on the grantee's behalf, so a store backed by folder permissions maps the level
-  to read on the gadget's code alone (its revisions and publication), never its data,
-  comments, sessions or action ledger.
+A gadget is shared one of two ways, chosen at the top of its share dialog and kept in its
+settings (`code/state/settings/current`, `{"mode", "name", "owner_id"}`):
+
+- **Gadget** (the default): Can view, Can edit or Can manage, as in
+  [Permissions](#permissions). Recipients open the gadget and its shared data.
+- **Template**: every grant is "Can use as template" (level `0`). A recipient never opens the
+  gadget, its data, comments or drafts: they make a gadget of their own from its published
+  code and its defaults.
+
+Grants must match the mode: a template-mode gadget takes only level `0`, a gadget-mode one
+only `1`–`3`, and changing the mode is refused while any grant exists (remove them first).
+The owner and managers keep full access in either mode.
+
+### What a template grant reaches
+
+A gadget's files are split so a template grant maps to one place:
+
+    code/revisions/<revision>.json   # published revisions, copied here on publish
+    code/state/publication/current/  # which revision is published
+    code/state/settings/current/     # share mode, name (written at create and on rename),
+                                     # owner
+    drafts/<revision>.json           # uploaded revisions; only those who may publish read them
+    data/...                         # records, comments, sessions, the action ledger
+
+Creating a revision writes it to `drafts/`, and publishing copies it into `code/revisions/`
+before moving the publication; a template grant is read on `code/` only, never the gadget's
+root (its metadata), `drafts/` or `data/`. Each gadget's `code/` has a **template ID**
+(`GadgetStore.template_id`): in the bundled store it is the gadget's ID; on a store backed by
+folder permissions, the ID of the `code/` folder, with the grant being read on that folder.
+`GadgetStore.template_files(template_id)` opens `code/` from it, and
+`GadgetAccess.can_use_template(viewer_id, template_id, owner_id)` decides access, so nothing
+outside `code/` is read for a template.
+
+### Template links and starting from one
+
+- **Link.** `/gadget/template/<template id>`, offered by **Copy template link** in the share
+  dialog in template mode. `GET /v1/gadgets/templates/<template id>` answers the name, owner
+  and the published revision's summary (capabilities, collections, actions, guide), read from
+  `code/` alone, and the page offers **Use this template**.
+- **Defaults.** A revision's `collection_defaults` (`{"<collection>": [{"id", "value"}]}`) are
+  the records a gadget made from it starts with: shared collections only, checked when the
+  revision is created and published against the collection schemas, the record limits, the
+  rules (unique, record counts, and references, which must resolve within the defaults),
+  and the revision's size limit. Live records are never copied to a template user.
+- **Create from template** (`POST /v1/gadgets/templates/<template id>/use`, `{"name"?}`) makes
+  a gadget the caller owns with the template's published revision, published again, and its
+  defaults as records; it never reads the template's `data/`. The new gadget records its
+  source, `{"template_id", "revision_id"}` (`code/state/template/source`), for a later
+  "newer version available"; nothing reads it yet. Revoking the grant or deleting the
+  template leaves it as it is.
+- **Where templates show.** Opening a template link records it on the recipient's shelf
+  (`shelf/templates/all`, newest first, at most 50). New gadget's "Shared with you" lists the
+  templates shared with the viewer (`GET /v1/gadgets/templates`): where shares can be listed,
+  from their grants; otherwise (`gadget_shared_listing` false), from that shelf, each
+  checked again for access.
 
 ## Not in scope
 

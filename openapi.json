@@ -5113,6 +5113,38 @@
         "title": "MCPServerSummary",
         "type": "object"
       },
+      "MarkAllReadRequest": {
+        "additionalProperties": false,
+        "description": "Body for `POST /v1/inbox/items/mark-read`.\n\n`agent_id` limits the mark to one posting agent's items, as the web\nInbox does on that agent's tab. Each call marks one bounded batch; pass the\nreply's `next_cursor` as `after` until it is `null`.",
+        "properties": {
+          "after": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "After"
+          },
+          "agent_id": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Id"
+          }
+        },
+        "title": "MarkAllReadRequest",
+        "type": "object"
+      },
       "McpServerEnabledRequest": {
         "properties": {
           "enabled": {
@@ -8202,9 +8234,24 @@
             "title": "Gadget Copy",
             "type": "boolean"
           },
+          "gadget_shared_list": {
+            "default": false,
+            "title": "Gadget Shared List",
+            "type": "boolean"
+          },
+          "gadget_shared_listing": {
+            "default": true,
+            "title": "Gadget Shared Listing",
+            "type": "boolean"
+          },
           "gadget_sharing": {
             "default": false,
             "title": "Gadget Sharing",
+            "type": "boolean"
+          },
+          "gadget_template_links": {
+            "default": false,
+            "title": "Gadget Template Links",
             "type": "boolean"
           },
           "gadget_templates": {
@@ -8224,6 +8271,11 @@
           "inbox_items_available": {
             "default": false,
             "title": "Inbox Items Available",
+            "type": "boolean"
+          },
+          "inbox_mark_all_read": {
+            "default": false,
+            "title": "Inbox Mark All Read",
             "type": "boolean"
           },
           "installable_harnesses": {
@@ -13099,7 +13151,7 @@
             "title": "External Session Id"
           },
           "failed_inputs": {
-            "description": "Durable managed-startup inputs that were never delivered, e.g. because the sandbox host did not come online. Same shape as `pending_inputs`, in submission order; their file blocks keep ids that still resolve under this session. Empty when nothing failed.",
+            "description": "Durable managed-startup inputs that were never delivered, e.g. because the sandbox host did not come online. Same shape as `pending_inputs`, in submission order; their file blocks keep ids that still resolve under this session. Each also carries `preceding_item_ids` and `following_item_ids`: up to 20 ids each of the transcript items saved just before it (newest first) and just after it (oldest first). Empty when nothing failed.",
             "items": {
               "additionalProperties": true,
               "type": "object"
@@ -18598,7 +18650,7 @@
     },
     "/v1/gadgets/templates": {
       "get": {
-        "description": "A page of gadgets shared with the caller as templates only, `{\"items\", \"next_cursor\"}`, each `{\"id\", \"name\", \"owner_email\", \"shared_via\"}`. A page can be\nshort and continue.",
+        "description": "A page of templates shared with the caller, `{\"items\", \"next_cursor\"}`, each as\n`GET /gadgets/templates/{template_id}` answers it, with `shared_via`. A page can be\nshort and continue.",
         "operationId": "gadget_templates_v1_gadgets_templates_get",
         "parameters": [
           {
@@ -18628,6 +18680,104 @@
           }
         },
         "summary": "Gadget Templates",
+        "tags": [
+          "gadgets"
+        ]
+      }
+    },
+    "/v1/gadgets/templates/{template_id}": {
+      "get": {
+        "description": "A template by the ID its link carries: `{\"template_id\", \"name\", \"owner_id\", \"owner_email\", \"browse_url\", \"revision\"}`, read from the gadget's code alone. Records\nthe link on the caller's shelf.",
+        "operationId": "gadget_template_v1_gadgets_templates__template_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "template_id",
+            "required": true,
+            "schema": {
+              "title": "Template Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Gadget Template",
+        "tags": [
+          "gadgets"
+        ]
+      }
+    },
+    "/v1/gadgets/templates/{template_id}/use": {
+      "post": {
+        "description": "Make a gadget the caller owns from a template, from `{\"name\"?}`: its published\ncode, with the revision's defaults as records. Answers the new gadget with 201.",
+        "operationId": "use_gadget_template_v1_gadgets_templates__template_id__use_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "template_id",
+            "required": true,
+            "schema": {
+              "title": "Template Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Use Gadget Template",
         "tags": [
           "gadgets"
         ]
@@ -19431,63 +19581,6 @@
         ]
       }
     },
-    "/v1/gadgets/{app_id}/from-template": {
-      "post": {
-        "description": "Make a gadget the caller owns from one they can use as a template, from\n`{\"name\"?}`: its published code and starter data. Answers the new gadget with 201.",
-        "operationId": "create_from_template_v1_gadgets__app_id__from_template_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "app_id",
-            "required": true,
-            "schema": {
-              "title": "App Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "properties": {
-                  "name": {
-                    "type": "string"
-                  }
-                },
-                "required": [],
-                "type": "object"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Create From Template",
-        "tags": [
-          "gadgets"
-        ]
-      }
-    },
     "/v1/gadgets/{app_id}/pin": {
       "put": {
         "description": "Pin or unpin a readable gadget with `{\"pinned\": bool}`; answers the shelf.",
@@ -19910,6 +20003,69 @@
           }
         },
         "summary": "Link Session",
+        "tags": [
+          "gadgets"
+        ]
+      }
+    },
+    "/v1/gadgets/{app_id}/share-mode": {
+      "put": {
+        "description": "Share the gadget as a gadget or as a template (`{\"mode\"}`); needs manage, and is\nrefused (409) while it is shared with anyone. Answers the gadget.",
+        "operationId": "set_share_mode_v1_gadgets__app_id__share_mode_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "app_id",
+            "required": true,
+            "schema": {
+              "title": "App Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "mode": {
+                    "enum": [
+                      "gadget",
+                      "template"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "mode"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Share Mode",
         "tags": [
           "gadgets"
         ]
@@ -21820,6 +21976,50 @@
           }
         },
         "summary": "Create Inbox Item",
+        "tags": [
+          "inbox_items"
+        ]
+      }
+    },
+    "/v1/inbox/items/mark-read": {
+      "post": {
+        "description": "Mark one batch of the caller's unread items read, and report the unread total after.",
+        "operationId": "mark_inbox_items_read_v1_inbox_items_mark_read_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MarkAllReadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Mark Inbox Items Read V1 Inbox Items Mark Read Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Mark Inbox Items Read",
         "tags": [
           "inbox_items"
         ]
