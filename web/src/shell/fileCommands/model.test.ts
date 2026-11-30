@@ -215,6 +215,13 @@ describe("fileShareAvailability", () => {
     expect(fileShare({ workspace: { path: "", filesShared: true } })).toEqual(HIDDEN);
   });
 
+  it("hides for a session with no workspace before any reason the session gives", () => {
+    const noWorkspace = { workspace: { path: null, filesShared: false } };
+    expect(fileShare({ ...noWorkspace, owner: false })).toEqual(HIDDEN);
+    expect(fileShare({ ...noWorkspace, ...server({ sharingOff: true }) })).toEqual(HIDDEN);
+    expect(fileShare({ ...noWorkspace, ...server({ local: true }) })).toEqual(HIDDEN);
+  });
+
   it("says why, server reasons first, then the owner, then the workspace", () => {
     expect(fileShare({ ...server({ sharingOff: true, local: true }), owner: false })).toEqual(
       unavailableBecause("Sharing has been disabled for this Omnigent server."),

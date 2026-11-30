@@ -83,10 +83,11 @@ export type FileShareFacts = SessionShareFacts & {
 
 /** Whether the viewer can share a file of the session, by the session's rules and then its workspace's. */
 export function fileShareAvailability(facts: FileShareFacts): CommandAvailability {
+  // A session with no workspace has no files to share, whoever is asking.
+  if (facts.workspace && !facts.workspace.path) return HIDDEN;
   const session = sessionShareAvailability(facts);
   if (!isCommandAvailable(session) || !facts.workspace) return session;
   const { path, filesShared } = facts.workspace;
-  if (!path) return HIDDEN;
   if (facts.restrictedReadOnly && workspaceSharingBlocked(path)) {
     return unavailableBecause(WORKSPACE_SHARING_BLOCKED_REASON);
   }

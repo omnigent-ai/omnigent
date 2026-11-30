@@ -155,6 +155,17 @@ const FILE_SHARE_SCOPE_NOTICE =
 export const WORKSPACE_FILES_NOT_SHARED_MESSAGE =
   "Workspace files aren't shared. Turn on All workspace files to share this file.";
 
+/** A copied file link that readers can't open yet, because workspace files went unshared. */
+const LINK_COPIED_FILES_NOT_SHARED_MESSAGE =
+  "Link copied, but it won't open for anyone else until All workspace files is turned on.";
+
+/** Workspace files aren't shared, and this dialog may not turn them on. */
+class WorkspaceFilesNotSharedError extends Error {
+  constructor() {
+    super(WORKSPACE_FILES_NOT_SHARED_MESSAGE);
+  }
+}
+
 function shareTarget(props: PermissionsModalProps): ShareTarget {
   if (props.automation !== undefined) return { kind: "automation", id: props.automation.id };
   if (props.workflow !== undefined) return { kind: "workflow", id: props.workflow.id };
@@ -263,6 +274,8 @@ export function PermissionsModal(props: PermissionsModalProps) {
   const hasWorkspace = !!session?.workspace;
   const workspaceShared = session?.shareWorkspaceFiles ?? false;
   const fileShareUnavailable = !!filePath && (!session || workspaceBlocked);
+  // A link copied now wouldn't open for its readers, so this dialog doesn't offer one.
+  const fileLinkWaitsForSharing = !!filePath && !enablesWorkspaceSharing && !workspaceShared;
   const shareBusy =
     checkingPermissions || grant.isPending || revoke.isPending || shareWorkspace.isPending;
   const visibleError = error ?? (fileShareUnavailable ? sessionError?.message : null);
@@ -274,7 +287,7 @@ export function PermissionsModal(props: PermissionsModalProps) {
     const fresh = await queryClient.fetchQuery({ ...sessionQueryOptions(sessionId), staleTime: 0 });
     if (fresh.shareWorkspaceFiles === true) return;
     setError(WORKSPACE_FILES_NOT_SHARED_MESSAGE);
-    throw new Error(WORKSPACE_FILES_NOT_SHARED_MESSAGE);
+    throw new WorkspaceFilesNotSharedError();
   }
 
   async function prepareFileShare() {
@@ -873,12 +886,16 @@ export function PermissionsModal(props: PermissionsModalProps) {
                 filePath={filePath}
                 beforeCopy={filePath ? prepareFileShare : undefined}
                 onError={setError}
-                disabled={!!filePath && (fileShareUnavailable || shareBusy)}
+                disabled={
+                  !!filePath && (fileShareUnavailable || fileLinkWaitsForSharing || shareBusy)
+                }
               />
               <Button
                 variant="ghost"
                 onClick={openMobileLink}
-                disabled={!!filePath && (fileShareUnavailable || shareBusy)}
+                disabled={
+                  !!filePath && (fileShareUnavailable || fileLinkWaitsForSharing || shareBusy)
+                }
                 className="gap-1.5 text-primary"
               >
                 <QrCodeIcon className="size-3.5" />
@@ -1246,6 +1263,15 @@ function CopyLinkButton({
     const [clipboard, prepared] = await Promise.allSettled([copyText(url), beforeCopy?.()]);
     if (clipboard.status === "rejected") {
       console.warn("Failed to copy link to clipboard", clipboard.reason);
+    }
+    if (prepared.status === "rejected" && prepared.reason instanceof WorkspaceFilesNotSharedError) {
+      // Workspace files went unshared after the dialog opened; trying again wouldn't help.
+      onError(
+        clipboard.status === "fulfilled"
+          ? LINK_COPIED_FILES_NOT_SHARED_MESSAGE
+          : WORKSPACE_FILES_NOT_SHARED_MESSAGE,
+      );
+      return;
     }
     if (prepared.status === "rejected") {
       console.warn("Failed to prepare file share", prepared.reason);

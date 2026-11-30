@@ -1823,7 +1823,7 @@ describe("PermissionsModal", () => {
       expect(updateSessionMock).not.toHaveBeenCalled();
     });
 
-    it("rereads the session before copying, so a stale snapshot can't hand out a dead link", async () => {
+    it("rereads the session on Copy, and says the copied link won't open until files are shared", async () => {
       Object.assign(navigator, { clipboard: { writeText: vi.fn(() => Promise.resolve()) } });
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       try {
@@ -1831,7 +1831,7 @@ describe("PermissionsModal", () => {
         fireEvent.click(screen.getByRole("button", { name: "Copy file link" }));
         expect(
           await screen.findByText(
-            "Link copied, but file sharing failed: Workspace files aren't shared. Turn on All workspace files to share this file. Please try again before sharing this link.",
+            "Link copied, but it won't open for anyone else until All workspace files is turned on.",
           ),
         ).toBeInTheDocument();
         expect(fetchSessionMock).toHaveBeenCalledWith("conv_abc");
@@ -1839,6 +1839,12 @@ describe("PermissionsModal", () => {
       } finally {
         warn.mockRestore();
       }
+    });
+
+    it("offers no link while the snapshot says the files aren't shared", async () => {
+      await renderFileShare({ cached: false, fresh: false });
+      expect(screen.getByRole("button", { name: "Copy file link" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Open in mobile app" })).toBeDisabled();
     });
 
     it("shares once the files are shared, even where the snapshot hadn't caught up", async () => {

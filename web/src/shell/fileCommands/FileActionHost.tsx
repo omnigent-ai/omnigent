@@ -88,7 +88,7 @@ function FileActionRunner({ request }: { request: FileActionRequest }) {
     // StrictMode runs this effect twice; only the first run claims the request.
     if (!claimFileAction(request)) return;
     // An action that stopped applying since the request was made does nothing. Share was
-    // offered by the asking surface, so only the session's own rules are checked again.
+    // offered by the asking surface, so its session and workspace rules are checked again.
     const facts = fileCommandFacts(target, environment, { shareable: true });
     const { availability } = fileCommandsById(facts)[command];
     if (!isCommandAvailable(availability)) {
