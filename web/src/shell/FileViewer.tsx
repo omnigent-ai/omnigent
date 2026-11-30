@@ -441,8 +441,6 @@ interface FileViewerProps {
    * unsaved edits. It asks this viewer's own Unsaved changes dialog; returns the unregister.
    */
   registerLeaveGuard?: (guard: () => Promise<"leave" | "cancel">) => () => void;
-  /** Reports this owner's edits to a containing file page. */
-  onDirtyChange?: (dirty: boolean) => void;
   /** Set while the viewer fills the workspace full screen; Escape then exits full screen. */
   onExitFullScreen?: () => void;
   /** Called when the comments panel opens or closes inside the viewer. */
@@ -467,14 +465,18 @@ export function FileViewer(props: FileViewerProps) {
   // works for both template agents and session-scoped agents from
   // `omnigent run --server`.
   const agentId = useChatStore((s) => s.boundAgentId);
-  const owner = JSON.stringify([props.conversationId, props.path]);
-  const [initialVisit, setInitialVisit] = useState({ owner, left: false });
-  if (!initialVisit.left && initialVisit.owner !== owner) {
-    setInitialVisit({ ...initialVisit, left: true });
-  }
+  // New retained slots must not consume the previous owner's URL intent.
+  const readInitialUrl = useRef(true);
+  useLayoutEffect(() => {
+    readInitialUrl.current = false;
+  }, []);
   return (
-    <RetainedFileEditors owner={owner} onDirtyChange={props.onDirtyChange}>
-      {(onDirtyChange, visible) => (
+    <RetainedFileEditors
+      owner={JSON.stringify([props.conversationId, props.path])}
+      label={`${props.path} (session ${props.conversationId})`}
+      registerLeaveGuard={props.registerLeaveGuard}
+    >
+      {(onDirtyChange, visible, guardRetainedLeave) => (
         <CommentSenderProvider
           sessionId={props.conversationId}
           agentId={props.agentId === undefined ? agentId : props.agentId}
@@ -482,7 +484,8 @@ export function FileViewer(props: FileViewerProps) {
           <FileViewerBody
             {...props}
             visible={visible}
-            readInitialUrl={!initialVisit.left}
+            readInitialUrl={readInitialUrl.current}
+            guardRetainedLeave={guardRetainedLeave}
             open={visible && props.open}
             syncUrl={visible && props.syncUrl !== false}
             registerLeaveGuard={visible ? props.registerLeaveGuard : undefined}
@@ -508,6 +511,7 @@ function BesideSidebarContent({ beside, children }: { beside: boolean; children:
 function FileViewerBody({
   visible,
   readInitialUrl,
+  guardRetainedLeave,
   onDirtyChange,
   syncUrl = true,
   linkedCommentId,
@@ -535,7 +539,12 @@ function FileViewerBody({
   viewport,
   onCommentsOpenChange,
   sort = DEFAULT_FILES_PANEL_PREFERENCES.sort,
-}: FileViewerProps & { visible: boolean; readInitialUrl: boolean }) {
+}: FileViewerProps & {
+  visible: boolean;
+  readInitialUrl: boolean;
+  guardRetainedLeave: (action: () => void) => void;
+  onDirtyChange: (dirty: boolean) => void;
+}) {
   // null = single-user mode (no enforcement); undefined = prop not provided (treat as unrestricted).
   // LEVEL_EDIT = 2; levels below 2 are read-only.
   const canEdit = permissionLevel == null || permissionLevel >= 2;
@@ -683,18 +692,14 @@ function FileViewerBody({
     setSaveStatus("idle");
     setTocOpen(false);
   }, [path, handleDirtyChange]);
-  // Reset comments initialization when the viewer transitions from closed to open,
-  // so the panel state is derived from the freshly-opened file's comments.
-  // When navigating via < > arrows (path changes while already open), the
-  // initialized flag remains set, preserving whatever panel state the user set.
+  // A clean file switch keeps the comments-panel choice; reopening starts a new visit.
   useEffect(() => {
     if (open && !prevOpenRef.current) {
       commentsInitializedRef.current = false;
     }
     prevOpenRef.current = open;
   }, [open]);
-  // Mark the panel as initialized once comment data arrives so re-navigating
-  // between files doesn't reset the user's manual open/close choice.
+  // Late comment data must not override the user's open/close choice.
   useEffect(() => {
     if (!open || commentsInitializedRef.current) return;
     if (commentsQuery.data === undefined) return;
@@ -736,6 +741,11 @@ function FileViewerBody({
       action();
     },
     [showPendingAction],
+  );
+
+  const guardClose = useCallback(
+    (action: () => void) => guardDirty(() => guardRetainedLeave(action)),
+    [guardDirty, guardRetainedLeave],
   );
 
   // A host leaving the file, such as a tab closing, asks the same question first.
@@ -972,11 +982,11 @@ function FileViewerBody({
       e.preventDefault();
       // Leaving full screen keeps the file and its edits, so it needs no confirmation.
       if (onExitFullScreen) onExitFullScreen();
-      else if (onCloseTab) guardDirty(onCloseTab);
+      else if (onCloseTab) guardClose(onCloseTab);
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [syncUrl, open, onCloseTab, onExitFullScreen, searchOpen, guardDirty]);
+  }, [syncUrl, open, onCloseTab, onExitFullScreen, searchOpen, guardClose]);
 
   // View mode toggle — markdown defaults to the rich-text editor, HTML and
   // notebooks to their rendered preview, and everything else to source.
@@ -1632,7 +1642,7 @@ function FileViewerBody({
       label: viewMode === "diff" ? diffLabels.diff : diffLabels.file,
       icon: <FileDiffIcon className="size-4" />,
       active: viewMode === "diff",
-      onSelect: onShowChanges && viewMode !== "diff" ? () => guardDirty(onShowChanges) : toggleDiff,
+      onSelect: onShowChanges && viewMode !== "diff" ? () => guardClose(onShowChanges) : toggleDiff,
     });
   }
   if (viewMode === "diff" && splitToggleAvailable) {
@@ -1974,7 +1984,7 @@ function FileViewerBody({
                   variant="ghost"
                   size="icon-sm"
                   aria-label="Close file viewer"
-                  onClick={() => guardDirty(onClose)}
+                  onClick={() => guardClose(onClose)}
                 >
                   <ArrowLeftIcon className="size-4" />
                 </Button>

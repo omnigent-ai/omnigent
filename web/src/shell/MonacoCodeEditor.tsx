@@ -163,7 +163,7 @@ export function MonacoCodeEditor({
 
   return (
     <MonacoCodeEditorInner
-      key={editorKey}
+      key={`${conversationId}:${editorKey}`}
       position={position}
       content={content}
       conversationId={conversationId}

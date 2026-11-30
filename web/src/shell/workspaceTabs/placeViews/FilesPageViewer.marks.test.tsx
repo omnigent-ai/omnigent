@@ -4,17 +4,13 @@
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { EditorView } from "@codemirror/view";
-import { EditorState } from "@codemirror/state";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { type ReactNode, useState } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Comment } from "@/hooks/useComments";
-import { fetchFileContent, type FileContentResponse, useFileContent } from "@/hooks/useFileContent";
-import { useCanEdit } from "@/hooks/usePermissions";
-import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
-import { useWriteFileContent } from "@/hooks/useWriteFileContent";
+import { type FileContentResponse, useFileContent } from "@/hooks/useFileContent";
 
 import { FilesPageViewer } from "./FilesPageViewer";
 
@@ -33,23 +29,23 @@ vi.mock("@/hooks/useFileContent", () => ({
   })),
 }));
 // The editor's session hooks, as its own tests stub them: editable, its host online.
-vi.mock("@/hooks/usePermissions", () => ({ useCanEdit: vi.fn(() => true) }));
+vi.mock("@/hooks/usePermissions", () => ({ useCanEdit: () => true }));
 // Saving is off unless a case gives it a write.
 const saving = vi.hoisted(() => ({
   write: undefined as ((...args: unknown[]) => unknown) | undefined,
 }));
 vi.mock("@/hooks/useWriteFileContent", () => ({
-  useWriteFileContent: vi.fn(() => ({
+  useWriteFileContent: () => ({
     isPending: false,
     isError: false,
     isSuccess: false,
     reset: vi.fn(),
     mutateAsync: saving.write,
-  })),
+  }),
 }));
 vi.mock("@/hooks/RunnerHealthProvider", () => ({
-  useSessionRunnerOnline: vi.fn(() => true),
-  useSessionHostOnline: () => false,
+  useSessionRunnerOnline: () => true,
+  useSessionHostOnline: () => true,
 }));
 const SOURCE = 'def greet(name):\n    return "hello " + name\n';
 const ANCHOR = '"hello " + name';
@@ -71,8 +67,6 @@ function Providers({ children }: { children: ReactNode }) {
 
 afterEach(() => {
   cleanup();
-  vi.useRealTimers();
-  vi.restoreAllMocks();
   saving.write = undefined;
 });
 
@@ -200,172 +194,4 @@ it("marks the comment again at its new place once the edits are saved", async ()
   expect(view.posAtDOM(mark)).toBe((inserted + SOURCE).indexOf(ANCHOR));
   clickAt(view, mark, view.posAtDOM(mark) + 1);
   expect(onOpenComment).toHaveBeenCalledWith("c1");
-});
-
-describe("FilesPageViewer retained editors", () => {
-  function setup() {
-    vi.useFakeTimers();
-    const saveA = vi.fn().mockResolvedValue(undefined);
-    const saveB = vi.fn().mockResolvedValue(undefined);
-    comments.list = [];
-    host.content = SOURCE;
-    vi.mocked(useFileContent).mockReturnValue(fileResult(SOURCE));
-    vi.mocked(useCanEdit).mockReturnValue(true);
-    vi.mocked(useSessionRunnerOnline).mockReturnValue(true);
-    vi.mocked(fetchFileContent).mockResolvedValue(fileResult(SOURCE).data!);
-    vi.mocked(useWriteFileContent).mockImplementation(
-      (session) =>
-        ({
-          isPending: false,
-          isError: false,
-          reset: vi.fn(),
-          mutateAsync: session === "conv_a" ? saveA : saveB,
-        }) as unknown as ReturnType<typeof useWriteFileContent>,
-    );
-    const registerLeaveGuard = vi.fn((_guard: () => Promise<"leave" | "cancel">) => vi.fn());
-    const page = (session: string, path = "src/greeting.py") => (
-      <FilesPageViewer
-        conversationId={session}
-        path={path}
-        active
-        onClose={() => {}}
-        registerLeaveGuard={registerLeaveGuard}
-      />
-    );
-    const utils = render(page("conv_a"), { wrapper: Providers });
-    const view = EditorView.findFromDOM(utils.container.querySelector<HTMLElement>(".cm-editor")!)!;
-    const edit = () =>
-      act(() =>
-        view.dispatch({ changes: { from: 0, insert: "# edit\n" }, userEvent: "input.type" }),
-      );
-    const show = (session: string, path?: string) => utils.rerender(page(session, path));
-    const tick = async () => act(async () => vi.advanceTimersByTime(1000));
-    return { ...utils, view, edit, show, tick, saveA, saveB, registerLeaveGuard };
-  }
-
-  it("saves A to A after a same-path session switch, without B inheriting the leave guard", async () => {
-    const { edit, show, tick, saveA, saveB, registerLeaveGuard } = setup();
-    edit();
-    expect(registerLeaveGuard).toHaveBeenCalledOnce();
-    const unregister = registerLeaveGuard.mock.results[0]!.value;
-    registerLeaveGuard.mockClear();
-    show("conv_b");
-    expect(unregister).toHaveBeenCalledOnce();
-    expect(registerLeaveGuard).not.toHaveBeenCalled();
-    await tick();
-    expect(saveA).toHaveBeenCalledWith({ path: "src/greeting.py", content: "# edit\n" + SOURCE });
-    expect(saveB).not.toHaveBeenCalled();
-  });
-
-  it("retains the same offline instance and unload warning until it saves", async () => {
-    const { edit, show, tick, saveA, saveB, view, container } = setup();
-    vi.mocked(useSessionRunnerOnline).mockImplementation((session) => session !== "conv_a");
-    show("conv_a");
-    edit();
-    show("conv_b");
-    await tick();
-    expect(view.dom).toBeInTheDocument();
-    expect(view.dom.closest("[hidden]")).toHaveAttribute("inert");
-    const unload = new Event("beforeunload", { cancelable: true });
-    window.dispatchEvent(unload);
-    expect(unload.defaultPrevented).toBe(true);
-    show("conv_a");
-    expect(container.querySelector(".cm-editor")).toBe(view.dom);
-    expect(view.state.doc.toString()).toBe("# edit\n" + SOURCE);
-    expect(saveA).not.toHaveBeenCalled();
-    expect(saveB).not.toHaveBeenCalled();
-    show("conv_b");
-    vi.mocked(useSessionRunnerOnline).mockReturnValue(true);
-    show("conv_b");
-    await act(async () => {});
-    expect(saveA).toHaveBeenCalledOnce();
-    expect(view.dom).not.toBeInTheDocument();
-    expect(container.querySelectorAll(".cm-editor")).toHaveLength(1);
-  });
-
-  it.each([null, "load", "keep"])(
-    "keeps an in-flight check bound to A (conflict choice: %s)",
-    async (choice) => {
-      const external = choice !== null;
-      const { edit, show, tick, saveA, saveB, view } = setup();
-      let finish!: (result: FileContentResponse) => void;
-      vi.mocked(fetchFileContent).mockReturnValueOnce(
-        new Promise((resolve) => {
-          finish = resolve;
-        }),
-      );
-      edit();
-      await tick();
-      show("conv_b");
-      const server = fileResult(external ? "# external\n" : SOURCE).data!;
-      vi.mocked(fetchFileContent).mockResolvedValue(server);
-      await act(async () => finish(server));
-      expect(saveB).not.toHaveBeenCalled();
-      expect(saveA).toHaveBeenCalledTimes(external ? 0 : 1);
-      if (external) {
-        expect(screen.queryByRole("button", { name: "Keep mine" })).not.toBeInTheDocument();
-        show("conv_a");
-        expect(view.state.doc.toString()).toBe("# edit\n" + SOURCE);
-        expect(screen.getByRole("button", { name: "Keep mine" })).toBeInTheDocument();
-        fireEvent.click(
-          screen.getByRole("button", { name: choice === "load" ? "Load latest" : "Keep mine" }),
-        );
-        await act(async () => {});
-        expect(view.state.doc.toString()).toBe(
-          choice === "load" ? "# external\n" : "# edit\n" + SOURCE,
-        );
-        expect(saveA).toHaveBeenCalledTimes(choice === "load" ? 0 : 1);
-        expect(saveB).not.toHaveBeenCalled();
-      }
-    },
-  );
-
-  it("cancels a pending leave confirmation when its owner is hidden", async () => {
-    const { edit, show, registerLeaveGuard, view } = setup();
-    edit();
-    let leave!: Promise<"leave" | "cancel">;
-    act(() => {
-      leave = registerLeaveGuard.mock.calls.at(-1)![0]!();
-    });
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
-    show("conv_b");
-    await expect(leave).resolves.toBe("cancel");
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    show("conv_a");
-    expect(view.state.doc.toString()).toBe("# edit\n" + SOURCE);
-  });
-
-  it("still saves the outgoing file on an online same-session path switch", async () => {
-    const { edit, show, tick, saveA } = setup();
-    edit();
-    show("conv_a", "src/other.py");
-    await tick();
-    expect(saveA).toHaveBeenCalledWith({ path: "src/greeting.py", content: "# edit\n" + SOURCE });
-  });
-
-  it("retains edits read-only after losing access, allows leaving, and saves if access returns", async () => {
-    const { edit, show, tick, saveA, saveB, view, registerLeaveGuard } = setup();
-    edit();
-    show("conv_b");
-    vi.mocked(useCanEdit).mockImplementation((session) => session !== "conv_a");
-    show("conv_b");
-    await tick();
-    expect(saveA).not.toHaveBeenCalled();
-    show("conv_a");
-    expect(view.state.doc.toString()).toBe("# edit\n" + SOURCE);
-    expect(view.state.facet(EditorState.readOnly)).toBe(true);
-    let leave!: Promise<"leave" | "cancel">;
-    act(() => {
-      leave = registerLeaveGuard.mock.calls.at(-1)![0]!();
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
-    await expect(leave).resolves.toBe("cancel");
-    show("conv_b");
-    vi.mocked(useCanEdit).mockReturnValue(true);
-    show("conv_b");
-    await act(async () => {});
-    expect(saveA).toHaveBeenCalledOnce();
-    expect(view.dom).not.toBeInTheDocument();
-    expect(saveB).not.toHaveBeenCalled();
-  });
 });

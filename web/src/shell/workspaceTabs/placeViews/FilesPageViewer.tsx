@@ -8,7 +8,6 @@ import {
   useCallback,
   useEffect,
   useMemo,
-  useLayoutEffect,
   useRef,
   useState,
 } from "react";
@@ -48,7 +47,6 @@ import { FileBreadcrumbs } from "@/shell/FileBreadcrumbs";
 import { FileViewer } from "@/shell/FileViewer";
 import { type FilePosition, useWorkspacePaths } from "@/shell/FileViewerContext";
 import { SaveStatusChip } from "@/shell/SaveStatusChip";
-import { RetainedFileEditors } from "@/shell/RetainedFileEditors";
 import { useMarkdownCommentRemap } from "@/shell/useMarkdownCommentRemap";
 
 import { WORKSPACE_SIDEBAR_LAYOUT, WORKSPACE_TOOLBAR_CLASS } from "../WorkspaceSidebarLayout";
@@ -94,25 +92,7 @@ export function showsInFileViewer(path: string, contentType: string | null | und
   );
 }
 
-export function FilesPageViewer(props: FilesPageViewerProps) {
-  return (
-    <RetainedFileEditors owner={JSON.stringify([props.conversationId, props.path])}>
-      {(onDirtyChange, visible) => (
-        <FilesPageViewerBody
-          {...props}
-          visible={visible}
-          active={visible && props.active}
-          registerLeaveGuard={visible ? props.registerLeaveGuard : undefined}
-          onDirtyChange={onDirtyChange}
-        />
-      )}
-    </RetainedFileEditors>
-  );
-}
-
-function FilesPageViewerBody({
-  visible,
-  onDirtyChange,
+export function FilesPageViewer({
   conversationId,
   path,
   position,
@@ -125,7 +105,7 @@ function FilesPageViewerBody({
   permissionLevel,
   commentId,
   onOpenComment,
-}: FilesPageViewerProps & { visible: boolean; onDirtyChange: (dirty: boolean) => void }) {
+}: FilesPageViewerProps) {
   const { root: workspaceRoot } = useWorkspacePaths();
   // The path as breadcrumbs, each folder listing the files beside it.
   const breadcrumbs = (
@@ -156,7 +136,6 @@ function FilesPageViewerBody({
     onShowChanges,
     onClose,
     registerLeaveGuard,
-    onDirtyChange,
     permissionLevel,
     pathHeader: breadcrumbs,
   };
@@ -204,7 +183,7 @@ function FilesPageViewerBody({
               </Tooltip>
             </TooltipProvider>
           )}
-          {visible && text !== null ? (
+          {text !== null ? (
             <TooltipProvider>
               <FileActionsMenu
                 conversationId={conversationId}
@@ -225,8 +204,6 @@ function FilesPageViewerBody({
         </div>
       ) : (
         <TextFile
-          visible={visible}
-          onDirtyChange={onDirtyChange}
           conversationId={conversationId}
           path={path}
           content={text}
@@ -308,8 +285,6 @@ function UnreadableFile({
 }
 
 function TextFile({
-  visible,
-  onDirtyChange,
   conversationId,
   path,
   content,
@@ -323,8 +298,6 @@ function TextFile({
   onSaveStatusChange,
   onOpenComment,
 }: {
-  visible: boolean;
-  onDirtyChange: (dirty: boolean) => void;
   conversationId: string;
   path: string;
   content: string;
@@ -340,13 +313,6 @@ function TextFile({
   onOpenComment?: (commentId: string) => void;
 }) {
   const [dirty, setDirty] = useState(false);
-  const handleDirtyChange = useCallback(
-    (value: boolean) => {
-      setDirty(value);
-      onDirtyChange(value);
-    },
-    [onDirtyChange],
-  );
   const openComments = useOpenFileComments(conversationId, path, content);
   // Comments anchor to the saved file, and opening one leaves the editor, so unsaved edits
   // show no marks and a click opens nothing.
@@ -372,7 +338,7 @@ function TextFile({
     [comments, onOpenComment],
   );
   const stickyScroll = useStickyScroll();
-  const leave = useUnsavedChangesQuestion(visible);
+  const leave = useUnsavedChangesQuestion();
   useEffect(() => {
     if (!dirty || !registerLeaveGuard) return undefined;
     return registerLeaveGuard(leave.ask);
@@ -392,7 +358,7 @@ function TextFile({
         searchFocusNonce={searchFocusNonce}
         onSearchOpened={() => onSearchOpenChange(true)}
         onSearchHandled={() => onSearchOpenChange(false)}
-        onDirtyChange={handleDirtyChange}
+        onDirtyChange={setDirty}
         onSaveStatusChange={onSaveStatusChange}
         commentOptions={commentOptions}
       />
@@ -418,7 +384,7 @@ function useOpenFileComments(conversationId: string, path: string, content: stri
 }
 
 /** The Unsaved changes question, as a promise the tab's leave guard awaits. */
-function useUnsavedChangesQuestion(visible: boolean) {
+function useUnsavedChangesQuestion() {
   const [open, setOpen] = useState(false);
   const answer = useRef<((choice: "leave" | "cancel") => void) | null>(null);
   const settle = (choice: "leave" | "cancel") => {
@@ -435,16 +401,10 @@ function useUnsavedChangesQuestion(visible: boolean) {
       }),
     [],
   );
-  useLayoutEffect(() => {
-    if (visible) return;
-    answer.current?.("cancel");
-    answer.current = null;
-    setOpen(false);
-  }, [visible]);
   // An unmount mid-question keeps the edits: nothing is left waiting on it.
   useEffect(() => () => answer.current?.("cancel"), []);
   const dialog = (
-    <Dialog open={visible && open} onOpenChange={(isOpen) => !isOpen && settle("cancel")}>
+    <Dialog open={open} onOpenChange={(isOpen) => !isOpen && settle("cancel")}>
       <DialogContent showCloseButton={false}>
         <DialogHeader>
           <DialogTitle>Unsaved changes</DialogTitle>

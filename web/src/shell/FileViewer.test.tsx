@@ -2,8 +2,8 @@
 //
 //   1. Panel stays closed on fresh open regardless of whether the file has comments.
 //   2. Panel stays closed on fresh open when the file has no comments.
-//   3. A clean file switch starts a fresh viewer with its comments panel closed.
-//   4. Arrow navigation preserves panel-closed state (closed → file with comments).
+//   3. Clean file switches preserve the open comments panel.
+//   4. Clean file switches also preserve a closed comments panel.
 //   5. Late query resolution does NOT override a user's manual toggle (race condition).
 //   6. ?diff=1 URL param initializes diff view on open.
 //   7. Toggling diff on writes ?diff=1 to URL.
@@ -705,7 +705,7 @@ describe("FileViewer comments panel open/close semantics", () => {
     expect(screen.queryByTestId("comments-panel")).toBeNull();
   });
 
-  it("starts a clean file's remounted viewer with its comments panel closed", () => {
+  it("preserves panel-open state when navigating to a file with no comments", () => {
     // Open the viewer and manually open the comments panel.
     useCommentsMock.mockReturnValue(makeCommentsQuery([]));
     const { rerender } = renderViewer({ open: true, path: "file1.py" });
@@ -715,7 +715,7 @@ describe("FileViewer comments panel open/close semantics", () => {
 
     rerender(viewerTree({ open: true, path: "file2.py" }));
 
-    expect(screen.queryByTestId("comments-panel")).not.toBeInTheDocument();
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
   });
 
   it("preserves panel-closed state when navigating to a file with comments", () => {
@@ -3848,7 +3848,7 @@ it("keeps grid file viewers independent of shared URL parameters and copies a se
 describe("FileViewer retained owners", () => {
   beforeEach(() => useCommentsMock.mockReturnValue(makeCommentsQuery([])));
 
-  it("retains the dirty instance, isolates B's leave state, and drops A once clean", async () => {
+  it("retains the dirty instance and its named leave guard until A is clean", async () => {
     const registerLeaveGuard = vi.fn(() => vi.fn());
     const props = { open: true, registerLeaveGuard };
     const { rerender } = render(viewerTree(props));
@@ -3863,12 +3863,14 @@ describe("FileViewer retained owners", () => {
     expect(editorA.closest("[hidden]")).toHaveAttribute("inert");
     expect(editorA.closest("[hidden]")).toHaveAttribute("aria-hidden", "true");
     expect(unregisterA).toHaveBeenCalledOnce();
-    expect(registerLeaveGuard).not.toHaveBeenCalled();
+    expect(registerLeaveGuard).toHaveBeenCalledOnce();
     const unload = new Event("beforeunload", { cancelable: true });
     window.dispatchEvent(unload);
     expect(unload.defaultPrevented).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "Close file viewer" }));
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("dialog")).toHaveTextContent("file1.py (session conv_1)");
+    expect(screen.getByRole("dialog")).not.toHaveTextContent("conv_2");
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
 
     rerender(viewerTree(props));
     expect(screen.getByRole("button", { name: "make dirty" }).parentElement).toBe(editorA);
@@ -3895,7 +3897,7 @@ describe("FileViewer retained owners", () => {
     expect(screen.getByRole("dialog")).toBeInTheDocument();
   });
 
-  it("discards only the visible owner while other dirty owners stay mounted", () => {
+  it("asks separately before discarding hidden owners after a visible discard", () => {
     const closeA = vi.fn();
     const closeB = vi.fn();
     const { rerender } = render(viewerTree({ open: true, onClose: closeA }));
@@ -3909,25 +3911,107 @@ describe("FileViewer retained owners", () => {
     rerender(viewerTree({ open: true, conversationId: "conv_2", onClose: closeB }));
     fireEvent.click(screen.getByRole("button", { name: "Close file viewer" }));
     fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
-    expect(closeB).toHaveBeenCalledOnce();
+    expect(closeB).not.toHaveBeenCalled();
     expect(closeA).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog")).toHaveTextContent("file1.py (session conv_1)");
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
     rerender(viewerTree({ open: true, conversationId: "conv_3" }));
-    expect(editorB).not.toBeInTheDocument();
     expect(editorA).toBeInTheDocument();
     rerender(viewerTree({ open: true, onClose: closeA }));
     expect(screen.getByRole("button", { name: "make dirty" }).parentElement).toBe(editorA);
+    expect(editorB).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Close file viewer" }));
     expect(screen.getByRole("dialog")).toBeInTheDocument();
   });
 
-  it("does not retain clean owners on either a session or a path switch", () => {
+  it("does not replay stale comment intent into a newly allocated dirty-switch slot", () => {
+    writeFileViewPreferences({ ...readFileViewPreferences(), previewableViewMode: "preview" });
+    const props = { open: true, path: "notes.md", initialSearch: "comment=unloaded" };
+    const { rerender } = render(viewerTree(props));
+    expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-view-mode", "editor");
+    fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+    rerender(viewerTree({ ...props, conversationId: "conv_2" }));
+    const visibleEditor = screen.getByRole("button", { name: "make dirty" }).parentElement!;
+    expect(visibleEditor).toHaveAttribute("data-view-mode", "preview");
+  });
+
+  it("keeps focus on Next file across a clean path switch", () => {
+    vi.mocked(useWorkspaceChangedFiles).mockReturnValue({
+      data: {
+        available: true,
+        data: ["file1.py", "file2.py", "file3.py"].map((path) => ({
+          path,
+          name: path,
+          bytes: 10,
+          status: "modified",
+          modified_at: null,
+        })),
+      },
+    } as ReturnType<typeof useWorkspaceChangedFiles>);
+    const props = { open: true, onNavigateTo: vi.fn() };
+    const { rerender } = renderViewer(props);
+    const next = screen.getByRole("button", { name: "Next file" });
+    next.focus();
+    fireEvent.click(next);
+    rerender(viewerTree({ ...props, path: "file2.py" }));
+    expect(screen.getByRole("button", { name: "Next file" })).toBe(next);
+    expect(next).toHaveFocus();
+  });
+
+  it("guards the shared close, Changes and terminal boundary while a hidden owner is dirty", () => {
+    const guards = new Set<FileNavigationGuard>();
+    function GuardedViewer({ conversationId }: { conversationId: string }) {
+      const context = useMemo(
+        () => ({
+          ...localDesktopContext(),
+          registerNavigationGuard: (guard: FileNavigationGuard) => {
+            guards.add(guard);
+            return () => {
+              guards.delete(guard);
+            };
+          },
+        }),
+        [],
+      );
+      return (
+        <FileViewerContext.Provider value={context}>
+          {viewerTree({ open: true, conversationId })}
+        </FileViewerContext.Provider>
+      );
+    }
+    const tree = (conversationId: string) => <GuardedViewer conversationId={conversationId} />;
+    const view = render(tree("conv_1"));
+    const editorA = screen.getByTestId("code-viewer");
+    fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+    view.rerender(tree("conv_2"));
+    const commit = vi.fn(() => view.unmount());
+    const leave = () => {
+      const registered = [...guards];
+      const next = (index: number) => {
+        const guard = registered[index];
+        if (guard) guard(null, undefined, () => next(index + 1));
+        else commit();
+      };
+      act(() => next(0));
+    };
+    leave();
+    expect(commit).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog")).toHaveTextContent("file1.py (session conv_1)");
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(editorA).toBeInTheDocument();
+    leave();
+    fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
+    expect(commit).toHaveBeenCalledOnce();
+    expect(editorA).not.toBeInTheDocument();
+  });
+
+  it("reuses the clean viewer slot across session and path switches", () => {
     const { rerender } = render(viewerTree({ open: true }));
-    const first = screen.getByTestId("code-viewer");
+    const editor = screen.getByTestId("code-viewer");
     rerender(viewerTree({ open: true, conversationId: "conv_2" }));
-    expect(first).not.toBeInTheDocument();
-    const second = screen.getByTestId("code-viewer");
+    expect(screen.getByTestId("code-viewer")).toBe(editor);
     rerender(viewerTree({ open: true, conversationId: "conv_2", path: "file2.py" }));
-    expect(second).not.toBeInTheDocument();
+    expect(screen.getByTestId("code-viewer")).toBe(editor);
     expect(screen.getAllByTestId("code-viewer")).toHaveLength(1);
     expect(document.querySelector("[hidden][inert]")).toBeNull();
   });

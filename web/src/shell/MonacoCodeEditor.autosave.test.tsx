@@ -9,9 +9,12 @@
 // mocked out (irrelevant to save wiring); only the write endpoint is mocked, to
 // assert the PUT fires with the edited content.
 
-import { act, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as FileContentModule from "@/hooks/useFileContent";
+import type * as WorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
 
 // Captured callbacks the component registers on the editor, so tests can drive
 // edits / blur / ⌘S. Hoisted because the @monaco-editor/react mock factory
@@ -126,6 +129,18 @@ vi.mock("@/hooks/useWriteFileContent", () => ({ useWriteFileContent: vi.fn() }))
 vi.mock("@/hooks/useFileContent", async (importOriginal) => ({
   ...(await importOriginal<typeof FileContentModule>()),
   fetchFileContent: vi.fn(),
+  useFileContent: vi.fn(),
+}));
+vi.mock("@/hooks/useComments", () => ({
+  useComments: () => ({ data: [] }),
+  useAddComment: () => ({ mutate: vi.fn() }),
+  useUpdateComment: () => ({ mutate: vi.fn() }),
+  useDeleteComment: () => ({ mutate: vi.fn() }),
+}));
+vi.mock("@/hooks/useFileDiff", () => ({ useFileDiff: () => ({ data: undefined }) }));
+vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => ({
+  ...(await importOriginal<typeof WorkspaceChangedFilesModule>()),
+  useWorkspaceChangedFiles: () => ({ data: { available: true, data: [] } }),
 }));
 vi.mock("@/hooks/RunnerHealthProvider", () => ({
   useSessionRunnerOnline: vi.fn(),
@@ -134,12 +149,13 @@ vi.mock("@/hooks/RunnerHealthProvider", () => ({
 
 import { MonacoCodeEditor } from "./MonacoCodeEditor";
 import { CodeViewer } from "./CodeViewer";
+import { FileViewer } from "./FileViewer";
 import { RetainedFileEditors } from "./RetainedFileEditors";
 import { CONFLICT_CHECK_TIMEOUT_MS } from "./useEditorAutoSave";
 import { getSavedScrollTop, saveScrollTop } from "./useScrollRestore";
 import * as writeHook from "@/hooks/useWriteFileContent";
 import * as runnerHook from "@/hooks/RunnerHealthProvider";
-import { fetchFileContent, type FileContentResponse } from "@/hooks/useFileContent";
+import { fetchFileContent, useFileContent, type FileContentResponse } from "@/hooks/useFileContent";
 
 const PATH = "src/a.ts";
 const INITIAL = "const x = 1;\n";
@@ -500,6 +516,83 @@ describe("MonacoCodeEditor scroll position persistence", () => {
     h.domNode.dispatchEvent(new Event("wheel"));
     h.scroll?.({ scrollTop: 10 });
     expect(getSavedScrollTop(KEY)).toBe(10);
+  });
+});
+
+describe("FileViewer through CodeViewer and Monaco", () => {
+  async function setup() {
+    localStorage.clear();
+    const saveA = vi.fn().mockResolvedValue(undefined);
+    const saveB = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(writeHook.useWriteFileContent).mockImplementation(
+      (session) =>
+        ({
+          isPending: false,
+          isError: false,
+          reset: vi.fn(),
+          mutateAsync: session === "conv_a" ? saveA : saveB,
+        }) as unknown as ReturnType<typeof writeHook.useWriteFileContent>,
+    );
+    vi.mocked(useFileContent).mockReturnValue({
+      data: serverFile(INITIAL),
+      isFetching: false,
+    } as ReturnType<typeof useFileContent>);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const viewer = (conversationId: string) => (
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <FileViewer
+            conversationId={conversationId}
+            path={PATH}
+            open
+            frameless
+            onClose={() => {}}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+    const editorA = fakeEditor!;
+    const view = await renderMounted(viewer("conv_a"));
+    const showB = async () => {
+      fakeEditor = makeFakeEditor(INITIAL);
+      await act(async () => view.rerender(viewer("conv_b")));
+    };
+    return { ...view, showB, viewer, editorA, saveA, saveB };
+  }
+
+  it("saves a dirty outgoing conversation through the real host without writing B", async () => {
+    const { showB, saveA, saveB } = await setup();
+    await fireEdit(EDITED);
+    await showB();
+    await act(async () => vi.advanceTimersByTime(1000));
+    expect(saveA).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: EDITED });
+    expect(saveB).not.toHaveBeenCalled();
+    expect(fakeEditor!.getValue()).toBe(INITIAL);
+    expect(document.querySelector("[hidden][inert]")).toBeNull();
+  });
+
+  it("keeps a deferred external-conflict check in the retained real host", async () => {
+    const { showB, rerender, viewer, editorA, saveA, saveB } = await setup();
+    let finish!: (content: FileContentResponse) => void;
+    vi.mocked(fetchFileContent).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    await fireEdit(EDITED);
+    await act(async () => vi.advanceTimersByTime(1000));
+    await showB();
+    await act(async () => finish(serverFile("const external = 1;\n")));
+    expect(saveA).not.toHaveBeenCalled();
+    expect(saveB).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Keep mine" })).not.toBeInTheDocument();
+    await act(async () => rerender(viewer("conv_a")));
+    expect(editorA.getValue()).toBe(EDITED);
+    expect(screen.getByRole("button", { name: "Keep mine" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Load latest" }));
+    expect(editorA.getValue()).toBe("const external = 1;\n");
+    expect(saveA).not.toHaveBeenCalled();
+    expect(saveB).not.toHaveBeenCalled();
   });
 });
 

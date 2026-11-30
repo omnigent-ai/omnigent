@@ -146,10 +146,7 @@ export function MarkdownRichTextViewer({
 
   return (
     <MarkdownRichTextViewerInner
-      // conversationId is part of the key: FileViewer is not keyed by session
-      // at its mount sites, so a session switch with the same file open must
-      // remount the editor — extensions close over conversationId/path and a
-      // stale closure would fetch workspace images from the previous session.
+      // Clean session switches reuse the host; extensions must bind to the new workspace.
       key={`${conversationId}:${editorKey}`}
       content={content}
       conversationId={conversationId}
