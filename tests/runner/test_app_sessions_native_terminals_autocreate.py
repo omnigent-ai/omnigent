@@ -3372,6 +3372,7 @@ async def _run_auto_create_cursor_terminal(
     monkeypatch: pytest.MonkeyPatch,
     agent_spec: AgentSpec | None,
     terminal_launch_args: list[str] | None,
+    cursor_config_source: Path | None = None,
 ) -> dict[str, Any]:
     """Drive ``_auto_create_cursor_terminal`` and return what it wired up.
 
@@ -3382,6 +3383,7 @@ async def _run_auto_create_cursor_terminal(
     ``httpx.MockTransport``, and a fake registry records the ``spec`` passed to
     ``launch_required_terminal`` so the test can assert on ``spec.args``.
 
+    :param cursor_config_source: Explicit config root for the custom-source scenario.
     :returns: ``{"spec": <launch spec>, "elicitation_kwargs": <kwargs>}``, the
         latter captured from the elicitation supervisor the forwarder task
         gathers (empty if that task never got to start it).
@@ -3393,6 +3395,10 @@ async def _run_auto_create_cursor_terminal(
     monkeypatch.setattr(cursor_native_bridge, "_BRIDGE_ROOT", tmp_path / "cursor-bridge")
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("CURSOR_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    if cursor_config_source is not None:
+        monkeypatch.setenv("CURSOR_CONFIG_DIR", str(cursor_config_source))
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
     monkeypatch.setattr(
         "omnigent.harnesses.cursor_native.main.resolve_cursor_executable",
@@ -3509,6 +3515,8 @@ async def test_auto_create_cursor_terminal_inherits_agent_os_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Cursor launches with the sandbox and environment declared by its agent."""
+    monkeypatch.setenv("CURSOR_CONFIG_DIR", str(tmp_path / "ambient-cursor"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "ambient-xdg"))
     agent_os_env = OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none"))
     captured = await _run_auto_create_cursor_terminal(
         tmp_path=tmp_path,
@@ -3556,9 +3564,12 @@ async def test_auto_create_cursor_terminal_uses_explicit_config_source(
     source.mkdir()
     original = '{"selectedModel": "custom-model", "permissions": {"allow": []}}'
     (source / "cli-config.json").write_text(original)
-    monkeypatch.setenv("CURSOR_CONFIG_DIR", str(source))
     captured = await _run_auto_create_cursor_terminal(
-        tmp_path=tmp_path, monkeypatch=monkeypatch, agent_spec=None, terminal_launch_args=None
+        tmp_path=tmp_path,
+        monkeypatch=monkeypatch,
+        agent_spec=None,
+        terminal_launch_args=None,
+        cursor_config_source=source,
     )
     config_dir = Path(captured["spec"].env["CURSOR_CONFIG_DIR"])
     assert config_dir != source
