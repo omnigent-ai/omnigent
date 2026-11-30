@@ -10502,6 +10502,7 @@ async def _auto_create_claude_terminal(
         {
             **build_native_claude_terminal_env(
                 claude_config,
+                unattended=True,
                 client_surface=resource_registry.client_surface(session_id),
             ),
             **claude_terminal_relay_env(bridge_dir),
