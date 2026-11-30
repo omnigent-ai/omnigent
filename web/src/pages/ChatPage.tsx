@@ -2983,9 +2983,14 @@ function ComposerImpl(
 
   // Filled in once useMentionBrowser is set up below.
   const attachPastedFilesRef = useRef<
-    (files: File[], target: ComposerTextTarget, trayFiles: File[]) => File[]
-  >(() => []);
+    (
+      files: File[],
+      target: ComposerTextTarget,
+      trayFiles: File[],
+    ) => { placed: File[]; refused: File[] }
+  >(() => ({ placed: [], refused: [] }));
   const chipTokensRef = useRef<() => readonly string[]>(() => []);
+  const dechipFileRef = useRef<(file: File) => void>(() => {});
   // Attachments — same hook as the landing composer; the live composer's
   // own side effects (dirty tracking, desktop refocus) stay in the
   // callbacks so the hook never learns about sessions or focus.
@@ -2996,7 +3001,6 @@ function ComposerImpl(
     removeFile,
     replaceFiles,
     restoreFiles,
-    appendFiles,
     onPaste,
     clearError,
     clear: clearAttachments,
@@ -3008,8 +3012,10 @@ function ComposerImpl(
       // after attaching (the file picker / paperclip button steals it).
       if (!isMobileRef.current) textareaRef.current?.focus();
     },
-    onRemoved: () => {
+    onRemoved: (removed) => {
       dirtyRef.current = true;
+      // A file leaving the tray turns its chips back into plain text.
+      for (const file of removed) dechipFileRef.current(file);
     },
     onPasteChips:
       composerEngine === "codemirror"
@@ -3019,8 +3025,6 @@ function ComposerImpl(
   });
   const filesRef = useRef(files);
   filesRef.current = files;
-  // What a saved draft carries: the tray plus the live chips, which leave the composer as tray files.
-  const draftFilesRef = useRef<File[]>([]);
   // The restore effects below key off conversation state and reach the
   // attachment actions through a ref rather than widening their dependency
   // lists.
@@ -3055,7 +3059,7 @@ function ComposerImpl(
       if (!conversationId || !dirtyRef.current) return;
       setSessionDraft(conversationId, {
         text: valueRef.current,
-        files: draftFilesRef.current,
+        files: filesRef.current,
         replyDraft: replyDraftRef.current,
         mentions: taggedMentionsRef.current,
       });
@@ -3098,7 +3102,7 @@ function ComposerImpl(
     if (!conversationId || settledConversationId !== conversationId || !dirtyRef.current) return;
     setSessionDraft(conversationId, {
       text: fullText,
-      files: draftFilesRef.current,
+      files,
       replyDraft: storedReplyDraft,
       // Tagging always edits the text too, so fullText re-runs this effect.
       mentions: taggedMentionsRef.current,
@@ -3337,6 +3341,7 @@ function ComposerImpl(
     attachSession,
     attachPastedFiles,
     mentionedAttachments,
+    dechipFile,
     mentionTokens,
     tagFiles,
     ownedMentionTokens,
@@ -3358,7 +3363,6 @@ function ComposerImpl(
     },
     textareaRef,
     isMobile,
-    onDemoteChips: appendFiles,
     segments: [draft.text, ...draft.quotes.map((quote) => quote.before)],
   });
 
@@ -3378,16 +3382,7 @@ function ComposerImpl(
   const hasMentions = liveMentions.length > 0;
   attachPastedFilesRef.current = attachPastedFiles;
   chipTokensRef.current = ownedChipTokens;
-  // Pasted chips send their files with the tray's; a chip's file goes only while its token is in the draft.
-  // Chips are read from the same live scan as liveMentions, so an overlapping longer token counts once.
-  const liveTokens = new Set(liveMentions.map((liveMention) => liveMention.token));
-  const attachedFiles = [
-    ...files,
-    ...mentionedAttachments
-      .filter((attachment) => liveTokens.has(attachment.token))
-      .map((attachment) => attachment.file),
-  ];
-  draftFilesRef.current = attachedFiles;
+  dechipFileRef.current = dechipFile;
   const sendContext = { mentions: liveMentions, reviewComments: localReviewComments };
   // Review comments are appended at send, which can make a bare `!` a command.
   const outgoingClassifyText = useMemo(
@@ -3402,12 +3397,12 @@ function ComposerImpl(
     value,
     commandNames: slashCommandNames,
     // With context the text goes out as typed, so only exact-case commands run.
-    anyCaseCommandNames: carriesMessageContext(draft, attachedFiles, sendContext)
+    anyCaseCommandNames: carriesMessageContext(draft, files, sendContext)
       ? []
       : anyCaseBuiltinNames,
-    enabled: draft.quotes.length === 0 && attachedFiles.length === 0,
+    enabled: draft.quotes.length === 0 && files.length === 0,
     // Files go out as separate blocks, so the message is no longer a lone `!` text.
-    shellEnabled: attachedFiles.length === 0,
+    shellEnabled: files.length === 0,
     nativeShell,
     refusedNativeShell: permissionPending
       ? null
@@ -3419,10 +3414,7 @@ function ComposerImpl(
     sendContext: { ...sendContext, quotes: draft.quotes },
   });
   const hasDraft =
-    fullText.trim().length > 0 ||
-    attachedFiles.length > 0 ||
-    hasMentions ||
-    localReviewComments.length > 0;
+    fullText.trim().length > 0 || files.length > 0 || hasMentions || localReviewComments.length > 0;
   const showInterruptButton =
     isWorking &&
     (!hasDraft ||
@@ -3949,7 +3941,7 @@ function ComposerImpl(
     mobile: isMobile,
     mobileEnterCompletes: false,
     escapeClearsOnlyWithContent: true,
-    allowOpen: inputFocused && draft.quotes.length === 0 && attachedFiles.length === 0,
+    allowOpen: inputFocused && draft.quotes.length === 0 && files.length === 0,
     onSelect: applyMenuSelection,
     onTabComplete: completeMenuSelection,
     clearText: () => setValue(""),
@@ -4154,10 +4146,7 @@ function ComposerImpl(
     const trimmed = fullText.trim();
     // Allow send if there's text, attached files, OR "@"-tagged paths.
     if (
-      (!trimmed &&
-        attachedFiles.length === 0 &&
-        !hasMentions &&
-        localReviewComments.length === 0) ||
+      (!trimmed && files.length === 0 && !hasMentions && localReviewComments.length === 0) ||
       disabled ||
       sendDisabledReason !== null ||
       hasPendingElicitation
@@ -4176,7 +4165,7 @@ function ComposerImpl(
     const opensGenericSideChat =
       cmd === "/side" &&
       !usesNativeSideChatFork(sessionHarness) &&
-      !carriesMessageContext(draft, attachedFiles, sendContext) &&
+      !carriesMessageContext(draft, files, sendContext) &&
       (skill === null || skill.command === parts[0]);
     if (
       opensGenericSideChat &&
@@ -4223,7 +4212,7 @@ function ComposerImpl(
     let goalMessage: string | null = null;
     if (
       (skill !== null || isSlashCommandText(trimmed)) &&
-      !carriesMessageContext(draft, attachedFiles, sendContext)
+      !carriesMessageContext(draft, files, sendContext)
     ) {
       const arg = parts[1] ?? "";
       const sendSkill = (match: { command: string; args: string }) => {
@@ -4318,7 +4307,7 @@ function ComposerImpl(
     // (or starts a fresh one once the current drains). Escape still
     // interrupts.
     if (trimmed) appendEntry(fullText, storedReplyDraft);
-    const sendFiles = attachedFiles.length > 0 ? attachedFiles : undefined;
+    const sendFiles = files.length > 0 ? files : undefined;
     if (queue) {
       onSend(outgoing.text, sendFiles, outgoing.replyDraft, { queue });
     } else if (draft.quotes.length > 0) {
@@ -4329,7 +4318,6 @@ function ComposerImpl(
     if (draft.quotes.length === 0 && goalMessage) refreshGoalAfterActivity();
     dirtyRef.current = true;
     clearComposerAfterSend(resetNativeInputSession);
-    // Reset first: a chip the reset drops goes to the tray, which the clear then empties.
     resetMentions();
     clearAttachments();
     if (conversationId) clearLocalReviewContexts(conversationId);
@@ -4435,10 +4423,7 @@ function ComposerImpl(
 
   // An empty composer with no attachments or @-mentions; ↑ recalls from the queue here.
   const composerEmptyForRecall =
-    fullText === "" &&
-    attachedFiles.length === 0 &&
-    !hasMentions &&
-    localReviewComments.length === 0;
+    fullText === "" && files.length === 0 && !hasMentions && localReviewComments.length === 0;
   // The queued row ↑ recalls: the queue tail, only while the composer takes input and
   // is empty and quote-free.
   const arrowUpRecallQueueId =
@@ -4694,7 +4679,7 @@ function ComposerImpl(
       <ChatComposer
         appearance={isMobile ? "glass" : "default"}
         hasContent={
-          attachedFiles.length > 0 ||
+          files.length > 0 ||
           hasMentions ||
           attachmentError !== null ||
           commandError !== null ||

@@ -5,7 +5,8 @@
 
 import { act, renderHook } from "@testing-library/react";
 import type { ReactNode } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { createFakeComposerSurface } from "@/components/composer/engine/testing/fakeComposerSurface";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import {
   FALLBACK_SERVER_INFO,
@@ -112,7 +113,8 @@ describe("useComposerAttachments", () => {
 
     expect(result.current.files).toEqual([notes]);
     expect(result.current.attachmentError).toContain("bundle.zip");
-    expect(onRemoved).toHaveBeenCalledOnce();
+    // The removed files are reported, so a composer can drop their chips.
+    expect(onRemoved).toHaveBeenCalledExactlyOnceWith([zip]);
   });
 
   it("starts empty by default and seeds from initialFiles", () => {
@@ -187,15 +189,16 @@ describe("useComposerAttachments", () => {
     expect(onAccepted).toHaveBeenCalledTimes(1);
   });
 
-  it("fires onRemoved after a removal", () => {
+  it("fires onRemoved with the removed file after a removal", () => {
     const onRemoved = vi.fn();
+    const notes = textFile();
     const { result } = renderHook(() =>
-      useComposerAttachments({ initialFiles: [textFile()], onRemoved }),
+      useComposerAttachments({ initialFiles: [notes], onRemoved }),
     );
 
     act(() => result.current.removeFile(0));
 
-    expect(onRemoved).toHaveBeenCalledTimes(1);
+    expect(onRemoved).toHaveBeenCalledExactlyOnceWith([notes]);
     expect(result.current.files).toEqual([]);
   });
 
@@ -384,9 +387,34 @@ describe("useComposerAttachments", () => {
   });
 });
 
+describe("pasting files as chips into an editor", () => {
+  it("adds placed files as they are, runs refused ones through the tray, and keeps rejections", () => {
+    const editor = createFakeComposerSurface("");
+    onTestFinished(() => {
+      editor.unregister();
+      editor.element.remove();
+    });
+    const shot = pngFile();
+    const plan = pngFile("plan.png");
+    const placed = pngFile("shot (2).png");
+    const onAccepted = vi.fn();
+    const onPasteChips = vi.fn(() => ({ placed: [placed], refused: [plan] }));
+    const { result } = renderHook(() => useComposerAttachments({ onPasteChips, onAccepted }));
+    const exe = new File(["x"], "setup.exe", { type: "application/x-msdownload" });
+    const { event } = pasteEvent({ files: [shot, plan, exe] });
+    act(() => result.current.onPaste({ ...event, currentTarget: editor } as never));
+
+    expect(onPasteChips).toHaveBeenCalledExactlyOnceWith([shot, plan], editor, []);
+    expect(result.current.files).toEqual([placed, plan]);
+    expect(result.current.files[0]).toBe(placed);
+    expect(onAccepted.mock.calls).toEqual([[[placed]], [[plan]]]);
+    expect(result.current.attachmentError).toMatch(/setup\.exe/);
+  });
+});
+
 describe("pasting into a textarea that is still mounted during an engine handoff", () => {
   it("attaches the file to the tray even when chips are requested", () => {
-    const onPasteChips = vi.fn(() => []);
+    const onPasteChips = vi.fn(() => ({ placed: [], refused: [] }));
     const { result } = renderHook(() => useComposerAttachments({ onPasteChips }));
     const shot = pngFile();
     act(() => result.current.onPaste(pasteEvent({ files: [shot] }).event));
