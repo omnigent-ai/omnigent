@@ -9,7 +9,7 @@ import {
   useState,
 } from "react";
 import { flushSync } from "react-dom";
-import { measureElement, useVirtualizer } from "@tanstack/react-virtual";
+import { elementScroll, measureElement, useVirtualizer } from "@tanstack/react-virtual";
 import { useStickToBottomContext } from "use-stick-to-bottom";
 import {
   Conversation,
@@ -578,6 +578,7 @@ function TranscriptImpl({
               conversationId={display.conversationId}
               blockCount={display.blockCount}
               committedUserIds={display.committedUserIds}
+              anchorBubbles={display.streamBubbles}
               hasCommittedAnchor={display.hasCommittedAnchor}
               topGapPx={display.hasTasks ? 16 : undefined}
               measureRef={spacerMeasureRef}
@@ -837,10 +838,14 @@ const BOTTOM_EPSILON_PX = 8;
 /** Space between virtualized rows, shared by the virtualizer's offsets and the list's layout. */
 const ROW_GAP_PX = 16;
 const RESTORE_CANCEL_EVENTS = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
-function isElAtBottom(el: HTMLElement): boolean {
-  return el.scrollHeight - el.clientHeight - el.scrollTop <= BOTTOM_EPSILON_PX;
+function bubbleIndexForItem(bubbles: readonly Bubble[], itemId: string): number {
+  const index = bubbles.findIndex(
+    (bubble) =>
+      (bubble.kind === "user" && bubble.itemId === itemId) ||
+      (bubble.kind === "assistant" && bubble.responseId === itemId),
+  );
+  return index < 0 ? bubbles.findLastIndex((bubble) => bubbleHasMarker(bubble, itemId)) : index;
 }
-
 /**
  * Re-apply `pin` every frame while row heights settle, for the restore budget or until
  * the reader scrolls, taps, or types. Returns a function that stops it early.
@@ -941,6 +946,11 @@ export function VirtualBubbleList({
     conversationId: string;
     snapshot: TranscriptViewSnapshot;
   } | null>(null);
+  const lastBottomPositionRef = useRef<{
+    conversationId: string;
+    top: number;
+    bottom: number;
+  } | null>(null);
   const lastMessageIndex = useMemo(
     () =>
       bubbles.findLastIndex(
@@ -951,6 +961,37 @@ export function VirtualBubbleList({
   );
 
   const wrapperRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const wrapper = wrapperRef.current;
+    if (!wrapper || !scrollEl || disableVirtualization) return;
+    const observer = new MutationObserver((mutations) => {
+      if (
+        !mutations.some(
+          (mutation) =>
+            mutation.target instanceof HTMLElement &&
+            mutation.target.dataset.streamdown === "code-block" &&
+            mutation.removedNodes.length > 0,
+        )
+      )
+        return;
+      const previous = lastBottomPositionRef.current;
+      const state = ctxRef.current.state;
+      if (
+        !previous ||
+        previous.conversationId !== conversationId ||
+        !state.isAtBottom ||
+        state.escapedFromLock
+      )
+        return;
+      const bottom = scrollEl.scrollHeight - scrollEl.clientHeight;
+      // Code-block replacement can clamp scrollTop even when the final height is unchanged.
+      if (bottom === previous.bottom && scrollEl.scrollTop < previous.top) {
+        state.scrollTop = bottom - 1;
+      }
+    });
+    observer.observe(wrapper, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [conversationId, disableVirtualization, scrollEl]);
   // The list isn't the scroll container's first child — indicators, padding,
   // and the task tracker sit above it — so its top offset feeds the virtualizer
   // as scrollMargin. Without it every row's computed `start` is shifted and the
@@ -1070,8 +1111,10 @@ export function VirtualBubbleList({
   // The list is reused across conversation switches; every baseline here
   // (row keys, offsets, the list's own offset) describes one conversation.
   const baselineConversationRef = useRef(conversationId);
+  const needsViewportHandoffRef = useRef(true);
   if (baselineConversationRef.current !== conversationId) {
     baselineConversationRef.current = conversationId;
+    needsViewportHandoffRef.current = true;
     listOffsetRef.current = null;
     rowKeyAliasRef.current.clear();
     renamedRowKeysRef.current.clear();
@@ -1189,6 +1232,14 @@ export function VirtualBubbleList({
     gap: ROW_GAP_PX,
     overscan: 6,
     scrollMargin,
+    scrollToFn: (offset, options, instance) => {
+      if (scrollEl && options.adjustments !== undefined && instance.scrollElement === scrollEl) {
+        // Measurement corrections are programmatic, not a reader escaping the lock.
+        ctxRef.current.state.scrollTop = offset + options.adjustments;
+      } else {
+        elementScroll(offset, options, instance);
+      }
+    },
     // Unrounded, unlike the library default: in-flow rows sit at their exact
     // heights, so rounded sizes would drift each row off its virtual offset.
     measureElement: (element, entry, instance) => {
@@ -1202,9 +1253,67 @@ export function VirtualBubbleList({
     },
   });
 
-  if (prependCommitRef.current) {
+  let handoffOffset: number | null = null;
+  let handoffHasTarget = false;
+  if (
+    needsViewportHandoffRef.current &&
+    scrollEl &&
+    conversationId &&
+    storeConvId === conversationId &&
+    bubbles.length > 0 &&
+    !disableVirtualization
+  ) {
+    // A newly attached scroller can follow an earlier zero-sized render.
+    if (virtualizer.scrollElement !== scrollEl && scrollEl.clientHeight > 0) {
+      virtualizer.scrollRect = { width: scrollEl.clientWidth, height: scrollEl.clientHeight };
+    }
+    // Rebuild the new conversation's measurements before reading the first range.
+    const total = virtualizer.getTotalSize();
+    const saved = transcriptViewCache.get(conversationId);
+    const targetIndex = messageId ? bubbleIndexForItem(bubbles, messageId) : -1;
+    const target = targetIndex < 0 ? undefined : virtualizer.measurementsCache[targetIndex];
+    const maxOffset = Math.max(0, scrollMargin + total - scrollEl.clientHeight);
+    if (target) {
+      handoffHasTarget = true;
+      handoffOffset = Math.max(
+        0,
+        Math.min(maxOffset, target.start + (target.size - scrollEl.clientHeight) / 2),
+      );
+    } else if (!messageId && saved && !saved.atBottom) {
+      handoffOffset = resolveTranscriptViewOffset(saved, (key) => {
+        const index = bubbles.findIndex((bubble) => bubbleKey(bubble) === key);
+        return virtualizer.measurementsCache[index]?.start;
+      });
+    } else {
+      handoffOffset = maxOffset;
+    }
+    virtualizer.scrollOffset = handoffOffset;
+  }
+
+  if (prependCommitRef.current || handoffOffset !== null) {
     virtualizer.shouldAdjustScrollPositionOnItemSizeChange = () => false;
   }
+  useLayoutEffect(() => {
+    if (handoffOffset === null || !scrollEl) return;
+    needsViewportHandoffRef.current = false;
+    // A pending index scroll belongs to the outgoing conversation.
+    virtualizer.cancelScroll?.();
+    if (!prependCommitRef.current)
+      virtualizer.shouldAdjustScrollPositionOnItemSizeChange = undefined;
+    if (handoffHasTarget) {
+      const c = ctxRef.current;
+      c.stopScroll();
+      c.state.isAtBottom = false;
+      c.state.escapedFromLock = true;
+      scrollEl.scrollTop = handoffOffset;
+    } else if (messageId) {
+      const c = ctxRef.current;
+      c.state.isAtBottom = true;
+      c.state.escapedFromLock = false;
+      scrollEl.scrollTop = handoffOffset;
+      void c.scrollToBottom("instant");
+    }
+  }, [conversationId, handoffOffset, handoffHasTarget, messageId, scrollEl, virtualizer]);
 
   // A row mounted mid-scroll is only measured by its ResizeObserver, after the layout
   // has recorded its shift. Measuring it right after the commit corrects the scroll first.
@@ -1240,17 +1349,21 @@ export function VirtualBubbleList({
   // Persist the item crossing the viewport top, not only a raw scrollTop.
   // Virtual row estimates can change while a conversation is hidden; the key
   // lets restoration follow the same bubble as those estimates settle.
+  const hasBubbles = bubbles.length > 0;
   useEffect(() => {
-    if (!scrollEl || !conversationId) return;
+    if (!scrollEl || !conversationId || !hasBubbles) return;
     const save = () => {
-      if (storeConvId !== conversationId || restoringRef.current === conversationId) return;
-      if (isElAtBottom(scrollEl)) {
+      if (storeConvId !== conversationId) return;
+      const top = scrollEl.scrollTop;
+      const bottom = scrollEl.scrollHeight - scrollEl.clientHeight;
+      lastBottomPositionRef.current = bottom - top <= 2 ? { conversationId, top, bottom } : null;
+      if (restoringRef.current === conversationId) return;
+      if (bottom - top <= BOTTOM_EPSILON_PX) {
         const snapshot = { atBottom: true } as const;
         latestSnapshotRef.current = { conversationId, snapshot };
         rememberTranscriptView(conversationId, snapshot);
         return;
       }
-      const top = scrollEl.scrollTop;
       const anchor = virtualizerRef.current.getVirtualItemForOffset(top);
       const bubble = anchor ? bubblesRef.current[anchor.index] : undefined;
       const snapshot = captureTranscriptViewSnapshot({
@@ -1270,14 +1383,15 @@ export function VirtualBubbleList({
       }
       scrollEl.removeEventListener("scroll", save);
     };
-  }, [conversationId, scrollEl, storeConvId]);
+  }, [conversationId, scrollEl, storeConvId, hasBubbles]);
 
   // Restore only when the coherent deferred snapshot changes conversation.
   // Bottom mode is written synchronously before StickToBottom takes over.
   // Mid-scroll mode resolves the saved bubble through the virtualizer on every
   // frame, so estimate-to-measure corrections preserve its viewport position.
   useLayoutEffect(() => {
-    if (!scrollEl || !conversationId || messageId) return;
+    if (!scrollEl || !conversationId || storeConvId !== conversationId || !hasBubbles || messageId)
+      return;
     const c = ctxRef.current;
     const saved = transcriptViewCache.get(conversationId);
     restoringRef.current = conversationId;
@@ -1319,17 +1433,11 @@ export function VirtualBubbleList({
       () => restoringRef.current === conversationId,
       finish,
     );
-  }, [conversationId, scrollEl, messageId, anchorStart]);
+  }, [conversationId, scrollEl, storeConvId, hasBubbles, messageId, anchorStart]);
 
   const scrollToItem = useCallback((itemId: string): boolean => {
-    let index = bubblesRef.current.findIndex(
-      (b) =>
-        (b.kind === "user" && b.itemId === itemId) ||
-        (b.kind === "assistant" && b.responseId === itemId),
-    );
-    // A task marker, alone or in the work beside it. One of the agent's own
-    // tasks can mark the same start twice, so the newest wins.
-    if (index < 0) index = bubblesRef.current.findLastIndex((b) => bubbleHasMarker(b, itemId));
+    // A task marker can appear twice, so its newest occurrence wins.
+    const index = bubbleIndexForItem(bubblesRef.current, itemId);
     if (index < 0) return false;
     const c = ctxRef.current;
     c.stopScroll();
@@ -1340,6 +1448,7 @@ export function VirtualBubbleList({
   }, []);
 
   const totalSize = virtualizer.getTotalSize();
+  const virtualItems = virtualizer.getVirtualItems();
   const range = virtualizer.range;
 
   // The user turn owning the viewport midpoint, from the virtualizer's model —
@@ -1475,7 +1584,6 @@ export function VirtualBubbleList({
 
   // Rows stay in flow, padded to their virtual offsets: the browser resolves a
   // drag ending beside or between out-of-flow rows to the start of the list.
-  const virtualItems = virtualizer.getVirtualItems();
   const firstItem = virtualItems[0];
   const lastItem = virtualItems.at(-1);
   return (
