@@ -404,6 +404,12 @@ between a mode change's check and its save, so the change checks again once save
 (`GadgetAccess.has_grants_outside_mode`) and is undone, answering a retryable conflict, if
 one landed.
 
+Under the `read_only` and `restricted_read_only` sharing modes a gadget takes Can view and
+"Can use as template" grants, since template use gives less than Can view, so both share modes
+stay available there; Can edit and Can manage are refused. Only gadget grants get level `0`
+this way (`GADGET_EXTRA_READ_ONLY_LEVELS`); session, automation and workflow grants stay at
+read.
+
 ### What a template grant reaches
 
 A gadget's files are split so a template grant maps to one place:

@@ -165,19 +165,11 @@ export function PermissionsModal(props: PermissionsModalProps) {
   // server as "on" (fail open) so the modal renders its full controls; the
   // server-side gate is the real enforcement point regardless.
   const info = useServerInfo();
-  // Can use as template only where the server says it supports it; an older server refuses 0.
   // A gadget is shared as a gadget (view, edit, manage) or as a template (template use only),
-  // where the server supports templates; an older server refuses level 0.
-  // Share modes are the new template protocol; an older server offers neither.
-  // Read-only sharing takes only Can view grants, so a template (every grant template use)
-  // couldn't be shared there.
-  const readOnlySharingPolicy =
-    info !== "loading" &&
-    (info.sharing_mode === "read_only" || info.sharing_mode === "restricted_read_only");
+  // where the server supports template links. Read-only sharing allows template use too: it
+  // gives less than Can view.
   const templateLinks = info !== "loading" && info.gadget_template_links === true;
-  // Choosing Template needs a policy that takes template grants; a gadget already shared as a
-  // template keeps its mode and link whatever the policy says now.
-  const templatesSupported = templateLinks && !readOnlySharingPolicy;
+  const templatesSupported = templateLinks;
   const [shareMode, setShareMode] = useState(gadget?.share_mode ?? "gadget");
   useEffect(() => setShareMode(gadget?.share_mode ?? "gadget"), [gadget?.share_mode]);
   const templateMode = templateLinks && shareMode === "template";
@@ -698,9 +690,10 @@ export function PermissionsModal(props: PermissionsModalProps) {
                     levels={
                       gadget
                         ? sharingReadOnly
-                          ? // Read-only sharing still lets a grant go down to Can view.
+                          ? // Read-only sharing still lets a grant go down to Can view, or
+                            // to template use.
                             gadgetLevels.filter(
-                              (level) => level.value === 1 || level.value === p.level,
+                              (level) => level.value <= 1 || level.value === p.level,
                             )
                           : gadgetLevels
                         : undefined
@@ -757,8 +750,7 @@ export function PermissionsModal(props: PermissionsModalProps) {
         )}
 
         {/* Add grant form */}
-        {/* A template under read-only sharing keeps its grants but takes no new ones. */}
-        {!revokeOnly && grantsManaged && !(templateMode && sharingReadOnly) && (
+        {!revokeOnly && grantsManaged && (
           <form onSubmit={handleGrant} className="flex items-end gap-2">
             <div className="flex-1">
               <label htmlFor="perm-user" className="text-sm font-medium text-muted-foreground">
@@ -793,9 +785,9 @@ export function PermissionsModal(props: PermissionsModalProps) {
                   </SelectTrigger>
                   <SelectContent position="popper" align="start">
                     {gadget ? (
-                      // Read-only sharing caps new grants at view.
+                      // Read-only sharing caps new grants at view (or template use).
                       gadgetLevels
-                        .filter((level) => !sharingReadOnly || level.value === 1)
+                        .filter((level) => !sharingReadOnly || level.value <= 1)
                         .map((level) => (
                           <SelectItem key={level.value} value={String(level.value)}>
                             {level.label}
