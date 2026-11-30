@@ -1748,7 +1748,7 @@ describe("Composer slash-command menu", () => {
     const sendPrompt = vi.spyOn(sessionTimersApi, "sendLoopPrompt").mockResolvedValue(undefined);
     return { stopLoop, cancelTimer, setTimer, sendPrompt, onSend: props.onSend };
   }
-  const savesTimers = { session_timers: true, session_loops: true };
+  const savesTimers = { session_timers: true, session_loops: true, session_loop_creation: true };
   const armed = { seconds: 300, repeat: true, note: "check CI", origin: "loop" };
   function submitLoop(text: string) {
     fireEvent.change(textarea(), { target: { value: text } });
@@ -1903,6 +1903,20 @@ describe("Composer slash-command menu", () => {
     expect(await screen.findByText(/Saving timers is off on this server/)).toBeVisible();
     expect(setTimer).not.toHaveBeenCalled();
     expect(textarea()).toHaveValue("/loop 5m check CI");
+    submitLoop("/loop stop");
+    expect(await screen.findByText("Loop stopped.")).toBeVisible();
+    expect(stopLoop).toHaveBeenCalledExactlyOnceWith("conv_test");
+  });
+
+  it("/loop stop remains available when only new loop creation is disabled", async () => {
+    const { stopLoop, setTimer } = renderLoopComposer(
+      "claude-sdk",
+      { ...savesTimers, session_loop_creation: false },
+      "st_old",
+    );
+    submitLoop("/loop 5m check CI");
+    expect(await screen.findByText(/Creating loops is off/)).toBeVisible();
+    expect(setTimer).not.toHaveBeenCalled();
     submitLoop("/loop stop");
     expect(await screen.findByText("Loop stopped.")).toBeVisible();
     expect(stopLoop).toHaveBeenCalledExactlyOnceWith("conv_test");

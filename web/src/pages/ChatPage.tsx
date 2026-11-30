@@ -3674,6 +3674,15 @@ function ComposerImpl(
           );
           return true;
         }
+        if (
+          command.kind === "start" &&
+          (composerServerInfo === "loading" || composerServerInfo.session_loop_creation !== true)
+        ) {
+          setCommandError(
+            "Creating loops is off on this server. /loop stop still stops a running one.",
+          );
+          return true;
+        }
         dirtyRef.current = true;
         setValue("");
         setCommandError(null);
@@ -3691,6 +3700,7 @@ function ComposerImpl(
           }
           // The server replaces the caller's running loop in this session, so one
           // runs per user per session however many tabs arm one.
+          report("Saving loop; waiting for the server to confirm…");
           const timer = await setSessionTimer(loopSessionId, {
             seconds: command.seconds,
             repeat: true,

@@ -4,6 +4,7 @@ import {
   cancelSessionTimer,
   INPUT_DENIED_CODE,
   INPUT_REJECTED_CODE,
+  LOOP_OUTCOME_UNKNOWN_CODE,
   runSessionTimerMutation,
   sendLoopPrompt,
   setSessionTimer,
@@ -20,6 +21,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -105,7 +107,7 @@ describe("setSessionTimer", () => {
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe("/v1/sessions/conv_a/timers");
     expect(init.method).toBe("POST");
-    expect(JSON.parse(String(init.body))).toEqual(loopInput);
+    expect(JSON.parse(String(init.body))).toEqual({ ...loopInput, request_id: expect.any(String) });
     expect(timer).toEqual({
       timerId: "st_timer",
       fireAt: "2026-11-25T10:05:00+00:00",
@@ -134,6 +136,61 @@ describe("setSessionTimer", () => {
       status: 400,
     });
   });
+
+  it.each(["pending", "lost response", "lost body", "server error"])(
+    "checks the operation after %s before reporting the loop saved",
+    async (failure) => {
+      vi.useFakeTimers();
+      if (failure === "lost response") fetchMock.mockRejectedValueOnce(new TypeError("offline"));
+      else if (failure === "lost body")
+        fetchMock.mockResolvedValueOnce(new Response('{"durable":', { status: 201 }));
+      else
+        fetchMock.mockResolvedValueOnce(
+          jsonResponse({ status: "pending" }, failure === "pending" ? 202 : 503),
+        );
+      fetchMock.mockResolvedValueOnce(jsonResponse({ status: "pending" }, 202));
+      fetchMock.mockResolvedValueOnce(jsonResponse(SAVED));
+      const result = setSessionTimer("recover", loopInput);
+      let settled = false;
+      void result.then(() => {
+        settled = true;
+      });
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(5000);
+      await expect(result).resolves.toMatchObject({ timerId: "st_timer" });
+      const requestId = JSON.parse(fetchMock.mock.calls[0][1].body).request_id;
+      expect(fetchMock.mock.calls[1][0]).toBe(
+        `/v1/sessions/recover/timers/operations/${requestId}`,
+      );
+      expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+    },
+  );
+
+  it("reuses the request ID when the first POST did not reach the server", async () => {
+    vi.useFakeTimers();
+    fetchMock.mockRejectedValueOnce(new TypeError("offline"));
+    fetchMock.mockResolvedValueOnce(jsonResponse({}, 404));
+    fetchMock.mockResolvedValueOnce(jsonResponse(SAVED));
+    const result = setSessionTimer("missing", loopInput);
+    await vi.advanceTimersByTimeAsync(5000);
+    await expect(result).resolves.toMatchObject({ timerId: "st_timer" });
+    expect(fetchMock.mock.calls[2][1].body).toBe(fetchMock.mock.calls[0][1].body);
+  });
+
+  it("retains an unresolved request ID for a later retry of the command", async () => {
+    vi.useFakeTimers();
+    fetchMock.mockImplementation(() => Promise.resolve(jsonResponse({ status: "pending" }, 202)));
+    const result = setSessionTimer("unresolved", loopInput).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(await result).toMatchObject({ code: LOOP_OUTCOME_UNKNOWN_CODE });
+    const body = fetchMock.mock.calls[0][1].body;
+    fetchMock.mockResolvedValueOnce(jsonResponse(SAVED));
+    await expect(setSessionTimer("unresolved", loopInput)).resolves.toMatchObject({
+      timerId: "st_timer",
+    });
+    expect(fetchMock.mock.lastCall?.[1].body).toBe(body);
+  });
 });
 
 describe("cancelSessionTimer", () => {
@@ -150,17 +207,6 @@ describe("cancelSessionTimer", () => {
 });
 
 describe("stopSessionLoop", () => {
-  it("asks the server to stop the caller's loop and names the cancelled timer", async () => {
-    fetchMock.mockResolvedValueOnce(jsonResponse({ timer_id: "st_loop", status: "cancelled" }));
-    await expect(stopSessionLoop("conv_a")).resolves.toBe("st_loop");
-    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe("/v1/sessions/conv_a/timers?origin=loop");
-    expect(init.method).toBe("DELETE");
-
-    fetchMock.mockResolvedValueOnce(jsonResponse({ timer_id: null, status: "none" }));
-    await expect(stopSessionLoop("conv_a")).resolves.toBeNull();
-  });
-
   it("throws the server's error when the stop is refused", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse({ error: "Session not found" }, 404));
     await expect(stopSessionLoop("conv_a")).rejects.toMatchObject({ status: 404 });
@@ -176,6 +222,10 @@ describe("stopSessionLoop", () => {
     // A retired loop is not one `/loop stop` stopped.
     fetchMock.mockResolvedValueOnce(jsonResponse(reply));
     await expect(stopSessionLoop("conv_a")).resolves.toBe(reply.timer_id);
+    for (const [url, init] of fetchMock.mock.calls) {
+      expect(url).toBe("/v1/sessions/conv_a/timers?origin=loop");
+      expect(init.method).toBe("DELETE");
+    }
   });
 });
 

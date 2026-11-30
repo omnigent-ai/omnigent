@@ -418,6 +418,7 @@ describe.each([
   "session_rewind",
   "session_timers",
   "session_loops",
+  "session_loop_creation",
 ] as const)("resolveServerInfo %s", (capability) => {
   it.each([
     [true, true],

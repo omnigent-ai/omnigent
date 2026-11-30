@@ -1,6 +1,7 @@
 /** The composer's `/loop` over the server's saved session timers: arm, stop, and send its runs. */
 
 import { authenticatedFetch } from "./identity";
+import { randomUUID } from "./randomUUID";
 import { SIDE_CHAT_LABEL_KEY } from "./sessionListCache";
 import { ApiError, apiErrorFromResponse, postEvent } from "./sessionsApi";
 
@@ -25,6 +26,63 @@ export interface SetSessionTimerInput {
 }
 
 export const TIMER_NOT_SAVED_CODE = "timer_not_saved";
+export const LOOP_OUTCOME_UNKNOWN_CODE = "loop_outcome_unknown";
+
+// Keep an unresolved request's identity when the user retries the same command.
+const unresolvedLoopRequests = new Map<string, { body: string; requestId: string }>();
+
+async function saveTimer(sessionId: string, input: SetSessionTimerInput): Promise<Response> {
+  const url = `/v1/sessions/${encodeURIComponent(sessionId)}/timers`;
+  const body = JSON.stringify(input);
+  const previous = unresolvedLoopRequests.get(sessionId);
+  const requestId = previous?.body === body ? previous.requestId : randomUUID();
+  const isLoop = input.origin === LOOP_TIMER_ORIGIN;
+  if (isLoop) unresolvedLoopRequests.set(sessionId, { body, requestId });
+  const post = () =>
+    authenticatedFetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: isLoop ? JSON.stringify({ ...input, request_id: requestId }) : body,
+    });
+  let res: Response | undefined;
+  try {
+    res = await post();
+    if (res.ok) await res.clone().json();
+  } catch (error) {
+    if (!isLoop) throw error;
+    res = undefined;
+  }
+  // Each status read determines whether the next retry is needed.
+  /* oxlint-disable no-await-in-loop */
+  if (isLoop) {
+    for (let attempt = 0; !res || res.status === 202 || res.status >= 500; attempt++) {
+      if (attempt === 18) {
+        throw new ApiError(
+          "The loop's status is still unknown. It may be running. Retry this command to check it, or use /loop stop.",
+          202,
+          LOOP_OUTCOME_UNKNOWN_CODE,
+        );
+      }
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 5000);
+      });
+      try {
+        res = await authenticatedFetch(`${url}/operations/${requestId}`);
+        // The POST may not have reached the server; repeat it with the same identity.
+        if (res.status === 404) res = await post();
+        if (res.ok) await res.clone().json();
+      } catch {
+        res = undefined;
+      }
+    }
+  }
+  /* oxlint-enable no-await-in-loop */
+  if (!res) throw new Error("The timer request failed");
+  if (isLoop && unresolvedLoopRequests.get(sessionId)?.requestId === requestId) {
+    unresolvedLoopRequests.delete(sessionId);
+  }
+  return res;
+}
 /** A session policy refused the message, so no turn ran. */
 export const INPUT_DENIED_CODE = "input_denied";
 /** The session's harness cannot start, so the message became a failed turn. */
@@ -53,16 +111,7 @@ export async function setSessionTimer(
   sessionId: string,
   input: SetSessionTimerInput,
 ): Promise<SessionTimer> {
-  const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(sessionId)}/timers`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      seconds: input.seconds,
-      repeat: input.repeat,
-      note: input.note,
-      origin: input.origin,
-    }),
-  });
+  const res = await saveTimer(sessionId, input);
   if (!res.ok) throw await apiErrorFromResponse(res);
   const body = (await res.json()) as {
     durable?: boolean;
