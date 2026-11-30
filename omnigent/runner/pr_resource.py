@@ -919,10 +919,11 @@ def set_pr_preference(
     :param remote: Base remote to set, or ``None`` to leave the base unchanged.
     :param account_rights: Whether to include what the host's account may do with each comment.
     :returns: The refreshed :func:`pr_info` payload.
-    :raises SandboxAccountError: For an account choice on a sandbox host, before anything is read
-        or saved: its writes run as its own identity, whatever login is saved.
+    :raises SandboxAccountError: For a login chosen on a sandbox host, before anything is read or
+        saved: its writes run as its own identity, whatever login is saved. Clearing the saved
+        login (an empty ``account``) still goes, as it changes no write.
     """
-    if account is not None and in_managed_sandbox():
+    if account and in_managed_sandbox():
         raise SandboxAccountError()
     reference = _selected_pr(session_id, pr_url) if pr_url and session_id else None
     resolution = _resolve(root, reference)

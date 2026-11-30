@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import socket
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -1521,14 +1522,47 @@ async def test_a_sandbox_refuses_an_account_switch_before_anything_is_saved(
     assert selected == []
 
 
+@pytest.mark.parametrize("sandbox", [False, True], ids=["host", "sandbox"])
 async def test_an_empty_account_keeps_the_saved_one(
-    tmp_path: Path, account_store: list[list[str]]
+    tmp_path: Path, account_store: list[list[str]], monkeypatch: pytest.MonkeyPatch, sandbox: bool
 ) -> None:
+    """An empty choice changes nothing, so a sandbox answers it as any host does."""
     await _set_account(tmp_path, pr_url=_PR, account="octocat")
+    monkeypatch.setattr(pr_resource, "in_managed_sandbox", lambda: sandbox)
     code, _ = await _set_account(tmp_path, pr_url=_PR, account="")
 
     assert code is None
     assert _saved_accounts() == {"github.com/example/app": "octocat"}
+
+
+def test_a_sandbox_still_clears_a_saved_account_on_the_direct_route(
+    tmp_path: Path, account_store: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REST and the host's direct op send an empty account to clear the saved login."""
+    cleared: list[str | None] = []
+    monkeypatch.setattr(pr_resource, "in_managed_sandbox", lambda: True)
+    monkeypatch.setattr(
+        pr_resource,
+        "_selected_pr",
+        lambda *_args: pytest.fail("a clear reads nothing it doesn't need"),
+    )
+
+    class _Facet:
+        def set_preference(
+            self, _root: str, _reference: object, *, account: str | None, remote: str | None
+        ) -> None:
+            cleared.append(account)
+
+    monkeypatch.setattr(pr_resource, "_facet", lambda _provider: _Facet())
+    monkeypatch.setattr(
+        pr_resource,
+        "offered_capabilities",
+        lambda _facet, _host: SimpleNamespace(account_switching=True, base_remote_selection=False),
+    )
+
+    pr_resource.set_pr_preference(str(tmp_path), account="")
+
+    assert cleared == [""]
 
 
 @pytest.mark.parametrize(
