@@ -1,5 +1,9 @@
 import { useWarmSwitchConversationId } from "@/lib/warmSessionSwitch";
-import { useLoadedConversations } from "@/hooks/useSidebarData";
+import {
+  useLoadedConversation,
+  useLoadedConversations,
+  useLoadedConversationsSelector,
+} from "@/hooks/useSidebarData";
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import { PaneLoading } from "@/components/PageLoading";
 import { GridSessionsProvider, useGridSessions } from "@/grid/GridSessionsContext";
@@ -399,16 +403,11 @@ function sessionActionGates({
   };
 }
 
-function useHeaderConversation(
-  conversationId: string | undefined,
-  allConversations: Conversation[] | undefined,
-  conversationsLoading: boolean,
-) {
+function useHeaderConversation(conversationId: string | undefined, conversationsLoading: boolean) {
   const serverConversationId = isTempConvId(conversationId) ? undefined : conversationId;
-  const activeConv = useMemo(
-    () => allConversations?.find((row) => row.id === serverConversationId) ?? null,
-    [allConversations, serverConversationId],
-  );
+  // By-id reads, so other sessions' row updates skip the shell.
+  const activeConv = useLoadedConversation(serverConversationId) ?? null;
+  const conversationsLoaded = useLoadedConversationsSelector((loaded) => loaded.rows !== undefined);
   const { session: activeSession, isLoading: sessionLoading } = useSession(serverConversationId);
   const { data: boundAgent } = useSessionAgent(serverConversationId ?? null);
   const permissionLevel = derivePermissionLevel(
@@ -416,18 +415,14 @@ function useHeaderConversation(
     sessionLoading,
     activeConv,
     conversationId,
-    allConversations !== undefined,
+    conversationsLoaded,
   );
   const optimisticConversationTitle = useOptimisticTitle(conversationId ?? "");
   // Temporary rows supply display text, not server-side actions.
-  const provisionalConv = useMemo(() => {
-    if (!conversationId || !isTempConvId(conversationId)) return null;
-    const row = allConversations?.find((c) => c.id === conversationId);
-    return row?.provisional === true ? row : null;
-  }, [conversationId, allConversations]);
+  const temporaryRow = useLoadedConversation(isTempConvId(conversationId) ? conversationId : null);
+  const provisionalConv = temporaryRow?.provisional === true ? temporaryRow : null;
   const isChildSession = activeSession?.parentSessionId != null;
-  const parentConv =
-    allConversations?.find((row) => row.id === activeSession?.parentSessionId) ?? null;
+  const parentConv = useLoadedConversation(activeSession?.parentSessionId) ?? null;
   const { session: parentSession } = useSession(activeSession?.parentSessionId);
   const { data: projectSummaries } = useProjects();
   const breadcrumbConv = isChildSession ? parentConv : (activeConv ?? provisionalConv);
@@ -1024,33 +1019,12 @@ function AppShellImpl() {
 
   const debugMode = useDebugMode();
   // Reuse sidebar rows; the active-session snapshot covers sessions outside its cache.
-  const { data: conversationsData, isLoading: conversationsLoading } = useLoadedConversations();
-  // Mirror muted projects into the store that notifications and rows read.
-  useSyncMutedProjects();
-  // Surface sessions needing attention as OS notifications + a dock badge.
-  // Mounted here (inside the Router) so it can navigate on click and knows
-  // the active conversation id, which suppresses the notification/badge for
-  // the session the user is actively viewing.
-  useIdleNotifications(conversationId);
-  // Seed the per-user read-state (unread/seen) mirror from the conversation
-  // list, so the sidebar dots reflect what the user did on any device.
-  // `undefined` while the query is still loading (vs `[]` for a loaded-but-
-  // empty list) so the seed — and the `hydrated` gate it flips — waits for
-  // the real read-state, not the transient empty list on a deep-link/reload.
-  const allConversations = useMemo(
-    () => conversationsData?.pages.flatMap((p) => p.data),
-    [conversationsData],
-  );
-  useSeedReadState(allConversations);
-  const header = useHeaderConversation(
-    headerConversationId,
-    allConversations,
-    conversationsLoading,
-  );
-  const activeConv = useMemo(() => {
-    if (!serverConversationId) return null;
-    return allConversations?.find((c) => c.id === serverConversationId) ?? null;
-  }, [serverConversationId, allConversations]);
+  // Only the rows the shell shows: reading the whole list re-rendered the shell on
+  // every row update, e.g. each background session's turn start and end.
+  const conversationsLoaded = useLoadedConversationsSelector((loaded) => loaded.rows !== undefined);
+  const conversationsLoading = useLoadedConversationsSelector((loaded) => loaded.isLoading);
+  const header = useHeaderConversation(headerConversationId, conversationsLoading);
+  const activeConv = useLoadedConversation(serverConversationId) ?? null;
   // What ⌘K commands act on. The level is only authoritative once this route's snapshot loads.
   const commandSession = useCommandSession(serverConversationId, activeConv);
   const commandView = commandViewForPath(location.pathname, rebasePath);
@@ -1060,6 +1034,7 @@ function AppShellImpl() {
   // level. ``derivePermissionLevel`` prefers this over ``activeConv``.
   const { session: activeSession, isLoading: sessionLoading } = useSession(serverConversationId);
   const { session: sharedSession } = useSession(sharedConversationId);
+  const sharedConv = useLoadedConversation(sharedConversationId);
   const { session: scopedForkSourceSession, error: scopedForkSourceError } =
     useSession(forkSourceSessionId);
   const { session: forkHostSession } = useSession(forkHostSessionId);
@@ -1106,7 +1081,7 @@ function AppShellImpl() {
     sessionLoading,
     activeConv,
     conversationId,
-    conversationsData !== undefined,
+    conversationsLoaded,
   );
   // Labels can come from the sidebar row (``activeConv``) for top-level
   // sessions OR the per-session snapshot (``activeSession``) for ALL
@@ -1148,14 +1123,8 @@ function AppShellImpl() {
   // the fork dialog into its no-directory mode. The parent's sidebar row backs
   // the child's missing values so promoting a child offers the same host +
   // directory choices as forking any other session.
-  const parentConv = useMemo(
-    () => allConversations?.find((c) => c.id === activeSession?.parentSessionId) ?? null,
-    [allConversations, activeSession?.parentSessionId],
-  );
-  const forkHostConv = useMemo(
-    () => allConversations?.find((c) => c.id === forkHostSessionId) ?? null,
-    [allConversations, forkHostSessionId],
-  );
+  const parentConv = useLoadedConversation(activeSession?.parentSessionId) ?? null;
+  const forkHostConv = useLoadedConversation(forkHostSessionId) ?? null;
   const projectKanban = useProjectKanbanEnabled();
   const projectHomeName =
     extensionId === undefined && projectKanban ? projectNameFromHomePath(location.pathname) : null;
@@ -3556,6 +3525,7 @@ function AppShellImpl() {
       }}
       fileViewer={fileViewerContextValue}
     >
+      <AppShellListObservers conversationId={conversationId} />
       {/* Covers the page until the user chooses to stay in the browser. */}
       {handedOverConversation && <DesktopAppHandoffPage conversationId={handedOverConversation} />}
       {/* One for the whole window, so a grid of sidebars runs each request once. */}
@@ -4105,10 +4075,7 @@ function AppShellImpl() {
               key={`${sharedConversationId}:${sharedFilePath ?? ""}`}
               sessionId={sharedConversationId}
               filePath={sharedFilePath}
-              workspace={
-                sharedSession?.workspace ??
-                allConversations?.find((row) => row.id === sharedConversationId)?.workspace
-              }
+              workspace={sharedSession?.workspace ?? sharedConv?.workspace}
               open={shareOpen}
               onOpenChange={setShareOpen}
             />
@@ -4207,7 +4174,6 @@ function AppShellImpl() {
             toggleRightPanel={toggleRightPanel}
             goToSession={handleGoToSession}
             gridRoute={gridRoute}
-            allConversations={allConversations}
             serverConversationId={serverConversationId}
             updateOverlayHeight={updateOverlayHeight}
           />
@@ -4223,6 +4189,32 @@ function AppShellImpl() {
       </TerminalFirstContextProvider>
     </AppShellRootProviders>
   );
+}
+
+/**
+ * The shell's effects that need every loaded row. A child, so a row update
+ * re-renders it instead of the whole shell.
+ */
+function AppShellListObservers({ conversationId }: { conversationId: string | undefined }) {
+  const { data: conversationsData } = useLoadedConversations();
+  // Mirror muted projects into the store that notifications and rows read.
+  useSyncMutedProjects();
+  // Surface sessions needing attention as OS notifications + a dock badge.
+  // Mounted here (inside the Router) so it can navigate on click and knows
+  // the active conversation id, which suppresses the notification/badge for
+  // the session the user is actively viewing.
+  useIdleNotifications(conversationId);
+  // Seed the per-user read-state (unread/seen) mirror from the conversation
+  // list, so the sidebar dots reflect what the user did on any device.
+  // `undefined` while the query is still loading (vs `[]` for a loaded-but-
+  // empty list) so the seed — and the `hydrated` gate it flips — waits for
+  // the real read-state, not the transient empty list on a deep-link/reload.
+  const allConversations = useMemo(
+    () => conversationsData?.pages.flatMap((p) => p.data),
+    [conversationsData],
+  );
+  useSeedReadState(allConversations);
+  return null;
 }
 
 /**
