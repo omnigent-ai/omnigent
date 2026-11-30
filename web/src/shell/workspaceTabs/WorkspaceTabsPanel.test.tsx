@@ -1550,6 +1550,27 @@ describe("a shell's tab", () => {
     expect(stubOf("term_b")).toBeNull();
   });
 
+  it("keeps a split shell's tab, saying where it is, where tabs can't show as panes", async () => {
+    // The panes view split this shell beside the agent; this sidebar has no agent pane key.
+    panesGate.shown = true;
+    const conversationId = "s-split-no-pane-key";
+    updatePaneSplit(conversationId, () => ({
+      layout: { axis: "columns", ratio: 0.5, children: ["terminal:agent", "terminal:term_b"] },
+      focusedKey: "terminal:term_b",
+    }));
+    renderHook(() => usePublishMainTerminalKeys(conversationId, ["terminal:term_b"]));
+    const { store, select } = await openShells(conversationId, ["term_a", "term_b"], {
+      permissionLevel: LEVEL_OWNER,
+    });
+    select("term_b");
+    expect(await screen.findByText("This shell is open in the Terminal view.")).toBeVisible();
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+      expect.stringMatching(/term_a/),
+      expect.stringMatching(/term_b/),
+    ]);
+    expect(store.selectedTab()?.place).toEqual({ kind: "terminal", key: "terminal:term_b" });
+  });
+
   it("mounts a saved split's shell while no view shows that split", async () => {
     // The panes view is on, but the main view fell back and shows no split.
     panesGate.shown = true;
@@ -2282,6 +2303,52 @@ describe("a tab shown as a pane", () => {
     act(() => setAppPaneHost(conversationId, tabId, host));
     expect(screen.queryByRole("tab", { name: /^Diffs/ })).toBeNull();
     expect(host.querySelector(`[data-workspace-tab-panel="${tabId}"]`)).toBeTruthy();
+  });
+
+  it("keeps a tab shown as a pane through Close Others, and moves and pins step over it", async () => {
+    const conversationId = "s-pane-close-others";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY, permissionLevel: LEVEL_OWNER }]);
+    const { store } = workspaceTabsSession(conversationId);
+    const ids: Record<string, string> = {};
+    await act(async () => {
+      for (const kind of ["changes", "pulls", "files"] as const) {
+        // oxlint-disable-next-line no-await-in-loop -- each tab opens after the one before
+        const opened = await store.open(
+          { place: { kind } },
+          { opener: "user", disposition: "new" },
+        );
+        if (opened.ok) ids[kind] = opened.tabId;
+      }
+    });
+    act(() => {
+      openTabAsPane(conversationId, ids.pulls, { agentKey: AGENT_KEY });
+      setAppPaneHost(conversationId, ids.pulls, newHost());
+    });
+    const order = () => store.tabs().map((tab) => tab.id);
+    expect(order()).toEqual([ids.changes, ids.pulls, ids.files]);
+
+    // Move left from Files' menu passes the pane's tab: Files lands before Diffs.
+    openMenuOf(/^Files/);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Move left" }));
+    expect(order()).toEqual([ids.files, ids.changes, ids.pulls]);
+    // Pin acts on the strip's selected tab, never on the pane's.
+    act(() => void store.select(ids.files));
+    const pin = registeredPaletteCommands().find(
+      (command) => command.id === `workspace:${conversationId}:tab-action:toggle-pin`,
+    );
+    act(() => pin?.run());
+    expect(isPinnedTab(store.findTab(ids.files)!)).toBe(true);
+    expect(isPinnedTab(store.findTab(ids.pulls)!)).toBe(false);
+
+    // Close Others from Files' menu closes Diffs and keeps the pane's tab and its pane.
+    openMenuOf(/^Files/);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Close other tabs" }));
+    await waitFor(() => expect(order()).toEqual([ids.files, ids.pulls]));
+    expect(readPaneSplit(conversationId)?.layout).toEqual({
+      axis: "columns",
+      ratio: 0.5,
+      children: [AGENT_KEY, `app:${ids.pulls}`],
+    });
   });
 
   it("opens the selected tab as a pane from ⌘K, through the same command", async () => {

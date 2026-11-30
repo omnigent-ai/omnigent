@@ -406,14 +406,18 @@ function WorkspaceTabsPanelImpl({
     const binding = knownTabs.find((tab) => tab.id === tabId)?.binding;
     return binding?.kind === "terminal" ? binding.key : null;
   };
+  // The agent's pane a tab opens beside, while this viewer may split the session's panes.
+  const paneAgentKey = shellSplitsAllowed ? appPaneAgentKey : null;
   // Tabs shown as panes beside the chat: they leave the strip, and render in their panes.
   const appPaneHosts = useAppPaneHosts(conversationId);
   // The session's main split, whose panes may be shells and tabs moved out of the sidebar.
   const mainSplit = usePaneSplit(conversationId);
   const splitKeys = mainSplit ? terminalLayoutKeys(mainSplit.layout) : [];
-  // A shell shown as a pane of the session's split keeps its tab, out of the strip, as an app
-  // pane's does. A saved split no view shows leaves its shells in the strip.
+  // Where tabs can show as panes, a shell shown as a pane of the session's split keeps its tab,
+  // out of the strip, as an app pane's does. Elsewhere its tab stays, pointing at the split.
+  // A saved split no view shows leaves its shells in the strip.
   const isShellInMainSplit = (tabId: TabId): boolean => {
+    if (paneAgentKey === null) return false;
     const shellKey = shellKeyOfTab(tabId);
     return shellKey !== null && splitKeys.includes(shellKey) && shellMainKeys.includes(shellKey);
   };
@@ -499,8 +503,6 @@ function WorkspaceTabsPanelImpl({
     ),
   });
   const retryTerminals = tabConnections.tryAgain;
-  // The agent's pane a tab opens beside, while this viewer may split the session's panes.
-  const paneAgentKey = shellSplitsAllowed ? appPaneAgentKey : null;
   // A shell tab opens as a pane as the same running shell; read as each asks.
   const terminalMoveScope = useRef<TerminalMoveScope>({
     agentKey: null,
