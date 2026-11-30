@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -20,7 +21,13 @@ from omnigent.runner.identity import (
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
+from omnigent.server.auth import (
+    LEVEL_EDIT,
+    LEVEL_OWNER,
+    LEVEL_READ,
+    SharingMode,
+    UnifiedAuthProvider,
+)
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -57,7 +64,12 @@ def stores(db_uri: str, tmp_path: Path) -> SimpleNamespace:
 
 
 def _app(
-    stores: SimpleNamespace, tmp_path: Path, *, features: str = "gadgets", with_store: bool = True
+    stores: SimpleNamespace,
+    tmp_path: Path,
+    *,
+    features: str = "gadgets",
+    with_store: bool = True,
+    gadget_access: object | None = None,
 ) -> FastAPI:
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
@@ -70,6 +82,7 @@ def _app(
         auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
         feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
         gadget_store=stores.gadgets if with_store else None,
+        **({"gadget_access": gadget_access} if gadget_access is not None else {}),
     )
 
 
@@ -201,6 +214,7 @@ async def test_requests_need_an_identity_and_a_json_body(
     assert info["gadget_copy"] is True
     assert info["gadget_templates"] is True
     assert info["gadget_shared_listing"] is True
+    assert info["gadget_template_links"] is True
     assert info["gadget_shared_list"] is True
 
 
@@ -1000,22 +1014,39 @@ async def test_a_template_grantee_creates_their_own_gadget_without_opening_it(
 ) -> None:
     gadget = await _published(client)
     base = f"/v1/gadgets/{gadget['id']}"
+    # A gadget-mode gadget takes no template grants, and a template-mode one only those.
+    wrong = await client.put(
+        f"{base}/permissions", json={"user_id": BOB, "level": 0}, headers=_as(ALICE)
+    )
+    assert wrong.status_code == 400, wrong.text
+    switched = await client.put(
+        f"{base}/share-mode", json={"mode": "template"}, headers=_as(ALICE)
+    )
+    assert switched.status_code == 200 and switched.json()["share_mode"] == "template"
+    viewer = await client.put(
+        f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
+    )
+    assert viewer.status_code == 400, viewer.text
     granted = await client.put(
         f"{base}/permissions", json={"user_id": BOB, "level": 0}, headers=_as(ALICE)
     )
-    assert granted.status_code == 200, granted.text and granted.json()["level"] == 0
+    assert granted.status_code == 200, granted.text
+    back = await client.put(f"{base}/share-mode", json={"mode": "gadget"}, headers=_as(ALICE))
+    assert back.status_code == 409, back.text
 
+    template_id = switched.json()["template_id"]
     assert (await client.get(base, headers=_as(BOB))).status_code == 404
     assert (await client.get("/v1/gadgets/shared", headers=_as(BOB))).json()["items"] == []
+    summary = await client.get(f"/v1/gadgets/templates/{template_id}", headers=_as(BOB))
+    assert summary.status_code == 200 and summary.json()["owner_email"] == ALICE
     templates = (await client.get("/v1/gadgets/templates", headers=_as(BOB))).json()["items"]
-    assert [(item["id"], item["owner_email"]) for item in templates] == [(gadget["id"], ALICE)]
+    assert [item["template_id"] for item in templates] == [template_id]
 
-    made = await client.post(f"{base}/from-template", json={}, headers=_as(BOB))
+    use = f"/v1/gadgets/templates/{template_id}/use"
+    made = await client.post(use, json={}, headers=_as(BOB))
     assert made.status_code == 201, made.text
     assert made.json()["owner_id"] == BOB and made.json()["published_revision"]
-    assert (
-        await client.post(f"{base}/from-template", json={}, headers=_as("carol@example.com"))
-    ).status_code == 404
+    assert (await client.post(use, json={}, headers=_as("carol@example.com"))).status_code == 404
 
 
 async def test_template_routes_are_off_where_gadgets_cant_be_shared(
@@ -1035,6 +1066,136 @@ async def test_template_routes_are_off_where_gadgets_cant_be_shared(
         gadget = await _published(client)
         listed = await client.get("/v1/gadgets/templates", headers=_as(ALICE))
         made = await client.post(
-            f"/v1/gadgets/{gadget['id']}/from-template", json={}, headers=_as(ALICE)
+            f"/v1/gadgets/templates/{gadget['template_id']}/use", json={}, headers=_as(ALICE)
         )
         assert listed.status_code == 403 and made.status_code == 403, (listed.text, made.text)
+
+
+async def test_a_grant_and_a_share_mode_change_never_cross(
+    client: httpx.AsyncClient, stores: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A grant takes the lock a mode change holds while it checks for grants and saves, and
+    reads the mode under it: a Can view grant can't land just after the gadget became a
+    template, where it would reach the gadget's data."""
+    import threading
+
+    from omnigent.gadgets import access as access_module
+
+    gadget = await _published(client)
+    base = f"/v1/gadgets/{gadget['id']}"
+    checking, release = threading.Event(), threading.Event()
+    real = access_module.PermissionStoreGadgetAccess.has_grants
+
+    def has_grants(self, gadget_id: str) -> bool:  # type: ignore[no-untyped-def]
+        # The switch has seen no grants and holds the lock until released.
+        found = real(self, gadget_id)
+        checking.set()
+        release.wait(timeout=10)
+        return found
+
+    monkeypatch.setattr(access_module.PermissionStoreGadgetAccess, "has_grants", has_grants)
+    switch = asyncio.create_task(
+        client.put(f"{base}/share-mode", json={"mode": "template"}, headers=_as(ALICE))
+    )
+    await asyncio.to_thread(checking.wait, 10)
+    racing = await client.put(
+        f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
+    )
+    release.set()
+    switched = await switch
+
+    assert switched.status_code == 200 and switched.json()["share_mode"] == "template"
+    # Refused while the switch held the lock, never granted in the old mode.
+    assert racing.status_code in (400, 409), racing.text
+    assert stores.permissions.list_for_gadget(gadget["id"])[0] == []
+    after = await client.put(
+        f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
+    )
+    assert after.status_code == 400, after.text
+
+
+async def test_template_links_work_through_a_deployments_own_access_rules(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    """A store backed by folder permissions: its template IDs differ from gadget IDs, it keeps
+    no grants in the permission store, and it decides template use itself."""
+    from omnigent.gadgets.access import FULL_ACCESS, NO_ACCESS, GadgetAccess, SharedPage
+    from omnigent.stores.gadget_store.local import LocalGadgetStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    class FolderStore(LocalGadgetStore):
+        def template_id(self, gadget_id: str) -> str:
+            return f"template-{gadget_id}"
+
+        def template_files(self, template_id: str):  # type: ignore[no-untyped-def]
+            owned = [path.name for path in (self._root / "gadgets").iterdir()]
+            match = next((g for g in owned if self.template_id(g) == template_id), None)
+            return super().template_files(match) if match else None
+
+    class FolderAccess(GadgetAccess):
+        def permissions(self, viewer_id, gadget):  # type: ignore[no-untyped-def]
+            return FULL_ACCESS if viewer_id == gadget.owner_id else NO_ACCESS
+
+        def shared_with(self, viewer_id, *, limit=100, cursor=None):  # type: ignore[no-untyped-def]
+            return SharedPage([], None)
+
+        @property
+        def lists_shared(self) -> bool:
+            return False
+
+        def can_use_template(self, viewer_id, template_id, owner_id, owner_registration=None):  # type: ignore[no-untyped-def]
+            return viewer_id == BOB  # Read on the code/ folder, granted elsewhere.
+
+    folder = FolderStore(str(tmp_path / "folder"))
+    custom = SimpleNamespace(
+        **{
+            **vars(stores),
+            "gadgets": folder,
+            "permissions": SqlAlchemyPermissionStore(stores.db_uri),
+        }
+    )
+    async for client in _client(_app(custom, tmp_path, gadget_access=FolderAccess())):
+        info = (await client.get("/v1/info")).json()
+        assert info["gadget_sharing"] is False and info["gadget_template_links"] is True
+        gadget = await _published(client)
+        base = f"/v1/gadgets/{gadget['id']}"
+        switched = await client.put(
+            f"{base}/share-mode", json={"mode": "template"}, headers=_as(ALICE)
+        )
+        template_id = switched.json()["template_id"]
+        assert template_id != gadget["id"]
+        summary = await client.get(f"/v1/gadgets/templates/{template_id}", headers=_as(BOB))
+        assert summary.status_code == 200, summary.text
+        made = await client.post(
+            f"/v1/gadgets/templates/{template_id}/use", json={}, headers=_as(BOB)
+        )
+        assert made.status_code == 201 and made.json()["owner_id"] == BOB, made.text
+
+
+@pytest.mark.parametrize("mode", [SharingMode.READ_ONLY, SharingMode.RESTRICTED_READ_ONLY])
+async def test_read_only_sharing_takes_template_and_view_grants_only(
+    stores: SimpleNamespace, tmp_path: Path, mode: SharingMode
+) -> None:
+    app = _app(stores, tmp_path)
+    app.state.sharing_mode = lambda: mode
+    async for client in _client(app):
+        gadget = await _published(client)
+        base = f"/v1/gadgets/{gadget['id']}"
+        for level in (2, 3):
+            refused = await client.put(
+                f"{base}/permissions", json={"user_id": BOB, "level": level}, headers=_as(ALICE)
+            )
+            assert refused.status_code == 403, refused.text
+        viewer = await client.put(
+            f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
+        )
+        assert viewer.status_code == 200, viewer.text
+        await client.delete(f"{base}/permissions/{BOB}", headers=_as(ALICE))
+        switched = await client.put(
+            f"{base}/share-mode", json={"mode": "template"}, headers=_as(ALICE)
+        )
+        assert switched.status_code == 200, switched.text
+        granted = await client.put(
+            f"{base}/permissions", json={"user_id": BOB, "level": 0}, headers=_as(ALICE)
+        )
+        assert granted.status_code == 200, granted.text

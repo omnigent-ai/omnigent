@@ -4,8 +4,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   type Gadget,
   type GadgetTemplateShare,
-  createGadgetFromTemplate,
   listGadgetTemplateShares,
+  createGadgetFromTemplate,
 } from "@/gadgets/api/gadgetApi";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { gadgetTemplatesAvailable } from "@/lib/permissionsApi";

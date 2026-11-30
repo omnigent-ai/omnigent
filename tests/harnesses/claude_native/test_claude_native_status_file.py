@@ -12,6 +12,7 @@ import json
 import os
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -152,6 +153,10 @@ def test_read_status_maps_interactive_vocabulary(tmp_path: Path) -> None:
     assert read_session_status(shell).runner_status == IDLE
     # Raw status is preserved for future "needs input" surfacing.
     assert read_session_status(waiting).raw_status == "waiting"
+    observed = read_session_status(busy)
+    assert observed is not None and observed.updated_at == 1785480000000
+    # General metadata writes must not create a native status transition.
+    assert replace(observed, updated_at=observed.updated_at + 1) == observed
 
 
 def test_read_status_unknown_or_missing_is_none(tmp_path: Path) -> None:

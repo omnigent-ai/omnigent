@@ -13,6 +13,7 @@ import {
 import { MessagesSquareIcon, TriangleAlertIcon } from "lucide-react";
 import { toast } from "sonner";
 import { useIsMutating, useQueryClient } from "@tanstack/react-query";
+import { orderedTranscriptItemIds } from "@/lib/blocks";
 import { getCurrentAuthorId } from "@/lib/identity";
 import type {
   ComposerKeyboardEvent,
@@ -371,6 +372,7 @@ export function SideChatPane({
   const state = useConversationEntryState(pending ? null : childId);
   const {
     blocks,
+    loadedItemIds,
     activeResponse,
     interruptedResponseIds,
     pendingUserMessages,
@@ -500,15 +502,18 @@ export function SideChatPane({
       subagentRoutingOverride,
     );
     // A session opened in a grid shows its undelivered startup messages too.
+    // Inherited items stay as invisible anchors even when their bubbles are hidden.
     return withUncommittedUserBubbles(
       committed,
       pendingUserMessages,
       failedInputs,
       getCurrentAuthorId(),
       failedUploads,
+      failedInputs.length > 0 ? orderedTranscriptItemIds(loadedItemIds, visibleBlocks) : [],
     );
   }, [
     visibleBlocks,
+    loadedItemIds,
     activeResponse,
     interruptedResponseIds,
     pendingUserMessages,

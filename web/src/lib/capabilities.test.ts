@@ -305,6 +305,7 @@ describe.each([
   "gadget_sharing",
   "gadget_copy",
   "gadget_templates",
+  "gadget_template_links",
 ] as const)("resolveServerInfo %s", (capability) => {
   it.each([
     [true, true],

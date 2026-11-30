@@ -25,7 +25,11 @@ from fastapi.routing import APIRoute
 from starlette.responses import JSONResponse, Response
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.gadgets.access import GadgetAccess, workspace_registration
+from omnigent.gadgets.access import (
+    GadgetAccess,
+    PermissionStoreGadgetAccess,
+    workspace_registration,
+)
 from omnigent.gadgets.actions import ACTION_STATES
 from omnigent.gadgets.constraints import ConstraintViolation
 from omnigent.gadgets.progress import SessionStateReader
@@ -273,7 +277,12 @@ def create_gadgets_router(
     def _require_template_sharing(request: Request) -> None:
         """Refuse template routes where gadgets can't be shared, as the share routes do."""
         del request
-        if permission_store is None or not permission_store.supports_gadget_grants:
+        # Grants kept here, or a deployment's own access rules (such as folder permissions)
+        # that decide template use themselves.
+        custom_access = not isinstance(gadget_access, PermissionStoreGadgetAccess)
+        if not custom_access and (
+            permission_store is None or not permission_store.supports_gadget_grants
+        ):
             raise gadget_sharing_unsupported()
 
     def _viewer(user_id: str) -> GadgetViewer:
@@ -399,12 +408,33 @@ def create_gadgets_router(
 
     @router.get("/gadgets/templates", openapi_extra={"parameters": _PAGE_PARAMETERS})
     async def gadget_templates(request: Request) -> Response:
-        """A page of gadgets shared with the caller as templates only, ``{"items",
-        "next_cursor"}``, each ``{"id", "name", "owner_email", "shared_via"}``. A page can be
+        """A page of templates shared with the caller, ``{"items", "next_cursor"}``, each as
+        ``GET /gadgets/templates/{template_id}`` answers it, with ``shared_via``. A page can be
         short and continue."""
         _require_template_sharing(request)
         limit, cursor = _page(request, 100)
         return _json(await run(request, lambda service: service.templates(limit, cursor)))
+
+    @router.get("/gadgets/templates/{template_id}")
+    async def gadget_template(template_id: str, request: Request) -> Response:
+        """A template by the ID its link carries: ``{"template_id", "name", "owner_id",
+        "owner_email", "browse_url", "revision"}``, read from the gadget's code alone. Records
+        the link on the caller's shelf."""
+        _require_template_sharing(request)
+        return _json(await run(request, lambda service: service.template(template_id)))
+
+    @router.post(
+        "/gadgets/templates/{template_id}/use",
+        status_code=201,
+        openapi_extra=_json_body({"name": _STRING}, []),
+    )
+    async def use_gadget_template(template_id: str, request: Request) -> Response:
+        """Make a gadget the caller owns from a template, from ``{"name"?}``: its published
+        code, with the revision's defaults as records. Answers the new gadget with 201."""
+        _require_template_sharing(request)
+        body = await _body(request)
+        result = await run(request, lambda service: service.use_template(template_id, body))
+        return _json(result, 201)
 
     _SHELF_PARAMETERS = [
         {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 50}},
@@ -491,18 +521,17 @@ def create_gadgets_router(
         result = await run(request, lambda service: service.copy(app_id, body))
         return _json(result, 201)
 
-    @router.post(
-        "/gadgets/{app_id}/from-template",
-        status_code=201,
-        openapi_extra=_json_body({"name": _STRING}, []),
+    @router.put(
+        "/gadgets/{app_id}/share-mode",
+        openapi_extra=_json_body(
+            {"mode": {"type": "string", "enum": ["gadget", "template"]}}, ["mode"]
+        ),
     )
-    async def create_from_template(app_id: str, request: Request) -> Response:
-        """Make a gadget the caller owns from one they can use as a template, from
-        ``{"name"?}``: its published code and starter data. Answers the new gadget with 201."""
-        _require_template_sharing(request)
+    async def set_share_mode(app_id: str, request: Request) -> Response:
+        """Share the gadget as a gadget or as a template (``{"mode"}``); needs manage, and is
+        refused (409) while it is shared with anyone. Answers the gadget."""
         body = await _body(request)
-        result = await run(request, lambda service: service.create_from_template(app_id, body))
-        return _json(result, 201)
+        return _json(await run(request, lambda service: service.set_share_mode(app_id, body)))
 
     @router.get("/gadgets/{app_id}/session/status")
     async def gadget_session_status(app_id: str, request: Request) -> Response:

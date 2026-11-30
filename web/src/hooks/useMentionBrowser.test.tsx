@@ -1,6 +1,6 @@
 import { act, renderHook } from "@testing-library/react";
 import { useRef, useState } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import type {
   ComposerInputEvent,
   ComposerKeyboardEvent,
@@ -549,14 +549,20 @@ describe("useMentionBrowser edits on a live input", () => {
   });
 });
 
-describe("a reset in the same tick as a pasted chip", () => {
-  it("demotes the chip's file even before the paste re-renders", () => {
+describe("pasted chips", () => {
+  it("places each pasted file for the tray, named as its chip, and stops at a refused insert", () => {
     const surface = createFakeComposerSurface("");
-    const onDemoteChips = vi.fn();
+    const locked = createFakeComposerSurface("", { locked: true });
+    onTestFinished(() => {
+      for (const input of [surface, locked]) {
+        input.unregister();
+        input.element.remove();
+      }
+    });
     const { result } = renderHook(() => {
       const [text, setText] = useState("");
       const [mention, setMention] = useState<MentionState | null>(null);
-      const browser = useMentionBrowser({
+      return useMentionBrowser({
         mention,
         setMention,
         mentionEntries: [],
@@ -564,16 +570,88 @@ describe("a reset in the same tick as a pasted chip", () => {
         setText,
         textareaRef: { current: surface },
         segments: [text],
-        onDemoteChips,
       });
-      return browser;
     });
     const shot = new File(["s"], "shot.png", { type: "image/png" });
-    // Both calls run against the same render, as a paste and a reset in one event would.
+    const tray = [new File(["t"], "shot.png", { type: "image/png" })];
+    let placed: { placed: File[]; refused: File[] } | undefined;
+    act(() => void (placed = result.current.attachPastedFiles([shot], surface, tray)));
+    expect(placed!.placed.map((file) => file.name)).toEqual(["shot (2).png"]);
+    expect(placed!.refused).toEqual([]);
+    expect(surface.value).toBe("@shot (2).png ");
+
+    act(() => void (placed = result.current.attachPastedFiles([shot], locked, [])));
+    expect(placed).toEqual({ placed: [], refused: [shot] });
+  });
+
+  /** The hook on one live input, whose text is the draft. */
+  function renderOnInput(input: FakeComposerSurface) {
+    onTestFinished(() => {
+      input.unregister();
+      input.element.remove();
+    });
+    return renderHook(() =>
+      useMentionBrowser({
+        mention: null,
+        setMention: () => {},
+        mentionEntries: [],
+        text: input.value,
+        setText: () => {},
+        textareaRef: { current: input },
+        segments: [input.value],
+      }),
+    );
+  }
+  const png = (name: string) => new File([name], name, { type: "image/png" });
+
+  it("keeps the chips placed before an insert is refused, and returns the rest", () => {
+    const input = createFakeComposerSurface("");
+    const insert = input.insertText.bind(input);
+    input.insertText = (...args) => input.inserts.length === 0 && insert(...args);
+    const { result } = renderOnInput(input);
+    const [a, b, c] = [png("a.png"), png("b.png"), png("c.png")];
+    let out: { placed: File[]; refused: File[] } | undefined;
+    act(() => void (out = result.current.attachPastedFiles([a, b, c], input, [])));
+    expect(out!.placed.map((file) => file.name)).toEqual(["a.png"]);
+    expect(out!.refused).toEqual([b, c]);
+    expect(result.current.mentionTokens).toEqual(["@a.png"]);
+  });
+
+  it("drops a removed file's chips, live or kept for undo, and frees their names", () => {
+    const input = createFakeComposerSurface("");
+    const { result, rerender } = renderOnInput(input);
+    let out: { placed: File[]; refused: File[] } | undefined;
+    act(
+      () => void (out = result.current.attachPastedFiles([png("a.png"), png("b.png")], input, [])),
+    );
+    const [a, b] = out!.placed;
+    // b's token leaves the text, so its chip is only kept for undo.
+    input.value = input.value.replace("@b.png", "");
+    rerender();
+    expect(result.current.mentionTokens).toEqual(["@a.png"]);
+    expect(result.current.ownedChipTokens()).toEqual(["@a.png", "@b.png"]);
+
     act(() => {
-      result.current.attachPastedFiles([shot], surface, []);
+      result.current.dechipFile(b!);
+      result.current.dechipFile(a!);
+    });
+    expect(result.current.mentionedAttachments).toEqual([]);
+    expect(result.current.ownedChipTokens()).toEqual([]);
+    expect(input.value).toBe("@a.png  ");
+  });
+
+  it("drops the chips on a reset, even in the paste's own tick, and leaves the text", () => {
+    const input = createFakeComposerSurface("");
+    const { result } = renderOnInput(input);
+    let out: { placed: File[]; refused: File[] } | undefined;
+    // Both run against the same render, as a paste and a reset in one event would.
+    act(() => {
+      out = result.current.attachPastedFiles([png("a.png")], input, []);
       result.current.resetMentions();
     });
-    expect(onDemoteChips).toHaveBeenCalledExactlyOnceWith([shot]);
+    expect(out!.placed.map((file) => file.name)).toEqual(["a.png"]);
+    expect(result.current.mentionedAttachments).toEqual([]);
+    expect(result.current.ownedChipTokens()).toEqual([]);
+    expect(input.value).toBe("@a.png ");
   });
 });

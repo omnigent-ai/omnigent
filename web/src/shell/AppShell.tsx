@@ -1,5 +1,9 @@
 import { useWarmSwitchConversationId } from "@/lib/warmSessionSwitch";
-import { useLoadedConversations } from "@/hooks/useSidebarData";
+import {
+  useLoadedConversation,
+  useLoadedConversations,
+  useLoadedConversationsSelector,
+} from "@/hooks/useSidebarData";
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import { PaneLoading } from "@/components/PageLoading";
 import { GridSessionsProvider, useGridSessions } from "@/grid/GridSessionsContext";
@@ -399,16 +403,11 @@ function sessionActionGates({
   };
 }
 
-function useHeaderConversation(
-  conversationId: string | undefined,
-  allConversations: Conversation[] | undefined,
-  conversationsLoading: boolean,
-) {
+function useHeaderConversation(conversationId: string | undefined, conversationsLoading: boolean) {
   const serverConversationId = isTempConvId(conversationId) ? undefined : conversationId;
-  const activeConv = useMemo(
-    () => allConversations?.find((row) => row.id === serverConversationId) ?? null,
-    [allConversations, serverConversationId],
-  );
+  // By-id reads, so other sessions' row updates skip the shell.
+  const activeConv = useLoadedConversation(serverConversationId) ?? null;
+  const conversationsLoaded = useLoadedConversationsSelector((loaded) => loaded.rows !== undefined);
   const { session: activeSession, isLoading: sessionLoading } = useSession(serverConversationId);
   const { data: boundAgent } = useSessionAgent(serverConversationId ?? null);
   const permissionLevel = derivePermissionLevel(
@@ -416,18 +415,14 @@ function useHeaderConversation(
     sessionLoading,
     activeConv,
     conversationId,
-    allConversations !== undefined,
+    conversationsLoaded,
   );
   const optimisticConversationTitle = useOptimisticTitle(conversationId ?? "");
   // Temporary rows supply display text, not server-side actions.
-  const provisionalConv = useMemo(() => {
-    if (!conversationId || !isTempConvId(conversationId)) return null;
-    const row = allConversations?.find((c) => c.id === conversationId);
-    return row?.provisional === true ? row : null;
-  }, [conversationId, allConversations]);
+  const temporaryRow = useLoadedConversation(isTempConvId(conversationId) ? conversationId : null);
+  const provisionalConv = temporaryRow?.provisional === true ? temporaryRow : null;
   const isChildSession = activeSession?.parentSessionId != null;
-  const parentConv =
-    allConversations?.find((row) => row.id === activeSession?.parentSessionId) ?? null;
+  const parentConv = useLoadedConversation(activeSession?.parentSessionId) ?? null;
   const { session: parentSession } = useSession(activeSession?.parentSessionId);
   const { data: projectSummaries } = useProjects();
   const breadcrumbConv = isChildSession ? parentConv : (activeConv ?? provisionalConv);
@@ -614,6 +609,7 @@ function AppShellImpl() {
     extensionId: string;
     gridId: string;
   }>();
+  const headerConversationId = useWarmSwitchConversationId(conversationId);
   const location = useLocation();
   const navigateTo = useNavigate();
   const rebasePath = useRebasePath();
@@ -917,9 +913,32 @@ function AppShellImpl() {
   const workspaceTabListRef = useRef<HTMLDivElement>(null);
   const focusWorkspaceTabsOnOpenRef = useRef(false);
   const rightPanelOpenRef = useRef(rightPanelOpen);
+  const pendingRailCollapseRef = useRef<{ conversationId: string; search: string } | null>(null);
   const localFileUrlRef = useRef<URLSearchParams | null>(null);
   rightPanelOpenRef.current = rightPanelOpen;
   const [rightPanelVisibilityAnimating, setRightPanelVisibilityAnimating] = useState(false);
+  // The rail frame follows the transcript while the router is still catching up.
+  const [restoredRail, setRestoredRail] = useState<{
+    conversationId: string | undefined;
+    canvasMode: boolean;
+  } | null>(null);
+  if (
+    restoredRail === null ||
+    restoredRail.conversationId !== headerConversationId ||
+    restoredRail.canvasMode !== canvasMode
+  ) {
+    const params =
+      headerConversationId === conversationId
+        ? searchParams
+        : new URLSearchParams(window.location.search);
+    setRestoredRail({ conversationId: headerConversationId, canvasMode });
+    // ?file= / ?comment= deep links reveal the rail even if the session left it closed.
+    // No session → no rail (false, so rail-gated effects stay quiet off session routes).
+    setRightPanelOpen(
+      headerConversationId ? restoredRailOpen(headerConversationId, canvasMode, params) : false,
+    );
+    setRightPanelVisibilityAnimating(false);
+  }
   const rightPanelMotionTimerRef = useRef<number | null>(null);
   const cancelRightPanelVisibilityMotion = useCallback(() => {
     if (rightPanelMotionTimerRef.current !== null) {
@@ -1000,34 +1019,12 @@ function AppShellImpl() {
 
   const debugMode = useDebugMode();
   // Reuse sidebar rows; the active-session snapshot covers sessions outside its cache.
-  const { data: conversationsData, isLoading: conversationsLoading } = useLoadedConversations();
-  // Mirror muted projects into the store that notifications and rows read.
-  useSyncMutedProjects();
-  // Surface sessions needing attention as OS notifications + a dock badge.
-  // Mounted here (inside the Router) so it can navigate on click and knows
-  // the active conversation id, which suppresses the notification/badge for
-  // the session the user is actively viewing.
-  useIdleNotifications(conversationId);
-  // Seed the per-user read-state (unread/seen) mirror from the conversation
-  // list, so the sidebar dots reflect what the user did on any device.
-  // `undefined` while the query is still loading (vs `[]` for a loaded-but-
-  // empty list) so the seed — and the `hydrated` gate it flips — waits for
-  // the real read-state, not the transient empty list on a deep-link/reload.
-  const allConversations = useMemo(
-    () => conversationsData?.pages.flatMap((p) => p.data),
-    [conversationsData],
-  );
-  useSeedReadState(allConversations);
-  const headerConversationId = useWarmSwitchConversationId(conversationId);
-  const header = useHeaderConversation(
-    headerConversationId,
-    allConversations,
-    conversationsLoading,
-  );
-  const activeConv = useMemo(() => {
-    if (!serverConversationId) return null;
-    return allConversations?.find((c) => c.id === serverConversationId) ?? null;
-  }, [serverConversationId, allConversations]);
+  // Only the rows the shell shows: reading the whole list re-rendered the shell on
+  // every row update, e.g. each background session's turn start and end.
+  const conversationsLoaded = useLoadedConversationsSelector((loaded) => loaded.rows !== undefined);
+  const conversationsLoading = useLoadedConversationsSelector((loaded) => loaded.isLoading);
+  const header = useHeaderConversation(headerConversationId, conversationsLoading);
+  const activeConv = useLoadedConversation(serverConversationId) ?? null;
   // What ⌘K commands act on. The level is only authoritative once this route's snapshot loads.
   const commandSession = useCommandSession(serverConversationId, activeConv);
   const commandView = commandViewForPath(location.pathname, rebasePath);
@@ -1037,12 +1034,17 @@ function AppShellImpl() {
   // level. ``derivePermissionLevel`` prefers this over ``activeConv``.
   const { session: activeSession, isLoading: sessionLoading } = useSession(serverConversationId);
   const { session: sharedSession } = useSession(sharedConversationId);
+  const sharedConv = useLoadedConversation(sharedConversationId);
   const { session: scopedForkSourceSession, error: scopedForkSourceError } =
     useSession(forkSourceSessionId);
   const { session: forkHostSession } = useSession(forkHostSessionId);
   const forkSourceSession = forkSourceSessionId ? scopedForkSourceSession : activeSession;
   const effectiveForkSourceSessionId = forkSourceSessionId ?? serverConversationId;
   const forkSourceReady = !forkSourceSessionId || scopedForkSourceSession !== null;
+  // While a warm switch pends (store switched, router not committed), the rail
+  // frame already shows the incoming session but its contents still render the
+  // outgoing session's — mask them until the commit lands, matching file or not.
+  const workspacePanelMasked = headerConversationId !== conversationId;
   useEffect(() => {
     if (
       !forkSourceSessionId ||
@@ -1079,7 +1081,7 @@ function AppShellImpl() {
     sessionLoading,
     activeConv,
     conversationId,
-    conversationsData !== undefined,
+    conversationsLoaded,
   );
   // Labels can come from the sidebar row (``activeConv``) for top-level
   // sessions OR the per-session snapshot (``activeSession``) for ALL
@@ -1121,14 +1123,8 @@ function AppShellImpl() {
   // the fork dialog into its no-directory mode. The parent's sidebar row backs
   // the child's missing values so promoting a child offers the same host +
   // directory choices as forking any other session.
-  const parentConv = useMemo(
-    () => allConversations?.find((c) => c.id === activeSession?.parentSessionId) ?? null,
-    [allConversations, activeSession?.parentSessionId],
-  );
-  const forkHostConv = useMemo(
-    () => allConversations?.find((c) => c.id === forkHostSessionId) ?? null,
-    [allConversations, forkHostSessionId],
-  );
+  const parentConv = useLoadedConversation(activeSession?.parentSessionId) ?? null;
+  const forkHostConv = useLoadedConversation(forkHostSessionId) ?? null;
   const projectKanban = useProjectKanbanEnabled();
   const projectHomeName =
     extensionId === undefined && projectKanban ? projectNameFromHomePath(location.pathname) : null;
@@ -1302,6 +1298,19 @@ function AppShellImpl() {
   useEffect(() => {
     if (rootSessionResolved) stickyRootRef.current = rootSessionId;
   }, [rootSessionId, rootSessionResolved]);
+  const warmRailSessionId =
+    headerConversationId !== conversationId ? header.serverConversationId : undefined;
+  const warmRailRoot = useRootSessionId(
+    warmRailSessionId ?? null,
+    warmRailSessionId ? header.activeSession?.parentSessionId : undefined,
+  );
+  const railWidthSessionId = warmRailSessionId
+    ? (warmRailRoot ??
+      (rootSessionId &&
+      cachedTreeContains(queryClient, rootSessionId, warmRailSessionId, MAX_TREE_DEPTH)
+        ? rootSessionId
+        : (header.activeSession?.parentSessionId ?? warmRailSessionId)))
+    : rootSessionId;
   const {
     panelWidth: inlinePanelWidth,
     widthInWiderWindow: inlinePanelWidthInWiderWindow,
@@ -1309,10 +1318,10 @@ function AppShellImpl() {
     handleProps: inlinePanelHandleProps,
     isDragging: inlinePanelResizing,
   } = useResizableInlinePanel(
-    rootSessionId,
+    railWidthSessionId,
     inlinePanelMinWidth,
     (sidebarOpen ? sidebarWidth : 0) + (canvasMode ? canvasReservedWidth : 0),
-    rootSessionResolved,
+    rootSessionResolved && !warmRailSessionId,
     canvasMode ? CANVAS_CONVERSATION_MIN_WIDTH : undefined,
   );
   // How many children are actively working — surfaced in the tab badge so
@@ -1560,12 +1569,8 @@ function AppShellImpl() {
     setSideChatsPanelOpen(false);
     setFilesPanelShowHidden(true);
     setFileNavigation(undefined);
-    setRightPanelVisibilityAnimating(false);
     if (!conversationId) {
-      // No session → no rail; false (not the open default) so rail-gated
-      // effects stay quiet on non-session routes.
       setRestoredWorkspace({ conversationId, canvasMode, exitedMaximized: false });
-      setRightPanelOpen(false);
       setRightRailTab(null);
       setOpenPanels([]);
       setSelectedFilePath(null);
@@ -1659,10 +1664,6 @@ function AppShellImpl() {
           ? [...restoredPanels, nextTab]
           : restoredPanels,
       );
-
-      // ?file= / ?comment= deep links reveal the rail even if this session left
-      // it closed, so the linked target isn't rendered into a collapsed panel.
-      setRightPanelOpen(restoredRailOpen(conversationId, canvasMode, searchParams));
     }
   }
   if (previousRootSessionId !== rootSessionId) setPreviousRootSessionId(rootSessionId);
@@ -2016,23 +2017,27 @@ function AppShellImpl() {
   // ``setSearchParams`` so it always closes over react-router's *current*
   // ``navigate`` — which is bound to the live ``locationPathname`` — rather
   // than a stale one captured at first mount (see ``showScopeView`` below).
-  const clearFileViewerUrl = useCallback(() => {
-    setSearchParams(
-      (prev) => {
-        const next = new URLSearchParams(prev);
-        next.delete("file");
-        next.delete("diff");
-        next.delete("comment");
-        next.delete("line");
-        next.delete("column");
-        next.delete("endLine");
-        next.delete("fullscreen");
-        localFileUrlRef.current = next;
-        return next;
-      },
-      { replace: true },
-    );
-  }, [setSearchParams]);
+  const clearFileViewerUrl = useCallback(
+    (clearAgents = false) => {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.delete("file");
+          next.delete("diff");
+          next.delete("comment");
+          next.delete("line");
+          next.delete("column");
+          next.delete("endLine");
+          next.delete("fullscreen");
+          if (clearAgents && next.get("panel") === "agents") next.delete("panel");
+          localFileUrlRef.current = next;
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
   // In the tabs sidebar, a ?file= link opens the file's tab at its cited line, its diff in
   // Changes, or its comment's thread, and the request leaves the URL once it's handed over.
   // It opens as it arrived: before the sidebar choice is known, the classic one can rewrite it.
@@ -2060,6 +2065,25 @@ function AppShellImpl() {
     }
     clearFileViewerUrl();
   }, [tabsSidebar, conversationId, citationPath, urlNavigation, clearFileViewerUrl]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Strip the incoming link only after the router owns that session.
+  useEffect(() => {
+    const pending = pendingRailCollapseRef.current;
+    if (pending?.conversationId !== headerConversationId) {
+      pendingRailCollapseRef.current = null;
+      return;
+    }
+    if (!conversationId || pending?.conversationId !== conversationId) return;
+    pendingRailCollapseRef.current = null;
+    if (pending.search !== searchParams.toString()) return;
+    clearFileViewerUrl(true);
+    setRightPanelOpenImmediately(false);
+  }, [
+    conversationId,
+    headerConversationId,
+    searchParams,
+    clearFileViewerUrl,
+    setRightPanelOpenImmediately,
+  ]);
   // The session restore the link effect above saw, so it knows the commit that restored one.
   const tabsLinkRestoreRef = useRef(restoredWorkspace);
   useEffect(() => {
@@ -2096,8 +2120,8 @@ function AppShellImpl() {
       return;
     }
     const next = !rightPanelOpen;
-    if (conversationId) {
-      writeSessionWorkspaceState(conversationId, { open: next });
+    if (headerConversationId) {
+      writeSessionWorkspaceState(headerConversationId, { open: next });
       // Remember the choice app-wide as well, so a collapsed rail stays
       // collapsed in the next chat the user opens (and on reload) until they
       // reopen it. Sessions with their own saved open-state still win over
@@ -2106,20 +2130,29 @@ function AppShellImpl() {
       // must not rewrite the remembered state.
       writeDefaultWorkspacePanelOpen(next);
     }
-    if (next) {
-      // Reopening lands back on the remembered file, so keep its URL shareable.
-      // URL-only diff/comment state intentionally stays cleared.
-      restoreSelectedFileUrl();
+    if (headerConversationId !== conversationId) {
+      const params = new URLSearchParams(window.location.search);
+      pendingRailCollapseRef.current =
+        !next && headerConversationId && hasWorkspaceUrlSignal(params)
+          ? { conversationId: headerConversationId, search: params.toString() }
+          : null;
     } else {
-      // Collapsing the rail hides the workspace, so strip the deep-
-      // link params that point into it; otherwise the URL advertises
-      // a workspace view a reload would re-open.
-      clearFileViewerUrl();
+      if (next) {
+        // Reopening lands back on the remembered file, so keep its URL shareable.
+        // URL-only diff/comment state intentionally stays cleared.
+        restoreSelectedFileUrl();
+      } else {
+        // Collapsing the rail hides the workspace, so strip the deep-
+        // link params that point into it; otherwise the URL advertises
+        // a workspace view a reload would re-open.
+        clearFileViewerUrl();
+      }
     }
     setRightPanelOpenAnimated(next);
   }, [
     rightPanelOpen,
     conversationId,
+    headerConversationId,
     clearFileViewerUrl,
     restoreSelectedFileUrl,
     setRightPanelOpenAnimated,
@@ -2134,7 +2167,8 @@ function AppShellImpl() {
     (visibleSelectedTab ?? tabList)?.focus({ preventScroll: true });
   }, []);
   const revealRightPanel = useCallback(() => {
-    if (!conversationId) return;
+    if (!headerConversationId) return;
+    pendingRailCollapseRef.current = null;
     if (tabsModeRef.current && isMobileViewport()) {
       setTabsDrawerOpen(true);
       return;
@@ -2143,11 +2177,11 @@ function AppShellImpl() {
     setExecutionLogsKey(null);
     setFilesPanelOpen(false);
     if (rightPanelOpen) return;
-    writeSessionWorkspaceState(conversationId, { open: true });
+    writeSessionWorkspaceState(headerConversationId, { open: true });
     writeDefaultWorkspacePanelOpen(true);
     setRightPanelOpenAnimated(true);
   }, [
-    conversationId,
+    headerConversationId,
     rightPanelOpen,
     setPanelInitialKey,
     setRightPanelOpenAnimated,
@@ -3491,6 +3525,7 @@ function AppShellImpl() {
       }}
       fileViewer={fileViewerContextValue}
     >
+      <AppShellListObservers conversationId={conversationId} />
       {/* Covers the page until the user chooses to stay in the browser. */}
       {handedOverConversation && <DesktopAppHandoffPage conversationId={handedOverConversation} />}
       {/* One for the whole window, so a grid of sidebars runs each request once. */}
@@ -3860,6 +3895,10 @@ function AppShellImpl() {
                             : !workspacePanelVisible || inlinePanelWidth === 0
                         }
                         open={tabsInDrawer ? tabsDrawerOpen : workspacePanelVisible}
+                        masked={
+                          workspacePanelMasked &&
+                          (tabsInDrawer ? tabsDrawerOpen : workspacePanelVisible)
+                        }
                         resizing={inlinePanelResizing}
                         animateVisibility={rightPanelVisibilityAnimating}
                         handleProps={inlinePanelHandleProps}
@@ -3910,6 +3949,7 @@ function AppShellImpl() {
                     width={inlinePanelWidth}
                     inert={!workspacePanelVisible || inlinePanelWidth === 0}
                     open={workspacePanelVisible}
+                    masked={workspacePanelMasked && workspacePanelVisible}
                     resizing={inlinePanelResizing}
                     animateVisibility={rightPanelVisibilityAnimating}
                     handleProps={inlinePanelHandleProps}
@@ -4035,10 +4075,7 @@ function AppShellImpl() {
               key={`${sharedConversationId}:${sharedFilePath ?? ""}`}
               sessionId={sharedConversationId}
               filePath={sharedFilePath}
-              workspace={
-                sharedSession?.workspace ??
-                allConversations?.find((row) => row.id === sharedConversationId)?.workspace
-              }
+              workspace={sharedSession?.workspace ?? sharedConv?.workspace}
               open={shareOpen}
               onOpenChange={setShareOpen}
             />
@@ -4137,7 +4174,6 @@ function AppShellImpl() {
             toggleRightPanel={toggleRightPanel}
             goToSession={handleGoToSession}
             gridRoute={gridRoute}
-            allConversations={allConversations}
             serverConversationId={serverConversationId}
             updateOverlayHeight={updateOverlayHeight}
           />
@@ -4153,6 +4189,32 @@ function AppShellImpl() {
       </TerminalFirstContextProvider>
     </AppShellRootProviders>
   );
+}
+
+/**
+ * The shell's effects that need every loaded row. A child, so a row update
+ * re-renders it instead of the whole shell.
+ */
+function AppShellListObservers({ conversationId }: { conversationId: string | undefined }) {
+  const { data: conversationsData } = useLoadedConversations();
+  // Mirror muted projects into the store that notifications and rows read.
+  useSyncMutedProjects();
+  // Surface sessions needing attention as OS notifications + a dock badge.
+  // Mounted here (inside the Router) so it can navigate on click and knows
+  // the active conversation id, which suppresses the notification/badge for
+  // the session the user is actively viewing.
+  useIdleNotifications(conversationId);
+  // Seed the per-user read-state (unread/seen) mirror from the conversation
+  // list, so the sidebar dots reflect what the user did on any device.
+  // `undefined` while the query is still loading (vs `[]` for a loaded-but-
+  // empty list) so the seed — and the `hydrated` gate it flips — waits for
+  // the real read-state, not the transient empty list on a deep-link/reload.
+  const allConversations = useMemo(
+    () => conversationsData?.pages.flatMap((p) => p.data),
+    [conversationsData],
+  );
+  useSeedReadState(allConversations);
+  return null;
 }
 
 /**
