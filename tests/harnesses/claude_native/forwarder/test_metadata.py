@@ -1108,6 +1108,7 @@ def _fake_tmux_pane(
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", _fake_run)
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._run_tmux_client", _fake_run)
     monkeypatch.setattr(forwarder, "_PANE_POLL_INTERVAL_S", 0.0)
     return bridge_dir, panes, sent_keys
 

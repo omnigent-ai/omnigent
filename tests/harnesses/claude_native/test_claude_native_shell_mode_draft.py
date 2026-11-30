@@ -132,6 +132,7 @@ def _patch_tmux(
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", _fake_run)
+    monkeypatch.setattr(claude_native_bridge, "_run_tmux_client", _fake_run)
     return bridge_dir, calls
 
 
