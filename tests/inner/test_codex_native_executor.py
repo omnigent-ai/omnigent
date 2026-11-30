@@ -8,6 +8,7 @@ import contextlib
 import errno
 import json
 import logging
+import threading
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -18,6 +19,7 @@ from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosedError, InvalidMessage
 
 import omnigent.inner.codex_native_executor as codex_native_executor
+from omnigent.harnesses.codex_native import bridge as codex_native_bridge
 from omnigent.harnesses.codex_native.app_server import CodexAppServerResponseError
 from omnigent.harnesses.codex_native.bridge import (
     CODEX_APP_SERVER_STOPPED,
@@ -4118,6 +4120,72 @@ def test_run_turn_reports_unreachable_app_server_as_undelivered(
     assert row["session_id"] == "conv_123"
     assert row["attributes"]["thread_id"] == "thread_123"
     assert "hello" not in json.dumps(row["attributes"])
+
+
+@pytest.mark.parametrize(
+    "relaunch", [False, True], ids=["unanswered-connect", "relaunch-while-recording"]
+)
+def test_unanswered_connect_marks_only_the_current_app_server_stopped(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    relaunch: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """
+    An unanswered connect marks its app-server stopped, but never a relaunch.
+
+    The runner may clear the bridge and publish a replacement while the record
+    is being written; the replacement must not inherit the stopped marker.
+    """
+    caplog.set_level(logging.WARNING, logger=codex_native_executor.__name__)
+    _UnreachableClient.requests = []
+    _UnreachableClient.created = []
+    _UnreachableClient.error = TimeoutError()
+    _UnreachableClient.closes = 0
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server.CodexAppServerClient",
+        _UnreachableClient,
+    )
+    _start_state(tmp_path)
+    state = read_bridge_state(tmp_path)
+    assert state is not None
+    replacement = replace(state, socket_path="ws://127.0.0.1:2")
+    relaunches: list[threading.Thread] = []
+    write_startup_error = codex_native_bridge.write_bridge_startup_error
+
+    def relaunch_app_server() -> None:
+        codex_native_bridge.clear_bridge_state(tmp_path)
+        codex_native_bridge.write_bridge_state(tmp_path, replacement)
+
+    def write_during_relaunch(bridge_dir: Path, message: str, **record: str | None) -> None:
+        if not relaunches:
+            relaunches.append(threading.Thread(target=relaunch_app_server))
+            relaunches[0].start()
+            relaunches[0].join(timeout=0.5)
+        write_startup_error(bridge_dir, message, **record)
+
+    if relaunch:
+        monkeypatch.setattr(
+            codex_native_bridge, "write_bridge_startup_error", write_during_relaunch
+        )
+
+    events = _collect_turn_events(CodexNativeExecutor(bridge_dir=tmp_path), "hello")
+
+    assert len(events) == 1
+    failure = events[0]
+    assert isinstance(failure, ExecutorError)
+    assert failure.undelivered is True
+    assert failure.code == CODEX_APP_SERVER_STOPPED.code
+    assert _UnreachableClient.requests == []
+    assert _UnreachableClient.closes == 1
+    assert "Codex native app-server did not answer connect" in caplog.messages
+    if relaunch:
+        relaunches[0].join(timeout=5.0)
+        assert not relaunches[0].is_alive()
+        assert read_bridge_state(tmp_path) == replacement
+        assert read_bridge_startup_failure(tmp_path) is None
+    else:
+        assert read_bridge_startup_failure(tmp_path) == CODEX_APP_SERVER_STOPPED
 
 
 @pytest.mark.asyncio

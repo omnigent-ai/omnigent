@@ -1406,7 +1406,27 @@ def read_bridge_startup_error(bridge_dir: Path) -> str | None:
     return failure.message if failure is not None else None
 
 
-def record_app_server_stopped(bridge_dir: Path) -> None:
+def bridge_names_app_server(bridge_dir: Path, app_server: CodexNativeBridgeState) -> bool:
+    """
+    Return whether bridge state still names the session, thread and transport.
+
+    :param bridge_dir: Native Codex bridge directory.
+    :param app_server: Bridge state observed when the app-server was contacted.
+    :returns: ``True`` when the current state has the same session, thread and
+        socket as *app_server*.
+    """
+    current = read_bridge_state(bridge_dir)
+    return (
+        current is not None
+        and current.session_id == app_server.session_id
+        and current.thread_id == app_server.thread_id
+        and current.socket_path == app_server.socket_path
+    )
+
+
+def record_app_server_stopped(
+    bridge_dir: Path, app_server: CodexNativeBridgeState | None = None
+) -> None:
     """
     Record that a session's app-server is gone, unless a cause is already recorded.
 
@@ -1415,18 +1435,26 @@ def record_app_server_stopped(bridge_dir: Path) -> None:
     fresh app-server, instead of keeping a pane every turn would fail against.
 
     :param bridge_dir: Native Codex bridge directory.
+    :param app_server: Bridge state naming the app-server that stopped. When
+        given, the record is written only while the bridge still names it, so a
+        relaunch never inherits it.
     :returns: None.
     """
-    if not bridge_dir.is_dir() or read_bridge_startup_error(bridge_dir) is not None:
+    if not bridge_dir.is_dir():
         return
-    failure = CODEX_APP_SERVER_STOPPED
-    write_bridge_startup_error(
-        bridge_dir,
-        failure.message,
-        code=failure.code,
-        title=failure.title,
-        remediation=failure.remediation,
-    )
+    with _bridge_state_lock(bridge_dir):
+        if app_server is not None and not bridge_names_app_server(bridge_dir, app_server):
+            return
+        if read_bridge_startup_error(bridge_dir) is not None:
+            return
+        failure = CODEX_APP_SERVER_STOPPED
+        write_bridge_startup_error(
+            bridge_dir,
+            failure.message,
+            code=failure.code,
+            title=failure.title,
+            remediation=failure.remediation,
+        )
 
 
 def end_startup_pending(bridge_dir: Path) -> None:

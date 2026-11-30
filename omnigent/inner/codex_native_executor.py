@@ -43,6 +43,7 @@ from omnigent.harnesses.codex_native.bridge import (
     CODEX_STARTUP_PENDING_CODE,
     CodexNativeBridgeState,
     CodexStartupFailure,
+    bridge_names_app_server,
     cancel_pending_mcp_startup,
     clear_active_turn_id_if_matches,
     clear_pending_shell_command,
@@ -325,17 +326,6 @@ def _require_codex_binding(bridge_dir: Path, expected: CodexNativeBridgeState) -
         )
 
 
-def _bridge_names_app_server(bridge_dir: Path, state: CodexNativeBridgeState) -> bool:
-    """Return whether the bridge still names the session, thread and transport in ``state``."""
-    current = read_bridge_state(bridge_dir)
-    return (
-        current is not None
-        and current.session_id == state.session_id
-        and current.thread_id == state.thread_id
-        and current.socket_path == state.socket_path
-    )
-
-
 async def _initialize_app_server_client(
     client: CodexAppServerClient, state: CodexNativeBridgeState, *, bridge_dir: Path
 ) -> None:
@@ -370,9 +360,7 @@ async def _initialize_app_server_client(
                 )
             ),
         )
-        # A relaunch during the wait published a new transport this record would condemn.
-        if _bridge_names_app_server(bridge_dir, state):
-            record_app_server_stopped(bridge_dir)
+        record_app_server_stopped(bridge_dir, app_server=state)
         raise
 
 
@@ -499,14 +487,14 @@ async def _read_native_delivery_receipt(
     """Confirm input identity from native history without submitting or changing a turn."""
     try:
         async with asyncio.timeout(_DELIVERY_RECEIPT_TIMEOUT_SECONDS):
-            if not _bridge_names_app_server(bridge_dir, state):
+            if not bridge_names_app_server(bridge_dir, state):
                 return None
             await client.close()
             await client.connect()
             response = await client.request(
                 "thread/read", {"threadId": state.thread_id, "includeTurns": True}
             )
-            if not _bridge_names_app_server(bridge_dir, state):
+            if not bridge_names_app_server(bridge_dir, state):
                 return None
             result = _json_object(response.get("result"))
             thread = _json_object(result.get("thread")) if result is not None else None
