@@ -1441,6 +1441,8 @@ def register_core_routes(
         """The Lead or identity role a side chat's source session holds, if any."""
         from omnigent.server.role_side_chat import project_role_of_session
 
+        if project_store is None:
+            return None
         return await asyncio.to_thread(
             project_role_of_session,
             project,

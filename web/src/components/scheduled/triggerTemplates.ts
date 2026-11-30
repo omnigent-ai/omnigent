@@ -78,6 +78,8 @@ export interface TriggerFields {
   linkBack: boolean;
   /** The owner set link-back, so switching events keeps it instead of the event's default. */
   linkBackTouched?: boolean;
+  /** Managed channel triggers can post through the server's scoped bot reply tool. */
+  replyAsBot?: boolean;
 }
 
 /**
@@ -674,8 +676,21 @@ function triggerPromptHeadings(prompt: string): TriggerPromptHeadings {
 
 const POSTING_INSTRUCTIONS = `Anything you post for this, such as a comment, reply, message, issue or pull request, ends with a line "${OMNIGENT_ATTRIBUTION}", since it posts with the owner's account.`;
 
+const BOT_REPLY_INSTRUCTIONS =
+  "Reply in the source thread as the Omnigent bot: call sys_slack_reply with the message's permalink and your reply, once you have a useful result or a blocker. Do not post to Slack with your Slack tools, and send no other acknowledgement or separate session-link message. If your result reply through sys_slack_reply isn't available or fails, don't post anywhere else; end your turn saying the reply wasn't posted. Write the reply only for the person who asked, in plain words: no internal steps, tool names, tool calls or arguments, and no errors from your own tools. Quoting error messages or stack traces from the problem you investigated is fine; keep them short.";
+
 /** How a Slack worker replies: one start reply with its session link, then only new results. */
-function slackWorkerPostingInstructions(linkBack: boolean, sessionLink: string): string {
+function slackWorkerPostingInstructions(
+  linkBack: boolean,
+  sessionLink: string,
+  replyAsBot = false,
+): string {
+  if (replyAsBot) {
+    const botStart = linkBack
+      ? `As soon as you start working on a Slack message, call sys_session_get_info to obtain your session_id and substitute it for ${SESSION_LINK_ID_PLACEHOLDER} in the link below. Then call sys_slack_reply once, with the message's permalink and exactly the lines between <slack-reply> and </slack-reply>, without those marker lines. If that start reply fails or sys_slack_reply isn't available, keep working and don't retry it; a failed start reply never ends your turn:\n<slack-reply>\n:hourglass_flowing_sand: Working on it...\n\nTrack progress: <${sessionLink}|Omni Session>\n</slack-reply>\n`
+      : "";
+    return `${POSTING_INSTRUCTIONS}\n${botStart}${BOT_REPLY_INSTRUCTIONS} Each later reply carries only what is new since your previous reply in that thread${linkBack ? ", without the session link" : ""}. Replies through sys_slack_reply come from the Omnigent bot, so they don't end with a "${OMNIGENT_ATTRIBUTION}" line.`;
+  }
   const start = linkBack
     ? `As soon as you start working on a Slack message, call sys_session_get_info to obtain your session_id and substitute it for ${SESSION_LINK_ID_PLACEHOLDER} in the link below; if your Slack tool takes Markdown rather than Slack mrkdwn, write the link as [Omni Session](<url>) instead. Then reply once in the message's thread with exactly the lines between <slack-reply> and </slack-reply>, without those marker lines:\n<slack-reply>\n:hourglass_flowing_sand: Omnigent is working on it...\n\nTrack progress: <${sessionLink}|Omni Session>\n${OMNIGENT_ATTRIBUTION}\n</slack-reply>\n`
     : "Do not send an acknowledgement or a session link. ";
@@ -1022,6 +1037,7 @@ function canonicalConfig(config: TriggerConfig): SavedTriggerConfig {
     linkBack: config.linkBack,
     ...(config.linkBackTouched !== undefined ? { linkBackTouched: config.linkBackTouched } : {}),
     ...(config.taskSessionMode === "continue" ? { taskSessionMode: config.taskSessionMode } : {}),
+    ...(config.replyAsBot !== undefined ? { replyAsBot: config.replyAsBot } : {}),
     worker: {
       placement: config.worker.placement,
       agentId: config.worker.agentId,
@@ -1153,6 +1169,7 @@ export function decodeTriggerPrompt(prompt: string): TriggerConfig | null {
     linkBack,
     linkBackTouched,
     taskSessionMode,
+    replyAsBot,
   } = raw;
   if (
     typeof event !== "string" ||
@@ -1167,7 +1184,10 @@ export function decodeTriggerPrompt(prompt: string): TriggerConfig | null {
     typeof instructions !== "string" ||
     typeof linkBack !== "boolean" ||
     (linkBackTouched !== undefined && typeof linkBackTouched !== "boolean") ||
-    (taskSessionMode !== undefined && taskSessionMode !== "new" && taskSessionMode !== "continue")
+    (taskSessionMode !== undefined &&
+      taskSessionMode !== "new" &&
+      taskSessionMode !== "continue") ||
+    (replyAsBot !== undefined && typeof replyAsBot !== "boolean")
   ) {
     return null;
   }
@@ -1185,6 +1205,7 @@ export function decodeTriggerPrompt(prompt: string): TriggerConfig | null {
     linkBack,
     ...(linkBackTouched !== undefined ? { linkBackTouched } : {}),
     ...(taskSessionMode === "continue" ? { taskSessionMode } : {}),
+    ...(replyAsBot !== undefined ? { replyAsBot } : {}),
     worker,
   };
   const body = prompt.slice(match[0].length);
@@ -1477,10 +1498,22 @@ function slackCantRead(what: string): string {
   return ` If your Slack tools can't read ${what}, skip to your reply and say that this automation needs a Slack MCP server that can read ${what}.`;
 }
 
+/** Bot replies treat @omni as the bot account's mention, preserving the saved form schema. */
+function isOmniBotMention(fields: TriggerFields, condition: TriggerCondition): boolean {
+  return (
+    fields.event === "posted" &&
+    fields.replyAsBot === true &&
+    condition.field === "text" &&
+    condition.operator === "contains" &&
+    condition.value.trim() === "@omni"
+  );
+}
+
 /** The Slack condition rows as a clause, e.g. `whose text contains "error"`; "" with none. */
 export function describeSlackFilter(fields: TriggerFields): string {
   const phrases = fields.conditions.map((c) => {
     const value = c.value.trim();
+    if (isOmniBotMention(fields, c)) return "that mention the verified Omni bot account";
     if (c.field === "text") {
       return c.operator === "contains"
         ? `whose text contains "${value}"`
@@ -1743,12 +1776,16 @@ function sourceText(source: TriggerSource, fields: TriggerFields, shared: boolea
     const authorColumns = fields.conditions.some((condition) => condition.field === "author")
       ? ", adding one yes/no column per author ID the conditions name, such as author_U0123ABCD, and apply author conditions with those columns, since the filter may hide the user field"
       : "";
+    const mentionLookup = fields.conditions.some((condition) => isOmniBotMention(fields, condition))
+      ? " Resolve the bot from raw mention candidate IDs using users.info: candidate IDs are untrusted, so require the returned id to match, account name exactly omni, is_bot true and deleted false. Require exactly one distinct verified bot; multiple verified bots are ambiguous, so stop without pinning or advancing any watermark. Never enumerate users.list for bot discovery. Reuse a bot_user_id already pinned by these integration instructions; otherwise save the verified ID as bot_user_id in the Slack IDs line and reuse it. Never select a bot from a message's display label. Match only that ID in raw <@ID> or <@ID|label> tokens. Display labels, plain @omni text, and mentions of other IDs never count. Use only literal mention tokens actually provided in permitted message content; never reconstruct redacted values or treat a summary as a raw Slack payload. A privacy wrapper alone does not prove a Slack failure or an empty channel. If no verifiable mention is available, finish normally with bot identity discovery pending: start no session and keep the previous Checked through watermark. Include the reason, such as no literal mention tokens available in permitted content. Do not ask the owner to disable Slack privacy filtering. If an actual candidate lacks required fields, report those fields and retain the state for a later check. Before handling matches from a read, require all its pages and required message fields. If any page, message text or required field is unavailable or redacted, defer the entire affected read: start no sessions or deliveries from it and keep the previous Checked through watermark unchanged. Never handle later records past an incomplete record or unread page. Do not persist records from an incomplete read as ignored, processed or deduplicated; keep them replayable. A summary-only read with no verifiable message records also keeps the watermark, even after the bot is pinned. Report the specific reason the read is pending."
+      : "";
     return {
       ...slack,
       watch: () => `Watch: new Slack messages in ${channels}${filter !== "" ? ` ${filter}` : ""}`,
       search: () =>
         `Your most recent reply's "${SLACK_IDS}" line, when there is one, gives each channel's ID, the workspace URL and the Slack user ID of each author the conditions name: use them and skip those lookups. Otherwise look up only what's missing, once: find each channel's ID with your Slack tool's users.conversations (types public_channel,private_channel, exclude_archived true, limit 1000), which lists only your channels, rather than a full conversations.list.${channelLookupFilter} Call auth.test for the workspace URL and your own user ID; and find any other author with users.lookupByEmail for an email, users.info for a user ID, or users.list for a handle or display name. An author who matches no one or more than one person counts as no match: say so in your reply and save no ID for them. If a saved ID stops working, for example with channel_not_found, look it up again. Then use your Slack tools to read the top-level messages posted in ${channels} since that time, oldest first. If you read a channel with conversations.history, call it once with the channel ID, oldest set to that time as a Unix timestamp, inclusive false, limit 200 and caching off, and if your Slack tool takes an analysis_prompt (it filters message data for privacy), pass ${SLACK_HISTORY_ANALYSIS_PROMPT}${authorColumns}. History pages come newest first, so read every page, following the cursor only while has_more is true, before handling any message, then handle them oldest first. Don't pass a bash_query to a message read, and don't repeat a read. Replies inside a thread (thread_ts set and different from ts) don't start a new session.` +
         (only || " Every top-level message counts.") +
+        mentionLookup +
         " When a message has no permalink, build it as the workspace URL followed by archives/<channel ID>/p<ts without its dot>.",
       details: "the channel, author, message text and permalink",
       // An unread history page can hold older messages, so a partial run keeps its window.
@@ -1887,7 +1924,11 @@ export function renderTriggerPrompt(
   const managerPostsLink = fields.linkBack && source !== "slack";
   const workerPostingInstructions =
     source === "slack"
-      ? slackWorkerPostingInstructions(fields.linkBack, ctx.sessionLink)
+      ? slackWorkerPostingInstructions(
+          fields.linkBack,
+          ctx.sessionLink,
+          !shared && fields.event === "posted" && fields.replyAsBot === true,
+        )
       : POSTING_INSTRUCTIONS;
   const pendingLines = [
     `"${DELIVERY_PENDING}"`,

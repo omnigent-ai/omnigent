@@ -73,7 +73,7 @@ def identity_response(identity: ProjectIdentity, state: IdentitySessionState) ->
 
 
 def orchestrator_identity_response(
-    project: Project, state: IdentitySessionState
+    project: Project, state: IdentitySessionState | Literal["active"]
 ) -> dict[str, Any]:
     """The built-in Lead identity, backed by the project's main session.
 

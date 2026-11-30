@@ -118,7 +118,7 @@ def build_role_agent_bundle(
         patch["instructions"] = f"{base_text}\n\n{section}" if base_text else section
     if model is not None:
         patch["model"] = model
-    return edit_agent_bundle(bundle, AgentConfigPatch(**patch))
+    return edit_agent_bundle(bundle, AgentConfigPatch.model_validate(patch))
 
 
 def create_role_agent(

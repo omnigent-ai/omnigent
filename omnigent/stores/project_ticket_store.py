@@ -9,9 +9,9 @@ from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from itertools import batched
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
-from sqlalchemy import and_, case, delete, func, or_, select, union_all, update
+from sqlalchemy import CursorResult, and_, case, delete, func, or_, select, union_all, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
 
@@ -474,7 +474,7 @@ class ProjectTicketStore:
             SqlProject.id == _identifier(project_id),
         )
         project = session.scalar(stmt.with_for_update() if write else stmt)
-        if project_role(session, project, user_id) is None:
+        if project is None or project_role(session, project, user_id) is None:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
         if write:
             require_active_account(session, user_id)
@@ -649,7 +649,7 @@ class ProjectTicketStore:
                 )
                 .values(notification_state=NOTIFICATION_DIGEST)
             )
-            answered = bool(result.rowcount)
+            answered = bool(cast(CursorResult, result).rowcount)
         if own or quiet:
             state = NOTIFICATION_SKIPPED
         elif (
@@ -726,7 +726,7 @@ class ProjectTicketStore:
                 )
                 .group_by(SqlProjectTicketStageMove.ticket_id)
             ).all()
-        return dict(rows)
+        return dict(row._tuple() for row in rows)
 
     def completed_moves(
         self, project_id: str, *, user_id: str | None, since_epoch: int | None
@@ -1171,7 +1171,7 @@ class ProjectTicketStore:
                     SqlProjectTicket.id.in_([_identifier(ticket_id) for ticket_id in ticket_ids]),
                 )
             ).all()
-            return dict(rows)
+            return dict(row._tuple() for row in rows)
 
     @classmethod
     def _human_asks(cls, session: Session, ticket: SqlProjectTicket) -> builtins.list[_HumanAsk]:
@@ -2443,7 +2443,7 @@ class ProjectTicketStore:
     def unseen_activity(
         self, project_id: str, ticket_ids: builtins.list[str], *, user_id: str | None
     ) -> dict[str, dict[str, Any]]:
-        """Count each ticket's human-facing comments after the viewer's marker, excluding their own."""
+        """Count others' human-facing comments after the viewer's marker."""
         if len(ticket_ids) > TICKET_PAGE_MAX:
             raise OmnigentError("Too many tickets", code=ErrorCode.INVALID_INPUT)
         ids = sorted({_identifier(ticket_id) for ticket_id in ticket_ids})
@@ -3406,7 +3406,7 @@ class ProjectTicketStore:
                 )
                 .values(notification_state=NOTIFICATION_ESCALATED)
             )
-            return int(result.rowcount or 0)
+            return int(cast(CursorResult, result).rowcount or 0)
 
     def mark_notified_many(self, project_id: str, events: builtins.list[tuple[str, str]]) -> None:
         """Retire a delivered batch of ``(ticket_id, event_id)`` pairs in one transaction."""

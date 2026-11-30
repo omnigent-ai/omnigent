@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.errors import OmnigentError
 from omnigent.server import github_pr_intake
 
@@ -20,7 +21,7 @@ _FETCH_TIMEOUT_S = 6.0
 _FAILED_CONCLUSIONS = frozenset({"failure", "timed_out", "cancelled", "action_required"})
 _FAILED_STATES = frozenset({"failure", "error"})
 
-_cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
+_cache: WorkspaceScopedCache[str, tuple[float, dict[str, Any] | None]] = WorkspaceScopedCache()
 _lock = threading.Lock()
 
 Fetch = Callable[[str], Any]

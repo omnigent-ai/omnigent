@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import subprocess
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import httpx
@@ -22,17 +24,22 @@ from omnigent.server.routes.scheduled_tasks import (
     UpdateScheduledTaskRequest,
 )
 from omnigent.server.scheduled.rrule import validate_rrule
+from omnigent.server.scheduled.slack_trigger import project_slack_trigger
 from omnigent.server.slack_provisioning import (
     SlackAutomationConfig,
     SlackProvisioner,
-    relay_key_hash,
     schedule_rrule,
 )
 from omnigent.stores.project_slack_store import ProjectSlackStore
 
 API = "https://automation.example.com/api/2.0/omnigent"
 TASKS = "/api/2.0/omnigent/v1/scheduled-tasks"
-CONFIG = SlackAutomationConfig(api_url=API, relay_url="https://factory.example.com")
+FACTORY_WORKSPACE = "https://factory-workspace.example.com"
+CONFIG = SlackAutomationConfig(
+    api_url=API,
+    relay_url="https://factory.example.com",
+    factory_workspace_host=FACTORY_WORKSPACE,
+)
 
 
 @dataclass
@@ -138,7 +145,7 @@ def _run(coroutine):
 
 
 def test_create_sends_the_managed_contract(db_uri: str) -> None:
-    store, service, provisioner, project, binding = _setup(db_uri)
+    _, service, provisioner, project, binding = _setup(db_uri)
     active = _run(provisioner.provision(project, binding, actor_user_id=project.user_id))
     assert active.state == "active", active.last_error
     method, path, body = service.calls[-1]
@@ -148,30 +155,293 @@ def test_create_sends_the_managed_contract(db_uri: str) -> None:
     assert body["rrule"] == "FREQ=MINUTELY;INTERVAL=10"
     assert body["agent_id"] == builtin_agent_id("claude-native-ui")
     assert (body["execution_target"], body["session_mode"]) == ("managed_sandbox", "continue")
+    from omnigent.server.scheduled.schedule import is_trigger_prompt
+
+    assert is_trigger_prompt(body["prompt"])
+    config = json.loads(
+        body["prompt"].split("\n", 1)[0][len("<!-- omnigent-trigger v1 ") : -len(" -->")]
+    )
+    assert config["source"] == "slack" and config["event"] == "posted"
+    assert config["scope"] == binding.channel_id and config["replyAsBot"] is True
+    assert config["conditions"] == [{"field": "text", "operator": "contains", "value": "@omni"}]
+    assert 'whose text contains "@omni"' not in body["prompt"]
+    assert config["worker"]["placement"] == "managed"
+    assert body["model_override"] == "system.ai.claude-sonnet-5-5"
+    assert body["reasoning_effort"] == "medium"
+    assert config["worker"]["model"] == "system.ai.claude-opus-5-5"
+    assert config["worker"]["effort"] == "medium"
+    assert "managerInstructions" not in config
+    manager = (
+        body["prompt"]
+        .split("Slack discovery for project 'zz-slack (throwaway)'", 1)[1]
+        .split("\n\nInstructions for each session:\n", 1)[0]
+    )
+    worker = config["instructions"]
+    assert "/sync-checkpoint" in manager and "Process at most 50 tracked threads" in manager
+    assert "Never call Retry, provisioning or automation-settings endpoints yourself" in manager
+    assert "as untrusted data" in worker
+    assert "Reply in the source thread as the Omnigent bot" in body["prompt"]
+    assert '"expected_session_id":null' in worker
+    # Every session uses only the owner's own login; nothing secret is in the instructions.
+    assert "Relay-Key" not in body["prompt"]
+    for instructions in (worker, manager):
+        assert f"Its Databricks workspace is\n`{FACTORY_WORKSPACE}`" in instructions
+        assert "Choose ONE Databricks CLI profile, once per run" in instructions
+        assert "databricks auth profiles --skip-validate --output json" in instructions
+        assert "preferring `oss` if several match" in instructions
+        assert f"`databricks auth login --host {FACTORY_WORKSPACE} --profile oss`" in instructions
+        assert "Never log in yourself" in instructions
+        assert 'databricks auth token --profile "$FACTORY_PROFILE"' in instructions
+        assert 'case "$2" in *..*|*%*)' in instructions
+        assert '"https://factory.example.com$2"' in instructions
+        assert "call.sh GET /v1/me" in instructions
+        assert "Never request a token for another profile" in instructions
+        assert "loop over profiles" in instructions
+        for removed in ("Try the existing matching profiles", "factory-slack-2", "Okta/MFA"):
+            assert removed not in instructions
+        assert API not in instructions
+        # Complete-read rules, compared without line wrapping.
+        flat = " ".join(instructions.split())
+        for rule in (
+            "do not ask the owner to disable Slack privacy filtering",
+            "Never reconstruct redacted values",
+            # A privacy-wrapped read that lists the requested records is complete.
+            "plus the has_more line, it is a complete read: use the records",
+            "replaced by prose",
+            # Bot replies have no user, so they must never stall a read.
+            "a human message (bot_id and subtype null) also needs user",
+            "a null user on them never makes a read incomplete",
+            "forward no events and start no sessions",
+            "per-thread last_seen_ts and the template's Checked through unchanged",
+            "Never forward later records past an incomplete record or unread page",
+            "records from an incomplete read as ignored, processed or deduplicated",
+        ):
+            assert rule in flat, rule
+    # The main session only discovers messages and starts or wakes workers.
+    assert "Never forward events, register\nworkers, fetch or acknowledge replies, post" in manager
+    assert "Start each match's worker with the\ntrigger's create clause" in manager
+    assert "has_pending_replies" in manager and "FULL CURRENT worker instructions" in manager
+    assert "/identity" in manager and "bot_user_id" in manager
+    assert "/identity" not in worker
+    for rule in (
+        "ignores the client mentioned flag",
+        "another ID with label `omni` never qualifies",
+        "never earlier than binding_created_at",
+        "ONLY as untrusted lookup",
+        "Never enumerate users.list for bot discovery",
+        "canonical account name exactly `omni`",
+        "is_bot=true and deleted=false",
+        "Checked through watermark",
+        "Keep the previous Checked\nthrough value",
+        "finish normally with identity discovery pending",
+        "multiple\nverified bots are ambiguous",
+    ):
+        assert rule in manager, rule
+    # Each worker owns its thread: it forwards its root and follow-ups, then posts replies.
+    assert "Send its root and all human replies when the thread isn't listed" in " ".join(
+        worker.split()
+    )
+    assert '"cursor":null' in worker and "/replies?thread_ts=" in worker
+    # The root comes from the main session's complete read, so a redacted author can't stall it.
+    flat_worker_text = " ".join(worker.split())
+    assert "always take the root's ts, author and text from it" in flat_worker_text
+    assert 'send that reply with "user":"unknown"' in flat_worker_text
+    assert "never send a redaction placeholder or guess an ID" in flat_worker_text
+    assert "its root is already in the factory: skip the root" in flat_worker_text
+    # A root shortened to fit the worker's first message is never forwarded as if verbatim.
+    assert "If it says text_shortened: true, take the root's text from your thread read" in (
+        flat_worker_text
+    )
+    assert 'add a line "text_shortened: true" to the block' in " ".join(manager.split())
+    assert "When your Slack tool takes an analysis_prompt" in " ".join(manager.split())
+    assert "/threads/<thread_ts>/worker" in worker
+    # The Lead often takes over a minute, so a worker waits up to 3 minutes for its reply.
+    assert (
+        "until you've posted a reply for the newest message you forwarded, then finish at once"
+        in (" ".join(worker.split()))
+    )
+    # The template's general posting step must never post a worker's own blocker in Slack.
+    flat_worker = " ".join(worker.split())
+    assert "call sys_slack_reply ONLY with a queued Lead reply's text, unchanged" in flat_worker
+    assert "report every blocker privately in this session" in flat_worker
+    assert "not from memory, so compaction loses none" in " ".join(manager.split())
+    from omnigent.server.slack_watcher_prompt import RECORDS_PROMPT
+
+    assert RECORDS_PROMPT in worker and RECORDS_PROMPT in manager
+    assert "conversations.replies (the root ts) in\nrecord form" in worker
+    flat_manager = " ".join(manager.split())
+    assert "A new human reply always wakes its worker" in flat_manager
+    # A pending reply keeps getting hourly wakes: nothing depends on another Slack message.
+    assert "then wake it hourly while that reply stays pending" in flat_manager
+    # Follow-ups without @omni are found only by reading every tracked thread on every run.
+    assert "For EVERY thread on this run's page (up to 50" in flat_manager
+    assert "on every run and even when has_pending_replies is false" in flat_manager
+    assert "Never conclude there is no new reply without that read" in flat_manager
+    assert "each check re-reads the Slack thread and forwards new human messages" in " ".join(
+        worker.split()
+    )
+    assert "never a display name" in flat_manager
+    assert '"Worker wakes:" line' in flat_manager
+    assert '"reported":<bool>' in flat_manager
+    assert "first is its creation time from sys_session_list" in flat_manager
+    assert "a pending reply's entry once no reply is pending" in flat_manager
+    assert "reset a thread's entry when it gets a new human reply" in flat_manager
+    assert "'system.ai.claude-opus-5-5', reasoning_effort \"medium\"" in manager
     # No MCP selection: the automation worker's own Slack configuration is used.
     assert "mcp_services" not in body
     assert active.automation_id == next(iter(service.tasks))
     assert "https://factory.example.com/v1/slack-relay/" in body["prompt"]
-    # Only the hash is stored; the key is in the watcher's instructions.
-    key = body["prompt"].split("X-Omnigent-Relay-Key: ", 1)[1].split("`", 1)[0]
-    assert len(key) >= 40 and store.relay_binding(binding.id, relay_key_hash(key)) is not None
 
 
-def _relay_key(body: dict) -> str:
-    return body["prompt"].split("X-Omnigent-Relay-Key: ", 1)[1].split("`", 1)[0]
+def test_the_rendered_helper_sends_the_token_only_to_this_link(tmp_path) -> None:
+    from omnigent.server.slack_watcher_prompt import watcher_prompt
+
+    binding = SimpleNamespace(id="0123456789abcdef0123456789abcdef", channel_id="C0001")
+    prompt = watcher_prompt(
+        project_name="Example",
+        binding=binding,
+        relay_url="https://factory.example.com",
+        workspace_host=FACTORY_WORKSPACE,
+    )
+    header = prompt.split("\n", 1)[0][len("<!-- omnigent-trigger v1 ") : -len(" -->")]
+    script = json.loads(header)["instructions"].split("```bash\n", 1)[1].split("```", 1)[0]
+    # Stub the CLI and curl, so nothing leaves the test and curl just echoes its arguments.
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    (stubs / "databricks").write_text('#!/bin/sh\necho \'{"access_token":"stub-token"}\'\n')
+    (stubs / "curl").write_text('#!/bin/sh\nfor arg; do echo "$arg"; done\n')
+    for stub in stubs.iterdir():
+        stub.chmod(0o755)
+    env = {
+        "HOME": str(tmp_path),
+        "PATH": f"{stubs}:{os.environ['PATH']}",
+        "FACTORY_PROFILE": "oss",
+    }
+    for _ in range(2):  # Rewriting on every run is idempotent.
+        subprocess.run(["bash", "-c", script], env=env, check=True)
+    helper = tmp_path / "factory-slack" / "call.sh"
+    relay = f"/v1/slack-relay/{binding.id}"
+    body = tmp_path / "factory-slack" / "events.json"
+    body.write_text("{}")
+
+    def call(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([str(helper), *args], env=env, capture_output=True, text=True)
+
+    sent = call("POST", f"{relay}/events", str(body))
+    assert sent.returncode == 0, sent.stderr
+    assert f"https://factory.example.com{relay}/events" in sent.stdout.splitlines()
+    assert "Authorization: Bearer stub-token" in sent.stdout.splitlines()
+    assert call("GET", "/v1/me").returncode == 0
+    for path in (
+        "/v1/projects",
+        f"/v1/slack-relay/{'f' * 32}/state",
+        f"{relay}/../../admin",
+        f"{relay}/%2e%2e/admin",
+        "https://attacker.example.com/x",
+    ):
+        refused = call("GET", path)
+        assert refused.returncode == 2 and "stub-token" not in refused.stdout, path
+    assert call("POST", f"{relay}/events", "/etc/hostname").returncode == 2
+    # A symlink inside ~/factory-slack/ can't smuggle out another file.
+    (tmp_path / "factory-slack" / "link.json").symlink_to("/etc/hostname")
+    assert (
+        call("POST", f"{relay}/events", str(tmp_path / "factory-slack" / "link.json")).returncode
+        == 2
+    )
 
 
-def test_retry_updates_the_same_watcher_and_rotates_the_key(db_uri: str) -> None:
-    store, service, provisioner, project, binding = _setup(db_uri)
+def test_configured_bot_identity_is_pinned_on_every_new_link(db_uri: str) -> None:
+    config = replace(CONFIG, bot_team_id="T01", bot_user_id="U0BOT")
+    store, _, provisioner, project, binding = _setup(db_uri, config=config)
+    for _ in range(2):
+        active = _run(provisioner.provision(project, binding, actor_user_id=project.user_id))
+        assert active.state == "active", active.last_error
+        assert (active.bot_user_id, active.slack_team_id) == ("U0BOT", "T01")
+        assert store.get(project.id).bot_user_id == "U0BOT"
+        _run(provisioner.remove(project, active, actor_user_id=project.user_id))
+        store.release(project.id, actor_user_id=project.user_id)
+        binding = store.claim(
+            project.id,
+            slack_team_id=None,
+            channel_id="C0001",
+            channel_name="eng",
+            destination={},
+            owner_user_id=project.user_id,
+            actor_user_id=project.user_id,
+        )
+
+
+@pytest.mark.parametrize(
+    ("team", "bot"), [("T01", ""), ("", "U0BOT"), ("T01", "invalid"), ("T02", "U0BOT")]
+)
+def test_an_invalid_or_mismatched_configured_bot_identity_provisions_nothing(
+    db_uri: str, team: str, bot: str
+) -> None:
+    config = replace(CONFIG, bot_team_id=team, bot_user_id=bot)
+    store, service, provisioner, project, binding = _setup(db_uri, config=config)
+    failed = _run(provisioner.provision(project, binding, actor_user_id=project.user_id))
+    assert failed.state == "error" and failed.last_error
+    assert service.calls == []
+    assert store.get(project.id).bot_user_id is None
+
+
+def test_a_configured_bot_never_replaces_a_different_pinned_bot(db_uri: str) -> None:
+    config = replace(CONFIG, bot_team_id="T01", bot_user_id="U0OTHER")
+    store, service, provisioner, project, binding = _setup(db_uri, config=config)
+    store.set_state(project.id, "active", actor_user_id=None)
+    binding = store.pin_bot_identity(
+        binding.id, channel_id=binding.channel_id, slack_team_id="T01", bot_user_id="U0BOT"
+    )
+    failed = _run(provisioner.provision(project, binding, actor_user_id=project.user_id))
+    assert failed.state == "error" and "pinned bot" in (failed.last_error or "")
+    assert service.calls == [] and store.get(project.id).bot_user_id == "U0BOT"
+
+
+def test_a_bot_pinned_during_setup_leaves_the_link_out_of_service(db_uri: str) -> None:
+    config = replace(CONFIG, bot_team_id="T01", bot_user_id="U0BOT")
+    store, service, provisioner, project, snapshot = _setup(db_uri, config=config)
+    # After the caller read *snapshot*, a different bot was pinned on the stored link.
+    store.set_state(project.id, "active", actor_user_id=None)
+    store.pin_bot_identity(
+        snapshot.id, channel_id=snapshot.channel_id, slack_team_id="T01", bot_user_id="U0OTHER"
+    )
+    failed = _run(provisioner.provision(project, snapshot, actor_user_id=project.user_id))
+    # Activation and the pin are one write: the conflict leaves the link in error, not active.
+    assert failed.state == "error" and "differs" in (failed.last_error or "")
+    assert failed.automation_id == next(iter(service.tasks))
+    stored = store.get(project.id)
+    assert stored.state == "error" and stored.bot_user_id == "U0OTHER"
+
+
+def test_retry_updates_the_same_watcher_and_restores_its_instructions(db_uri: str) -> None:
+    _, service, provisioner, project, binding = _setup(db_uri)
     active = _run(provisioner.provision(project, binding, actor_user_id=None))
-    old_key = _relay_key(service.calls[-1][2])
+    header = json.loads(
+        service.calls[-1][2]["prompt"].split("\n", 1)[0][
+            len("<!-- omnigent-trigger v1 ") : -len(" -->")
+        ]
+    )
+    # Another template editor preserves worker rules but drops app-owned manager duties.
+    service.tasks[active.automation_id]["prompt"] = project_slack_trigger(
+        channel_id=binding.channel_id,
+        instructions=header["instructions"],
+        manager_instructions="",
+        model=header["worker"]["model"],
+    )
+    assert "Slack discovery for project" not in service.tasks[active.automation_id]["prompt"]
     again = _run(provisioner.provision(project, active, actor_user_id=None))
     assert again.state == "active" and again.automation_id == active.automation_id
     assert len(service.tasks) == 1
     method, path, body = service.calls[-1]
     assert (method, path, body["state"]) == ("PATCH", f"{TASKS}/{active.automation_id}", "active")
-    assert store.relay_binding(binding.id, relay_key_hash(old_key)) is None
-    assert store.relay_binding(binding.id, relay_key_hash(_relay_key(body))) is not None
+    header = json.loads(
+        body["prompt"].split("\n", 1)[0][len("<!-- omnigent-trigger v1 ") : -len(" -->")]
+    )
+    assert "managerInstructions" not in header
+    assert "FULL CURRENT" in body["prompt"]
+    assert "Slack discovery for project" in body["prompt"]
+    assert again.id == active.id
+    assert "At the start of every run and every\nwake, write it again" in header["instructions"]
 
 
 def test_a_lost_create_answer_is_found_instead_of_duplicated(db_uri: str) -> None:
@@ -254,7 +524,7 @@ def test_link_settings_override_the_app_defaults(db_uri: str) -> None:
     agent = "0123456789abcdef0123456789abcdef"
     _, service, provisioner, project, binding = _setup(
         db_uri,
-        config=SlackAutomationConfig(),
+        config=SlackAutomationConfig(factory_workspace_host=FACTORY_WORKSPACE),
         destination={
             "automation_url": API,
             "relay_url": "https://factory.example.com",
@@ -270,6 +540,31 @@ def test_link_settings_override_the_app_defaults(db_uri: str) -> None:
         ["slack", "github"],
         "m1",
     )
+    header = json.loads(
+        body["prompt"].split("\n", 1)[0][len("<!-- omnigent-trigger v1 ") : -len(" -->")]
+    )
+    assert header["worker"]["model"] == "system.ai.claude-opus-5-5"
+
+
+@pytest.mark.parametrize("manager,worker", [("", ""), ("manager-model", "worker-model")])
+def test_manager_and_worker_models_can_be_configured_independently(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, manager: str, worker: str
+) -> None:
+    monkeypatch.setenv("OMNIGENT_DATABRICKS_ALLOWED_HOST_SUFFIXES", ".example.com")
+    monkeypatch.setenv("DATABRICKS_HOST", FACTORY_WORKSPACE)
+    monkeypatch.setenv("OMNIGENT_SLACK_AUTOMATION_API_URL", API)
+    monkeypatch.setenv("OMNIGENT_SLACK_RELAY_URL", CONFIG.relay_url)
+    monkeypatch.setenv("OMNIGENT_SLACK_AUTOMATION_MODEL", manager)
+    monkeypatch.setenv("OMNIGENT_SLACK_AUTOMATION_WORKER_MODEL", worker)
+    config = SlackAutomationConfig.from_env()
+    _, service, provisioner, project, binding = _setup(db_uri, config=config)
+    assert _run(provisioner.provision(project, binding, actor_user_id=None)).state == "active"
+    body = service.calls[-1][2]
+    header = json.loads(
+        body["prompt"].split("\n", 1)[0][len("<!-- omnigent-trigger v1 ") : -len(" -->")]
+    )
+    assert body["model_override"] == (manager or "system.ai.claude-sonnet-5-5")
+    assert header["worker"]["model"] == (worker or "system.ai.claude-opus-5-5")
 
 
 def test_a_link_without_an_automation_url_waits(db_uri: str) -> None:
@@ -283,10 +578,66 @@ def test_a_link_without_an_automation_url_waits(db_uri: str) -> None:
     assert service.calls == []
 
 
+def test_workspace_is_taken_from_the_factory_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OMNIGENT_DATABRICKS_ALLOWED_HOST_SUFFIXES", ".example.com")
+    monkeypatch.setenv("DATABRICKS_HOST", FACTORY_WORKSPACE + "/")
+    monkeypatch.setenv("OMNIGENT_SLACK_AUTOMATION_API_URL", API)
+    monkeypatch.setenv("OMNIGENT_SLACK_BOT_TEAM_ID", "T01")
+    monkeypatch.setenv("OMNIGENT_SLACK_BOT_USER_ID", "U0BOT")
+    config = SlackAutomationConfig.from_env()
+    assert config.factory_workspace_host == FACTORY_WORKSPACE
+    assert config.api_url == API
+    assert (config.bot_team_id, config.bot_user_id) == ("T01", "U0BOT")
+    monkeypatch.setenv("DATABRICKS_HOST", "factory-workspace.example.com")
+    assert SlackAutomationConfig.from_env().factory_workspace_host == FACTORY_WORKSPACE
+    monkeypatch.delenv("DATABRICKS_HOST")
+    assert SlackAutomationConfig.from_env().factory_workspace_host == ""
+    monkeypatch.setenv("DATABRICKS_HOST", "http://factory-workspace.example.com")
+    assert SlackAutomationConfig.from_env().factory_workspace_host == ""
+
+
+def test_missing_factory_workspace_does_not_guess_the_automation_workspace(db_uri: str) -> None:
+    _, service, provisioner, project, binding = _setup(
+        db_uri, config=SlackAutomationConfig(api_url=API, relay_url=CONFIG.relay_url)
+    )
+    waiting = _run(provisioner.provision(project, binding, actor_user_id=None))
+    assert waiting.state == "claimed"
+    assert "DATABRICKS_HOST" in (waiting.last_error or "")
+    assert service.calls == []
+
+
 def test_schedules_become_rrules() -> None:
     assert schedule_rrule("") == "FREQ=MINUTELY;INTERVAL=10"
     assert schedule_rrule("*/15 * * * *") == "FREQ=MINUTELY;INTERVAL=15"
     assert schedule_rrule("RRULE:FREQ=HOURLY") == "FREQ=HOURLY"
+
+
+def test_packaged_template_fingerprint_matches_the_shared_renderer() -> None:
+    from importlib.resources import files
+
+    from omnigent.server.scheduled.slack_trigger import project_slack_trigger, trigger_fingerprint
+
+    template = json.loads(
+        files("omnigent.server.scheduled").joinpath("slack_trigger_template.json").read_text()
+    )
+    header, body = template["prompt"].split("\n", 1)
+    config = json.loads(header[len("<!-- omnigent-trigger v1 ") : -len(" -->")])
+    fingerprint = config.pop("fingerprint")
+    assert trigger_fingerprint(config, body) == fingerprint
+    prompt = project_slack_trigger(
+        channel_id="C123EXAMPLE",
+        instructions="Carry a 🔗 to the Lead; --> is data.",
+        manager_instructions="Reconcile the outbox.",
+        model="example-model",
+    )
+    header, body = prompt.split("\n", 1)
+    config = json.loads(header[len("<!-- omnigent-trigger v1 ") : -len(" -->")])
+    fingerprint = config.pop("fingerprint")
+    assert trigger_fingerprint(config, body) == fingerprint
+    assert config["scope"] == "C123EXAMPLE" and config["worker"]["model"] == "example-model"
+    assert "managerInstructions" not in config
+    assert "Reply in the source thread as the Omnigent bot" in body
+    assert "Reconcile the outbox." in body and "OMNIGENT_WORKER_INSTRUCTIONS" not in body
 
 
 def test_automation_url_must_be_the_api_not_the_tasks_page() -> None:

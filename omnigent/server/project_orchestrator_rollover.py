@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 from starlette.datastructures import Headers
 from starlette.requests import Request
 
+from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.util.uuid import normalize_uuid
@@ -58,11 +59,11 @@ _TICKET_UPDATE_PREFIX = (
 )
 
 # Old main session id -> pending rollover task (wait for idle, then switch).
-_pending: dict[str, asyncio.Task[None]] = {}
+_pending: WorkspaceScopedCache[str, asyncio.Task[None]] = WorkspaceScopedCache()
 # Project id -> old main session id while a rollover is pending or switching.
-_project_rollovers: dict[str, str] = {}
+_project_rollovers: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
 # Old main session id -> future resolving to the successor id during the switch.
-_switching: dict[str, asyncio.Future[str | None]] = {}
+_switching: WorkspaceScopedCache[str, asyncio.Future[str | None]] = WorkspaceScopedCache()
 
 
 def rollover_in_progress(project_id: str) -> bool:
@@ -162,7 +163,7 @@ async def resolve_message_target(
             router = await router_session_id(request.app, project, request=request)
             if router is not None and router != normalized:
                 return router, normalized
-    if project is None or project.main_session_id in (None, normalized):
+    if project is None or project.main_session_id is None or project.main_session_id == normalized:
         if conv is None and project is not None:
             raise OmnigentError(
                 "This project's lead was deleted and has no successor yet",
@@ -221,7 +222,7 @@ async def authorize_rollover(
     )
 
     conversations, projects, _, _ = _stores(request.app)
-    if not user_id and permission_store is None:
+    if not user_id or permission_store is None:
         raise OmnigentError("Rolling over requires an owner", code=ErrorCode.FORBIDDEN)
     project = (
         await asyncio.to_thread(projects.get, conv.project_id, user_id=user_id)
@@ -710,7 +711,7 @@ async def _forward_late_messages(
     except Exception:
         _logger.warning("Could not read late messages for %s", old_id, exc_info=True)
         return
-    for item in list(getattr(page, "data", page) or []):
+    for item in page.data:
         if getattr(item.data, "role", None) != "user":
             continue
         text = _item_text(item)

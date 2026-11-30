@@ -32,9 +32,10 @@ from omnigent.db.utils import (
 )
 from omnigent.errors import ErrorCode, OmnigentError
 
-# Threads quiet for longer than this are no longer re-read each run.
-THREAD_OPEN_SECONDS = 7 * 24 * 3600
 OPEN_THREADS_MAX = 50
+# Watchers send this author when Slack's privacy filter hid a reply's user ID.
+ANONYMOUS_AUTHOR = "unknown"
+THREAD_OPEN_SECONDS = 7 * 24 * 3600
 BATCH_LIMIT = 40
 REPLY_LEASE_SECONDS = 300
 REPLY_ATTEMPTS_MAX = 3
@@ -86,9 +87,10 @@ class SlackRelayStore:
             engine, query_name_prefix="omnigent.project_slack_relay_store", immediate=True
         )
 
-    def state(self, binding_id: str) -> dict[str, Any]:
+    def state(
+        self, binding_id: str, *, after: str | None = None, paged: bool = False
+    ) -> dict[str, Any]:
         """What the watcher reads first: its cursor and the threads to re-read."""
-        since = now_epoch() - THREAD_OPEN_SECONDS
         with self._session("read_slack_relay_state") as session:
             binding = session.get(SqlProjectSlackBinding, (current_workspace_id(), binding_id))
             threads = session.scalars(
@@ -96,19 +98,93 @@ class SlackRelayStore:
                 .where(
                     SqlProjectSlackThread.workspace_id == current_workspace_id(),
                     SqlProjectSlackThread.binding_id == binding_id,
-                    SqlProjectSlackThread.updated_at >= since,
+                    *(
+                        [SqlProjectSlackThread.thread_ts > (after or "")]
+                        if paged
+                        else [
+                            SqlProjectSlackThread.updated_at >= now_epoch() - THREAD_OPEN_SECONDS
+                        ]
+                    ),
                 )
-                .order_by(SqlProjectSlackThread.updated_at.desc())
-                .limit(OPEN_THREADS_MAX)
+                .order_by(
+                    SqlProjectSlackThread.thread_ts
+                    if paged
+                    else SqlProjectSlackThread.updated_at.desc()
+                )
+                .limit(OPEN_THREADS_MAX + 1)
             ).all()
+            page = threads[:OPEN_THREADS_MAX]
+            pending_threads = set(
+                session.scalars(
+                    select(SqlProjectSlackOutbox.thread_ts).where(
+                        SqlProjectSlackOutbox.workspace_id == current_workspace_id(),
+                        SqlProjectSlackOutbox.binding_id == binding_id,
+                        SqlProjectSlackOutbox.thread_ts.in_([thread.thread_ts for thread in page]),
+                        SqlProjectSlackOutbox.state.in_(("pending", "claimed", "uncertain")),
+                    )
+                ).all()
+            )
             return {
                 "cursor": binding.channel_cursor if binding is not None else None,
+                "created_at": binding.created_at if binding is not None else None,
+                "sync_cursor": binding.thread_sync_cursor if binding is not None else None,
                 "threads": [
-                    {"thread_ts": thread.thread_ts, "last_seen_ts": thread.last_seen_ts}
-                    for thread in threads
+                    {
+                        "thread_ts": thread.thread_ts,
+                        "last_seen_ts": thread.last_seen_ts,
+                        "worker_session_id": thread.worker_session_id,
+                        "has_pending_replies": thread.thread_ts in pending_threads,
+                    }
+                    for thread in page
                 ],
                 "batch_limit": BATCH_LIMIT,
+                "next_cursor": page[-1].thread_ts
+                if paged and len(threads) > OPEN_THREADS_MAX
+                else None,
             }
+
+    def checkpoint_sync(self, binding_id: str, cursor: str | None) -> None:
+        """Save a manager's batch position so a restart doesn't starve later threads."""
+
+        def write(session: Session) -> None:
+            binding = session.get(SqlProjectSlackBinding, (current_workspace_id(), binding_id))
+            if binding is not None:
+                binding.thread_sync_cursor = cursor
+
+        run_write_transaction(self._session_immediate, "checkpoint_slack_thread_sync", write)
+
+    def register_worker(
+        self,
+        binding_id: str,
+        thread_ts: str,
+        session_id: str,
+        *,
+        expected_session_id: str | None = None,
+    ) -> str:
+        """Assign a thread's transport worker without overwriting a concurrent registration."""
+
+        def write(session: Session) -> str:
+            row = session.scalar(
+                select(SqlProjectSlackThread)
+                .where(
+                    SqlProjectSlackThread.workspace_id == current_workspace_id(),
+                    SqlProjectSlackThread.binding_id == binding_id,
+                    SqlProjectSlackThread.thread_ts == thread_ts,
+                )
+                .with_for_update()
+            )
+            if row is None:
+                raise OmnigentError("No such Slack thread", code=ErrorCode.NOT_FOUND)
+            if row.worker_session_id not in (None, session_id, expected_session_id):
+                raise OmnigentError(
+                    "This thread already has a transport worker", code=ErrorCode.CONFLICT
+                )
+            row.worker_session_id = session_id
+            return session_id
+
+        return run_write_transaction(
+            self._session_immediate, "register_slack_thread_worker", write
+        )
 
     def classify(
         self, binding_id: str, events: list[SlackEvent]
@@ -226,12 +302,13 @@ class SlackRelayStore:
         render: Any,
         *,
         ticket_id: str | None = None,
+        needs_response: bool = False,
     ) -> str:
         """Queue a reply for *thread_ts*; returns its id.
 
         ``render(reply_id, mention_user)`` builds the Slack text; *mention_user*
-        is the thread's root author the first time a request is answered, else
-        ``None``, so they are pinged once per new request.
+        is the thread's root author when the reply *needs_response* from them,
+        at most once per new request, else ``None``.
 
         :raises OmnigentError: ``NOT_FOUND`` when the project isn't in that thread.
         """
@@ -247,7 +324,12 @@ class SlackRelayStore:
                     code=ErrorCode.NOT_FOUND,
                 )
             mention = None
-            if thread.mentioned_request_ts != thread.request_ts:
+            # A hidden root author can't be tagged; their next real request still can be.
+            if (
+                needs_response
+                and thread.root_user != ANONYMOUS_AUTHOR
+                and thread.mentioned_request_ts != thread.request_ts
+            ):
                 mention = thread.root_user
                 thread.mentioned_request_ts = thread.request_ts
             if ticket_id is not None:
@@ -270,7 +352,9 @@ class SlackRelayStore:
 
         return run_write_transaction(self._session_immediate, "enqueue_slack_reply", write)
 
-    def claim_replies(self, binding_id: str, *, limit: int = 10) -> list[RelayReply]:
+    def claim_replies(
+        self, binding_id: str, *, limit: int = 10, thread_ts: str | None = None
+    ) -> list[RelayReply]:
         """Lease up to *limit* replies to post, oldest first.
 
         A reply whose earlier lease ran out, or whose post was uncertain, comes
@@ -285,6 +369,7 @@ class SlackRelayStore:
                     SqlProjectSlackOutbox.workspace_id == current_workspace_id(),
                     SqlProjectSlackOutbox.binding_id == binding_id,
                     SqlProjectSlackOutbox.state.in_(("pending", "claimed", "uncertain")),
+                    *([SqlProjectSlackOutbox.thread_ts == thread_ts] if thread_ts else []),
                 )
                 .order_by(SqlProjectSlackOutbox.created_at)
                 .limit(max(limit * 3, limit))

@@ -5,9 +5,37 @@ from __future__ import annotations
 import uuid
 from types import SimpleNamespace
 
-from omnigent.server.routes.slack_relay import delivery_id, render_reply, slack_text
+import pytest
+
+from omnigent.server.routes.slack_relay import (
+    delivery_id,
+    lead_turn_text,
+    mentions_bot,
+    rate_limit_key,
+    render_reply,
+    slack_text,
+)
 from omnigent.stores.project_slack_relay_store import SlackEvent, SlackRelayStore
 from omnigent.stores.project_slack_store import ProjectSlackStore
+
+
+@pytest.mark.parametrize(
+    ("text", "matches"),
+    [
+        ("<@U0BOT> help", True),
+        ("<@U0BOT|omni> help", True),
+        ("<@U0BOT|renamed> help", True),
+        ("<@U0OTHER> help", False),
+        ("<@U0OTHER|omni> help", False),
+        ("<@U0BOTEXTRA> help", False),
+        ("@omni help", False),
+        ("&lt;@U0BOT&gt; help", False),
+        ("<!here> help", False),
+        ("<@U0BOT|omni> and <@U0OTHER>", True),
+    ],
+)
+def test_mentions_match_only_the_pinned_slack_user(text: str, matches: bool) -> None:
+    assert mentions_bot(text, "U0BOT") is matches
 
 
 def _event(ts: str, *, thread: str | None = None, mentioned: bool = False, user: str = "U1"):
@@ -49,7 +77,14 @@ def test_mentions_start_threads_and_follow_ups_need_no_mention(db_uri: str) -> N
     assert deliver == [follow_up] and skip == []  # the root is already handled
     state = relay.state(binding)
     assert state["cursor"] == "1700000000.000200"
-    assert state["threads"] == [{"thread_ts": root.ts, "last_seen_ts": root.ts}]
+    assert state["threads"] == [
+        {
+            "thread_ts": root.ts,
+            "last_seen_ts": root.ts,
+            "worker_session_id": None,
+            "has_pending_replies": False,
+        }
+    ]
 
 
 def test_cursor_only_moves_forward(db_uri: str) -> None:
@@ -60,7 +95,7 @@ def test_cursor_only_moves_forward(db_uri: str) -> None:
     assert relay.state(binding)["cursor"] == "1700000005.000000"
 
 
-def test_root_author_is_mentioned_once_per_request(db_uri: str) -> None:
+def test_root_author_is_tagged_only_when_a_reply_needs_their_answer(db_uri: str) -> None:
     relay = SlackRelayStore(db_uri)
     binding = _binding(db_uri)
     root = _event("1700000000.000100", mentioned=True)
@@ -71,13 +106,16 @@ def test_root_author_is_mentioned_once_per_request(db_uri: str) -> None:
         mentions.append(mention)
         return f"reply {reply_id}"
 
+    # An answer or status update never tags; a reply needing a response tags once per request.
     relay.enqueue_reply(binding, root.ts, render)
-    relay.enqueue_reply(binding, root.ts, render)
+    relay.enqueue_reply(binding, root.ts, render, needs_response=True)
+    relay.enqueue_reply(binding, root.ts, render, needs_response=True)
     # A new message in the thread is a new request: one more mention.
     follow_up = _event("1700000002.000100", thread=root.ts, user="U2")
     relay.commit(binding, delivered=[follow_up], skipped=[], cursor=None)
     relay.enqueue_reply(binding, root.ts, render)
-    assert mentions == ["U1", None, "U1"]
+    relay.enqueue_reply(binding, root.ts, render, needs_response=True)
+    assert mentions == [None, "U1", None, None, "U1"]
 
 
 def test_outbox_lease_uncertain_and_retry(db_uri: str) -> None:
@@ -109,6 +147,64 @@ def test_failed_replies_retry_then_stop(db_uri: str) -> None:
         relay.claim_replies(binding)
         states.append(relay.ack_reply(binding, reply_id, failed="channel_not_found"))
     assert states == ["pending", "pending", "failed"]
+
+
+def test_workers_only_lease_their_own_thread_and_registration_survives_restart(
+    db_uri: str,
+) -> None:
+    from omnigent.errors import OmnigentError
+
+    relay = SlackRelayStore(db_uri)
+    binding = _binding(db_uri)
+    roots = [_event(f"170000000{i}.000100", mentioned=True) for i in range(2)]
+    relay.commit(binding, delivered=roots, skipped=[], cursor=None)
+    ids = [relay.enqueue_reply(binding, root.ts, lambda *_: "reply") for root in roots]
+    relay.register_worker(binding, roots[0].ts, "12345")
+    assert relay.register_worker(binding, roots[0].ts, "12345") == "12345"
+    restarted = SlackRelayStore(db_uri)
+    assert restarted.state(binding)["threads"][0]["worker_session_id"] == "12345"
+    with pytest.raises(OmnigentError, match="already has a transport worker"):
+        restarted.register_worker(binding, roots[0].ts, "67890")
+    with pytest.raises(OmnigentError, match="already has a transport worker"):
+        restarted.register_worker(binding, roots[0].ts, "67890", expected_session_id="99999")
+    restarted.register_worker(binding, roots[0].ts, "67890", expected_session_id="12345")
+    assert [reply.id for reply in restarted.claim_replies(binding, thread_ts=roots[1].ts)] == [
+        ids[1]
+    ]
+    assert [reply.id for reply in restarted.claim_replies(binding, thread_ts=roots[0].ts)] == [
+        ids[0]
+    ]
+
+
+def test_tracked_threads_are_paginated_and_do_not_expire(db_uri: str, monkeypatch) -> None:
+    import omnigent.stores.project_slack_relay_store as module
+
+    relay = SlackRelayStore(db_uri)
+    binding = _binding(db_uri)
+    roots = [_event(f"{1700000000 + i}.000100", mentioned=True) for i in range(51)]
+    relay.commit(binding, delivered=roots, skipped=[], cursor=None)
+    monkeypatch.setattr(module, "now_epoch", lambda: 9999999999)
+    first = relay.state(binding, paged=True)
+    assert len(first["threads"]) == 50
+    assert first["next_cursor"] == roots[49].ts
+    relay.checkpoint_sync(binding, first["next_cursor"])
+    assert SlackRelayStore(db_uri).state(binding, paged=True)["sync_cursor"] == roots[49].ts
+    last = relay.state(binding, after=first["next_cursor"], paged=True)
+    assert [thread["thread_ts"] for thread in last["threads"]] == [roots[50].ts]
+    assert last["next_cursor"] is None
+    relay.checkpoint_sync(binding, None)
+    assert relay.state(binding, paged=True)["sync_cursor"] is None
+    assert relay.state(binding)["threads"] == []  # Older watcher prompts retain their cutoff.
+
+
+def test_slack_reply_tool_and_route_share_the_bot_message_limit() -> None:
+    from omnigent.server.routes.slack_relay import SlackReply
+    from omnigent.tools.builtins.project_tickets import ReplyInSlack
+
+    def maximum(model):
+        return model.model_json_schema()["properties"]["message"]["maxLength"]
+
+    assert maximum(ReplyInSlack) == maximum(SlackReply) == 2400
 
 
 def test_reply_formatting() -> None:
@@ -147,3 +243,58 @@ def test_channel_links_parse_with_or_without_a_workspace_id() -> None:
     assert parse_channel(SlackLinkBody(channel_link=client)) == ("T0ZZ1", "C0ZZ2")
     with pytest.raises(OmnigentError):
         parse_channel(SlackLinkBody(channel_link="https://example.com/C0ZZ2"))
+
+
+def test_the_relay_refuses_callers_it_cannot_identify(db_uri: str) -> None:
+    """Without an auth provider there is no owner to check, so every relay call is refused."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.server.routes.slack_relay import create_slack_relay_router
+
+    slack = ProjectSlackStore(db_uri)
+    binding = _binding(db_uri)
+    slack.set_state(slack.get_by_id(binding).project_id, "active", actor_user_id=None)
+    app = FastAPI()
+    app.include_router(
+        create_slack_relay_router(
+            SimpleNamespace(), slack, SlackRelayStore(db_uri), SimpleNamespace()
+        ),
+        prefix="/v1",
+    )
+    with pytest.raises(OmnigentError) as refused:
+        TestClient(app).get(f"/v1/slack-relay/{binding}/state")
+    assert refused.value.code == ErrorCode.FORBIDDEN
+
+
+def test_hidden_authors_are_rate_limited_per_thread_not_together() -> None:
+    def event(ts: str, user: str, thread: str) -> SlackEvent:
+        return SlackEvent(ts, thread, user, "", "hi", "", False)
+
+    assert rate_limit_key(event("1.1", "U0ANN", "1.0")) == "U0ANN"
+    hidden = {rate_limit_key(event(f"{n}.1", "unknown", f"{n}.0")) for n in range(3)}
+    assert hidden == {"unknown:0.0", "unknown:1.0", "unknown:2.0"}
+
+
+def test_a_hidden_root_author_is_never_tagged(db_uri: str) -> None:
+    relay = SlackRelayStore(db_uri)
+    binding = _binding(db_uri)
+    root = _event("1700000000.000100", mentioned=True, user="unknown")
+    relay.commit(binding, delivered=[root], skipped=[], cursor=None)
+    mentions: list[str | None] = []
+
+    def render(reply_id: str, mention: str | None) -> str:
+        mentions.append(mention)
+        return "reply"
+
+    relay.enqueue_reply(binding, root.ts, render, needs_response=True)
+    assert mentions == [None]
+
+
+def test_the_lead_is_told_to_write_plain_replies_for_the_person() -> None:
+    binding = SimpleNamespace(channel_name="eng", channel_id="C0001")
+    text = " ".join(lead_turn_text(binding, _event("1700000000.000100"), follow_up=False).split())
+    assert "Write the reply for the person who asked, in plain words" in text
+    assert "Don't describe your own process, instructions or tools" in text
+    assert "Pass needs_response=true only when your reply asks the thread's author" in text

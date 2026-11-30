@@ -21,7 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.product_approval import product_approvers
 from omnigent.server.routes._auth_helpers import require_user
-from omnigent.stores.project_slack_store import ChannelTakenError, SlackBinding
+from omnigent.stores.project_slack_store import TEAM_ID, ChannelTakenError, SlackBinding
 
 if TYPE_CHECKING:
     from omnigent.entities import Project
@@ -29,7 +29,6 @@ if TYPE_CHECKING:
     from omnigent.stores import ProjectStore
     from omnigent.stores.project_slack_store import ProjectSlackStore
 
-TEAM_ID = re.compile(r"^[TE][A-Z0-9]{2,30}$")
 CHANNEL_ID = re.compile(r"^[CG][A-Z0-9]{2,30}$")
 # https://app.slack.com/client/T0123/C0456 carries both ids.
 _CLIENT_LINK = re.compile(r"^https://app\.slack\.com/client/([A-Z0-9]+)/([A-Z0-9]+)/?(?:[?#].*)?$")
@@ -165,7 +164,10 @@ def binding_json(
         "channel_id": binding.channel_id,
         "channel_name": binding.channel_name,
         "state": binding.state,
-        "destination": binding.destination,
+        "destination": {
+            key: value for key, value in binding.destination.items() if not key.startswith("_")
+        },
+        "bot_user_id": binding.bot_user_id,
         "automation_id": binding.automation_id,
         "automation_link": automation_link,
         "last_error": binding.last_error,

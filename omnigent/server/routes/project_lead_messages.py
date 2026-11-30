@@ -59,7 +59,7 @@ class LeadThread:
     """Who may answer a delivered message, and where the answer goes."""
 
     sender_project_id: str
-    sender_owner_id: str
+    sender_owner_id: str | None
     recipient_project_id: str
     created_at: float
 
@@ -130,7 +130,7 @@ async def calling_lead(
     conversations: ConversationStore,
     projects: ProjectStore,
     permissions: PermissionStore | None,
-) -> tuple[str, Any, Project]:
+) -> tuple[str | None, Any, Project]:
     """The caller's user, session and project; it must be that project's router.
 
     The call must come from the router's own private runner, not a role's side chat.
@@ -174,7 +174,7 @@ def create_project_lead_messages_router(
 ) -> APIRouter:
     router = APIRouter(prefix="/projects/{project_id}/lead-messages")
 
-    async def lead(request: Request, action: str) -> tuple[str, Any, Project]:
+    async def lead(request: Request, action: str) -> tuple[str | None, Any, Project]:
         return await calling_lead(
             request,
             action,

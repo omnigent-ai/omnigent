@@ -10,9 +10,9 @@ the server holds no credential for that workspace. When the Lead's host isn't
 connected, the owner's server-side Databricks connection is used if it is for
 that workspace.
 
-Each provisioning mints a fresh per-link relay key, stores only its hash, and
-writes the key into the automation's instructions; the watcher presents it on
-every relay call. Each link names its automation API URL in Project settings;
+The watcher and its thread workers call this server's relay with the owner's own
+Databricks login, so the automation's instructions carry no secret. Each link
+names its automation API URL in Project settings;
 the relay URL is the address the owner saved the link from, so no server
 configuration is needed. The app's environment can set defaults (see
 :meth:`SlackAutomationConfig.from_env`).
@@ -22,7 +22,6 @@ A link with no automation URL stays ``claimed`` and nothing is provisioned.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import os
@@ -34,7 +33,9 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from omnigent.server.slack_watcher_prompt import watcher_prompt
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.models.model_fallbacks import SLACK_WATCHER_MODELS
+from omnigent.server.slack_watcher_prompt import DEFAULT_WORKER_MODEL, watcher_prompt
 
 if TYPE_CHECKING:
     from omnigent.entities import Project
@@ -49,6 +50,7 @@ _PAUSED = "paused"
 AUTOMATION_NAME_PREFIX = "[omnigent-slack]"
 # The managed server's packaged agent the watcher runs as, unless a link names another.
 DEFAULT_AGENT = "claude-native-ui"
+DEFAULT_MANAGER_MODEL = SLACK_WATCHER_MODELS.model_ids[0]
 # Runs in a fresh server-provisioned sandbox, not on any person's host.
 EXECUTION_TARGET = "managed_sandbox"
 # Every run continues one session, which the managed API allows every ten minutes.
@@ -63,10 +65,6 @@ _LOGIN_PROBLEM = re.compile(
 )
 _AGENT_ID = re.compile(r"^[0-9a-f]{32}$")
 _CRON_MINUTES = re.compile(r"^\*/([0-9]{1,2}) \* \* \* \*$")
-
-
-def relay_key_hash(relay_key: str) -> str:
-    return hashlib.sha256(relay_key.encode()).hexdigest()
 
 
 def _host(url: str) -> str:
@@ -100,17 +98,42 @@ class SlackAutomationConfig:
         ``https://automation.example.com/api/2.0/omnigent``, or ``""`` for none.
     :param relay_url: This server's public URL, which the watcher calls, or ``""``.
     :param agent: The agent the watcher runs as: a packaged agent's name or an id.
-    :param model: Model override, or ``""`` for the agent's default.
+    :param model: Main automation session model; defaults to Sonnet.
+    :param worker_model: Per-thread worker model; defaults to Opus.
     :param rrule: How often the watcher polls the channel.
     :param mcp_services: MCP services the watcher's sandbox starts with.
+    :param factory_workspace_host: The factory app's workspace, supplied by its runtime.
+    :param bot_team_id: Slack workspace of the deployment's verified bot, or ``""``.
+    :param bot_user_id: The verified bot's Slack user ID, saved on each new link so the
+        watcher skips bot discovery, or ``""``.
     """
 
     api_url: str = ""
     relay_url: str = ""
     agent: str = DEFAULT_AGENT
-    model: str = ""
+    model: str = DEFAULT_MANAGER_MODEL
+    worker_model: str = DEFAULT_WORKER_MODEL
     rrule: str = DEFAULT_RRULE
     mcp_services: tuple[str, ...] = DEFAULT_MCP_SERVICES
+    factory_workspace_host: str = ""
+    bot_team_id: str = ""
+    bot_user_id: str = ""
+
+    def check_bot_identity(self, binding: SlackBinding) -> None:
+        """Refuse a configured bot identity that is partial or conflicts with the link.
+
+        :raises AutomationError: invalid configuration, or a different team or pinned bot.
+        """
+        if not self.bot_team_id and not self.bot_user_id:
+            return
+        from omnigent.stores.project_slack_store import TEAM_ID, USER_ID
+
+        if not TEAM_ID.fullmatch(self.bot_team_id) or not USER_ID.fullmatch(self.bot_user_id):
+            raise AutomationError("Configure both a valid Slack bot team ID and bot user ID")
+        if binding.slack_team_id and binding.slack_team_id != self.bot_team_id:
+            raise AutomationError("The channel's Slack workspace differs from the configured bot")
+        if binding.bot_user_id and binding.bot_user_id != self.bot_user_id:
+            raise AutomationError("The channel's pinned bot differs from the configured bot")
 
     def api_url_for(self, binding: SlackBinding) -> str:
         return ((binding.destination or {}).get("automation_url") or self.api_url).rstrip("/")
@@ -130,7 +153,9 @@ class SlackAutomationConfig:
 
     @classmethod
     def from_env(cls) -> SlackAutomationConfig:
-        """Defaults from the app's environment; every setting is optional."""
+        """Read app defaults, including its platform-provided workspace host."""
+        from omnigent.server.databricks_app import normalize_workspace_host
+
         relay_url = os.environ.get("OMNIGENT_SLACK_RELAY_URL", "").strip().rstrip("/")
         if not relay_url:
             domain = os.environ.get("OMNIGENT_DOMAIN", "").strip()
@@ -140,13 +165,20 @@ class SlackAutomationConfig:
             api_url=os.environ.get("OMNIGENT_SLACK_AUTOMATION_API_URL", "").strip().rstrip("/"),
             relay_url=relay_url,
             agent=os.environ.get("OMNIGENT_SLACK_AUTOMATION_AGENT", "").strip() or DEFAULT_AGENT,
-            model=os.environ.get("OMNIGENT_SLACK_AUTOMATION_MODEL", "").strip(),
+            model=os.environ.get("OMNIGENT_SLACK_AUTOMATION_MODEL", "").strip()
+            or DEFAULT_MANAGER_MODEL,
+            worker_model=os.environ.get("OMNIGENT_SLACK_AUTOMATION_WORKER_MODEL", "").strip()
+            or DEFAULT_WORKER_MODEL,
             rrule=schedule_rrule(os.environ.get("OMNIGENT_SLACK_AUTOMATION_SCHEDULE", "")),
             mcp_services=(
                 tuple(name.strip() for name in services.split(",") if name.strip())
                 if services is not None
                 else DEFAULT_MCP_SERVICES
             ),
+            factory_workspace_host=normalize_workspace_host(os.environ.get("DATABRICKS_HOST", ""))
+            or "",
+            bot_team_id=os.environ.get("OMNIGENT_SLACK_BOT_TEAM_ID", "").strip(),
+            bot_user_id=os.environ.get("OMNIGENT_SLACK_BOT_USER_ID", "").strip(),
         )
 
 
@@ -393,10 +425,11 @@ class SlackProvisioner:
             )
         return token
 
-    def _task(self, project: Project, binding: SlackBinding, relay_key: str) -> dict[str, Any]:
+    def _task(self, project: Project, binding: SlackBinding) -> dict[str, Any]:
         """The managed API's flat create/update fields for this link's watcher."""
         destination = binding.destination or {}
         services = destination.get("mcp_services")
+        model = destination.get("model") or self.config.model or DEFAULT_MANAGER_MODEL
         label = f"#{binding.channel_name}" if binding.channel_name else binding.channel_id
         task: dict[str, Any] = {
             "name": f"{AUTOMATION_NAME_PREFIX} {project.name} ← {label}",
@@ -404,13 +437,15 @@ class SlackProvisioner:
                 project_name=project.name,
                 binding=binding,
                 relay_url=self.config.relay_url_for(binding),
-                relay_key=relay_key,
+                model=self.config.worker_model or DEFAULT_WORKER_MODEL,
+                workspace_host=self.config.factory_workspace_host,
             ),
             "rrule": self.config.rrule,
             "agent_id": agent_id_for(destination.get("agent") or self.config.agent),
             "timezone": "UTC",
             "execution_target": EXECUTION_TARGET,
             "session_mode": SESSION_MODE,
+            "reasoning_effort": "medium",
         }
         selected = (
             [name.strip() for name in services.split(",") if name.strip()]
@@ -419,7 +454,6 @@ class SlackProvisioner:
         )
         if selected:
             task["mcp_services"] = selected
-        model = destination.get("model") or self.config.model
         if model:
             task["model_override"] = model
         return task
@@ -468,6 +502,11 @@ class SlackProvisioner:
             )
         elif not self.config.relay_url_for(binding):
             waiting = "The project owner needs to save this link once to set where it calls back"
+        elif not self.config.factory_workspace_host:
+            waiting = (
+                "The factory app's workspace is unknown. Its runtime must supply DATABRICKS_HOST "
+                "so the Slack automation signs in to the correct workspace; then Retry"
+            )
         if waiting is not None:
             return await asyncio.to_thread(
                 self._store.set_state,
@@ -477,11 +516,11 @@ class SlackProvisioner:
                 last_error=waiting,
                 action="provision_waiting",
             )
-        relay_key = secrets.token_urlsafe(32)
         client = self._client(binding)
         try:
+            self.config.check_bot_identity(binding)
             token = await self._credential(project, binding)
-            task = self._task(project, binding, relay_key)
+            task = self._task(project, binding)
             # No idempotency key on create: find a watcher a lost answer left behind.
             task_id = _task_id(binding.automation_id or "") or await self._find(
                 client, token, binding
@@ -513,18 +552,36 @@ class SlackProvisioner:
                 actor_user_id=actor_user_id,
                 last_error=f"The watcher was saved but is {state or 'not running'}; retry",
                 automation_id=task_id,
-                relay_key_hash=relay_key_hash(relay_key),
                 action="provision_error",
             )
-        return await asyncio.to_thread(
-            self._store.set_state,
-            project.id,
-            "active",
-            actor_user_id=actor_user_id,
-            automation_id=task_id,
-            relay_key_hash=relay_key_hash(relay_key),
-            action="provisioned",
+        # A configured bot is pinned as the link activates, so the watcher's first /state
+        # read already has it and skips discovery.
+        bot_identity = (
+            (self.config.bot_team_id, self.config.bot_user_id) if self.config.bot_user_id else None
         )
+        try:
+            return await asyncio.to_thread(
+                self._store.set_state,
+                project.id,
+                "active",
+                actor_user_id=actor_user_id,
+                automation_id=task_id,
+                action="provisioned",
+                bot_identity=bot_identity,
+            )
+        except OmnigentError as exc:
+            if exc.code != ErrorCode.CONFLICT:
+                raise
+            # Another bot was pinned meanwhile; the relay refuses a link that isn't active.
+            return await asyncio.to_thread(
+                self._store.set_state,
+                project.id,
+                "error",
+                actor_user_id=actor_user_id,
+                last_error=exc.message,
+                automation_id=task_id,
+                action="provision_error",
+            )
 
     async def pause(
         self, project: Project, binding: SlackBinding, *, actor_user_id: str | None

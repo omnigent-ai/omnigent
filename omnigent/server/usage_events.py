@@ -14,6 +14,7 @@ import threading
 from typing import Any
 
 from omnigent.db.utils import now_epoch
+from omnigent.db.workspace_cache import WorkspaceScopedCache
 
 logger = logging.getLogger(__name__)
 
@@ -21,7 +22,7 @@ RETENTION_DAYS = 180
 USAGE_EVENTS_ENV = "OMNIGENT_USAGE_EVENTS"
 _PRUNE_EVERY_SECONDS = 86_400
 _prune_lock = threading.Lock()
-_last_prune: dict[int, int] = {}
+_last_prune: WorkspaceScopedCache[int, int] = WorkspaceScopedCache()
 
 
 #: One priced turn's cost, so spend can be split by when it happened.

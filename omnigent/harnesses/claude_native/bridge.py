@@ -9417,9 +9417,10 @@ def _report_detached_tool_call(
             outcome = _mcp_response_from_tool_result(await asyncio.wrap_future(future))
         except Exception as exc:  # noqa: BLE001 - reported to the agent, not raised.
             outcome = _mcp_error(f"it failed: {str(exc).strip() or type(exc).__name__}")
+        content = outcome.get("content")
         text = "\n".join(
             str(part.get("text", ""))
-            for part in outcome.get("content") or []
+            for part in (content if isinstance(content, list) else [])
             if isinstance(part, dict) and part.get("type") == "text"
         ).strip()
         notice = (

@@ -994,7 +994,7 @@ export function ChatPage() {
     dialogOpen,
     setDialogOpen,
     localReconnect,
-    arcaReconnect,
+    hostReconnect,
   } = useSessionReconnect({
     sessionId: urlConvId ?? null,
     hostId: reconnectHostId,
@@ -1308,7 +1308,7 @@ export function ChatPage() {
           open={dialogOpen}
           onOpenChange={setDialogOpen}
           localReconnect={localReconnect}
-          arcaReconnect={arcaReconnect}
+          hostReconnect={hostReconnect}
           conversationId={urlConvId}
           serverUrl={getCliServerUrl()}
           wrapper={activeConv?.labels?.["omnigent.wrapper"]}

@@ -179,10 +179,12 @@ def compute_telemetry(inputs: TelemetryInputs) -> dict[str, Any]:
             target = kind_of.get(message.session_id)
             if target == "lead":
                 lead_messages += 1
-                row(message.user_id).messages_to_lead += 1
+                person = row(message.user_id)
+                person.messages_to_lead = (person.messages_to_lead or 0) + 1
             elif target == "role":
                 role_messages += 1
-                row(message.user_id).messages_to_roles += 1
+                person = row(message.user_id)
+                person.messages_to_roles = (person.messages_to_roles or 0) + 1
 
     def chatted(person: PersonRow) -> bool:
         return bool(
@@ -374,7 +376,9 @@ class ProjectTelemetryReader:
                         SqlConversationLabel.conversation_id.in_(ids),
                         SqlConversationLabel.key == PROJECT_IDENTITY_LABEL_KEY,
                     )
-                ).all()
+                )
+                .tuples()
+                .all()
             )
         owners = self._owners(ids)
         kinds: dict[str, SessionKind] = {}

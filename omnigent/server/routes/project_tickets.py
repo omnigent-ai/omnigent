@@ -14,6 +14,7 @@ from typing import Any
 from fastapi import APIRouter, Query, Request
 from sqlalchemy.exc import StatementError
 
+from omnigent.db.workspace_cache import WorkspaceScopedCache, WorkspaceScopedSet
 from omnigent.entities.project import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.entities.project_routing import LEAD_NAME
 from omnigent.entities.project_ticket import (
@@ -227,7 +228,7 @@ def intake_description(source_name: str, sender: str | None, description: str) -
 
 
 _mention_limiter = MentionRateLimiter()
-_mention_tasks: set[asyncio.Task[None]] = set()
+_mention_tasks: WorkspaceScopedSet[asyncio.Task[None]] = WorkspaceScopedSet()
 # A ticket rarely has more; it bounds GitHub reads per view.
 _PULL_REQUEST_STATUS_MAX = 20
 
@@ -288,9 +289,9 @@ NUDGE_AFTER_SECONDS = 600
 
 _review_limiter = RouteLimiter()
 # Reviewer rounds since the ticket last entered Review, for the escalation reminder.
-_review_rounds: dict[str, int] = {}
+_review_rounds: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
 # Tickets whose next Reviewer round only re-approves a pure rebase, so it isn't counted.
-_rebase_only_rounds: set[str] = set()
+_rebase_only_rounds: WorkspaceScopedSet[str] = WorkspaceScopedSet()
 
 
 def _count_review_round(ticket_id: str) -> None:

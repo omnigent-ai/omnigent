@@ -233,6 +233,7 @@ def create_memory_router(
         A side chat of a role's session is a branch of that role: it acts for the role,
         but keeps its own copy of the working state and isn't the main session.
         """
+        assert project_store is not None
         branch_of = side_chat_source_id(root)
         role_session = branch_of or root.id
         role = project_role_of_session(project, role_session, conversation_store, project_store)

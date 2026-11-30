@@ -605,7 +605,7 @@ class SqlAlchemyProjectStore(ProjectStore):
         """Return a project the caller owns or was shared, or ``None`` if not found."""
         with self._session("select_project_by_id") as session:
             row = session.get(SqlProject, (current_workspace_id(), project_id))
-            if project_role(session, row, user_id) is None:
+            if row is None or project_role(session, row, user_id) is None:
                 return None
             return _to_entity(row)
 
@@ -635,7 +635,7 @@ class SqlAlchemyProjectStore(ProjectStore):
             )
             if after_id is not None:
                 after = session.get(SqlProject, (current_workspace_id(), after_id))
-                if project_role(session, after, user_id) is None:
+                if after is None or project_role(session, after, user_id) is None:
                     raise ValueError("after must be the id of one of your projects")
                 stmt = stmt.where(
                     tuple_(SqlProject.created_at, SqlProject.id) > (after.created_at, after.id)

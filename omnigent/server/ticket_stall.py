@@ -86,7 +86,7 @@ def card_stall_after(
     """
     if not in_working_stage(stages, stage_id) or stage_id in config.unwatched_stages:
         return None
-    if stage_id == ship_stage_id(list(stages)):
+    if stage_id == ship_stage_id([dict(stage) for stage in stages]):
         return max(CARD_STALL_MIN_S, config.ship_wait_s)
     return max(CARD_STALL_MIN_S, config.threshold(stage_id))
 

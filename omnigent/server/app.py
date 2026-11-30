@@ -3980,7 +3980,7 @@ def create_app(
         return result
 
     host_update_writes = None
-    if ticket_store is not None:
+    if ticket_store is not None and project_store is not None:
         from omnigent.server.host_update import AttributedBoardWrites
 
         host_update_writes = AttributedBoardWrites(project_store.storage_location)

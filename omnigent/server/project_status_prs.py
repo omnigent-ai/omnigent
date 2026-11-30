@@ -43,7 +43,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, true, update
 
 from omnigent.db.db_models import (
     SqlConversationMetadata,
@@ -60,6 +60,7 @@ from omnigent.db.utils import (
     make_named_managed_session_maker,
     run_write_transaction,
 )
+from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.project_status import (
     LEAD_MEMBER_KEY,
@@ -283,7 +284,7 @@ class ProjectPrsMergedSource:
         """
         self._ensure_fresh(project)
         dated = (
-            True
+            true()
             if since_epoch is None
             else or_(
                 SqlProjectMergedPr.merged_at.is_(None),
@@ -587,12 +588,14 @@ def build_source(app_state: Any) -> ProjectPrsMergedSource | _Unavailable:
 
 # ---- Keeping stored rows current -------------------------------------------
 # (workspace, project) -> when a write first left its rows stale.
-_stale: dict[tuple[int, str], float] = {}
+_stale: WorkspaceScopedCache[tuple[int, str], float] = WorkspaceScopedCache()
 # (workspace, project) -> the source and owner last used to read it, for background refreshes.
-_known: dict[tuple[int, str], tuple[ProjectPrsMergedSource, str | None]] = {}
+_known: WorkspaceScopedCache[
+    tuple[int, str], tuple[int, str, ProjectPrsMergedSource, str | None]
+] = WorkspaceScopedCache()
 _state_lock = threading.Lock()
 _wake = threading.Event()
-_refresh_locks: dict[tuple[int, str], threading.Lock] = {}
+_refresh_locks: WorkspaceScopedCache[tuple[int, str], threading.Lock] = WorkspaceScopedCache()
 _refresher: threading.Thread | None = None
 # Set while a refresh commits, so its own cache invalidation doesn't mark it stale again.
 _refreshing: contextvars.ContextVar[bool] = contextvars.ContextVar(
@@ -607,29 +610,34 @@ def _row_key(key: str) -> str:
 
 
 def _refresh_lock(workspace_id: int, project_id: str) -> threading.Lock:
-    with _state_lock:
+    with workspace_scope(workspace_id), _state_lock:
         return _refresh_locks.setdefault((workspace_id, str(project_id)), threading.Lock())
 
 
 def _is_stale(workspace_id: int, project_id: str) -> bool:
-    with _state_lock:
+    with workspace_scope(workspace_id), _state_lock:
         return (workspace_id, str(project_id)) in _stale
 
 
 def _clear_stale(workspace_id: int, project_id: str) -> None:
-    with _state_lock:
+    with workspace_scope(workspace_id), _state_lock:
         _stale.pop((workspace_id, str(project_id)), None)
 
 
 def _remember(source: ProjectPrsMergedSource, workspace_id: int, project: Project) -> None:
-    with _state_lock:
-        _known[(workspace_id, str(project.id))] = (source, project.user_id)
+    with workspace_scope(workspace_id), _state_lock:
+        _known[(workspace_id, str(project.id))] = (
+            workspace_id,
+            str(project.id),
+            source,
+            project.user_id,
+        )
 
 
 def mark_stale(project_id: str, *, workspace_id: int | None = None) -> None:
     """Have *project_id*'s rows recomputed: in the background, or by its next read."""
     key = (current_workspace_id() if workspace_id is None else workspace_id, str(project_id))
-    with _state_lock:
+    with workspace_scope(key[0]), _state_lock:
         _stale.setdefault(key, time.monotonic())
         known = key in _known
     if known:
@@ -655,20 +663,28 @@ def _ensure_refresher() -> None:
         _refresher.start()
 
 
+def _due_refreshes() -> list[tuple[tuple[int, str], tuple[ProjectPrsMergedSource, str | None]]]:
+    """Collect due projects across workspaces for the context-free refresh thread."""
+    due = []
+    with _state_lock:
+        for workspace_id, project_id, source, user_id in _known.all_values():
+            with workspace_scope(workspace_id):
+                since = _stale.get((workspace_id, project_id))
+            if since is None:
+                continue
+            if time.monotonic() - since >= _REFRESH_COALESCE_S:
+                due.append(((workspace_id, project_id), (source, user_id)))
+            else:
+                _wake.set()
+    return due
+
+
 def _refresh_loop() -> None:
     while True:
         _wake.wait(timeout=_REFRESH_COALESCE_S * 5)
         _wake.clear()
         time.sleep(_REFRESH_COALESCE_S)
-        with _state_lock:
-            due = [
-                (key, _known[key])
-                for key, since in _stale.items()
-                if key in _known and time.monotonic() - since >= _REFRESH_COALESCE_S
-            ]
-            if any(key not in dict(due) for key in _stale if key in _known):
-                _wake.set()
-        for (workspace_id, project_id), (source, user_id) in due:
+        for (workspace_id, project_id), (source, user_id) in _due_refreshes():
             try:
                 with workspace_scope(workspace_id):
                     project = (

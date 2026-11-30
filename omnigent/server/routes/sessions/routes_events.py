@@ -1550,7 +1550,7 @@ def register_events_routes(
 
             await asyncio.to_thread(
                 refuse_role_side_chat,
-                request,
+                cast(Request, request),
                 action="Rolling over the Lead",
                 user_id=user_id,
                 conversations=conversation_store,

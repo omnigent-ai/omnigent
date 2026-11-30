@@ -7,7 +7,7 @@ import functools
 import logging
 import time
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Annotated, Any, Literal, ParamSpec, TypeVar
 
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, Field
@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
+P = ParamSpec("P")
 
 
 class ProjectStatusTotals(BaseModel):
@@ -133,7 +134,11 @@ def move_member_resolver(
         session = conversations.get_conversation(session_id) if conversations else None
         if session is None:
             return None
-        if session.root_conversation_id and session.root_conversation_id != session.id:
+        if (
+            conversations is not None
+            and session.root_conversation_id
+            and session.root_conversation_id != session.id
+        ):
             session = conversations.get_conversation(session.root_conversation_id) or session
         key = member_key_for_session(project, session, owner_user_id=user_id)
         cache[session_id] = key
@@ -274,50 +279,58 @@ def create_project_status_router(
 
         timings: dict[str, float] = {}
 
-        async def timed(name: str, call: Callable[..., T], *args: Any) -> T:
+        async def timed(name: str, call: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
             started = time.perf_counter()
             try:
-                return await asyncio.to_thread(call, *args)
+                return await asyncio.to_thread(call, *args, **kwargs)
             finally:
                 timings[name] = round((time.perf_counter() - started) * 1000, 1)
 
         # Independent reads run side by side; each source is cached per project and window.
-        identities, shares, tickets_done, submitted, landed, spend, prs = await asyncio.gather(
-            timed(
-                "identities",
-                functools.partial(project_store.list_identities, user_id=user_id),
-                project.id,
+        identity_reads, metric_reads = await asyncio.gather(
+            asyncio.gather(
+                timed(
+                    "identities",
+                    functools.partial(project_store.list_identities, user_id=user_id),
+                    project.id,
+                ),
+                timed(
+                    "shares",
+                    functools.partial(project_store.list_shares, user_id=user_id),
+                    project.id,
+                ),
             ),
-            timed(
-                "shares", functools.partial(project_store.list_shares, user_id=user_id), project.id
+            asyncio.gather(
+                timed(
+                    "tickets_done",
+                    project_status_cache.get_or_compute,
+                    project.id,
+                    "tickets",
+                    ("tickets_done", period_key(period)),
+                    count_tickets_done,
+                ),
+                timed(
+                    "tickets_submitted",
+                    project_status_cache.get_or_compute,
+                    project.id,
+                    "tickets",
+                    ("tickets_submitted", period_key(period)),
+                    count_tickets_submitted,
+                ),
+                timed(
+                    "changes_landed",
+                    project_status_cache.get_or_compute,
+                    project.id,
+                    "tickets",
+                    ("changes_landed", period_key(period)),
+                    count_changes_landed,
+                ),
+                timed("spend", _measure, active.spend, "spend", project, period),
+                timed("prs_merged", _measure, active.prs_merged, "prs_merged", project, period),
             ),
-            timed(
-                "tickets_done",
-                project_status_cache.get_or_compute,
-                project.id,
-                "tickets",
-                ("tickets_done", period_key(period)),
-                count_tickets_done,
-            ),
-            timed(
-                "tickets_submitted",
-                project_status_cache.get_or_compute,
-                project.id,
-                "tickets",
-                ("tickets_submitted", period_key(period)),
-                count_tickets_submitted,
-            ),
-            timed(
-                "changes_landed",
-                project_status_cache.get_or_compute,
-                project.id,
-                "tickets",
-                ("changes_landed", period_key(period)),
-                count_changes_landed,
-            ),
-            timed("spend", _measure, active.spend, "spend", project, period),
-            timed("prs_merged", _measure, active.prs_merged, "prs_merged", project, period),
         )
+        identities, shares = identity_reads
+        tickets_done, submitted, landed, spend, prs = metric_reads
         logger.debug("Project status summary %s %s timings (ms): %s", project.id, window, timings)
         seen = {*tickets_done.by_member, *submitted.by_member, *spend.by_member, *prs.by_member}
         roster = summary_members(project, identities, [share.user_id for share in shares], seen)

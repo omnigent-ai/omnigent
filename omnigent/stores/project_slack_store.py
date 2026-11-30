@@ -8,7 +8,7 @@ Callers check who may change a link; this store only arbitrates and records.
 
 from __future__ import annotations
 
-import hmac
+import re
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
@@ -32,6 +32,10 @@ from omnigent.errors import ErrorCode, OmnigentError
 
 BINDING_STATES = ("claimed", "active", "disabled", "error", "needs_reconnect")
 _AUDIT_PAGE_MAX = 100
+_BOT_USER_ID_KEY = "_bot_user_id"
+# Slack workspace and user IDs, e.g. T0123ABC and U0456DEF.
+TEAM_ID = re.compile(r"^[TE][A-Z0-9]{2,30}$")
+USER_ID = re.compile(r"^[UW][A-Z0-9]{2,30}$")
 
 
 @dataclass(frozen=True)
@@ -46,13 +50,17 @@ class SlackBinding:
     state: str
     destination: dict[str, Any] = field(default_factory=dict)
     automation_id: str | None = None
-    has_relay_key: bool = False
     last_error: str | None = None
     owner_user_id: str = ""
     created_by_user_id: str = ""
     updated_by_user_id: str = ""
     created_at: int = 0
     updated_at: int = 0
+
+    @property
+    def bot_user_id(self) -> str | None:
+        """The Slack directory identity pinned by this binding's watcher."""
+        return self.destination.get(_BOT_USER_ID_KEY)
 
 
 @dataclass(frozen=True)
@@ -86,7 +94,6 @@ def _binding(row: SqlProjectSlackBinding) -> SlackBinding:
         state=row.state,
         destination=dict(row.destination or {}),
         automation_id=row.automation_id,
-        has_relay_key=row.relay_key_hash is not None,
         last_error=row.last_error,
         owner_user_id=row.owner_user_id,
         created_by_user_id=row.created_by_user_id,
@@ -121,13 +128,14 @@ class ProjectSlackStore:
         )
 
     @staticmethod
-    def _row_for_project(session: Session, project_id: str) -> SqlProjectSlackBinding | None:
-        return session.scalar(
-            select(SqlProjectSlackBinding).where(
-                SqlProjectSlackBinding.workspace_id == current_workspace_id(),
-                SqlProjectSlackBinding.project_id == project_id,
-            )
+    def _row_for_project(
+        session: Session, project_id: str, *, lock: bool = False
+    ) -> SqlProjectSlackBinding | None:
+        query = select(SqlProjectSlackBinding).where(
+            SqlProjectSlackBinding.workspace_id == current_workspace_id(),
+            SqlProjectSlackBinding.project_id == project_id,
         )
+        return session.scalar(query.with_for_update() if lock else query)
 
     @staticmethod
     def _record(
@@ -163,16 +171,6 @@ class ProjectSlackStore:
             row = session.get(SqlProjectSlackBinding, (current_workspace_id(), binding_id))
             return None if row is None else _binding(row)
 
-    def relay_binding(self, binding_id: str, key_hash: str) -> SlackBinding | None:
-        """The link whose current relay key hashes to *key_hash*, else ``None``."""
-        with self._session("authenticate_slack_relay") as session:
-            row = session.get(SqlProjectSlackBinding, (current_workspace_id(), binding_id))
-            if row is None or row.relay_key_hash is None:
-                return None
-            if not hmac.compare_digest(row.relay_key_hash, key_hash):
-                return None
-            return _binding(row)
-
     def holder_of(self, channel_id: str) -> str | None:
         """The project that holds a channel, if any."""
         with self._session("find_slack_channel_holder") as session:
@@ -204,7 +202,10 @@ class ProjectSlackStore:
         now = now_epoch()
 
         def write(session: Session) -> SlackBinding:
-            row = self._row_for_project(session, project_id)
+            row = self._row_for_project(session, project_id, lock=True)
+            saved_destination = {
+                key: value for key, value in destination.items() if key != _BOT_USER_ID_KEY
+            }
             if row is None:
                 row = SqlProjectSlackBinding(
                     workspace_id=current_workspace_id(),
@@ -214,7 +215,7 @@ class ProjectSlackStore:
                     channel_id=channel_id,
                     channel_name=channel_name,
                     state="claimed",
-                    destination=destination,
+                    destination=saved_destination,
                     owner_user_id=owner_user_id,
                     created_by_user_id=actor_user_id,
                     updated_by_user_id=actor_user_id,
@@ -225,11 +226,15 @@ class ProjectSlackStore:
                 action = "linked"
             else:
                 moved = row.channel_id != channel_id
+                same_team = slack_team_id is None or slack_team_id == row.slack_team_id
+                previous_bot = (row.destination or {}).get(_BOT_USER_ID_KEY)
+                if not moved and same_team and previous_bot:
+                    saved_destination[_BOT_USER_ID_KEY] = previous_bot
                 if moved or slack_team_id is not None:
                     row.slack_team_id = slack_team_id
                 row.channel_id = channel_id
                 row.channel_name = channel_name
-                row.destination = destination
+                row.destination = saved_destination
                 row.updated_by_user_id = actor_user_id
                 row.updated_at = now
                 if moved:
@@ -269,6 +274,62 @@ class ProjectSlackStore:
 
         run_write_transaction(self._session_immediate, "learn_slack_team_id", write)
 
+    def pin_bot_identity(
+        self,
+        binding_id: str,
+        *,
+        channel_id: str,
+        slack_team_id: str,
+        bot_user_id: str,
+    ) -> SlackBinding:
+        """Pin the owner's watcher's directory lookup; reject identity changes.
+
+        Callers authenticate the link's owner first.
+        """
+
+        def write(session: Session) -> SlackBinding:
+            row = session.get(
+                SqlProjectSlackBinding, (current_workspace_id(), binding_id), with_for_update=True
+            )
+            if row is None or row.state != "active" or row.channel_id != channel_id:
+                raise OmnigentError(
+                    "Slack link changed; reload its state", code=ErrorCode.FORBIDDEN
+                )
+            self._pin(session, row, slack_team_id=slack_team_id, bot_user_id=bot_user_id)
+            return _binding(row)
+
+        return run_write_transaction(self._session_immediate, "pin_slack_bot_identity", write)
+
+    @classmethod
+    def _pin(
+        cls, session: Session, row: SqlProjectSlackBinding, *, slack_team_id: str, bot_user_id: str
+    ) -> None:
+        """Pin a verified bot on *row*, refusing to change an identity already pinned.
+
+        :raises OmnigentError: ``CONFLICT`` when the team or the pinned bot differs.
+        """
+        previous = (row.destination or {}).get(_BOT_USER_ID_KEY)
+        if (row.slack_team_id and row.slack_team_id != slack_team_id) or (
+            previous and previous != bot_user_id
+        ):
+            raise OmnigentError(
+                "Slack bot identity differs from this link; unlink and verify it again",
+                code=ErrorCode.CONFLICT,
+            )
+        if previous == bot_user_id:
+            return
+        row.slack_team_id = slack_team_id
+        row.destination = {**(row.destination or {}), _BOT_USER_ID_KEY: bot_user_id}
+        cls._record(
+            session,
+            row.project_id,
+            row.id,
+            row.owner_user_id,
+            "bot_identity_pinned",
+            {"slack_team_id": slack_team_id, "bot_user_id": bot_user_id},
+            now_epoch(),
+        )
+
     def set_state(
         self,
         project_id: str,
@@ -277,12 +338,15 @@ class ProjectSlackStore:
         actor_user_id: str | None,
         last_error: str | None = None,
         automation_id: str | None = None,
-        relay_key_hash: str | None = None,
         action: str | None = None,
+        bot_identity: tuple[str, str] | None = None,
     ) -> SlackBinding:
         """Move the link to *state*, recording why.
 
-        :raises OmnigentError: ``NOT_FOUND`` when the project has no link.
+        :param bot_identity: ``(slack_team_id, bot_user_id)`` to pin in the same transaction,
+            so an activated link never serves without it.
+        :raises OmnigentError: ``NOT_FOUND`` when the project has no link; ``CONFLICT`` when
+            *bot_identity* differs from the pinned one, in which case nothing changes.
         """
         if state not in BINDING_STATES:
             raise ValueError(f"unknown Slack binding state {state!r}")
@@ -296,8 +360,6 @@ class ProjectSlackStore:
             row.last_error = last_error
             if automation_id is not None:
                 row.automation_id = automation_id
-            if relay_key_hash is not None:
-                row.relay_key_hash = relay_key_hash
             if actor_user_id is not None:
                 row.updated_by_user_id = actor_user_id
             row.updated_at = now
@@ -310,6 +372,9 @@ class ProjectSlackStore:
                 {"error": last_error} if last_error else None,
                 now,
             )
+            if bot_identity is not None:
+                team_id, bot_user_id = bot_identity
+                self._pin(session, row, slack_team_id=team_id, bot_user_id=bot_user_id)
             return _binding(row)
 
         return run_write_transaction(self._session_immediate, "set_slack_binding_state", write)

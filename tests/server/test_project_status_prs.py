@@ -362,6 +362,21 @@ def test_overlong_pr_keys_are_stored_hashed() -> None:
     assert project_status_prs._row_key(PR) == PR
 
 
+def test_background_refresh_collects_projects_outside_the_callers_workspace(monkeypatch) -> None:
+    from omnigent.db.db_models import workspace_scope
+
+    monkeypatch.setattr(project_status_prs, "_ensure_refresher", lambda: None)
+    monkeypatch.setattr(project_status_prs, "_REFRESH_COALESCE_S", 0)
+    project = SimpleNamespace(id=uuid4().hex, user_id="owner@example.com")
+    source = SimpleNamespace()
+    with workspace_scope(17):
+        project_status_prs._remember(source, 17, project)
+        project_status_prs.mark_stale(project.id)
+    assert ((17, project.id), (source, project.user_id)) in project_status_prs._due_refreshes()
+    project_status_prs._clear_stale(17, project.id)
+    assert not project_status_prs._is_stale(17, project.id)
+
+
 def test_a_refresh_writes_only_the_rows_that_changed(setup, monkeypatch) -> None:
     project, tickets, _conversations, state, db_uri = setup
     _person, other = _seed(setup)

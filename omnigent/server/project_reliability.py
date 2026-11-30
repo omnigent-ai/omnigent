@@ -42,7 +42,7 @@ import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from omnigent.entities.project_ticket import (
     CommentOnTicket,
@@ -530,7 +530,12 @@ class ReliabilityLoop:
         await inputs.deliver_pending(self.app, session_id)
 
     async def _note(
-        self, project: Any, ticket_id: str, text: str, *, audience: str = "agents"
+        self,
+        project: Any,
+        ticket_id: str,
+        text: str,
+        *,
+        audience: Literal["agents", "human"] = "agents",
     ) -> int:
         """Record *text* on the ticket, an agent note by default; return its ``updated_at``."""
         result = await asyncio.to_thread(
@@ -716,6 +721,7 @@ class ReliabilityLoop:
             # One full cycle went unanswered: hand the decision to the owner, once.
             await self._park(project, state, ticket, None, minutes)
             return
+        text = f"no progress for {minutes} min"
         if next_step == NUDGE:
             addressed = (
                 " Your latest ticket comment is addressed to the owner."

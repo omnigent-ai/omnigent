@@ -109,7 +109,7 @@ def create_project_board_reads_router(
 
     async def reader(
         request: Request, project_id: str, action: str
-    ) -> tuple[str, str, Project, Project]:
+    ) -> tuple[str | None, str, Project, Project]:
         """The person, Lead session, source and target of an allowed read."""
         user_id, source, own = await calling_lead(
             request,

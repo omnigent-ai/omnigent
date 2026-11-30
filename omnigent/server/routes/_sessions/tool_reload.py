@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Any
 
+from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server.routes._sessions.common import (
@@ -37,7 +38,7 @@ _MID_TURN_STATUSES = ("running", "waiting")
 _RUNNER_STATUS_PAGE = 200
 
 # One scheduled reload per session on this replica; a repeat request replaces it.
-_pending_tool_reloads: dict[str, asyncio.Task[None]] = {}
+_pending_tool_reloads: WorkspaceScopedCache[str, asyncio.Task[None]] = WorkspaceScopedCache()
 
 
 def authorize_tool_reload(

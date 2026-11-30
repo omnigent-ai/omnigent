@@ -2272,6 +2272,8 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
 
         async def start(self) -> None:
             """:returns: None."""
+            advertised = claude_native_bridge._handle_mcp_request("tools/list", {}, bridge_dir)
+            assert "sys_slack_reply" in {tool["name"] for tool in advertised["tools"]}
 
         async def close(self) -> None:
             """:returns: None."""
@@ -2359,6 +2361,12 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
     async def _spy_ensure_relay(sid: str, **kwargs: Any) -> None:
         """Record the relay-start invocation."""
         relay_calls.append({"session_id": sid, **kwargs})
+        from omnigent.runner.tool_dispatch import build_native_relay_tool_schemas
+
+        bridge_dir.mkdir(parents=True, exist_ok=True)
+        (bridge_dir / "tool_relay.json").write_text(
+            json.dumps({"tools": build_native_relay_tool_schemas(None)})
+        )
 
     agent_spec = AgentSpec(
         spec_version=1,

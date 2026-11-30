@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -80,3 +81,42 @@ def test_disable_keeps_the_claim_and_release_frees_it(db_uri: str) -> None:
 def test_set_state_without_link_is_not_found(db_uri: str) -> None:
     with pytest.raises(OmnigentError):
         ProjectSlackStore(db_uri).set_state(uuid.uuid4().hex, "active", actor_user_id=None)
+
+
+def test_bot_identity_survives_settings_retry_but_not_a_channel_change(db_uri: str) -> None:
+    store = ProjectSlackStore(db_uri)
+    project = uuid.uuid4().hex
+    binding = _claim(store, project)
+    store.set_state(project, "active", actor_user_id=None)
+    arguments = {"channel_id": "C0001", "slack_team_id": "T01", "bot_user_id": "U0BOT"}
+    assert store.pin_bot_identity(binding.id, **arguments).bot_user_id == "U0BOT"
+    assert ProjectSlackStore(db_uri).get(project).bot_user_id == "U0BOT"
+    assert _claim(store, project).bot_user_id == "U0BOT"
+    for change in ({"slack_team_id": "T02"}, {"bot_user_id": "U0OTHER"}, {"channel_id": "C0009"}):
+        with pytest.raises(OmnigentError):
+            store.pin_bot_identity(binding.id, **{**arguments, **change})
+    assert _claim(store, project, team="T02").bot_user_id is None
+    assert _claim(store, project, channel_id="C0002").bot_user_id is None
+
+
+def test_concurrent_bot_identities_cannot_replace_each_other(db_uri: str) -> None:
+    store = ProjectSlackStore(db_uri)
+    binding = _claim(store, uuid.uuid4().hex)
+    store.set_state(binding.project_id, "active", actor_user_id=None)
+
+    def pin(bot: str) -> str | None:
+        try:
+            return store.pin_bot_identity(
+                binding.id,
+                channel_id="C0001",
+                slack_team_id="T01",
+                bot_user_id=bot,
+            ).bot_user_id
+        except OmnigentError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = list(executor.map(pin, ["U0FIRST", "U0SECOND"]))
+    accepted = [value for value in outcomes if value is not None]
+    assert len(accepted) == 1
+    assert store.get(binding.project_id).bot_user_id == accepted[0]

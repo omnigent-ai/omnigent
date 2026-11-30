@@ -169,4 +169,5 @@ def recycle_stale_sessions_soon(
     task.add_done_callback(_TASKS.discard)
 
 
+# custom-lint: disable-next=workspace-scoped-cache -- task objects are globally unique
 _TASKS: set[asyncio.Task[None]] = set()

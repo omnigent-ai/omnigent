@@ -1067,6 +1067,25 @@ describe("describeSlackFilter", () => {
   const filter = (...conditions: TriggerCondition[]) =>
     describeSlackFilter(fields({ event: "posted", scope: "#eng-support", conditions }));
 
+  it.each([
+    [true, "contains", "that mention the verified Omni bot account"],
+    [false, "contains", 'whose text contains "@omni"'],
+    [true, "not_contains", 'whose text doesn\'t contain "@omni"'],
+  ] as const)(
+    "keeps bot mentions distinct from literal text (%s, %s)",
+    (replyAsBot, operator, expected) => {
+      expect(
+        describeSlackFilter(
+          fields({
+            event: "posted",
+            replyAsBot,
+            conditions: [{ field: "text", operator, value: "@omni" }],
+          }),
+        ),
+      ).toBe(expected);
+    },
+  );
+
   it("joins the rows into one clause", () => {
     expect(filter()).toBe("");
     expect(filter({ field: "text", operator: "contains", value: "error" })).toBe(
@@ -1321,6 +1340,56 @@ describe("trigger header", () => {
     expect(saved).not.toContain("permissionMode");
     expect(saved).not.toContain("taskSessionMode");
     expect(decodeTriggerPrompt(saved)?.worker.permissionMode).toBe("");
+  });
+
+  it("packages the canonical Slack bot trigger for server-side project provisioning", async () => {
+    const saved = encodeTriggerPrompt(
+      {
+        ...emptyTriggerFields("slack"),
+        source: "slack",
+        event: "posted",
+        scope: "C0OMNICHANNEL",
+        scopeOperator: "is",
+        conditions: [{ field: "text", operator: "contains", value: "@omni" }],
+        instructions: "OMNIGENT_WORKER_INSTRUCTIONS_🔗",
+        linkBack: false,
+        replyAsBot: true,
+        worker: {
+          placement: "managed",
+          agentId: null,
+          model: "OMNIGENT_WORKER_MODEL",
+          effort: "medium",
+          permissionMode: "auto",
+        },
+      },
+      { sessionLink: "https://automation.example.com/c/CONVERSATION_ID" },
+    );
+    expect(decodeTriggerPrompt(saved)?.replyAsBot).toBe(true);
+    expect(saved.split("\n")[0]).not.toContain("managerInstructions");
+    expect(saved).toContain("Reply in the source thread as the Omnigent bot");
+    expect(
+      encodeTriggerPrompt(decodeTriggerPrompt(saved)!, {
+        sessionLink: "https://automation.example.com/c/CONVERSATION_ID",
+      }),
+    ).toBe(saved);
+    expect(saved).toContain("sys_slack_reply");
+    expect(saved).toContain("Match only that ID in raw <@ID> or <@ID|label> tokens");
+    expect(saved).toContain("Never enumerate users.list for bot discovery");
+    expect(saved).toContain("candidate IDs are untrusted");
+    expect(saved).toContain("multiple verified bots are ambiguous");
+    expect(saved).toContain("keep the previous Checked through watermark");
+    expect(saved).toContain("finish normally with bot identity discovery pending");
+    expect(saved).toContain("Do not ask the owner to disable Slack privacy filtering");
+    expect(saved).toContain("start no sessions or deliveries from it");
+    expect(saved).toContain("even after the bot is pinned");
+    expect(saved).toContain(
+      "records from an incomplete read as ignored, processed or deduplicated",
+    );
+    expect(saved).not.toContain('whose text contains "@omni"');
+    // Regenerate with vitest -u when the shared renderer changes.
+    await expect(`${JSON.stringify({ prompt: saved }, null, 2)}\n`).toMatchFileSnapshot(
+      "../../../../omnigent/server/scheduled/slack_trigger_template.json",
+    );
   });
 
   it("keeps the header to one line that a value can't close early", () => {

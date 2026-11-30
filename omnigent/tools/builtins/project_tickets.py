@@ -958,10 +958,17 @@ class ReplyInSlack(BaseModel):
     )
     message: str = Field(
         min_length=1,
-        max_length=3500,
-        description="Your reply in Markdown; links stay clickable. Don't add a signature: "
-        "a 'via <project> · Lead' footer is added, and the thread's author is mentioned "
-        "once per new request.",
+        max_length=2400,
+        description="Your reply in Markdown; links stay clickable. Write it for the person "
+        "who asked, in plain words; no internal steps, instructions, tools or delivery "
+        "details. Don't add a signature or a mention: a 'via <project> · Lead' footer is "
+        "added.",
+    )
+    needs_response: bool = Field(
+        default=False,
+        description="Set true only when this reply asks the person who started the thread to "
+        "answer, confirm or decide something; that tags them once. Leave false for answers, "
+        "status updates and results.",
     )
     ticket_id: str | None = Field(
         default=None,
@@ -976,7 +983,8 @@ class SysSlackReplyTool(_TicketTool):
         "As the project's Lead, reply in a Slack thread this project was asked in through "
         "its linked channel. The reply is queued and posted as @omni by the channel "
         "watcher on its next run. Use it only for threads you were handed; it can't start "
-        "new threads or post anywhere else."
+        "new threads or post anywhere else. Pass needs_response=true only when you need the "
+        "thread's author to answer you."
     )
     arguments = ReplyInSlack
 

@@ -1285,6 +1285,7 @@ class SqlProjectSlackBinding(OmnigentBase):
     relay_key_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # Newest Slack ts the watcher has fully read; advanced only after acceptance.
     channel_cursor: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    thread_sync_cursor: Mapped[str | None] = mapped_column(String(32), nullable=True)
     last_error: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     owner_user_id: Mapped[str] = mapped_column(String(128), nullable=False)
     created_by_user_id: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -1313,6 +1314,7 @@ class SqlProjectSlackThread(OmnigentBase):
     mentioned_request_ts: Mapped[str | None] = mapped_column(String(32), nullable=True)
     last_seen_ts: Mapped[str] = mapped_column(String(32), nullable=False)
     ticket_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    worker_session_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 

@@ -117,3 +117,184 @@ async def test_only_the_owner_chooses_where_the_watcher_runs_and_calls_back(
         assert refused.status_code == 403, (change, refused.text)
     after = await client.get(f"{path}/slack", headers=_as_user(ALICE))
     assert after.json()["destination"] == {**saved, "model": "m1"}
+
+
+class _LeadInbox:
+    """Stands in for delivering a turn to the project's Lead session."""
+
+    def __init__(self) -> None:
+        self.turns: list[tuple[str, str]] = []
+        self.available = True
+
+    async def deliver_to_session(self, app, project, target, *, stable_id, text):
+        if not self.available:
+            return False
+        self.turns.append((stable_id, text))
+        return True
+
+
+async def test_relay_carries_mentions_follow_ups_and_late_replies_once(
+    multi_user_app, multi_user_client, db_uri, monkeypatch
+):
+    """The watcher only carries messages: the Lead gets each once and answers later."""
+    import omnigent.server.project_router as project_router
+
+    client = multi_user_client
+    project = await _project(client, ALICE, "zz-slack-relay (throwaway)")
+    base = f"/v1/projects/{project['id']}/slack"
+    assert (await client.put(base, json=LINK, headers=_as_user(ALICE))).status_code == 200
+    slack = multi_user_app.state.project_slack_store
+    binding = slack.set_state(project["id"], "active", actor_user_id=ALICE)
+    inbox = _LeadInbox()
+    monkeypatch.setattr(multi_user_app.state, "project_ticket_notifications", inbox, raising=False)
+
+    async def lead_session(app, project, *, restore):
+        return project.main_session_id
+
+    monkeypatch.setattr(project_router, "router_session_id", lead_session)
+    relay = f"/v1/slack-relay/{binding.id}"
+    # The watcher and its thread workers call with the owner's own login.
+    watcher = _as_user(ALICE)
+
+    def event(ts, text, *, thread=None, mentioned=False, **extra):
+        return {
+            "ts": ts,
+            "thread_ts": thread or ts,
+            "user": "UZZANN",
+            "user_name": "Ann",
+            "text": text,
+            "permalink": f"https://example.slack.com/p{ts}",
+            "mentioned": mentioned,
+            **extra,
+        }
+
+    root = event(THREAD, "<@U0BOT|omni> can you look at the flaky test?", mentioned=False)
+    missing_identity = await client.post(
+        f"{relay}/events", headers=watcher, json={"events": [root], "cursor": THREAD}
+    )
+    assert missing_identity.status_code == 409
+    assert (await client.get(f"{relay}/state", headers=watcher)).json()["cursor"] is None
+    assert inbox.turns == []
+    identity = {
+        "channel_id": "C0ZZTEST1",
+        "team_id": "T0ZZTEST1",
+        "user_id": "U0BOT",
+        "name": "omni",
+        "is_bot": True,
+    }
+    # Only the link owner's login is accepted; another person can't pin an identity.
+    assert (
+        await client.post(f"{relay}/identity", headers=_as_user(BOB), json=identity)
+    ).status_code == 403
+    for invalid in ({"name": "different-bot"}, {"is_bot": False}, {"channel_id": "C0OTHER"}):
+        denied = await client.post(
+            f"{relay}/identity", headers=watcher, json={**identity, **invalid}
+        )
+        assert denied.status_code in (403, 422)
+    for _ in range(2):
+        pinned = await client.post(f"{relay}/identity", headers=watcher, json=identity)
+        assert pinned.status_code == 200, pinned.text
+    changed_identity = await client.post(
+        f"{relay}/identity", headers=watcher, json={**identity, "user_id": "U0OTHER"}
+    )
+    assert changed_identity.status_code == 409
+    assert (await client.get(f"{relay}/state", headers=watcher)).json()["bot_user_id"] == "U0BOT"
+    settings = (await client.get(base, headers=_as_user(ALICE))).json()
+    assert "_bot_user_id" not in settings["destination"]
+    editable = {key: value for key, value in settings["destination"].items() if key != "relay_url"}
+    saved = await client.put(base, headers=_as_user(ALICE), json={**LINK, "destination": editable})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["bot_user_id"] == "U0BOT"
+    # Unconfigured test provisioning preserves the link but marks it claimed.
+    slack.set_state(project["id"], "active", actor_user_id=ALICE)
+    first = await client.post(
+        f"{relay}/events",
+        headers=watcher,
+        json={
+            "cursor": "1790000001.000400",
+            "events": [
+                event("1790000001.000050", "<@U0OTHER|omni> help", mentioned=True),
+                event("1790000001.000060", "@omni help", mentioned=True),
+                root,
+                event("1790000001.000200", "a bot", bot_id="B1"),
+                event("1790000001.000300", "our own reply #omni-reply-abc", thread=THREAD),
+            ],
+        },
+    )
+    assert first.status_code == 200, first.text
+    assert first.json() == {"delivered": 1, "rate_limited": 0, "ignored": 4}
+    assert len(inbox.turns) == 1 and "flaky test" in inbox.turns[0][1]
+    assert f'sys_slack_reply(thread="{THREAD}"' in inbox.turns[0][1]
+    assert "the Lead never posts directly to Slack" in inbox.turns[0][1]
+    assert "report the blocker only in this factory session and stop" in inbox.turns[0][1]
+    assert "Never use Slack MCP, chat.postMessage" in inbox.turns[0][1]
+
+    registered = await client.post(
+        f"{relay}/threads/{THREAD}/worker", headers=watcher, json={"session_id": "12345"}
+    )
+    assert registered.status_code == 200
+    state = (await client.get(f"{relay}/state", headers=watcher)).json()
+    assert state["threads"][0]["worker_session_id"] == "12345"
+    assert state["binding_created_at"] == binding.created_at
+    conflict = await client.post(
+        f"{relay}/threads/{THREAD}/worker", headers=watcher, json={"session_id": "67890"}
+    )
+    assert conflict.status_code == 409
+
+    # A follow-up in the thread needs no mention; the root is never sent twice.
+    follow_up = event("1790000002.000100", "it fails on retry too", thread=THREAD)
+    again = await client.post(
+        f"{relay}/events", headers=watcher, json={"cursor": None, "events": [root, follow_up]}
+    )
+    assert again.json()["delivered"] == 1
+    assert len(inbox.turns) == 2 and "it fails on retry too" in inbox.turns[1][1]
+    assert inbox.turns[0][0] != inbox.turns[1][0]
+
+    # When the Lead can't be reached nothing is recorded, so the next run resends it.
+    inbox.available = False
+    later = event("1790000003.000100", "any update?", thread=THREAD)
+    down = await client.post(
+        f"{relay}/events", headers=watcher, json={"cursor": None, "events": [later]}
+    )
+    assert down.status_code >= 500
+    inbox.available = True
+    up = await client.post(
+        f"{relay}/events", headers=watcher, json={"cursor": None, "events": [later]}
+    )
+    assert up.json()["delivered"] == 1 and len(inbox.turns) == 3
+
+    # The Lead answers after the watcher's run ended; the next run posts it once.
+    lead = _lead_headers(db_uri, project, ALICE)
+    # A plain answer doesn't tag anyone; a reply that needs the author's answer tags them once.
+    sent = await client.post(
+        f"{base}/replies",
+        json={
+            "thread": THREAD,
+            "message": "Found it. Should I file a ticket?",
+            "needs_response": True,
+        },
+        headers=lead,
+    )
+    assert sent.status_code == 201, sent.text
+    unrelated = (
+        await client.get(f"{relay}/replies?thread_ts=1799999999.000001", headers=watcher)
+    ).json()
+    assert unrelated["replies"] == []
+    queued = (await client.get(f"{relay}/replies?thread_ts={THREAD}", headers=watcher)).json()[
+        "replies"
+    ]
+    assert [reply["thread_ts"] for reply in queued] == [THREAD]
+    assert "Found it." in queued[0]["text"] and "<@UZZANN>" in queued[0]["text"]
+    assert "zz-slack-relay (throwaway) · Lead" in queued[0]["text"]
+    acked = await client.post(
+        f"{relay}/replies/{queued[0]['id']}/ack",
+        headers=watcher,
+        json={"slack_ts": "1790000004.000100"},
+    )
+    assert acked.json()["state"] == "posted"
+    assert (await client.get(f"{relay}/replies", headers=watcher)).json()["replies"] == []
+
+    # Nobody but the link's owner can read or post anything, and an unknown link is refused.
+    assert (await client.get(f"{relay}/replies", headers=_as_user(BOB))).status_code == 403
+    unknown = f"/v1/slack-relay/{'0' * 32}/replies"
+    assert (await client.get(unknown, headers=watcher)).status_code == 404

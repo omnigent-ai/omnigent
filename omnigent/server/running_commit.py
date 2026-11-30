@@ -19,6 +19,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from omnigent.db.workspace_cache import WorkspaceScopedCache
+
 _SHA = re.compile(r"[0-9a-f]{40}")
 _GIT_TIMEOUT_S = 5
 _TIP_TTL_S = 10.0
@@ -27,10 +29,10 @@ _CODE_DIR = Path(__file__).resolve().parents[2]
 _lock = threading.Lock()
 _captured = False
 _commit: str | None = None
-_tips: dict[tuple[str, str], tuple[float, str | None]] = {}
-_targets: dict[str, tuple[float, Any]] = {}
+_tips: WorkspaceScopedCache[tuple[str, str], tuple[float, str | None]] = WorkspaceScopedCache()
+_targets: WorkspaceScopedCache[str, tuple[float, Any]] = WorkspaceScopedCache()
 # Ancestry between two existing commits never changes, so definite answers are kept.
-_ancestry: dict[tuple[str, str, str], bool] = {}
+_ancestry: WorkspaceScopedCache[tuple[str, str, str], bool] = WorkspaceScopedCache()
 _ANCESTRY_MAX = 4096
 
 

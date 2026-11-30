@@ -237,10 +237,7 @@ def create_project_files_router(
             for item in files
             if (since is None or item["created_at"] >= since)
             and (wanted_ticket is None or item["ticket_id"] == wanted_ticket)
-            and (
-                kind is None
-                or (item["demo"] if kind == "demo" else item["kind"] == kind)
-            )
+            and (kind is None or (item["demo"] if kind == "demo" else item["kind"] == kind))
         ]
         return {"data": files}
 
@@ -355,6 +352,8 @@ class _CommentAgents:
                 "Agents can't use project file comments here", code=ErrorCode.FORBIDDEN
             )
         user_id = require_user(request, self.auth_provider)
+        if user_id is None:
+            raise OmnigentError("Agent file comments require an owner", code=ErrorCode.FORBIDDEN)
         source = await asyncio.to_thread(
             require_private_bound_source, request, user_id, self.conversations, self.permissions
         )

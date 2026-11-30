@@ -22,6 +22,8 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from omnigent.db.workspace_cache import WorkspaceScopedCache
+
 logger = logging.getLogger(__name__)
 
 #: Paths always treated as generated, matched against the path and its file name.
@@ -85,7 +87,7 @@ class MissingLineStats(BaseModel):
     remaining: int = Field(description="How many more are missing beyond this page.")
 
 
-_cache: dict[tuple[str, str], LineStats | None] = {}
+_cache: WorkspaceScopedCache[tuple[str, str], LineStats | None] = WorkspaceScopedCache()
 _cache_lock = threading.Lock()
 
 

@@ -29,9 +29,11 @@ def test_concurrent_misses_compute_once() -> None:
     cache = ProjectStatusCache()
     calls: list[int] = []
     release = threading.Event()
+    started = threading.Event()
 
     def compute() -> int:
         calls.append(1)
+        started.set()
         release.wait(5)
         return 42
 
@@ -44,7 +46,7 @@ def test_concurrent_misses_compute_once() -> None:
     ]
     for thread in threads:
         thread.start()
-    time.sleep(0.05)
+    assert started.wait(5)
     release.set()
     for thread in threads:
         thread.join(5)

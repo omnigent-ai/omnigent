@@ -208,6 +208,9 @@ function Evidence({
   );
 }
 
+// A stable default, so the prop keeps its identity across renders.
+const NO_PENDING_SIGN_OFFS: TicketPendingSignOff[] = [];
+
 /**
  * The ticket's open ask. For someone it waits on: the full question, options as
  * buttons, "Answer in a comment" and the ask's evidence. For anyone else: one grey line.
@@ -222,7 +225,7 @@ export function TicketDecisionBox({
   answering,
   signOffOffered = false,
   requestedBy = null,
-  pendingSignOffs = [],
+  pendingSignOffs = NO_PENDING_SIGN_OFFS,
   onAnswer,
   onAnswerInComment,
   onShowAsk,

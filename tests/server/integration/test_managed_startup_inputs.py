@@ -1440,7 +1440,8 @@ async def test_undeliverable_automatic_input_expires_into_one_catch_up_note(
 
         monkeypatch.setenv(AUTOMATIC_TTL_ENV, "0")
         await enqueue("Old digest", automatic="ticket_update")
-        await asyncio.sleep(1.1)
+        expired_at = time.time() + 2
+        monkeypatch.setattr("omnigent.server.startup_inputs.time.time", lambda: expired_at)
         await recover_until_idle()
         assert "Old digest" not in sent()
         assert sent()[-1].startswith("Catch-up:") and "1 automatic update " in sent()[-1]
@@ -1562,7 +1563,8 @@ async def test_unconfirmed_native_submission_times_out_after_a_server_restart(
         await restarted._recover_session(env.app, session_id, connection)
         [watch] = restarted._receipt_watches.values()
         if elapsed < _RECEIPT_TIMEOUT_S:
-            await asyncio.sleep(0.05)
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(watch), timeout=0.05)
             assert not watch.done()
             assert [item.status for item in env.conv_store.list_pending_inputs(session_id)] == [
                 "incomplete",
@@ -1636,7 +1638,8 @@ async def test_receipt_timeout_waits_out_a_busy_turn(
     )
     await startup._deliver(env.app, session_id, first)
     [watch] = startup._receipt_watches.values()
-    await asyncio.sleep(0.1)
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(asyncio.shield(watch), timeout=0.1)
     assert not watch.done()
     assert env.conv_store.list_pending_inputs(session_id)[0].status == "incomplete"
 

@@ -122,7 +122,7 @@ def drilldown(
         day += timedelta(days=1)
     if series.kind == "weekday_mean":
         # Days with nobody active count as 0, as on the tile.
-        total = weekday_mean(in_range, [entry["day_utc"] for entry in days])
+        total = weekday_mean(in_range, [str(entry["day_utc"]) for entry in days])
     rows: list[dict[str, Any]] = []
     weekend: list[dict[str, Any]] = []
     if series.kind == "distinct":
