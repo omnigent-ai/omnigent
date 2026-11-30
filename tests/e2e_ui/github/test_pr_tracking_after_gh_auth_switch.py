@@ -42,6 +42,7 @@ from tests.e2e_ui.conftest import (
     open_right_rail,
     set_fallback_mock_llm,
 )
+from tests.e2e_ui.github._gh_shim import unexpected_gh_calls, write_allowlisted_gh
 
 _PR_URL = "https://github.com/example/project/pull/42"
 _COMPOSER = "Send a message…"
@@ -67,15 +68,13 @@ os_env:
 """
 
 # Stands in for the real gh CLI on PATH: prints gh's canonical PR-create
-# success output (the standalone PR URL) and succeeds for setup subcommands
-# such as ``auth switch``, exactly what a real successful call shows.
-_GH_STUB = f"""\
-#!/bin/sh
-if [ "$1" = "pr" ] && [ "$2" = "create" ]; then
-  echo "{_PR_URL}"
-fi
-exit 0
-"""
+# success output (the standalone PR URL) and succeeds for the ``auth switch``
+# setup, exactly what a real successful call shows. Any other call fails and
+# is recorded, so the test sees it even where a command ignores gh's status.
+_GH_ANSWERS = [
+    (["auth", "switch", "--user", "example-user"], ""),
+    (["pr", "create", "--title", "Example", "--body", "Example"], _PR_URL),
+]
 
 # The reported failing command shapes, plus the same command without the
 # unrelated ``gh auth switch`` as the pipeline control. The leading PATH
@@ -148,8 +147,7 @@ def pr_probe_session(
     ws = Path(tempfile.mkdtemp(prefix="omnigent-e2e-pr-auth-switch-"))
     stub = ws / "stub-bin"
     stub.mkdir()
-    (stub / "gh").write_text(_GH_STUB)
-    (stub / "gh").chmod(0o755)
+    write_allowlisted_gh(stub, _GH_ANSWERS)
     worktree = ws / "worktree"
     _git("init", "-q", "-b", "topic", str(worktree))
     _git(
@@ -237,3 +235,4 @@ def test_created_pr_is_tracked(
         "href", _PR_URL, timeout=30_000
     )
     expect(page.get_by_test_id("composer-pr-link")).to_have_accessible_name("#42")
+    assert unexpected_gh_calls(stub) == []

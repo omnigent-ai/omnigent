@@ -96,6 +96,48 @@ def write_gh_shim(
     return gh
 
 
+# Answers only the exact argv listed in ``answers.json``; logs any other call and fails it.
+ALLOWLISTED_GH = """import json, sys
+from pathlib import Path
+
+root = Path(__file__).parent
+args = sys.argv[1:]
+for allowed, out in json.loads((root / "answers.json").read_text()):
+    if args == allowed:
+        if out:
+            print(out)
+        sys.exit(0)
+with (root / "unexpected-gh.log").open("a") as log:
+    print(json.dumps(args), file=log)
+print("gh stub: unexpected command " + json.dumps(args), file=sys.stderr)
+sys.exit(1)
+"""
+
+
+def write_allowlisted_gh(binary: Path, answers: list[tuple[list[str], str]]) -> Path:
+    """Install a ``gh`` into ``binary`` that prints each listed argv's output and fails the rest.
+
+    An unlisted call is recorded for :func:`unexpected_gh_calls`, so a test can fail on it even
+    when the command that made it ignores gh's exit status.
+    """
+    binary.mkdir(parents=True, exist_ok=True)
+    (binary / "answers.json").write_text(json.dumps([[list(args), out] for args, out in answers]))
+    impl = binary / "gh_allowlist.py"
+    impl.write_text(ALLOWLISTED_GH)
+    gh = binary / "gh"
+    gh.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, str(impl)]) + ' "$@"\n')
+    gh.chmod(0o755)
+    return gh
+
+
+def unexpected_gh_calls(binary: Path) -> list[list[str]]:
+    """Each argv the allow-listed ``gh`` in ``binary`` refused, oldest first."""
+    log = binary / "unexpected-gh.log"
+    if not log.exists():
+        return []
+    return [json.loads(line) for line in log.read_text().splitlines() if line]
+
+
 def make_checkout(workspace: Path, *, branch: str, remote: str) -> None:
     """A one-commit checkout on ``branch`` whose ``origin`` remote is ``remote``."""
     for args in (

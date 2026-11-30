@@ -44,6 +44,7 @@ from tests.e2e_ui.conftest import (
     open_right_rail,
     set_fallback_mock_llm,
 )
+from tests.e2e_ui.github._gh_shim import unexpected_gh_calls, write_allowlisted_gh
 
 _PR_URL = "https://github.com/example/one/pull/42"
 _COMPOSER = "Send a message…"
@@ -69,24 +70,27 @@ os_env:
 """
 
 # Stands in for the real gh CLI on PATH: prints gh's canonical output for
-# each subcommand the tests exercise — the PR URL for ``pr view`` and
-# ``pr create``, the comment permalink for ``pr comment``, and the pull
-# request JSON for an ``api`` read — and succeeds, exactly what a real
-# successful call shows.
-_GH_STUB = f"""\
-#!/bin/sh
-if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
-  echo "{_PR_URL}"
-elif [ "$1" = "pr" ] && [ "$2" = "comment" ]; then
-  echo "{_PR_URL}#issuecomment-1"
-elif [ "$1" = "pr" ] && [ "$2" = "create" ]; then
-  echo "{_PR_URL}"
-elif [ "$1" = "api" ]; then
-  echo '{{"url": "https://api.github.com/repos/example/one/pulls/42", \
-"html_url": "{_PR_URL}", "number": 42, "state": "open"}}'
-fi
-exit 0
-"""
+# each command the tests run — the PR URL for ``pr view`` and ``pr create``,
+# the comment permalink for ``pr comment``, and the pull request JSON for an
+# ``api`` read — and succeeds, exactly what a real successful call shows.
+# Any other call fails and is recorded, so the test sees it.
+_PR_API_JSON = json.dumps(
+    {
+        "url": "https://api.github.com/repos/example/one/pulls/42",
+        "html_url": _PR_URL,
+        "number": 42,
+        "state": "open",
+    }
+)
+_GH_ANSWERS = [
+    (["pr", "view", "42", "-R", "example/one"], _PR_URL),
+    (
+        ["pr", "comment", "42", "-R", "example/one", "--body", "Looks good"],
+        f"{_PR_URL}#issuecomment-1",
+    ),
+    (["api", "repos/example/one/pulls/42"], _PR_API_JSON),
+    (["pr", "create", "--title", "Example", "--body", "Example"], _PR_URL),
+]
 
 # The reported read/comment shapes that must not associate the PR, plus the
 # creation shape that must keep associating it. The leading PATH export only
@@ -154,8 +158,7 @@ def pr_probe_session(
     ws = Path(tempfile.mkdtemp(prefix="omnigent-e2e-pr-read-comment-"))
     stub = ws / "stub-bin"
     stub.mkdir()
-    (stub / "gh").write_text(_GH_STUB)
-    (stub / "gh").chmod(0o755)
+    write_allowlisted_gh(stub, _GH_ANSWERS)
     worktree = ws / "worktree"
     _git("init", "-q", "-b", "topic", str(worktree))
     _git(
@@ -279,6 +282,7 @@ def test_read_or_comment_does_not_associate_pr(
     info.raise_for_status()
     prs = info.json().get("prs", [])
     assert prs == [], f"read/comment associated PRs: {[pr['url'] for pr in prs]}"
+    assert unexpected_gh_calls(stub) == []
 
 
 def test_created_pr_remains_tracked(
@@ -305,3 +309,4 @@ def test_created_pr_remains_tracked(
         "href", _PR_URL, timeout=30_000
     )
     expect(page.get_by_test_id("composer-pr-link")).to_have_accessible_name("#42")
+    assert unexpected_gh_calls(stub) == []
