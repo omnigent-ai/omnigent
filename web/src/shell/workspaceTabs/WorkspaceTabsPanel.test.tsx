@@ -2530,6 +2530,36 @@ describe("a tab shown as a pane", () => {
     expect(paneFile().keyboardTarget).toBe(false);
   });
 
+  it("gives a tab shown as a pane again no keyboard commands until focus moves into it", async () => {
+    const conversationId = "s-pane-keyboard-reopen";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY, permissionLevel: LEVEL_OWNER }]);
+    const { store } = workspaceTabsSession(conversationId);
+    let fileTab = "";
+    await act(async () => {
+      const opened = await store.open(
+        { place: { kind: "files", path: "src/a.ts" } },
+        { opener: "user", disposition: "new" },
+      );
+      if (opened.ok) fileTab = opened.tabId;
+      await store.open({ place: { kind: "files" } }, { opener: "user", disposition: "new" });
+    });
+    act(() => void openTabAsPane(conversationId, fileTab, { agentKey: AGENT_KEY }));
+    const host = newHost();
+    act(() => setAppPaneHost(conversationId, fileTab, host));
+    const inPane = host.appendChild(document.createElement("button"));
+    act(() => inPane.focus());
+    const sidebarFiles = () => placeViews.latest.get("files:")!;
+    const paneFile = () => placeViews.latest.get("files:src/a.ts")!;
+    expect(paneFile().keyboardTarget).toBe(true);
+
+    // Its pane closes with focus still inside, then the tab shows as a pane again.
+    act(() => setAppPaneHost(conversationId, fileTab, null));
+    act(() => setAppPaneHost(conversationId, fileTab, newHost()));
+    await waitFor(() => expect(paneFile().active).toBe(true));
+    expect(paneFile().keyboardTarget).toBe(false);
+    expect(sidebarFiles().keyboardTarget).toBe(true);
+  });
+
   it("opens the selected tab as a pane from ⌘K, through the same command", async () => {
     const conversationId = "s-open-as-pane-palette";
     renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY, permissionLevel: LEVEL_OWNER }]);

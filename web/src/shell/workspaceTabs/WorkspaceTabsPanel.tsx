@@ -1355,6 +1355,10 @@ function WorkspaceTabsPanelImpl({
   // as a pane once focus moves into its pane, else the sidebar's selected tab.
   const [focusedPaneTabId, setFocusedPaneTabId] = useState<TabId | null>(null);
   useEffect(() => {
+    // A pane that went forgets its focus, so the tab shown there again takes no keys until focused.
+    setFocusedPaneTabId((current) =>
+      current !== null && !appPaneHosts.has(current) ? null : current,
+    );
     if (appPaneHosts.size === 0) return;
     const onFocusIn = (event: FocusEvent) => {
       const target = event.target instanceof Node ? event.target : null;
