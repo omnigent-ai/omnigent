@@ -1570,6 +1570,14 @@ aside[aria-label="Workspace"][data-maximized] {
     [data-workspace-panel-content][data-panes-float] {
     margin-left: calc(var(--pane-cell-gap) - var(--pane-gap));
   }
+  /* Full screen, the first card starts where the chat's card does: an open sidebar owns the gap. */
+  :root
+    .app-shell[data-floating-panes]
+    [data-main-view]
+    aside[aria-label="Workspace"][data-maximized]
+    [data-workspace-panel-content][data-panes-float] {
+    margin-left: var(--pane-gap-start, var(--pane-gap));
+  }
 
   /* The sidebar's tabs sit on the backdrop: the selected tab takes the card's color and a soft
    * lift, the others a faint fill of their own. The fills set the tabs apart, so the dividers go. */
