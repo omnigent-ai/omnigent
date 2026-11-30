@@ -60,3 +60,40 @@ export function switchSessionBeforeNavigate(
   }, 0);
   void useChatStore.getState().switchTo(conversationId);
 }
+
+export function detachBrowserViewBeforeNavigate():
+  { ready: Promise<void>; restore: () => void } | undefined {
+  const bridge = (
+    window as unknown as {
+      omnigentDesktop?: { browserSetActive?: (id: string | null) => Promise<unknown> };
+    }
+  ).omnigentDesktop;
+  const viewId = document
+    .querySelector("[data-native-browser-view]")
+    ?.getAttribute("data-native-browser-view");
+  const setActive = bridge?.browserSetActive;
+  if (!setActive || !viewId) return;
+  // Native views paint above the DOM; keep the outgoing layout until detachment is acknowledged.
+  const ready = new Promise<void>((resolve) => {
+    const finish = () => {
+      window.clearTimeout(timeout);
+      resolve();
+    };
+    const timeout = window.setTimeout(finish, 100);
+    try {
+      void setActive(null).then(finish, finish);
+    } catch {
+      finish();
+    }
+  });
+  return {
+    ready,
+    restore: () => {
+      try {
+        void setActive(viewId).catch(() => {});
+      } catch {
+        /* shell may be tearing down */
+      }
+    },
+  };
+}

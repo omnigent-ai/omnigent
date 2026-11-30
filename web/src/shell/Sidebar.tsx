@@ -18,7 +18,10 @@ import { GridSidebar } from "@/grid/GridWorkspace";
 import { GridDropTargets, SPLIT_EDGES, type GridDropTarget } from "@/grid/GridDropTargets";
 import { gridSessionIds, splitGrid } from "@/grid/gridLayout";
 import { getCurrentUserId } from "@/lib/identity";
-import { switchSessionBeforeNavigate } from "@/lib/warmSessionSwitch";
+import {
+  detachBrowserViewBeforeNavigate,
+  switchSessionBeforeNavigate,
+} from "@/lib/warmSessionSwitch";
 import { PinCapacityContext, SidebarConfigContext } from "@/lib/sidebarConfig";
 import {
   useProjectFolderCollapse,
@@ -2691,11 +2694,32 @@ function ConversationList({
     return map;
   }, [projects]);
 
+  const browserNavigation = useRef<{ sequence: number; restore?: () => void }>({ sequence: 0 });
   const [optimisticActiveId, setOptimisticActiveId] = useState<string | null>(null);
-  useEffect(() => setOptimisticActiveId(null), [activeId]);
+  useEffect(() => {
+    setOptimisticActiveId(null);
+    browserNavigation.current = { sequence: browserNavigation.current.sequence + 1 };
+  }, [activeId]);
   const activateRow = useStableCallback(
     (id: string, event: MouseEvent<HTMLAnchorElement>, href: string) => {
       if (!isPlainPrimaryClick(event)) return;
+      const sequence = browserNavigation.current.sequence + 1;
+      const fromPathname = window.location.pathname;
+      const detached = id !== activeId ? detachBrowserViewBeforeNavigate() : undefined;
+      if (id === activeId) browserNavigation.current.restore?.();
+      browserNavigation.current = { sequence, restore: detached?.restore };
+      if (detached) {
+        event.preventDefault();
+        void detached.ready.then(() => {
+          if (sequence !== browserNavigation.current.sequence) return;
+          browserNavigation.current.restore = undefined;
+          if (window.location.pathname !== fromPathname) return;
+          setOptimisticActiveId(id);
+          if (href === `/c/${id}`) switchSessionBeforeNavigate(id, rebasePath);
+          navigate(href);
+        });
+        return;
+      }
       setOptimisticActiveId(id);
       if (href === `/c/${id}`) switchSessionBeforeNavigate(id, rebasePath);
     },

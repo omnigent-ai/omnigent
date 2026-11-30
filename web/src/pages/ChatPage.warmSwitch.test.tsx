@@ -1871,6 +1871,66 @@ describe("warm switch panel mask", () => {
     expect([screen.getByRole("status"), composer]).toContain(document.activeElement);
   });
 
+  it.each(["complete", "cancel", "retry"])(
+    "waits for native detach before a collapsed-workspace switch: %s",
+    async (outcome) => {
+      vi.stubGlobal("innerWidth", 1800);
+      writeSessionWorkspaceState("conv_a", { open: true, widthPx: 320 });
+      writeSessionWorkspaceState("conv_b", { open: false });
+      const acknowledgements: ((value: { ok: boolean }) => void)[] = [];
+      const browserSetActive = vi.fn((id: string | null) =>
+        id === null
+          ? new Promise<{ ok: boolean }>((resolve) => {
+              acknowledgements.push(resolve);
+            })
+          : Promise.resolve({ ok: true }),
+      );
+      vi.stubGlobal("omnigentDesktop", { browserSetActive });
+      const rows = sessionRowsPage([conversation("conv_a"), conversation("conv_b")]);
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((url: string) => {
+          if (String(url).includes("/projects")) return Promise.resolve(new Response("[]"));
+          if (String(url).includes("/v1/sessions?"))
+            return Promise.resolve(new Response(JSON.stringify(rows)));
+          return new Promise<Response>(() => {});
+        }),
+      );
+      renderWarmComposer({ sidebar: true });
+      await screen.findByText("alpha transcript");
+      const row = await screen.findByText("conv_b");
+      // BrowserPane publishes this marker only while its native view is active.
+      render(<div data-native-browser-view="conv_a" />);
+      commitLog.length = 0;
+
+      fireEvent.click(row);
+
+      expect(browserSetActive).toHaveBeenCalledWith(null);
+      expect(window.location.pathname).toBe("/c/conv_a");
+      expect(useChatStore.getState().conversationId).toBe("conv_a");
+      expect(screen.getByText("alpha transcript")).toBeInTheDocument();
+      expect(commitLog.every((frame) => frame.activeConversationId === "conv_a")).toBe(true);
+
+      if (outcome !== "complete") fireEvent.click(screen.getByText("conv_a"));
+      if (outcome === "retry") {
+        fireEvent.click(row);
+        expect(browserSetActive.mock.calls).toEqual([[null], ["conv_a"], [null]]);
+        await act(async () => acknowledgements[1]({ ok: true }));
+      }
+      await act(async () => acknowledgements[0]({ ok: true }));
+
+      const canceled = outcome === "cancel";
+      const target = canceled ? "conv_a" : "conv_b";
+      expect(window.location.pathname).toBe(`/c/${target}`);
+      expect(useChatStore.getState().conversationId).toBe(target);
+      expect(
+        screen.getByText(canceled ? "alpha transcript" : "beta transcript"),
+      ).toBeInTheDocument();
+      if (canceled) expect(browserSetActive).toHaveBeenLastCalledWith("conv_a");
+      expect(readSessionWorkspaceState("conv_b").open).toBe(false);
+    },
+  );
+
   it("leaves a collapsed incoming rail unmasked", async () => {
     vi.stubGlobal("innerWidth", 1800);
     writeSessionWorkspaceState("conv_a", {

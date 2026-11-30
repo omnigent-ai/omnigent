@@ -4,6 +4,7 @@ import { basenamedRouting, reactRouterRouting } from "@/lib/routing";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { useChatStore } from "@/store/chatStore";
 import {
+  detachBrowserViewBeforeNavigate,
   isWarmSwitchPending,
   switchSessionBeforeNavigate,
   useWarmSwitchConversationId,
@@ -25,6 +26,7 @@ afterEach(() => {
   window.history.replaceState({}, "", "/");
   delete window.__OMNIGENT_BASE_PATH__;
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
 });
 
@@ -178,4 +180,58 @@ describe("switchSessionBeforeNavigate", () => {
       expect(useChatStore.getState().conversationId).toBe(source);
     },
   );
+});
+
+describe("detachBrowserViewBeforeNavigate", () => {
+  it.each(["ack", "timeout", "rejected", "thrown"])(
+    "bounds the native detach wait: %s",
+    async (outcome) => {
+      const view = document.createElement("div");
+      view.setAttribute("data-native-browser-view", "conv_a");
+      document.body.append(view);
+      let acknowledge!: (value: { ok: boolean }) => void;
+      const browserSetActive = vi.fn(() => {
+        if (outcome === "thrown") throw new Error("unavailable");
+        return outcome === "rejected"
+          ? Promise.reject(new Error("unavailable"))
+          : new Promise<{ ok: boolean }>((resolve) => {
+              acknowledge = resolve;
+            });
+      });
+      vi.stubGlobal("omnigentDesktop", { browserSetActive });
+      try {
+        const ready = vi.fn();
+        const pending = detachBrowserViewBeforeNavigate();
+        expect(pending?.ready).toBeInstanceOf(Promise);
+        void pending!.ready.then(ready);
+        expect(browserSetActive).toHaveBeenCalledWith(null);
+        expect(ready).not.toHaveBeenCalled();
+        if (outcome === "ack") acknowledge({ ok: true });
+        if (outcome === "timeout") {
+          await vi.advanceTimersByTimeAsync(99);
+          expect(ready).not.toHaveBeenCalled();
+          await vi.advanceTimersByTimeAsync(1);
+        }
+        await pending!.ready;
+        expect(ready).toHaveBeenCalledOnce();
+      } finally {
+        view.remove();
+      }
+    },
+  );
+
+  it.each(["web", "older-shell", "no-pane"])("leaves %s navigation synchronous", (environment) => {
+    const browserSetActive = vi.fn();
+    const view = document.createElement("div");
+    view.setAttribute("data-native-browser-view", "conv_a");
+    if (environment !== "no-pane") document.body.append(view);
+    if (environment === "older-shell") vi.stubGlobal("omnigentDesktop", {});
+    else if (environment === "no-pane") vi.stubGlobal("omnigentDesktop", { browserSetActive });
+    try {
+      expect(detachBrowserViewBeforeNavigate()).toBeUndefined();
+      expect(browserSetActive).not.toHaveBeenCalled();
+    } finally {
+      view.remove();
+    }
+  });
 });

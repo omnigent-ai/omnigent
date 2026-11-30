@@ -118,11 +118,15 @@ beforeEach(() => {
     unobserve() {}
     disconnect() {}
   };
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+    new DOMRect(100, 80, 400, 300),
+  );
   installBridge();
 });
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   resetDesktopCommandsForTests();
   desktop.enabled = false;
   vi.clearAllMocks();
@@ -321,7 +325,15 @@ describe("BrowserPane cold-start (no view yet)", () => {
     const { rerender } = render(<BrowserPane conversationId="conv_hidden" active />);
     await waitFor(() => expect(bridge.browserSetActive).toHaveBeenCalledWith("conv_hidden"));
 
+    expect(bridge.browserResize.mock.invocationCallOrder[0]).toBeLessThan(
+      bridge.browserSetActive.mock.invocationCallOrder[0],
+    );
+    expect(document.querySelector("[data-native-browser-view]")).toHaveAttribute(
+      "data-native-browser-view",
+      "conv_hidden",
+    );
     rerender(<BrowserPane conversationId="conv_hidden" active={false} />);
+    expect(document.querySelector("[data-native-browser-view]")).toBeNull();
 
     await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith(null));
     const resizeCount = bridge.browserResize.mock.calls.length;
@@ -332,8 +344,19 @@ describe("BrowserPane cold-start (no view yet)", () => {
     });
     expect(bridge.browserResize).toHaveBeenCalledTimes(resizeCount);
 
+    bridge.browserResize.mockClear();
+    bridge.browserSetActive.mockClear();
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockReturnValue(new DOMRect());
     rerender(<BrowserPane conversationId="conv_hidden" active />);
+    expect(document.querySelector("[data-native-browser-view]")).not.toBeNull();
+    expect(bridge.browserSetActive).not.toHaveBeenCalled();
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockReturnValue(
+      new DOMRect(100, 80, 400, 300),
+    );
     await waitFor(() => expect(bridge.browserSetActive).toHaveBeenLastCalledWith("conv_hidden"));
+    expect(bridge.browserResize.mock.invocationCallOrder[0]).toBeLessThan(
+      bridge.browserSetActive.mock.invocationCallOrder[0],
+    );
     expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue("https://example.com");
     expect(bridge.browserHasView).toHaveBeenCalledTimes(1);
     expect(bridge.browserOpenOrNavigate).not.toHaveBeenCalled();

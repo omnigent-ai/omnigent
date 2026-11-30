@@ -631,7 +631,7 @@ export function BrowserPane({
   const syncBounds = useCallback(
     (force = false) => {
       const bridge = getBridge();
-      if (!containerRef.current || !bridge?.browserResize) return;
+      if (!containerRef.current || !bridge?.browserResize) return false;
       const rect = containerRef.current.getBoundingClientRect();
       const bounds: Bounds = {
         x: Math.round(rect.left),
@@ -640,7 +640,7 @@ export function BrowserPane({
         height: Math.round(rect.height),
         devicePixelRatio: window.devicePixelRatio,
       };
-      if (bounds.width <= 0 || bounds.height <= 0) return;
+      if (bounds.width <= 0 || bounds.height <= 0) return false;
       const last = lastBoundsRef.current;
       if (
         !force &&
@@ -651,10 +651,11 @@ export function BrowserPane({
         last.height === bounds.height &&
         last.devicePixelRatio === bounds.devicePixelRatio
       ) {
-        return;
+        return true;
       }
       lastBoundsRef.current = bounds;
       void bridge.browserResize(conversationId, bounds);
+      return true;
     },
     [conversationId],
   );
@@ -666,22 +667,18 @@ export function BrowserPane({
     if (!browserSupported || !hasView || !active) return;
     const bridge = getBridge();
     if (!bridge?.browserSetActive) return;
-    void bridge.browserSetActive(conversationId);
-    // Measure after a couple of frames so any pane-open transition settles
-    // before the first bounds land (the rAF loop below corrects stragglers).
-    let frame = 0;
-    let cancelled = false;
-    const measureSoon = () => {
-      if (cancelled) return;
-      if (frame++ < 5) {
-        requestAnimationFrame(measureSoon);
+    let rafId = 0;
+    const attachWhenReady = () => {
+      // A retained view must not reappear before its new placeholder has bounds.
+      if (!syncBounds(true)) {
+        rafId = requestAnimationFrame(attachWhenReady);
         return;
       }
-      syncBounds(true);
+      void bridge.browserSetActive!(conversationId);
     };
-    requestAnimationFrame(measureSoon);
+    attachWhenReady();
     return () => {
-      cancelled = true;
+      cancelAnimationFrame(rafId);
       lastBoundsRef.current = null;
       if (designModeRef.current) void getBridge()?.browserDisableDesignMode?.(conversationId);
       // Detach whatever is currently active (this pane owned it). The view
@@ -697,15 +694,24 @@ export function BrowserPane({
   // A tab just opened takes focus in its address bar, as in a browser; one the
   // user returns to gets it back where it was. The page needs its view attached.
   useEffect(() => {
-    if (focus === "address") {
-      addressBarRef.current?.focus();
-    } else if (focus === "page" && hasView && active) {
-      void getBridge()?.browserSetActive?.(conversationId, { focus: true });
-    } else {
-      return;
-    }
-    onFocused?.();
-  }, [focus, hasView, active, conversationId, onFocused]);
+    let rafId = 0;
+    const focusWhenReady = () => {
+      if (focus === "address") {
+        addressBarRef.current?.focus();
+      } else if (focus === "page" && hasView && active) {
+        if (!syncBounds(true)) {
+          rafId = requestAnimationFrame(focusWhenReady);
+          return;
+        }
+        void getBridge()?.browserSetActive?.(conversationId, { focus: true });
+      } else {
+        return;
+      }
+      onFocused?.();
+    };
+    focusWhenReady();
+    return () => cancelAnimationFrame(rafId);
+  }, [focus, hasView, active, conversationId, onFocused, syncBounds]);
 
   // Reconcile bounds every frame while shown (cheap: same-rect setBounds is a
   // no-op + we dedupe via lastBoundsRef). Catches position-only shifts that
@@ -917,7 +923,11 @@ export function BrowserPane({
            would otherwise paint over the handle, making it impossible to grab.
            Margin, not padding: getBoundingClientRect() excludes margin but
            includes padding, so only a margin moves rect.left. */
-        <div ref={containerRef} className="ml-1 min-h-0 min-w-0 flex-1" />
+        <div
+          ref={containerRef}
+          data-native-browser-view={active ? conversationId : undefined}
+          className="ml-1 min-h-0 min-w-0 flex-1"
+        />
       ) : (
         <div className="flex min-h-0 flex-1 items-center justify-center bg-card px-6 py-8 text-center text-muted-foreground text-ui">
           <OpenElsewhereHint viewId={conversationId}>
