@@ -219,6 +219,15 @@ class SysScheduledTaskCreateTool(Tool):
                                 "into. Do not set project_name with it."
                             ),
                         },
+                        "run_as_role": {
+                            "type": "string",
+                            "description": (
+                                "Optional role of that project, by name or id, that runs "
+                                "it: each run takes the role's persona in a fresh side chat "
+                                "of the role's session, so two of its automations never "
+                                "collide. Sets the agent and session for you."
+                            ),
+                        },
                     },
                     "required": [
                         "name",
@@ -407,6 +416,13 @@ class SysScheduledTaskUpdateTool(Tool):
                                 "Null stops filing them into a project."
                             ),
                         },
+                        "run_as_role": {
+                            "type": ["string", "null"],
+                            "description": (
+                                "Run future firings as this role of the task's project, by "
+                                "name or id. Null stops running it as a role."
+                            ),
+                        },
                         "clear": {
                             "type": "array",
                             "items": {
@@ -419,6 +435,7 @@ class SysScheduledTaskUpdateTool(Tool):
                                     "session_id",
                                     "workspace",
                                     "project_id",
+                                    "run_as_role",
                                 ],
                             },
                             "description": (

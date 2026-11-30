@@ -176,6 +176,9 @@ class CreateScheduledTaskRequest(BaseModel):
     execution_target: str = "connected_host"
     # One of the caller's projects to file fired sessions into.
     project_id: str | None = None
+    # A role of that project, by name or ID: each run takes its persona in a fresh
+    # side chat of the role's session.
+    run_as_role: str | None = Field(default=None, min_length=1, max_length=256)
     # A session the caller owns. Create copies it, and every run starts a new
     # session from that copy; responses carry the copy's id here.
     source_session_id: str | None = Field(default=None, min_length=1)
@@ -235,6 +238,7 @@ class UpdateScheduledTaskRequest(BaseModel):
     execution_target: str | None = Field(default=None, min_length=1)
     state: str | None = None
     project_id: str | None = None  # null unfiles future runs
+    run_as_role: str | None = Field(default=None, min_length=1, max_length=256)  # null unbinds
 
     @model_validator(mode="after")
     def _validate_patch(self) -> UpdateScheduledTaskRequest:
@@ -325,6 +329,7 @@ def _to_response(
         "host_id": task.host_id,
         "execution_target": task.execution_target,
         "project_id": task.project_id,
+        "project_identity_id": task.project_identity_id,
         "state": task.state,
         "last_run_at": task.last_run_at,
         "last_run_status": last_run_status,
@@ -640,6 +645,56 @@ def create_scheduled_tasks_router(
     def _project_owner(owner: str) -> str | None:
         # Match /v1/projects owner scoping ("local" in single-user mode).
         return None if auth_provider is None else owner
+
+    async def _role_binding(
+        project_id: str | None, role: str, owner_id: str | None
+    ) -> tuple[str, str, str]:
+        """``(role id, role session, its agent)`` for an automation that runs as *role*.
+
+        The task also continues that session, so a server without role runs keeps
+        running it there, and the usual continued-session checks apply.
+        """
+        if project_id is None or project_store is None:
+            raise OmnigentError(
+                "An automation that runs as a project role needs its project",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        project = await asyncio.to_thread(project_store.get, project_id, user_id=owner_id)
+        if project is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        wanted = role.strip()
+        try:
+            wanted_id = normalize_uuid(wanted)
+        except (InvalidUuidError, ValueError):
+            wanted_id = None
+        identities = await asyncio.to_thread(
+            project_store.list_identities, project.id, user_id=project.user_id
+        )
+        identity = next(
+            (
+                item
+                for item in identities
+                if item.id == wanted_id or item.name.casefold() == wanted.casefold()
+            ),
+            None,
+        )
+        if identity is None:
+            raise OmnigentError(
+                f"This project has no role named {wanted!r}", code=ErrorCode.NOT_FOUND
+            )
+        conv = (
+            await asyncio.to_thread(
+                conversation_store.get_conversation, identity.active_session_id
+            )
+            if identity.active_session_id
+            else None
+        )
+        if conv is None or conv.archived:
+            raise OmnigentError(
+                f"{identity.name} has no session yet; open it once from the project's team",
+                code=ErrorCode.CONFLICT,
+            )
+        return identity.id, conv.id, conv.agent_id
 
     async def _owned_project_id(project_owner: str | None, project_id: str) -> str:
         """Return *project_id* if it is one of the owner's projects, else a 404."""
@@ -1113,6 +1168,18 @@ def create_scheduled_tasks_router(
             conversations=conversation_store,
             projects=project_store,
         )
+        role_id: str | None = None
+        if body.run_as_role is not None:
+            role_id, role_session, role_agent = await _role_binding(
+                body.project_id, body.run_as_role, None if owner == RESERVED_USER_LOCAL else owner
+            )
+            body = body.model_copy(
+                update={
+                    "session_mode": "continue",
+                    "session_id": role_session,
+                    "agent_id": role_agent,
+                }
+            )
         _reject_proactive_agent(body.agent_id)
         _refuse_workflow_reuse(await _workflow_reuse_problem(body.prompt, body.session_mode))
         await _validate_rrule_or_400(
@@ -1233,6 +1300,7 @@ def create_scheduled_tasks_router(
                     execution_target=body.execution_target,
                     first_run_at=body.first_run_at,
                     kind=body.kind,
+                    project_identity_id=role_id,
                 )
             except Exception as exc:
                 if source_copy is not None:
@@ -1380,11 +1448,13 @@ def create_scheduled_tasks_router(
             task.id: (await asyncio.to_thread(store.list_runs, task.id, limit=50))[0]
             for task in tasks
         }
+        identities = await asyncio.to_thread(
+            project_store.list_identities, project.id, user_id=project.user_id
+        )
+        role_names = {identity.id: identity.name for identity in identities}
         roles = {
             identity.active_session_id: identity.name
-            for identity in await asyncio.to_thread(
-                project_store.list_identities, project.id, user_id=project.user_id
-            )
+            for identity in identities
             if identity.active_session_id
         }
         if project.main_session_id:
@@ -1406,7 +1476,9 @@ def create_scheduled_tasks_router(
                     "timezone": task.timezone,
                     "state": task.state,
                     "session_mode": task.session_mode,
-                    "role": roles.get(task.session_id or ""),
+                    "role": role_names.get(task.project_identity_id or "")
+                    or roles.get(task.session_id or ""),
+                    "runs_as_role": task.project_identity_id is not None,
                     "owner_user_id": task.user_id,
                     "owner_display_name": names.get(task.user_id or "", task.user_id),
                     "can_manage": owns_scheduled_task(task, caller_id),
@@ -1905,6 +1977,20 @@ def create_scheduled_tasks_router(
         if body.timezone is not None:
             _validate_timezone_or_400(body.timezone)
         fields = body.model_dump(exclude_unset=True)
+        if "run_as_role" in fields:
+            role = fields.pop("run_as_role")
+            if role is None:
+                fields["project_identity_id"] = None
+            else:
+                role_id, role_session, role_agent = await _role_binding(
+                    fields.get("project_id", existing.project_id), role, owner_id
+                )
+                fields.update(
+                    project_identity_id=role_id,
+                    session_mode="continue",
+                    session_id=role_session,
+                    agent_id=role_agent,
+                )
         if fields.get("session_mode") is None:
             fields.pop("session_mode", None)
         if fields.get("mcp_services") is None:

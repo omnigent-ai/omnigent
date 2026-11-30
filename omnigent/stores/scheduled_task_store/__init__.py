@@ -161,6 +161,7 @@ class ScheduledTaskStore(ABC):
         delegation_ref: str | None = None,
         first_run_at: int | None = None,
         kind: str = "automation",
+        project_identity_id: str | None = None,
     ) -> ScheduledTask:
         """
         Insert a new scheduled task.
@@ -329,6 +330,7 @@ class ScheduledTaskStore(ABC):
         base_branch: str | None = _UNSET,
         host_id: str | None = _UNSET,
         project_id: str | None = _UNSET,
+        project_identity_id: str | None = _UNSET,
         execution_target: str | None = None,
         state: str | None = None,
         last_run_at: int | None = None,

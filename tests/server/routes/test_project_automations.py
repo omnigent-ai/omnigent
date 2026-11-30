@@ -130,3 +130,30 @@ async def test_strangers_and_other_projects_agents_get_nothing(
     assert [r["name"] for r in (await client.get(url, headers=here)).json()["data"]] == [
         "Daily report"
     ]
+
+
+async def test_an_automation_bound_to_a_role_lists_it_and_can_be_unbound(
+    automations_app: FastAPI, client: httpx.AsyncClient, db_uri: str
+) -> None:
+    store = automations_app.state.scheduled_task_store
+    projects = SqlAlchemyProjectStore(db_uri)
+    project = await _project(client, ALICE, "zz-automations-role (throwaway)")
+    identity = projects.create_identity(
+        project["id"], uuid.uuid4().hex, name="Monitor", instructions="Watch.", user_id=ALICE
+    )
+    task = _task(store, project["id"], ALICE, "Daily summary", project_identity_id=identity.id)
+    url = f"/v1/projects/{project['id']}/automations"
+
+    row = (await client.get(url, headers=_as_user(ALICE))).json()["data"][0]
+    assert (row["role"], row["runs_as_role"]) == ("Monitor", True)
+
+    task_url = f"/v1/scheduled-tasks/{task.id}"
+    unknown = await client.patch(task_url, json={"run_as_role": "Nobody"}, headers=_as_user(ALICE))
+    assert unknown.status_code == 404
+    # A role with no session yet can't take it on.
+    idle = await client.patch(task_url, json={"run_as_role": "Monitor"}, headers=_as_user(ALICE))
+    assert idle.status_code == 409
+    unbound = await client.patch(task_url, json={"run_as_role": None}, headers=_as_user(ALICE))
+    assert unbound.status_code == 200, unbound.text
+    assert unbound.json()["project_identity_id"] is None
+    assert store.get(task.id).project_identity_id is None

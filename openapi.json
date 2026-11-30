@@ -2865,6 +2865,19 @@
             "title": "Rrule",
             "type": "string"
           },
+          "run_as_role": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run As Role"
+          },
           "session_id": {
             "anyOf": [
               {
@@ -19780,6 +19793,19 @@
               }
             ],
             "title": "Rrule"
+          },
+          "run_as_role": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run As Role"
           },
           "session_id": {
             "anyOf": [

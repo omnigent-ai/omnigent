@@ -55,6 +55,7 @@ function automation(overrides: Partial<ProjectAutomation> = {}): ProjectAutomati
     state: "active",
     sessionMode: "continue",
     role: null,
+    runsAsRole: false,
     ownerUserId: "alice@example.com",
     ownerDisplayName: "Alice",
     canManage: true,

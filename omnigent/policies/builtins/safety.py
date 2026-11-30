@@ -412,6 +412,7 @@ _SCHEDULED_TASK_SETTINGS = (
     "execution_target",
     "project_name",
     "project_id",
+    "run_as_role",
     "session_mode",
     "session_id",
     "permission_mode",
@@ -470,6 +471,7 @@ SCHEDULED_TASK_CLEARABLE_FIELDS = (
     "session_id",
     "workspace",
     "project_id",
+    "run_as_role",
 )
 
 

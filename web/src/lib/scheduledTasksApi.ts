@@ -739,8 +739,10 @@ export interface ProjectAutomation {
   timezone: string;
   state: ScheduledTaskState | "completed";
   sessionMode: string;
-  /** The project role whose session it continues, e.g. "Monitor", or `null`. */
+  /** The project role that runs it, e.g. "Monitor", or `null`. */
   role: string | null;
+  /** Each run is a fresh side chat of the role, rather than its own chat. */
+  runsAsRole: boolean;
   ownerUserId: string | null;
   ownerDisplayName: string | null;
   /** Whether the caller owns it, so may pause, run or edit it. */
@@ -765,6 +767,7 @@ interface ProjectAutomationWire {
   state: ScheduledTaskState | "completed";
   session_mode: string;
   role: string | null;
+  runs_as_role?: boolean;
   owner_user_id: string | null;
   owner_display_name: string | null;
   can_manage: boolean;
@@ -791,6 +794,7 @@ export async function listProjectAutomations(projectId: string): Promise<Project
     state: row.state,
     sessionMode: row.session_mode,
     role: row.role,
+    runsAsRole: row.runs_as_role === true,
     ownerUserId: row.owner_user_id,
     ownerDisplayName: row.owner_display_name,
     canManage: row.can_manage,

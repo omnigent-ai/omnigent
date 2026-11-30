@@ -133,6 +133,7 @@ class ScheduledTask:
     next_run_at: int | None = None
     project_id: str | None = None
     delegation_ref: str | None = None
+    project_identity_id: str | None = None
 
     @property
     def continues_session(self) -> bool:

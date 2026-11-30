@@ -169,6 +169,8 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
+    SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
     ConversationNotFoundError,
 )
 
@@ -579,7 +581,9 @@ def build_busy_until(deps: FireDeps) -> Callable[[ScheduledTask, int], Awaitable
         from omnigent.server.routes._sessions.helpers import _session_status_from_cache
 
         session_id = task.session_id
-        if task.session_mode != "continue" or session_id is None:
+        # A role's automation runs in its own side chat, so the role's chat being busy
+        # never holds it back.
+        if task.session_mode != "continue" or session_id is None or task.project_identity_id:
             return None
         # The scheduler polls without the owner's identity, which only a fire assumes, so
         # read the persisted status from session activity, which needs no caller access
@@ -813,6 +817,24 @@ async def _run_fire_for_task(
         )
         return
 
+    role_labels: dict[str, str] = {}
+    if task.project_identity_id is not None:
+        # A role's automation runs in a fresh side chat of the role's current session.
+        start_fire_stage("session_validation")
+        role = await _role_run(deps, task)
+        if isinstance(role, str):
+            _logger.warning("scheduled fire: task %s cannot run as its role: %s", task.id, role)
+            await recorder.finish("failed", error=role, error_code="role_unavailable")
+            return
+        task = replace(
+            task,
+            session_mode="new",
+            session_id=None,
+            source_session_id=None,
+            agent_id=role.agent_id,
+        )
+        role_labels = {SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: role.session_id}
+
     if task.continues_session and not is_one_time_rule(task.rrule):
         # A one-time task, such as a reminder, belongs to its session: with the
         # session gone it fails instead of running in a new one without its context.
@@ -903,6 +925,7 @@ async def _run_fire_for_task(
             effective,
             labels={
                 **_session_labels(task, mcp_selection, recorder.managed_host_id),
+                **role_labels,
                 SCHEDULED_TASK_RUN_LABEL_KEY: recorder.run_id,
                 SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: recorder.run_id,
             },
@@ -1876,6 +1899,44 @@ async def _agent_revision(deps: FireDeps, conv: Conversation) -> str | None:
     )
 
 
+@dataclass(frozen=True)
+class _RoleRun:
+    """Where a role's automation run starts: a side chat of this session, on its agent."""
+
+    session_id: str
+    agent_id: str
+
+
+async def _role_run(deps: FireDeps, task: ScheduledTask) -> _RoleRun | str:
+    """The role session a role-bound run side-chats from, or why it can't run.
+
+    It never falls back to another session: a run for a role that's gone fails, so
+    its owner and the project's Lead hear about it.
+    """
+    if task.project_id is None or deps.project_store is None:
+        return "The automation runs as a project role but has no project"
+    owner = task.user_id if task.user_id is not None else deps.single_user_owner
+    project = await asyncio.to_thread(deps.project_store.get, task.project_id, user_id=owner)
+    if project is None:
+        return "The automation's project is gone, or its owner no longer has access to it"
+    identity = await asyncio.to_thread(
+        deps.project_store.get_identity,
+        project.id,
+        task.project_identity_id,
+        user_id=project.user_id,
+    )
+    if identity is None:
+        return "The role this automation runs as was retired or removed"
+    if not identity.active_session_id:
+        return f"{identity.name} has no session yet; open it once from the project's team"
+    conv = await asyncio.to_thread(
+        deps.conversation_store.get_conversation, identity.active_session_id
+    )
+    if conv is None or conv.archived or conv.project_id != project.id:
+        return f"{identity.name}'s session is unavailable; open it again from the project's team"
+    return _RoleRun(session_id=conv.id, agent_id=conv.agent_id)
+
+
 async def _fire_project_id(deps: FireDeps, task: ScheduledTask) -> str | None:
     """Return the project to file a fired session into, or ``None``.
 
@@ -2043,6 +2104,11 @@ async def _create_session_resources(
                 terminal_launch_args=launch_args,
                 labels=labels,
                 project_id=await _fire_project_id(deps, task),
+                side_chat_parent_id=(
+                    labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
+                    if labels.get(SIDE_CHAT_LABEL_KEY) == "1"
+                    else None
+                ),
             )
         reasoning_effort = task.reasoning_effort
         if reasoning_effort is None:

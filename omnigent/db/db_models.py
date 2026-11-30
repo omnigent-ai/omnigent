@@ -2345,6 +2345,9 @@ class SqlScheduledTask(OmnigentBase):
     # The session each run's new session starts as a copy of. Relates to
     # conversations.id. No DB foreign key (Rule R032).
     source_session_id: Mapped[str | None] = mapped_column(Uuid16, nullable=True)
+    # The project role each run takes the persona of, in a fresh side chat of the
+    # role's current session. Relates to project_identities.id. No DB foreign key.
+    project_identity_id: Mapped[str | None] = mapped_column(Uuid16, nullable=True)
     # Stable int code: automation=1, reminder=2. Defaults to automation so
     # existing tasks keep listing as automations.
     kind: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="1")

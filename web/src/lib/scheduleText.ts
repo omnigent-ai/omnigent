@@ -220,6 +220,10 @@ const RUN_FAILURES: Readonly<Record<string, RunFailure>> = {
     stage: "Owner",
     reason: "The owner's authorization for this automation is no longer valid.",
   },
+  role_unavailable: {
+    stage: "Role",
+    reason: "The project role this runs as is retired or has no session. Restore or open it.",
+  },
   invalid_input: {
     stage: "Settings",
     reason: "The agent, model or workspace is invalid. Edit the automation to fix it.",
