@@ -1,0 +1,132 @@
+"""A project's automations list: who may read it, what it shows and its health."""
+
+from __future__ import annotations
+
+import time
+import uuid
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+import httpx
+import pytest
+import pytest_asyncio
+from fastapi import FastAPI
+
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server.app import create_app
+from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+from tests.server.routes.test_project_intake import _project
+from tests.server.routes.test_projects_crud import ALICE, BOB, _as_user
+from tests.server.routes.test_projects_crud import project_agents as project_agents
+
+CAROL = "carol@example.com"
+DAILY = "FREQ=DAILY;BYHOUR=9;BYMINUTE=0"
+
+
+@pytest.fixture()
+def automations_app(
+    runtime_init: None, db_uri: str, tmp_path: Path, project_agents: SqlAlchemyAgentStore
+) -> FastAPI:
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    return create_app(
+        agent_store=project_agents,
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        project_store=SqlAlchemyProjectStore(db_uri),
+        scheduled_task_store=SqlAlchemyScheduledTaskStore(db_uri),
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        permission_store=SqlAlchemyPermissionStore(db_uri),
+    )
+
+
+@pytest_asyncio.fixture()
+async def client(automations_app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
+    transport = httpx.ASGITransport(app=automations_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+        yield http
+
+
+def _task(store, project_id: str | None, owner: str, name: str, **fields):
+    return store.create(
+        scheduled_task_id=uuid.uuid4().hex,
+        name=name,
+        prompt=f"secret instructions for {name}",
+        rrule=DAILY,
+        user_id=owner,
+        agent_id=uuid.uuid4().hex,
+        timezone="UTC",
+        workspace="/private/repo",
+        host_id=uuid.uuid4().hex,
+        project_id=project_id,
+        max_cost_usd=3.0,
+        **fields,
+    )
+
+
+async def test_project_members_see_its_automations_and_their_health(
+    automations_app: FastAPI, client: httpx.AsyncClient
+) -> None:
+    store = automations_app.state.scheduled_task_store
+    project = await _project(client, ALICE, "zz-automations (throwaway)")
+    other = await _project(client, ALICE, "zz-automations-other (throwaway)")
+    shares = f"/v1/projects/{project['id']}/shares"
+    assert (await client.post(shares, json={"user_id": BOB}, headers=_as_user(ALICE))).is_success
+
+    daily = _task(store, project["id"], ALICE, "Daily report")
+    _task(store, other["id"], ALICE, "Elsewhere")
+    now = int(time.time())
+    for offset, status in ((3, "succeeded"), (2, "failed"), (1, "failed")):
+        store.create_run(
+            uuid.uuid4().hex,
+            daily.id,
+            status,
+            now - offset * 86400,
+            fired_at=now - offset * 86400,
+            finished_at=now - offset * 86400 + 60,
+            error_code="host_offline" if status == "failed" else None,
+        )
+
+    url = f"/v1/projects/{project['id']}/automations"
+    owner_view = (await client.get(url, headers=_as_user(ALICE))).json()["data"]
+    member_view = (await client.get(url, headers=_as_user(BOB))).json()["data"]
+
+    assert [row["name"] for row in owner_view] == ["Daily report"]  # not other projects' tasks
+    row = owner_view[0]
+    assert row["last_run_status"] == "failed"
+    assert row["last_run_error_code"] == "host_offline"
+    assert row["failure_streak"] == 2
+    assert row["overdue"] is True  # last success 3 days ago on a daily schedule
+    assert row["can_manage"] is True
+    # Members read the same health, but no prompt, workspace, host, session or cap.
+    assert [r["can_manage"] for r in member_view] == [False]
+    for hidden in ("prompt", "workspace", "host_id", "session_id", "max_cost_usd"):
+        assert hidden not in member_view[0]
+    assert member_view[0]["failure_streak"] == 2
+
+
+async def test_strangers_and_other_projects_agents_get_nothing(
+    automations_app: FastAPI, client: httpx.AsyncClient
+) -> None:
+    store = automations_app.state.scheduled_task_store
+    project = await _project(client, ALICE, "zz-automations-private (throwaway)")
+    other = await _project(client, ALICE, "zz-automations-agent (throwaway)")
+    _task(store, project["id"], ALICE, "Daily report")
+    url = f"/v1/projects/{project['id']}/automations"
+
+    assert (await client.get(url, headers=_as_user(CAROL))).status_code == 404
+    elsewhere = {**_as_user(ALICE), ORCHESTRATION_SOURCE_HEADER: other["main_session_id"]}
+    assert (await client.get(url, headers=elsewhere)).status_code == 404
+    here = {**_as_user(ALICE), ORCHESTRATION_SOURCE_HEADER: project["main_session_id"]}
+    assert [r["name"] for r in (await client.get(url, headers=here)).json()["data"]] == [
+        "Daily report"
+    ]

@@ -25057,6 +25057,51 @@
         ]
       }
     },
+    "/v1/projects/{project_id}/automations": {
+      "get": {
+        "description": "The project's automations, whoever owns them, with their health.\n\nAnyone who can open the project may read it; an agent only for its own project.\nRows carry an explicit set of fields: no prompt, workspace, host, session or cost\ncap, which stay with each task's owner. Only the owner may change a task.",
+        "operationId": "list_project_automations_v1_projects__project_id__automations_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Project Automations V1 Projects  Project Id  Automations Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Project Automations",
+        "tags": [
+          "scheduled_tasks"
+        ]
+      }
+    },
     "/v1/projects/{project_id}/board-reads/audit": {
       "get": {
         "description": "Which other projects' Leads read this board in the last day, and how often.",

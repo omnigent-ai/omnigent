@@ -110,7 +110,7 @@ from omnigent.tools.browser_agent_tools import (
     BROWSER_AGENT_TOOLS_CREATION_LABEL_KEYS,
     browser_agent_tools_creation_labels,
 )
-from omnigent.util.uuid import normalize_uuid
+from omnigent.util.uuid import InvalidUuidError, normalize_uuid, uuid_to_bytes
 
 _logger = logging.getLogger(__name__)
 
@@ -1329,6 +1329,135 @@ def create_scheduled_tasks_router(
                 for t in tasks
             ]
         }
+
+    @router.get("/projects/{project_id}/automations")
+    async def list_project_automations(request: Request, project_id: str) -> dict[str, Any]:
+        """The project's automations, whoever owns them, with their health.
+
+        Anyone who can open the project may read it; an agent only for its own project.
+        Rows carry an explicit set of fields: no prompt, workspace, host, session or cost
+        cap, which stay with each task's owner. Only the owner may change a task.
+        """
+        from omnigent.server.agent_session_scope import agent_source, is_agent_connection
+        from omnigent.server.project_automations import (
+            failure_streak,
+            is_overdue,
+            spend_by_session,
+            utc_day,
+        )
+
+        caller = _owner(request)
+        caller_id = None if caller == RESERVED_USER_LOCAL else caller
+        try:
+            project_hex = uuid_to_bytes(project_id).hex()
+        except InvalidUuidError:
+            project_hex = None
+        project = (
+            await asyncio.to_thread(project_store.get, project_hex, user_id=caller_id)
+            if project_store is not None and project_hex
+            else None
+        )
+        if project is not None and is_agent_connection(request):
+            source = await asyncio.to_thread(agent_source, request, conversation_store)
+            if source is None or project.id not in source[1]:
+                project = None
+        if project is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        tasks = [
+            task
+            for task in await asyncio.to_thread(
+                store.list, project_id=project.id, exclude_agent_ids=PROACTIVE_AGENT_IDS
+            )
+            if task.kind == "automation"
+        ]
+        ids = [task.id for task in tasks]
+        force_fail_stale_runs(
+            store, await asyncio.to_thread(store.list_running_runs_for_tasks, ids)
+        )
+        latest_status = await asyncio.to_thread(store.list_latest_run_status_for_tasks, ids)
+        latest_errors = await asyncio.to_thread(store.list_latest_run_error_codes_for_tasks, ids)
+        runs = {
+            task.id: (await asyncio.to_thread(store.list_runs, task.id, limit=50))[0]
+            for task in tasks
+        }
+        roles = {
+            identity.active_session_id: identity.name
+            for identity in await asyncio.to_thread(
+                project_store.list_identities, project.id, user_id=project.user_id
+            )
+            if identity.active_session_id
+        }
+        if project.main_session_id:
+            roles.setdefault(project.main_session_id, "Lead")
+        week = await asyncio.to_thread(
+            conversation_store.list_project_root_daily_costs, project.id, utc_day(6)
+        )
+        outputs = await _latest_outputs(project.id, runs)
+        names = await _owner_display_names(tasks)
+        now = datetime.now(UTC)
+        rows = []
+        for task in tasks:
+            sessions = {run.conversation_id for run in runs[task.id] if run.conversation_id}
+            rows.append(
+                {
+                    "id": task.id,
+                    "name": task.name,
+                    "rrule": task.rrule,
+                    "timezone": task.timezone,
+                    "state": task.state,
+                    "session_mode": task.session_mode,
+                    "role": roles.get(task.session_id or ""),
+                    "owner_user_id": task.user_id,
+                    "owner_display_name": names.get(task.user_id or "", task.user_id),
+                    "can_manage": owns_scheduled_task(task, caller_id),
+                    "last_run_at": task.last_run_at,
+                    "last_run_status": latest_status.get(task.id),
+                    "last_run_error_code": latest_errors.get(task.id),
+                    "failure_streak": failure_streak(runs[task.id]),
+                    "overdue": is_overdue(task, runs[task.id], now),
+                    "next_run_at": _next_run_at(task, request),
+                    "spend_7d_usd": round(spend_by_session(week, sessions), 4),
+                    "latest_output": outputs.get(task.id),
+                }
+            )
+        return {"object": "list", "data": rows}
+
+    async def _latest_outputs(
+        project_hex: str, runs: dict[str, list[Any]]
+    ) -> dict[str, dict[str, Any]]:
+        """Each task's newest project artifact saved by one of its run sessions."""
+        if file_store is None or not hasattr(file_store, "list_by_metadata"):
+            return {}
+        from omnigent.server.routes.project_ticket_attachments import PROJECT_METADATA_KEY
+
+        files = await asyncio.to_thread(
+            file_store.list_by_metadata, PROJECT_METADATA_KEY, project_hex
+        )
+        by_session: dict[str, Any] = {}
+        for stored in files:  # newest first
+            metadata = stored.source_metadata or {}
+            source = metadata.get("source_session_id")
+            if metadata.get("kind") == "artifact" and source and source not in by_session:
+                by_session[source] = stored
+        latest: dict[str, dict[str, Any]] = {}
+        for task_id, task_runs in runs.items():
+            found = next(
+                (
+                    by_session[run.conversation_id]
+                    for run in task_runs
+                    if run.conversation_id in by_session
+                ),
+                None,
+            )
+            if found is not None:
+                metadata = found.source_metadata or {}
+                latest[task_id] = {
+                    "id": found.id,
+                    "title": metadata.get("title") or found.filename,
+                    "created_at": found.created_at,
+                    "url": f"/v1/projects/{project_hex}/files/{found.id}/content",
+                }
+        return latest
 
     @router.get("/scheduled-tasks/inbox", response_model=AutomationFailurePage)
     async def list_automation_inbox(

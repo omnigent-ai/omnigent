@@ -722,3 +722,92 @@ export async function listAutomationFailures(after: string | null): Promise<Auto
   }>(response);
   return { data: page.data.map(failureFromWire), nextCursor: page.next_cursor };
 }
+
+/** The newest project artifact one of an automation's runs saved. */
+export interface ProjectAutomationOutput {
+  id: string;
+  title: string;
+  createdAt: number;
+  url: string;
+}
+
+/** One of a project's automations, with its health; no prompt or machine details. */
+export interface ProjectAutomation {
+  id: string;
+  name: string;
+  rrule: string;
+  timezone: string;
+  state: ScheduledTaskState | "completed";
+  sessionMode: string;
+  /** The project role whose session it continues, e.g. "Monitor", or `null`. */
+  role: string | null;
+  ownerUserId: string | null;
+  ownerDisplayName: string | null;
+  /** Whether the caller owns it, so may pause, run or edit it. */
+  canManage: boolean;
+  lastRunAt: number | null;
+  lastRunStatus: ScheduledTaskRunStatus | null;
+  lastRunErrorCode: string | null;
+  /** Failed runs in a row since the last success. */
+  failureStreak: number;
+  /** Active, but no success for twice the schedule's longest gap. */
+  overdue: boolean;
+  nextRunAt: string | null;
+  spend7dUsd: number;
+  latestOutput: ProjectAutomationOutput | null;
+}
+
+interface ProjectAutomationWire {
+  id: string;
+  name: string;
+  rrule: string;
+  timezone: string;
+  state: ScheduledTaskState | "completed";
+  session_mode: string;
+  role: string | null;
+  owner_user_id: string | null;
+  owner_display_name: string | null;
+  can_manage: boolean;
+  last_run_at: number | null;
+  last_run_status: ScheduledTaskRunStatus | null;
+  last_run_error_code: string | null;
+  failure_streak: number;
+  overdue: boolean;
+  next_run_at: string | null;
+  spend_7d_usd: number;
+  latest_output: { id: string; title: string; created_at: number; url: string } | null;
+}
+
+/** A project's automations, whoever owns them; anyone who can open the project may read it. */
+export async function listProjectAutomations(projectId: string): Promise<ProjectAutomation[]> {
+  const res = await authenticatedFetch(`/v1/projects/${encodeURIComponent(projectId)}/automations`);
+  if (!res.ok) throw await errorFromResponse(res);
+  const body = (await res.json()) as { data?: ProjectAutomationWire[] };
+  return (body.data ?? []).map((row) => ({
+    id: row.id,
+    name: row.name,
+    rrule: row.rrule,
+    timezone: row.timezone,
+    state: row.state,
+    sessionMode: row.session_mode,
+    role: row.role,
+    ownerUserId: row.owner_user_id,
+    ownerDisplayName: row.owner_display_name,
+    canManage: row.can_manage,
+    lastRunAt: row.last_run_at,
+    lastRunStatus: row.last_run_status,
+    lastRunErrorCode: row.last_run_error_code,
+    failureStreak: row.failure_streak,
+    overdue: row.overdue,
+    nextRunAt: row.next_run_at,
+    spend7dUsd: row.spend_7d_usd,
+    latestOutput: row.latest_output
+      ? {
+          id: row.latest_output.id,
+          title: row.latest_output.title,
+          createdAt: row.latest_output.created_at,
+          url: row.latest_output.url,
+        }
+      : null,
+  }));
+}

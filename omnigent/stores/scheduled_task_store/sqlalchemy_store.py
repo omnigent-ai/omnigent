@@ -357,6 +357,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         *,
         owner_user_id: str | None = None,
         exclude_agent_ids: frozenset[str] = frozenset(),
+        project_id: str | None = None,
     ) -> list[ScheduledTask]:
         """List non-deleted scheduled tasks ordered by ``created_at ASC, id ASC``.
 
@@ -374,6 +375,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 stmt = stmt.where(SqlScheduledTask.user_id == owner_user_id)
             if exclude_agent_ids:
                 stmt = stmt.where(SqlScheduledTask.agent_id.not_in(sorted(exclude_agent_ids)))
+            if project_id is not None:
+                stmt = stmt.where(SqlScheduledTask.project_id == project_id)
             rows = session.execute(stmt).scalars().all()
             return [_to_entity(r) for r in rows]
 

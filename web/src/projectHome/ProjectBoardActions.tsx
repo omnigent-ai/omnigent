@@ -12,6 +12,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { Link, useNavigate, useSearchParams } from "@/lib/routing";
+import { ProjectAutomations } from "./ProjectAutomations";
 import { ProjectCostBadge } from "./ProjectCost";
 import { ProjectFiles } from "./ProjectFiles";
 import { PROJECT_FILE_PARAM } from "./ProjectFileViewer";
@@ -88,6 +89,7 @@ export function ProjectBoardActions({
           {!projects.isLoading && !projects.isError && (
             <>
               <ProjectTicketSources projectId={projectId} projectName={projectName} />
+              <ProjectAutomations projectId={projectId} />
               <ProjectFiles projectId={projectId} />
             </>
           )}
@@ -122,6 +124,7 @@ export function ProjectBoardActions({
           {!projects.isLoading && !projects.isError && (
             <>
               <ProjectTicketSources projectId={projectId} projectName={projectName} />
+              <ProjectAutomations projectId={projectId} />
               <ProjectFiles projectId={projectId} />
             </>
           )}
@@ -231,6 +234,7 @@ export function ProjectViewTools({
       </div>
       <span aria-hidden className="mx-1 h-4 w-px bg-border @max-[52rem]/topbar:hidden" />
       <ProjectTicketSources projectId={projectId} projectName={projectName} />
+      <ProjectAutomations projectId={projectId} />
       <ProjectFiles projectId={projectId} />
     </>
   );

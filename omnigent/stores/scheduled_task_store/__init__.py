@@ -239,11 +239,13 @@ class ScheduledTaskStore(ABC):
         *,
         owner_user_id: str | None = None,
         exclude_agent_ids: frozenset[str] = frozenset(),
+        project_id: str | None = None,
     ) -> list[ScheduledTask]:
         """
         List non-deleted scheduled tasks ordered by ``created_at ASC, id ASC``.
 
         :param owner_user_id: When given, return only tasks owned by this user.
+        :param project_id: When given, return only tasks filed into this project.
         :param exclude_agent_ids: Leave out tasks bound to these agents.
         :returns: List of :class:`ScheduledTask` instances.
         """
