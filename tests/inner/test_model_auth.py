@@ -454,6 +454,39 @@ printf 'opaque-token-value\\n'
     assert f"NETRC={os.devnull}" in child_env
 
 
+@pytest.mark.parametrize(
+    ("broker_workspace", "expected"),
+    [(_HOST, "broker-bearer"), ("https://other.cloud.databricks.com", "ucode-token")],
+)
+async def test_connect_profile_mints_from_broker_for_its_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    broker_workspace: str,
+    expected: str,
+) -> None:
+    from omnigent.host import databricks_credential as dc
+
+    cfg = tmp_path / ".databrickscfg"
+    assert dc._write_profile(cfg, _HOST)
+    assert dc._write_sidecar(cfg, "https://srv.example.com", "hid", "launch-tok", _HOST)
+    fetches: list[tuple[str, str, str]] = []
+
+    def _fetch(server: str, host_id: str, host_token: str) -> tuple[str, str]:
+        fetches.append((server, host_id, host_token))
+        return broker_workspace, "broker-bearer"
+
+    monkeypatch.setattr(dc, "fetch_broker_bearer", _fetch)
+    _write_ucode(tmp_path / "ucode", "printf 'ucode-token\\n'\n")
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}/usr/bin:/bin")
+
+    token = await mint_profile_token(
+        host=_HOST, profile=dc.HOST_DATABRICKS_PROFILE, _config_file=cfg
+    )
+
+    assert token == expected
+    assert fetches == [("https://srv.example.com", "hid", "launch-tok")]
+
+
 async def test_ucode_helper_gets_an_owned_process_group(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

@@ -245,6 +245,17 @@ def broker_token_command(host: str, cfg_path: Path | None = None) -> str | None:
     return f"python3 -m {module} token --coords {shlex.quote(str(path))}"
 
 
+def connected_workspace_bearer(host: str, cfg_path: Path | None = None) -> str | None:
+    """Return the broker's bearer for *host*, or ``None`` unless sidecar and broker name it."""
+    coords = _read_sidecar(_sidecar_path(cfg_path))
+    if coords is None or not https_url_on_workspace_host(host, coords["workspace_host"]):
+        return None
+    resolved = fetch_broker_bearer(coords["server"], coords["host_id"], coords["host_token"])
+    if resolved is None or not https_url_on_workspace_host(host, resolved[0]):
+        return None
+    return resolved[1]
+
+
 def https_url_on_workspace_host(url: str, workspace_host: str) -> bool:
     """True when *url* is HTTPS and shares *workspace_host*'s network location.
 

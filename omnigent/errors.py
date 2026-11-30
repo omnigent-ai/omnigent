@@ -563,7 +563,10 @@ class CodexSignerConfigurationError(OmnigentError):
     """Fixed public guidance for recognized signer-backed Codex setup failures."""
 
     def __init__(
-        self, reason: Literal["auth_command", "worker_egress", "profile", "state", "binding"]
+        self,
+        reason: Literal[
+            "auth_command", "worker_egress", "profile", "connection", "state", "binding"
+        ],
     ) -> None:
         self.client_message = {
             "auth_command": (
@@ -578,6 +581,10 @@ class CodexSignerConfigurationError(OmnigentError):
             "profile": (
                 "signer-backed Codex requires an explicit Databricks profile. "
                 "Set the Databricks provider's 'profile' and retry."
+            ),
+            "connection": (
+                "signer-backed Codex with connection: databricks requires the session owner's "
+                "Databricks connection on this host. Connect Databricks and retry."
             ),
             "state": (
                 "signer-backed Codex requires configured provider state. "

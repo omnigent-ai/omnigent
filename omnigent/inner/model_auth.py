@@ -385,6 +385,16 @@ async def mint_profile_token(
     liveness_read_fd: int | None = None
     liveness_write_fd: int | None = None
     try:
+        from omnigent.host.databricks_credential import (
+            HOST_DATABRICKS_PROFILE,
+            connected_workspace_bearer,
+        )
+
+        if profile == HOST_DATABRICKS_PROFILE:
+            # The managed connect profile is host-only; its bearer lives in the broker.
+            bearer = await asyncio.to_thread(connected_workspace_bearer, host, _config_file)
+            if bearer is not None:
+                return _parse_token(f"{bearer}\n".encode(), 0)
         executable = _executable or _resolve_auth_executable()
         current = executable.path.stat()
         if (current.st_dev, current.st_ino) != executable.identity:

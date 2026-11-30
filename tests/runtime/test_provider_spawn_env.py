@@ -1837,11 +1837,12 @@ def test_codex_legacy_databricks_profile_fails_without_broker_policy(
         ("auth_command", "remove that environment override"),
         ("worker_egress", "use model_egress"),
         ("profile", "Set the Databricks provider's 'profile'"),
+        ("connection", "Connect Databricks"),
         ("state", "Codex setup"),
     ],
 )
 def test_codex_signer_configuration_failures_keep_fixed_repair_guidance(
-    monkeypatch: pytest.MonkeyPatch, failure_kind: str, repair: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure_kind: str, repair: str
 ) -> None:
     from omnigent.onboarding.provider_config import ProviderEntry
     from omnigent.runtime import workflow
@@ -1853,12 +1854,15 @@ def test_codex_signer_configuration_failures_keep_fixed_repair_guidance(
     provider = ProviderEntry(
         name="test-provider",
         kind="databricks",
-        profile=None if failure_kind == "profile" else "test-profile",
+        profile=None if failure_kind in ("profile", "connection") else "test-profile",
+        connection="databricks" if failure_kind == "connection" else None,
     )
     if failure_kind == "auth_command":
         monkeypatch.setenv("HARNESS_CODEX_GATEWAY_AUTH_COMMAND", "private-command")
     elif failure_kind == "worker_egress":
         policy.egress_rules = ["POST provider.example.test/**"]
+    elif failure_kind == "connection":
+        monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(tmp_path / ".databrickscfg"))
 
     with pytest.raises(CodexSignerConfigurationError) as raised:
         _apply_codex_provider_env({}, spec, provider)
@@ -1868,6 +1872,58 @@ def test_codex_signer_configuration_failures_keep_fixed_repair_guidance(
     assert repair in raised.value.client_message
     assert "provider.example.test" not in raised.value.client_message
     assert "private-command" not in raised.value.client_message
+
+
+def test_codex_connection_provider_signs_with_host_connect_profile(
+    config_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A managed host's ``connection: databricks`` default signs with its connect profile."""
+    from omnigent.host import databricks_credential as dc
+    from omnigent.onboarding.ucode_state import UcodeAgentState, UcodeWorkspaceState
+
+    workspace = "https://workspace.databricks.com"
+    endpoint = f"{workspace}/ai-gateway/codex/v1"
+    cfg = config_home / "dbx" / ".databrickscfg"
+    cfg.parent.mkdir()
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg))
+    monkeypatch.delenv("HARNESS_CODEX_GATEWAY_AUTH_COMMAND", raising=False)
+    assert dc._write_profile(cfg, workspace)
+    assert dc._write_sidecar(cfg, "https://srv.example.com", "hid", "launch-tok", workspace)
+    _write_config(
+        config_home,
+        {
+            "providers": {
+                "managed-dbx": {"kind": "databricks", "connection": "databricks", "default": True}
+            }
+        },
+    )
+    spec = _make_spec(
+        harness="codex",
+        model="databricks-gpt-5",
+        os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="linux_bwrap")),
+    )
+    state = UcodeWorkspaceState(
+        workspace_url=workspace,
+        agents={"codex": UcodeAgentState(model="databricks-gpt-5", base_url=endpoint)},
+    )
+    with (
+        patch(
+            "omnigent.runtime.workflow.get_workspace_url_for_profile",
+            side_effect={dc.HOST_DATABRICKS_PROFILE: workspace}.get,
+        ),
+        patch("omnigent.runtime.workflow.read_ucode_state", return_value=state),
+    ):
+        env = _build_codex_spawn_env(spec, workdir=None)
+
+    assert env["HARNESS_CODEX_DATABRICKS_PROFILE"] == dc.HOST_DATABRICKS_PROFILE
+    assert env["HARNESS_CODEX_SIGNER_PROVIDER"] == "databricks-ucode-v1"
+    assert env["HARNESS_CODEX_SIGNER_ENDPOINT"] == endpoint
+    assert env["HARNESS_CODEX_GATEWAY_HOST"] == workspace
+    assert env["HARNESS_CODEX_MODEL_EGRESS"] == (
+        '["POST workspace.databricks.com/ai-gateway/codex/v1/responses"]'
+    )
+    assert not any("launch-tok" in value for value in env.values())
 
 
 def test_legacy_profile_still_suppresses_global_default_provider(config_home: Path) -> None:

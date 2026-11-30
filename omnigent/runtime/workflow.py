@@ -365,6 +365,17 @@ def configure_agent_harness_with_ucode(
         )
 
 
+def _connected_databricks_profile() -> str | None:
+    """Return the host-only profile the managed connect flow wrote, if it has a broker."""
+    from omnigent.host.databricks_credential import HOST_DATABRICKS_PROFILE, broker_token_command
+    from omnigent.inner.databricks_executor import _read_databrickscfg_host
+
+    host = _read_databrickscfg_host(HOST_DATABRICKS_PROFILE)
+    if host and broker_token_command(host.rstrip("/")):
+        return HOST_DATABRICKS_PROFILE
+    return None
+
+
 def _configure_brokered_codex_with_ucode(
     env: dict[str, str],
     spec: AgentSpec,
@@ -374,6 +385,7 @@ def _configure_brokered_codex_with_ucode(
 
     A spec without an active sandbox runs on the platform sandbox, and one
     without a ``model_egress`` grant gets the provider's single model route.
+    A ``connection: databricks`` provider signs with the host's connect profile.
     """
     import dataclasses
 
@@ -401,6 +413,10 @@ def _configure_brokered_codex_with_ucode(
             spec.os_env.sandbox = sandbox
     if sandbox.egress_rules or sandbox.tcp_egress:
         raise CodexSignerConfigurationError("worker_egress")
+    if provider.connection == "databricks":
+        profile = _connected_databricks_profile()
+        if profile is None:
+            raise CodexSignerConfigurationError("connection")
     if not profile:
         raise CodexSignerConfigurationError("profile")
     workspace_url = get_workspace_url_for_profile(profile)
