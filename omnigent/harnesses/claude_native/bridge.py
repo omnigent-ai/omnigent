@@ -122,6 +122,7 @@ from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 
 CLAUDE_FRAMEWORK_CONTEXT_FILE = "pending_framework_context.txt"
 CLAUDE_STARTUP_CONTEXT_FILE = "startup_context.txt"
+CLAUDE_SESSION_START_NOTICE_FILE = "pending_session_start_notice.txt"
 
 _logger = logging.getLogger(__name__)
 _INJECTION_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
@@ -2713,6 +2714,7 @@ def build_hook_settings(
     for subcommand, filename in (
         ("framework-context", CLAUDE_FRAMEWORK_CONTEXT_FILE),
         ("startup-context", CLAUDE_STARTUP_CONTEXT_FILE),
+        ("session-start-notice", CLAUDE_SESSION_START_NOTICE_FILE),
     ):
         context_parts = [
             python,
@@ -2751,7 +2753,15 @@ def build_hook_settings(
         ),
     }
     hooks: dict[str, list[_JsonObject]] = {
-        "SessionStart": [{"hooks": [session_start_hook, context_hooks["startup-context"]]}],
+        "SessionStart": [
+            {
+                "hooks": [
+                    session_start_hook,
+                    context_hooks["startup-context"],
+                    context_hooks["session-start-notice"],
+                ]
+            }
+        ],
         "SessionEnd": [{"hooks": [hook]}],
         "Stop": [{"hooks": [turn_end_hook]}],
         "StopFailure": [{"hooks": [turn_end_hook]}],
@@ -3123,6 +3133,7 @@ def augment_claude_args(
     agent_name: str | None = None,
     skills_filter: str | list[str] = "all",
     append_system_prompt: str | None = None,
+    session_start_notice: str | None = None,
     allowed_tools: tuple[str, ...] = (),
     subagent_router_dir: Path | None = None,
     turn_routing: bool = False,
@@ -3171,6 +3182,8 @@ def augment_claude_args(
     :param append_system_prompt: Optional startup instructions, placed before
         a caller-supplied inline prompt. With a caller prompt file, delivered
         through SessionStart context so Claude reads the file in its sandbox.
+    :param session_start_notice: Context for the first SessionStart only, which
+        Claude places after any resumed history and keeps in the transcript.
     :param allowed_tools: Optional narrowly scoped Claude tool names to merge
         into ``--allowedTools`` without replacing the user's allowlist.
     :param subagent_router_dir: Directory advertising the runner's
@@ -3227,6 +3240,11 @@ def augment_claude_args(
         args.extend(["--mcp-config", json.dumps(mcp_config, separators=(",", ":"))])
     args.extend(["--settings", str(settings_path)])
     args = _merge_append_system_prompt(args, append_system_prompt, bridge_dir=bridge_dir)
+    notice_path = bridge_dir / CLAUDE_SESSION_START_NOTICE_FILE
+    if session_start_notice:
+        _write_private_file(notice_path, session_start_notice)
+    else:
+        notice_path.unlink(missing_ok=True)
     # Imported here: bundle-skills parsing rides the spec graph; launch-only.
     from omnigent.inner.bundle_skills import claude_agents_skill_args, claude_native_skill_args
 

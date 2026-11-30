@@ -10515,6 +10515,52 @@ def test_transcript_records_give_each_run_of_tool_calls_one_message_id() -> None
     assert results["toolu_b"]["parentUuid"] == calls["toolu_b"]["uuid"]
 
 
+@pytest.mark.parametrize(
+    "copied_ids",
+    [["5cdbea97a2fb0000"], []],
+    ids=["after-copied-history", "nothing-copied"],
+)
+def test_transcript_records_mark_where_side_chat_history_ends(copied_ids: list[str]) -> None:
+    """A hidden boundary follows the side chat's copied items and keeps the chain intact."""
+    session_id = "5cdbea97a2fb0c659bc09605401e2bb2"
+    items: list[dict[str, Any]] = [
+        {
+            "id": item_id,
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Run the migration next."}],
+        }
+        for item_id in copied_ids
+    ]
+    items.append(
+        {
+            "id": "fb499e6b60525e56af49eff99a44dedf",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Hi"}],
+        }
+    )
+
+    records = claude_native._claude_transcript_records_from_session_items(
+        items,
+        session_id=session_id,
+        external_session_id="02857840-6362-408f-b41f-309e396ed7c6",
+        cwd=Path("/tmp/test"),
+        bridge_dir=Path("/tmp/test-bridge"),
+        reference_boundary="Inherited history is reference only.",
+    )
+
+    copied = [("Run the migration next.", False)] * len(copied_ids)
+    boundary = [("Inherited history is reference only.", True)] if copied_ids else []
+    assert [
+        (record["message"]["content"], record.get("isMeta") is True) for record in records
+    ] == [*copied, *boundary, ("Hi", False)]
+    assert [record["parentUuid"] for record in records] == [
+        None,
+        *(record["uuid"] for record in records[:-1]),
+    ]
+
+
 def test_claude_transcript_records_handles_native_compaction_messages() -> None:
     """Claude-native compacted messages survive cold-resume reconstruction."""
     items: list[dict[str, Any]] = [

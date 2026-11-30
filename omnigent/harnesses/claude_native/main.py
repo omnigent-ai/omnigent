@@ -5833,6 +5833,7 @@ async def _ensure_local_claude_resume_transcript(
     bridge_dir: Path | None = None,
     resume_copy: bool = False,
     resume_cost_usd: float | None = None,
+    reference_boundary: str | None = None,
 ) -> Path | None:
     """
     Refresh Claude Code's local JSONL transcript for cold resume.
@@ -5865,6 +5866,9 @@ async def _ensure_local_claude_resume_transcript(
         from it instead of from zero, and the bridge dir records it so the
         forwarder can tell whether Claude did. ``None`` when there is no cost
         to restore, such as for a fork, which starts its own.
+    :param reference_boundary: Hidden note placed after the history a side chat
+        copied from its parent, e.g. the reference-only instruction. ``None``
+        for sessions that inherited nothing.
     :returns: Path to the local transcript that was written; ``None`` if
         *external_session_id* is not a safe transcript stem, or if the AP
         history yields no resumable records (an empty transcript would make
@@ -5923,6 +5927,7 @@ async def _ensure_local_claude_resume_transcript(
         external_session_id=external_session_id,
         cwd=current,
         bridge_dir=resolved_bridge_dir,
+        reference_boundary=reference_boundary,
     )
     # Empty transcript → ``claude --resume`` exits fatally ("No conversation
     # found"), killing the terminal-as-agent. Return None so the caller
@@ -6104,6 +6109,43 @@ async def _fetch_all_session_items_for_claude_resume(
         after = last_id
 
 
+_SIDE_CHAT_REFERENCE_BOUNDARY_ID = "side-chat-reference-boundary"
+
+
+def _with_side_chat_reference_boundary(
+    items: list[_JsonObject], session_id: str, text: str
+) -> list[_JsonObject]:
+    """
+    Insert a user note after the items a side chat copied from its parent.
+
+    :param items: The side chat's Omnigent items in chronological order.
+    :param session_id: The side chat's id; its copied items' ids start with
+        this id's first ``SIDE_CHAT_COPY_ID_PREFIX_LEN`` characters.
+    :param text: The note, e.g. the reference-only instruction.
+    :returns: *items* with the note inserted, or unchanged when none were copied.
+    """
+    from omnigent.stores.conversation_store import SIDE_CHAT_COPY_ID_PREFIX_LEN
+
+    copied_id_prefix = session_id[:SIDE_CHAT_COPY_ID_PREFIX_LEN]
+    copied_count = next(
+        (
+            index + 1
+            for index in range(len(items) - 1, -1, -1)
+            if str(items[index].get("id", "")).startswith(copied_id_prefix)
+        ),
+        0,
+    )
+    if not copied_count:
+        return items
+    boundary: _JsonObject = {
+        "id": _SIDE_CHAT_REFERENCE_BOUNDARY_ID,
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": text}],
+    }
+    return [*items[:copied_count], boundary, *items[copied_count:]]
+
+
 def _claude_transcript_records_from_session_items(
     items: list[_JsonObject],
     *,
@@ -6111,6 +6153,7 @@ def _claude_transcript_records_from_session_items(
     external_session_id: str,
     cwd: Path,
     bridge_dir: Path,
+    reference_boundary: str | None = None,
 ) -> list[_JsonObject]:
     """
     Convert Omnigent session items into Claude Code transcript records.
@@ -6130,6 +6173,8 @@ def _claude_transcript_records_from_session_items(
     :param cwd: Working directory to write into each transcript
         record, e.g. ``Path("/home/me/repo")``.
     :param bridge_dir: Launch bridge path identifying the attachment cache.
+    :param reference_boundary: Text for a hidden user record placed after the
+        items a side chat copied from its parent; ``None`` adds no record.
     :returns: Claude JSONL record dictionaries.
     """
     records: list[_JsonObject] = []
@@ -6138,6 +6183,8 @@ def _claude_transcript_records_from_session_items(
     batch_message_id: str | None = None
     snapshot_item_ids: set[str] = set()
     previous_item: _JsonObject | None = None
+    if reference_boundary:
+        items = _with_side_chat_reference_boundary(items, session_id, reference_boundary)
     for index, item in enumerate(items):
         item_id = item.get("id")
         if isinstance(item_id, str) and item_id in snapshot_item_ids:
@@ -6236,6 +6283,9 @@ def _claude_transcript_records_from_session_items(
         )
         if record is None:
             continue
+        if item_id == _SIDE_CHAT_REFERENCE_BOUNDARY_ID:
+            # Claude sends meta records to the model but does not display them.
+            record["isMeta"] = True
         records.append(record)
         message = record.get("message")
         if item.get("type") == "function_call" and isinstance(message, dict):
