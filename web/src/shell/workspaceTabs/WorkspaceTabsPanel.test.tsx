@@ -2295,6 +2295,35 @@ describe("dragging a tab onto the session's panes", () => {
     expect(store.tabs().map((tab) => tab.id)).toEqual([before[1], before[0]]);
   });
 
+  it("measures and previews a dropped tab in the main view's split only, without floating panes", async () => {
+    const conversationId = "s-drag-one-drop-target";
+    floatingPanes.on = false;
+    const store = await openWithSplit(conversationId);
+    // The sidebar shows its split of shells a and b.
+    act(() => void store.select(store.tabs()[2]!.id));
+    await waitFor(() =>
+      expect(screen.getAllByTestId("terminal-view-stub").length).toBeGreaterThan(0),
+    );
+    const main = panesRoot(conversationId, new DOMRect(1000, 0, 1000, 500));
+    expect(document.querySelectorAll(`[data-split-panes="${conversationId}"]`)).toEqual(
+      expect.objectContaining({ length: 1 }),
+    );
+    expect(document.querySelector(`[data-split-panes="${conversationId}"]`)).toBe(main);
+    const preview = renderHook(() => usePendingAppPaneDrop(conversationId));
+    const [diffs] = entries();
+    pickUp(diffs!);
+    const overPanes = { clientX: 1950, clientY: 250 };
+    await moveTo(overPanes);
+    expect(preview.result.current).toMatchObject({ targetKey: PANE_AGENT_KEY, side: "right" });
+    // Nothing in the sidebar draws it.
+    expect(document.querySelector("aside [data-pane-drop]")).toBeNull();
+    await release(overPanes);
+    expect(readPaneSplit(conversationId)?.layout).toMatchObject({
+      axis: "columns",
+      children: [PANE_AGENT_KEY, expect.stringMatching(/^app:/)],
+    });
+  });
+
   it("puts a tab back when Escape cancels its drag over the panes", async () => {
     const conversationId = "s-drag-escape";
     const store = await openWithSplit(conversationId);

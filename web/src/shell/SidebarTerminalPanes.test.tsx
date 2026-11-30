@@ -159,19 +159,16 @@ afterEach(() => {
 });
 
 describe("SidebarTerminalPanes", () => {
-  it.each([
-    { floating: false, target: true },
-    { floating: true, target: false },
-  ])(
-    "takes a tab dragged over its split only without floating panes ($floating)",
-    async ({ floating, target }) => {
+  it.each([false, true])(
+    "leaves a tab dragged over the panes to the main view's split (floating panes: %s)",
+    async (floating) => {
       floatingPanes.shown = floating;
       const id = nextSession();
       updateTerminalGroups(id, () => [PAIR]);
       const { container } = render(<Sidebar conversationId={id} shownKey="terminal:a" />);
       await screen.findByTestId("terminal-a");
-      // With floating panes the main view's split takes the tab, so the sidebar's never claims it.
-      expect(container.querySelector(`[data-split-panes="${id}"]`) !== null).toBe(target);
+      // A dropped tab opens in the main view's split, so only that split measures and previews it.
+      expect(container.querySelector(`[data-split-panes="${id}"]`)).toBeNull();
     },
   );
 
