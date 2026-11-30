@@ -1,7 +1,8 @@
 // Warm session switches: a sidebar-style click switches the store with the navigation,
 // so the commit landing `/c/:id` skips the hydrating placeholder and the surface stays mounted.
+import { createRequire } from "node:module";
 import { forwardRef, Profiler, useContext, useLayoutEffect } from "react";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   BrowserRouter,
@@ -69,6 +70,10 @@ vi.mock("@/shell/HeaderConversationMenu", async (importOriginal) => {
     ),
   };
 });
+
+const require = createRequire(import.meta.url);
+const { createBrowserViewRegistry } = require("../../electron/src/browserViewRegistry.js");
+const { createBrowserViewBoundsController } = require("../../electron/src/browserViewBounds.js");
 
 const initialStoreState = useChatStore.getState();
 
@@ -1872,61 +1877,90 @@ describe("warm switch panel mask", () => {
   });
 
   it.each(["complete", "cancel", "retry"])(
-    "waits for native detach before a collapsed-workspace switch: %s",
+    "hides the classic browser before a cold project-folder switch: %s",
     async (outcome) => {
       vi.stubGlobal("innerWidth", 1800);
-      writeSessionWorkspaceState("conv_a", { open: true, widthPx: 320 });
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+        new DOMRect(100, 80, 400, 300),
+      );
+      localStorage.setItem("omnigent:expanded-project-sections", JSON.stringify(["Beta project"]));
+      writeSessionWorkspaceState("conv_a", {
+        open: true,
+        widthPx: 420,
+        rightRailTab: "browser",
+        openBrowsers: ["docs"],
+        selectedBrowserId: "docs",
+      });
       writeSessionWorkspaceState("conv_b", { open: false });
-      const acknowledgements: ((value: { ok: boolean }) => void)[] = [];
-      const browserSetActive = vi.fn((id: string | null) =>
-        id === null
-          ? new Promise<{ ok: boolean }>((resolve) => {
-              acknowledgements.push(resolve);
-            })
-          : Promise.resolve({ ok: true }),
-      );
-      vi.stubGlobal("omnigentDesktop", { browserSetActive });
-      const rows = sessionRowsPage([conversation("conv_a"), conversation("conv_b")]);
-      vi.stubGlobal(
-        "fetch",
-        vi.fn((url: string) => {
-          if (String(url).includes("/projects")) return Promise.resolve(new Response("[]"));
-          if (String(url).includes("/v1/sessions?"))
-            return Promise.resolve(new Response(JSON.stringify(rows)));
-          return new Promise<Response>(() => {});
+      let nativeVisible = false;
+      const native = createBrowserViewRegistry({
+        WebContentsViewCtor: () => ({
+          setBounds() {},
+          setVisible: (visible: boolean) => {
+            nativeVisible = visible;
+          },
+          webContents: { on() {}, loadURL() {}, setWindowOpenHandler() {} },
         }),
+        createBoundsController: createBrowserViewBoundsController,
+        attachToHost() {},
+        detachFromHost() {},
+        sendToRenderer() {},
+      });
+      const viewId = "browser-tab:conv_a:docs";
+      native.openOrNavigate(viewId, "https://example.com");
+      const acknowledgements: (() => void)[] = [];
+      const browserSetActive = vi.fn((id: string | null) => {
+        const result = native.setActive(id);
+        return id === null
+          ? new Promise((resolve) => {
+              acknowledgements.push(() => resolve(result));
+            })
+          : Promise.resolve(result);
+      });
+      vi.stubGlobal("omnigentDesktop", {
+        kind: "electron",
+        browserSetActive,
+        browserOpenOrNavigate: vi.fn(),
+        browserHasView: vi.fn().mockResolvedValue({ exists: true, url: "https://example.com" }),
+        browserResize: vi.fn().mockResolvedValue({ ok: true }),
+      });
+      renderHeaderPage(false, [], false, undefined, (client) => {
+        conversationRegistry.release("conv_b");
+        client.removeQueries({ queryKey: ["session", "conv_b"], exact: true });
+      });
+      await waitFor(() =>
+        expect(document.querySelector("[data-native-browser-view]")).not.toBeNull(),
       );
-      renderWarmComposer({ sidebar: true });
-      await screen.findByText("alpha transcript");
-      const row = await screen.findByText("conv_b");
-      // BrowserPane publishes this marker only while its native view is active.
-      render(<div data-native-browser-view="conv_a" />);
-      commitLog.length = 0;
+      expect(document.querySelector("[data-workspace-tab]")).not.toBeNull();
+      expect(nativeVisible).toBe(true);
+      const project = (await screen.findByText("Beta project")).closest("section")!;
+      const row = await within(project).findByText("Beta session");
+      browserSetActive.mockClear();
 
       fireEvent.click(row);
 
       expect(browserSetActive).toHaveBeenCalledWith(null);
+      expect(nativeVisible).toBe(false);
       expect(window.location.pathname).toBe("/c/conv_a");
-      expect(useChatStore.getState().conversationId).toBe("conv_a");
       expect(screen.getByText("alpha transcript")).toBeInTheDocument();
-      expect(commitLog.every((frame) => frame.activeConversationId === "conv_a")).toBe(true);
-
-      if (outcome !== "complete") fireEvent.click(screen.getByText("conv_a"));
+      if (outcome !== "complete") {
+        const source = screen.getAllByText("Alpha session").find((element) => element.closest("a"));
+        fireEvent.click(source!);
+        expect(nativeVisible).toBe(true);
+      }
       if (outcome === "retry") {
         fireEvent.click(row);
-        expect(browserSetActive.mock.calls).toEqual([[null], ["conv_a"], [null]]);
-        await act(async () => acknowledgements[1]({ ok: true }));
+        expect(nativeVisible).toBe(false);
+        await act(async () => acknowledgements[1]());
       }
-      await act(async () => acknowledgements[0]({ ok: true }));
+      await act(async () => acknowledgements[0]());
 
       const canceled = outcome === "cancel";
-      const target = canceled ? "conv_a" : "conv_b";
-      expect(window.location.pathname).toBe(`/c/${target}`);
-      expect(useChatStore.getState().conversationId).toBe(target);
+      expect(window.location.pathname).toBe(canceled ? "/c/conv_a" : "/c/conv_b");
+      expect(nativeVisible).toBe(canceled);
       expect(
-        screen.getByText(canceled ? "alpha transcript" : "beta transcript"),
+        screen.getByText(canceled ? "alpha transcript" : "Loading conversation…"),
       ).toBeInTheDocument();
-      if (canceled) expect(browserSetActive).toHaveBeenLastCalledWith("conv_a");
       expect(readSessionWorkspaceState("conv_b").open).toBe(false);
     },
   );

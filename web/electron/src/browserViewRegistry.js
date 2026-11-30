@@ -88,7 +88,7 @@ function createBrowserViewRegistry({
   WebContentsViewCtor, // (opts) => new WebContentsView(opts) — injectable for tests
   createBoundsController, // bounds-controller factory (createBrowserViewBoundsController)
   attachToHost, // (view) => mainWindow.contentView.addChildView(view)
-  detachFromHost, // (view) => mainWindow.contentView.removeChildView(view)
+  detachFromHost: removeFromHost, // (view) => mainWindow.contentView.removeChildView(view)
   sendToRenderer, // (channel, payload) => mainWindow.webContents.send(...)
   getHostZoomFactor = () => 1,
   getHostDisplayScaleFactor = () => null,
@@ -114,6 +114,16 @@ function createBrowserViewRegistry({
   // Injectable so tests can pin it; defaults to a per-instance unique value.
   partitionScope = `w${++registrySeq}`,
 } = {}) {
+  function detachFromHost(view) {
+    // Hide before removal: the native surface can outlive the host-tree update.
+    try {
+      view.setVisible(false);
+    } catch {
+      /* view destroyed */
+    }
+    removeFromHost(view);
+  }
+
   const entries = new Map(); // conversationId -> BrowserViewEntry
   const pendingNavigations = new Map();
 
@@ -686,13 +696,13 @@ function createBrowserViewRegistry({
     // Only attach immediately when this is the active conversation; otherwise
     // create-detached and let `setActive(conversationId)` attach on user switch.
     if (created && activeConversationId === conversationId) {
+      // Honor a live overlay suppression before adding the native layer.
+      applyActiveVisibility();
       try {
         attachToHost(entry.view);
       } catch {
         /* host gone */
       }
-      // Honor a live overlay suppression on a just-created active view.
-      applyActiveVisibility();
     }
     // Signal the renderer a view now exists. On a fresh conversation the view is
     // created detached (no host-active-changed fires), so without this the pane
@@ -771,13 +781,13 @@ function createBrowserViewRegistry({
       }
     }
     activeConversationId = conversationId;
+    // Restore a retained view, or keep it hidden while an overlay is open.
+    applyActiveVisibility();
     try {
       attachToHost(next.view);
     } catch {
       /* host gone */
     }
-    // A view attaching while an overlay is open must stay hidden (sticky flag).
-    applyActiveVisibility();
     next.boundsController.resync();
     sendToRenderer("browser-host-active-changed", { conversationId });
     return { ok: true };
