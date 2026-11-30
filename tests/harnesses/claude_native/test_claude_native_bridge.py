@@ -11411,7 +11411,10 @@ def test_a_draft_overflowing_a_narrow_input_box_is_seen_by_its_end(
     tail_needle = claude_native_bridge._submit_tail_needle(content)
 
     assert claude_native_bridge._draft_in_input_box(pane, needle, tail_needle=tail_needle) is True
-    assert claude_native_bridge._occupying_surface(pane) != claude_native_bridge._OVERLAY_SURFACE
+    assert (
+        claude_native_bridge._occupying_surface(pane)
+        == claude_native_bridge._SCROLLED_DRAFT_SURFACE
+    )
 
 
 @pytest.mark.parametrize(
