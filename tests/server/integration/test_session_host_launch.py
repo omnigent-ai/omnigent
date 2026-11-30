@@ -5624,6 +5624,8 @@ async def test_side_chat_message_source_refusal_persists_error_turn(
     assert response.status_code == 202, (
         f"expected the message to be consumed, got {response.status_code}: {response.text}"
     )
+    assert response.json()["rejected"] is True
+    assert response.json()["reason"] == expected_message
     items = await client.get(f"/v1/sessions/{side_chat_id}/items")
     assert items.status_code == 200, items.text
     data = items.json()["data"]

@@ -1945,34 +1945,30 @@ describe("Composer slash-command menu", () => {
     expect(textarea()).toHaveValue("/loop 5m check CI");
   });
 
-  it("/loop cannot arm, but still stops, once the server has stopped saving timers", async () => {
-    const { stopLoop, setTimer } = renderLoopComposer(
-      "claude-sdk",
-      { session_loops: true },
-      "st_old",
-    );
-    submitLoop("/loop 5m check CI");
-    expect(await screen.findByText(/Saving timers is off on this server/)).toBeVisible();
-    expect(setTimer).not.toHaveBeenCalled();
-    expect(textarea()).toHaveValue("/loop 5m check CI");
-    submitLoop("/loop stop");
-    expect(await screen.findByText("Loop stopped.")).toBeVisible();
-    expect(stopLoop).toHaveBeenCalledExactlyOnceWith("conv_test");
-  });
-
-  it("/loop stop remains available when only new loop creation is disabled", async () => {
-    const { stopLoop, setTimer } = renderLoopComposer(
-      "claude-sdk",
-      { ...savesTimers, session_loop_creation: false },
-      "st_old",
-    );
-    submitLoop("/loop 5m check CI");
-    expect(await screen.findByText(/Creating loops is off/)).toBeVisible();
-    expect(setTimer).not.toHaveBeenCalled();
-    submitLoop("/loop stop");
-    expect(await screen.findByText("Loop stopped.")).toBeVisible();
-    expect(stopLoop).toHaveBeenCalledExactlyOnceWith("conv_test");
-  });
+  it.each([
+    ["timers disabled", { session_loops: true }],
+    ["creation disabled", { ...savesTimers, session_loop_creation: false }],
+  ])(
+    "native /loop passes through with %s while management stays available",
+    async (_, advertised) => {
+      const { stopLoop, setTimer, onSend } = renderLoopComposer(
+        "claude-native",
+        advertised,
+        "st_old",
+      );
+      fireEvent.change(textarea(), { target: { value: "/lo" } });
+      expect(screen.queryByTestId("slash-menu-item-loop")).toBeNull();
+      for (const text of ["/loop 5m check CI", "/loop check the deploy", "/loop"]) {
+        submitLoop(text);
+        expect(onSend).toHaveBeenLastCalledWith(text, undefined);
+      }
+      expect(setTimer).not.toHaveBeenCalled();
+      submitLoop("/loop stop");
+      expect(await screen.findByText("Loop stopped.")).toBeVisible();
+      expect(stopLoop).toHaveBeenCalledExactlyOnceWith("conv_test");
+      expect(onSend).toHaveBeenCalledTimes(3);
+    },
+  );
 
   it("/loop says when the refused first run's cleanup failed, or what it had replaced", async () => {
     const { cancelTimer, setTimer, sendPrompt } = renderLoopComposer("claude-sdk", savesTimers);

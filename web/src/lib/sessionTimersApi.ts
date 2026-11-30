@@ -34,26 +34,40 @@ export interface SessionLoop {
 
 /** Inspect recurring prompts using the session's read permission. */
 export async function listSessionLoops(sessionId: string): Promise<SessionLoop[]> {
-  const res = await authenticatedFetch(
-    `/v1/sessions/${encodeURIComponent(sessionId)}/timers?origin=${LOOP_TIMER_ORIGIN}`,
-  );
-  if (!res.ok) throw await apiErrorFromResponse(res);
-  const body: {
-    loops: {
-      timer_id: string;
-      prompt: string;
-      interval_seconds: number;
-      created_by: string | null;
-      state: "active" | "paused";
-    }[];
-  } = await res.json();
-  return body.loops.map((loop) => ({
-    timerId: loop.timer_id,
-    prompt: loop.prompt,
-    intervalSeconds: loop.interval_seconds,
-    createdBy: loop.created_by,
-    state: loop.state,
-  }));
+  const loops: SessionLoop[] = [];
+  let cursor: string | null = null;
+  // Each page's cursor comes from the previous response.
+  /* oxlint-disable no-await-in-loop */
+  do {
+    const after = cursor === null ? "" : `&after=${encodeURIComponent(cursor)}`;
+    // Each request bounds both the label scan and the task lookup.
+    const res = await authenticatedFetch(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/timers?origin=${LOOP_TIMER_ORIGIN}${after}`,
+    );
+    if (!res.ok) throw await apiErrorFromResponse(res);
+    const body: {
+      next_cursor?: string | null;
+      loops: {
+        timer_id: string;
+        prompt: string;
+        interval_seconds: number;
+        created_by: string | null;
+        state: "active" | "paused";
+      }[];
+    } = await res.json();
+    loops.push(
+      ...body.loops.map((loop) => ({
+        timerId: loop.timer_id,
+        prompt: loop.prompt,
+        intervalSeconds: loop.interval_seconds,
+        createdBy: loop.created_by,
+        state: loop.state,
+      })),
+    );
+    cursor = body.next_cursor ?? null;
+  } while (cursor !== null);
+  /* oxlint-enable no-await-in-loop */
+  return loops;
 }
 
 export const TIMER_NOT_SAVED_CODE = "timer_not_saved";

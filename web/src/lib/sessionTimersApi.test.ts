@@ -210,6 +210,37 @@ describe("stopSessionLoop", () => {
 });
 
 describe("listSessionLoops", () => {
+  it("follows cursors through an empty page before rendering the next loop", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ loops: [], next_cursor: "slot.a" }));
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        loops: [
+          {
+            timer_id: "st_b",
+            prompt: "check CI",
+            interval_seconds: 300,
+            created_by: "owner@example.com",
+            state: "active",
+          },
+        ],
+        next_cursor: null,
+      }),
+    );
+    await expect(listSessionLoops("conv_a")).resolves.toEqual([
+      {
+        timerId: "st_b",
+        prompt: "check CI",
+        intervalSeconds: 300,
+        createdBy: "owner@example.com",
+        state: "active",
+      },
+    ]);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "/v1/sessions/conv_a/timers?origin=loop",
+      "/v1/sessions/conv_a/timers?origin=loop&after=slot.a",
+    ]);
+  });
+
   it("reads shared prompts with their interval, creator and activation state", async () => {
     fetchMock.mockResolvedValueOnce(
       jsonResponse({

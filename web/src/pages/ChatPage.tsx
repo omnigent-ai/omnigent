@@ -2277,7 +2277,7 @@ const LOOP_HARNESSES: ReadonlySet<string> = new Set([
   "codex",
 ]);
 
-/** Offer `/loop` on supported top-level sessions when the server manages loops; arming also needs saved timers. */
+/** Whether the session supports loop management; creation has its own capability gate. */
 export function composerOffersLoop(
   harness: string | null,
   info: ServerInfo | "loading",
@@ -3075,6 +3075,12 @@ function ComposerImpl(
   const showLoop =
     composerSessionId !== null &&
     composerOffersLoop(sessionHarness, composerServerInfo, composerSession);
+  const loopCreationEnabled =
+    composerServerInfo !== "loading" &&
+    composerServerInfo.session_timers === true &&
+    composerServerInfo.session_loop_creation === true;
+  const handlesLoopCommand = (args: string) =>
+    showLoop && (loopCreationEnabled || /^(?:list|stop)(?:\s|$)/i.test(args.trim()));
   // The /loop handler settles after the user may have switched sessions or typed again.
   const composerSessionIdRef = useRef(composerSessionId);
   // A /loop failure may land after the chat surface unmounted (the terminal view).
@@ -3172,7 +3178,7 @@ function ComposerImpl(
         showCodexApprovalMode,
         showRewind,
         showGoal,
-        showLoop,
+        showLoop && loopCreationEnabled,
       ),
     [
       showEffort,
@@ -3188,6 +3194,7 @@ function ComposerImpl(
       showRewind,
       showGoal,
       showLoop,
+      loopCreationEnabled,
     ],
   );
   const goalBuiltinNames = useMemo(() => new Set(showGoal ? ["/goal"] : []), [showGoal]);
@@ -3231,9 +3238,18 @@ function ComposerImpl(
         showBtw,
         showSide,
         skillPrefix,
-        showLoop,
+        showLoop && loopCreationEnabled,
       ),
-    [commandSkills, showEffort, showModel, showBtw, showSide, skillPrefix, showLoop],
+    [
+      commandSkills,
+      showEffort,
+      showModel,
+      showBtw,
+      showSide,
+      skillPrefix,
+      showLoop,
+      loopCreationEnabled,
+    ],
   );
 
   const nativeShell = permissionPending
@@ -3658,30 +3674,10 @@ function ComposerImpl(
         return true;
       }
       case "/loop": {
-        if (!showLoop || composerSessionId === null) return false;
+        if (!handlesLoopCommand(arg) || composerSessionId === null) return false;
         const command = parseLoopCommand(arg);
         if (command.kind === "error") {
           setCommandError(command.message);
-          return true;
-        }
-        // Loops already running still stop after saving timers is turned off.
-        if (
-          command.kind === "start" &&
-          (composerServerInfo === "loading" || composerServerInfo.session_timers !== true)
-        ) {
-          setCommandError(
-            "Saving timers is off on this server, so a loop can't be armed. " +
-              "/loop stop still stops a running one.",
-          );
-          return true;
-        }
-        if (
-          command.kind === "start" &&
-          (composerServerInfo === "loading" || composerServerInfo.session_loop_creation !== true)
-        ) {
-          setCommandError(
-            "Creating loops is off on this server. /loop stop still stops a running one.",
-          );
           return true;
         }
         dirtyRef.current = true;
@@ -4330,7 +4326,9 @@ function ComposerImpl(
         cmd !== "/btw" &&
         cmd !== "/side" &&
         !(cmd === "/goal" && arg) &&
-        cmd in offeredBuiltinCommands
+        (cmd === "/loop"
+          ? handlesLoopCommand(trimmed.slice(parts[0].length).trim())
+          : cmd in offeredBuiltinCommands)
       ) {
         runCommand(() =>
           executeSlashCommand(

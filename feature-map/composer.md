@@ -234,60 +234,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   attachment that could not be restored (a warning asks the user to attach it
   again, including missing files and failed server lookups; failed downloads
   name the affected files).
-- `slash-loop`: `/loop <interval> <prompt>` repeats a prompt on an interval by
-  saving a repeating session timer on the server (`POST /v1/sessions/{id}/timers`
-  with `origin: "loop"`, named `Loop: <prompt>`), so it survives runner and server
-  restarts. The prompt is sent once right away and again on every tick, each
-  time as a user message tagged `origin: "loop"`, which the transcript shows as
-  a user bubble with a "Loop" label beside it. The first run and every tick
-  start or join a turn like a typed message, steering a running one, so a task
-  that outlasts its interval accumulates ticks. One loop per user per session,
-  kept by the server: a new `/loop` replaces the caller's running loop in that
-  session however many tabs arm one, and `/loop stop` (no arguments) stops it
-  (`DELETE /v1/sessions/{id}/timers?origin=loop`). `/loop list` shows the session's
-  loops with their prompts, intervals, creators, and stop commands. Any session
-  editor can cancel a selected loop with `/loop stop <id>`, including another
-  creator's loop. A loop ticks only while the
-  session still names it as the caller's loop, so one a failed replace or stop
-  left behind retires itself at its next firing. A loop stays with its session:
-  after `/clear` or `/rewind` successfully continues in a new session, best-effort
-  cleanup stops the old one's loops and refuses new ones there ("This chat continued
-  in a new session, so a loop can't run here; run /loop there"). Cleanup failure
-  does not fail the move and can leave the old loop running. A fork starts with none. A tab moved on
-  from a session where its user had a loop shows a toast: "Your loop stopped when
-  this chat moved to a new session. Run /loop again to restart it." (also when
-  the scheduler had already retired the loop there). The agent's own
-  `sys_timer_set` timers are never touched. Creator slots determine replacement
-  and attribution; management follows session permissions. Intervals are a leading `5m`, `2h` or `1d`
-  token, from 2 minutes (the server's saved-timer floor) to 7 days. A prompt
-  starting with `/` or `$` is sent as a message like any other, so the hint
-  warns it may not run as a command. Offered in Claude Code native, claude-sdk,
-  Codex native and codex sessions, top-level only (a sub-agent's or side chat's
-  timers aren't saved), when `/v1/info` reports `session_loops`; arming also
-  needs `session_timers` and `session_loop_creation`. With either disabled, the
-  hint refuses new loops while `/loop list` and `/loop stop [id]` still work. An uncertain save restores
-  the draft, sends no immediate prompt, and reports that the loop may be running;
-  use `/loop stop`, then re-arm it after the server recovers. `/loop` is a non-critical
-  convenience feature: automatic recovery for rare interruptions would add
-  disproportionate complexity and ongoing overhead. An interrupted setup can leave
-  a paused timer, and the previous loop is not automatically restored. Stop may
-  still allow a prompt already in flight, including during a session move; this
-  avoids coordinated cancellation with the runner. Failed clear/rewind cleanup or
-  a lost native move notification can require stopping the old loop in the old
-  session. Best-effort cleanup avoids persistent move phases, loop rollback, and
-  cleanup errors failing clear/rewind. Without loop support, a typed `/loop` is sent as text, so Claude
-  Code's own `/loop` runs in a native session. A prompt that a native harness
-  records as a command (`/loop 5m /some-skill`) comes back as a command item,
-  which carries no "Loop" label; it names the queued entry it settles, so it
-  never clears a message the user has pending. Selecting **/loop** in Commands fills
-  `/loop ` to complete. States: "Loop armed: every 5m, next run at …", "Loop
-  stopped.", "You have no loop in this session. Use /loop list to see all loops.", usage and interval errors
-  under the composer with the text kept, a server refusal with the text
-  restored (to the session's saved draft if the user has switched away), and a
-  refused first run ("… The loop was not armed."), which cancels the timer just
-  saved. A refusal is an error reply, a policy denial, or a session whose harness
-  cannot start (a native terminal or runner that fails to launch, or a host launch
-  the server refuses), which the server reports on the accepted reply as `rejected`.
+- `slash-loop`: opt-in `/loop <interval> <prompt>` runs now and repeats; `/loop list` and `/loop stop [id]` manage shared session prompts. Creation disabled: native input passes through, management still works. See [commands and tradeoffs](../docs/AUTOMATIONS.md).
 - `session-mcp-status`: selecting `/mcp` in a started session replaces the slash
   suggestions with the MCP servers enabled for that session and links to harness
   Settings with the session’s host preselected. Host-native entries are limited
