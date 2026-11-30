@@ -3391,9 +3391,12 @@ async def _run_auto_create_cursor_terminal(
     workspace = tmp_path / "ws"
     workspace.mkdir()
     monkeypatch.setattr(cursor_native_bridge, "_BRIDGE_ROOT", tmp_path / "cursor-bridge")
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
     monkeypatch.setattr(
-        "omnigent.harnesses.cursor_native.main.resolve_cursor_executable", lambda: "cursor-agent"
+        "omnigent.harnesses.cursor_native.main.resolve_cursor_executable",
+        lambda **_: "cursor-agent",
     )
 
     monkeypatch.setattr(
@@ -3409,6 +3412,11 @@ async def _run_auto_create_cursor_terminal(
     monkeypatch.setattr(_runner_entry, "_make_auth_token_factory", lambda *a, **k: None)
 
     captured: dict[str, Any] = {"elicitation_kwargs": {}}
+
+    def _approve(_workspace: Path, *, env: dict[str, str]) -> None:
+        captured["approval_env"] = env
+
+    monkeypatch.setattr(cursor_native_bridge, "approve_mcp_server_for_workspace", _approve)
     started = asyncio.Event()
 
     async def _capture_elicitation_supervisor(**kwargs: Any) -> None:
@@ -3511,6 +3519,54 @@ async def test_auto_create_cursor_terminal_inherits_agent_os_env(
 
     assert captured["parent_os_env"] is agent_os_env
     assert captured["spec"].os_env.sandbox is agent_os_env.sandbox
+    from omnigent.harnesses.cursor_native.config import session_cursor_config_dir
+
+    config_dir = session_cursor_config_dir("c42dbcb16fd3a87ee8f5d1fe4cabfdf8")
+    assert captured["spec"].env == {"CURSOR_CONFIG_DIR": str(config_dir)}
+    assert captured["approval_env"]["CURSOR_CONFIG_DIR"] == str(config_dir)
+    assert (config_dir / "cli-config.json").is_file()
+    assert (config_dir / "chats").resolve() == tmp_path / "home" / ".cursor" / "chats"
+
+
+@pytest.mark.parametrize("sandbox_type", ["linux_bwrap", "darwin_seatbelt"])
+@pytest.mark.asyncio
+async def test_cursor_config_gets_only_its_own_sandbox_write_grant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sandbox_type: str
+) -> None:
+    sandbox = OSEnvSandboxSpec(type=sandbox_type, write_paths=["/user/granted"])
+    captured = await _run_auto_create_cursor_terminal(
+        tmp_path=tmp_path,
+        monkeypatch=monkeypatch,
+        agent_spec=AgentSpec(spec_version=1, name="cursor", os_env=OSEnvSpec(sandbox=sandbox)),
+        terminal_launch_args=None,
+    )
+    config_dir = captured["spec"].env["CURSOR_CONFIG_DIR"]
+    terminal_sandbox = captured["spec"].os_env.sandbox
+    assert terminal_sandbox is not sandbox
+    assert terminal_sandbox.type == sandbox_type
+    assert terminal_sandbox.write_paths == ["/user/granted", config_dir]
+    assert sandbox.write_paths == ["/user/granted"]
+
+
+@pytest.mark.asyncio
+async def test_auto_create_cursor_terminal_uses_explicit_config_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "custom-cursor"
+    source.mkdir()
+    original = '{"selectedModel": "custom-model", "permissions": {"allow": []}}'
+    (source / "cli-config.json").write_text(original)
+    monkeypatch.setenv("CURSOR_CONFIG_DIR", str(source))
+    captured = await _run_auto_create_cursor_terminal(
+        tmp_path=tmp_path, monkeypatch=monkeypatch, agent_spec=None, terminal_launch_args=None
+    )
+    config_dir = Path(captured["spec"].env["CURSOR_CONFIG_DIR"])
+    assert config_dir != source
+    assert (config_dir / "chats").resolve() == source / "chats"
+    config = json.loads((config_dir / "cli-config.json").read_text())
+    assert config["selectedModel"] == "custom-model"
+    assert "Mcp(omnigent:sys_os_read)" in config["permissions"]["allow"]
+    assert (source / "cli-config.json").read_text() == original
 
 
 @pytest.mark.parametrize(

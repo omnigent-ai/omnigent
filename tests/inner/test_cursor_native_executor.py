@@ -222,6 +222,13 @@ class TestPastePayload:
 
 
 class TestBridge:
+    @pytest.fixture(autouse=True)
+    def isolated_cursor_config(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Keep MCP setup tests from rewriting the developer's ambient CLI settings."""
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.delenv("CURSOR_CONFIG_DIR", raising=False)
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+
     @pytest.fixture
     def bridge_dir(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         """A bridge dir under a production-shaped cursor root.
@@ -378,7 +385,7 @@ class TestBridge:
 
         monkeypatch.setattr(
             "omnigent.harnesses.cursor_native.main.resolve_cursor_executable",
-            lambda: "/bin/cursor-agent-test",
+            lambda **_: "/bin/cursor-agent-test",
         )
 
         def fake_run(*args, **kwargs):
@@ -394,6 +401,7 @@ class TestBridge:
                 "args": (["/bin/cursor-agent-test", "mcp", "enable", "omnigent"],),
                 "kwargs": {
                     "cwd": tmp_path,
+                    "env": None,
                     "stdin": subprocess.DEVNULL,
                     "stdout": subprocess.DEVNULL,
                     "stderr": subprocess.DEVNULL,

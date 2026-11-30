@@ -3531,6 +3531,7 @@ async def test_events_model_change_on_non_native_session_is_204_noop(
 @pytest.mark.asyncio
 async def test_events_model_change_on_cursor_native_session_types_slash_command(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """
     POST ``/events`` with ``model_change`` on a cursor-native session
@@ -3542,6 +3543,9 @@ async def test_events_model_change_on_cursor_native_session_types_slash_command(
     model id straight through.
     """
 
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("CURSOR_CONFIG_DIR", str(tmp_path / "custom-cursor"))
+
     captured: list[tuple[Any, str, str | None, float]] = []
 
     def _fake_inject(
@@ -3549,9 +3553,16 @@ async def test_events_model_change_on_cursor_native_session_types_slash_command(
         *,
         model: str,
         expected_display_name: str | None,
+        env: dict[str, str] | None,
         timeout_s: float,
     ) -> None:
         """Record the call and return without touching tmux."""
+        assert env is not None
+        from omnigent.harnesses.cursor_native.config import session_cursor_config_dir
+
+        assert env["CURSOR_CONFIG_DIR"] == str(
+            session_cursor_config_dir("c42dbcb16fd3a87ee8f5d1fe4cabfdf8")
+        )
         captured.append((bridge_dir, model, expected_display_name, timeout_s))
 
     monkeypatch.setattr(cursor_native_bridge, "inject_model_command", _fake_inject)
@@ -3635,6 +3646,7 @@ async def test_events_model_change_on_cursor_native_session_skips_inject_for_emp
 @pytest.mark.asyncio
 async def test_events_model_change_on_cursor_native_session_returns_503_when_not_ready(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """
     Bridge-not-ready RuntimeError surfaces as 503 from /events.
@@ -3644,15 +3656,19 @@ async def test_events_model_change_on_cursor_native_session_returns_503_when_not
     code; Omnigent server swallows it and the next spawn applies ``--model``.
     """
 
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("CURSOR_CONFIG_DIR", str(tmp_path / "custom-cursor"))
+
     def _fake_inject(
         bridge_dir: Any,
         *,
         model: str,
         expected_display_name: str | None,
+        env: dict[str, str] | None,
         timeout_s: float,
     ) -> None:
         """Simulate the bridge-not-ready path."""
-        del bridge_dir, model, expected_display_name, timeout_s
+        del bridge_dir, model, expected_display_name, timeout_s, env
         raise RuntimeError("tmux target is not advertised")
 
     monkeypatch.setattr(cursor_native_bridge, "inject_model_command", _fake_inject)

@@ -1108,6 +1108,7 @@ async def test_kiro_native_model_options_failure_is_retryable(
 @pytest.mark.asyncio
 async def test_cursor_native_model_options_use_cli_catalog(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     conv_id = "c7e721bf0e124d2fb5bc1bc36772864e"
     expected = [
@@ -1118,7 +1119,17 @@ async def test_cursor_native_model_options_use_cli_catalog(
             "isCurrent": False,
         }
     ]
-    monkeypatch.setattr(cursor_native, "list_cursor_cli_model_options", lambda: expected)
+    from omnigent.harnesses.cursor_native.config import session_cursor_config_dir
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("CURSOR_CONFIG_DIR", str(tmp_path / "custom-cursor"))
+    seen_envs: list[dict[str, str]] = []
+
+    def _list_models(*, env: dict[str, str]) -> list[dict[str, object]]:
+        seen_envs.append(env)
+        return expected
+
+    monkeypatch.setattr(cursor_native, "list_cursor_cli_model_options", _list_models)
     injected: list[tuple[str, str | None]] = []
 
     def _inject_model(
@@ -1126,8 +1137,10 @@ async def test_cursor_native_model_options_use_cli_catalog(
         *,
         model: str,
         expected_display_name: str | None,
+        env: dict[str, str] | None,
         timeout_s: float,
     ) -> None:
+        assert env is None  # A cached label avoids another CLI listing.
         del timeout_s
         injected.append((model, expected_display_name))
 
@@ -1147,6 +1160,10 @@ async def test_cursor_native_model_options_use_cli_catalog(
             json={"type": "model_change", "model": "provider-latest"},
         )
 
+    assert seen_envs[0]["CURSOR_CONFIG_DIR"] == str(session_cursor_config_dir(conv_id))
+    assert (
+        session_cursor_config_dir(conv_id) / "chats"
+    ).resolve() == tmp_path / "custom-cursor" / "chats"
     assert response.status_code == 200
     assert response.json() == {
         "models": [
@@ -1167,11 +1184,15 @@ async def test_cursor_native_model_options_use_cli_catalog(
 @pytest.mark.asyncio
 async def test_cursor_native_model_options_failure_is_retryable(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """Discovery failures return 503 so the server leaves its cache cold."""
     conv_id = "d29b45fd569245b2bc0dd79694e73886"
 
-    def _fail_discovery() -> list[dict[str, object]]:
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("CURSOR_CONFIG_DIR", str(tmp_path / "custom-cursor"))
+
+    def _fail_discovery(**_kwargs: object) -> list[dict[str, object]]:
         raise RuntimeError("catalog unavailable")
 
     monkeypatch.setattr(cursor_native, "list_cursor_cli_model_options", _fail_discovery)

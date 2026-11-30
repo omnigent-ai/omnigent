@@ -108,6 +108,12 @@ implements them separately, so a fix for one harness does not reach the others.
   drops rows that cannot launch.
 - `model-and-effort`: the harness's own model catalog, and reasoning effort where
   the harness declares it. The web picker should offer what the CLI offers.
+  Cursor keeps model and effort settings in a persistent config directory per
+  session, including across stop, archive and cold resume. Chats stay shared in
+  the user's config root; authentication, trust and user MCP data keep their
+  existing paths. Explicit `CURSOR_CONFIG_DIR` and XDG roots supply the seed.
+  Component coverage: `tests/test_cursor_native_config.py`,
+  `tests/test_cursor_native_forwarder.py` and the Cursor runner tests.
 - `smart-routing`: Pi applies the chosen route before inference from the
   composer or native terminal; a tool turn and follow-up retain history.
 - `approvals`: tool calls the harness gates show an approval card in chat, and

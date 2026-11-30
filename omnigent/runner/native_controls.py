@@ -1729,6 +1729,7 @@ def build_native_controls(
             bridge_dir_for_session_id,
             inject_model_command,
         )
+        from omnigent.harnesses.cursor_native.config import prepare_cursor_config_env
 
         if model is None or not model.strip():
             return Response(status_code=204)
@@ -1736,14 +1737,20 @@ def build_native_controls(
         selected_model = model.strip()
         expected_display_name = _session_cursor_model_names.get(conv_id, {}).get(selected_model)
         try:
+            env = (
+                await asyncio.to_thread(prepare_cursor_config_env, conv_id)
+                if expected_display_name is None
+                else None
+            )
             await asyncio.to_thread(
                 inject_model_command,
                 bridge_dir,
                 model=selected_model,
                 expected_display_name=expected_display_name,
+                env=env,
                 timeout_s=1.0,
             )
-        except (RuntimeError, ValueError) as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             return JSONResponse(
                 status_code=503,
                 content={

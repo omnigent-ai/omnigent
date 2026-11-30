@@ -217,7 +217,7 @@ class TestInjectModelGate:
         monkeypatch.setattr(
             cursor_native_bridge,
             "_live_cursor_model_options",
-            lambda: pytest.fail("cached display name must avoid a second CLI listing"),
+            lambda **_: pytest.fail("cached display name must avoid a second CLI listing"),
         )
         captured = _install_fake_tmux(monkeypatch, pane_captures=[pane])
         monkeypatch.setattr(cursor_native_bridge.time, "sleep", lambda *_a, **_k: None)
@@ -238,13 +238,16 @@ class TestInjectModelGate:
     ) -> None:
         """A cold switch without cursor-agent degrades through the runner's handled error path."""
 
-        def _missing_cli() -> list[dict[str, object]]:
+        env = {"CURSOR_CONFIG_DIR": str(tmp_path / "cursor-config")}
+
+        def _missing_cli(**kwargs: object) -> list[dict[str, object]]:
+            assert kwargs["env"] == env
             raise click.ClickException("cursor-agent missing")
 
         monkeypatch.setattr(cursor_native_bridge, "_live_cursor_model_options", _missing_cli)
 
         with pytest.raises(RuntimeError, match="could not verify the live model catalog") as error:
-            cursor_native_bridge.inject_model_command(tmp_path, model="gpt-5.2")
+            cursor_native_bridge.inject_model_command(tmp_path, model="gpt-5.2", env=env)
 
         assert isinstance(error.value.__cause__, click.ClickException)
 
@@ -256,7 +259,7 @@ class TestInjectModelGate:
         monkeypatch.setattr(
             cursor_native_bridge,
             "_live_cursor_model_options",
-            lambda: [{"id": "bogus-model", "displayName": "Bogus Model"}],
+            lambda **_: [{"id": "bogus-model", "displayName": "Bogus Model"}],
         )
         captured = _install_fake_tmux(
             monkeypatch, pane_captures=[f"{_IDLE}\n → /model bogus-model\n    No matches"]
@@ -283,7 +286,7 @@ class TestInjectModelGate:
         monkeypatch.setattr(
             cursor_native_bridge,
             "_live_cursor_model_options",
-            lambda: [{"id": "gpt-5.2", "displayName": "GPT-5.2"}],
+            lambda **_: [{"id": "gpt-5.2", "displayName": "GPT-5.2"}],
         )
         captured = _install_fake_tmux(
             monkeypatch, pane_captures=[f"{_IDLE}\n → /model gpt-5.2\n    No matches"]
@@ -303,7 +306,7 @@ class TestInjectModelGate:
         monkeypatch.setattr(
             cursor_native_bridge,
             "_live_cursor_model_options",
-            lambda: [{"id": "requested-model", "displayName": "Requested Model"}],
+            lambda **_: [{"id": "requested-model", "displayName": "Requested Model"}],
         )
         captured = _install_fake_tmux(
             monkeypatch,
@@ -491,7 +494,7 @@ class TestHooksConfig:
         # exercises the mcp.json read-merge-write path.
         monkeypatch.setattr(cursor_native_bridge, "write_mcp_bridge_config", lambda _: None)
         monkeypatch.setattr(cursor_native_bridge, "enable_mcp_for_workspace", lambda _: None)
-        monkeypatch.setattr(cursor_native_bridge, "allow_mcp_tools_in_cli_config", lambda: None)
+        monkeypatch.setattr(cursor_native_bridge, "allow_mcp_tools_in_cli_config", lambda _: None)
         workspace = tmp_path / "ws"
         cursor_dir = workspace / ".cursor"
         cursor_dir.mkdir(parents=True)
@@ -574,3 +577,36 @@ class TestMcpBridgeConfigSecureDir:
         with pytest.raises(RuntimeError, match="owned by uid"):
             cursor_native_bridge.write_mcp_bridge_config(bridge_dir)
         assert not (bridge_dir / "bridge.json").exists()
+
+
+@pytest.mark.parametrize("explicit_env", [False, True])
+def test_mcp_approval_cli_uses_session_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit_env: bool
+) -> None:
+    from unittest.mock import Mock
+
+    env = (
+        {"CURSOR_CONFIG_DIR": str(tmp_path / "session"), "HOME": str(tmp_path / "home")}
+        if explicit_env
+        else None
+    )
+    resolve = Mock(return_value="cursor-agent")
+    run = Mock()
+    monkeypatch.setattr("omnigent.harnesses.cursor_native.main.resolve_cursor_executable", resolve)
+    monkeypatch.setattr(cursor_native_bridge.subprocess, "run", run)
+    cursor_native_bridge.approve_mcp_server_for_workspace(tmp_path, env=env)
+    resolve.assert_called_once_with(env=env)
+    assert run.call_args.args[0] == ["cursor-agent", "mcp", "enable", "omnigent"]
+    assert run.call_args.kwargs["env"] == env
+
+
+def test_live_model_catalog_uses_session_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    env = {"CURSOR_CONFIG_DIR": "/session/cursor-config"}
+    listing = Mock(return_value=[{"id": "auto", "displayName": "Auto"}])
+    monkeypatch.setattr(
+        "omnigent.harnesses.cursor_native.main.list_cursor_cli_model_options", listing
+    )
+    assert cursor_native_bridge._live_cursor_model_options(env=env) == listing.return_value
+    listing.assert_called_once_with(env=env)

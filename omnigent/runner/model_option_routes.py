@@ -206,10 +206,12 @@ def register_model_option_routes(
     async def get_session_cursor_model_options(session_id: str) -> JSONResponse:
         if _session_harness_name(session_id) != "cursor-native":
             return JSONResponse(status_code=200, content={"models": []})
+        from omnigent.harnesses.cursor_native.config import prepare_cursor_config_env
         from omnigent.harnesses.cursor_native.main import list_cursor_cli_model_options
 
         try:
-            models = await asyncio.to_thread(list_cursor_cli_model_options)
+            env = await asyncio.to_thread(prepare_cursor_config_env, session_id)
+            models = await asyncio.to_thread(list_cursor_cli_model_options, env=env)
         except Exception as exc:  # picker failures are retryable.
             _logger.warning(
                 "Cursor-native model discovery failed for session=%s",
