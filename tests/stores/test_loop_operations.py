@@ -17,6 +17,23 @@ from omnigent.stores.loop_operation_store import LoopOperationPhase
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 
 
+@pytest.mark.parametrize("recovery_first", [False, True])
+def test_move_recovery_and_rollback_cannot_own_the_same_operation(
+    db_uri: str, recovery_first: bool
+) -> None:
+    operations = SqlAlchemyScheduledTaskStore(db_uri).loop_operations
+    target, source, runner = [uuid.uuid4().hex for _ in range(3)]
+    operation = operations.create_move(target, source, None, runner, "pending")
+    if recovery_first:
+        claimed = operations.claim(operation, operation.next_attempt_at)
+        assert claimed is not None
+        assert operations.transition(operation, LoopOperationPhase.ROLLING_BACK) is None
+    else:
+        rollback = operations.transition(operation, LoopOperationPhase.ROLLING_BACK)
+        assert rollback is not None
+        assert operations.claim(operation, operation.next_attempt_at) is None
+
+
 @pytest.mark.parametrize("separate_databases", [False, True])
 @pytest.mark.parametrize("committed", [False, True])
 async def test_loop_operation_recovers_after_request_disappears(

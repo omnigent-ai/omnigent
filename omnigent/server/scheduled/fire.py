@@ -192,6 +192,7 @@ from omnigent.stores.conversation_store import (
     ConversationNotFoundError,
     loop_timer_label_key,
 )
+from omnigent.stores.loop_operation_store import LoopOperationPhase
 from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
@@ -3375,7 +3376,7 @@ async def _fire_timer(
         operation = (
             await asyncio.to_thread(operations.get, task.id) if operations is not None else None
         )
-        if operation is not None and operation.phase == 1:
+        if operation is not None and operation.phase == LoopOperationPhase.PREPARING:
             await recorder.finish("skipped", conversation_id=conv.id, error_code="loop_arming")
             return
     if timer_origin(task.name) == "loop" and conv.labels.get(

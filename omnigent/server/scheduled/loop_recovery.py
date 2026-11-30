@@ -137,6 +137,23 @@ async def settle_session_move(
     await asyncio.to_thread(operations.transition, operation, LoopOperationPhase.COMMITTED)
 
 
+async def roll_back_session_move(
+    operation: LoopOperation,
+    operations: LoopOperationStore,
+    conversations: ConversationStore,
+) -> None:
+    if operation.marker is not None:
+        await asyncio.to_thread(
+            conversations.replace_label_if,
+            operation.session_id,
+            LOOP_TIMER_SUPERSEDED_LABEL_KEY,
+            expected=operation.marker,
+            value=None,
+        )
+    await conversations.delete_conversation(operation.target_id)
+    await asyncio.to_thread(operations.transition, operation, LoopOperationPhase.ABORTED)
+
+
 async def recover_loop_operations(
     operations: LoopOperationStore,
     conversations: ConversationStore,
@@ -162,6 +179,8 @@ async def recover_loop_operations(
                         await asyncio.to_thread(operations.forget, operation)
                     elif operation.kind == LoopOperationKind.ARM:
                         await settle_loop_arm(operation, operations, conversations, tasks)
+                    elif phase == LoopOperationPhase.ROLLING_BACK:
+                        await roll_back_session_move(operation, operations, conversations)
                     else:
                         await settle_session_move(operation, operations, conversations)
                 except Exception:
