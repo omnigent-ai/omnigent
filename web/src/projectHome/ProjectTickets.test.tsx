@@ -566,6 +566,53 @@ describe("Project ticket board", () => {
     expect(within(card).queryByText("Moved to Review")).toBeNull();
   });
 
+  it("groups the board into swim lanes by requester, and remembers the choice", async () => {
+    const user = userEvent.setup();
+    const other: ProjectTicket = {
+      ...ticket,
+      id: "other",
+      title: "Fix the lane counts",
+      stage_id: "open",
+      labels: [],
+      requested_by: "ann.lee@example.com",
+    };
+    ticket = { ...ticket, labels: [], requested_by: "bob.ray@example.com" };
+    vi.mocked(api.listTickets).mockImplementation(async (_projectId, options) => ({
+      data: [ticket, other].filter((item) => item.stage_id === options?.stage_id),
+      has_more: false,
+      last_id: null,
+    }));
+    renderBoard(<ProjectTicketBoard projectName="Shipping" selectedTicketId={null} />);
+    await screen.findByRole("link", { name: "Open ticket: Ship the board" });
+    expect(screen.queryByTestId("ticket-board-lanes")).toBeNull();
+
+    await user.click(screen.getByTestId("ticket-board-group"));
+    await user.click(await screen.findByRole("menuitemradio", { name: "Requester" }));
+
+    const lanes = await screen.findAllByTestId("ticket-board-lane");
+    expect(lanes.map((lane) => lane.getAttribute("aria-label"))).toEqual(["Ann lane", "Bob lane"]);
+    expect(
+      within(lanes[0]!).getByRole("link", { name: "Open ticket: Fix the lane counts" }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("ticket-board-group")).toHaveAccessibleName("Group: Requester");
+    expect(localStorage.getItem("omnigent.ticketBoard.group.project")).toBe("requester");
+
+    // A lane folds to its heading.
+    await user.click(within(lanes[0]!).getByRole("button", { name: /Ann/ }));
+    expect(within(lanes[0]!).queryByRole("link")).toBeNull();
+  });
+
+  it("shows a shared link's grouping without changing the saved choice", async () => {
+    ticket = { ...ticket, labels: [{ key: "kind", value: "fix" }] };
+    renderBoard(
+      <ProjectTicketBoard projectName="Shipping" selectedTicketId={null} />,
+      "/?group=kind",
+    );
+    const lane = await screen.findByTestId("ticket-board-lane");
+    expect(lane).toHaveAccessibleName("fix lane");
+    expect(localStorage.getItem("omnigent.ticketBoard.group.project")).toBeNull();
+  });
+
   it("shows the open question, not a later note, while an ask is open", async () => {
     // WHY: a worker's later note ("Attached the log") must not bury what the card waits on.
     ticket.comment_count = 3;

@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -19,6 +20,7 @@ import {
 } from "@dnd-kit/core";
 import {
   CircleAlertIcon,
+  ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   MessageSquareIcon,
@@ -37,7 +39,9 @@ import { Link, useSearchParams } from "@/lib/routing";
 import { absoluteTime, relativeTime } from "@/lib/relativeTime";
 import { getCurrentUserId } from "@/lib/identity";
 import type { ProjectTicket, TicketStage } from "@/lib/projectTicketsApi";
-import { personLabel, RequesterName } from "./TicketActor";
+import { PersonAvatar, personLabel, RequesterName } from "./TicketActor";
+import { boardLanes, OPEN_LANE_LIMIT, useBoardGrouping, type BoardGrouping } from "./boardGrouping";
+import { BoardGroupMenu } from "./BoardGroupMenu";
 import { markdownPlainText } from "@/lib/markdownPlainText";
 import { cn } from "@/lib/utils";
 import { shownLoadError, TicketError, TicketLabels, TicketLoadError } from "./TicketControls";
@@ -145,6 +149,9 @@ function TicketBoard({
   unfilteredSearch.delete(NEEDS_YOU_PARAM);
   unfilteredSearch.delete(STALLED_PARAM);
   const [mine, setMine] = useBoardRequesterFilter(projectId);
+  const [grouping, setGrouping] = useBoardGrouping(projectId);
+  // A picked set of tickets shows as plain columns; lanes group the whole board.
+  const groupedBy = grouping !== "none" && ticketIds.length === 0 ? grouping : null;
   const [dragged, setDragged] = useState<ProjectTicket | null>(null);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [focusedId, setFocusedId] = useState<string | null>(null);
@@ -237,8 +244,9 @@ function TicketBoard({
         </div>
       )}
       {ticketIds.length === 0 && !requesterFilterInHeader && (
-        <div className="flex shrink-0 items-center px-4 pb-2">
+        <div className="flex shrink-0 items-center gap-2 px-4 pb-2">
           <TicketBoardRequesterFilter mine={mine} onChange={setMine} />
+          <BoardGroupMenu grouping={grouping} onChange={setGrouping} />
         </div>
       )}
       {(update.error || shownLoadError(configuration.error, configuration.data !== undefined)) && (
@@ -263,7 +271,9 @@ function TicketBoard({
           const ticket = dragged;
           setDragged(null);
           dragEnded.current = Date.now();
-          const stage = stages.find((candidate) => candidate.id === over?.id);
+          // A lane cell names its stage in its data; a column is the stage itself.
+          const overStage = over?.data.current?.stageId ?? over?.id;
+          const stage = stages.find((candidate) => candidate.id === overStage);
           if (!ticket || !stage || ticket.stage_id === stage.id) return;
           update.reset();
           update.mutate({ id: ticket.id, changes: { stage_id: stage.id } });
@@ -277,44 +287,64 @@ function TicketBoard({
             onLaneChange={setChosenLane}
           />
         )}
-        <div
-          ref={boardRef}
-          role="region"
-          aria-label={`${projectName} ticket board`}
-          data-testid="project-ticket-board"
-          className="flex min-h-0 flex-1 gap-4 overflow-x-auto px-4 pt-1 pb-4"
-        >
-          {stages.map((stage) => (
-            <TicketColumn
-              key={stage.id}
-              stage={stage}
-              initial={stage.id === configuration.data?.initial_stage_id}
-              collapsedByLayout={!isPhone && collapsed.has(stage.id)}
-              phone={isPhone ? { shown: stage.id === phoneLane } : undefined}
-              onShownCountChange={isPhone ? reportShownCount : undefined}
-              onCollapsedChange={(next) => setLaneCollapsed(stage.id, next)}
-              projectId={projectId}
-              selectedTicketId={selectedTicketId}
-              dragging={dragged !== null}
-              disabled={update.isPending}
-              overlayClearance={overlayClearance}
-              suppressClick={() => Date.now() - dragEnded.current < 250}
-              relatedIds={relatedIds}
-              onHover={setHoveredId}
-              onFocus={setFocusedId}
-              filteredTickets={
-                ticketIds.length
-                  ? selectedTickets.filter((ticket) => ticket.stage_id === stage.id)
-                  : undefined
-              }
-              selectionPending={selectionPending}
-              mine={mine}
-              stalledOnly={stalledOnly}
-              projectEmpty={projectEmpty}
-              onCountChange={reportLaneCount}
-            />
-          ))}
-        </div>
+        {groupedBy ? (
+          <GroupedTicketBoard
+            projectId={projectId}
+            stages={stages}
+            grouping={groupedBy}
+            mine={mine}
+            stalledOnly={stalledOnly}
+            phoneStageId={isPhone ? phoneLane : undefined}
+            onShownCountChange={isPhone ? reportShownCount : undefined}
+            selectedTicketId={selectedTicketId}
+            dragging={dragged !== null}
+            disabled={update.isPending}
+            suppressClick={() => Date.now() - dragEnded.current < 250}
+            relatedIds={relatedIds}
+            onHover={setHoveredId}
+            onFocus={setFocusedId}
+            overlayClearance={overlayClearance}
+          />
+        ) : (
+          <div
+            ref={boardRef}
+            role="region"
+            aria-label={`${projectName} ticket board`}
+            data-testid="project-ticket-board"
+            className="flex min-h-0 flex-1 gap-4 overflow-x-auto px-4 pt-1 pb-4"
+          >
+            {stages.map((stage) => (
+              <TicketColumn
+                key={stage.id}
+                stage={stage}
+                initial={stage.id === configuration.data?.initial_stage_id}
+                collapsedByLayout={!isPhone && collapsed.has(stage.id)}
+                phone={isPhone ? { shown: stage.id === phoneLane } : undefined}
+                onShownCountChange={isPhone ? reportShownCount : undefined}
+                onCollapsedChange={(next) => setLaneCollapsed(stage.id, next)}
+                projectId={projectId}
+                selectedTicketId={selectedTicketId}
+                dragging={dragged !== null}
+                disabled={update.isPending}
+                overlayClearance={overlayClearance}
+                suppressClick={() => Date.now() - dragEnded.current < 250}
+                relatedIds={relatedIds}
+                onHover={setHoveredId}
+                onFocus={setFocusedId}
+                filteredTickets={
+                  ticketIds.length
+                    ? selectedTickets.filter((ticket) => ticket.stage_id === stage.id)
+                    : undefined
+                }
+                selectionPending={selectionPending}
+                mine={mine}
+                stalledOnly={stalledOnly}
+                projectEmpty={projectEmpty}
+                onCountChange={reportLaneCount}
+              />
+            ))}
+          </div>
+        )}
         <DragOverlay dropAnimation={null}>
           {dragged && (
             <div className="relative">
@@ -326,6 +356,312 @@ function TicketBoard({
           )}
         </DragOverlay>
       </DndContext>
+    </div>
+  );
+}
+
+/** What one stage's ticket query has loaded, for the grouped board. */
+interface StageLoad {
+  tickets: ProjectTicket[] | null;
+  /** The server's total for the stage, when it reports one. */
+  total: number | null;
+  hasNextPage: boolean;
+  loadingMore: boolean;
+  error: Error | null;
+  loadMore: () => void;
+  retry: () => void;
+}
+
+/** Runs one stage's ticket query (shared with the column view's) and reports what it holds. */
+function StageTicketsLoader({
+  projectId,
+  stage,
+  mine,
+  onLoad,
+}: {
+  projectId: string | null;
+  stage: TicketStage;
+  mine: boolean;
+  onLoad: (stageId: string, load: StageLoad) => void;
+}) {
+  const query = useTickets(projectId, stage.id, true, mine);
+  const { data, hasNextPage, isFetchingNextPage, error, fetchNextPage, refetch } = query;
+  const tickets = useMemo(() => data?.pages.flatMap((page) => page.data) ?? null, [data]);
+  const total = data?.pages[0]?.total ?? null;
+  useEffect(
+    () =>
+      onLoad(stage.id, {
+        tickets,
+        total,
+        hasNextPage,
+        loadingMore: isFetchingNextPage,
+        error,
+        loadMore: () => void fetchNextPage(),
+        retry: () => void refetch(),
+      }),
+    [
+      onLoad,
+      stage.id,
+      tickets,
+      total,
+      hasNextPage,
+      isFetchingNextPage,
+      error,
+      fetchNextPage,
+      refetch,
+    ],
+  );
+  return null;
+}
+
+/**
+ * Swim lanes: one row per requester, assignee or kind, across the stage columns. Lanes cover
+ * the tickets loaded so far; each stage keeps its own "Load more".
+ */
+function GroupedTicketBoard({
+  projectId,
+  stages,
+  grouping,
+  mine,
+  stalledOnly,
+  phoneStageId,
+  onShownCountChange,
+  selectedTicketId,
+  dragging,
+  disabled,
+  suppressClick,
+  relatedIds,
+  onHover,
+  onFocus,
+  overlayClearance,
+}: {
+  projectId: string | null;
+  stages: TicketStage[];
+  grouping: Exclude<BoardGrouping, "none">;
+  mine: boolean;
+  stalledOnly: boolean;
+  /** Phones show one stage, picked from the lane tabs. */
+  phoneStageId?: string;
+  onShownCountChange?: (stageId: string, count: string) => void;
+  selectedTicketId: string | null;
+  dragging: boolean;
+  disabled: boolean;
+  suppressClick: () => boolean;
+  relatedIds: Set<string>;
+  onHover: (id: string | null) => void;
+  onFocus: (id: string | null) => void;
+  overlayClearance?: string;
+}) {
+  const now = useNow().getTime();
+  const viewerId = getCurrentUserId();
+  const [loads, setLoads] = useState<Record<string, StageLoad>>({});
+  const reportLoad = useCallback((stageId: string, load: StageLoad) => {
+    setLoads((current) => ({ ...current, [stageId]: load }));
+  }, []);
+  // A lane opened or closed by hand; otherwise lanes past the limit start collapsed.
+  const [openedByHand, setOpenedByHand] = useState<Record<string, boolean>>({});
+  const shownStages = phoneStageId ? stages.filter((stage) => stage.id === phoneStageId) : stages;
+  const stageTickets = (stageId: string) => {
+    const tickets = loads[stageId]?.tickets ?? [];
+    return stalledOnly ? tickets.filter((ticket) => ticketStalled(ticket, now)) : tickets;
+  };
+  const stageCount = (stage: TicketStage) => {
+    const load = loads[stage.id];
+    if (!load?.tickets) return null;
+    if (!stalledOnly && !mine && load.total !== null) return String(load.total);
+    return `${stageTickets(stage.id).length}${load.hasNextPage && !stalledOnly ? "+" : ""}`;
+  };
+  useEffect(() => {
+    if (!onShownCountChange) return;
+    for (const stage of stages) {
+      const count = stageCount(stage);
+      if (count !== null) onShownCountChange(stage.id, count);
+    }
+  });
+  const lanes = boardLanes(
+    shownStages.flatMap((stage) => stageTickets(stage.id)),
+    grouping,
+    viewerId,
+  );
+  const pending = stages.some(
+    (stage) => loads[stage.id]?.tickets == null && !loads[stage.id]?.error,
+  );
+  const columns = { gridTemplateColumns: `repeat(${shownStages.length}, minmax(13rem, 1fr))` };
+  return (
+    <div
+      data-testid="ticket-board-lanes"
+      className="min-h-0 flex-1 overflow-auto px-4 pt-1 pb-4"
+      style={{ paddingBottom: overlayClearance }}
+    >
+      {stages.map((stage) => (
+        <StageTicketsLoader
+          key={stage.id}
+          projectId={projectId}
+          stage={stage}
+          mine={mine}
+          onLoad={reportLoad}
+        />
+      ))}
+      <div className="flex min-w-fit flex-col gap-2">
+        <div
+          className="sticky top-0 z-10 grid gap-3 bg-background/95 pb-1 backdrop-blur-sm"
+          style={columns}
+        >
+          {shownStages.map((stage) => (
+            <h2
+              key={stage.id}
+              className={cn(
+                "flex items-center justify-between px-1.5 py-1.5 text-sm font-medium text-muted-foreground",
+                phoneStageId && "sr-only",
+              )}
+            >
+              <TicketStageBadge stage={stage} showInstructionsOnHover />
+              <span className="tabular-nums">{stageCount(stage)}</span>
+            </h2>
+          ))}
+        </div>
+        {shownStages.map((stage) => (
+          <TicketLoadError
+            key={stage.id}
+            error={loads[stage.id]?.error ?? null}
+            hasData={loads[stage.id]?.tickets != null}
+            onRetry={() => loads[stage.id]?.retry()}
+          />
+        ))}
+        {pending && lanes.length === 0 && (
+          <Spinner aria-label="Loading tickets" className="mx-auto my-4" />
+        )}
+        {!pending && lanes.length === 0 && (
+          <p className="px-2 py-4 text-sm text-muted-foreground">No tickets</p>
+        )}
+        {lanes.map((lane, index) => {
+          const open = openedByHand[lane.key] ?? index < OPEN_LANE_LIMIT;
+          return (
+            <section
+              key={lane.key}
+              aria-label={`${lane.label} lane`}
+              data-testid="ticket-board-lane"
+              className="rounded-xl bg-muted/30"
+            >
+              <h3 className="sticky left-0 w-fit">
+                <button
+                  type="button"
+                  aria-expanded={open}
+                  onClick={() => setOpenedByHand((current) => ({ ...current, [lane.key]: !open }))}
+                  className="flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-semibold outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  {open ? (
+                    <ChevronDownIcon className="size-4 text-muted-foreground" aria-hidden />
+                  ) : (
+                    <ChevronRightIcon className="size-4 text-muted-foreground" aria-hidden />
+                  )}
+                  {lane.userId && (
+                    <PersonAvatar userId={lane.userId} className="size-5 text-[9px]" />
+                  )}
+                  <span className={cn(lane.empty && "text-muted-foreground")}>{lane.label}</span>
+                  <span className="font-normal text-muted-foreground tabular-nums">
+                    {lane.tickets.length}
+                  </span>
+                </button>
+              </h3>
+              {open && (
+                <div className="grid gap-3 px-2 pb-2" style={columns}>
+                  {shownStages.map((stage) => (
+                    <LaneCell
+                      key={stage.id}
+                      laneKey={lane.key}
+                      stage={stage}
+                      tickets={lane.tickets.filter((ticket) => ticket.stage_id === stage.id)}
+                      dragging={dragging}
+                      disabled={disabled}
+                      selectedTicketId={selectedTicketId}
+                      suppressClick={suppressClick}
+                      relatedIds={relatedIds}
+                      onHover={onHover}
+                      onFocus={onFocus}
+                    />
+                  ))}
+                </div>
+              )}
+            </section>
+          );
+        })}
+        {shownStages.some((stage) => loads[stage.id]?.hasNextPage) && (
+          <div className="grid gap-3" style={columns}>
+            {shownStages.map((stage) =>
+              loads[stage.id]?.hasNextPage ? (
+                <Button
+                  key={stage.id}
+                  variant="ghost"
+                  loading={loads[stage.id]?.loadingMore}
+                  onClick={() => loads[stage.id]?.loadMore()}
+                >
+                  Load more in {stage.name}
+                </Button>
+              ) : (
+                <span key={stage.id} />
+              ),
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** One lane's cards in one stage; dropping a card here moves it to that stage. */
+function LaneCell({
+  laneKey,
+  stage,
+  tickets,
+  dragging,
+  disabled,
+  selectedTicketId,
+  suppressClick,
+  relatedIds,
+  onHover,
+  onFocus,
+}: {
+  laneKey: string;
+  stage: TicketStage;
+  tickets: ProjectTicket[];
+  dragging: boolean;
+  disabled: boolean;
+  selectedTicketId: string | null;
+  suppressClick: () => boolean;
+  relatedIds: Set<string>;
+  onHover: (id: string | null) => void;
+  onFocus: (id: string | null) => void;
+}) {
+  const { setNodeRef, isOver } = useDroppable({
+    id: `lane:${laneKey}:${stage.id}`,
+    data: { stageId: stage.id },
+    disabled,
+  });
+  return (
+    <div
+      ref={setNodeRef}
+      aria-label={stage.name}
+      className={cn(
+        "flex min-h-12 min-w-0 flex-col gap-3 rounded-xl border border-transparent p-0.5 transition-colors",
+        tickets.length === 0 && "border-dashed border-muted-foreground/25",
+        dragging && "border-dashed border-muted-foreground/50",
+        dragging && isOver && "border-primary bg-primary/10",
+      )}
+    >
+      {tickets.map((ticket) => (
+        <TicketCard
+          key={ticket.id}
+          ticket={ticket}
+          selected={ticket.id === selectedTicketId}
+          disabled={disabled}
+          suppressClick={suppressClick}
+          related={relatedIds.has(ticket.id)}
+          onHover={onHover}
+          onFocus={onFocus}
+          finished={stage.is_complete}
+        />
+      ))}
     </div>
   );
 }

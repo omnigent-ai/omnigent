@@ -44,6 +44,8 @@ import {
   TicketBoardRequesterFilter,
   useBoardRequesterFilter,
 } from "@/projectHome/TicketBoardRequesterFilter";
+import { BoardGroupMenu } from "@/projectHome/BoardGroupMenu";
+import { useBoardGrouping } from "@/projectHome/boardGrouping";
 import { useProjectTicketsEnabled, useTicketProject } from "@/projectHome/useProjectTickets";
 import {
   TicketSearchBox,
@@ -154,6 +156,7 @@ export function ProjectHomePage({ orchestrator = false }: { orchestrator?: boole
   }
 
   const [boardMine, setBoardMine] = useBoardRequesterFilter(projectId ?? null);
+  const [boardGrouping, setBoardGrouping] = useBoardGrouping(projectId ?? null);
   const needsYouIds = useNeedsYouTicketIds(tickets ? (projectId ?? null) : null);
   const leadSessionId = useProjectAgentSession(tickets ? (projectId ?? null) : null).sessionId;
   // With nothing waiting on the viewer the chip hides and the board shows its usual view.
@@ -270,6 +273,9 @@ export function ProjectHomePage({ orchestrator = false }: { orchestrator?: boole
                     }}
                     compact
                   />
+                )}
+                {!searching && (
+                  <BoardGroupMenu grouping={boardGrouping} onChange={setBoardGrouping} />
                 )}
               </div>
             }
