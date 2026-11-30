@@ -272,6 +272,7 @@ function LocationDisplay() {
 }
 
 interface RenderProps {
+  conversationId?: string;
   registerLeaveGuard?: ComponentProps<typeof FileViewer>["registerLeaveGuard"];
   syncUrl?: boolean;
   frameless?: boolean;
@@ -317,6 +318,7 @@ interface RenderProps {
  * the current params after state changes.
  */
 function viewerTree({
+  conversationId = "conv_1",
   syncUrl,
   frameless,
   besideSidebar,
@@ -359,7 +361,7 @@ function viewerTree({
           open={open}
           mediaActive={mediaActive}
           viewport={viewport}
-          conversationId="conv_1"
+          conversationId={conversationId}
           path={path}
           onClose={onClose}
           onCloseTab={onCloseTab ?? (escapeCloses ? onClose : undefined)}
@@ -496,6 +498,33 @@ function clearIOSViewport(): void {
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
+
+describe("FileViewer session switching", () => {
+  it("resets the leave and unload guards for the new session's clean editor", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    const unregister = vi.fn();
+    const registerLeaveGuard = vi.fn(() => unregister);
+    const props = { open: true, path: "notes.md", registerLeaveGuard };
+    const view = renderViewer({ ...props, conversationId: "conv_a" });
+    const beforeUnload = () => {
+      const event = new Event("beforeunload", { cancelable: true });
+      window.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+
+    fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+    expect(beforeUnload()).toBe(true);
+    expect(registerLeaveGuard).toHaveBeenCalledTimes(1);
+
+    view.rerender(viewerTree({ ...props, conversationId: "conv_b" }));
+    expect(beforeUnload()).toBe(false);
+    expect(unregister).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+    expect(beforeUnload()).toBe(true);
+    expect(registerLeaveGuard).toHaveBeenCalledTimes(2);
+  });
+});
 
 describe("FileViewer render failures", () => {
   it.each(["retry", "source", "another file"])(

@@ -78,7 +78,7 @@ function renderEditor(overrides: Partial<CodeMirrorFileEditorProps> = {}) {
   const props = editorProps(overrides);
   const result = render(
     <TooltipProvider>
-      <CodeMirrorFileEditor {...props} />
+      <CodeMirrorFileEditor key={props.conversationId} {...props} />
     </TooltipProvider>,
   );
   const view = () =>
@@ -86,7 +86,11 @@ function renderEditor(overrides: Partial<CodeMirrorFileEditorProps> = {}) {
   const rerender = (next: Partial<CodeMirrorFileEditorProps>) =>
     result.rerender(
       <TooltipProvider>
-        <CodeMirrorFileEditor {...props} {...next} />
+        <CodeMirrorFileEditor
+          key={next.conversationId ?? props.conversationId}
+          {...props}
+          {...next}
+        />
       </TooltipProvider>,
     );
   return { ...result, view, rerender };
@@ -126,6 +130,32 @@ afterEach(() => {
 });
 
 describe("CodeMirrorFileEditor saving", () => {
+  it("flushes edits to their session before opening the same file in another", async () => {
+    const saveA = vi.fn().mockResolvedValue(undefined);
+    const saveB = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(writeHook.useWriteFileContent).mockImplementation(
+      (conversationId) =>
+        ({
+          isPending: false,
+          isError: false,
+          isSuccess: false,
+          reset: vi.fn(),
+          mutateAsync: conversationId === "conv_a" ? saveA : saveB,
+        }) as unknown as ReturnType<typeof writeHook.useWriteFileContent>,
+    );
+    const { view, rerender } = renderEditor({ conversationId: "conv_a" });
+    type(view(), 0, "// first\n");
+    await act(async () => rerender({ conversationId: "conv_b" }));
+    await advance(1000);
+    expect(saveA).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: `// first\n${SOURCE}` });
+    expect(saveB).not.toHaveBeenCalled();
+    expect(view().state.doc.toString()).toBe(SOURCE);
+
+    type(view(), 0, "// second\n");
+    await advance(1000);
+    expect(saveB).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: `// second\n${SOURCE}` });
+  });
+
   it("saves an edit after a pause", async () => {
     const { view } = renderEditor();
     expect(view().contentDOM).not.toHaveAttribute("aria-readonly", "true");

@@ -346,6 +346,7 @@ function TextFile({
   return (
     <>
       <CodeMirrorFileEditor
+        key={conversationId}
         conversationId={conversationId}
         path={path}
         content={content}

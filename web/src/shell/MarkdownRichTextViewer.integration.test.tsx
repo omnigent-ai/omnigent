@@ -151,6 +151,7 @@ vi.mock("@/hooks/RunnerHealthProvider", () => ({
   useSessionHostOnline: vi.fn(),
 }));
 
+import { CodeViewer } from "./CodeViewer";
 import { MarkdownRichTextViewer } from "./MarkdownRichTextViewer";
 import { CODE_BLOCK_LANGUAGE_EDIT_META } from "./codeBlockLanguageEdit";
 import * as writeHook from "@/hooks/useWriteFileContent";
@@ -217,6 +218,54 @@ afterEach(() => {
   vi.useRealTimers();
   vi.clearAllMocks();
   fakeEditor = null;
+});
+
+describe("CodeViewer markdown session switching", () => {
+  it("flushes the old session and opens a clean editor for the same path", async () => {
+    const saveA = vi.fn().mockResolvedValue(undefined);
+    const saveB = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(writeHook.useWriteFileContent).mockImplementation(
+      (conversationId) =>
+        ({
+          isPending: false,
+          isError: false,
+          reset: vi.fn(),
+          mutateAsync: conversationId === "conv_a" ? saveA : saveB,
+        }) as unknown as ReturnType<typeof writeHook.useWriteFileContent>,
+    );
+    const viewer = (conversationId: string) => (
+      <CodeViewer
+        conversationId={conversationId}
+        path={PATH}
+        fileQuery={
+          { data: { content: INITIAL, encoding: "utf-8" } } as ReturnType<
+            typeof FileContentModule.useFileContent
+          >
+        }
+        comments={[]}
+        activeSelection={null}
+        onSetActiveSelection={() => {}}
+        panelOpen
+        searchOpen={false}
+        setSearchOpen={() => {}}
+        searchInputRef={{ current: null }}
+        viewMode="editor"
+        markdownSourceFallback={false}
+      />
+    );
+    const { rerender } = render(viewer("conv_a"));
+    await act(async () => {
+      fakeEditor!.setMarkdown(EDITED);
+      fakeEditor!.emit("update");
+    });
+    expect(screen.getByText(/Unsaved changes/)).toBeInTheDocument();
+    fakeEditor = makeFakeEditor(INITIAL);
+    await act(async () => rerender(viewer("conv_b")));
+
+    expect(saveA).toHaveBeenCalledWith({ path: PATH, content: EDITED });
+    expect(saveB).not.toHaveBeenCalled();
+    expect(screen.queryByText(/Unsaved changes/)).toBeNull();
+  });
 });
 
 describe("MarkdownRichTextViewer auto-save wiring (integration)", () => {

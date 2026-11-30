@@ -132,6 +132,15 @@ describe("showsInFileViewer", () => {
 });
 
 describe("FilesPageViewer", () => {
+  it("remounts the text editor when the same file opens in another session", () => {
+    const path = "src/a.ts";
+    const { rerender, onClose } = renderViewer(path, { data: file(path, "code") });
+    const firstEditor = screen.getByTestId("editor");
+    rerender(<FilesPageViewer conversationId="conv_2" path={path} active onClose={onClose} />);
+    expect(screen.getByTestId("editor")).not.toBe(firstEditor);
+    expect(captured.editor?.conversationId).toBe("conv_2");
+  });
+
   it("gives the app's viewer the diff under the session's comparison, and leaves the text editor out of it", () => {
     const diff = { base: "comparison", changed: true, deleted: false, query: {} } as ReturnType<
       typeof useComparisonFileDiff

@@ -648,13 +648,13 @@ function FileViewerBody({
   }, []);
   // TOC panel state (for markdown preview)
   const [tocOpen, setTocOpen] = useState(false);
-  // Reset selection state whenever the file changes.
+  // Reset selection state whenever the session or file changes.
   useEffect(() => {
     setActiveSelection(null);
     handleDirtyChange(false);
     setSaveStatus("idle");
     setTocOpen(false);
-  }, [path, handleDirtyChange]);
+  }, [conversationId, path, handleDirtyChange]);
   // Reset comments initialization when the viewer transitions from closed to open,
   // so the panel state is derived from the freshly-opened file's comments.
   // When navigating via < > arrows (path changes while already open), the

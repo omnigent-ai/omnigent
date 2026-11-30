@@ -132,6 +132,7 @@ vi.mock("@/hooks/RunnerHealthProvider", () => ({
   useSessionHostOnline: vi.fn(),
 }));
 
+import { CodeViewer } from "./CodeViewer";
 import { MonacoCodeEditor } from "./MonacoCodeEditor";
 import { CONFLICT_CHECK_TIMEOUT_MS } from "./useEditorAutoSave";
 import { getSavedScrollTop, saveScrollTop } from "./useScrollRestore";
@@ -218,6 +219,90 @@ afterEach(() => {
   fakeEditor = null;
 });
 
+describe("CodeViewer session switching", () => {
+  function viewer(conversationId: string) {
+    return (
+      <CodeViewer
+        conversationId={conversationId}
+        path={PATH}
+        fileQuery={
+          { data: serverFile(INITIAL) } as ReturnType<typeof FileContentModule.useFileContent>
+        }
+        comments={[]}
+        activeSelection={null}
+        onSetActiveSelection={() => {}}
+        panelOpen
+        searchOpen={false}
+        setSearchOpen={() => {}}
+        searchInputRef={{ current: null }}
+        viewMode="editor"
+        markdownSourceFallback={false}
+      />
+    );
+  }
+
+  function sessionWrites() {
+    const saveA = vi.fn().mockResolvedValue(undefined);
+    const saveB = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(writeHook.useWriteFileContent).mockImplementation(
+      (conversationId) =>
+        ({
+          isPending: false,
+          isError: false,
+          reset: vi.fn(),
+          mutateAsync: conversationId === "conv_a" ? saveA : saveB,
+        }) as unknown as ReturnType<typeof writeHook.useWriteFileContent>,
+    );
+    return { saveA, saveB };
+  }
+
+  it("saves pending edits to their original session when the same file is open", async () => {
+    const { saveA, saveB } = sessionWrites();
+    const { rerender } = await renderMounted(viewer("conv_a"));
+    await fireEdit(EDITED);
+    expect(saveA).not.toHaveBeenCalled();
+    fakeEditor = makeFakeEditor(INITIAL);
+    await act(async () => rerender(viewer("conv_b")));
+    await act(async () => vi.advanceTimersByTime(1000));
+
+    expect(fakeEditor.getValue()).toBe(INITIAL);
+    expect(saveB).not.toHaveBeenCalled();
+    expect(saveA).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: EDITED });
+  });
+
+  it("keeps an in-flight conflict check and write on the original session", async () => {
+    const { saveA, saveB } = sessionWrites();
+    let finishCheck!: (value: FileContentResponse) => void;
+    vi.mocked(fetchFileContent).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishCheck = resolve;
+        }),
+    );
+    const { rerender } = await renderMounted(viewer("conv_a"));
+    await fireEdit(EDITED);
+    await act(async () => vi.advanceTimersByTime(1000));
+    expect(fetchFileContent).toHaveBeenCalledWith("conv_a", PATH, expect.any(AbortSignal));
+    fakeEditor = makeFakeEditor(INITIAL);
+    await act(async () => rerender(viewer("conv_b")));
+    await act(async () => finishCheck(serverFile(INITIAL)));
+
+    expect(saveB).not.toHaveBeenCalled();
+    expect(saveA).toHaveBeenCalledWith({ path: PATH, content: EDITED });
+  });
+
+  it("edits the new session after switching a clean same-path file", async () => {
+    const { saveA, saveB } = sessionWrites();
+    const { rerender } = await renderMounted(viewer("conv_a"));
+    await act(async () => rerender(viewer("conv_b")));
+    await fireEdit(EDITED);
+    await act(async () => vi.advanceTimersByTime(1000));
+
+    expect(saveA).not.toHaveBeenCalled();
+    expect(saveB).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: EDITED });
+  });
+});
+
 describe("MonacoCodeEditor auto-save wiring (integration)", () => {
   it("debounced save fires after an edit (onChange → schedule → write)", async () => {
     await renderMounted(makeEditor());
@@ -269,6 +354,23 @@ describe("MonacoCodeEditor auto-save wiring (integration)", () => {
     // The unmount cleanup must flush so a file-switch mid-debounce isn't lost.
     // Reads latestContentRef (not the disposed editor), so it still has the text.
     expect(mutateAsync).toHaveBeenCalledWith({ path: PATH, content: EDITED });
+  });
+
+  it("cannot flush a pending edit on unmount while the workspace is unreachable", async () => {
+    vi.mocked(runnerHook.useSessionRunnerOnline).mockReturnValue(false);
+    vi.mocked(runnerHook.useSessionHostOnline).mockReturnValue(false);
+    const { unmount } = await renderMounted(makeEditor());
+    await fireEdit(EDITED);
+    await act(async () => unmount());
+    expect(mutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("writes on unmount even if the conflict check finds another writer's edit", async () => {
+    vi.mocked(fetchFileContent).mockResolvedValue(serverFile("external change"));
+    const { unmount } = await renderMounted(makeEditor());
+    await fireEdit(EDITED);
+    await act(async () => unmount());
+    expect(mutateAsync).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: EDITED });
   });
 
   it("manual ⌘S coalesces with an in-flight auto-save (single-flight, no overlapping PUT)", async () => {
