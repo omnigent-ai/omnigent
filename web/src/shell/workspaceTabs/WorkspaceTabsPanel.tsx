@@ -64,6 +64,7 @@ import { SideChatPane } from "@/components/chat/SideChatPane";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { useInertRef } from "@/hooks/useInertRef";
+import { WorkspaceMaskPlaceholder, useMaskFocusPark } from "../WorkspaceMaskPlaceholder";
 import { useSandboxResume } from "@/hooks/useSandboxResume";
 import { useNewBrowserHotkey } from "@/hooks/useNewBrowserHotkey";
 import type { SessionLiveness } from "@/hooks/useSessionLiveness";
@@ -179,6 +180,12 @@ export interface WorkspaceTabsPanelProps {
   inert?: boolean;
   /** The rail is about to go inert, which its host defers; focus is kept out until it does. */
   inertPending?: boolean;
+  /**
+   * Hide the sidebar's contents behind a placeholder while a warm session switch
+   * is pending, so the outgoing session's tabs never show under the incoming
+   * session's header. Purely visual: the tree stays mounted.
+   */
+  masked?: boolean;
   open?: boolean;
   animateVisibility?: boolean;
   resizing?: boolean;
@@ -301,6 +308,7 @@ function WorkspaceTabsPanelImpl({
   width,
   inert,
   inertPending,
+  masked = false,
   open = true,
   animateVisibility = false,
   resizing = false,
@@ -407,9 +415,11 @@ function WorkspaceTabsPanelImpl({
   );
   const stripValue = selectedGroup ? representativeOf(selectedGroup) : (selectedTabId ?? "");
   // The rail goes inert a frame late (WorkspaceTabsHost); focus stays out meanwhile.
-  const railInertRef = useInertRef<HTMLElement>(inert ?? false, undefined, {
+  const railRef = useRef<HTMLElement | null>(null);
+  const railInertRef = useInertRef<HTMLElement>(inert ?? false, railRef, {
     pending: inertPending ?? !open,
   });
+  const maskPlaceholderRef = useMaskFocusPark(masked, railRef);
 
   const terminalsKnown = terminalKeys !== null;
   const terminalSignature = terminalKeys?.join("\n") ?? "";
@@ -1325,6 +1335,7 @@ function WorkspaceTabsPanelImpl({
       aria-label="Workspace"
       {...commandRegionProps("workspace")}
       ref={railInertRef}
+      tabIndex={-1}
       aria-hidden={!open}
       data-workspace-design="tabs"
       data-collapsed={width === 0 || undefined}
@@ -1355,7 +1366,12 @@ function WorkspaceTabsPanelImpl({
     >
       <div
         data-workspace-panel-inner
-        className="relative flex h-full min-h-0 shrink-0 flex-col"
+        className={cn(
+          "relative flex h-full min-h-0 shrink-0 flex-col",
+          // Skips rendering the subtree without discarding it, so a warm switch
+          // never shows the outgoing session's contents but pays no full recalc.
+          masked && "[content-visibility:hidden]",
+        )}
         style={{ width: maximized || inDrawer ? "100%" : `calc(${width}px - 1px)` }}
       >
         {!maximized && !inDrawer && (
@@ -1608,6 +1624,7 @@ function WorkspaceTabsPanelImpl({
           )}
         </WorkspaceSidebarFrame>
       </div>
+      {masked && <WorkspaceMaskPlaceholder ref={maskPlaceholderRef} />}
     </aside>
   );
   return (
