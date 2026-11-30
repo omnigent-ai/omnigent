@@ -1893,6 +1893,23 @@ describe("Composer slash-command menu", () => {
     expect(textarea()).toHaveValue("/loop 5m check CI");
   });
 
+  it("/loop restores the draft and reports uncertainty without sending the first prompt", async () => {
+    const { setTimer, sendPrompt, cancelTimer, onSend } = renderLoopComposer(
+      "claude-sdk",
+      savesTimers,
+    );
+    setTimer.mockRejectedValueOnce(
+      new Error("The loop's status is unknown. It may be running. Use /loop stop, then re-arm it."),
+    );
+    submitLoop("/loop 5m check CI");
+    expect(await screen.findByText(/It may be running\. Use \/loop stop/)).toBeVisible();
+    expect(screen.queryByText(/^Loop armed:/)).toBeNull();
+    expect(sendPrompt).not.toHaveBeenCalled();
+    expect(cancelTimer).not.toHaveBeenCalled();
+    expect(onSend).not.toHaveBeenCalled();
+    expect(textarea()).toHaveValue("/loop 5m check CI");
+  });
+
   it("/loop cannot arm, but still stops, once the server has stopped saving timers", async () => {
     const { stopLoop, setTimer } = renderLoopComposer(
       "claude-sdk",

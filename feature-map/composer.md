@@ -261,10 +261,15 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   Codex native and codex sessions, top-level only (a sub-agent's or side chat's
   timers aren't saved), when `/v1/info` reports `session_loops`; arming also
   needs `session_timers` and `session_loop_creation`. With either disabled, the
-  hint refuses new loops while `/loop stop` still works. An uncertain save keeps
-  checking the same request before sending the first prompt; after 90 seconds it
-  reports that the loop may be running. Retrying the command in the current page
-  keeps its request ID. Without loop support, a typed `/loop` is sent as text, so Claude
+  hint refuses new loops while `/loop stop` still works. An uncertain save restores
+  the draft, sends no immediate prompt, and reports that the loop may be running;
+  use `/loop stop`, then re-arm it after the server recovers. `/loop` is a non-critical
+  convenience feature: automatic recovery for rare interruptions would add
+  disproportionate complexity and ongoing overhead. An interrupted setup can leave
+  a paused timer, and the previous loop is not automatically restored. Stop may
+  still allow a prompt already in flight. An interrupted clear/rewind may need a
+  retry; an exhausted native bridge notification can require stopping the old
+  loop from the old session. Without loop support, a typed `/loop` is sent as text, so Claude
   Code's own `/loop` runs in a native session. A prompt that a native harness
   records as a command (`/loop 5m /some-skill`) comes back as a command item,
   which carries no "Loop" label; it names the queued entry it settles, so it
