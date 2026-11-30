@@ -17,6 +17,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import unicodedata
@@ -11354,6 +11355,66 @@ def test_a_draft_scrolled_past_its_first_line_is_seen_by_its_end() -> None:
 
 
 @pytest.mark.parametrize(
+    ("content", "pane"),
+    [
+        (
+            "q3 [System: sub-agent example-3 finished (completed) — 1 result waiting in inbox. "
+            "Call sys_read_inbox to collect.] Then summarise the result for the user in two "
+            "short paragraphs and list any follow-up work it mentions.",
+            "\n".join(
+                [
+                    "❯ q2 queued",
+                    "  follow-up number 2.",
+                    "  ctrl+x ctrl+s to send now",
+                    "",
+                    "✻ Imagining… (40s)",
+                    "",
+                    "─── ↑ 6 more " + "─" * 14,
+                    "  collect.] Then",
+                    "  summarise the result",
+                    "  for the user in two",
+                    "  short paragraphs and",
+                    "  list any follow-up work",
+                    "  it mentions.",
+                    "─" * 27,
+                    "",
+                    "  ⏸ manual mode on",
+                ]
+            ),
+        ),
+        (
+            "[System: sub-agent example finished (completed) — 1 result waiting in inbox. "
+            "Call sys_read_inbox to collect.]",
+            "\n".join(
+                [
+                    "✻ Worked for 34s",
+                    "  9:48 PM",
+                    "─── ↑ 2 more " + "─" * 14,
+                    "  [System: sub-agent example",
+                    "  finished (completed) — 1",
+                    "  result waiting in inbox.",
+                    "  Call sys_read_inbox to",
+                    "  collect.]",
+                    "─" * 27,
+                    "  ⏵⏵ auto mode on",
+                ]
+            ),
+        ),
+    ],
+    ids=["below-queued-messages", "sub-agent-wake-notice"],
+)
+def test_a_draft_overflowing_a_narrow_input_box_is_seen_by_its_end(
+    content: str, pane: str
+) -> None:
+    """A draft wrapped past a narrow box shows only its end, under a "↑ N more" rule."""
+    needle = claude_native_bridge._submit_needle(content)
+    tail_needle = claude_native_bridge._submit_tail_needle(content)
+
+    assert claude_native_bridge._draft_in_input_box(pane, needle, tail_needle=tail_needle) is True
+    assert claude_native_bridge._occupying_surface(pane) != claude_native_bridge._OVERLAY_SURFACE
+
+
+@pytest.mark.parametrize(
     ("content", "expected"),
     [
         ("first line\nlast line of the draft", "last line of the draft"),
@@ -13175,6 +13236,7 @@ class _EditableComposer:
         cursor: int,
         visible_rows: int | None = None,
         pane_rows: int | None = None,
+        box_rows: int | None = None,
         unavailable_clear_captures: int = 0,
     ) -> None:
         """
@@ -13188,6 +13250,9 @@ class _EditableComposer:
         :param pane_rows: When set, the pane has this many lines and keeps the
             bottom of the screen in view, as Claude Code 2.1.309 does: a draft
             too tall for it scrolls the opening rule and glyph row off the top.
+        :param box_rows: When set, the box wraps the draft at 24 columns and
+            caps its height at this many rows, as Claude Code 2.1.332 does: a
+            taller draft keeps its end under a "↑ N more" opening rule.
         :param unavailable_clear_captures: Captures that fail after clearing
             starts; readiness captures remain readable.
         """
@@ -13195,6 +13260,7 @@ class _EditableComposer:
         self.cursor = cursor
         self._visible_rows = visible_rows
         self._pane_rows = pane_rows
+        self._box_rows = box_rows
         self._unavailable_clear_captures = unavailable_clear_captures
         self._clearing_started = False
         self.submitted: list[str] = []
@@ -13240,13 +13306,20 @@ class _EditableComposer:
         if self._clearing_started and self._unavailable_clear_captures:
             self._unavailable_clear_captures -= 1
             return ""
-        first, *rest = self.text.split("\n")
+        lines = self.text.split("\n")
+        if self._box_rows is not None:
+            lines = [row for line in lines for row in textwrap.wrap(line, 24) or [""]]
+        first, *rest = lines
         rows = [f"❯ {first}", *(f"  {row}" for row in rest)]
         if self._visible_rows is not None and len(rows) >= self._visible_rows:
             # The rows take every line the pane has: no closing rule.
             clipped = "\n".join(rows[: self._visible_rows])
             return f"⏺ done\n{self._RULE}\n{clipped}\n"
-        screen = ["⏺ done", self._RULE, *rows, self._RULE, "  ? for shortcuts"]
+        opening = self._RULE
+        if self._box_rows is not None and len(rows) > self._box_rows:
+            hidden = len(rows) - self._box_rows
+            opening, rows = f"─── ↑ {hidden} more {'─' * 16}", rows[hidden:]
+        screen = ["⏺ done", opening, *rows, self._RULE, "  ? for shortcuts"]
         if self._pane_rows is not None:
             screen = screen[-self._pane_rows :]
         return "\n".join(screen[1:] if self._pane_rows is None else screen) + "\n"
@@ -13481,6 +13554,43 @@ def test_a_draft_taller_than_the_pane_is_cleared_before_delivery(
     inject(bridge_dir)
 
     assert [text.strip() for text in composer.submitted] == [expected]
+
+
+@pytest.mark.parametrize("draft", ["", _TALL_DRAFT], ids=["empty-box", "leftover-draft"])
+@pytest.mark.parametrize(
+    "content",
+    [
+        "[System: sub-agent example finished (completed) — 1 result waiting in inbox. "
+        "Call sys_read_inbox to collect.]",
+        "Summarise the result for the user in two short paragraphs.\nDo you want to merge it?",
+    ],
+    ids=["sub-agent-wake-notice", "dialog-wording"],
+)
+def test_a_message_overflowing_a_capped_input_box_is_delivered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, draft: str, content: str
+) -> None:
+    """
+    A message taller than the capped input box is submitted once its end shows.
+
+    The box hides the ``❯`` row under a "↑ N more" rule, which read as an
+    overlay: the draft wait and the composer wait timed out undelivered.
+    """
+    bridge_dir = _picker_bridge_dir(tmp_path)
+    composer = _EditableComposer(draft, cursor=len(draft), box_rows=3)
+    composer.install(monkeypatch)
+    verified: list[bool] = []
+    verify = claude_native_bridge._verify_submit_accepted
+
+    def record_verification(*args: Any, **kwargs: Any) -> bool:
+        verified.append(verify(*args, **kwargs))
+        return verified[-1]
+
+    monkeypatch.setattr(claude_native_bridge, "_verify_submit_accepted", record_verification)
+
+    inject_user_message(bridge_dir, content=content)
+
+    assert [text.strip() for text in composer.submitted] == [content]
+    assert verified == [True]
 
 
 @pytest.mark.parametrize("slash", [False, True], ids=["web-message", "slash-command"])
