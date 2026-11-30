@@ -2276,19 +2276,26 @@ describe("SettingsPage", () => {
     expect(screen.getByTestId("location").textContent).toBe("/settings/archived");
   });
 
-  it("leaves the user where they went if they move on before unarchiving finishes", async () => {
-    let settle!: () => void;
-    mocks.archiveGate = new Promise<void>((resolve) => {
-      settle = resolve;
-    });
-    mocks.conversations = [conv("conv_archived", { archived: true, title: "Old chat" })];
-    renderPage("/settings/archived", <Link to="/settings/appearance">Leave</Link>);
+  it.each([
+    ["to another section", "/settings/appearance", "/settings/appearance"],
+    // The list stays mounted, so only the changed location tells the restore not to navigate.
+    ["within Archived", "/settings/archived#archived-sessions:search", "/settings/archived"],
+  ])(
+    "leaves the user where they went if they move on %s before unarchiving finishes",
+    async (_where, destination, expectedPath) => {
+      let settle!: () => void;
+      mocks.archiveGate = new Promise<void>((resolve) => {
+        settle = resolve;
+      });
+      mocks.conversations = [conv("conv_archived", { archived: true, title: "Old chat" })];
+      renderPage("/settings/archived", <Link to={destination}>Move on</Link>);
 
-    fireEvent.click(screen.getByTestId("unarchive-conversation"));
-    fireEvent.click(screen.getByRole("link", { name: "Leave" }));
-    await act(async () => settle());
-    expect(screen.getByTestId("location").textContent).toBe("/settings/appearance");
-  });
+      fireEvent.click(screen.getByTestId("unarchive-conversation"));
+      fireEvent.click(screen.getByRole("link", { name: "Move on" }));
+      await act(async () => settle());
+      expect(screen.getByTestId("location").textContent).toBe(expectedPath);
+    },
+  );
 
   it("deletes an archived session after confirming, with no row-click navigation", () => {
     mocks.conversations = [conv("conv_archived", { archived: true, title: "Old chat" })];
