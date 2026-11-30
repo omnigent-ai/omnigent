@@ -4679,11 +4679,15 @@ def _background_shell_snapshot(payload: _JsonObject) -> _JsonObject | None:
         offset = os.path.getsize(transcript_path)
     except OSError:
         offset = 0
+    # Every identified shell is kept, not just the displayed ones, so later
+    # notifications can remove any of them.
     return {
         "transcript_path": transcript_path,
         "transcript_offset": offset,
         "count": len(running),
-        "tasks": _background_task_details(running),
+        "tasks": [
+            detail for task in running if (detail := _normalize_background_task(task)) is not None
+        ],
     }
 
 

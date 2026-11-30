@@ -1751,9 +1751,14 @@ async def forward_claude_transcript_to_session(
                                 bridge_dir=bridge_dir,
                                 seq=dismiss_seq,
                             )
-                        # After the hook phase, so an earlier ``Stop`` forwarded in
-                        # this poll cannot overwrite the interrupted turn's tally.
-                        if dedupe.background_tally_pending:
+                        # Once every earlier hook is forwarded, so a ``Stop`` that is
+                        # still retrying cannot later overwrite the interrupted turn's tally.
+                        if dedupe.background_tally_pending and not await asyncio.to_thread(
+                            _hooks_awaiting_forward,
+                            bridge_dir,
+                            hook_state,
+                            hooks_cutoff_byte_offset,
+                        ):
                             await _post_background_shells_after_interrupt(
                                 client,
                                 session_id=current_session_id,
@@ -8393,6 +8398,17 @@ async def _discard_pending_compaction(bridge_dir: Path, seq: int) -> bool:
         return True
 
     return await asyncio.to_thread(_mutate)
+
+
+def _hooks_awaiting_forward(
+    bridge_dir: Path, state: HookForwardState, cutoff_byte_offset: int | None
+) -> bool:
+    """Whether hook records ending at or before ``cutoff_byte_offset`` remain past ``state``."""
+    records = _read_hook_events_for_state(bridge_dir, state).records
+    return any(
+        cutoff_byte_offset is None or (record.byte_offset or 0) <= cutoff_byte_offset
+        for record in records
+    )
 
 
 async def _post_background_shells_after_interrupt(

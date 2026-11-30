@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
+import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -16,6 +19,7 @@ from omnigent.harnesses.claude_native.bridge import (
     ClaudeHookRecord,
     record_hook_event,
 )
+from tests._helpers.polling import poll_until_async
 from tests.harnesses.claude_native.forwarder._support import (
     _get_recorded_request,
     _start_recording_server,
@@ -620,6 +624,79 @@ async def test_forwarder_posts_background_shells_after_an_interrupted_turn(
 
 
 @pytest.mark.asyncio
+async def test_interrupt_tally_follows_an_earlier_stop_that_is_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Stop still in retry backoff is delivered first, so its older count cannot win."""
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "session.jsonl"
+    _write_interrupted_turn_after_stop(bridge_dir, transcript_path)
+    clock = [1000.0]
+    monkeypatch.setattr(
+        forwarder, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock[0])
+    )
+    failed_stops: list[dict[str, Any]] = []
+    reported_counts: list[tuple[str, int]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        data = body.get("data", {}) if isinstance(body, dict) else {}
+        if "background_task_count" in data:
+            if body["type"] == "external_session_status" and not failed_stops:
+                failed_stops.append(body)
+                return httpx.Response(503, text="unavailable")
+            reported_counts.append((body["type"], data["background_task_count"]))
+        return httpx.Response(202, json={})
+
+    hook_phases = 0
+    original_hook_phase = forwarder._forward_available_status_events
+
+    async def count_hook_phase(**kwargs: Any) -> forwarder.HookForwardState:
+        nonlocal hook_phases
+        hook_phases += 1
+        return await original_hook_phase(**kwargs)
+
+    async def wait_for_hook_phases(count: int) -> None:
+        target = hook_phases + count
+        await poll_until_async(lambda: hook_phases >= target, timeout_s=10.0, interval_s=0.01)
+
+    @contextlib.asynccontextmanager
+    async def open_mock_client(*_args: Any, **_kwargs: Any) -> Any:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="http://ap"
+        ) as client:
+            yield client
+
+    monkeypatch.setattr(forwarder, "_forward_available_status_events", count_hook_phase)
+    monkeypatch.setattr("omnigent.cli_auth.open_server_client", open_mock_client)
+    task = asyncio.create_task(
+        forwarder.forward_claude_transcript_to_session(
+            base_url="http://ap",
+            headers={},
+            session_id="conv_abc",
+            bridge_dir=bridge_dir,
+            agent_name="claude-native-ui",
+            start_at_end=False,
+            poll_interval_s=0.01,
+        )
+    )
+    try:
+        await poll_until_async(lambda: failed_stops, timeout_s=10.0, interval_s=0.01)
+        await wait_for_hook_phases(3)
+        assert reported_counts == []
+
+        clock[0] += 60.0
+        await poll_until_async(lambda: len(reported_counts) >= 2, timeout_s=10.0, interval_s=0.01)
+        await wait_for_hook_phases(3)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert reported_counts == [("external_session_status", 0), ("external_background_work", 1)]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("status_code", "body", "unsupported", "still_pending"),
     [
@@ -630,16 +707,28 @@ async def test_forwarder_posts_background_shells_after_an_interrupted_turn(
     ],
 )
 async def test_background_shells_after_interrupt_post_outcomes(
-    tmp_path: Path, status_code: int, body: str, unsupported: bool, still_pending: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+    body: str,
+    unsupported: bool,
+    still_pending: bool,
 ) -> None:
-    """An old server is not asked again; a transient failure waits for a later poll."""
+    """An old server is not asked again; a transient failure is delivered after its backoff."""
     bridge_dir = tmp_path / "bridge"
     transcript_path = tmp_path / "session.jsonl"
     _write_interrupted_turn_after_stop(bridge_dir, transcript_path)
+    clock = [1000.0]
+    monkeypatch.setattr(
+        forwarder, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock[0])
+    )
     posted: list[dict[str, Any]] = []
+    server_recovered = False
 
     def handler(request: httpx.Request) -> httpx.Response:
         posted.append(json.loads(request.content.decode("utf-8")))
+        if server_recovered:
+            return httpx.Response(200, json={})
         return httpx.Response(status_code, text=body)
 
     dedupe = forwarder._ForwardDedupeState(background_tally_pending=True)
@@ -647,8 +736,8 @@ async def test_background_shells_after_interrupt_post_outcomes(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handler), base_url="http://ap"
     ) as client:
-        for _attempt in range(2):
-            dedupe.background_tally_pending = True
+
+        async def post_tally() -> None:
             await forwarder._post_background_shells_after_interrupt(
                 client,
                 session_id="conv_abc",
@@ -658,10 +747,22 @@ async def test_background_shells_after_interrupt_post_outcomes(
                 retry_tracker=retry_tracker,
             )
 
-    assert len(posted) == (2 if status_code == 200 else 1)
-    assert posted[0]["data"]["background_task_count"] == 1
-    assert dedupe.background_tally_unsupported is unsupported
-    assert dedupe.background_tally_pending is still_pending
+        for _attempt in range(2):
+            dedupe.background_tally_pending = True
+            await post_tally()
+
+        assert len(posted) == (2 if status_code == 200 else 1)
+        assert posted[0]["data"]["background_task_count"] == 1
+        assert dedupe.background_tally_unsupported is unsupported
+        assert dedupe.background_tally_pending is still_pending
+
+        if still_pending:
+            clock[0] += 61.0
+            server_recovered = True
+            await post_tally()
+            assert len(posted) == 2
+            assert dedupe.background_tally_pending is False
+            assert not retry_tracker.has_retry_state("background_shells_after_interrupt")
 
 
 @pytest.mark.asyncio

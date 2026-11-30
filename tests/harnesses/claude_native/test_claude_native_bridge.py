@@ -38,6 +38,7 @@ from omnigent.harnesses.claude_native import bridge as claude_native_bridge
 from omnigent.harnesses.claude_native import hook as claude_native_hook
 from omnigent.harnesses.claude_native.bridge import (
     _BACKGROUND_TASK_FIELD_MAX_CHARS,
+    _BACKGROUND_TASK_FORWARD_LIMIT,
     _LOGIN_GUIDANCE,
     _TURN_END_SCAN_BYTES,
     BackgroundAgentsAfterTurnReader,
@@ -1124,6 +1125,40 @@ def test_background_shells_since_stop_drop_shells_a_notification_finishes(
     count, _tasks = read_background_shells_since_stop(bridge_dir, transcript_path) or (None, None)
 
     assert count == (1 if still_running else 0)
+
+
+def test_background_shells_since_stop_reconcile_shells_beyond_the_display_limit(
+    tmp_path: Path,
+) -> None:
+    """Shells past the display limit stay identifiable, so finishing every one clears the tally."""
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "transcript.jsonl"
+    _write_turn(transcript_path)
+    shell_ids = [f"b{index}" for index in range(_BACKGROUND_TASK_FORWARD_LIMIT + 1)]
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "Stop",
+            "session_id": "claude-session",
+            "transcript_path": str(transcript_path),
+            "background_tasks": [
+                {"id": shell_id, "type": "local_bash", "status": "running"}
+                for shell_id in shell_ids
+            ],
+        },
+    )
+    count, tasks = read_background_shells_since_stop(bridge_dir, transcript_path) or (0, [])
+    assert (count, len(tasks)) == (len(shell_ids), _BACKGROUND_TASK_FORWARD_LIMIT)
+
+    _append_entries(
+        transcript_path,
+        *(
+            {"type": "queue-operation", "content": _task_notification(shell_id, "completed")}
+            for shell_id in shell_ids
+        ),
+    )
+
+    assert read_background_shells_since_stop(bridge_dir, transcript_path) == (0, [])
 
 
 @pytest.mark.parametrize(

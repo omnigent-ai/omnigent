@@ -9,7 +9,6 @@ import itertools
 import json
 import threading
 import time
-from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -25,6 +24,7 @@ from omnigent.harnesses.claude_native.bridge import (
     record_hook_event,
     write_active_session_id,
 )
+from tests._helpers.polling import poll_until_async
 from tests.harnesses.claude_native.forwarder._support import (
     _get_recorded_request,
     _start_recording_server,
@@ -1000,27 +1000,22 @@ async def test_forward_loop_carries_running_subagent_across_rotation(
     )
     try:
         await asyncio.wait_for(rotated.wait(), timeout=10.0)
-        carried = await _wait_for_subagent_state(
-            bridge_dir, lambda state: state.subagents != {"worker": running_child}
+        await poll_until_async(
+            lambda: (
+                forwarder._read_subagent_forward_state(bridge_dir).subagents
+                != {"worker": running_child}
+            ),
+            timeout_s=10.0,
+            interval_s=0.01,
         )
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
 
-    assert carried.subagents == {"worker": dataclasses.replace(running_child, byte_offset=0)}
-
-
-async def _wait_for_subagent_state(
-    bridge_dir: Path, predicate: Callable[[forwarder.SubagentForwardState], bool]
-) -> forwarder.SubagentForwardState:
-    """Poll the persisted sub-agent cursor map until *predicate* holds."""
-    deadline = time.monotonic() + 10.0
-    while True:
-        state = forwarder._read_subagent_forward_state(bridge_dir)
-        if predicate(state) or time.monotonic() >= deadline:
-            return state
-        await asyncio.sleep(0.01)
+    assert forwarder._read_subagent_forward_state(bridge_dir).subagents == {
+        "worker": dataclasses.replace(running_child, byte_offset=0)
+    }
 
 
 @pytest.mark.asyncio
