@@ -152,6 +152,9 @@ vi.mock("@/hooks/RunnerHealthProvider", () => ({
 }));
 
 import { MarkdownRichTextViewer } from "./MarkdownRichTextViewer";
+import { CodeViewer } from "./CodeViewer";
+import { useWarmSwitchConversationId } from "@/lib/warmSessionSwitch";
+import { useChatStore } from "@/store/chatStore";
 import { CODE_BLOCK_LANGUAGE_EDIT_META } from "./codeBlockLanguageEdit";
 import * as writeHook from "@/hooks/useWriteFileContent";
 import * as runnerHook from "@/hooks/RunnerHealthProvider";
@@ -217,6 +220,65 @@ afterEach(() => {
   vi.useRealTimers();
   vi.clearAllMocks();
   fakeEditor = null;
+});
+
+describe("session-scoped editor ownership", () => {
+  it("flushes a dirty same-path warm switch only to its original session", async () => {
+    const writes = {
+      conv_a: vi.fn().mockResolvedValue(undefined),
+      conv_b: vi.fn().mockResolvedValue(undefined),
+    };
+    vi.mocked(writeHook.useWriteFileContent).mockImplementation(
+      (id) =>
+        ({
+          isPending: false,
+          isError: false,
+          reset: vi.fn(),
+          mutateAsync: writes[id as keyof typeof writes],
+        }) as unknown as ReturnType<typeof writeHook.useWriteFileContent>,
+    );
+    const fileQuery = {
+      data: { content: INITIAL, encoding: "utf-8" },
+      isLoading: false,
+    } as unknown as ReturnType<typeof FileContentModule.useFileContent>;
+    const viewer = (conversationId: string) => (
+      <CodeViewer
+        conversationId={conversationId}
+        path={PATH}
+        fileQuery={fileQuery}
+        comments={[]}
+        activeSelection={null}
+        onSetActiveSelection={() => {}}
+        panelOpen
+        searchOpen={false}
+        setSearchOpen={() => {}}
+        searchInputRef={{ current: null }}
+        viewMode="editor"
+        markdownSourceFallback={false}
+      />
+    );
+    const previousId = useChatStore.getState().conversationId;
+    window.history.replaceState({}, "", "/c/conv_a");
+    useChatStore.setState({ conversationId: "conv_a" });
+    function WarmViewer() {
+      return viewer(useWarmSwitchConversationId("conv_a") ?? "conv_a");
+    }
+    const view = render(<WarmViewer />);
+    try {
+      fakeEditor!.setMarkdown(EDITED);
+      await act(async () => fakeEditor!.emit("update"));
+      fakeEditor = makeFakeEditor(INITIAL);
+      window.history.pushState({}, "", "/c/conv_b");
+      await act(async () => useChatStore.setState({ conversationId: "conv_b" }));
+      await act(async () => vi.advanceTimersByTime(1000));
+      expect(writes.conv_a).toHaveBeenCalledWith({ path: PATH, content: EDITED });
+      expect(writes.conv_b).not.toHaveBeenCalled();
+    } finally {
+      view.unmount();
+      useChatStore.setState({ conversationId: previousId });
+      window.history.replaceState({}, "", "/");
+    }
+  });
 });
 
 describe("MarkdownRichTextViewer auto-save wiring (integration)", () => {

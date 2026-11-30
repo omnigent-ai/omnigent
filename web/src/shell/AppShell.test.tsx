@@ -4499,7 +4499,7 @@ describe("Right workspace card visibility", () => {
 
     const panel = screen.getByRole("complementary", { name: "Workspace" });
     const panelWidth = Number.parseFloat(panel.style.width);
-    const headerGroup = panel.parentElement;
+    const headerGroup = panel.closest<HTMLElement>("[data-main-view]");
     expect(headerGroup?.querySelector("header")).not.toBeNull();
     expect(headerGroup?.style.getPropertyValue("--workspace-panel-offset")).toBe(`${panelWidth}px`);
 

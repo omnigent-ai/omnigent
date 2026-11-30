@@ -1332,6 +1332,39 @@ describe("FileViewer URL sync — comment param", () => {
     expect(screen.queryByRole("button", { name: "comment c1" })).not.toBeInTheDocument();
   });
 
+  it("does not carry an outgoing linked diff into the next session", async () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = renderViewer({
+      open: true,
+      queryClient: qc,
+      urlSearchParams: new URLSearchParams("diff=1"),
+    });
+    await screen.findByTestId("diff-viewer");
+    view.rerender(
+      viewerTree({
+        open: true,
+        conversationId: "conv_2",
+        queryClient: qc,
+        urlSearchParams: new URLSearchParams(),
+      }),
+    );
+    await waitFor(() => expect(screen.queryByTestId("diff-viewer")).not.toBeInTheDocument());
+  });
+
+  it("keeps the dirty warning after the session changes on the same path", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = renderViewer({ open: true, path: "notes.md", queryClient: qc });
+    fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+    view.rerender(
+      viewerTree({ open: true, conversationId: "conv_2", path: "notes.md", queryClient: qc }),
+    );
+    const event = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+  });
+
   it("applies the incoming session's diff link in a retained viewer", async () => {
     useCommentsMock.mockReturnValue(makeCommentsQuery([]));
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });

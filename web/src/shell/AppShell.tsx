@@ -1,4 +1,4 @@
-import { useWarmSwitchConversationId } from "@/lib/warmSessionSwitch";
+import { isWarmSwitchPending, useWarmSwitchConversationId } from "@/lib/warmSessionSwitch";
 import { useLoadedConversations } from "@/hooks/useSidebarData";
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import { PaneLoading } from "@/components/PageLoading";
@@ -18,7 +18,9 @@ import {
 import {
   type ComponentProps,
   type CSSProperties,
+  type ReactElement,
   Suspense,
+  startTransition,
   useCallback,
   useContext,
   useEffect,
@@ -161,7 +163,13 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled, isSingleUserMode, SHARING_OFF_REASON } from "@/lib/capabilities";
 import { useProjectKanbanEnabled } from "@/lib/projectKanbanPreferences";
 import { isCurrentServerLocal } from "@/lib/serverOrigin";
-import { holdsInitialDraft, isTempConvId, useChatStore } from "@/store/chatStore";
+import {
+  holdsInitialDraft,
+  isConversationStreamCurrent,
+  isTempConvId,
+  useChatStore,
+} from "@/store/chatStore";
+import { useStableCallback } from "@/hooks/useStableCallback";
 import { useSessionTasksActions } from "@/store/sessionTasksActions";
 import { useCanStartSideChat } from "@/hooks/usePermissions";
 import { supportsSideChat } from "@/lib/sideChat";
@@ -539,6 +547,83 @@ function useHeaderConversation(
   };
 }
 
+function WarmWorkspacePanel({
+  waiting,
+  open,
+  width,
+  handleProps,
+  files,
+  selected,
+  onOpenFile,
+  children,
+}: {
+  waiting: boolean;
+  open: boolean;
+  width: number;
+  handleProps: ComponentProps<typeof WorkspacePanel>["handleProps"];
+  files: string[];
+  selected: string | null;
+  onOpenFile: (path: string) => void;
+  children: ReactElement;
+}) {
+  const previous = useRef(children);
+  useLayoutEffect(() => {
+    if (!waiting) previous.current = children;
+  }, [waiting, children]);
+  return (
+    <>
+      {waiting && (
+        <aside
+          aria-label="Workspace"
+          aria-hidden={!open}
+          data-state={open ? "open" : "closed"}
+          className="workspace-panel-motion @container/rail relative z-40 hidden md:flex md:min-h-0 md:shrink-0 md:flex-col md:overflow-hidden md:border-l md:border-border md:bg-card"
+          style={
+            { width: open ? width : 0, "--omnigent-reserved-width": `${width}px` } as CSSProperties
+          }
+        >
+          <div {...handleProps} className="absolute inset-y-0 left-0 z-10 w-1" />
+          {open && (
+            <>
+              <div
+                role="toolbar"
+                aria-label="Workspace tabs"
+                className="workspace-tab-strip flex shrink-0 items-center gap-2 border-b border-border px-2 py-3"
+              >
+                {files.map((path) => (
+                  <button
+                    key={path}
+                    type="button"
+                    title={path}
+                    aria-current={selected === path ? "true" : undefined}
+                    onClick={() => onOpenFile(path)}
+                  >
+                    {path.split("/").at(-1)}
+                  </button>
+                ))}
+              </div>
+              <div
+                data-workspace-panel-content
+                role="status"
+                className="flex min-h-0 flex-1 items-center justify-center text-muted-foreground"
+              >
+                Loading workspace…
+              </div>
+            </>
+          )}
+        </aside>
+      )}
+      <div
+        hidden={waiting}
+        data-workspace-switch-hidden={waiting || undefined}
+        className={waiting ? "hidden" : "contents"}
+      >
+        {waiting ? previous.current : children}
+      </div>
+    </>
+  );
+}
+
 export function AppShell() {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const setDraft = useCallback((key: string, command: string | null) => {
@@ -634,8 +719,26 @@ function AppShellImpl() {
         (canvasMode ? false : readDefaultWorkspacePanelOpen()))
       : false,
   );
-  // A collapsed rail can keep its mounted contents until the route catches up.
-  const conversationId = rightPanelOpen ? headerConversationId : routeConversationId;
+  const [restoredRail, setRestoredRail] = useState<{
+    conversationId: string | undefined;
+    canvasMode: boolean;
+  } | null>(null);
+  const needsRailRestore =
+    restoredRail === null ||
+    restoredRail.conversationId !== headerConversationId ||
+    restoredRail.canvasMode !== canvasMode;
+  const incomingRailOpen = needsRailRestore
+    ? headerConversationId
+      ? restoredRailOpen(
+          headerConversationId,
+          canvasMode,
+          new URLSearchParams(
+            headerConversationId === routeConversationId ? location.search : window.location.search,
+          ),
+        )
+      : false
+    : rightPanelOpen;
+  const conversationId = routeConversationId;
   const [canvasReservedWidth, setCanvasReservedWidth] = useState(0);
   // A client-only temp id (`temp:*`, shown while `createSession` is in flight)
   // has no server session behind it. Feed every server-scoped hook this instead
@@ -726,37 +829,34 @@ function AppShellImpl() {
     (pendingWorkspace && conversationId === headerConversationId
       ? incomingSearch
       : routeSearchParams);
-  const setSearchParams: typeof setRouteSearchParams = useCallback(
-    (next, options) => {
-      const queued = pendingSearchRef.current;
-      const browser = new URLSearchParams(window.location.search);
-      const sourceSearch = browser.toString();
-      const current =
-        queued &&
-        queued.conversationId === headerConversationId &&
-        (headerConversationId !== routeConversationId
-          ? queued.sourceSearch === sourceSearch
-          : queued.sourceSearch === routeSearch ||
-            (queued.submitted && queued.params.toString() === routeSearch))
-          ? queued
-          : null;
-      if (headerConversationId && (headerConversationId !== routeConversationId || current)) {
-        const previous = current?.params ?? browser;
-        pendingSearchRef.current = {
-          conversationId: headerConversationId,
-          sourceSearch: current?.sourceSearch ?? sourceSearch,
-          params: createSearchParams(typeof next === "function" ? next(previous) : next),
-          submitted: false,
-        };
-        if (headerConversationId !== routeConversationId) return;
-        pendingSearchRef.current.submitted = true;
-        setRouteSearchParams(pendingSearchRef.current.params, options);
-        return;
-      }
-      setRouteSearchParams(next, options);
-    },
-    [headerConversationId, routeConversationId, routeSearch, setRouteSearchParams],
-  );
+  const setSearchParams: typeof setRouteSearchParams = useStableCallback((next, options) => {
+    const queued = pendingSearchRef.current;
+    const browser = new URLSearchParams(window.location.search);
+    const sourceSearch = browser.toString();
+    const current =
+      queued &&
+      queued.conversationId === headerConversationId &&
+      (headerConversationId !== routeConversationId
+        ? queued.sourceSearch === sourceSearch
+        : queued.sourceSearch === routeSearch ||
+          (queued.submitted && queued.params.toString() === routeSearch))
+        ? queued
+        : null;
+    if (headerConversationId && (headerConversationId !== routeConversationId || current)) {
+      const previous = current?.params ?? browser;
+      pendingSearchRef.current = {
+        conversationId: headerConversationId,
+        sourceSearch: current?.sourceSearch ?? sourceSearch,
+        params: createSearchParams(typeof next === "function" ? next(previous) : next),
+        submitted: false,
+      };
+      if (headerConversationId !== routeConversationId) return;
+      pendingSearchRef.current.submitted = true;
+      setRouteSearchParams(pendingSearchRef.current.params, options);
+      return;
+    }
+    setRouteSearchParams(next, options);
+  });
   useEffect(() => {
     const pending = pendingSearchRef.current;
     if (!pending) return;
@@ -831,6 +931,21 @@ function AppShellImpl() {
   // Below md an open sidebar is a full-window drawer, so narrowing closes it
   // (except the settings menu) and remembers the desktop state for widening.
   const mobileViewport = useIsMobileViewport();
+  const [paintedPanelConversationId, setPaintedPanelConversationId] =
+    useState(headerConversationId);
+  useEffect(() => {
+    if (paintedPanelConversationId === headerConversationId) return;
+    let secondFrame: number | undefined;
+    const frame = requestAnimationFrame(() => {
+      secondFrame = requestAnimationFrame(() => {
+        startTransition(() => setPaintedPanelConversationId(headerConversationId));
+      });
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      if (secondFrame !== undefined) cancelAnimationFrame(secondFrame);
+    };
+  }, [headerConversationId, paintedPanelConversationId]);
   // The tabs host sits in the Workspace drawer once a narrow window has mounted it.
   const tabsInDrawer = mobileViewport && tabsDrawerTarget !== null;
   const railControlsWidth = useRailControlsWidth(conversationId);
@@ -1008,25 +1123,9 @@ function AppShellImpl() {
   rightPanelOpenRef.current = rightPanelOpen;
   const [rightPanelVisibilityAnimating, setRightPanelVisibilityAnimating] = useState(false);
   // The rail frame follows the transcript while the router is still catching up.
-  const [restoredRail, setRestoredRail] = useState<{
-    conversationId: string | undefined;
-    canvasMode: boolean;
-  } | null>(null);
-  if (
-    restoredRail === null ||
-    restoredRail.conversationId !== headerConversationId ||
-    restoredRail.canvasMode !== canvasMode
-  ) {
-    const params =
-      headerConversationId === routeConversationId
-        ? searchParams
-        : new URLSearchParams(window.location.search);
+  if (needsRailRestore) {
     setRestoredRail({ conversationId: headerConversationId, canvasMode });
-    // ?file= / ?comment= deep links reveal the rail even if the session left it closed.
-    // No session → no rail (false, so rail-gated effects stay quiet off session routes).
-    setRightPanelOpen(
-      headerConversationId ? restoredRailOpen(headerConversationId, canvasMode, params) : false,
-    );
+    setRightPanelOpen(incomingRailOpen);
     setRightPanelVisibilityAnimating(false);
   }
   const rightPanelMotionTimerRef = useRef<number | null>(null);
@@ -2025,94 +2124,109 @@ function AppShellImpl() {
     writeFilesPanelPreferences({ ...readFilesPanelPreferences(), sort: s });
   }, []);
 
-  const commitFileNavigation = useCallback(
-    (path: string, options?: OpenFileOptions) => {
-      if (tabsModeRef.current) {
-        const tabsSession = tabsSessionRef.current;
-        if (tabsSession === null) return;
-        // The file shows in its tab, or in the Changes review on screen when that shows it;
-        // the URL and the classic selection stay untouched.
-        void routeToWorkspaceTabs((tabs) =>
-          tabs.openWorkspaceFileLink(tabsSession, path, options, "user"),
-        );
-        setExecutionLogsKey(null);
-        revealTabsSidebar();
-        writeSessionWorkspaceState(tabsSession, { open: true });
+  const [, refreshPendingPanel] = useState(0);
+  const commitFileNavigation = useStableCallback((path: string, options?: OpenFileOptions) => {
+    const position = citedFilePosition(options);
+    const updateFileUrl = (prev: URLSearchParams) => {
+      const next = new URLSearchParams(prev);
+      next.set("file", path);
+      if (rightPanelMaximized && headerConversationId === conversationId)
+        next.set("fullscreen", "1");
+      else next.delete("fullscreen");
+      next.delete("comment");
+      if (position?.line != null) next.set("line", String(position.line));
+      else next.delete("line");
+      if (position?.column != null) next.set("column", String(position.column));
+      else next.delete("column");
+      if (position?.endLine != null) next.set("endLine", String(position.endLine));
+      else next.delete("endLine");
+      localFileUrlRef.current = next;
+      return next;
+    };
+    if (headerConversationId && headerConversationId !== conversationId) {
+      if (
+        useChatStore.getState().conversationId !== headerConversationId ||
+        !isWarmSwitchPending(headerConversationId, conversationId, rebasePath)
+      )
         return;
+      if (tabsModeRef.current) {
+        void routeToWorkspaceTabs((tabs) =>
+          tabs.openWorkspaceFileLink(headerConversationId, path, options, "user"),
+        );
+        revealTabsSidebar();
+        writeSessionWorkspaceState(headerConversationId, { open: true });
+      } else {
+        const saved = readSessionWorkspaceState(headerConversationId);
+        const files = saved.openFiles ?? [];
+        writeSessionWorkspaceState(headerConversationId, {
+          open: true,
+          openFiles: files.includes(path) ? files : [...files, path],
+          selectedFilePath: path,
+          selectedTerminalKey: null,
+          rightRailTab: saved.rightRailTab === "changes" ? "changes" : "files",
+        });
+        setRightPanelOpenAnimated(true);
+        setSearchParams(updateFileUrl, { replace: true });
+        refreshPendingPanel((version) => version + 1);
       }
-      const position = citedFilePosition(options);
-      setSelectedFilePath(path);
-      setFileNavigation({ conversationId, path, position });
-      // A file and a shell tab can't both own the rail's content slot —
-      // opening a file deselects any active shell tab (its tab stays in the
-      // strip).
-      setSelectedTerminalKey(null);
-      // Add the path to the open tabs if it isn't already open; activating an
-      // already-open tab just re-selects it (no duplicate).
-      setOpenFiles((prev) => (prev.includes(path) ? prev : [...prev, path]));
-      // Close the terminal drawer so the file viewer is unobscured —
-      // but only in non-terminal-first sessions, where opening a file
-      // and viewing the terminal compete for the same rail slot. In
-      // terminal-first sessions the terminal renders inline in main
-      // (no drawer) and the rail stays visible alongside it, so we
-      // must NOT reset `panelInitialKey` here — that would silently
-      // flip the connection-pill view back to Chat (#bug from PR
-      // review: clicking a file collapsed Terminal view).
-      if (!terminalFirst) {
-        setPanelInitialKey(null);
-      }
-      setExecutionLogsKey(null); // close execution-logs panel
-      setFilesPanelOpen(false); // close files drawer so the viewer is unobscured
-      setSubagentsPanelOpen(false); // close mobile agents drawer
-      // A side chat's reply can link into the workspace: close its full-screen
-      // drawer so the file viewer the tap just opened is what the user sees.
-      setSideChatsPanelOpen(false); // close mobile side-chats drawer
-      setContentSearchPanelOpen(false); // close mobile content-search drawer
-      setTasksPanelOpen(false); // close mobile tasks drawer
-      // Pull the rail to the Files tab when parked on a tab where the viewer
-      // won't render (Subagents). The Files tab surfaces the
-      // FileViewer inline, so leave it undisturbed.
-      setRightRailTab((prev) => (prev === "subagents" ? "files" : prev));
-      // Reveal the rail so the viewer is actually visible — a session the user
-      // collapsed (or one that started collapsed via the Appearance default)
-      // would otherwise route the file into an invisible panel. Persist
-      // open=true so the rail stays in sync with the open file on the next
-      // visit (mirroring the header toggle's persistence).
-      setRightPanelOpenAnimated(true);
-      if (conversationId) writeSessionWorkspaceState(conversationId, { open: true });
-      // Set URL in the callback (not a useEffect) to avoid racing with
-      // FileViewer's diff-sync effect which can clobber it on mount.
-      setSearchParams(
-        (prev) => {
-          const next = new URLSearchParams(prev);
-          next.set("file", path);
-          if (rightPanelMaximized) next.set("fullscreen", "1");
-          else next.delete("fullscreen");
-          next.delete("comment"); // stale comment belongs to the previous file
-          // A citation's cited line rides along so the viewer can land on it;
-          // a plain open clears any previous citation's line.
-          if (position?.line != null) next.set("line", String(position.line));
-          else next.delete("line");
-          if (position?.column != null) next.set("column", String(position.column));
-          else next.delete("column");
-          if (position?.endLine != null) next.set("endLine", String(position.endLine));
-          else next.delete("endLine");
-          localFileUrlRef.current = next;
-          return next;
-        },
-        { replace: true },
+      return;
+    }
+    if (tabsModeRef.current) {
+      const tabsSession = tabsSessionRef.current;
+      if (tabsSession === null) return;
+      // The file shows in its tab, or in the Changes review on screen when that shows it;
+      // the URL and the classic selection stay untouched.
+      void routeToWorkspaceTabs((tabs) =>
+        tabs.openWorkspaceFileLink(tabsSession, path, options, "user"),
       );
-    },
-    [
-      revealTabsSidebar,
-      setPanelInitialKey,
-      terminalFirst,
-      setSearchParams,
-      conversationId,
-      setRightPanelOpenAnimated,
-      rightPanelMaximized,
-    ],
-  );
+      setExecutionLogsKey(null);
+      revealTabsSidebar();
+      writeSessionWorkspaceState(tabsSession, { open: true });
+      return;
+    }
+    setSelectedFilePath(path);
+    setFileNavigation({ conversationId, path, position });
+    // A file and a shell tab can't both own the rail's content slot —
+    // opening a file deselects any active shell tab (its tab stays in the
+    // strip).
+    setSelectedTerminalKey(null);
+    // Add the path to the open tabs if it isn't already open; activating an
+    // already-open tab just re-selects it (no duplicate).
+    setOpenFiles((prev) => (prev.includes(path) ? prev : [...prev, path]));
+    // Close the terminal drawer so the file viewer is unobscured —
+    // but only in non-terminal-first sessions, where opening a file
+    // and viewing the terminal compete for the same rail slot. In
+    // terminal-first sessions the terminal renders inline in main
+    // (no drawer) and the rail stays visible alongside it, so we
+    // must NOT reset `panelInitialKey` here — that would silently
+    // flip the connection-pill view back to Chat (#bug from PR
+    // review: clicking a file collapsed Terminal view).
+    if (!terminalFirst) {
+      setPanelInitialKey(null);
+    }
+    setExecutionLogsKey(null); // close execution-logs panel
+    setFilesPanelOpen(false); // close files drawer so the viewer is unobscured
+    setSubagentsPanelOpen(false); // close mobile agents drawer
+    // A side chat's reply can link into the workspace: close its full-screen
+    // drawer so the file viewer the tap just opened is what the user sees.
+    setSideChatsPanelOpen(false); // close mobile side-chats drawer
+    setContentSearchPanelOpen(false); // close mobile content-search drawer
+    setTasksPanelOpen(false); // close mobile tasks drawer
+    // Pull the rail to the Files tab when parked on a tab where the viewer
+    // won't render (Subagents). The Files tab surfaces the
+    // FileViewer inline, so leave it undisturbed.
+    setRightRailTab((prev) => (prev === "subagents" ? "files" : prev));
+    // Reveal the rail so the viewer is actually visible — a session the user
+    // collapsed (or one that started collapsed via the Appearance default)
+    // would otherwise route the file into an invisible panel. Persist
+    // open=true so the rail stays in sync with the open file on the next
+    // visit (mirroring the header toggle's persistence).
+    setRightPanelOpenAnimated(true);
+    if (conversationId) writeSessionWorkspaceState(conversationId, { open: true });
+    // Set URL in the callback (not a useEffect) to avoid racing with
+    // FileViewer's diff-sync effect which can clobber it on mount.
+    setSearchParams(updateFileUrl, { replace: true });
+  });
 
   // Mobile Back returns to Content search only for the conversation and file
   // its result committed; any other file navigation clears it.
@@ -2240,6 +2354,19 @@ function AppShellImpl() {
   // re-add ?file= on reopen (the FileViewer diff-sync race makes an effect
   // unsafe here), and strip file/diff/comment on collapse so the URL never
   // advertises a panel that isn't shown.
+  // Reopening during a pending switch undoes the deep-link cleanup its collapse queued.
+  const cancelPendingRailCollapse = useCallback(() => {
+    const previous = pendingRailCollapseRef.current;
+    pendingRailCollapseRef.current = null;
+    if (!previous?.previousParams || previous.conversationId !== headerConversationId) return;
+    const queued =
+      pendingSearchRef.current?.conversationId === headerConversationId
+        ? pendingSearchRef.current
+        : null;
+    if (queued && previous.search === new URLSearchParams(window.location.search).toString()) {
+      queued.params = previous.previousParams;
+    }
+  }, [headerConversationId]);
   const toggleRightPanel = useCallback(() => {
     if (tabsModeRef.current && isMobileViewport()) {
       setTabsDrawerOpen((open) => !open);
@@ -2263,17 +2390,7 @@ function AppShellImpl() {
           ? pendingSearchRef.current
           : null;
       if (next) {
-        const previous = pendingRailCollapseRef.current;
-        if (
-          queued &&
-          previous &&
-          previous.conversationId === headerConversationId &&
-          previous.search === params.toString() &&
-          previous.previousParams
-        ) {
-          queued.params = previous.previousParams;
-        }
-        pendingRailCollapseRef.current = null;
+        cancelPendingRailCollapse();
       } else {
         pendingRailCollapseRef.current =
           headerConversationId && (hasWorkspaceUrlSignal(params) || queued)
@@ -2292,6 +2409,7 @@ function AppShellImpl() {
     }
     setRightPanelOpenAnimated(next);
   }, [
+    cancelPendingRailCollapse,
     rightPanelOpen,
     headerConversationId,
     routeConversationId,
@@ -2310,7 +2428,7 @@ function AppShellImpl() {
   }, []);
   const revealRightPanel = useCallback(() => {
     if (!headerConversationId) return;
-    pendingRailCollapseRef.current = null;
+    cancelPendingRailCollapse();
     if (tabsModeRef.current && isMobileViewport()) {
       setTabsDrawerOpen(true);
       return;
@@ -2323,6 +2441,7 @@ function AppShellImpl() {
     writeDefaultWorkspacePanelOpen(true);
     setRightPanelOpenAnimated(true);
   }, [
+    cancelPendingRailCollapse,
     headerConversationId,
     rightPanelOpen,
     setPanelInitialKey,
@@ -2772,7 +2891,13 @@ function AppShellImpl() {
     // one on screen (WorkspacePanel applies the same test before taking the
     // signal, so it stays queued). Keyed on `conversationId` too, so coming
     // back to the owner re-runs this and still reveals the tab.
-    if (sideChatToOpen === null || sideChatToOpen.parentId !== conversationId) return;
+    // The outgoing drawer must not change the incoming session's URL.
+    if (
+      sideChatToOpen === null ||
+      sideChatToOpen.parentId !== conversationId ||
+      headerConversationId !== conversationId
+    )
+      return;
     if (tabsModeRef.current) {
       revealTabsSidebar();
       return;
@@ -2783,6 +2908,7 @@ function AppShellImpl() {
   }, [
     sideChatToOpen,
     conversationId,
+    headerConversationId,
     openSideChatsPanel,
     setRightPanelOpenAnimated,
     revealTabsSidebar,
@@ -3606,6 +3732,34 @@ function AppShellImpl() {
     !executionLogsOpen &&
     !filesPanelOpen,
   );
+  const panelWaiting =
+    !mobileViewport &&
+    !!headerConversationId &&
+    !!conversationId &&
+    (headerConversationId !== conversationId ||
+      (paintedPanelConversationId !== headerConversationId &&
+        isConversationStreamCurrent(headerConversationId)));
+  const panelConversationId =
+    workspacePanelVisible && !mobileViewport ? headerConversationId : undefined;
+  const pendingPanelState =
+    panelWaiting && panelConversationId ? readSessionWorkspaceState(panelConversationId) : null;
+  const pendingPanelSearch = pendingSearchRef.current;
+  const pendingPanelParams =
+    panelWaiting && panelConversationId
+      ? pendingPanelSearch && pendingPanelSearch.conversationId === panelConversationId
+        ? pendingPanelSearch.params
+        : new URLSearchParams(window.location.search)
+      : null;
+  const pendingPanelFile =
+    pendingPanelParams && pendingPanelParams.get("panel") !== "agents"
+      ? pendingPanelParams.get("file") || pendingPanelState?.selectedFilePath || null
+      : null;
+  const pendingPanelFiles = pendingPanelState?.openFiles ?? [];
+  const placeholderFiles =
+    pendingPanelFile && !pendingPanelFiles.includes(pendingPanelFile)
+      ? [...pendingPanelFiles, pendingPanelFile]
+      : pendingPanelFiles;
+
   // ⇧⌘F and its ⌘K row: a hidden workspace opens straight into full screen.
   const toggleWorkspaceFullScreen = useCallback(() => {
     if (!workspacePanelVisible) {
@@ -4017,137 +4171,156 @@ function AppShellImpl() {
               Sits inside the group so the header overlay spans it; the
               push panels below sit outside the group. */}
                 {conversationId && workspacePanelMounted && tabsSidebar && (
-                  // One host for the rail and the narrow drawer, so a resize moves it with its drafts.
-                  <ResponsiveViewerSlot
-                    mobile={mobileViewport}
-                    mobileTarget={tabsDrawerTarget}
-                    layout="contents"
-                    keepsScroll
+                  <WarmWorkspacePanel
+                    waiting={panelWaiting}
+                    open={workspacePanelVisible}
+                    width={inlinePanelWidth}
+                    handleProps={inlinePanelHandleProps}
+                    files={placeholderFiles}
+                    selected={pendingPanelFile}
+                    onOpenFile={openFileViewer}
                   >
-                    <Suspense fallback={null}>
-                      <LazyWorkspaceTabsHost
-                        placement={tabsInDrawer ? "drawer" : "rail"}
-                        conversationId={conversationId}
-                        pending={pendingConversation}
-                        width={inlinePanelWidth}
-                        inert={
-                          tabsInDrawer
-                            ? !tabsDrawerOpen
-                            : !workspacePanelVisible || inlinePanelWidth === 0
-                        }
-                        open={tabsInDrawer ? tabsDrawerOpen : workspacePanelVisible}
-                        resizing={inlinePanelResizing}
-                        animateVisibility={rightPanelVisibilityAnimating}
-                        handleProps={inlinePanelHandleProps}
-                        tabListRef={workspaceTabListRef}
-                        showFilesPanel={showFilesPanel}
-                        showGithubTab={railTabsAvailable.github}
-                        showTasksTab={railTabsAvailable.tasks}
-                        showContentSearch={railTabsAvailable["content-search"]}
-                        showBrowserTab={railTabsAvailable.browser}
-                        onReveal={revealRightPanel}
-                        // The drawer's own Close puts it away.
-                        onHide={!tabsInDrawer && rightPanelOpen ? toggleRightPanel : undefined}
-                        changedCount={changedCount}
-                        changedFiles={changedFiles}
-                        subagentsWorking={subagentsWorking}
-                        agentCount={agentCount}
-                        rootSessionId={rootSessionId}
-                        terminals={terminals}
-                        // Until the session's labels load, its agent's own terminal can pass for a shell.
-                        terminalKeys={
-                          activeConv != null || activeSession != null ? openTerminals : null
-                        }
-                        autoFocusTerminalKey={
-                          autoFocusTerminalRef.current?.conversationId === conversationId
-                            ? autoFocusTerminalRef.current.key
-                            : null
-                        }
-                        openTerminalTab={openTerminalTab}
-                        maximized={rightPanelMaximized}
-                        onToggleMaximized={toggleRightPanelMaximized}
-                        permissionLevel={permissionLevel}
-                        filesPanelSort={filesPanelSort}
-                        onSortChange={handleFilesSortChange}
-                        filesPanelShowHidden={filesPanelShowHidden}
-                        onShowHiddenChange={setFilesPanelShowHidden}
-                        liveness={liveness}
-                        onShellCreateStart={markShellCreateStarted}
-                        onShellCreateFailed={clearShellCreatePending}
-                        subagentPanelOpener={openSubagentInPanel}
-                      />
-                    </Suspense>
-                  </ResponsiveViewerSlot>
+                    <ResponsiveViewerSlot
+                      mobile={mobileViewport}
+                      mobileTarget={tabsDrawerTarget}
+                      layout="contents"
+                      keepsScroll
+                    >
+                      <Suspense fallback={null}>
+                        <LazyWorkspaceTabsHost
+                          placement={tabsInDrawer ? "drawer" : "rail"}
+                          conversationId={conversationId}
+                          pending={pendingConversation}
+                          width={inlinePanelWidth}
+                          inert={
+                            tabsInDrawer
+                              ? !tabsDrawerOpen
+                              : !workspacePanelVisible || inlinePanelWidth === 0
+                          }
+                          open={tabsInDrawer ? tabsDrawerOpen : workspacePanelVisible}
+                          resizing={inlinePanelResizing}
+                          animateVisibility={rightPanelVisibilityAnimating}
+                          handleProps={inlinePanelHandleProps}
+                          tabListRef={workspaceTabListRef}
+                          showFilesPanel={showFilesPanel}
+                          showGithubTab={railTabsAvailable.github}
+                          showTasksTab={railTabsAvailable.tasks}
+                          showContentSearch={railTabsAvailable["content-search"]}
+                          showBrowserTab={railTabsAvailable.browser}
+                          onReveal={revealRightPanel}
+                          // The drawer's own Close puts it away.
+                          onHide={!tabsInDrawer && rightPanelOpen ? toggleRightPanel : undefined}
+                          changedCount={changedCount}
+                          changedFiles={changedFiles}
+                          subagentsWorking={subagentsWorking}
+                          agentCount={agentCount}
+                          rootSessionId={rootSessionId}
+                          terminals={terminals}
+                          // Until the session's labels load, its agent's own terminal can pass for a shell.
+                          terminalKeys={
+                            activeConv != null || activeSession != null ? openTerminals : null
+                          }
+                          autoFocusTerminalKey={
+                            autoFocusTerminalRef.current?.conversationId === conversationId
+                              ? autoFocusTerminalRef.current.key
+                              : null
+                          }
+                          openTerminalTab={openTerminalTab}
+                          maximized={rightPanelMaximized}
+                          onToggleMaximized={toggleRightPanelMaximized}
+                          permissionLevel={permissionLevel}
+                          filesPanelSort={filesPanelSort}
+                          onSortChange={handleFilesSortChange}
+                          filesPanelShowHidden={filesPanelShowHidden}
+                          onShowHiddenChange={setFilesPanelShowHidden}
+                          liveness={liveness}
+                          onShellCreateStart={markShellCreateStarted}
+                          onShellCreateFailed={clearShellCreatePending}
+                          subagentPanelOpener={openSubagentInPanel}
+                        />
+                      </Suspense>
+                    </ResponsiveViewerSlot>
+                  </WarmWorkspacePanel>
                 )}
                 {conversationId && workspacePanelMounted && !tabsSidebar && (
-                  <WorkspacePanel
-                    conversationId={conversationId}
-                    syncFileViewerUrl={conversationId === headerConversationId}
-                    urlSearchParams={searchParams}
-                    setUrlSearchParams={setSearchParams}
-                    pending={pendingConversation}
-                    width={inlinePanelWidth}
-                    inert={!workspacePanelVisible || inlinePanelWidth === 0}
+                  <WarmWorkspacePanel
+                    waiting={panelWaiting}
                     open={workspacePanelVisible}
-                    resizing={inlinePanelResizing}
-                    animateVisibility={rightPanelVisibilityAnimating}
+                    width={inlinePanelWidth}
                     handleProps={inlinePanelHandleProps}
-                    rightRailTab={rightRailTab}
-                    tabListRef={workspaceTabListRef}
-                    onRightRailTabChange={handleRightRailTabChange}
-                    openPanels={openPanels}
-                    onClosePanel={closeWorkspacePanel}
-                    showFilesPanel={showFilesPanel}
-                    showGithubTab={railTabsAvailable.github}
-                    showTasksTab={railTabsAvailable.tasks}
-                    showContentSearch={railTabsAvailable["content-search"]}
-                    showBrowserTab={railTabsAvailable.browser}
-                    onReveal={revealRightPanel}
-                    onHide={rightPanelOpen ? toggleRightPanel : undefined}
-                    changedCount={changedCount}
-                    subagentsWorking={subagentsWorking}
-                    agentCount={agentCount}
-                    rootSessionId={rootSessionId}
-                    selectedFilePath={selectedFilePath}
-                    filePosition={filePosition}
-                    mobileFileTarget={mobileFileTarget}
-                    onMobileFileClose={closeFileViewer}
-                    openFiles={openFiles}
-                    openFileViewer={openFileViewer}
-                    onCloseFile={closeFile}
-                    onShowScopeView={closeFileViewerToScope}
-                    onCommentsOpenChange={setFileViewerCommentsOpen}
-                    onShareFile={shareFile}
-                    shareDisabledReason={shareDisabledReason}
-                    openTerminalTab={openTerminalTab}
-                    openTerminals={openTerminals}
-                    selectedTerminalKey={selectedTerminalKey}
-                    autoFocusSelectedTerminal={
-                      autoFocusTerminalRef.current !== null &&
-                      autoFocusTerminalRef.current.conversationId === conversationId &&
-                      autoFocusTerminalRef.current.key === selectedTerminalKey
-                    }
-                    closingTerminalKeys={closingTerminalKeys}
-                    onCloseTerminal={requestCloseTerminal}
-                    onCloseTerminals={requestCloseTerminals}
-                    maximized={rightPanelMaximized}
-                    onToggleMaximized={toggleRightPanelMaximized}
-                    onMaximizeKeepingSidebar={maximizeRightPanelKeepingSidebar}
-                    sidebarOpen={sidebarOpen}
-                    onOpenSidebar={handleSidebarOpen}
-                    permissionLevel={permissionLevel}
-                    filesPanelSort={filesPanelSort}
-                    onSortChange={handleFilesSortChange}
-                    filesPanelShowHidden={filesPanelShowHidden}
-                    onShowHiddenChange={setFilesPanelShowHidden}
-                    liveness={liveness}
-                    onShellCreateStart={markShellCreateStarted}
-                    onShellCreateFailed={clearShellCreatePending}
-                    mobileSideChatsOpen={sideChatsPanelOpen}
-                    onMobileSideChatsOpenChange={setSideChatsPanelOpen}
-                    onHasSideChatTabsChange={setHasSideChatTabs}
-                    subagentPanelOpener={openSubagentInPanel}
-                  />
+                    files={placeholderFiles}
+                    selected={pendingPanelFile}
+                    onOpenFile={openFileViewer}
+                  >
+                    <WorkspacePanel
+                      conversationId={conversationId}
+                      syncFileViewerUrl={conversationId === headerConversationId}
+                      urlSearchParams={searchParams}
+                      setUrlSearchParams={setSearchParams}
+                      pending={pendingConversation}
+                      width={inlinePanelWidth}
+                      inert={!workspacePanelVisible || inlinePanelWidth === 0}
+                      open={workspacePanelVisible}
+                      resizing={inlinePanelResizing}
+                      animateVisibility={rightPanelVisibilityAnimating}
+                      handleProps={inlinePanelHandleProps}
+                      rightRailTab={rightRailTab}
+                      tabListRef={workspaceTabListRef}
+                      onRightRailTabChange={handleRightRailTabChange}
+                      openPanels={openPanels}
+                      onClosePanel={closeWorkspacePanel}
+                      showFilesPanel={showFilesPanel}
+                      showGithubTab={railTabsAvailable.github}
+                      showTasksTab={railTabsAvailable.tasks}
+                      showContentSearch={railTabsAvailable["content-search"]}
+                      showBrowserTab={railTabsAvailable.browser}
+                      onReveal={revealRightPanel}
+                      onHide={rightPanelOpen ? toggleRightPanel : undefined}
+                      changedCount={changedCount}
+                      subagentsWorking={subagentsWorking}
+                      agentCount={agentCount}
+                      rootSessionId={rootSessionId}
+                      selectedFilePath={selectedFilePath}
+                      filePosition={filePosition}
+                      mobileFileTarget={mobileFileTarget}
+                      onMobileFileClose={closeFileViewer}
+                      openFiles={openFiles}
+                      openFileViewer={openFileViewer}
+                      onCloseFile={closeFile}
+                      onShowScopeView={closeFileViewerToScope}
+                      onCommentsOpenChange={setFileViewerCommentsOpen}
+                      onShareFile={shareFile}
+                      shareDisabledReason={shareDisabledReason}
+                      openTerminalTab={openTerminalTab}
+                      openTerminals={openTerminals}
+                      selectedTerminalKey={selectedTerminalKey}
+                      autoFocusSelectedTerminal={
+                        autoFocusTerminalRef.current !== null &&
+                        autoFocusTerminalRef.current.conversationId === conversationId &&
+                        autoFocusTerminalRef.current.key === selectedTerminalKey
+                      }
+                      closingTerminalKeys={closingTerminalKeys}
+                      onCloseTerminal={requestCloseTerminal}
+                      onCloseTerminals={requestCloseTerminals}
+                      maximized={rightPanelMaximized}
+                      onToggleMaximized={toggleRightPanelMaximized}
+                      onMaximizeKeepingSidebar={maximizeRightPanelKeepingSidebar}
+                      sidebarOpen={sidebarOpen}
+                      onOpenSidebar={handleSidebarOpen}
+                      permissionLevel={permissionLevel}
+                      filesPanelSort={filesPanelSort}
+                      onSortChange={handleFilesSortChange}
+                      filesPanelShowHidden={filesPanelShowHidden}
+                      onShowHiddenChange={setFilesPanelShowHidden}
+                      liveness={liveness}
+                      onShellCreateStart={markShellCreateStarted}
+                      onShellCreateFailed={clearShellCreatePending}
+                      mobileSideChatsOpen={sideChatsPanelOpen}
+                      onMobileSideChatsOpenChange={setSideChatsPanelOpen}
+                      onHasSideChatTabsChange={setHasSideChatTabs}
+                      subagentPanelOpener={openSubagentInPanel}
+                    />
+                  </WarmWorkspacePanel>
                 )}
                 {/* The gadget a New session starts from, beside its composer. */}
                 <GadgetNewSessionPanel

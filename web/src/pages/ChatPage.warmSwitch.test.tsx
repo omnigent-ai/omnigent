@@ -28,6 +28,7 @@ import type * as HeaderConversationMenuModule from "@/shell/HeaderConversationMe
 import { AppShell } from "@/shell/AppShell";
 import { useCommandContext } from "@/shell/commandContext";
 import { SubagentPanelOpenerContext } from "@/shell/subagentPanelOpener";
+import { useFileViewer } from "@/shell/FileViewerContext";
 import { writeWorkspacePanelDefault } from "@/lib/workspacePanelPreferences";
 import { readFileViewPreferences, writeFileViewPreferences } from "@/lib/fileViewPreferences";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
@@ -122,6 +123,15 @@ function RouteCommitLog() {
     });
   });
   return null;
+}
+
+function OpenFileProbe() {
+  const openFile = useFileViewer();
+  return (
+    <button type="button" onClick={() => openFile?.("linked.txt", { line: 12 })}>
+      open cited file
+    </button>
+  );
 }
 
 /** The sidebar row's click shape: switch first, then let the Link navigate. */
@@ -230,6 +240,7 @@ function renderPage(
                       <>
                         <RouteCommitLog />
                         {options.revealProbe && <SubagentRevealProbe />}
+                        {options.shell && <OpenFileProbe />}
                         {options.sidebar && (
                           <TooltipProvider>
                             <Sidebar open onClose={() => {}} />
@@ -736,7 +747,7 @@ describe("ChatPage warm switch", () => {
     },
   );
 
-  it("renders the incoming session's cached file tree in the pending commit", async () => {
+  it("shows a placeholder until the incoming cached file tree can render", async () => {
     for (const id of ["conv_a", "conv_b"]) {
       writeSessionWorkspaceState(id, { open: true, rightRailTab: "files" });
     }
@@ -765,12 +776,60 @@ describe("ChatPage warm switch", () => {
     );
     expect(pending.length).toBeGreaterThan(0);
     for (const frame of pending) {
-      expect(frame.railText).toContain("beta-tree.txt");
+      expect(frame.railText).toContain("Loading workspace");
       expect(frame.railText).not.toContain("alpha-tree.txt");
     }
+    fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+    await screen.findByText("beta-tree.txt");
   });
 
-  it("renders the incoming session's cached preview even for the same filename", async () => {
+  it("hides a different preview until after the warm transcript commit", async () => {
+    writeFileViewPreferences({ ...readFileViewPreferences(), previewableViewMode: "preview" });
+    for (const [id, file] of [
+      ["conv_a", "alpha.md"],
+      ["conv_b", "beta.md"],
+    ]) {
+      writeSessionWorkspaceState(id, {
+        open: true,
+        rightRailTab: "files",
+        openFiles: [file],
+        selectedFilePath: file,
+      });
+    }
+    const frames: ReturnType<typeof headerSnapshot>[] = [];
+    renderHeaderPage(false, frames, true, undefined, (client) => {
+      for (const [id, file, content] of [
+        ["conv_a", "alpha.md", "alpha preview"],
+        ["conv_b", "beta.md", "beta preview"],
+      ]) {
+        client.setQueryData(["file-content", id, file], {
+          object: "session.environment.filesystem.file_content",
+          path: file,
+          content_type: "text/markdown",
+          encoding: "utf-8",
+          content,
+          bytes: content.length,
+        });
+      }
+    });
+    await screen.findByText("alpha preview");
+    frames.length = 0;
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    const pending = frames.filter(
+      (frame) => frame.urlConvId === "conv_a" && frame.activeConversationId === "conv_b",
+    );
+    expect(pending.length).toBeGreaterThan(0);
+    for (const frame of pending) {
+      expect(frame.transcript).toContain("beta transcript");
+      expect(frame.railSelectedFile).toBe("beta.md");
+      expect(frame.railText).toContain("Loading workspace");
+      expect(frame.railText).not.toContain("alpha preview");
+    }
+    fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+    await screen.findByText("beta preview");
+  });
+
+  it("keeps the same viewer instance while deferring a same-path session switch", async () => {
     writeFileViewPreferences({ ...readFileViewPreferences(), previewableViewMode: "preview" });
     for (const id of ["conv_a", "conv_b"]) {
       writeSessionWorkspaceState(id, {
@@ -797,6 +856,8 @@ describe("ChatPage warm switch", () => {
       }
     });
     await screen.findByText("alpha document");
+    const viewer = document.querySelector('[data-testid="file-viewer"]');
+    expect(viewer).not.toBeNull();
     frames.length = 0;
     fireEvent.click(screen.getByRole("link", { name: "open beta" }));
     const pending = frames.filter(
@@ -804,9 +865,12 @@ describe("ChatPage warm switch", () => {
     );
     expect(pending.length).toBeGreaterThan(0);
     for (const frame of pending) {
-      expect(frame.railText).toContain("beta document");
+      expect(frame.railText).toContain("Loading workspace");
       expect(frame.railText).not.toContain("alpha document");
     }
+    fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+    await screen.findByText("beta document");
+    expect(document.querySelector('[data-testid="file-viewer"]')).toBe(viewer);
   });
 
   it("persists a pending file selection to the incoming session", async () => {
@@ -871,6 +935,69 @@ describe("ChatPage warm switch", () => {
       expect(readSessionWorkspaceState("conv_b").selectedFilePath).toBe("next.txt");
     },
   );
+
+  it("keeps a collapsed incoming rail from mounting a new viewer in the switch commit", async () => {
+    writeSessionWorkspaceState("conv_a", {
+      open: true,
+      rightRailTab: "files",
+      openFiles: ["alpha.txt"],
+      selectedFilePath: "alpha.txt",
+    });
+    writeSessionWorkspaceState("conv_b", {
+      open: false,
+      rightRailTab: "files",
+      openFiles: ["beta.txt"],
+      selectedFilePath: "beta.txt",
+    });
+    const frames: ReturnType<typeof headerSnapshot>[] = [];
+    renderHeaderPage(false, frames);
+    await screen.findByText("alpha transcript");
+    const viewer = document.querySelector('[data-testid="file-viewer"]');
+    expect(viewer).not.toBeNull();
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    expect(headerSnapshot().railState).toBe("closed");
+    expect(
+      document.querySelector('[data-workspace-switch-hidden] [data-testid="file-viewer"]'),
+    ).toBe(viewer);
+    expect(document.querySelectorAll('[data-testid="file-viewer"]')).toHaveLength(1);
+  });
+
+  it("restores the sidebar when a maximized rail switches to a closed session", async () => {
+    vi.stubGlobal("innerWidth", 1800);
+    writeSessionWorkspaceState("conv_a", { open: true });
+    writeSessionWorkspaceState("conv_b", { open: false });
+    const frames: ReturnType<typeof headerSnapshot>[] = [];
+    renderHeaderPage(false, frames);
+    await screen.findByText("alpha transcript");
+    const shell = document.querySelector(".app-shell")!;
+    if (!shell.hasAttribute("data-sidebar-open"))
+      fireEvent.click(screen.getByRole("button", { name: /open sidebar/i }));
+    expect(shell).toHaveAttribute("data-sidebar-open", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
+    expect(shell).not.toHaveAttribute("data-sidebar-open");
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+    await waitFor(() => expect(shell).toHaveAttribute("data-sidebar-open", "true"));
+    expect(readSessionWorkspaceState("conv_b").open).toBe(false);
+  });
+
+  it("opens a citation for the incoming session while its rail is collapsed", async () => {
+    writeSessionWorkspaceState("conv_a", { open: false });
+    writeSessionWorkspaceState("conv_b", { open: false });
+    const frames: ReturnType<typeof headerSnapshot>[] = [];
+    renderHeaderPage(false, frames);
+    await screen.findByText("alpha transcript");
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    fireEvent.click(screen.getByRole("button", { name: "open cited file" }));
+    expect(readSessionWorkspaceState("conv_a").open).toBe(false);
+    expect(readSessionWorkspaceState("conv_b")).toMatchObject({
+      open: true,
+      selectedFilePath: "linked.txt",
+    });
+    expect(headerSnapshot().railSelectedFile).toBe("linked.txt");
+    fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+    await waitFor(() => expect(headerSnapshot().search).toContain("line=12"));
+  });
 
   it("does not apply the outgoing agents link to an incoming collapsed rail", async () => {
     writeSessionWorkspaceState("conv_a", { open: false });
@@ -981,7 +1108,8 @@ describe("ChatPage warm switch", () => {
     fireEvent.click(screen.getByRole("link", { name: "open beta" }));
     fireEvent.click(screen.getByRole("button", { name: /collapse right panel/i }));
     fireEvent.click(screen.getByRole("button", { name: "reveal subagent" }));
-    expect(headerSnapshot().railState).toBe("open");
+    expect(headerSnapshot()).toMatchObject({ urlConvId: "conv_a", search: "", railState: "open" });
+    expect(window.location.search).toBe("?file=target.txt");
     fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
 
     expect(headerSnapshot()).toMatchObject({

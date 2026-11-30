@@ -661,7 +661,6 @@ function FileViewerBody({
     commentsInitializedRef.current = false;
     linkedCommentAppliedRef.current = false;
     pendingBodyRef.current = "";
-    isEditorDirtyRef.current = false;
   }, [conversationId]);
   // Reset selection state whenever the file changes.
   useEffect(() => {
@@ -697,7 +696,13 @@ function FileViewerBody({
   // refreshes, so a comment arriving while the panel is open is
   // marked seen too.
   useEffect(() => {
-    if (!open || !commentsOpen || commentsQuery.data === undefined) return;
+    if (
+      !open ||
+      !commentsOpen ||
+      commentsQuery.data === undefined ||
+      viewerRootRef.current?.closest("[data-workspace-switch-hidden]")
+    )
+      return;
     markCommentsSeen(commentsQuery.data.filter(isFileComment).map((c) => c.id));
   }, [open, commentsOpen, commentsQuery.data]);
   // Notify parent when comments panel opens or closes (e.g. so the parent
@@ -1081,11 +1086,7 @@ function FileViewerBody({
   const requestedDiff =
     open && isActiveViewport && effectiveDiffActive && !isImage && !isPdf && !isVideo && !isModel;
   // A saved preference also applies to unchanged files; only explicit links skip discovery.
-  const linkedDiff =
-    requestedDiff &&
-    currentLink.diff &&
-    currentLink.conversationId === conversationId &&
-    currentLink.path === path;
+  const linkedDiff = requestedDiff && currentLink.diff && currentLink.path === path;
   const lastCommitDiff = useFileDiff(conversationId, isVideo || comparisonListing ? null : path, {
     requested: linkedDiff,
   });
@@ -1136,12 +1137,11 @@ function FileViewerBody({
   if (biasVisit.conversationId !== conversationId) {
     setActiveSelection(null);
     setCommentsOpen(false);
-    setCommentLinkFileView(!!currentLink.comment);
+    setCommentLinkFileView(linkedCommentId !== undefined);
     setDeepLinkBiasPath(currentLink.comment ? path : null);
-    if (currentLink.diff) setDiffActive(true);
+    setDiffActive(currentLink.diff || persistedPrefsRef.current.diffActive);
     setTocOpen(false);
     setSearchOpen(false);
-    setIsEditorDirty(false);
     setSaveStatus("idle");
   }
   if (biasVisit.conversationId !== conversationId || biasVisit.path !== path) {
@@ -1398,7 +1398,13 @@ function FileViewerBody({
   // that AppShell writes (React Router v7 BrowserRouter defers via startTransition,
   // so stale searchParams seen here could emit a navigate("?") that strips it).
   useEffect(() => {
-    if (!syncUrl || !open || !isActiveViewport) return;
+    if (
+      !syncUrl ||
+      !open ||
+      !isActiveViewport ||
+      viewerRootRef.current?.closest("[data-workspace-switch-hidden]")
+    )
+      return;
     const wantDiff = diffActive && !commentLinkFileView && isDiffAvailable;
     const hasDiff = searchParams.has("diff");
     if (wantDiff === hasDiff) return; // already in sync — no navigate needed
@@ -1629,7 +1635,9 @@ function FileViewerBody({
         dismissFilePosition(position);
         setDismissedPosition(position);
         setCommentLinkFileView(false);
-        setDiffActive(viewMode !== "diff");
+        const next = viewMode !== "diff";
+        persistedPrefsRef.current = { ...persistedPrefsRef.current, diffActive: next };
+        setDiffActive(next);
       });
     // Where the page has a Changes review, the file's changes open there.
     const diffLabels = onShowChanges
