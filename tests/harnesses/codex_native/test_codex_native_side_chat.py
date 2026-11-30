@@ -21,6 +21,7 @@ import pytest
 
 from omnigent.harnesses.codex_native import app_server as codex_app_server
 from omnigent.harnesses.codex_native import forwarder as fwd
+from omnigent.harnesses.codex_native import main as codex_native
 from omnigent.harnesses.codex_native import side_chat
 from omnigent.harnesses.codex_native.app_server import CodexAppServerResponseError
 from omnigent.harnesses.codex_native.bridge import (
@@ -1056,7 +1057,9 @@ async def test_resume_side_chat_keeps_its_thread_and_saved_context(
             "reasoning_output_tokens": 0,
             "total_tokens": 157,
         }
-        assert all(value == 0 for value in usage[0]["info"]["last_token_usage"].values())
+        assert records[-1]["payload"] == usage[0]
+        context_tokens = usage[0]["info"]["last_token_usage"]["input_tokens"]
+        assert context_tokens == codex_native._codex_rollout_context_tokens(records[:-1]) > 0
     else:
         assert history_requests == []
 

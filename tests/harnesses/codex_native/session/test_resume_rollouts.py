@@ -410,6 +410,21 @@ async def test_ensure_local_codex_resume_rollout_synthesizes_omnigent_history(
             "content": [{"type": "output_text", "text": "TODO.md says contents"}],
         },
         {
+            "id": "fc_turn_diff_1",
+            "response_id": "codex_turn_1",
+            "type": "function_call",
+            "name": "turn_diff",
+            "arguments": "{}",
+            "call_id": "codex_turn_diff_turn_1",
+        },
+        {
+            "id": "fco_turn_diff_1",
+            "response_id": "codex_turn_1",
+            "type": "function_call_output",
+            "call_id": "codex_turn_diff_turn_1",
+            "output": "diff --git a/TODO.md b/TODO.md\n" + "+summary line\n" * 5_000,
+        },
+        {
             "id": "msg_user_interrupted",
             "response_id": "codex_turn_interrupted",
             "type": "message",
@@ -473,6 +488,7 @@ async def test_ensure_local_codex_resume_rollout_synthesizes_omnigent_history(
         "response_item",
         "response_item",
         "event_msg",
+        "event_msg",
     ]
     assert records[0]["payload"]["id"] == thread_id
     assert records[0]["payload"]["cwd"] == str(workspace.resolve())
@@ -524,9 +540,34 @@ async def test_ensure_local_codex_resume_rollout_synthesizes_omnigent_history(
         "phase": "final_answer",
         "memory_citation": None,
     }
+    # Codex compacts before the first turn only when this restored usage
+    # reaches its limit; the end-of-turn diff summary is not replayed.
+    context_tokens = codex_native._codex_rollout_context_tokens(records[:8])
+    assert 0 < context_tokens < 1_000
+    zero_usage = {
+        "input_tokens": 0,
+        "cached_input_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 0,
+    }
+    assert records[8]["payload"] == {
+        "type": "token_count",
+        "info": {
+            "total_token_usage": zero_usage,
+            "last_token_usage": {
+                **zero_usage,
+                "input_tokens": context_tokens,
+                "total_tokens": context_tokens,
+            },
+            "model_context_window": None,
+        },
+        "rate_limits": None,
+    }
     restored_payloads = [
         record["payload"] for record in records if record["type"] == "response_item"
     ]
+    assert "codex_turn_diff_turn_1" not in json.dumps(restored_payloads)
     assert all(payload.get("id") != "msg_user_interrupted" for payload in restored_payloads)
     assert all(payload.get("id") != "msg_assistant_interrupted" for payload in restored_payloads)
     restored_text = json.dumps(restored_payloads)
@@ -586,7 +627,7 @@ def test_rollout_records_replay_oversized_function_call_arguments_as_a_stub(
     """
     A call too large for the Responses API replays as a stub, paired with its output.
 
-    The apply_patch mirror carries a deleted file's whole content, so a rebuilt
+    The apply_patch mirror carries an added file's whole content, so a rebuilt
     thread would resend arguments over the API's 1,048,576-character limit and
     every later request in the session would fail.
     """
@@ -595,7 +636,7 @@ def test_rollout_records_replay_oversized_function_call_arguments_as_a_stub(
             "changes": [
                 {
                     "path": "/workspace/fixtures/big.json",
-                    "kind": {"type": "delete"},
+                    "kind": {"type": "add"},
                     "diff": "x" * 1_200_000,
                 }
             ]
@@ -627,6 +668,73 @@ def test_rollout_records_replay_arguments_at_the_limit_verbatim(compacted: bool)
     call, _output = _replayed_function_calls(arguments, compacted=compacted)
 
     assert call["arguments"] == arguments
+
+
+def test_rollout_records_replay_deleted_files_without_their_contents() -> None:
+    """A mirrored edit replays a deleted file by path, as the model's patch named it."""
+    changes = [
+        {
+            "path": "/workspace/notes.txt",
+            "kind": {"type": "update", "move_path": None},
+            "diff": "@@ -1 +1 @@\n-old\n+new\n",
+        },
+        {
+            "path": "/workspace/fixtures/big.json",
+            "kind": {"type": "delete"},
+            "diff": "deleted line\n" * 5_000,
+        },
+    ]
+
+    call, _output = _replayed_function_calls(json.dumps({"changes": changes}))
+
+    assert json.loads(call["arguments"]) == {"changes": [changes[0], {**changes[1], "diff": ""}]}
+
+
+def test_rollout_context_tokens_count_what_codex_replays() -> None:
+    """Codex truncates a replayed tool output but resends arguments and compactions whole."""
+
+    def context_tokens(items: list[dict[str, Any]]) -> int:
+        records = codex_native._codex_rollout_records_from_session_items(
+            items,
+            session_id="conv_codex",
+            external_session_id="019e96aa-0be2-7343-8d3b-6f914d60936b",
+            cwd=Path("/workspace"),
+            model_provider="omnigent_databricks",
+            cli_version="0.158.0",
+        )
+        return codex_native._codex_rollout_context_tokens(records)
+
+    def shell_call(command: str, output: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": "fc_shell",
+                "response_id": "codex_turn_1",
+                "type": "function_call",
+                "name": "shell",
+                "arguments": json.dumps({"command": command}),
+                "call_id": "call_shell",
+            },
+            {
+                "id": "fco_shell",
+                "response_id": "codex_turn_1",
+                "type": "function_call_output",
+                "call_id": "call_shell",
+                "output": output,
+            },
+        ]
+
+    replay_limit = codex_native._CODEX_REPLAYED_OUTPUT_CHARS
+    baseline = context_tokens(shell_call("git show", "x" * replay_limit))
+
+    assert baseline >= replay_limit // 4
+    assert context_tokens(shell_call("git show", "x" * 1_000_000)) == baseline
+    assert context_tokens(shell_call("a" * 600_000, "x" * replay_limit)) >= baseline + 600_000 // 4
+    summary = {
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "s" * 80_000}],
+    }
+    assert context_tokens([{"type": "compaction", "compacted_messages": [summary]}]) >= 80_000 // 4
 
 
 def test_rollout_records_keep_function_call_namespace() -> None:

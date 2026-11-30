@@ -73,6 +73,7 @@ from omnigent.harnesses.codex_native.bridge import (
     write_bridge_state,
 )
 from omnigent.harnesses.codex_native.forwarder import (
+    _TURN_DIFF_CALL_ID_PREFIX,
     _replay_dead_letters_before_resume,
     codex_rollout_last_turn_model,
     supervise_forwarder,
@@ -1947,7 +1948,9 @@ async def _ensure_local_codex_resume_rollout(
     same snapshot. If server history is temporarily unavailable, a valid local
     rollout remains a best-effort fallback. A successful server fetch wins even
     when its committed history is empty or shorter than the local file;
-    local-only records are intentionally discarded.
+    local-only records are intentionally discarded. The rebuilt rollout ends
+    with an estimate of its context usage, so Codex compacts a thread that no
+    longer fits before sending its first turn.
 
     :param client: HTTP client pointed at the Omnigent server.
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
@@ -2020,6 +2023,8 @@ async def _ensure_local_codex_resume_rollout(
         cli_version=cli_version or "0.0.0",
         terminal_launch_args=terminal_launch_args,
     )
+    if len(records) > 1:
+        records.append(_codex_token_count_record(records))
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp: Path | None = None
     try:
@@ -2235,7 +2240,8 @@ def _codex_rollout_records_from_session_items(
     ``model_provider`` breaks ``thread/resume`` config load once the
     thread-store backfill indexes the rollout, and without ``event_msg``
     records codex reconstructs zero visible turns — the resume "succeeds"
-    but the thread opens empty.
+    but the thread opens empty. End-of-turn ``turn_diff`` summaries are
+    transcript-only, so they are not replayed into the model context.
 
     :param items: Flat Omnigent item dicts in chronological order, e.g.
         ``{"type": "message", "role": "user", "content": [...]}``.
@@ -2273,6 +2279,7 @@ def _codex_rollout_records_from_session_items(
     seen_turn_ids: set[str] = set()
     open_function_calls: dict[str, _JsonObject] = {}
     emitted_call_ids: set[str] = set()
+    items = [item for item in items if not _is_codex_turn_diff_item(item)]
     interrupted_response_ids = _interrupted_response_ids_from_session_items(items)
     remaining_function_outputs = _codex_function_output_counts(
         items,
@@ -2523,6 +2530,12 @@ def _codex_items_with_outputs_in_call_order(
             flush_run()
     flush_run()
     return ordered
+
+
+def _is_codex_turn_diff_item(item: _JsonObject) -> bool:
+    """Return whether *item* is half of the forwarder's end-of-turn diff summary."""
+    call_id = item.get("call_id")
+    return isinstance(call_id, str) and call_id.startswith(_TURN_DIFF_CALL_ID_PREFIX)
 
 
 def _codex_function_output_counts(
@@ -2820,6 +2833,117 @@ def _codex_replayed_arguments(arguments: str) -> str:
     )
 
 
+def _codex_file_change_arguments_without_deleted_contents(arguments: str) -> str:
+    """Blank deleted files' diffs in a mirrored edit; the model's patch named only the path."""
+    try:
+        parsed = json.loads(arguments)
+    except json.JSONDecodeError:
+        return arguments
+    changes = parsed.get("changes") if isinstance(parsed, dict) else None
+    if not isinstance(changes, list):
+        return arguments
+    blanked = False
+    for change in changes:
+        kind = change.get("kind") if isinstance(change, dict) else None
+        if isinstance(kind, dict) and kind.get("type") == "delete" and change.get("diff"):
+            change["diff"] = ""
+            blanked = True
+    return json.dumps(parsed) if blanked else arguments
+
+
+# Codex truncates each replayed tool output to about this many characters by
+# default; arguments and messages are replayed in full.
+_CODEX_REPLAYED_OUTPUT_CHARS = 12_000
+# Below Codex's own four-byte estimate, so a rebuilt thread near the window
+# compacts before its first turn instead of being rejected.
+_CODEX_REPLAYED_BYTES_PER_TOKEN = 3
+
+
+def _codex_token_usage(
+    *, input_tokens: int = 0, cached_input_tokens: int = 0, output_tokens: int = 0
+) -> _JsonObject:
+    """Return a Codex ``TokenUsage`` object, e.g. for a ``token_count`` event."""
+    return {
+        "input_tokens": input_tokens,
+        "cached_input_tokens": cached_input_tokens,
+        "output_tokens": output_tokens,
+        "reasoning_output_tokens": 0,
+        "total_tokens": input_tokens + output_tokens,
+    }
+
+
+def _codex_rollout_context_tokens(records: Sequence[_JsonObject]) -> int:
+    """
+    Estimate the model context a rebuilt rollout replays, in tokens.
+
+    :param records: Rollout records, e.g. ``[session_meta, turn_context, response_item]``.
+    :returns: Estimated tokens of replayed history; ``0`` when none is replayed.
+    """
+    replayed_bytes = 0
+    for record in records:
+        payload = record.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        if record.get("type") == "compacted":
+            history = payload.get("replacement_history")
+            replayed = history if isinstance(history, list) else []
+        elif record.get("type") != "response_item":
+            continue
+        elif payload.get("type") == "function_call_output" and isinstance(
+            payload.get("output"), str
+        ):
+            replayed = [{**payload, "output": payload["output"][:_CODEX_REPLAYED_OUTPUT_CHARS]}]
+        else:
+            replayed = [payload]
+        replayed_bytes += sum(
+            len(json.dumps(entry, ensure_ascii=False).encode("utf-8")) for entry in replayed
+        )
+    return -(-replayed_bytes // _CODEX_REPLAYED_BYTES_PER_TOKEN)
+
+
+def _is_codex_token_count_record(record: _JsonObject) -> bool:
+    """Return whether *record* is a rollout ``token_count`` event."""
+    payload = record.get("payload")
+    return (
+        record.get("type") == "event_msg"
+        and isinstance(payload, dict)
+        and payload.get("type") == "token_count"
+    )
+
+
+def _codex_token_count_record(
+    records: Sequence[_JsonObject],
+    *,
+    total_token_usage: _JsonObject | None = None,
+) -> _JsonObject:
+    """
+    Build the ``token_count`` event Codex restores a rebuilt thread's usage from.
+
+    Codex compacts before a turn only when this last usage reaches its
+    auto-compact limit; without it, a rebuilt thread is sent whole.
+
+    :param records: Rebuilt rollout records, starting with ``session_meta``.
+    :param total_token_usage: Cumulative totals to restore, e.g. a side chat's
+        server baseline from :func:`_codex_token_usage`. ``None`` keeps zero
+        totals, as a rollout without this event would.
+    :returns: An ``event_msg`` record to append after *records*.
+    """
+    context_tokens = _codex_rollout_context_tokens(records)
+    return {
+        "timestamp": records[-1]["timestamp"],
+        "type": "event_msg",
+        "payload": {
+            "type": "token_count",
+            "info": {
+                "total_token_usage": total_token_usage or _codex_token_usage(),
+                "last_token_usage": _codex_token_usage(input_tokens=context_tokens),
+                "model_context_window": None,
+            },
+            "rate_limits": None,
+        },
+    }
+
+
 def _codex_function_call_payload_from_session_item(
     item: _JsonObject,
 ) -> _JsonObject | None:
@@ -2852,6 +2976,8 @@ def _codex_function_call_payload_from_session_item(
             "Cannot synthesize Codex resume rollout: Omnigent function_call "
             f"{item_id!r} has non-string arguments."
         )
+    if name == "apply_patch":
+        arguments = _codex_file_change_arguments_without_deleted_contents(arguments)
     payload: _JsonObject = {
         "type": "function_call",
         "name": name,
