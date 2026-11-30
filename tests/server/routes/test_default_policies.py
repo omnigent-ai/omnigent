@@ -7,8 +7,7 @@ supply one, so these tests use the shared policy app with a route-only client.
 
 from __future__ import annotations
 
-import sys
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator
 from pathlib import Path
 from unittest.mock import patch
 
@@ -166,18 +165,6 @@ async def test_create_policy_unregistered_python_handler(policy_client: httpx.As
         ),
     )
     assert resp.status_code == 400
-
-
-@pytest.fixture()
-def restore_recursion_limit() -> Iterator[None]:
-    """
-    Undo the process-wide recursion limit that CEL validation raises.
-
-    Later tests in this worker, such as nested config parsing, rely on the default.
-    """
-    limit = sys.getrecursionlimit()
-    yield
-    sys.setrecursionlimit(limit)
 
 
 @pytest.mark.usefixtures("restore_recursion_limit")

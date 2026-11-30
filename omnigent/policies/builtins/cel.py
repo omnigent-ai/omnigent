@@ -74,6 +74,7 @@ from __future__ import annotations
 import functools
 import logging
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import cast
 
 try:
@@ -82,7 +83,8 @@ try:
     from celpy import Environment, Runner
     from celpy.adapter import json_to_cel
     from celpy.celparser import CELParseError
-    from celpy.evaluation import CELEvalError
+    from celpy.evaluation import Activation, CELEvalError, Evaluator, Result, base_functions
+    from lark import Tree
 except ImportError:
     celpy = None  # type: ignore[assignment]
 
@@ -102,6 +104,46 @@ _log = logging.getLogger(__name__)
 # Engines are rebuilt for every evaluation, so compiled programs are reused
 # across builds from a bounded cache. A multi-KB expression's AST is up to ~1 MB.
 _PROGRAM_CACHE_SIZE = 64
+_MAX_VALIDATION_SOURCE_LENGTH = 16_384
+_MAX_VALIDATION_STEPS = 50_000
+_MAX_VALIDATION_VALUE_WORK = 500_000
+
+
+class _ValidationLimitExceeded(RuntimeError):
+    """Stop the interpreter without becoming a suppressible CEL error value."""
+
+
+@dataclass
+class _ValidationBudget:
+    """Work shared by all phases and macro evaluations of one creation request."""
+
+    steps: int
+    value_work: int
+
+    def step(self) -> None:
+        self.steps -= 1
+        if self.steps < 0:
+            raise _ValidationLimitExceeded
+
+    def check_value(self, value: object) -> None:
+        """Charge intermediate values too, including repeated container references."""
+        self.value_work -= 1 + (len(value) if isinstance(value, (str, bytes)) else 0)
+        if self.value_work < 0:
+            raise _ValidationLimitExceeded
+        if isinstance(value, Mapping):
+            for key, item in value.items():
+                self.check_value(key)
+                self.check_value(item)
+        elif isinstance(value, list):
+            for item in value:
+                self.check_value(item)
+
+
+def _validation_modulo(left: Result, right: Result) -> Result:
+    """Keep Python string formatting from allocating before a budget checkpoint."""
+    if isinstance(left, (str, bytes)):
+        raise TypeError("CEL remainder requires numbers")
+    return base_functions["_%_"](left, right)
 
 
 def _bounded_cel_error_repr(self: CELEvalError) -> str:
@@ -113,6 +155,24 @@ if celpy is not None:
     # cel-python embeds error reprs in new errors, exponentially re-escaping them.
     # Patch the shared type: all()/exists() bypass per-program operator overrides.
     celpy.CELEvalError.__repr__ = _bounded_cel_error_repr
+
+    class _ValidationEvaluator(Evaluator):
+        """Creation-only interpreter; cached runners retain their runtime behavior."""
+
+        def __init__(self, ast: Tree, activation: Activation, budget: _ValidationBudget) -> None:
+            super().__init__(ast=ast, activation=activation)
+            self.budget = budget
+
+        def _visit_tree(self, tree: Tree) -> Result:
+            # visit_children() calls _visit_tree() directly, bypassing visit().
+            self.budget.step()
+            value = super()._visit_tree(tree)
+            self.budget.check_value(value)
+            return value
+
+        def sub_evaluator(self, ast: Tree) -> _ValidationEvaluator:
+            """Share the remaining work with every nested macro invocation."""
+            return _ValidationEvaluator(ast, self.activation, self.budget)
 
 
 def cel_policy(
@@ -300,20 +360,22 @@ def _dry_run_event(phase: Phase) -> PolicyEvent:
     )
 
 
-def _contains_eval_error(value: object) -> bool:
+def _contains_eval_error(value: object, budget: _ValidationBudget) -> bool:
     """
     Whether an evaluation result holds an error that CEL returned instead of raising.
 
     :param value: A value returned by ``Runner.evaluate``, e.g. the map from
         ``{"result": event.data.name == "x" ? "DENY" : "ALLOW"}`` on a request.
+    :param budget: The remaining work for this creation request.
     :returns: ``True`` when the value, or a value nested in it, is a ``CELEvalError``.
     """
+    budget.step()
     if isinstance(value, CELEvalError):
         return True
     if isinstance(value, Mapping):
-        return any(_contains_eval_error(item) for item in value.values())
+        return any(_contains_eval_error(item, budget) for item in value.values())
     if isinstance(value, list):
-        return any(_contains_eval_error(item) for item in value)
+        return any(_contains_eval_error(item, budget) for item in value)
     return False
 
 
@@ -321,7 +383,8 @@ def validate_cel_policy_params(factory_params: dict[str, object]) -> str | None:
     """
     Explain why CEL policy arguments would not enforce, before they are stored.
 
-    Compiles the expression, then evaluates it on one neutral event per phase.
+    Compiles the expression, then evaluates it on one neutral event per phase
+    with a shared interpreter-step and intermediate-value work budget.
     Session policies see every phase, and an expression that fails here would
     abstain or fail closed on such events instead of deciding them.
 
@@ -330,16 +393,30 @@ def validate_cel_policy_params(factory_params: dict[str, object]) -> str | None:
     :returns: An error naming the failing phase, or ``None`` when the
         expression evaluates on every phase.
     """
+    expression = cast(str, factory_params["expression"])
+    if len(expression) > _MAX_VALIDATION_SOURCE_LENGTH:
+        return f"CEL policy: expression exceeds {_MAX_VALIDATION_SOURCE_LENGTH} characters."
+    budget = _ValidationBudget(_MAX_VALIDATION_STEPS, _MAX_VALIDATION_VALUE_WORK)
     # Environment() raises the recursion limit deep expressions need.
     Environment()
     try:
-        program = _compile(cast(str, factory_params["expression"]))
+        program = _compile(expression)
     except CELParseError as exc:
         return f"CEL policy: compile error in expression: {exc}"
     for phase in _DRY_RUN_CONTENT:
         activation = {"event": json_to_cel(_cel_event(_dry_run_event(phase)))}
         try:
-            failed = _contains_eval_error(program.evaluate(activation))
+            base_activation = program.new_activation()
+            base_activation.functions = base_activation.functions.new_child(
+                {"_%_": _validation_modulo}
+            )
+            evaluator = _ValidationEvaluator(program.ast, base_activation, budget)
+            failed = _contains_eval_error(evaluator.evaluate(activation), budget)
+        except _ValidationLimitExceeded:
+            return (
+                f"CEL policy: expression exceeds the validation work limit on a {phase.value} "
+                "event. Simplify the expression or reduce nested collection operations."
+            )
         except RecursionError:
             return (
                 f"CEL policy: expression is nested too deeply to evaluate a {phase.value} event."
@@ -462,6 +539,8 @@ POLICY_REGISTRY: list[dict[str, object]] = (
                             "The expression runs on every event type, so guard "
                             "type-specific fields with event.type; an expression that "
                             "fails to evaluate on any event type is rejected. "
+                            "Creation also limits source length to 16,384 characters "
+                            "and bounds validation work; simplify expensive expressions. "
                             "Example: "
                             'event.type == "tool_call" && event.data.name == "sys_os_shell" '
                             '? {"result": "DENY", "reason": "Shell blocked."} '

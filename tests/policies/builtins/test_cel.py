@@ -29,6 +29,8 @@ from omnigent.spec.types import (
     StateUpdateAction,
 )
 
+pytestmark = pytest.mark.usefixtures("restore_recursion_limit")
+
 # ── Map return: DENY ────────────────────────────────────────────
 
 
