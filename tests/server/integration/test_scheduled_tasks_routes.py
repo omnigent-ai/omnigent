@@ -8184,9 +8184,19 @@ async def test_turning_timers_off_stops_new_ones_but_still_cancels_existing_ones
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
 async def test_a_loop_replaces_the_callers_loop_and_stops_on_request(
-    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from omnigent.stores.conversation_store import sqlalchemy_store as conversation_sql
+
     session_id = _owned_session(db_uri)
+    SqlAlchemyConversationStore(db_uri).set_labels(session_id, {"unrelated": "leave alone"})
+    fetch_labels = conversation_sql._fetch_labels
+
+    def bounded_labels(*args: Any, **kwargs: Any) -> dict[str, str]:
+        labels = fetch_labels(*args, **kwargs)
+        assert "unrelated" not in labels
+        return labels
+
     _make_user(db_uri, "bob@example.com")
     SqlAlchemyPermissionStore(db_uri).grant("bob@example.com", session_id, LEVEL_EDIT)
     store = SqlAlchemyScheduledTaskStore(db_uri)
@@ -8199,9 +8209,11 @@ async def test_a_loop_replaces_the_callers_loop_and_stops_on_request(
         return resp.json()
 
     async def stop(email: str = "alice@example.com", **params: str) -> httpx.Response:
-        return await auth_client.delete(
-            f"/v1/sessions/{session_id}/timers", params=params, headers=_headers(email)
-        )
+        with monkeypatch.context() as bounded_stop:
+            bounded_stop.setattr(conversation_sql, "_fetch_labels", bounded_labels)
+            return await auth_client.delete(
+                f"/v1/sessions/{session_id}/timers", params=params, headers=_headers(email)
+            )
 
     # The composer's loop beside an agent's own timer: the name carries the origin, and a
     # loop's prompt is what its firing sends visibly, where an agent's timer sends a hidden wake.
@@ -8396,6 +8408,18 @@ async def test_loop_listing_pages_stale_slots_and_batches_reads(
     assert (
         await auth_client.get(url, params={"origin": "loop", "limit": 101}, headers=_headers())
     ).status_code == 422
+
+    # Clear/rewind can commit its marker after authorization but before the page read.
+    list_labels = SqlAlchemyConversationStore.list_labels
+
+    def supersede_before_page(self: Any, *args: Any, **kwargs: Any) -> Any:
+        self.set_labels(session_id, {LOOP_TIMER_SUPERSEDED_LABEL_KEY: "1"})
+        return list_labels(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "list_labels", supersede_before_page)
+    reply = await auth_client.get(url, params={"origin": "loop"}, headers=_headers())
+    assert reply.status_code == 200, reply.text
+    assert reply.json() == {"loops": [], "next_cursor": None}
 
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
