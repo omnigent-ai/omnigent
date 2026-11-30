@@ -8078,6 +8078,13 @@ async def test_a_sub_agent_or_side_chat_timer_is_left_to_its_runner(
         "durable": False,
         "reason": "a sub-agent's or side chat's timers aren't saved",
     }
+    refused = await auth_client.post(
+        f"/v1/sessions/{child_id}/timers",
+        json={"seconds": 300, "repeat": True, "note": "check CI", "origin": "loop"},
+        headers=_headers(),
+    )
+    assert refused.status_code == 400, refused.text
+    assert "not supported in sub-agents or side chats" in refused.text
     assert SqlAlchemyScheduledTaskStore(db_uri).list(kinds=None) == []
 
 
@@ -8161,8 +8168,11 @@ async def test_turning_timers_off_stops_new_ones_but_still_cancels_existing_ones
         stopped = await client.delete(timers_url, params={"origin": "loop"}, headers=_headers())
         assert stopped.json() == {"status": "cancelled", "timer_id": loop.json()["timer_id"]}
     timer_id = created.json()["timer_id"]
-    off = _build_app(db_uri, tmp_path, persistent=True, timers=False)
+    off = _build_app(db_uri, tmp_path, persistent=True, timers=False, loops=True)
     async with _serve(off, mock_llm, tmp_path) as client:
+        info = (await client.get("/v1/info", headers=_headers())).json()
+        assert info["session_loops"] is True
+        assert info["session_loop_creation"] is False
         refused = await client.post(timers_url, json={"seconds": 600}, headers=_headers())
         cancelled = await client.delete(f"{timers_url}/{timer_id}", headers=_headers())
     assert refused.status_code == 400, refused.text
@@ -8330,7 +8340,8 @@ async def test_session_access_controls_loop_visibility_and_cancellation(
         assert store.get(timer_id) is None
         assert loop_timer_label_key("alice@example.com") not in labels
         assert (await auth_client.get(f"{url}?origin=loop", headers=headers)).json() == {
-            "loops": []
+            "loops": [],
+            "next_cursor": None,
         }
     else:
         assert store.get(timer_id).state == "active"
@@ -8338,27 +8349,84 @@ async def test_session_access_controls_loop_visibility_and_cancellation(
 
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
-async def test_replacement_names_a_live_loop_when_fence_reads_fail(
+async def test_loop_listing_pages_stale_slots_and_batches_reads(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_id = _owned_session(db_uri)
+    url = f"/v1/sessions/{session_id}/timers"
+    loops = set()
+    for user in ("alice@example.com", "bob@example.com"):
+        if user != "alice@example.com":
+            _make_user(db_uri, user)
+            SqlAlchemyPermissionStore(db_uri).grant(user, session_id, LEVEL_EDIT)
+        reply = await auth_client.post(
+            url,
+            json={"seconds": 300, "repeat": True, "note": "check CI", "origin": "loop"},
+            headers=_headers(user),
+        )
+        assert reply.status_code == 201, reply.text
+        loops.add(reply.json()["timer_id"])
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.set_labels(session_id, {"omnigent.loop_timer.0000000000000000": "1" * 32})
+    get_many = SqlAlchemyScheduledTaskStore.get_many
+    batches = []
+
+    def batch(self: Any, ids: list[str]) -> Any:
+        batches.append(ids)
+        return get_many(self, ids)
+
+    monkeypatch.setattr(SqlAlchemyScheduledTaskStore, "get_many", batch)
+    cursor = None
+    found = []
+    for page in range(3):
+        params = {"origin": "loop", "limit": 1}
+        if cursor is not None:
+            params["after"] = cursor
+        reply = await auth_client.get(url, params=params, headers=_headers())
+        assert reply.status_code == 200, reply.text
+        body = reply.json()
+        if page == 0:
+            assert body["loops"] == []
+            assert body["next_cursor"] is not None
+        found.extend(loop["timer_id"] for loop in body["loops"])
+        cursor = body["next_cursor"]
+    assert cursor is None
+    assert set(found) == loops and len(found) == 2
+    assert len(batches) == 3 and all(len(ids) == 1 for ids in batches)
+    assert (
+        await auth_client.get(url, params={"origin": "loop", "limit": 101}, headers=_headers())
+    ).status_code == 422
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+async def test_replacement_keeps_named_candidate_when_commit_ack_and_read_fail(
     auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     session_id = _owned_session(db_uri)
     url = f"/v1/sessions/{session_id}/timers"
     body = {"seconds": 300, "repeat": True, "note": "check CI", "origin": "loop"}
     first = (await auth_client.post(url, json=body, headers=_headers())).json()["timer_id"]
-    get_labels = SqlAlchemyConversationStore.get_labels
+    arm_loop = SqlAlchemyConversationStore.arm_loop
+    reads = []
 
-    def fail_fence_read(self: Any, session_id: str, keys: tuple[str, ...]) -> dict[str, str]:
-        if LOOP_TIMER_SUPERSEDED_LABEL_KEY in keys:
-            raise RuntimeError("fence read failed")
-        return get_labels(self, session_id, keys)
+    def lose_ack(self: Any, *args: Any) -> str | None:
+        arm_loop(self, *args)
+        raise RuntimeError("commit acknowledgement lost")
 
-    monkeypatch.setattr(SqlAlchemyConversationStore, "get_labels", fail_fence_read)
-    reply = await auth_client.post(url, json=body, headers=_headers())
-    assert reply.status_code == 201, reply.text
-    second = reply.json()["timer_id"]
-    assert reply.json()["replaced_timer_id"] == first
+    def fail_read(self: Any, session_id: str, keys: tuple[str, ...]) -> dict[str, str]:
+        reads.append(keys)
+        raise RuntimeError("slot read failed")
+
+    with monkeypatch.context() as failure:
+        failure.setattr(SqlAlchemyConversationStore, "arm_loop", lose_ack)
+        failure.setattr(SqlAlchemyConversationStore, "get_labels", fail_read)
+        with pytest.raises(RuntimeError, match="slot read failed"):
+            await auth_client.post(url, json=body, headers=_headers())
+    assert reads == [(loop_timer_label_key("alice@example.com"),)]
     named = SqlAlchemyConversationStore(db_uri).get_conversation(session_id).labels
-    assert named[loop_timer_label_key("alice@example.com")] == second
+    second = named[loop_timer_label_key("alice@example.com")]
+    assert second != first
+    assert SqlAlchemyScheduledTaskStore(db_uri).get(second).state == "paused"
     stopped = await auth_client.delete(url, params={"origin": "loop"}, headers=_headers())
     assert stopped.json() == {"timer_id": second, "status": "cancelled"}
 
@@ -8703,13 +8771,13 @@ async def test_the_automations_gate_does_not_hide_timers(
 
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
-@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize("committed", [False, True, "domain-error"])
 async def test_uncertain_loop_activation_is_reported_and_can_be_stopped(
     auth_app: FastAPI,
     auth_client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
-    committed: bool,
+    committed: bool | str,
 ) -> None:
     session_id = _owned_session(db_uri)
     url = f"/v1/sessions/{session_id}/timers"
@@ -8717,6 +8785,10 @@ async def test_uncertain_loop_activation_is_reported_and_can_be_stopped(
 
     def unavailable(self: Any, timer_id: str, **kwargs: Any) -> Any:
         if kwargs.get("state") == "active":
+            if committed == "domain-error":
+                from omnigent.errors import ErrorCode, OmnigentError
+
+                raise OmnigentError("Activation refused", code=ErrorCode.INVALID_INPUT)
             if committed:
                 update(self, timer_id, **kwargs)
             raise RuntimeError("activation acknowledgement unavailable")
@@ -8729,11 +8801,18 @@ async def test_uncertain_loop_activation_is_reported_and_can_be_stopped(
             json={"seconds": 300, "repeat": True, "note": "check CI", "origin": "loop"},
             headers=_headers(),
         )
-    assert response.status_code == 202, response.text
-    assert response.json()["status"] == "unknown"
-    timer_id = response.json()["timer_id"]
+    if committed == "domain-error":
+        assert response.status_code == 400, response.text
+        assert "Activation refused" in response.text
+        timer_id = SqlAlchemyConversationStore(db_uri).get_labels(
+            session_id, (loop_timer_label_key("alice@example.com"),)
+        )[loop_timer_label_key("alice@example.com")]
+    else:
+        assert response.status_code == 202, response.text
+        assert response.json()["status"] == "unknown"
+        timer_id = response.json()["timer_id"]
     tasks = SqlAlchemyScheduledTaskStore(db_uri)
-    assert tasks.get(timer_id).state == ("active" if committed else "paused")
+    assert tasks.get(timer_id).state == ("active" if committed is True else "paused")
     stopped = await auth_client.delete(url, params={"origin": "loop"}, headers=_headers())
     assert stopped.json() == {"timer_id": timer_id, "status": "cancelled"}
     assert tasks.get(timer_id) is None

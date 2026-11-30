@@ -782,12 +782,15 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
-    def get_conversation(self, conversation_id: str) -> Conversation | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         """
         Return the conversation, or ``None`` if it does not exist.
 
         :param conversation_id: Unique conversation identifier,
             e.g. ``"conv_abc123"``.
+        :param label_keys: Exact label keys to load; ``None`` loads all labels.
         :returns: The :class:`Conversation` if found, otherwise
             ``None``.
         """
@@ -1495,6 +1498,15 @@ class ConversationStore(ABC):
         :param key: The label key to remove, e.g. ``"omni_project"``.
         """
         ...
+
+    def list_labels(
+        self, conversation_id: str, *, prefix: str, limit: int, after: str | None = None
+    ) -> tuple[dict[str, str], str | None]:
+        """Page labels in key order, bounding both scanned and returned rows.
+
+        A short or empty filtered result may still have a continuation cursor.
+        """
+        raise NotImplementedError("This conversation store does not support label pagination")
 
     def get_labels(self, conversation_id: str, keys: tuple[str, ...]) -> dict[str, str]:
         """

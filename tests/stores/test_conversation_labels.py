@@ -12,6 +12,7 @@ tests land in Phase 3+.
 from __future__ import annotations
 
 import pytest
+from sqlalchemy import event
 
 from omnigent.entities import (
     MessageData,
@@ -489,3 +490,43 @@ def test_fork_does_not_inherit_archived_at_label(
     forked = conversation_store.get_conversation(fork.id)
     assert forked is not None
     assert ARCHIVED_AT_LABEL_KEY not in forked.labels
+
+
+def test_label_pages_use_key_ranges_and_exact_projection(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    conv = conversation_store.create_conversation()
+    conversation_store.set_labels(
+        conv.id, {"slot.a": "a", "slot.b": "b", "slot.c": "c", "other": "x"}
+    )
+    assert conversation_store.get_conversation(conv.id, label_keys=("other",)).labels == {
+        "other": "x"
+    }
+    queries = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            queries.append((statement, parameters))
+
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", capture)
+    try:
+        assert conversation_store.list_labels(conv.id, prefix="slot.", limit=2) == (
+            {"slot.a": "a", "slot.b": "b"},
+            "slot.b",
+        )
+    finally:
+        event.remove(conversation_store._conv_engine, "before_cursor_execute", capture)
+    assert len(queries) == 1
+    if conversation_store._conv_engine.dialect.name == "sqlite":
+        with conversation_store._conv_engine.connect() as conn:
+            statement, parameters = queries[0]
+            plan = str(conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all())
+        assert "SEARCH conversation_labels" in plan and "key>? AND key<?" in plan, plan
+        assert "TEMP B-TREE" not in plan, plan
+    # Deleting the cursor row must not invalidate the next page.
+    conversation_store.delete_label(conv.id, "slot.b")
+    assert conversation_store.list_labels(conv.id, prefix="slot.", limit=2, after="slot.b") == (
+        {"slot.c": "c"},
+        None,
+    )
+    assert conversation_store.list_labels(conv.id, prefix="missing.", limit=2) == ({}, None)

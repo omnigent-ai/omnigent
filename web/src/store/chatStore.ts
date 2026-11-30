@@ -7131,11 +7131,18 @@ async function reconcileOnReconnect(
       if (block.type !== "user_message" || isSystemUserContent(block.content)) continue;
       if (block.origin === undefined) {
         pending = pending.slice(1);
-        continue;
       }
-      const key = contentKeyOf(block.content);
-      const at = pending.findIndex((p) => p.replayed && contentKeyOf(p.content) === key);
-      if (at >= 0) pending = [...pending.slice(0, at), ...pending.slice(at + 1)];
+    }
+    // Native transcripts can rewrite text or prepend attachment markers. Only
+    // snapshot-replayed entries are owned by this snapshot, never live sends.
+    if (session.pendingInputs !== undefined) {
+      const queuedIds = new Set(session.pendingInputs.map((p) => p.pendingId));
+      const replayedBeforeFetch = new Set(
+        stateBeforeFetch.pendingUserMessages.filter((p) => p.replayed).map((p) => p.tempId),
+      );
+      pending = pending.filter(
+        (p) => !replayedBeforeFetch.has(p.tempId) || queuedIds.has(p.tempId),
+      );
     }
     if (pending !== shellSettlement.pendingUserMessages) patch.pendingUserMessages = pending;
     let nextBlocks = reconciledBlocks;
@@ -10323,41 +10330,39 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       return;
     }
     case "slash_command":
-      // Claude-native: a `/skill-name` or surfaced CLI command typed
-      // in the web composer round-trips through tmux → Claude TUI →
-      // transcript → `external_conversation_item` (type=slash_command)
-      // → `response.output_item.done`. The Omnigent server bypasses
-      // persistence for these (no `session.input.consumed` fires),
-      // so the optimistic bubble in `pendingUserMessages` would
-      // otherwise linger next to the rendered SlashCommandBlock
-      // until refresh. The receipt names the pending entry it settles,
-      // and only that bubble goes: a command nobody queued here (typed
-      // in the terminal, a /loop run) leaves every bubble alone.
       applyToConversation((s) => {
+        const receiptId = `item:${event.itemId}`;
+        if (s.settledCommandIds.includes(receiptId)) return {};
         const named = event.clearedPendingId;
-        if (named === null) return {};
-        if (named !== undefined) {
-          const at = s.pendingUserMessages.findIndex(
-            (p) => p.tempId === named || p.pendingId === named,
+        let at =
+          named == null
+            ? -1
+            : s.pendingUserMessages.findIndex((p) => p.tempId === named || p.pendingId === named);
+        if (at < 0 && named !== undefined) {
+          // Managed first inputs have no id; expired server entries lose theirs.
+          // Only a unique, accepted local command may use the text fallback.
+          const text = `/${event.name} ${event.arguments}`.replace(/\s+/g, " ").trim();
+          const matches = s.pendingUserMessages.flatMap((p, i) =>
+            p.posted &&
+            !p.replayed &&
+            !p.initialDraft &&
+            (named === null || p.pendingId === undefined) &&
+            (event.createdBy === undefined || event.createdBy === p.author) &&
+            messageContentText(p.content) === text
+              ? [i]
+              : [],
           );
-          if (at < 0) {
-            // Its send may still be posting; the reply settles it (see `send`).
-            return {
-              settledCommandIds: [...s.settledCommandIds, named].slice(-MAX_SETTLED_SHELL_INPUTS),
-            };
-          }
-          return {
-            pendingUserMessages: [
-              ...s.pendingUserMessages.slice(0, at),
-              ...s.pendingUserMessages.slice(at + 1),
-            ],
-          };
+          if (matches.length === 1) at = matches[0]!;
         }
-        // No owner named (a composer skill's receipt, an older server): pop the
-        // FIFO head to ack the local send, unless it is a draft still held here.
-        if (s.pendingUserMessages.length === 0 || s.pendingUserMessages[0]?.initialDraft) return {};
-        const [, ...rest] = s.pendingUserMessages;
-        return { pendingUserMessages: rest };
+        if (named === undefined && !s.pendingUserMessages[0]?.initialDraft) at = 0;
+        return {
+          pendingUserMessages:
+            at < 0 ? s.pendingUserMessages : s.pendingUserMessages.filter((_, i) => i !== at),
+          // A named receipt can beat its POST reply; repeated receipts are inert.
+          settledCommandIds: [...s.settledCommandIds, receiptId, ...(named ? [named] : [])].slice(
+            -MAX_SETTLED_SHELL_INPUTS,
+          ),
+        };
       });
       return;
     case "terminal_command": {

@@ -1672,6 +1672,18 @@ in-flight HTTP roundtrip rather than the full turn duration. Clients
 should rely on `session.input.consumed` events and item-id dedupe
 against the snapshot to reconcile accepted inputs.
 
+User message items and `session.input.consumed` may carry `origin` (for example,
+`"loop"`). It identifies a generated prompt: it can label the message, but must
+not acknowledge an unrelated human send via FIFO. Reconnect should reconcile
+snapshot-replayed entries by `pending_inputs` ids, since native transcript text
+can differ from the submitted content.
+
+Native slash-command receipts carry `cleared_pending_id`: a string names the
+acknowledged entry; null means the server correlated no pending entry (including
+expired correlation); absent means a legacy receipt. A client may reconcile a
+unique, accepted local command by text when its id is unavailable, but should
+preserve ambiguous duplicates and unsent drafts. Correlation is ephemeral.
+
 Native shell-mode inputs (`!cmd`) settle when the matching `terminal_command`
 input is persisted. Its output does not acknowledge an input, and no
 `session.input.consumed` event is emitted for the shell command. Clients should

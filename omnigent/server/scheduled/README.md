@@ -464,15 +464,10 @@ overhead are not worth handling rare interruptions. Successfully armed loops
 survive server and runner restarts using existing timer rows and conversation
 labels. A candidate stays paused until the session names it, then becomes active.
 
-| Accepted limitation | Complexity and overhead avoided |
-| --- | --- |
-| Interrupted setup can leave an unknown result or paused timer; stop and re-arm after recovery. | An operation journal, recovery workers, a status API, and client polling. |
-| An unnamed paused timer may need manual cleanup by ID. | A background orphan-discovery and cleanup job. |
-| Failed replacement or a refused first prompt does not restore the previous loop. | Rollback across the session slot, timer storage, and prompt delivery. |
-| A prompt already in flight may arrive after stop or during a session move. | Coordinated cancellation and a wait for runner acknowledgements. |
-| Failed occurrences are not individually retried. | A per-occurrence retry queue and delivery deduplication. |
-| Clear/rewind completes even if loop cleanup fails; stop any surviving loop in the old session. | Persistent move phases, loop-specific rollback, and required cleanup writes that can fail core session commands. |
-| Native move notifications can be lost after bounded retries or a bridge restart. | A persistent notification outbox and replay worker. |
+See [loop tradeoffs](../../../docs/AUTOMATIONS.md) for the
+accepted interruption cases and the recovery machinery they avoid. Successful
+cleanup permanently disables loops on the source session, including after resume;
+the successor starts with empty slots.
 
 After placement succeeds, clear/rewind attempts one superseded-label write before
 redirecting. It logs and ignores cleanup errors, including in sessions without
