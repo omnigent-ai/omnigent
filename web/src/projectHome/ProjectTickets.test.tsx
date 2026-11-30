@@ -602,6 +602,22 @@ describe("Project ticket board", () => {
     expect(within(lanes[0]!).queryByRole("link")).toBeNull();
   });
 
+  it("marks lane counts with + while a stage has more to load", async () => {
+    ticket = { ...ticket, labels: [{ key: "kind", value: "fix" }] };
+    vi.mocked(api.listTickets).mockImplementation(async (_projectId, options) => ({
+      data: options?.stage_id === ticket.stage_id ? [ticket] : [],
+      has_more: options?.stage_id === ticket.stage_id,
+      last_id: ticket.id,
+    }));
+    renderBoard(
+      <ProjectTicketBoard projectName="Shipping" selectedTicketId={null} />,
+      "/?group=kind",
+    );
+    const lane = await screen.findByTestId("ticket-board-lane");
+    expect(within(lane).getByRole("button", { name: /fix/ })).toHaveTextContent("fix1+");
+    expect(screen.getByRole("button", { name: /Load more in/ })).toBeInTheDocument();
+  });
+
   it("shows a shared link's grouping without changing the saved choice", async () => {
     ticket = { ...ticket, labels: [{ key: "kind", value: "fix" }] };
     renderBoard(

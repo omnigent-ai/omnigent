@@ -486,6 +486,8 @@ function GroupedTicketBoard({
   const pending = stages.some(
     (stage) => loads[stage.id]?.tickets == null && !loads[stage.id]?.error,
   );
+  // Lanes cover what has loaded; "+" says a stage still has more, as its header does.
+  const moreToLoad = shownStages.some((stage) => loads[stage.id]?.hasNextPage);
   const columns = { gridTemplateColumns: `repeat(${shownStages.length}, minmax(13rem, 1fr))` };
   return (
     <div
@@ -561,6 +563,7 @@ function GroupedTicketBoard({
                   <span className={cn(lane.empty && "text-muted-foreground")}>{lane.label}</span>
                   <span className="font-normal text-muted-foreground tabular-nums">
                     {lane.tickets.length}
+                    {moreToLoad && "+"}
                   </span>
                 </button>
               </h3>
@@ -586,7 +589,7 @@ function GroupedTicketBoard({
             </section>
           );
         })}
-        {shownStages.some((stage) => loads[stage.id]?.hasNextPage) && (
+        {moreToLoad && (
           <div className="grid gap-3" style={columns}>
             {shownStages.map((stage) =>
               loads[stage.id]?.hasNextPage ? (
