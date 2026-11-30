@@ -28,6 +28,26 @@ const claims = new Map<string, Set<SpeculativeClaim>>();
 const watched = new WeakSet<QueryClient>();
 // The promotions under way by their query's hash: the lower read's cancel, until it reads again.
 const promotions = new Map<string, Promise<unknown>>();
+// Reads being handed from one view to the next, by their query's hash, with how many holds each
+// has: a promotion would cancel the read the next view is about to take over.
+const handedOff = new Map<string, number>();
+
+/**
+ * Keep `queryKey`'s reads from being read again at a higher priority until the returned function
+ * is called, so a view that takes one over finds it still running.
+ */
+export function keepReadThroughHandOff(queryKey: readonly unknown[]): () => void {
+  const hash = hashKey(queryKey);
+  handedOff.set(hash, (handedOff.get(hash) ?? 0) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const left = (handedOff.get(hash) ?? 1) - 1;
+    if (left > 0) handedOff.set(hash, left);
+    else handedOff.delete(hash);
+  };
+}
 
 /** An observer's `meta`, naming the priority it wants its reads at. */
 export function readPriorityMeta(priority: CodeHostReadPriority): Record<string, string> {
@@ -208,6 +228,7 @@ function newestInFlight(hash: string): ReadInFlight | null {
  */
 export function promoteRead(client: QueryClient, queryKey: readonly unknown[]): boolean {
   const hash = hashKey(queryKey);
+  if (handedOff.has(hash)) return false;
   const inFlight = newestInFlight(hash);
   if (inFlight === null) return false;
   const wanted = observedReadPriority(client, queryKey);
@@ -246,4 +267,5 @@ export function resetReadPrioritiesForTests(): void {
   readsInFlight.clear();
   claims.clear();
   promotions.clear();
+  handedOff.clear();
 }
