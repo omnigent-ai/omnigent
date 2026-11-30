@@ -588,20 +588,41 @@ def _status_edges(server: _RecordingServerClient) -> list[tuple[str, str]]:
     ]
 
 
+_OLD_SESSION_ENDINGS = {
+    "succeeded": _ev("session.execution.succeeded", sessionID=_SESSION),
+    "interrupted": _ev("session.execution.interrupted", sessionID=_SESSION, reason="shutdown"),
+}
+
+
 @pytest.mark.parametrize(
-    ("new_session_runs", "expected"),
+    ("new_session_runs", "old_ending", "expected_statuses", "expected_interruptions"),
     [
-        (True, [("running", "msg_old"), ("running", "msg_new"), ("idle", "msg_new")]),
-        (False, [("running", "msg_old"), ("idle", "msg_old")]),
+        (
+            True,
+            "succeeded",
+            [("running", "msg_old"), ("running", "msg_new"), ("idle", "msg_new")],
+            [],
+        ),
+        (
+            True,
+            "interrupted",
+            [("running", "msg_old"), ("running", "msg_new"), ("idle", "msg_new")],
+            [],
+        ),
+        (False, "succeeded", [("running", "msg_old"), ("idle", "msg_old")], []),
+        (False, "interrupted", [("running", "msg_old"), ("idle", "msg_old")], ["msg_old"]),
     ],
 )
 async def test_previous_session_finishing_never_settles_the_new_session_turn(
-    new_session_runs: bool, expected: list[tuple[str, str]]
+    new_session_runs: bool,
+    old_ending: str,
+    expected_statuses: list[tuple[str, str]],
+    expected_interruptions: list[str],
 ) -> None:
     """A previous session's turn settles the web only while the new session is idle."""
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     fwd = _forwarder(server, opencode)
-    old_turn = _live_text_turn("msg_old", "old reply")
+    old_turn = [*_live_text_turn("msg_old", "old reply")[:-1], _OLD_SESSION_ENDINGS[old_ending]]
     new_turn = _live_text_turn("msg_new", "new reply", session_id="ses_next")
     for event in old_turn[:2]:
         await fwd.handle_event(event)
@@ -615,5 +636,11 @@ async def test_previous_session_finishing_never_settles_the_new_session_turn(
         for event in new_turn[2:]:
             await fwd.handle_event(event)
 
-    assert _status_edges(server) == expected
+    assert _status_edges(server) == expected_statuses
+    interruptions = [
+        body["data"]["response_id"]
+        for _u, body in server.posts
+        if body["type"] == "external_session_interrupted"
+    ]
+    assert interruptions == expected_interruptions
     assert "old reply" in _assistant_texts(server)

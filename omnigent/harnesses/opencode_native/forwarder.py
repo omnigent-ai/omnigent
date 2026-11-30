@@ -1329,7 +1329,7 @@ class OpenCodeNativeForwarder:
         turn = await self._active_turn(event)
         if turn is None:
             return
-        if event.data.get("reason") != "user":
+        if event.data.get("reason") != "user" and not self._yields_to_current_root(turn):
             await self._post_event(
                 _EXTERNAL_SESSION_INTERRUPTED,
                 {"response_id": self._response_id(turn, turn.assistant_message_id)},
