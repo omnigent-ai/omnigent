@@ -21,7 +21,10 @@ vi.mock("@/lib/pullRequestRpc", async (importOriginal) => ({
 
 import type { WorkspaceClient } from "@/lib/workspaceApi";
 
-import { COMPLETION_SEARCH_DELAY_MS, usePullRequestCompletions } from "./pullRequestCompletionSearch";
+import {
+  COMPLETION_SEARCH_DELAY_MS,
+  usePullRequestCompletions,
+} from "./pullRequestCompletionSearch";
 
 const PR = "https://github.com/acme/app/pull/1";
 

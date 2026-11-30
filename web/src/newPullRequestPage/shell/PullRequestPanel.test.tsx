@@ -3325,7 +3325,6 @@ describe("on the new pull request page", () => {
     });
   });
 
-  /** Answer the session's review-thread read with one resolved, outdated thread, on `path`. */
   /** The panel's review-thread read is mounted but switched off, so no read can start later. */
   function expectReviewThreadsOff(client: QueryClient) {
     const mounted = client
@@ -3336,6 +3335,7 @@ describe("on the new pull request page", () => {
     expect(mounted.map((query) => query.isActive())).not.toContain(true);
   }
 
+  /** Answer the session's review-thread read with one resolved, outdated thread, on `path`. */
   function serveReviewThreads(path = "devtools/server/src/edge.rs") {
     state.info!.data!.capabilities = {
       ...state.info!.data!.capabilities,
@@ -7682,10 +7682,12 @@ describe("pull request list", () => {
       const { client, rerender } = renderPanel();
       await screen.findByText("+2.2k");
       // Rerenders hand the list fresh arrays, as live host answers do; no host head moved.
-      for (let pass = 0; pass < 3; pass += 1) {
-        rerender(<PullRequestPanel conversationId="conv_1" />);
-        await expectNoNewStatsRead(client, 1);
-      }
+      rerender(<PullRequestPanel conversationId="conv_1" />);
+      await expectNoNewStatsRead(client, 1);
+      rerender(<PullRequestPanel conversationId="conv_1" />);
+      await expectNoNewStatsRead(client, 1);
+      rerender(<PullRequestPanel conversationId="conv_1" />);
+      await expectNoNewStatsRead(client, 1);
     });
 
     it("joins the read a stale cache starts after a refresh instead of restarting it", async () => {
@@ -7733,6 +7735,8 @@ describe("pull request list", () => {
       held = new Promise<void>((resolve) => {
         release = resolve;
       });
+      // A failed check still lets the held read finish.
+      onTestFinished(() => release());
 
       // The cached stats age past the list's 30 seconds, as between polls or on resume.
       for (const query of client
@@ -7749,9 +7753,12 @@ describe("pull request list", () => {
       rerender(<PullRequestPanel conversationId="conv_1" />);
       await waitFor(() => expect(statsCalls()).toHaveLength(2));
       // The read re-enabling starts already covers the new heads: one read, not two.
-      await act(async () => {
-        release();
-      });
+      act(() => release());
+      await waitFor(() =>
+        expect(
+          client.isFetching({ queryKey: ["github-fast-track", "pull_request_list_stats"] }),
+        ).toBe(0),
+      );
       await expectNoNewStatsRead(client, 2);
     });
 
@@ -8178,18 +8185,12 @@ describe("Commits tab", () => {
     const answers = new Map<string, unknown>();
     const back = () =>
       userEvent.click(screen.getByRole("button", { name: "All pull requests (3)" }));
-    /** Every check of whether a shown PR's account can read commits has answered. */
-    const commitsChecksSettled = async (client: QueryClient) => {
-      await waitFor(() => {
-        const checking = client
-          .getQueryCache()
-          .findAll({ queryKey: ["github-fast-track", "account_status"] })
-          .filter((check) => check.getObserversCount() > 0 && check.isActive())
-          .filter((check) => check.state.status === "pending");
-        expect(checking).toEqual([]);
-      });
-      await act(async () => {});
-    };
+    /** Mounted checks of whether a PR's account can read commits, still waiting to learn it. */
+    const commitsChecksAwaitingAccount = (client: QueryClient) =>
+      client
+        .getQueryCache()
+        .findAll({ queryKey: ["github-fast-track", "account_status"] })
+        .filter((check) => check.queryKey[2] === undefined && check.getObserversCount() > 0);
 
     it("keeps Commits asked for while the next PR is still being read", async () => {
       installShell(CAPABLE);
@@ -8203,7 +8204,9 @@ describe("Commits tab", () => {
       const answered = answers.get(NEXT);
       answers.set(NEXT, { isLoading: true, isFetching: true, error: null });
       await userEvent.click(row(6002));
-      await commitsChecksSettled(client);
+      // The panel shows the next PR: its Commits check waits for the PR's account, then effects run.
+      await waitFor(() => expect(commitsChecksAwaitingAccount(client)).toHaveLength(1));
+      await act(async () => {});
       if (answered) answers.set(NEXT, answered);
       else answers.delete(NEXT);
       rerender(<PullRequestPanel conversationId="conv_1" />);
@@ -8248,7 +8251,7 @@ describe("Commits tab", () => {
 
     it("carries the section it fell back to, where the PR it showed couldn't show Commits", async () => {
       installShell(CAPABLE);
-      const { client } = renderPanel();
+      renderPanel();
       await userEvent.click(
         await screen.findByRole("button", { name: "acme/app #6000 — chore: dummy PR" }),
       );
@@ -8259,8 +8262,8 @@ describe("Commits tab", () => {
         "aria-selected",
         "true",
       );
-      // Once it's settled that this PR can't show Commits, not while that's still being read.
-      await commitsChecksSettled(client);
+      // Summary shows once it's settled that this PR can't show Commits; let that render's effects run.
+      await act(async () => {});
       await back();
       await userEvent.click(row(6002));
       expect(await screen.findByRole("tab", { name: "Summary" })).toHaveAttribute(

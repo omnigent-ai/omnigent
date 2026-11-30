@@ -547,11 +547,11 @@ describe("storage retention", () => {
     );
     // One write gives the stored entry; the other 499 are copies of it, each a millisecond newer.
     writeViewed(keys[0], { "a.ts": ["h"] });
-    const stored = JSON.parse(localStorage.getItem(keys[0])!) as { updatedAt: number };
+    const seed = JSON.parse(localStorage.getItem(keys[0])!) as { updatedAt: number };
     keys.slice(1, 500).forEach((entryKey, index) => {
       localStorage.setItem(
         entryKey,
-        JSON.stringify({ ...stored, updatedAt: stored.updatedAt + index + 1 }),
+        JSON.stringify({ ...seed, updatedAt: seed.updatedAt + index + 1 }),
       );
     });
     vi.advanceTimersByTime(500);
