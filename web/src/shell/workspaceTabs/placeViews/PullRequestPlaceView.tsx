@@ -13,7 +13,7 @@ import {
 import { useShowPullRequests } from "@/shell/FileViewerContext";
 import type { PullRequestTabsMode } from "@/newPullRequestPage/shell/PullRequestPanel";
 import { usePullRequestListToggleCommand } from "@/shell/PullRequestListToggle";
-import type { PullRequestPanelView, PullRequestSubtab } from "@/shell/pullRequestPanelView";
+import type { PullRequestPanelView } from "@/shell/pullRequestPanelView";
 import { SidebarPullRequestPanel } from "@/shell/SidebarPullRequestPanel";
 
 import { samePlace, type OpenOptions } from "../planOpen";
@@ -96,11 +96,6 @@ export function PullRequestPlaceView({
   latestRun.current = run;
   const latestPlace = useRef(place);
   latestPlace.current = place;
-  // The section the tab's pull request showed last, for the next one chosen while only the list shows.
-  const lastPullRequestSection = useRef<PullRequestSubtab>("summary");
-  useEffect(() => {
-    if (place.kind === "pull") lastPullRequestSection.current = place.view;
-  }, [place]);
   const latestListFits = useRef(false);
   latestListFits.current = listFits;
   // A plain click shows the pull request here, beside the list; ⌘-click opens a tab behind.
@@ -109,21 +104,14 @@ export function PullRequestPlaceView({
       if (!showPullRequests) return;
       // ⌘-click opens its tab behind the list, ⇧⌘-click opens or selects it in front.
       if (options?.background || options?.foreground) {
-        const section = chosenPullRequestSection(
-          latestPlace.current,
-          lastPullRequestSection.current,
-        );
+        const section = chosenPullRequestSection(latestPlace.current);
         showPullRequests(
           { kind: "pull", url, view: section },
           { classic: "stay", background: !!options.background },
         );
         return;
       }
-      const step = listedPullRequestChosen(
-        latestPlace.current,
-        url,
-        lastPullRequestSection.current,
-      );
+      const step = listedPullRequestChosen(latestPlace.current, url);
       // How many PRs the list shows as linked decides whether opening one folds it.
       if (step.type !== "none") pullRequestOpening(conversationId, options?.linkedCount);
       // Where focus lands once the open settled whether the list stays, such as folded for the only PR.
