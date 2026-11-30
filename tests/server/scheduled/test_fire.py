@@ -218,6 +218,9 @@ class FakeScheduledTaskStore:
             (t for t in self._rows.values() if t.id == scheduled_task_id), None
         )
 
+    def admit_scheduled_startup(self, task: ScheduledTask, *, now: int) -> bool:
+        return True
+
     def update(self, scheduled_task_id: str, **kwargs: Any) -> ScheduledTask | None:
         self.update_workspace_ids.append(current_workspace_id())
         self.updates.append({"id": scheduled_task_id, **kwargs})
@@ -531,6 +534,7 @@ class _FakeHost:
     sandbox_provider: str | None = None
     # A dormant managed host still has its provider, even without a sandbox id.
     sandbox_id: str | None = None
+    deleted_at: int | None = None
 
 
 class _FakeSandboxConfig:
@@ -562,8 +566,9 @@ class FakeHostStore:
     def __init__(self, hosts: dict[str, _FakeHost] | None = None) -> None:
         self.hosts = hosts or {}
 
-    def get_host(self, host_id: str) -> _FakeHost | None:
-        return self.hosts.get(host_id)
+    def get_host(self, host_id: str, *, include_deleted: bool = False) -> _FakeHost | None:
+        host = self.hosts.get(host_id)
+        return host if host is None or include_deleted or host.deleted_at is None else None
 
     def list_hosts(self, owner: str) -> list[_FakeHost]:
         # Mirrors the real store: most-recently-active first. Insertion order in
@@ -3513,6 +3518,37 @@ def _sandbox_continue_task(**overrides: Any) -> ScheduledTask:
     }
     fields.update(overrides)
     return _task(**fields)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_failed_session", [False, True])
+async def test_a_deleted_sandbox_host_fails_before_creating_or_replacing_a_session(
+    has_failed_session: bool,
+) -> None:
+    from omnigent.server.startup_inputs import STARTUP_LABEL
+
+    task = _sandbox_continue_task(session_id="conv_prev" if has_failed_session else None)
+    own = continued_sandbox_host_id(task.id, task.workspace_id)
+    hosts = FakeHostStore(
+        {own: _FakeHost(own, "local", sandbox_provider="agent_sandbox", deleted_at=1)}
+    )
+    conversations = _ExistingConversationStore(
+        _continued_session(
+            host_id=None,
+            workspace=None,
+            labels={fire_mod.SCHEDULED_TASK_ORIGIN_LABEL_KEY: task.id, STARTUP_LABEL: "failed"},
+        )
+    )
+    store = FakeScheduledTaskStore(rows={"task_1": task})
+    launched = await _fire_once(_deps(store, conversation_store=conversations, host_store=hosts))
+
+    assert launched == []
+    assert conversations.created == []
+    assert conversations.deleted == []
+    assert store.released == []
+    assert [(run["status"], run["error_code"]) for run in store.runs] == [
+        ("failed", "sandbox_host_deleted")
+    ]
 
 
 @pytest.mark.asyncio

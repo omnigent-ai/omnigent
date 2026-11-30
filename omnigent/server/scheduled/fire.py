@@ -746,6 +746,20 @@ async def _trigger_fire(
             )
             return _FireResult.INACTIVE
 
+        if (
+            require_active
+            and task.execution_target == "managed_sandbox"
+            and not await asyncio.to_thread(
+                deps.scheduled_task_store.admit_scheduled_startup, task, now=int(time.time())
+            )
+        ):
+            stored = await asyncio.to_thread(deps.scheduled_task_store.get, scheduled_task_id)
+            return (
+                _FireResult.INACTIVE
+                if stored is None or stored.state != "active"
+                else _FireResult.IN_FLIGHT
+            )
+
     key = (workspace_id, scheduled_task_id)
     if key in _IN_FLIGHT_TASKS:
         _logger.info("scheduled fire: task %s already in flight — skipping", scheduled_task_id)
@@ -844,6 +858,23 @@ async def _run_fire_for_task(
             error_code="unsupported_target",
         )
         return
+
+    if managed and task.session_mode == "continue" and deps.host_store is not None:
+        start_fire_stage("host_validation")
+        host = await asyncio.to_thread(
+            deps.host_store.get_host,
+            continued_sandbox_host_id(task.id, task.workspace_id),
+            include_deleted=True,
+        )
+        if host is not None and host.deleted_at is not None:
+            await recorder.finish(
+                "failed",
+                conversation_id=task.session_id,
+                error="the automation's sandbox host is being deleted; wait for cleanup to finish "
+                "before resuming the automation",
+                error_code="sandbox_host_deleted",
+            )
+            return
 
     if task.continues_session and not is_one_time_rule(task.rrule):
         # A one-time task, such as a reminder, belongs to its session: with the

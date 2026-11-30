@@ -105,6 +105,36 @@ _FINISHED_RUN_STATUSES = {
 _TIMER_KIND = encode_scheduled_task_kind("timer")
 # Runs a timer's claim reads and cleans up; one firing at a time leaves at most one.
 _TIMER_HISTORY_READ_LIMIT = 2
+_STARTUP_RETRY_NAMESPACE = "__scheduled_task_retry__"
+_STARTUP_RETRY_ERROR_CODES = frozenset(
+    {
+        "sandbox_create_failed",
+        "sandbox_registration_timeout",
+        "runner_start_failed",
+        "launch_failed",
+        "session_create_failed",
+        "session_cleanup_failed",
+    }
+)
+_PERMANENT_STARTUP_ERROR_CODES = frozenset({"sandbox_host_deleted"})
+_STARTUP_RETRY_RESET_FIELDS = (
+    "prompt",
+    "rrule",
+    "timezone",
+    "agent_id",
+    "execution_target",
+    "host_id",
+    "workspace",
+    "base_branch",
+    "session_mode",
+    "session_id",
+    "source_session_id",
+    "workflow_id",
+    "model_override",
+    "reasoning_effort",
+    "permission_mode",
+    "mcp_services",
+)
 # Run now requests awaiting a claim; ordered like the expired-claims index.
 _PENDING_RUN_FILTER = (
     SqlScheduledTaskRun.status == encode_scheduled_task_run_status("scheduled"),
@@ -638,6 +668,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             ):
                 require_active_account(session, row.user_id, generation=row.account_generation)
             schedule_before = (row.rrule, row.timezone, row.state)
+            retry_inputs_before = tuple(
+                getattr(row, field) for field in _STARTUP_RETRY_RESET_FIELDS
+            )
             trigger_before = is_trigger_automation(_to_entity(row))
             changed = False
             if name is not None and row.name != name:
@@ -726,6 +759,12 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             )
             if (row.rrule, row.timezone, row.state) != schedule_before or trigger_changed:
                 self._refresh_schedule(row, updated_at)
+            if state == "active" or retry_inputs_before != tuple(
+                getattr(row, field) for field in _STARTUP_RETRY_RESET_FIELDS
+            ):
+                self._reset_startup_retry(session, row)
+                if state == "active":
+                    self._refresh_schedule(row, updated_at)
             if changed:
                 row.updated_at = updated_at
             session.flush()
@@ -832,6 +871,13 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 row.state = encode_scheduled_task_state("deleted")
                 row.next_run_at = None
                 row.updated_at = now_epoch()
+                session.execute(
+                    delete(SqlPreference).where(
+                        SqlPreference.workspace_id == current_workspace_id(),
+                        SqlPreference.user_id == _STARTUP_RETRY_NAMESPACE,
+                        SqlPreference.key == row.id,
+                    )
+                )
             if host is not None and retained is not None and retained.value == scheduled_task_id:
                 delete_unused_host_in_session(session, host)
             return removed
@@ -1338,6 +1384,89 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
 
     # ── Database scheduler ───────────────────────────────────────
 
+    def _startup_history(
+        self, session: Session, row: SqlScheduledTask
+    ) -> builtins.list[SqlScheduledTaskRun]:
+        return list(
+            session.scalars(
+                select(SqlScheduledTaskRun)
+                .where(
+                    SqlScheduledTaskRun.workspace_id == row.workspace_id,
+                    SqlScheduledTaskRun.scheduled_task_id == row.id,
+                    SqlScheduledTaskRun.status.in_(
+                        [
+                            encode_scheduled_task_run_status(s)
+                            for s in ("failed", "running", "succeeded")
+                        ]
+                    ),
+                )
+                .order_by(SqlScheduledTaskRun.scheduled_at.desc(), SqlScheduledTaskRun.id.desc())
+                .limit(self._startup_failure_limit)
+            )
+        )
+
+    def _reset_startup_retry(self, session: Session, row: SqlScheduledTask) -> None:
+        # Keep run outcomes immutable when an owner edits or resumes an automation.
+        upsert_preference_row(
+            session,
+            user_id=_STARTUP_RETRY_NAMESPACE,
+            key=row.id,
+            value=json.dumps([run.id for run in self._startup_history(session, row)]),
+        )
+
+    def _admit_scheduled_startup(self, session: Session, row: SqlScheduledTask, now: int) -> bool:
+        if row.execution_target != encode_scheduled_task_execution_target(
+            "managed_sandbox"
+        ) or row.kind != encode_scheduled_task_kind("automation"):
+            return True
+        reset = session.get(SqlPreference, (row.workspace_id, _STARTUP_RETRY_NAMESPACE, row.id))
+        ignored = set(json.loads(reset.value)) if reset is not None else set()
+        failures = []
+        for run in self._startup_history(session, row):
+            if (
+                run.id in ignored
+                or run.status != encode_scheduled_task_run_status("failed")
+                or run.error_code
+                not in _STARTUP_RETRY_ERROR_CODES | _PERMANENT_STARTUP_ERROR_CODES
+            ):
+                break
+            failures.append(run)
+        if not failures:
+            return True
+        if (
+            len(failures) >= self._startup_failure_limit
+            or failures[0].error_code in _PERMANENT_STARTUP_ERROR_CODES
+        ):
+            row.state = encode_scheduled_task_state("paused")
+            row.next_run_at = None
+            row.updated_at = now
+            _logger.warning(
+                "Paused task %s after %s consecutive startup failures", row.id, len(failures)
+            )
+            return False
+        latest = failures[0]
+        failed_at = latest.finished_at or latest.fired_at or latest.scheduled_at
+        retry_at = failed_at + min(
+            self._startup_initial_seconds * 2 ** (len(failures) - 1), self._startup_max_seconds
+        )
+        if now >= retry_at:
+            return True
+        if row.next_run_at is not None:
+            row.next_run_at = max(row.next_run_at, retry_at)
+        return False
+
+    def admit_scheduled_startup(self, task: ScheduledTask, *, now: int) -> bool:
+        if task.workspace_id != current_workspace_id():
+            return False
+
+        def write(session: Session) -> bool:
+            row = session.get(SqlScheduledTask, (task.workspace_id, task.id), with_for_update=True)
+            if row is None or _to_entity(row) != task or task.state != "active":
+                return False
+            return self._admit_scheduled_startup(session, row, now)
+
+        return run_write_transaction(self._session_immediate, "admit_scheduled_startup", write)
+
     def _cursor_after(
         self,
         columns: tuple[Any, ...],
@@ -1614,6 +1743,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         def write(session: Session) -> ScheduledTaskRun | None:
             row = session.get(SqlScheduledTask, (task.workspace_id, task.id), with_for_update=True)
             if row is None or _to_entity(row) != task:
+                return None
+            if not self._admit_scheduled_startup(session, row, now):
                 return None
             if row.kind == _TIMER_KIND and not _clear_timer_history(session, row):
                 # The previous firing is still on its way; a later poll claims this one.

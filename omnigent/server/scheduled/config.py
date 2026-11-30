@@ -11,6 +11,9 @@ class ScheduledTaskSchedulerConfig(BaseModel):
     model_config = ConfigDict(strict=True, frozen=True, extra="forbid", allow_inf_nan=False)
 
     startup_retry_seconds: float = Field(default=30, gt=0)
+    startup_failure_limit: int = Field(default=5, gt=0, le=100)
+    startup_backoff_seconds: int = Field(default=60, gt=0)
+    startup_max_backoff_seconds: int = Field(default=3600, gt=0)
     # Short enough for a timer of a few minutes to fire close to its time.
     poll_seconds: float = Field(default=15, gt=0)
     renewal_seconds: float = Field(default=30, gt=0)
@@ -21,6 +24,10 @@ class ScheduledTaskSchedulerConfig(BaseModel):
 
     @model_validator(mode="after")
     def check_renewal_interval(self) -> Self:
+        if self.startup_max_backoff_seconds < self.startup_backoff_seconds:
+            raise ValueError(
+                "startup_max_backoff_seconds must be at least startup_backoff_seconds"
+            )
         if self.renewal_seconds >= self.lease_seconds:
             raise ValueError(
                 "renewal_seconds must be shorter than lease_seconds so startup leases "

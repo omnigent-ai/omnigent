@@ -2238,9 +2238,18 @@ def create_app(
     scheduler_settings = resolved_server_config.get("scheduled_task_scheduler")
     if not automations_v2_enabled:
         scheduler_settings = (
-            {"startup_retry_seconds": scheduler_settings["startup_retry_seconds"]}
+            {
+                key: value
+                for key, value in scheduler_settings.items()
+                if key
+                in {
+                    "startup_retry_seconds",
+                    "startup_failure_limit",
+                    "startup_backoff_seconds",
+                    "startup_max_backoff_seconds",
+                }
+            }
             if isinstance(scheduler_settings, dict)
-            and "startup_retry_seconds" in scheduler_settings
             else {}
         )
     dispatch_config = (
@@ -2252,6 +2261,12 @@ def create_app(
     )
     if isinstance(scheduled_task_store, ScheduledTaskDispatchStore):
         scheduled_task_store.configure_dispatch(automations_v2_enabled)
+    if isinstance(scheduled_task_store, ScheduledTaskStore):
+        scheduled_task_store.configure_startup_retry(
+            failure_limit=dispatch_config.startup_failure_limit,
+            initial_seconds=dispatch_config.startup_backoff_seconds,
+            max_seconds=dispatch_config.startup_max_backoff_seconds,
+        )
     resolved_extension_state = _resolve_extension_state(extension_state)
     extension_bundles, extension_asset_errors = _resolve_extension_assets(resolved_extension_state)
 
