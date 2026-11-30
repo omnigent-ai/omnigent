@@ -581,8 +581,8 @@ and opens the composer with its prompt`).
 - Hover the host chip to see the selected host or sandbox and its connection.
 - Pick a harness, then open its configuration for model, effort (Codex, Claude,
   Pi, Devin), and permission mode before the session exists. Ctrl+Shift+M also
-  opens the agent/model picker here. Genie is under **Other…** and shows effort
-  but no model list.
+  opens the agent/model picker here. Genie is under **Other…** and shows no
+  model list; like the other Agent SDK harnesses, it has no effort choice here.
 - Press Ctrl+Alt+M or Ctrl+Alt+E to cycle models or effort before launch.
   The menu previews the choice briefly while focus stays in the message box.
 - With a managed sandbox selected and no connected host, the model picker lists

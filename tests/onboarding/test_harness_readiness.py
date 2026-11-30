@@ -911,6 +911,33 @@ def test_genie_picker_readiness_follows_genie_onboarding(
     assert configured_harness_map()["genie"] == expected
 
 
+@pytest.mark.parametrize(("override", "expected"), [(False, "binary-missing"), (True, True)])
+def test_genie_readiness_honors_the_genie_path_override(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, override: bool, expected: object
+) -> None:
+    """A genie selected with ``OMNIGENT_GENIE_PATH`` off ``PATH`` reads ready."""
+    genie = tmp_path / "opt" / "genie"
+    genie.parent.mkdir()
+    genie.write_text("#!/bin/sh\n")
+    genie.chmod(0o755)
+    empty_path = tmp_path / "empty-path"
+    empty_path.mkdir()
+    monkeypatch.setenv("PATH", str(empty_path))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    monkeypatch.delenv("HARNESS_GENIE_PATH", raising=False)
+    if override:
+        monkeypatch.setenv("OMNIGENT_GENIE_PATH", str(genie))
+    else:
+        monkeypatch.delenv("OMNIGENT_GENIE_PATH", raising=False)
+    genie_home = tmp_path / "genie-home"
+    genie_home.mkdir()
+    (genie_home / "config.toml").write_text('model_provider = "databricks"\n')
+    monkeypatch.setenv("GENIE_HOME", str(genie_home))
+
+    assert configured_harness_map()["genie"] == expected
+
+
 @pytest.mark.parametrize(("installed", "expected"), [(False, False), (True, True)])
 def test_genie_quick_probe_agrees_with_picker_map(
     monkeypatch: pytest.MonkeyPatch, installed: bool, expected: bool
