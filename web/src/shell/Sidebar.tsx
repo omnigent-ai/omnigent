@@ -200,6 +200,9 @@ import {
   useAutomationsEnabled,
 } from "@/hooks/useConversations";
 import { PersonaAvatar } from "@/components/PersonaAvatar";
+import type { ProjectIdentityBranch } from "@/lib/projectsApi";
+import { useProjectIdentities } from "@/projectHome/useProjectIdentities";
+import { SidebarBranchRows } from "./SidebarBranchRows";
 import {
   sidebarPersonaName,
   useOrchestratorSessionIds,
@@ -1896,6 +1899,20 @@ function ProjectFolder({
   // Each expansion, archive switch or re-sort restarts the page count and auto-load
   // budget; when paginated, the open session is never left hidden.
   const listScope = JSON.stringify([expanded, archived, sortBy]);
+  // Each role's live branches, nested under its row in the Team group.
+  const identities = useProjectIdentities(expanded && !archived ? projectId : null);
+  const branchesByMainSession = useMemo(() => {
+    const byMain = new Map<string, { role: string; branches: ProjectIdentityBranch[] }>();
+    for (const identity of identities.data ?? []) {
+      if (identity.active_session_id && identity.branches?.length) {
+        byMain.set(identity.active_session_id, {
+          role: identity.builtin ? "Lead" : identity.name,
+          branches: identity.branches,
+        });
+      }
+    }
+    return byMain;
+  }, [identities.data]);
   const agentRow = useCallback(
     (row: Conversation) => isProjectAgentRow(row, mainSessionIds),
     [mainSessionIds],
@@ -2069,6 +2086,7 @@ function ProjectFolder({
       )}
       <ConversationSection
         headerDrag={placeholder ? undefined : headerDrag}
+        roleBranches={branchesByMainSession}
         title={name}
         icon={
           icon ? (
@@ -4923,6 +4941,7 @@ function ConversationSection({
   onToggleSelected,
   emptyMessage,
   indentRows,
+  roleBranches,
   headerAction,
   headerStatus,
   headerContextMenu,
@@ -4985,6 +5004,8 @@ function ConversationSection({
   emptyMessage?: ReactNode;
   /** Indent the rows one extra step (used to nest a project's chats). */
   indentRows?: boolean;
+  /** Team roles' live branches by main session id, nested under each role's row. */
+  roleBranches?: ReadonlyMap<string, { role: string; branches: ProjectIdentityBranch[] }>;
   /** Optional control overlaid at the header's right edge. */
   headerAction?: ReactNode;
   /** Progress displayed beside the title, including while collapsed. */
@@ -5160,8 +5181,8 @@ function ConversationSection({
                   // Indent project chats a step under the project-folder name above.
                   <ul ref={ref} className={cn("flex flex-col gap-px", indentRows && "pl-6")}>
                     {groupRows.map((conv) => (
+                      <Fragment key={nestedSessionSidebarKey(conv.id)}>
                       <ConversationRow
-                        key={nestedSessionSidebarKey(conv.id)}
                         conversation={conv}
                         familyIndented={isNestedFamilyRow(conv)}
                         familyNestedCount={familyNestedCount(conv)}
@@ -5193,6 +5214,15 @@ function ConversationSection({
                         )}
                         reorderIndex={reorderGroup ? groupReorderRows.indexOf(conv) : undefined}
                       />
+                      {roleBranches?.has(conv.id) && (
+                        <SidebarBranchRows
+                          role={roleBranches.get(conv.id)!.role}
+                          branches={roleBranches.get(conv.id)!.branches}
+                          activeConversationId={activeConversationId}
+                          onClick={onRowClick}
+                        />
+                      )}
+                      </Fragment>
                     ))}
                   </ul>
                 );

@@ -11430,6 +11430,11 @@ def _reject_server_reserved_label_seed(
             "MCP selection must be changed through the session MCP endpoint",
             code=ErrorCode.INVALID_INPUT,
         )
+    from omnigent.server.project_branches import BRANCH_LABEL_PREFIX
+
+    # They decide whether the server archives a branch and deletes its memory.
+    if any(key.startswith(BRANCH_LABEL_PREFIX) for key in labels):
+        raise OmnigentError("Branch labels are server-owned", code=ErrorCode.INVALID_INPUT)
     from omnigent.entities.project import PROJECT_IDENTITY_LABEL_KEY
     from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
     from omnigent.stores.conversation_store import (

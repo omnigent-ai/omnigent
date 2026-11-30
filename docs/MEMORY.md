@@ -79,6 +79,27 @@ with the owner's memory. Read-only sharing is unaffected. An embedded server
 with sign-in but no permission store can't check this, so it refuses memory tool
 calls.
 
+## Branches of a project role
+
+A branch is a second session for one thread of a role's work, started with
+`sys_project_identity_branch` or `POST /v1/projects/{id}/identities/{identity}/branches`.
+It is numbered per role ("Lead · 01", never reused) and listed under the role in the
+project's sidebar folder until it retires. It keeps a private copy of the role's
+working state under `/identities/<role>/branches/<session>/`.
+
+A branch never retires with its working state unreviewed. It proposes changes with
+`sys_project_working_state_propose`; once it has had no turn for the project's
+`branch_idle_hours` (default 72), or is archived, without having proposed, the server
+asks it to. If it still hasn't after `branch_merge_grace_minutes` (default 30), or it
+is archived, the role's main session gets the differences between the copy and the
+main document instead. The branch shows *Merging* until the main session records its
+decision with `sys_project_working_state_resolve`; a copy with no differences is
+declined as "no changes" without asking. The branch then retires: its session is
+archived (its chat stays in history and search) and its own memory is deleted. The
+decision stays under `/identities/<role>/merges/<session>`, which only the main
+session writes. Without project memory there is no working state to review, so a
+finished branch simply retires.
+
 ## Backends
 
 The tools call the server's `/v1/memory` routes, which use one configured

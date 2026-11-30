@@ -863,7 +863,29 @@ def create_projects_router(
         router_id = choose_router(project, identities).identity_id
         for entry in data:
             entry["router"] = entry["id"] == router_id
+        await _with_branches(request, project, data)
         return {"object": "list", "data": data, "retired": _retired_roles(project)}
+
+    async def _with_branches(request: Request, project: Any, data: list[dict[str, Any]]) -> None:
+        """Add each role's live branches, which the Team lists under it."""
+        from omnigent.server.project_branches import team_branches
+
+        memory = getattr(request.app.state, "memory_store", None)
+        available = getattr(request.app.state, "memory_available", lambda: False)
+        memory = memory if memory is not None and available() else None
+        for entry in data:
+            main_id = (
+                project.main_session_id
+                if entry["id"] == ORCHESTRATOR_IDENTITY_ID
+                else entry.get("active_session_id")
+            )
+            entry["branches"] = (
+                await asyncio.to_thread(
+                    team_branches, conversation_store, memory, project.id, entry["id"], main_id
+                )
+                if main_id and conversation_store is not None
+                else []
+            )
 
     @router.put("/projects/{project_id}/routing")
     async def set_project_routing(
@@ -1633,6 +1655,21 @@ def create_projects_router(
         session_id = getattr(created, "id", None) or getattr(created, "session_id", None)
         if not isinstance(session_id, str):
             raise OmnigentError("Branch creation failed", code=ErrorCode.INTERNAL_ERROR)
+        if conversation_store is not None:
+            from omnigent.server.project_branches import (
+                BRANCH_NUMBER_LABEL,
+                BRANCH_ROLE_LABEL,
+                next_branch_number,
+            )
+
+            number = await asyncio.to_thread(
+                next_branch_number, conversation_store, main_id, session_id
+            )
+            await asyncio.to_thread(
+                conversation_store.set_labels,
+                session_id,
+                {BRANCH_NUMBER_LABEL: str(number), BRANCH_ROLE_LABEL: name},
+            )
         # The branch's private copy of the role's working state; the main one stays put.
         copied = False
         memory = getattr(request.app.state, "memory_store", None)

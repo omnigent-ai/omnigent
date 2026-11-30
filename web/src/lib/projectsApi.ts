@@ -381,6 +381,17 @@ export type ProjectIdentitySessionState =
  * Lead is listed first with `builtin: true` (unless the owner removed it) and
  * cannot be edited here.
  */
+/** A live branch of a role: a side chat for one thread of its work, numbered per role. */
+export interface ProjectIdentityBranch {
+  session_id: string;
+  number: number;
+  title: string | null;
+  last_activity_at: number;
+  busy?: boolean;
+  /** Its working state awaits the role's merge decision; it leaves the Team once decided. */
+  merging?: boolean;
+}
+
 export interface ProjectIdentity {
   id: string;
   project_id: string;
@@ -398,6 +409,8 @@ export interface ProjectIdentity {
   project_agent_id?: string | null;
   /** Whether it receives the project's routed events (one entry at most). */
   router?: boolean;
+  /** Its live branches, oldest first; absent on servers that predate them. */
+  branches?: ProjectIdentityBranch[];
 }
 
 /** Fields an owner edits; an empty string clears `agent_id`, `model` or `effort`. */

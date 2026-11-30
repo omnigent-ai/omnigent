@@ -645,6 +645,7 @@ class ReliabilityLoop:
         await self._check_memory_reviews(project, state, now)
         # Not a nudge about stalled work, so it runs even where those are turned off.
         await self._check_automations(project, state)
+        await self._retire_branches(project, now)
         if not config.enabled:
             state.tickets.clear()
             state.escalated.clear()
@@ -1337,6 +1338,126 @@ class ReliabilityLoop:
             project.user_id,
         )
         state.failing_automations |= set(new)
+
+    async def _retire_branches(self, project: Any, now: float) -> None:
+        """Merge each finished branch back into its role, then retire it; see project_branches."""
+        from omnigent.server import project_branches as branches
+
+        conversations = self._notifications.inputs.conversations
+        memory = getattr(self.app.state, "memory_store", None)
+        available = getattr(self.app.state, "memory_available", None)
+        memory = memory if available is not None and available() else None
+        identities = await asyncio.to_thread(
+            self._notifications.projects.list_identities, project.id, user_id=project.user_id
+        )
+        roles = [
+            (identity.id, identity.name, identity.active_session_id) for identity in identities
+        ]
+        if project.main_session_id:
+            roles.append((ORCHESTRATOR_IDENTITY_ID, "Lead", project.main_session_id))
+        idle_after = branches.idle_seconds(project.config)
+        grace = branches.merge_grace_seconds(project.config)
+        for role_id, role_name, main_id in roles:
+            if not main_id:
+                continue
+            for branch in await asyncio.to_thread(branches.list_branches, conversations, main_id):
+                if branch.retired:
+                    continue
+                state = None
+                if memory is not None:
+                    state = await asyncio.to_thread(
+                        branches.merge_state, memory, project.id, role_id, branch.session_id
+                    )
+                step = branches.next_step(
+                    branch, state, idle_after=idle_after, grace=grace, now=now
+                )
+                if step == branches.ASK_BRANCH:
+                    await self._send(
+                        branch.session_id,
+                        branches.ask_branch_message(idle_after / 3600),
+                        project.user_id,
+                    )
+                    await asyncio.to_thread(
+                        conversations.set_labels,
+                        branch.session_id,
+                        {branches.BRANCH_PROMPTED_LABEL: str(int(now))},
+                    )
+                elif step == branches.SEND_DIFFERENCES:
+                    await self._send_branch_differences(
+                        project, role_id, role_name, main_id, branch, memory, now
+                    )
+                elif step == branches.RETIRE:
+                    await self._retire_branch(project, role_id, branch, memory)
+
+    async def _send_branch_differences(
+        self,
+        project: Any,
+        role_id: str,
+        role_name: str,
+        main_id: str,
+        branch: Any,
+        memory: Any,
+        now: float,
+    ) -> None:
+        """Give the main session the branch's differences to decide on, or decide "no changes"."""
+        from omnigent.server import project_branches as branches
+
+        conversations = self._notifications.inputs.conversations
+        diff = await asyncio.to_thread(
+            branches.branch_differences, memory, project.id, role_id, branch.session_id
+        )
+        if diff is None:
+            await asyncio.to_thread(
+                branches.record_no_changes, memory, project.id, role_id, branch.session_id
+            )
+            await self._retire_branch(project, role_id, branch, memory)
+            return
+        name = f"{role_name} · {branch.number:02d}"
+        await self._send(
+            main_id,
+            branches.differences_message(name, branch.session_id, role_id, diff),
+            project.user_id,
+        )
+        await asyncio.to_thread(
+            conversations.set_labels,
+            branch.session_id,
+            {branches.BRANCH_FALLBACK_LABEL: str(int(now))},
+        )
+
+    async def _retire_branch(self, project: Any, role_id: str, branch: Any, memory: Any) -> None:
+        """Archive a decided branch, delete its own memory, and mark it retired."""
+        from omnigent.server import project_branches as branches
+        from omnigent.server.routes._sessions.orchestration import _spawn_archive_stop
+
+        conversations = self._notifications.inputs.conversations
+        if not branch.archived:
+            await asyncio.to_thread(
+                conversations.update_conversation, branch.session_id, archived=True
+            )
+            _spawn_archive_stop(
+                branch.session_id,
+                conversations,
+                getattr(self.app.state, "runner_router", None),
+                getattr(self.app.state, "host_registry", None),
+                host_store=getattr(self.app.state, "host_store", None),
+                sandbox_config=getattr(self.app.state, "sandbox_config", None),
+                host_session_recoverer=getattr(self.app.state, "host_session_recoverer", None),
+            )
+        deleted = 0
+        if memory is not None:
+            deleted = await asyncio.to_thread(
+                branches.delete_branch_memory, memory, project.id, role_id, branch.session_id
+            )
+        await asyncio.to_thread(
+            conversations.set_labels, branch.session_id, {branches.BRANCH_RETIRED_LABEL: "1"}
+        )
+        _logger.info(
+            "Reliability: project %s: retired branch %s of %s (%d memory entries)",
+            project.id,
+            branch.session_id,
+            role_id,
+            deleted,
+        )
 
     async def _automations_by_project(self) -> dict[str, dict[str, Any]]:
         """Every automation filed in a project, whoever owns it: project id -> id -> task."""

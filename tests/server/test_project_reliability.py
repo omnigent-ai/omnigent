@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import time
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -30,6 +31,9 @@ class FakeConv:
     archived: bool = False
     labels: dict[str, str] = field(default_factory=dict)
     project_id: str = "p1"
+    side_chat_parent_id: str | None = None
+    title: str | None = None
+    created_at: int = 0
 
 
 class FakeConversations:
@@ -42,6 +46,18 @@ class FakeConversations:
 
     def list_pending_inputs(self, session_id: str) -> list[Any]:
         return self.pending.get(session_id, [])
+
+    def get_conversations(self, ids: list[str]) -> dict[str, FakeConv]:
+        return {i: self.convs[i] for i in ids if i in self.convs}
+
+    def list_side_chat_ids(self, parent_id: str, **_: Any) -> list[str]:
+        return [c.id for c in self.convs.values() if c.side_chat_parent_id == parent_id]
+
+    def update_conversation(self, session_id: str, *, archived: bool) -> None:
+        self.convs[session_id].archived = archived
+
+    def set_labels(self, session_id: str, labels: dict[str, str]) -> None:
+        self.convs[session_id].labels.update(labels)
 
 
 class FakeInputs:
@@ -118,7 +134,9 @@ def world(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> SimpleNamespace:
         retired_main_session_ids=[],
         config={"reliability": {"stall_minutes": 10, "step_minutes": 5}},
     )
-    projects = SimpleNamespace(get=lambda *a, **k: project, list_main_sessions=list)
+    projects = SimpleNamespace(
+        get=lambda *a, **k: project, list_main_sessions=list, list_identities=lambda *a, **k: []
+    )
     app = SimpleNamespace(
         state=SimpleNamespace(
             project_ticket_notifications=SimpleNamespace(
@@ -618,7 +636,7 @@ async def test_a_role_reviews_its_memory_once_after_finished_work(world) -> None
     }
     world.loop.app.state.memory_available = lambda: True
     world.projects.list_identities = lambda *a, **k: [
-        SimpleNamespace(id="pm", active_session_id="pm-session")
+        SimpleNamespace(id="pm", name="PM", active_session_id="pm-session")
     ]
     pm = world.conversations.convs["pm-session"] = FakeConv("pm-session", updated_at=1000)
     hour = 60 * MINUTE
@@ -705,3 +723,135 @@ async def test_an_automation_streak_waits_for_a_lead_and_ignores_reliability_off
     router[0] = "lead"
     await world.loop.check_project("p1", None, now=2 * MINUTE)
     assert [sid for sid, _ in world.inputs.sent] == ["lead"]
+
+
+@pytest.mark.parametrize(
+    ("archived", "idle", "state", "prompted", "fallback", "expected"),
+    [
+        (False, False, (False, False), None, None, None),  # live, nothing to do
+        (False, True, (False, False), None, None, "ask_branch"),  # idle: asked to propose
+        (False, True, (False, False), 80.0, None, None),  # asked, still within grace
+        (False, True, (False, False), 1.0, None, "send_differences"),  # asked, grace over
+        (True, False, (False, False), None, None, "send_differences"),  # archived: can't wake
+        (False, True, (True, False), 1.0, None, None),  # proposed: waits for the decision
+        (False, True, (False, False), 1.0, 90.0, None),  # differences sent: waits too
+        (False, False, (True, True), None, None, "retire"),  # decided: retires
+        (False, True, None, None, None, "retire"),  # no memory: nothing to merge
+        (False, False, None, None, None, None),
+    ],
+)
+def test_a_branch_merges_back_before_it_retires(
+    archived, idle, state, prompted, fallback, expected
+) -> None:
+    from omnigent.server import project_branches as branches
+
+    branch = branches.Branch(
+        session_id="b",
+        number=1,
+        title=None,
+        activity_at=0 if idle else 95,
+        archived=archived,
+        retired=False,
+        prompted_at=prompted,
+        fallback_at=fallback,
+    )
+    merge = branches.MergeState(*state) if state is not None else None
+    assert branches.next_step(branch, merge, idle_after=60, grace=30, now=100) == expected
+    # A branch mid-turn is never retired under itself; it retires once the turn ends.
+    if expected == "retire":
+        busy = dataclasses.replace(branch, busy=True)
+        assert branches.next_step(busy, merge, idle_after=60, grace=30, now=100) is None
+
+
+async def test_finished_branches_are_asked_merged_and_retired_with_their_copy(
+    world, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server import project_branches as branches
+
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._spawn_archive_stop",
+        lambda *a, **k: None,
+    )
+    project = world.projects.get()
+    project.config = {
+        "reliability": {"enabled": False},
+        "branch_idle_hours": 1,
+        "branch_merge_grace_minutes": 10,
+    }
+    hour = 60 * MINUTE
+
+    def branch(session_id: str, number: int, updated_at: float, **extra: Any) -> FakeConv:
+        conv = FakeConv(
+            session_id,
+            updated_at=int(updated_at),
+            side_chat_parent_id="lead",
+            labels={branches.BRANCH_NUMBER_LABEL: str(number)},
+            **extra,
+        )
+        world.conversations.convs[session_id] = conv
+        return conv
+
+    decided = branch("b1", 1, 10 * hour)
+    idle = branch("b2", 2, 0)
+    archived = branch("b3", 3, 10 * hour, archived=True)
+    unchanged = branch("b4", 4, 10 * hour, archived=True)
+    branch("b5", 5, 10 * hour, title="venue search")
+    root = "/identities/orchestrator"
+    entries = {
+        f"{root}/working-state": "Focus: launch.",
+        f"{root}/merges/b1": "Outcome: merged",
+        f"{root}/branches/b1/working-state": "Focus: launch. Venue booked.",
+        f"{root}/branches/b2/working-state": "Focus: launch. Caterer?",
+        f"{root}/branches/b3/working-state": "Focus: launch. Budget 5k.",
+        f"{root}/branches/b4/working-state": "Focus: launch.",
+        f"{root}/branches/b5/working-state": "Focus: launch.",
+    }
+
+    class Memory:
+        def get(self, actor: Any, path: str) -> Any:
+            if path not in entries:
+                return None
+            return SimpleNamespace(path=path, content=entries[path])
+
+        def write(self, actor: Any, path: str, content: str, description: Any = None) -> None:
+            entries[path] = content
+
+        def list(self, actor: Any, path_prefix: str, page_token: Any = None) -> Any:
+            found = [SimpleNamespace(path=p) for p in sorted(entries) if p.startswith(path_prefix)]
+            return SimpleNamespace(entries=found, next_page_token=None)
+
+        def delete(self, actor: Any, path: str) -> bool:
+            return entries.pop(path, None) is not None
+
+    world.loop.app.state.memory_store = Memory()
+    world.loop.app.state.memory_available = lambda: True
+    await world.loop.check_project("p1", None, now=10.5 * hour)
+
+    sent = dict(world.inputs.sent)
+    # Decided: retired, its copy gone and its decision kept.
+    assert decided.archived and decided.labels[branches.BRANCH_RETIRED_LABEL] == "1"
+    assert f"{root}/branches/b1/working-state" not in entries and f"{root}/merges/b1" in entries
+    # Idle and never proposed: asked once to propose, and still listed as merging.
+    assert "[Branch merge]" in sent["b2"] and not idle.archived
+    assert branches.BRANCH_PROMPTED_LABEL in idle.labels
+    # Archived with changes: the Lead gets its differences to decide on.
+    assert "+Focus: launch. Budget 5k." in sent["lead"] and "branch_session_id=b3" in sent["lead"]
+    assert branches.BRANCH_FALLBACK_LABEL in archived.labels
+    # Archived with no changes: decided "no changes" and retired without asking anyone.
+    assert unchanged.labels[branches.BRANCH_RETIRED_LABEL] == "1"
+    assert entries[f"{root}/merges/b4"].startswith("Outcome: declined")
+    listed = branches.team_branches(world.conversations, Memory(), "p1", "orchestrator", "lead")
+    assert [(b["session_id"], b["merging"]) for b in listed] == [
+        ("b2", True),
+        ("b3", True),
+        ("b5", False),
+    ]
+    # The asked branch gets no second note; past the grace its differences go to the Lead.
+    world.inputs.sent.clear()
+    await world.loop.check_project("p1", None, now=10.6 * hour)
+    assert world.inputs.sent == []
+    await world.loop.check_project("p1", None, now=10.8 * hour)
+    assert [sid for sid, _ in world.inputs.sent] == ["lead"]
+    assert "Caterer?" in world.inputs.sent[0][1]
+    # A new branch takes the next number, never a retired one's.
+    assert branches.next_branch_number(world.conversations, "lead", "b6") == 6

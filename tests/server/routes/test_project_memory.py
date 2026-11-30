@@ -358,6 +358,10 @@ async def test_a_roles_branch_keeps_its_own_working_state(client, db_uri):
     assert got.json()["content"] == "main focus"
     # The main session leaves branches alone.
     assert (await put(pm_agent, own)).status_code == 403
+    # Only the main session records a branch's merge decision, so none decides its own.
+    decision = f"/identities/{pm['id']}/merges/{branch.id}"
+    assert (await put(branch_agent, decision)).status_code == 403
+    assert (await put(pm_agent, decision)).status_code == 200
 
 
 async def test_branching_a_role_starts_a_side_chat_with_a_copy_of_its_working_state(
@@ -399,9 +403,25 @@ async def test_branching_a_role_starts_a_side_chat_with_a_copy_of_its_working_st
         headers=_as_user(ALICE),
     )
     assert copy.json()["content"] == "Focus: launch plan"
-    # The role stays on its main session.
+    # The role stays on its main session, and lists its branches by number.
+    second = await client.post(
+        f"{identities}/{pm['id']}/branches", json={}, headers=_as_user(ALICE)
+    )
     listed = (await client.get(identities, headers=_as_user(ALICE))).json()["data"]
-    assert next(role for role in listed if role["id"] == pm["id"])["active_session_id"] == main
+    role = next(role for role in listed if role["id"] == pm["id"])
+    assert role["active_session_id"] == main
+    assert [(b["session_id"], b["number"], b["title"]) for b in role["branches"]] == [
+        (body["session_id"], 1, "PM · Kasey's export"),
+        (second.json()["session_id"], 2, "PM · branch"),
+    ]
+    # Branch labels decide what the server archives and deletes, so no client sets them.
+    for target in (body["session_id"], main):
+        forged = await client.patch(
+            f"/v1/sessions/{target}",
+            json={"labels": {"omnigent.project_branch_retired": "1"}},
+            headers=_as_user(ALICE),
+        )
+        assert forged.status_code == 400, forged.text
     # A stranger can't branch someone else's role.
     stranger = await client.post(
         f"{identities}/{pm['id']}/branches", json={}, headers=_as_user(CAROL)

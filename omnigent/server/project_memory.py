@@ -162,6 +162,11 @@ def require_project_memory_write(caller: ProjectMemoryCaller, path: str) -> None
             if caller.branch_session_id
             else None
         )
+        merges = f"{identity_area(caller.identity_id)}/{MERGES}"
+        if caller.branch_session_id is not None and path_in_prefix(path, merges):
+            raise OmnigentError(
+                "Only the role's main session records merge decisions", code=ErrorCode.FORBIDDEN
+            )
         if path_in_prefix(path, branches) and not (own and path_in_prefix(path, own)):
             raise OmnigentError(
                 "A branch writes only its own copy under "
