@@ -2345,6 +2345,7 @@ export function LatestTurnSpacer({
   conversationId,
   blockCount: blockCountProp,
   committedUserIds,
+  anchorBubbles,
   hasCommittedAnchor: hasCommittedAnchorProp,
   // Gap left above the pinned anchor. Defaults to clearing the top fade band;
   // with the Plan accordion pinned above (fade dropped, container already below
@@ -2366,6 +2367,7 @@ export function LatestTurnSpacer({
   conversationId?: string | null;
   blockCount?: number;
   committedUserIds?: ReadonlySet<string>;
+  anchorBubbles?: readonly Bubble[];
   hasCommittedAnchor?: boolean;
   topGapPx?: number;
   measureRef?: React.RefObject<(() => void) | null>;
@@ -2430,6 +2432,21 @@ export function LatestTurnSpacer({
         }
       }
       initialCommittedUserIdsRef.current = ids;
+    }
+    // Pick the latest committed user from the model, not the current window.
+    const user = anchorBubbles?.findLast(
+      (bubble) => bubble.kind === "user" && initialCommittedUserIdsRef.current!.has(bubble.itemId),
+    );
+    if (user?.kind === "user") {
+      initialAnchorRef.current = { kind: "user", id: user.itemId };
+    } else {
+      const assistant = anchorBubbles?.findLast(
+        (bubble) =>
+          bubble.kind === "assistant" && bubble.items.some((item) => item.kind === "text"),
+      );
+      if (assistant?.kind === "assistant") {
+        initialAnchorRef.current = { kind: "assistant", id: assistant.stableId };
+      }
     }
   }
 
