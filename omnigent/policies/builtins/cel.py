@@ -73,8 +73,11 @@ from __future__ import annotations
 
 import functools
 import logging
+import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import cast
 
 try:
@@ -83,6 +86,7 @@ try:
     from celpy import Environment, Runner
     from celpy.adapter import json_to_cel
     from celpy.celparser import CELParseError
+    from celpy.celtypes import DurationType
     from celpy.evaluation import Activation, CELEvalError, Evaluator, Result, base_functions
     from lark import Tree
 except ImportError:
@@ -107,6 +111,7 @@ _PROGRAM_CACHE_SIZE = 64
 _MAX_VALIDATION_SOURCE_LENGTH = 16_384
 _MAX_VALIDATION_STEPS = 50_000
 _MAX_VALIDATION_VALUE_WORK = 500_000
+_DURATION_COMPONENT = re.compile(r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)([a-z]+)")
 
 
 class _ValidationLimitExceeded(RuntimeError):
@@ -144,6 +149,27 @@ def _validation_modulo(left: Result, right: Result) -> Result:
     if isinstance(left, (str, bytes)):
         raise TypeError("CEL remainder requires numbers")
     return base_functions["_%_"](left, right)
+
+
+def _validation_duration(value: Result) -> DurationType:
+    """Parse one component at a time instead of CEL's nested, backtracking regex."""
+    if not isinstance(value, str):
+        return DurationType(value)
+    position = 1 if value.startswith(("+", "-")) else 0
+    components: list[float] = []
+    while position < len(value):
+        match = _DURATION_COMPONENT.match(value, position)
+        if match is None or match[2] not in DurationType.scale:
+            raise ValueError("Invalid CEL duration")
+        components.append(float(match[1]) * DurationType.scale[match[2]])
+        position = match.end()
+    if not components:
+        raise ValueError("Invalid CEL duration")
+    seconds = (-1 if value.startswith("-") else 1) * math.fsum(components)
+    if not DurationType.MinSeconds <= seconds <= DurationType.MaxSeconds:
+        raise ValueError("CEL duration is out of range")
+    # Construct from a timedelta so no untrusted string reaches CEL's parser.
+    return DurationType(timedelta(seconds=seconds))
 
 
 def _bounded_cel_error_repr(self: CELEvalError) -> str:
@@ -408,7 +434,7 @@ def validate_cel_policy_params(factory_params: dict[str, object]) -> str | None:
         try:
             base_activation = program.new_activation()
             base_activation.functions = base_activation.functions.new_child(
-                {"_%_": _validation_modulo}
+                {"_%_": _validation_modulo, "duration": _validation_duration}
             )
             evaluator = _ValidationEvaluator(program.ast, base_activation, budget)
             failed = _contains_eval_error(evaluator.evaluate(activation), budget)

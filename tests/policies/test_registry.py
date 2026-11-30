@@ -8,7 +8,10 @@ declared schemas.
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
@@ -273,6 +276,7 @@ def test_validate_cel_rejects_syntax_error() -> None:
         '"tool" in [' + ",".join(f'"tool_{index}"' for index in range(500)) + "]",
         '4 % 2 == 0 ? {"result": "ALLOW"} : null',
         '[1, 2].all(x, [3, 4].exists(y, x + y > 0)) ? {"result": "ALLOW"} : null',
+        'duration("1h30m").getMinutes() == 90 ? {"result": "ALLOW"} : 1 / 0',
     ],
     ids=[
         "guarded-tool-name",
@@ -286,6 +290,7 @@ def test_validate_cel_rejects_syntax_error() -> None:
         "large-membership-list",
         "numeric-remainder",
         "nested-macro-bindings",
+        "duration-units",
     ],
 )
 def test_validate_cel_accepts_expression_evaluating_on_every_phase(expression: str) -> None:
@@ -371,6 +376,27 @@ def test_validate_cel_source_length_boundary(extra: int) -> None:
         assert "expression exceeds 16384 characters" in error
     else:
         assert error is None
+
+
+def test_validate_cel_rejects_malformed_duration_without_blocking() -> None:
+    """Keep a parser regression's GIL-holding regex in a killable child process."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from omnigent.policies.registry import load_registry, validate_factory_params\n"
+            "load_registry()\n"
+            "expression = 'duration(\"' + 'a' * 1024 + '!\") > duration(\"1s\") ? null : null'\n"
+            f"error = validate_factory_params({_CEL_HANDLER!r}, {{'expression': expression}})\n"
+            "assert error is not None, 'Malformed duration was accepted'\n"
+            "assert 'fails to evaluate a request event' in error, error\n",
+        ],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 # ── is_registered_handler (allowlist) ──────────────────────────────
