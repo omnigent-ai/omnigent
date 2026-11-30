@@ -218,6 +218,14 @@ LOOP_TIMER_SUPERSEDED_LABEL_KEY = LOOP_TIMER_LABEL_PREFIX + "superseded"
 LOOP_MOVE_PENDING_PREFIX = "pending:"
 
 
+def loop_operation_label_key(operation_id: str) -> str:
+    return LOOP_TIMER_LABEL_PREFIX + "operation." + operation_id
+
+
+class LoopOperationAbortedError(Exception):
+    """Recovery already aborted this arm, or its commit deadline passed."""
+
+
 class LoopSessionSupersededError(Exception):
     """The source no longer accepts a new loop."""
 
@@ -1524,6 +1532,7 @@ class ConversationStore(ABC):
         *,
         expected: str | None,
         value: str | None,
+        deadline: int | None = None,
     ) -> bool:
         """
         Change one label only while it still holds *expected*.
@@ -1540,6 +1549,9 @@ class ConversationStore(ABC):
         :returns: Whether the label held *expected* and was changed.
         :raises ValueError: If *expected* and *value* are both ``None``.
         """
+        if deadline is not None:
+            raise NotImplementedError("This store cannot prepare recoverable session moves")
+
         if expected is None and value is None:
             raise ValueError("replace_label_if needs an expected value or a new value")
         conversation = self.get_conversation(conversation_id)
@@ -1551,10 +1563,19 @@ class ConversationStore(ABC):
             self.set_labels(conversation_id, {key: value})
         return True
 
-    def arm_loop(self, conversation_id: str, user_id: str | None, timer_id: str) -> str | None:
+    def arm_loop(
+        self,
+        conversation_id: str,
+        user_id: str | None,
+        timer_id: str,
+        *,
+        deadline: int | None = None,
+    ) -> str | None:
         """Record a loop and return the previous timer ID. Concurrent stores must serialize
         this change with supersession and stop on the same source.
         """
+        if deadline is not None:
+            raise NotImplementedError("This store cannot commit recoverable loop arms")
         if self.get_labels(conversation_id, (LOOP_TIMER_SUPERSEDED_LABEL_KEY,)):
             raise LoopSessionSupersededError
         return self.swap_label(conversation_id, loop_timer_label_key(user_id), timer_id)

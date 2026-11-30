@@ -76,6 +76,7 @@ from omnigent.server.scheduled.schedule import (
     scheduled_trigger_key,
 )
 from omnigent.stores.host_store import delete_unused_host_in_session
+from omnigent.stores.loop_operation_store import LoopOperationStore, new_loop_operation
 from omnigent.stores.scheduled_task_store import (
     AdoptOutcome,
     AutomationFailure,
@@ -295,6 +296,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             e.g. ``"sqlite:///chat.db"``.
         """
         super().__init__(storage_location)
+        self.loop_operations = LoopOperationStore(storage_location)
         self._dispatch_enabled = False
         self._trigger_poll_seconds: int | None = None
         self._engine = get_or_create_engine(storage_location)
@@ -339,6 +341,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         first_run_at: int | None = None,
         kind: str = "automation",
         schedule_anchor: int | None = None,
+        loop_request_id: str | None = None,
     ) -> ScheduledTask:
         """Insert a new scheduled task with a required recurring ``rrule``."""
         encoded_kind = encode_scheduled_task_kind(kind)
@@ -408,6 +411,12 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     # after the intended run cannot be saved for a later occurrence.
                     raise ScheduledTaskFirstRunMismatchError(first_run_at, row.next_run_at)
             session.add(row)
+            if loop_request_id is not None:
+                if session_id is None or kind != "timer":
+                    raise ValueError("A loop operation requires a session timer")
+                session.add(
+                    new_loop_operation(scheduled_task_id, loop_request_id, session_id, user_id)
+                )
             session.flush()
             return _to_entity(row)
 

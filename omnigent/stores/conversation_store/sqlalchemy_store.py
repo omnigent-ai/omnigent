@@ -137,6 +137,7 @@ from omnigent.stores.conversation_store import (
     ConversationUpdateResult,
     CreatedSession,
     DailyCostState,
+    LoopOperationAbortedError,
     LoopSessionSupersededError,
     ProfileHostBinding,
     SessionActivity,
@@ -144,6 +145,7 @@ from omnigent.stores.conversation_store import (
     SessionTodosUpdate,
     SpawnTreeUsage,
     family_pinned_label_key,
+    loop_operation_label_key,
     loop_timer_label_key,
     pinned_label_key,
     runner_seen_is_fresh,
@@ -4046,18 +4048,37 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._conv_session("read_labels_by_key") as session:
             return _fetch_labels(session, conversation_id, keys=keys)
 
-    def arm_loop(self, conversation_id: str, user_id: str | None, timer_id: str) -> str | None:
+    def arm_loop(
+        self,
+        conversation_id: str,
+        user_id: str | None,
+        timer_id: str,
+        *,
+        deadline: int | None = None,
+    ) -> str | None:
         key = loop_timer_label_key(user_id)
+        operation_key = loop_operation_label_key(timer_id)
 
         def write(session: Session) -> str | None:
             self._lock_conversation(session, conversation_id)
             labels = _fetch_labels(
-                session, conversation_id, keys=(key, LOOP_TIMER_SUPERSEDED_LABEL_KEY)
+                session,
+                conversation_id,
+                keys=(key, LOOP_TIMER_SUPERSEDED_LABEL_KEY, operation_key),
             )
+            outcome = labels.get(operation_key, "")
+            if outcome.startswith("committed:"):
+                return outcome.removeprefix("committed:") or None
+            if outcome == "aborted" or (deadline is not None and now_epoch() > deadline):
+                raise LoopOperationAbortedError
             if LOOP_TIMER_SUPERSEDED_LABEL_KEY in labels:
                 raise LoopSessionSupersededError
-            _upsert_labels(session, conversation_id, {key: timer_id}, now_epoch())
-            return labels.get(key)
+            previous = labels.get(key)
+            changes = {key: timer_id}
+            if deadline is not None:
+                changes[operation_key] = "committed:" + (previous or "")
+            _upsert_labels(session, conversation_id, changes, now_epoch())
+            return previous
 
         return run_write_transaction(self._conv_session_immediate, "arm_loop", write)
 
@@ -4068,6 +4089,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         expected: str | None,
         value: str | None,
+        deadline: int | None = None,
     ) -> bool:
         """Change one label in a single conditional write. See base class for contract."""
         from sqlalchemy.exc import IntegrityError
@@ -4083,6 +4105,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             def insert_absent(session: Session) -> None:
                 if key.startswith(LOOP_TIMER_LABEL_PREFIX):
                     self._lock_conversation(session, conversation_id)
+                if deadline is not None and now_epoch() > deadline:
+                    raise LoopOperationAbortedError
                 session.execute(
                     insert(SqlConversationLabel).values(
                         workspace_id=current_workspace_id(),

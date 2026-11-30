@@ -9,9 +9,15 @@ viewers need an explicit notice and redirect.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import hashlib
+import json
 import logging
+import os
+import tempfile
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
+from pathlib import Path
 
 import httpx
 
@@ -102,12 +108,77 @@ def supersession_notice_text(
     )
 
 
+def _pending_handoff_path(bridge_dir: Path, source: str, target: str) -> Path:
+    key = hashlib.sha256((source + "\0" + target).encode()).hexdigest()
+    return bridge_dir / "pending-supersessions" / (key + ".json")
+
+
+def queue_native_supersession(bridge_dir: Path, source: str, target: str) -> None:
+    """Save the handoff before changing the local active-session mapping."""
+    if source == target:
+        return
+    path = _pending_handoff_path(bridge_dir, source, target)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as output:
+            temporary = output.name
+            json.dump({"source": source, "target": target}, output)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            Path(temporary).unlink(missing_ok=True)
+
+
+async def retry_pending_supersessions(client: httpx.AsyncClient, bridge_dir: Path) -> None:
+    """Replay durable handoffs, including ones saved by an earlier bridge process."""
+    for path in (bridge_dir / "pending-supersessions").glob("*.json"):
+        try:
+            handoff = json.loads(await asyncio.to_thread(path.read_text))
+            source, target = handoff["source"], handoff["target"]
+            response = await client.post(
+                f"/v1/sessions/{urllib.parse.quote(source, safe='')}/events",
+                json={
+                    "type": "external_session_superseded",
+                    "data": {"target_conversation_id": target},
+                },
+            )
+            if response.status_code != 404:
+                response.raise_for_status()
+            await asyncio.to_thread(path.unlink, missing_ok=True)
+        except FileNotFoundError:
+            continue
+        except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError):
+            _logger.warning("Native handoff %s awaits retry", path.name, exc_info=True)
+
+
+@contextlib.asynccontextmanager
+async def retry_native_supersessions(
+    client: httpx.AsyncClient, bridge_dir: Path
+) -> AsyncIterator[None]:
+    async def run() -> None:
+        while True:
+            await retry_pending_supersessions(client, bridge_dir)
+            await asyncio.sleep(5)
+
+    task = asyncio.create_task(run(), name="native-supersession-recovery")
+    try:
+        yield
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
 async def post_clear_supersession(
     client: httpx.AsyncClient,
     *,
     old_session_id: str,
     new_session_id: str,
     agent_name: str,
+    bridge_dir: Path | None = None,
 ) -> None:
     """
     Notify the superseded session that a ``/clear`` rotated it away.
@@ -145,6 +216,10 @@ async def post_clear_supersession(
         # state, but if that ever collapses to the new id, posting here
         # would dump the "you were cleared" banner onto the active chat.
         return
+    if bridge_dir is not None:
+        await asyncio.to_thread(
+            queue_native_supersession, bridge_dir, old_session_id, new_session_id
+        )
     events_path = f"/v1/sessions/{urllib.parse.quote(old_session_id, safe='')}/events"
     try:
         status_resp = await client.post(
@@ -198,6 +273,11 @@ async def post_clear_supersession(
                 },
             )
             event_resp.raise_for_status()
+            if bridge_dir is not None:
+                await asyncio.to_thread(
+                    _pending_handoff_path(bridge_dir, old_session_id, new_session_id).unlink,
+                    missing_ok=True,
+                )
             return
         except httpx.HTTPError as exc:
             _logger.warning(
