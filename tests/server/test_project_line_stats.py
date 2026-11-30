@@ -113,6 +113,16 @@ async def test_only_this_projects_agents_record_counts_for_its_landed_commits(
     missing = await project_client.get(f"{path}/tickets/line-stats/missing", headers=agent)
     assert missing.status_code == 200, missing.text
     assert missing.json() == {"shas": [SHA_A, SHA_B], "remaining": 0}
+    # Paging: after a SHA, only the ones sorting after it, so unreachable ones can be passed.
+    first = sorted([SHA_A, SHA_B])[0]
+    paged = await project_client.get(
+        f"{path}/tickets/line-stats/missing", params={"after": first, "limit": 1}, headers=agent
+    )
+    assert paged.json() == {"shas": [sorted([SHA_A, SHA_B])[1]], "remaining": 0}
+    one = await project_client.get(
+        f"{path}/tickets/line-stats/missing", params={"limit": 1}, headers=agent
+    )
+    assert one.json() == {"shas": [first], "remaining": 1}
 
     recorded = await project_client.post(
         f"{path}/tickets/line-stats", json={"stats": [_stats(SHA_A)]}, headers=agent

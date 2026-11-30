@@ -1,4 +1,6 @@
 import json
+import subprocess
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -983,6 +985,7 @@ async def test_line_stats_tool_counts_missing_commits_here_and_posts_them(monkey
     from types import SimpleNamespace
 
     import omnigent.server.project_line_stats as line_stats_module
+    from omnigent.server.project_landing import _default_checkout
 
     known, gone = "a" * 40, "b" * 40
     monkeypatch.setattr(
@@ -1015,7 +1018,13 @@ async def test_line_stats_tool_counts_missing_commits_here_and_posts_them(monkey
         idle = json.loads(
             await execute_ticket_tool("sys_project_line_stats_record", {}, client, SOURCE)
         )
-    assert result == {"recorded": 1, "unreachable": 1, "remaining": 4}
+    assert result == {
+        "recorded": 1,
+        "unreachable": 1,
+        "remaining": 4,
+        "checkout": str(_default_checkout()),
+        "next_after_sha": gone,
+    }
     posts = [json.loads(body) for method, _, body in seen if method == "POST"]
     assert posts == [
         {
@@ -1033,6 +1042,65 @@ async def test_line_stats_tool_counts_missing_commits_here_and_posts_them(monkey
     ]
     # Nothing missing: one cheap read and no write.
     assert idle == {"recorded": 0, "unreachable": 0, "remaining": 0}
+
+
+async def test_line_stats_tool_needs_a_git_checkout_on_this_host(monkeypatch, tmp_path):
+    import omnigent.runner.project_tickets as runner_tickets
+    import omnigent.server.project_line_stats as line_stats_module
+
+    # Like an installed package: the default isn't a git checkout.
+    monkeypatch.setattr(
+        "omnigent.server.project_landing._default_checkout", lambda: tmp_path / "site-packages"
+    )
+    (tmp_path / "site-packages").mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    shas = [c * 40 for c in "abc"]
+    counted: list = []
+
+    def stats(checkout, sha):
+        counted.append((checkout, sha))
+        return SimpleNamespace(added=1, removed=0, raw_added=1, raw_removed=0, files=1)
+
+    monkeypatch.setattr(line_stats_module, "line_stats", stats)
+    seen: list = []
+
+    def handler(request):
+        seen.append((request.method, request.url.path, dict(request.url.params)))
+        if request.url.path == f"/v1/sessions/{SOURCE}":
+            return httpx.Response(200, json={"project_id": PROJECT})
+        if request.url.path.endswith("/line-stats/missing"):
+            return httpx.Response(200, json={"shas": shas, "remaining": 7})
+        return httpx.Response(200, json={"recorded": 1})
+
+    async def call(body):
+        return json.loads(
+            await execute_ticket_tool("sys_project_line_stats_record", body, client, SOURCE)
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://test"
+    ) as client:
+        no_checkout = await call({})
+        relative = await call({"checkout": "repo"})
+        assert not counted and not [entry for entry in seen if entry[0] == "POST"]
+        # A time budget stops after the first commit and pages past it.
+        monkeypatch.setattr(runner_tickets, "_LINE_STATS_BUDGET_S", 0.0)
+        paged = await call({"checkout": str(repo), "after_sha": "0" * 40, "limit": 3})
+    assert "isn't a git checkout" in no_checkout["error"]
+    assert no_checkout["remaining"] == 10
+    assert "absolute path" in relative["error"]
+    assert counted == [(repo, shas[0])]
+    assert paged == {
+        "recorded": 1,
+        "unreachable": 0,
+        "remaining": 9,
+        "checkout": str(repo),
+        "next_after_sha": shas[0],
+    }
+    gets = [params for method, path, params in seen if path.endswith("/missing")]
+    assert gets[-1] == {"limit": "3", "after": "0" * 40}
 
 
 async def test_a_branch_proposes_working_state_and_the_main_session_resolves_it(

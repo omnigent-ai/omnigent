@@ -409,17 +409,36 @@ class SysProjectDeployStatusTool(_TicketTool):
 class RecordLineStats(BaseModel):
     model_config = ConfigDict(extra="forbid")
     limit: int = Field(
-        default=50, ge=1, le=50, description="Most landed commits to count in this call."
+        default=25, ge=1, le=50, description="Most landed commits to count in this call."
+    )
+    checkout: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=4096,
+        description=(
+            "Absolute path of a git checkout of the project's repository on this host, e.g. "
+            "the integration checkout. Defaults to OMNIGENT_LANDING_CHECKOUT, else the "
+            "installed package's own repository when it is a git checkout."
+        ),
+    )
+    after_sha: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{40}$",
+        description="Continue after this SHA: pass the previous call's next_after_sha.",
     )
 
 
 class SysProjectLineStatsRecordTool(_TicketTool):
     tool_name = "sys_project_line_stats_record"
     help_text = (
-        "Count the lines this project's landed commits added and removed, with git on this "
-        "host, and record them for the Summary's Changes landed. It only handles landed "
-        "commits that have no counts yet, up to limit, and returns quickly when there are "
-        "none. A commit's counts never change once recorded. Generated files such as "
+        "Count the lines this project's landed commits added and removed, with git in a "
+        "checkout on this host, and record them for the Summary's Changes landed. It only "
+        "handles landed commits that have no counts yet, up to limit, stops early after "
+        "about 20 seconds, and returns quickly when there are none. While remaining is "
+        "above 0, call it again with after_sha set to the returned next_after_sha. Pass checkout "
+        "when the host's default isn't a git checkout (an installed package isn't). "
+        "unreachable counts commits that checkout doesn't have yet. A commit's counts "
+        "never change once recorded. Generated files such as "
         "openapi.json and lockfiles are left out of the headline numbers."
     )
     arguments = RecordLineStats

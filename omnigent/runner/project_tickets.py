@@ -439,19 +439,60 @@ async def _create_identity(body: dict[str, Any], project_id: str, request: Any) 
     )
 
 
+#: Each line-stats call stops counting after this long, so it stays well under proxy timeouts.
+_LINE_STATS_BUDGET_S = 20.0
+
+
+def _line_stats_checkout(requested: str | None) -> tuple[Path | None, str]:
+    """The git checkout on this host to count commits in, or ``None`` and why not."""
+    from omnigent.server.project_landing import _default_checkout
+
+    if requested:
+        path = Path(requested).expanduser()
+        if not path.is_absolute():
+            return None, f"checkout must be an absolute path, got {requested!r}"
+    else:
+        path = _default_checkout()
+    try:
+        found = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "--git-dir"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"couldn't run git in `{path}`: {exc}"
+    if found.returncode != 0:
+        hint = "" if requested else " Pass checkout=<path> to a checkout of the repository."
+        return None, f"`{path}` isn't a git checkout on this host.{hint}"
+    return path, ""
+
+
 async def _record_line_stats(project_id: str, body: dict[str, Any], request: Any) -> str:
     """Count landed commits missing line stats with git here, and post them to the server."""
-    from omnigent.server.project_landing import _default_checkout
     from omnigent.server.project_line_stats import line_stats
 
     base = f"/v1/projects/{project_id}/tickets/line-stats"
-    missing = await request("GET", f"{base}/missing", params={"limit": body.get("limit", 50)})
+    params: dict[str, Any] = {"limit": body.get("limit", 25)}
+    if body.get("after_sha"):
+        params["after"] = body["after_sha"]
+    missing = await request("GET", f"{base}/missing", params=params)
     shas = missing.get("shas") or []
+    remaining = int(missing.get("remaining", 0))
     if not shas:
         return json.dumps({"recorded": 0, "unreachable": 0, "remaining": 0})
-    checkout = _default_checkout()
-    counted, unreachable = [], []
+    checkout, why = await asyncio.to_thread(_line_stats_checkout, body.get("checkout"))
+    if checkout is None:
+        return json.dumps(
+            {"error": f"No commits counted: {why}", "remaining": remaining + len(shas)},
+            ensure_ascii=False,
+        )
+    started = asyncio.get_running_loop().time()
+    counted, unreachable, tried = [], [], 0
     for sha in shas:
+        if tried and asyncio.get_running_loop().time() - started > _LINE_STATS_BUDGET_S:
+            break
+        tried += 1
         stats = await asyncio.to_thread(line_stats, checkout, sha)
         if stats is None:
             unreachable.append(sha)
@@ -470,15 +511,18 @@ async def _record_line_stats(project_id: str, body: dict[str, Any], request: Any
     if counted:
         result = await request("POST", base, json={"stats": counted})
         recorded = int(result.get("recorded", 0))
-    return json.dumps(
-        {
-            "recorded": recorded,
-            # Commits this host's git can't see, e.g. not fetched here yet.
-            "unreachable": len(unreachable),
-            "remaining": int(missing.get("remaining", 0)),
-        },
-        ensure_ascii=False,
-    )
+    left = remaining + len(shas) - tried
+    result_body: dict[str, Any] = {
+        "recorded": recorded,
+        # Commits this checkout doesn't have, e.g. not fetched here yet.
+        "unreachable": len(unreachable),
+        "remaining": left,
+        "checkout": str(checkout),
+    }
+    if left:
+        # Unreachable commits stay missing, so page past what this call tried.
+        result_body["next_after_sha"] = shas[tried - 1]
+    return json.dumps(result_body, ensure_ascii=False)
 
 
 async def _resolve_identity(

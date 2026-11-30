@@ -28873,7 +28873,7 @@
     },
     "/v1/projects/{project_id}/tickets/line-stats/missing": {
       "get": {
-        "description": "Landed commits whose line counts aren't recorded yet, at most *limit*.\n\nFor the agent tool that computes them with git on its host.",
+        "description": "Landed commits whose line counts aren't recorded yet, in SHA order, at most *limit*.\n\nFor the agent tool that computes them with git on its host.",
         "operationId": "missing_line_stats_v1_projects__project_id__tickets_line_stats_missing_get",
         "parameters": [
           {
@@ -28895,6 +28895,25 @@
               "minimum": 1,
               "title": "Limit",
               "type": "integer"
+            }
+          },
+          {
+            "description": "Only commits sorting after this SHA, to page past ones the caller's git doesn't have.",
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^[0-9a-f]{40}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only commits sorting after this SHA, to page past ones the caller's git doesn't have.",
+              "title": "After"
             }
           }
         ],

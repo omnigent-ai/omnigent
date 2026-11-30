@@ -1237,8 +1237,14 @@ def create_project_tickets_router(
         request: Request,
         project_id: str,
         limit: int = Query(LINE_STATS_BATCH_MAX, ge=1, le=LINE_STATS_BATCH_MAX),
+        after: str | None = Query(
+            None,
+            pattern=r"^[0-9a-f]{40}$",
+            description="Only commits sorting after this SHA, to page past ones the "
+            "caller's git doesn't have.",
+        ),
     ) -> dict[str, Any]:
-        """Landed commits whose line counts aren't recorded yet, at most *limit*.
+        """Landed commits whose line counts aren't recorded yet, in SHA order, at most *limit*.
 
         For the agent tool that computes them with git on its host.
         """
@@ -1247,7 +1253,9 @@ def create_project_tickets_router(
         project = await load_project(request, project_id, who)
 
         def missing() -> dict[str, Any]:
-            shas = landed_shas(project, who.user_id)
+            shas = [
+                sha for sha in landed_shas(project, who.user_id) if after is None or sha > after
+            ]
             known = store.commit_line_stats(project.id, shas, user_id=who.user_id)
             todo = [sha for sha in shas if sha not in known]
             return {"shas": todo[:limit], "remaining": max(0, len(todo) - limit)}
