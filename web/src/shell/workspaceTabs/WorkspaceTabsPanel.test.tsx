@@ -2115,6 +2115,16 @@ describe("dragging a tab onto the session's panes", () => {
       focusedKey: "terminal:b",
     });
     expect(endShell).not.toHaveBeenCalled();
+    // The main view shows b now: the split's entry goes, and a stays in the sidebar on its own.
+    renderHook(() => usePublishMainTerminalKeys(conversationId, [PANE_AGENT_KEY, "terminal:b"]));
+    await waitFor(() =>
+      expect(entries().some((entry) => /\+1/.test(entry.textContent ?? ""))).toBe(false),
+    );
+    expect(entries()).toHaveLength(2);
+    const shellTabs = workspaceTabsSession(conversationId)
+      .store.tabs()
+      .flatMap((tab) => ("place" in tab && tab.place.kind === "terminal" ? [tab.place.key] : []));
+    expect(shellTabs).toEqual(["terminal:a", "terminal:b"]);
   });
 
   it("drops a shell dragged onto the panes on the side its preview shows, near a diagonal", async () => {
@@ -2962,7 +2972,8 @@ describe("a tab shown as a pane", () => {
     const closeTab = registeredPaletteCommands().find(
       (command) => command.id === `workspace:${conversationId}:tab-action:close-tab`,
     );
-    act(() => closeTab?.run());
+    expect(closeTab).toBeDefined();
+    act(() => closeTab!.run());
     expect(endShell).not.toHaveBeenCalled();
     expect(listedPaletteCommands().filter((command) => command.label.includes("zsh"))).toEqual([]);
   });
@@ -2993,6 +3004,11 @@ describe("a tab shown as a pane", () => {
     act(() => appPaneTabActions(conversationId)!.moveToSidebar(diffsId!));
     expect(readPaneSplit(conversationId)).toBeUndefined();
     expect(session.store.snapshot().selectedTabId).toBe(diffsId);
+    // Its pane goes from the view, and the strip shows the tab again, selected.
+    act(() => setAppPaneHost(conversationId, diffsId!, null));
+    const returned = screen.getByRole("tab", { name: /^Diffs/ });
+    expect(returned).toBeVisible();
+    expect(returned).toHaveAttribute("aria-selected", "true");
 
     act(() => void openTabAsPane(conversationId, filesId!, { agentKey: AGENT_KEY }));
     act(() => appPaneTabActions(conversationId)!.close(filesId!));
