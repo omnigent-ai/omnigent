@@ -1643,8 +1643,18 @@ def write_codex_config_overrides(codex_home: Path, config_overrides: Iterable[st
             if not isinstance(child, MutableMapping):
                 raise ValueError(f"Codex config key {part!r} in {key!r} is not a table")
             table = child
-        table[leaf] = value
+        _merge_config_value(table, leaf, value)
     _write_private_config(codex_home, tomlkit.dumps(document))
+
+
+def _merge_config_value(table: MutableMapping[str, object], key: str, value: object) -> None:
+    """Set ``table[key]``, merging a table value into an existing table as ``-c`` layers do."""
+    existing = table.get(key)
+    if isinstance(value, Mapping) and isinstance(existing, MutableMapping):
+        for child_key, child_value in value.items():
+            _merge_config_value(existing, str(child_key), child_value)
+        return
+    table[key] = value
 
 
 # Bridge directory holding the ``subagent_router.json`` advertisement. Its

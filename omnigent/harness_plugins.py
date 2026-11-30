@@ -632,7 +632,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         _EL.JSONRPC,
         _RS.WARM_REATTACH,
         _EF.OPENAI,
-        _MF.GPT,
+        _MF.MULTI,
         _AU.OWN_AUTH,
         subagents=False,
         interrupt=True,
