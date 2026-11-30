@@ -15,6 +15,7 @@ import type { PullRequestListEntries } from "@/shell/usePullRequestListEntries";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 
 import { PullRequestListPage, type PullRequestListPageProps } from "./PullRequestListPage";
+import type { ListFilter } from "./pullRequestListFilterModel";
 import { DEFAULT_PAGE_DISPLAY } from "./pullRequestListPageModel";
 import {
   DEFAULT_PULL_REQUEST_LIST_PAGE_VIEW,
@@ -23,7 +24,11 @@ import {
 
 const NO_CHECKS: PullRequestChecks = { passing: 0, failing: 0, pending: 0, total: 0, runs: [] };
 
-const fixture = vi.hoisted(() => ({ rows: [] as PullRequestListRow[] }));
+const fixture = vi.hoisted(() => ({
+  rows: [] as PullRequestListRow[],
+  /** Labels a row's live read reports, by URL; a row without an entry wasn't read. */
+  labels: new Map<string, string[]>(),
+}));
 
 vi.mock("@/shell/usePullRequestListEntries", () => ({
   usePullRequestListEntries: (): PullRequestListEntries => {
@@ -38,7 +43,12 @@ vi.mock("@/shell/usePullRequestListEntries", () => ({
             relationship: "created",
           },
           row: listRow,
-          pr: undefined,
+          pr: fixture.labels.has(listRow.url)
+            ? {
+                url: listRow.url,
+                labels: fixture.labels.get(listRow.url)!.map((name) => ({ name })),
+              }
+            : undefined,
           offline: false,
           statsService: "github",
           statsGap: undefined,
@@ -102,14 +112,18 @@ function row(over: Partial<PullRequestListRow> = {}): PullRequestListRow {
   };
 }
 
-/** The list, grouped by status, with props a test may change between renders. */
-function renderList(props: Partial<PullRequestListPageProps> & { placeholder?: ReactNode } = {}) {
+/** The list, grouped by status and narrowed by `filters`, with props a test may change between renders. */
+function renderList(
+  props: Partial<PullRequestListPageProps> & { placeholder?: ReactNode } = {},
+  filters: readonly ListFilter[] = [],
+) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   let conversationId = "conv_1";
   const grouped = (id: string) =>
     client.setQueryData(pullRequestListPageViewKey(id), {
       ...DEFAULT_PULL_REQUEST_LIST_PAGE_VIEW,
       display: { ...DEFAULT_PAGE_DISPLAY, grouping: "status" },
+      filters,
     });
   grouped(conversationId);
   const tree = () => (
@@ -148,6 +162,7 @@ const other = () => row({ number: 2, title: "Other change", state: "open" });
 
 beforeEach(() => {
   fixture.rows = [draft(), other()];
+  fixture.labels = new Map();
 });
 
 afterEach(() => {
@@ -177,6 +192,36 @@ describe("PullRequestListPage's row menu", () => {
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     expect(group("Draft")).toBeNull();
     expect(within(group("Open")!).getByText("Draft change")).toBeInTheDocument();
+  });
+
+  it("keeps its row as a filter it no longer matches would leave it out, until the menu closes", async () => {
+    const user = userEvent.setup();
+    fixture.labels = new Map([
+      [draft().url, ["bug"]],
+      [other().url, []],
+    ]);
+    const bugs: ListFilter = {
+      field: "label",
+      operator: "anyOf",
+      values: ["github:github.com/bug"],
+    };
+    const view = renderList({ filtersByRepository: true }, [bugs]);
+    expect(rowNamed("Draft change")).toBeDefined();
+    expect(screen.queryByText("Other change")).toBeNull();
+    fireEvent.contextMenu(rowNamed("Draft change"));
+    const menu = await screen.findByRole("menu");
+    // Its label is removed elsewhere while the menu is open.
+    fixture.labels = new Map([
+      [draft().url, []],
+      [other().url, []],
+    ]);
+    view.rerender();
+    expect(screen.getByRole("menu")).toBe(menu);
+    expect(screen.getByText("Draft change")).toBeInTheDocument();
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    expect(screen.queryByText("Draft change")).toBeNull();
   });
 
   describe("lets go of its row once the menu is gone without closing", () => {
