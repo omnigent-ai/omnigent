@@ -10288,6 +10288,31 @@ def clear_resume_cost_baseline(bridge_dir: Path) -> None:
         (bridge_dir / _RESUME_COST_BASELINE_FILE).unlink()
 
 
+def pending_session_start_notice(bridge_dir: Path) -> str | None:
+    """
+    Read the SessionStart notice an earlier launch left unconsumed.
+
+    :param bridge_dir: Bridge directory shared with the hooks.
+    :returns: The notice, e.g. the reference-only instruction; ``None`` when
+        none was written or Claude's SessionStart hook already consumed it.
+    """
+    try:
+        return (bridge_dir / CLAUDE_SESSION_START_NOTICE_FILE).read_text(encoding="utf-8") or None
+    except OSError:
+        return None
+
+
+def clear_session_start_notice(bridge_dir: Path) -> None:
+    """
+    Forget a SessionStart notice an earlier launch left unconsumed.
+
+    :param bridge_dir: Bridge directory shared with the hooks.
+    :raises OSError: When an existing notice can't be removed.
+    """
+    with contextlib.suppress(FileNotFoundError):
+        (bridge_dir / CLAUDE_SESSION_START_NOTICE_FILE).unlink()
+
+
 def read_resume_cost_baseline(bridge_dir: Path) -> ResumeCostBaseline | None:
     """
     Read the cost the last cold resume seeded into Claude.

@@ -3984,7 +3984,8 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
 
     A side chat's copied history is marked as reference only, once and right
     after it, on its first launch, when a relaunch reuses the local transcript,
-    and when a relaunch rebuilds its own turns.
+    and when a relaunch rebuilds its own turns. A rebuild after compaction keeps
+    no note after the side chat's own instructions.
     """
     from unittest.mock import AsyncMock
 
@@ -4118,6 +4119,7 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
         return [
             (record["message"]["content"], record.get("isMeta") is True)
             for record in map(json.loads, lines)
+            if "message" in record
         ]
 
     copied = [("Remember the recovery context.", False)]
@@ -4160,6 +4162,32 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
     spec = await launch(resume_id)
     assert spec.args[spec.args.index("--resume") + 1] == resume_id
     assert transcript_texts() == [*copied, *boundary, ("Hi", False)]
+    assert not notice.exists()
+
+    summary = "Summary of the conversation so far."
+    history_items += [
+        {
+            "id": "cmp_side_chat",
+            "type": "compaction",
+            "token_count": 10,
+            "compacted_messages": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": summary}],
+                }
+            ],
+        },
+        {
+            "id": "b2e5c4f9a0d1e3f5a7b9c1d3e5f7a9b1",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Now list the files."}],
+        },
+    ]
+    spec = await launch(resume_id)
+    assert spec.args[spec.args.index("--resume") + 1] == resume_id
+    assert transcript_texts() == [(summary, False), ("Now list the files.", False)]
     assert not notice.exists()
 
 

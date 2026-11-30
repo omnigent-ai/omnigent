@@ -100,6 +100,7 @@ from omnigent.harnesses.claude_native.bridge import (
     bridge_dir_for_bridge_id,
     claude_terminal_relay_env,
     clear_resume_cost_baseline,
+    clear_session_start_notice,
     prepare_bridge_dir,
     read_active_session_id,
     record_resume_cost_baseline,
@@ -5953,6 +5954,13 @@ async def _ensure_local_claude_resume_transcript(
     finally:
         with contextlib.suppress(FileNotFoundError):
             tmp.unlink()
+    # The rebuilt transcript places a side chat's reference boundary itself.
+    try:
+        clear_session_start_notice(resolved_bridge_dir)
+    except OSError:
+        _logger.warning(
+            "Could not clear the pending SessionStart notice for %r", session_id, exc_info=True
+        )
     if resume_cost_usd is not None:
         try:
             record_resume_cost_baseline(
@@ -6144,22 +6152,6 @@ def _with_side_chat_reference_boundary(
         "content": [{"type": "input_text", "text": text}],
     }
     return [*items[:copied_count], boundary, *items[copied_count:]]
-
-
-def _claude_transcript_contains(transcript: Path, text: str) -> bool:
-    """
-    Return whether a local Claude transcript already includes *text*.
-
-    :param transcript: The JSONL transcript, e.g. ``.../<claude-sid>.jsonl``.
-    :param text: Text JSON leaves unescaped, e.g. the reference-only instruction.
-    :returns: ``True`` when a line contains *text*; ``False`` when none does or
-        the file cannot be read.
-    """
-    try:
-        with transcript.open(encoding="utf-8", errors="replace") as handle:
-            return any(text in line for line in handle)
-    except OSError:
-        return False
 
 
 def _claude_transcript_records_from_session_items(
