@@ -39,7 +39,13 @@ from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.runtime import pending_elicitations
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.auth import (
+    LEVEL_EDIT,
+    LEVEL_OWNER,
+    LEVEL_READ,
+    RESERVED_USER_LOCAL,
+    AuthProvider,
+)
 from omnigent.server.bundles import agent_for_user
 from omnigent.server.feature_flags import DeploymentGate, Feature, deployment_gate_enabled
 from omnigent.server.managed_hosts import parse_repo_workspace
@@ -93,6 +99,7 @@ from omnigent.server.scheduled.schedule import (
     LOOP_TIMER_NAME,
     continued_sandbox_host_id,
     is_trigger_automation,
+    timer_interval,
     timer_origin,
     timer_rule,
 )
@@ -120,6 +127,7 @@ from omnigent.server.workflows import require_workflows
 from omnigent.stores import AgentStore, ConversationStore, PermissionStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
+    LOOP_TIMER_LABEL_PREFIX,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     LoopSessionSupersededError,
@@ -2516,15 +2524,17 @@ def create_scheduled_tasks_router(
     # doesn't hide them; they still need the database scheduler.
     timers = APIRouter()
 
-    async def _timer_session(request: Request, session_id: str) -> tuple[str | None, Conversation]:
-        """Authorize a timer call as a message would be.
+    async def _timer_session(
+        request: Request, session_id: str, *, level: int = LEVEL_EDIT
+    ) -> tuple[str | None, Conversation]:
+        """Authorize timer access using the session's permissions.
 
         :returns: The timer owner, ``None`` for the local user as on every task, and
             the session.
         """
         user_id = require_user(request, auth_provider)
         access = await require_access_and_level(
-            user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
+            user_id, session_id, level, permission_store, conversation_store
         )
         conv = access.conversation or await asyncio.to_thread(
             conversation_store.get_conversation, session_id
@@ -2541,10 +2551,8 @@ def create_scheduled_tasks_router(
         "This chat continued in a new session, so a loop can't run here; run /loop there"
     )
 
-    async def _running_loop(
-        conv: Conversation, user_id: str | None, timer_id: str | None
-    ) -> ScheduledTask | None:
-        """The loop *timer_id* names, if it is still the caller's running loop in *conv*."""
+    async def _running_loop(conv: Conversation, timer_id: str | None) -> ScheduledTask | None:
+        """Load a live loop belonging to this session."""
         if not timer_id:
             return None
         task = await asyncio.to_thread(store.get, timer_id)
@@ -2553,11 +2561,36 @@ def create_scheduled_tasks_router(
             or task.kind != "timer"
             or task.state not in ("active", "paused")
             or task.session_id != conv.id
-            or task.user_id != user_id
             or timer_origin(task.name) != "loop"
         ):
             return None
         return task
+
+    @timers.get("/sessions/{session_id}/timers", include_in_schema=False)
+    async def list_session_loops(
+        request: Request, session_id: str, origin: str | None = None
+    ) -> dict[str, Any]:
+        """Let session readers inspect the recurring prompts its editors can cancel."""
+        if origin != "loop":
+            raise OmnigentError("origin must be 'loop'", code=ErrorCode.INVALID_INPUT)
+        _, conv = await _timer_session(request, session_id, level=LEVEL_READ)
+        loops = []
+        if LOOP_TIMER_SUPERSEDED_LABEL_KEY not in conv.labels:
+            for key, timer_id in conv.labels.items():
+                if not key.startswith(LOOP_TIMER_LABEL_PREFIX):
+                    continue
+                task = await _running_loop(conv, timer_id)
+                if task is not None and key == loop_timer_label_key(task.user_id):
+                    loops.append(
+                        {
+                            "timer_id": task.id,
+                            "prompt": task.prompt,
+                            "interval_seconds": timer_interval(task.rrule),
+                            "created_by": task.user_id,
+                            "state": task.state,
+                        }
+                    )
+        return {"loops": loops}
 
     # Called by the runner's timer tools, so hidden from the public API reference.
     @timers.post(
@@ -2727,7 +2760,7 @@ def create_scheduled_tasks_router(
             # the loop it replaced is best-effort: one the label no longer names retires
             # itself at its next firing, which never sends.
             try:
-                replaced = await _running_loop(conv, user_id, previous_id)
+                replaced = await _running_loop(conv, previous_id)
                 if replaced is not None:
                     await asyncio.to_thread(store.delete, replaced.id)
             except Exception:
@@ -2793,7 +2826,7 @@ def create_scheduled_tasks_router(
                 # The label no longer names the loop, so it is stopped: a firing it still
                 # gets retires it without sending. Deleting it now is best-effort.
                 try:
-                    running = await _running_loop(conv, user_id, timer_id)
+                    running = await _running_loop(conv, timer_id)
                     if running is None:
                         return {"timer_id": None, "status": "retired"}
                     await asyncio.to_thread(store.delete, running.id)
@@ -2809,7 +2842,7 @@ def create_scheduled_tasks_router(
 
     @timers.delete("/sessions/{session_id}/timers/{timer_id}", include_in_schema=False)
     async def cancel_session_timer(
-        request: Request, session_id: str, timer_id: str
+        request: Request, session_id: str, timer_id: str, origin: str | None = None
     ) -> dict[str, str]:
         """Cancel one of this session's timers by deleting its scheduled task.
 
@@ -2817,9 +2850,14 @@ def create_scheduled_tasks_router(
         arrives. Repeating is safe: a cancelled, fired or unknown timer is a 404.
 
         :returns: ``{"timer_id": "...", "status": "cancelled"}``.
-        :raises OmnigentError: 404 unless the caller set this timer in this session and
-            it has not fired or been cancelled yet.
+        Session editors can cancel any loop; other timers still require their creator.
+        ``origin=loop`` limits cancellation to loops.
+
+        :raises OmnigentError: 404 for a missing or mismatched timer, or another
+            user's ordinary timer; 403/404 without session edit access.
         """
+        if origin not in (None, "loop"):
+            raise OmnigentError("origin must be 'loop'", code=ErrorCode.INVALID_INPUT)
         user_id, conv = await _timer_session(request, session_id)
         task = await asyncio.to_thread(store.get, timer_id)
         if (
@@ -2827,7 +2865,8 @@ def create_scheduled_tasks_router(
             or task.kind != "timer"
             or task.state == "deleted"
             or task.session_id != conv.id
-            or task.user_id != user_id
+            or (origin is not None and timer_origin(task.name) != origin)
+            or (timer_origin(task.name) != "loop" and task.user_id != user_id)
             or not await asyncio.to_thread(store.delete, task.id)
         ):
             raise OmnigentError("Timer not found", code=ErrorCode.NOT_FOUND)
@@ -2837,7 +2876,7 @@ def create_scheduled_tasks_router(
                 await asyncio.to_thread(
                     conversation_store.replace_label_if,
                     conv.id,
-                    loop_timer_label_key(user_id),
+                    loop_timer_label_key(task.user_id),
                     expected=task.id,
                     value=None,
                 )

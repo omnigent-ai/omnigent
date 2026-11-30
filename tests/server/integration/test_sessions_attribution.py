@@ -25,7 +25,7 @@ from omnigent.entities import MessageData, NewConversationItem
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
 from omnigent.server.routes._auth_helpers import attribution_user
 from omnigent.server.routes.sessions import _build_new_item
 from omnigent.server.scheduled.schedule import timer_rule
@@ -398,23 +398,32 @@ async def test_bound_runner_can_update_native_approval_mode(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("batched", [False, True], ids=["single", "batch"])
 @pytest.mark.parametrize(
-    "poster,expected_status",
-    [("editor", 403), ("manager", 403), ("owner", 202), ("bound-runner", 202)],
+    "poster,transcript_status,supersession_status",
+    [
+        ("reader", 403, 403),
+        ("editor", 403, 202),
+        ("manager", 403, 202),
+        ("owner", 202, 202),
+        ("bound-runner", 202, 202),
+    ],
 )
 @pytest.mark.parametrize("native_event", ["transcript", "supersession"])
-async def test_external_transcript_requires_owner_or_bound_runner(
+async def test_native_reports_follow_session_permissions(
     auth_client: httpx.AsyncClient,
     db_uri: str,
     poster: str,
-    expected_status: int,
+    transcript_status: int,
+    supersession_status: int,
     batched: bool,
     native_event: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Editors can no longer publish transcripts; owners and bound runners can."""
+    """Editors can report moves and retire all loops; transcripts require more authority."""
+    expected_status = transcript_status if native_event == "transcript" else supersession_status
     session_id = _seed_shared_session(
         db_uri,
         {
+            "reader@example.com": LEVEL_READ,
             "editor@example.com": LEVEL_EDIT,
             "manager@example.com": LEVEL_MANAGE,
             "owner@example.com": LEVEL_OWNER,

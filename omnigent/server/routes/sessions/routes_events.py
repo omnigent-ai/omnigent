@@ -1505,7 +1505,6 @@ def register_events_routes(
             session_id,
             external_transcript=body.type
             in (
-                _EXTERNAL_SESSION_SUPERSEDED_TYPE,
                 _EXTERNAL_CONVERSATION_ITEM_TYPE,
                 _EXTERNAL_ASSISTANT_MESSAGE_TYPE,
             ),
