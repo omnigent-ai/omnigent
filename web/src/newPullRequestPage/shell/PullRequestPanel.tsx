@@ -72,6 +72,7 @@ import {
 } from "../../shell/PullRequestNewConversation";
 import { PullRequestReviewThread, type ReviewThreadContext } from "./PullRequestReviewThread";
 import { usePullRequestReviewThreads } from "@/newPullRequestPage/hooks/usePullRequestReviewThreads";
+import { holdPullRequestReads } from "@/newPullRequestPage/hooks/holdPullRequestReads";
 import {
   reviewThreadAnnotations,
   reviewSelection,
@@ -2629,6 +2630,9 @@ export function PullRequestPanel({
             {...(pageV2 ? { focusHandle: listFocus } : {})}
             {...(pageV2 && inMobileDrawer ? { showHeading: false } : {})}
             onSelect={(prUrl: string, intent: PullRequestOpenIntent) => {
+              // The new list's reads for the row carry over to the page that opens in its place,
+              // or in a new tab.
+              if (pageV2) holdPullRequestReads(queryClient, prUrl);
               if (tabsMode?.kind === "overview") {
                 tabsMode.onOpenPullRequest(prUrl, {
                   background: intent === "background",
