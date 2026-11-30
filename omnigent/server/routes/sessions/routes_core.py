@@ -6210,6 +6210,12 @@ def register_core_routes(
                             "Finish the previous session move first.", code=ErrorCode.CONFLICT
                         )
                     runner, target = marker.removeprefix(pending_prefix).rsplit(":", 1)
+                    operations = getattr(request.app.state, "loop_operations", None)
+                    if operations is not None and await asyncio.to_thread(operations.get, target):
+                        raise OmnigentError(
+                            "The previous session move is being recovered; retry shortly",
+                            code=ErrorCode.CONFLICT,
+                        )
                     target_session = await asyncio.to_thread(
                         conversation_store.get_conversation, target
                     )
@@ -6477,14 +6483,12 @@ def register_core_routes(
                         # The placed fork now owns the runner. A retry finalizes this same move.
                         raise
                     if move_operation is not None and operations is not None:
-                        current_operation = await asyncio.to_thread(
-                            operations.get, move_operation.id
+                        rollback = await asyncio.to_thread(
+                            operations.transition, move_operation, LoopOperationPhase.ROLLING_BACK
                         )
-                        if (
-                            current_operation is None
-                            or current_operation.lease_token != move_operation.lease_token
-                        ):
+                        if rollback is None:
                             raise
+                        move_operation = rollback
                     if marking:
                         marked = await asyncio.to_thread(
                             conversation_store.get_labels,
@@ -6499,10 +6503,6 @@ def register_core_routes(
                                 expected=pending,
                                 value=None,
                             )
-                    if move_operation is not None and operations is not None:
-                        await asyncio.to_thread(
-                            operations.transition, move_operation, LoopOperationPhase.ABORTED
-                        )
                     # Leave no fork for a retry to duplicate, nor its runner session.
                     if runner_dispatched:
                         await _release_unreturned_runner_session(
@@ -6517,6 +6517,10 @@ def register_core_routes(
                     await _release_unreturned_fork_host(
                         request, source.host_id if host_bound else None
                     )
+                    if move_operation is not None and operations is not None:
+                        await asyncio.to_thread(
+                            operations.transition, move_operation, LoopOperationPhase.ABORTED
+                        )
                     raise
                 # Placed and shared as the source is: now the owner's tabs list it.
                 _announce_session_added(user_id, fork.id)

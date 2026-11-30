@@ -841,12 +841,14 @@ async def test_claude_sdk_clear_refusals_create_no_session(
     assert not orchestration._session_is_moving(source_id)
 
 
-async def test_move_recovery_finishes_the_retained_fork_after_server_restart(
+@pytest.mark.parametrize("rollback", [False, True])
+async def test_move_recovery_settles_the_retained_fork_after_server_restart(
     app: FastAPI,
     client: httpx.AsyncClient,
     db_uri: str,
     live_runner: LiveRunner,
     monkeypatch: pytest.MonkeyPatch,
+    rollback: bool,
 ) -> None:
     from omnigent.server.routes._sessions import helpers
     from omnigent.server.scheduled import loop_recovery
@@ -864,12 +866,21 @@ async def test_move_recovery_finishes_the_retained_fork_after_server_restart(
     change = SqlAlchemyConversationStore.replace_label_if
 
     def fail_final_mark(self: Any, session: str, key: str, **kwargs: Any) -> bool:
-        if session == source and kwargs.get("expected") and kwargs.get("value"):
+        if session == source and kwargs.get("expected") and (rollback or kwargs.get("value")):
             raise OmnigentError("storage unavailable", code=ErrorCode.INTERNAL_ERROR)
         return change(self, session, key, **kwargs)
 
     with monkeypatch.context() as failure:
         failure.setattr(SqlAlchemyConversationStore, "replace_label_if", fail_final_mark)
+        if rollback:
+            clear = SqlAlchemyConversationStore.clear_runner_id
+
+            def refuse_detachment(self: Any, session: str, **kwargs: Any) -> Any:
+                if session == source:
+                    raise OmnigentError("detachment refused", code=ErrorCode.INTERNAL_ERROR)
+                return clear(self, session, **kwargs)
+
+            failure.setattr(SqlAlchemyConversationStore, "clear_runner_id", refuse_detachment)
         response = await client.post(
             f"/v1/sessions/{source}/events", json={"type": "clear", "data": {}}
         )
@@ -879,7 +890,7 @@ async def test_move_recovery_finishes_the_retained_fork_after_server_restart(
     ]
     target = pending.rsplit(":", 1)[1]
     assert store.get_conversation(target) is not None
-    assert store.get_conversation(source).runner_id is None
+    assert (store.get_conversation(source).runner_id is None) is not rollback
     restarted = LoopOperationStore(db_uri)
     operation = restarted.get(target)
     assert operation is not None
@@ -887,7 +898,13 @@ async def test_move_recovery_finishes_the_retained_fork_after_server_restart(
     await loop_recovery.recover_loop_operations(
         restarted, store, SqlAlchemyScheduledTaskStore(db_uri)
     )
-    assert store.get_labels(source, (LOOP_TIMER_SUPERSEDED_LABEL_KEY,)) == {
-        LOOP_TIMER_SUPERSEDED_LABEL_KEY: target
-    }
-    assert live_runner.superseded == [(source, target, "clear")]
+    if rollback:
+        assert store.get_labels(source, (LOOP_TIMER_SUPERSEDED_LABEL_KEY,)) == {}
+        assert store.get_conversation(target) is None
+        assert store.get_conversation(source).runner_id is not None
+        assert live_runner.superseded == []
+    else:
+        assert store.get_labels(source, (LOOP_TIMER_SUPERSEDED_LABEL_KEY,)) == {
+            LOOP_TIMER_SUPERSEDED_LABEL_KEY: target
+        }
+        assert live_runner.superseded == [(source, target, "clear")]

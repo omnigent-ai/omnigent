@@ -28,6 +28,7 @@ class LoopOperationPhase(IntEnum):
     HANDING_OFF = 2
     COMMITTED = 3
     ABORTED = 4
+    ROLLING_BACK = 5
 
 
 LOOP_OPERATION_TIMEOUT = 60
