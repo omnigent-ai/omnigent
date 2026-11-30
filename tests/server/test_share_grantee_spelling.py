@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import pytest
 
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.permission_store import MAX_GRANTEE_ID_CHARS
 from tests.server.test_account_revocation import (  # noqa: F401
@@ -49,6 +50,28 @@ def test_automation_share_can_be_revoked_by_the_returned_id(setup_app, grantee):
     revoked = admin.delete(f"{path}/{shared.json()['user_id']}")
     assert revoked.status_code == 204, revoked.text
     assert alice.get("/v1/scheduled-tasks/shared").json()["scheduled_tasks"] == []
+
+
+@pytest.mark.parametrize("setup_app", [True], indirect=True)
+def test_automation_share_preserves_case_sensitive_store_alias(setup_app, monkeypatch):  # noqa: F811
+    admin, alice, stores, _ = setup_app
+    task_id = _create_schedule(admin)
+
+    def resolve_alias(grants):
+        [(grantee, level)] = grants
+        if grantee != "Reviewers":
+            raise OmnigentError("Unknown principal", code=ErrorCode.INVALID_INPUT)
+        return [("alice", level)]
+
+    monkeypatch.setattr(stores["permission_store"], "validate_grants", resolve_alias)
+    shared = admin.put(
+        f"/v1/scheduled-tasks/{task_id}/permissions",
+        json={"user_id": "Reviewers", "level": LEVEL_READ},
+    )
+    assert shared.status_code == 200, shared.text
+    assert shared.json()["user_id"] == "alice"
+    listed = alice.get("/v1/scheduled-tasks/shared")
+    assert [task["id"] for task in listed.json()["scheduled_tasks"]] == [task_id]
 
 
 def _share_with_a_legacy_spelling(app, legacy_id: str, alice_level: int) -> str:

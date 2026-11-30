@@ -511,10 +511,12 @@ def register_scheduled_task_permissions_routes(
         # After the sharing policy, so sharing off is the reason given, as in the web app.
         if not store.scheduled_task_shareable(task.id):
             raise OmnigentError(UNSHAREABLE_AUTOMATION_MESSAGE, code=ErrorCode.FORBIDDEN)
-        [(grantee, level)] = await asyncio.to_thread(
-            store.validate_grants,
-            [(canonical_grantee_id(auth_provider, body.user_id), body.level)],
-        )
+        grantee = body.user_id
+        validate_grants = store.validate_grants
+        # An overriding store resolves both people and groups in its own namespace.
+        if getattr(validate_grants, "__func__", None) is PermissionStore.validate_grants:
+            grantee = canonical_grantee_id(auth_provider, grantee)
+        [(grantee, level)] = await asyncio.to_thread(validate_grants, [(grantee, body.level)])
         require_grantee_id_fits(grantee)
         # On the canonical ID, which is how the store names the owner and the public.
         if grantee == (task.user_id or RESERVED_USER_LOCAL):
