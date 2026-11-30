@@ -16,10 +16,12 @@ import httpx
 import pytest
 
 from omnigent.harness_plugins import BackgroundTitleGeneratorSpec
+from omnigent.harnesses.antigravity_native.launch import NativeAntigravityLaunch
 from omnigent.harnesses.codex_native.app_server import NativeCodexLaunch
 from omnigent.inner.codex_executor import _provider_codex_config_overrides
 from omnigent.runner import create_runner_app
 from omnigent.runner.background_titles import BackgroundTitleContext
+from omnigent.runner.background_titles import antigravity_native as antigravity_native_titles
 from omnigent.runner.background_titles import claude_native as claude_native_titles
 from omnigent.runner.background_titles import codex_native as codex_native_titles
 from omnigent.runner.background_titles import sdk as sdk_titles
@@ -1525,3 +1527,331 @@ async def test_background_title_timeout_releases_process(
     assert response.json()["error"] == "title_harness_timeout"
     [process_key] = process_manager.released
     assert uuid.UUID(process_key).hex == process_key
+
+
+@pytest.mark.asyncio
+async def test_background_title_uses_native_antigravity_without_spawning_headless_harness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness_client = _FakeHarnessClient()
+    process_manager = _FakeProcessManager(harness_client)
+    seen_contexts: list[BackgroundTitleContext] = []
+
+    async def resolve_harness_config(**kwargs: Any) -> tuple[str, dict[str, str]]:
+        return "antigravity-native", {"OMNIGENT_CLIENT_SURFACE": "web"}
+
+    async def fake_generate(context: BackgroundTitleContext) -> str:
+        seen_contexts.append(context)
+        return "  Fix   Antigravity   Auth  "
+
+    monkeypatch.setattr(
+        "omnigent.runner.app._resolve_harness_config",
+        resolve_harness_config,
+    )
+    monkeypatch.setattr(
+        "omnigent.runner.background_titles.antigravity_native.generate_background_title",
+        fake_generate,
+    )
+    app = create_runner_app(
+        process_manager=process_manager,  # type: ignore[arg-type]
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    async with _runner_client(app) as client:
+        response = await client.post(
+            "/v1/sessions/conv_agy/background-title",
+            json={
+                "prompt": "please investigate the authentication timeout",
+                "model_override": "gemini-2.5-flash",
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "generated", "title": "Fix Antigravity Auth"}
+    assert process_manager.get_client_calls == []
+    assert len(seen_contexts) == 1
+    assert seen_contexts[0].harness == "antigravity-native"
+    assert seen_contexts[0].model_override == "gemini-2.5-flash"
+
+
+@pytest.mark.asyncio
+async def test_antigravity_native_title_uses_isolated_tool_free_print_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    captured: dict[str, Any] = {}
+    seed_calls: list[dict[str, Any]] = []
+    survey_calls: list[dict[str, Any]] = []
+
+    class FakeProcess:
+        pid = None
+        returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"  Debug auth timeout\n", b""
+
+    def fake_seed(
+        bridge_dir: Path,
+        *,
+        trusted_workspace: Path | str | None = None,
+        minimal: bool = False,
+    ) -> dict[str, str]:
+        seed_calls.append(
+            {
+                "bridge_dir": bridge_dir,
+                "trusted_workspace": trusted_workspace,
+                "minimal": minimal,
+            }
+        )
+        return {}
+
+    def fake_survey(home_dir: Path, *, launch_env: dict[str, str] | None = None) -> None:
+        survey_calls.append({"home_dir": home_dir, "launch_env": dict(launch_env or {})})
+
+    async def create_subprocess_exec(command: str, *args: str, **kwargs: Any) -> FakeProcess:
+        captured["command"] = command
+        captured["args"] = list(args)
+        captured["kwargs"] = kwargs
+        return FakeProcess()
+
+    monkeypatch.setattr(
+        antigravity_native_titles, "_resolve_agy_command", lambda cwd=None: "/usr/bin/agy"
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.launch.resolve_native_antigravity_launch",
+        lambda *, model=None: NativeAntigravityLaunch(
+            auth_mode="api-key",
+            model=model,
+            extra_env={"GEMINI_API_KEY": "test-key"},
+        ),
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.bridge.seed_isolated_agy_home",
+        fake_seed,
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.bridge.ensure_agy_feedback_survey_disabled",
+        fake_survey,
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_subprocess_exec)
+
+    title = await antigravity_native_titles.generate_background_title(
+        BackgroundTitleContext(
+            prompt="please investigate the authentication timeout",
+            harness="antigravity-native",
+            spawn_env={"OMNIGENT_CLIENT_SURFACE": "web"},
+            process_manager=None,  # type: ignore[arg-type]
+            cwd=tmp_path,
+            model_override="gemini-2.5-flash",
+        )
+    )
+
+    assert title == "Debug auth timeout"
+    assert captured["command"] == "/usr/bin/agy"
+    args = captured["args"]
+    assert any(a.startswith("--gemini_dir=") and "omnigent-antigravity-title-" in a for a in args)
+    assert args[args.index("--output-format") + 1] == "text"
+    assert "--disable-slash-commands" in args
+    assert "--effort" not in args
+    assert "--print-timeout" not in args
+    assert "--sandbox" in args
+    settings_overlay = json.loads(args[args.index("--settings") + 1])
+    assert settings_overlay["toolPermission"] == "strict"
+    assert settings_overlay["allowNonWorkspaceAccess"] is False
+    assert settings_overlay["permissions"] == {}
+    assert args[args.index("--model") + 1] == "gemini-2.5-flash"
+    prompt_arg = args[args.index("-p") + 1]
+    assert "Do not use tools." in prompt_arg
+    assert "<user_message>\nplease investigate the authentication timeout\n</user_message>" in (
+        prompt_arg
+    )
+    assert "omnigent-antigravity-title-" in captured["kwargs"]["cwd"]
+    assert captured["kwargs"]["cwd"] != str(tmp_path)
+    assert captured["kwargs"]["env"]["GEMINI_API_KEY"] == "test-key"
+    assert captured["kwargs"]["env"]["OMNIGENT_CLIENT_SURFACE"] == "web"
+    assert seed_calls and seed_calls[0]["minimal"] is True
+    assert len(survey_calls) == 1
+    assert survey_calls[0]["launch_env"]["GEMINI_API_KEY"] == "test-key"
+
+
+@pytest.mark.asyncio
+async def test_antigravity_native_title_wraps_databricks_gateway_and_prefers_title_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+    launch_models: list[str | None] = []
+    survey_envs: list[dict[str, str]] = []
+
+    class FakeProcess:
+        pid = None
+        returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"Fix SQL timeout", b""
+
+    def fake_launch(*, model: str | None = None) -> NativeAntigravityLaunch:
+        launch_models.append(model)
+        return NativeAntigravityLaunch(
+            auth_mode="api-key",
+            model=model,
+            extra_env={
+                "GEMINI_API_KEY": "omnigent-adapter-pending",
+                "OMNIGENT_AGY_DATABRICKS_PROFILE": "demo-profile",
+            },
+        )
+
+    async def create_subprocess_exec(command: str, *args: str, **kwargs: Any) -> FakeProcess:
+        captured["command"] = command
+        captured["args"] = list(args)
+        captured["env"] = kwargs["env"]
+        return FakeProcess()
+
+    monkeypatch.setattr(
+        antigravity_native_titles, "_resolve_agy_command", lambda cwd=None: "/usr/bin/agy"
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.launch.resolve_native_antigravity_launch",
+        fake_launch,
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.bridge.seed_isolated_agy_home",
+        lambda *_a, **_kw: {},
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.bridge.ensure_agy_feedback_survey_disabled",
+        lambda _home, *, launch_env=None: survey_envs.append(dict(launch_env or {})),
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_subprocess_exec)
+
+    title = await antigravity_native_titles.generate_background_title(
+        BackgroundTitleContext(
+            prompt="fix slow query",
+            harness="antigravity-native",
+            spawn_env={},
+            process_manager=None,  # type: ignore[arg-type]
+            model_override="gemini-2.5-pro",
+            title_model="gemini-2.5-flash",
+        )
+    )
+
+    assert title == "Fix SQL timeout"
+    assert launch_models == ["gemini-2.5-flash"]
+    assert len(survey_envs) == 1
+    assert survey_envs[0]["GEMINI_API_KEY"] == "omnigent-adapter-pending"
+    assert "omnigent.harnesses.antigravity_native.gateway" in captured["args"]
+    assert "--profile" in captured["args"]
+    assert captured["args"][captured["args"].index("--profile") + 1] == "demo-profile"
+    assert "OMNIGENT_AGY_DATABRICKS_PROFILE" not in captured["env"]
+
+
+@pytest.mark.asyncio
+async def test_antigravity_native_title_degrades_gracefully_on_missing_binary_or_nonzero_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _missing(cwd: Path | None = None) -> str:
+        raise RuntimeError("agy CLI not found")
+
+    monkeypatch.setattr(antigravity_native_titles, "_resolve_agy_command", _missing)
+    ctx = BackgroundTitleContext(
+        prompt="hello",
+        harness="antigravity-native",
+        spawn_env={},
+        process_manager=None,  # type: ignore[arg-type]
+    )
+    assert await antigravity_native_titles.generate_background_title(ctx) is None
+
+    class FailingProcess:
+        pid = None
+        returncode = 1
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"", b"auth failed"
+
+    monkeypatch.setattr(
+        antigravity_native_titles, "_resolve_agy_command", lambda cwd=None: "/usr/bin/agy"
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.launch.resolve_native_antigravity_launch",
+        lambda *, model=None: NativeAntigravityLaunch(auth_mode="subscription", model=model),
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.bridge.seed_isolated_agy_home",
+        lambda *_a, **_kw: {},
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.bridge.ensure_agy_feedback_survey_disabled",
+        lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr(
+        asyncio,
+        "create_subprocess_exec",
+        lambda *_a, **_kw: asyncio.sleep(0, result=FailingProcess()),
+    )
+    assert await antigravity_native_titles.generate_background_title(ctx) is None
+
+
+@pytest.mark.asyncio
+async def test_antigravity_native_title_kills_process_tree_when_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    communicate_started = asyncio.Event()
+    killed: list[Any] = []
+
+    class FakeProcess:
+        pid = None
+        returncode: int | None = None
+        waited = False
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            communicate_started.set()
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+        async def wait(self) -> int:
+            self.waited = True
+            self.returncode = -9
+            return self.returncode
+
+    process = FakeProcess()
+    monkeypatch.setattr(
+        antigravity_native_titles, "_resolve_agy_command", lambda cwd=None: "/usr/bin/agy"
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.launch.resolve_native_antigravity_launch",
+        lambda *, model=None: NativeAntigravityLaunch(auth_mode="subscription", model=model),
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.bridge.seed_isolated_agy_home",
+        lambda *_a, **_kw: {},
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.bridge.ensure_agy_feedback_survey_disabled",
+        lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr(
+        asyncio,
+        "create_subprocess_exec",
+        lambda *_a, **_kw: asyncio.sleep(0, result=process),
+    )
+    monkeypatch.setattr(
+        "omnigent.inner._proc.kill_tree",
+        lambda candidate: killed.append(candidate),
+    )
+
+    task = asyncio.create_task(
+        antigravity_native_titles.generate_background_title(
+            BackgroundTitleContext(
+                prompt="please investigate the authentication timeout",
+                harness="antigravity-native",
+                spawn_env={},
+                process_manager=None,  # type: ignore[arg-type]
+            )
+        )
+    )
+    await communicate_started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert killed == [process]
+    assert process.waited is True

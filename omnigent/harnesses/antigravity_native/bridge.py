@@ -633,6 +633,7 @@ def seed_isolated_agy_home(
     bridge_dir: Path,
     *,
     trusted_workspace: Path | str | None = None,
+    minimal: bool = False,
 ) -> dict[str, str]:
     """Seed the per-session isolated agy Gemini dir and return env overrides.
 
@@ -654,6 +655,9 @@ def seed_isolated_agy_home(
         "Do you trust this project?" TUI gate for host-spawned sessions, mirroring
         ``ensure_claude_workspace_trusted`` while keeping trust scoped to this
         bridge-owned ``--gemini_dir``.
+    :param minimal: When ``True``, seed only auth/settings/onboarding/trust and
+        an empty MCP config — omitting user plugins, skills, hooks, and relay
+        permissions for isolated non-interactive runs such as background titles.
     :returns: Env overrides to layer onto the agy launch environment. Currently
         empty because ``HOME`` must stay real for platform auth.
     """
@@ -675,7 +679,15 @@ def seed_isolated_agy_home(
             os.chmod(dst, 0o600)
 
     _seed_isolated_agy_settings(real_home, iso_gemini)
-    _seed_isolated_agy_mcp_permissions(bridge_dir)
+    if minimal:
+        _sanitize_minimal_agy_settings(iso_gemini)
+        # Write an empty MCP config so agy skips loading external MCP servers.
+        with contextlib.suppress(OSError):
+            mcp_path = iso_gemini / _MCP_CONFIG_DIR / _MCP_CONFIG_FILE
+            mcp_path.write_text('{"mcpServers": {}}\n', encoding="utf-8")
+            os.chmod(mcp_path, 0o600)
+    else:
+        _seed_isolated_agy_mcp_permissions(bridge_dir)
     _seed_isolated_agy_onboarding_marker(real_home, iso_gemini)
 
     # Seed the migration marker so agy does not churn a from-scratch migration on
@@ -683,14 +695,42 @@ def seed_isolated_agy_home(
     with contextlib.suppress(OSError):
         (iso_gemini / _MCP_CONFIG_DIR / ".migrated").touch()
 
-    _seed_isolated_agy_plugins(real_home, iso_gemini)
-    _seed_isolated_agy_skills(real_home, iso_gemini)
-    _seed_isolated_agy_hooks(real_home, iso_gemini)
+    if not minimal:
+        _seed_isolated_agy_plugins(real_home, iso_gemini)
+        _seed_isolated_agy_skills(real_home, iso_gemini)
+        _seed_isolated_agy_hooks(real_home, iso_gemini)
 
     if trusted_workspace is not None:
         _seed_isolated_agy_workspace_trust(iso_gemini, Path(trusted_workspace))
 
     return {}
+
+
+# Hardened settings enforced for isolated non-interactive runs (e.g. background
+# titles) so permissive user settings.json values cannot auto-approve tools.
+MINIMAL_AGY_SETTINGS_OVERRIDES: dict[str, object] = {
+    "toolPermission": "strict",
+    "allowNonWorkspaceAccess": False,
+    "permissions": {},
+    "agentMode": "",
+    "showFeedbackSurvey": False,
+}
+
+
+def _sanitize_minimal_agy_settings(iso_gemini: Path) -> None:
+    """Enforce strict, non-permissive tool settings in an isolated minimal ``settings.json``."""
+    iso_settings = iso_gemini / "antigravity-cli" / "settings.json"
+    data: dict[str, object] = {}
+    if iso_settings.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            loaded = json.loads(iso_settings.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+    data.update(MINIMAL_AGY_SETTINGS_OVERRIDES)
+    with contextlib.suppress(OSError):
+        iso_settings.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        atomic_write_json(iso_settings, data)
+        os.chmod(iso_settings, 0o600)
 
 
 def _seed_isolated_agy_settings(real_home: Path, iso_gemini: Path) -> None:

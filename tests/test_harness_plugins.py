@@ -222,11 +222,16 @@ def test_builtin_background_title_generators_are_registered() -> None:
     generators = hp.background_title_generators()
 
     assert set(generators) >= {
+        "antigravity-native",
         "claude-sdk",
         "claude-native",
         "codex",
         "codex-native",
     }
+    assert generators["antigravity-native"].generator.endswith(
+        "antigravity_native:generate_background_title"
+    )
+    assert generators["antigravity-native"].resolver_harness is None
     assert generators["claude-sdk"].generator.endswith("sdk:generate_background_title")
     assert generators["codex"].generator == generators["claude-sdk"].generator
     assert generators["claude-native"].resolver_harness == "claude-sdk"

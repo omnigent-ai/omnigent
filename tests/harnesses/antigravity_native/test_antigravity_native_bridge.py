@@ -3277,3 +3277,68 @@ def test_draft_detected_when_single_long_paragraph_scrolled_with_more_lines() ->
     assert all(needle not in region for needle in needles)
     assert _mod._draft_in_input_region(pane, needles[0], baseline, tuple(needles[1:]))
     assert not _mod._draft_in_input_region(pane, needles[0], region, tuple(needles[1:]))
+
+
+def test_seed_isolated_agy_home_minimal_skips_plugins_skills_hooks_and_mcp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """minimal=True keeps backend auth/gcp, enforces strict tool settings, and skips extras."""
+    real_home = tmp_path / "real-home"
+    real_gemini = real_home / ".gemini"
+    (real_gemini / "antigravity-cli").mkdir(parents=True)
+    (real_gemini / "antigravity-cli" / "settings.json").write_text(
+        json.dumps(
+            {
+                "gcp": {"project": "demo-proj"},
+                "toolPermission": "always-proceed",
+                "allowNonWorkspaceAccess": True,
+                "permissions": {"allow": ["command(*)"]},
+                "agentMode": "auto",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (real_gemini / "antigravity-cli" / "antigravity-oauth-token").write_text(
+        "tok", encoding="utf-8"
+    )
+    (real_gemini / "config" / "hooks.json").parent.mkdir(parents=True, exist_ok=True)
+    (real_gemini / "config" / "hooks.json").write_text('{"PreToolUse": []}\n', encoding="utf-8")
+    (real_gemini / "config" / "plugins" / "my-plugin").mkdir(parents=True)
+    (real_gemini / "config" / "plugins" / "my-plugin" / "plugin.json").write_text(
+        "{}", encoding="utf-8"
+    )
+    (real_gemini / "config" / "import_manifest.json").write_text("{}", encoding="utf-8")
+    (real_gemini / "antigravity" / "skills" / "my-skill").mkdir(parents=True)
+    (real_gemini / "antigravity" / "skills" / "my-skill" / "SKILL.md").write_text(
+        "skill", encoding="utf-8"
+    )
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: real_home))
+    bridge_dir = tmp_path / "bridge"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    env_overrides = _mod.seed_isolated_agy_home(
+        bridge_dir,
+        trusted_workspace=workspace,
+        minimal=True,
+    )
+
+    assert env_overrides == {}
+    iso_gemini = _mod.agy_gemini_dir(bridge_dir)
+    assert (iso_gemini / "antigravity-cli" / "antigravity-oauth-token").read_text() == "tok"
+    settings = json.loads((iso_gemini / "antigravity-cli" / "settings.json").read_text())
+    assert settings["gcp"] == {"project": "demo-proj"}
+    assert settings["toolPermission"] == "strict"
+    assert settings["allowNonWorkspaceAccess"] is False
+    assert settings["permissions"] == {}
+    assert settings["agentMode"] == ""
+    assert settings["showFeedbackSurvey"] is False
+    mcp = json.loads((iso_gemini / "config" / "mcp_config.json").read_text())
+    assert mcp == {"mcpServers": {}}
+    assert not (iso_gemini / "config" / "hooks.json").exists()
+    assert not (iso_gemini / "config" / "plugins").exists()
+    assert not (iso_gemini / "config" / "import_manifest.json").exists()
+    assert not (iso_gemini / "antigravity" / "skills").exists()
