@@ -531,6 +531,29 @@ function scheduledTask(overrides: Partial<ScheduledTasksApiModule.ScheduledTask>
   } satisfies ScheduledTasksApiModule.ScheduledTask;
 }
 
+describe("missed runs", () => {
+  it("shows a pinned task's catch-up window and keeps it on save", async () => {
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ hostId: "host-1", catchUpWindowSeconds: 43200 })}
+      />,
+    );
+    expect(screen.getByTestId("task-catch-up-trigger")).toHaveTextContent(
+      "Catch up within 12 hours",
+    );
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    expect(updateMutateAsync.mock.calls[0][0].input).not.toHaveProperty("catchUpWindowSeconds");
+  });
+
+  it("is hidden while no host is pinned, since only a pinned host's misses catch up", () => {
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={scheduledTask()} />);
+    expect(screen.queryByTestId("task-catch-up-trigger")).toBeNull();
+  });
+});
+
 describe("cost limit", () => {
   it.each(["", "2.5"])("creates with an optional cost limit (%s)", async (value) => {
     renderDialog();

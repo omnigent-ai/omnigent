@@ -1254,8 +1254,8 @@ export function CreateScheduledTaskDialog({
     (sessionMode === "continue" && (editingTemplateTrigger || isTriggerPrompt(effectivePrompt)));
   const usesTriggerSchedule =
     triggerMode || triggerType !== "schedule" || editedTriggerSource !== null;
-  // A scheduled run on a connected host can miss a firing while the host is offline.
-  const catchUpShown = !usesTriggerSchedule && !sandboxMode;
+  // A scheduled run on a pinned connected host can miss a firing while that host is offline.
+  const catchUpShown = !usesTriggerSchedule && !sandboxMode && hostId !== "";
   const compatibleTriggerSchedule =
     validateSchedule(defaultTriggerSchedule, {
       sessionMode,
