@@ -826,6 +826,16 @@ def _parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--slack-automation-api-url",
+        default="",
+        help=(
+            "Managed Omnigent API that runs project Slack watchers, e.g. "
+            "'https://<workspace>/api/2.0/omnigent'. Pass it on every deploy: the deploy "
+            "replaces the app's environment, so leaving it out clears a value set by hand "
+            "and Slack links wait again."
+        ),
+    )
+    parser.add_argument(
         "--no-otel",
         action="store_true",
         help=(
@@ -1038,6 +1048,7 @@ def _bundle_vars(args: argparse.Namespace) -> list[str]:
     # space is trimmed by the feature parser and therefore preserves the
     # documented "no features" behavior while providing a valid value source.
     features = args.features if args.features.strip() else " "
+    slack_api = getattr(args, "slack_automation_api_url", "").strip() or " "
     return [
         "--var",
         f"app_name={args.app_name}",
@@ -1049,6 +1060,8 @@ def _bundle_vars(args: argparse.Namespace) -> list[str]:
         f"volume_name={args.volume_name}",
         "--var",
         f"otel_table_schema={args.otel_table_schema}",
+        "--var",
+        f"slack_automation_api_url={slack_api}",
         "--var",
         f"features={features}",
     ]

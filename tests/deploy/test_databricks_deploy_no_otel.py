@@ -54,6 +54,7 @@ _PROD_ENV_BEFORE = [
     {"name": "AP_ARTIFACT_VOLUME_PATH", "value_from": "artifact_volume"},
     {"name": "OTEL_TRACES_SAMPLER", "value": "always_on"},
     {"name": "OMNIGENT_FEATURES", "value": "${var.features}"},
+    {"name": "OMNIGENT_SLACK_AUTOMATION_API_URL", "value": "${var.slack_automation_api_url}"},
 ]
 _PROD_TELEMETRY_BEFORE = [
     {
@@ -172,6 +173,7 @@ def test_no_otel_target_overrides_are_direct_values(bundle: dict[str, Any]) -> N
         "AP_LAKEBASE_ENDPOINT",
         "AP_ARTIFACT_VOLUME_PATH",
         "OMNIGENT_FEATURES",
+        "OMNIGENT_SLACK_AUTOMATION_API_URL",
     }
 
 

@@ -24,6 +24,11 @@ variables:
   features:
     description: "Comma-separated feature overrides: name enables, -name disables; empty uses defaults."
     default: ""
+  slack_automation_api_url:
+    description: >
+      Managed Omnigent API that runs project Slack watchers, e.g.
+      https://<workspace>/api/2.0/omnigent. A blank value leaves Slack links waiting.
+    default: " "
   # OTel plumbing is gated on these three complex variables so a workspace
   # without an OTel collector / UC OTel tables can deploy cleanly. deploy.py
   # --no-otel selects the `prod-no-otel` target, which overrides them; the
@@ -51,6 +56,8 @@ variables:
         value: 'always_on'
       - name: OMNIGENT_FEATURES
         value: "${var.features}"
+      - name: OMNIGENT_SLACK_AUTOMATION_API_URL
+        value: "${var.slack_automation_api_url}"
   otel_export_destinations:
     type: complex
     description: >
@@ -141,4 +148,6 @@ targets:
           value_from: artifact_volume
         - name: OMNIGENT_FEATURES
           value: "${var.features}"
+        - name: OMNIGENT_SLACK_AUTOMATION_API_URL
+          value: "${var.slack_automation_api_url}"
       otel_export_destinations: []

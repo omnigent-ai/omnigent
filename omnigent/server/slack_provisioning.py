@@ -182,6 +182,15 @@ class SlackAutomationConfig:
         )
 
 
+#: Shown on a link while the app has no automation service; names the exact setting.
+MISSING_AUTOMATION_URL = (
+    "This app has no automation service set up for Slack channels. Whoever deploys it needs "
+    "to set the app's OMNIGENT_SLACK_AUTOMATION_API_URL environment variable to the managed "
+    "Omnigent API, like https://<workspace>/api/2.0/omnigent (deploy/databricks/deploy.py "
+    "takes --slack-automation-api-url), redeploy, then click Retry"
+)
+
+
 class AutomationAuthError(Exception):
     """The owner's connection was refused; they need to reconnect."""
 
@@ -496,10 +505,7 @@ class SlackProvisioner:
         """
         waiting = None
         if not self.config.api_url_for(binding):
-            waiting = (
-                "This app has no automation service set up for Slack channels. Whoever deploys "
-                "it needs to set OMNIGENT_SLACK_AUTOMATION_API_URL; then Retry"
-            )
+            waiting = MISSING_AUTOMATION_URL
         elif not self.config.relay_url_for(binding):
             waiting = "The project owner needs to save this link once to set where it calls back"
         elif not self.config.factory_workspace_host:
