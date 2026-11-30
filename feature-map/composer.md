@@ -839,7 +839,7 @@ composer with its prompt`).
 - **`effort-picker`, SDK in-session composer:**
   `tests/e2e_ui/chat/test_sdk_effort_dial.py::test_claude_sdk_session_offers_the_effort_dial`
   covers selection, persistence and reload. The stale-catalog cases in
-  `web/src/store/chatStore.test.ts` cover saving while catalog refresh stalls.
+  `web/src/store/chatStore.navigation.test.ts` cover saving while catalog refresh stalls.
   The effort-transition cases in `tests/inner/test_claude_sdk_executor.py` and
   `tests/inner/test_codex_executor.py` cover subsequent turns and default reset.
   Manually, complete a turn, change effort, then send a follow-up; inspect the
@@ -1155,7 +1155,7 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   `tests/server/integration/test_session_host_launch.py::test_offline_host_send_held_by_client_records_nothing`
   (plain `uv run pytest`) checks that a held send is refused with nothing
   recorded; the queue and release have component coverage in
-  `web/src/store/chatStore.test.ts` and
+  `web/src/store/chatStore.firstSend.test.ts` and
   `web/src/hooks/useReleaseHostHeldSends.test.tsx`. Manually: stop a native
   session's host, send, and expect a "Waiting for host" queue row with no
   failed turn; restart the host and expect the message to be sent once.
