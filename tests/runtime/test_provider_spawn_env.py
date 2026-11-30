@@ -1874,58 +1874,6 @@ def test_codex_signer_configuration_failures_keep_fixed_repair_guidance(
     assert "private-command" not in raised.value.client_message
 
 
-def test_codex_connection_provider_signs_with_host_connect_profile(
-    config_home: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A managed host's ``connection: databricks`` default signs with its connect profile."""
-    from omnigent.host import databricks_credential as dc
-    from omnigent.onboarding.ucode_state import UcodeAgentState, UcodeWorkspaceState
-
-    workspace = "https://workspace.databricks.com"
-    endpoint = f"{workspace}/ai-gateway/codex/v1"
-    cfg = config_home / "dbx" / ".databrickscfg"
-    cfg.parent.mkdir()
-    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg))
-    monkeypatch.delenv("HARNESS_CODEX_GATEWAY_AUTH_COMMAND", raising=False)
-    assert dc._write_profile(cfg, workspace)
-    assert dc._write_sidecar(cfg, "https://srv.example.com", "hid", "launch-tok", workspace)
-    _write_config(
-        config_home,
-        {
-            "providers": {
-                "managed-dbx": {"kind": "databricks", "connection": "databricks", "default": True}
-            }
-        },
-    )
-    spec = _make_spec(
-        harness="codex",
-        model="databricks-gpt-5",
-        os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="linux_bwrap")),
-    )
-    state = UcodeWorkspaceState(
-        workspace_url=workspace,
-        agents={"codex": UcodeAgentState(model="databricks-gpt-5", base_url=endpoint)},
-    )
-    with (
-        patch(
-            "omnigent.runtime.workflow.get_workspace_url_for_profile",
-            side_effect={dc.HOST_DATABRICKS_PROFILE: workspace}.get,
-        ),
-        patch("omnigent.runtime.workflow.read_ucode_state", return_value=state),
-    ):
-        env = _build_codex_spawn_env(spec, workdir=None)
-
-    assert env["HARNESS_CODEX_DATABRICKS_PROFILE"] == dc.HOST_DATABRICKS_PROFILE
-    assert env["HARNESS_CODEX_SIGNER_PROVIDER"] == "databricks-ucode-v1"
-    assert env["HARNESS_CODEX_SIGNER_ENDPOINT"] == endpoint
-    assert env["HARNESS_CODEX_GATEWAY_HOST"] == workspace
-    assert env["HARNESS_CODEX_MODEL_EGRESS"] == (
-        '["POST workspace.databricks.com/ai-gateway/codex/v1/responses"]'
-    )
-    assert not any("launch-tok" in value for value in env.values())
-
-
 def test_legacy_profile_still_suppresses_global_default_provider(config_home: Path) -> None:
     """
     A legacy ``profile`` on the spec suppresses the global-default provider.
@@ -1942,9 +1890,11 @@ def test_legacy_profile_still_suppresses_global_default_provider(config_home: Pa
         _build_codex_spawn_env(spec, workdir=None)
 
 
+@pytest.mark.parametrize("connection", [False, True], ids=["spec-profile", "connection"])
 def test_codex_spec_databricks_auth_routes_via_synthesized_provider(
     config_home: Path,
     monkeypatch: pytest.MonkeyPatch,
+    connection: bool,
 ) -> None:
     """
     A spec ``executor.auth: {type: databricks}`` on codex routes via the
@@ -1955,16 +1905,30 @@ def test_codex_spec_databricks_auth_routes_via_synthesized_provider(
     ``databricks`` provider that the one databricks apply branch wires. A
     nonexistent profile keeps ucode a no-op, so this deterministically asserts
     the gateway + profile wiring the fold owns (no ``~/.databrickscfg`` needed).
+    A managed host's ``connection: databricks`` default signs with its connect profile.
     """
     _write_config(config_home, {})
     from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
     from omnigent.onboarding.ucode_state import UcodeAgentState, UcodeWorkspaceState
 
     endpoint = "https://workspace.databricks.com/ai-gateway/codex/v1"
+    profile = "test-dbx-ws"
+    if connection:
+        from omnigent.host import databricks_credential as dc
+
+        profile = dc.HOST_DATABRICKS_PROFILE
+        workspace = endpoint.removesuffix("/ai-gateway/codex/v1")
+        cfg = config_home / "dbx" / ".databrickscfg"
+        cfg.parent.mkdir()
+        monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg))
+        assert dc._write_profile(cfg, workspace)
+        assert dc._write_sidecar(cfg, "https://srv.example.com", "hid", "launch-tok", workspace)
+        provider = {"kind": "databricks", "connection": "databricks", "default": True}
+        _write_config(config_home, {"providers": {"managed-dbx": provider}})
     spec = _make_spec(
         harness="codex",
         model="databricks-gpt-5",
-        auth=DatabricksAuth(profile="test-dbx-ws"),
+        auth=None if connection else DatabricksAuth(profile=profile),
         os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="linux_bwrap")),
         model_egress=[
             "POST workspace.databricks.com/ai-gateway/codex/v1/responses",
@@ -1974,7 +1938,7 @@ def test_codex_spec_databricks_auth_routes_via_synthesized_provider(
         patch(
             "omnigent.runtime.workflow.get_workspace_url_for_profile",
             return_value="https://workspace.databricks.com",
-        ),
+        ) as workspace_url_for_profile,
         patch(
             "omnigent.runtime.workflow.read_ucode_state",
             return_value=UcodeWorkspaceState(
@@ -2005,7 +1969,8 @@ def test_codex_spec_databricks_auth_routes_via_synthesized_provider(
         assert "provider.example.test" not in raised.value.client_message
         assert "private-route" not in raised.value.client_message
 
-    assert env["HARNESS_CODEX_DATABRICKS_PROFILE"] == "test-dbx-ws"
+    workspace_url_for_profile.assert_called_with(profile)
+    assert env["HARNESS_CODEX_DATABRICKS_PROFILE"] == profile
     assert env["HARNESS_CODEX_SIGNER_PROVIDER"] == "databricks-ucode-v1"
     assert env["HARNESS_CODEX_SIGNER_ENDPOINT"] == endpoint
     assert env["HARNESS_CODEX_MODEL_EGRESS"] == (
@@ -2013,6 +1978,7 @@ def test_codex_spec_databricks_auth_routes_via_synthesized_provider(
     )
     assert "HARNESS_CODEX_GATEWAY" not in env
     assert "HARNESS_CODEX_GATEWAY_AUTH_COMMAND" not in env
+    assert not any("launch-tok" in value for value in env.values())
 
     from omnigent.inner import codex_harness
     from omnigent.inner.codex_executor import CodexExecutor

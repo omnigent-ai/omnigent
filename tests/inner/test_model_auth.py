@@ -456,7 +456,7 @@ printf 'opaque-token-value\\n'
 
 @pytest.mark.parametrize(
     ("broker_workspace", "expected"),
-    [(_HOST, "broker-bearer"), ("https://other.cloud.databricks.com", "ucode-token")],
+    [(_HOST, "broker-bearer"), ("https://other-workspace.example.com", "helper-token")],
 )
 async def test_connect_profile_mints_from_broker_for_its_workspace(
     monkeypatch: pytest.MonkeyPatch,
@@ -476,11 +476,16 @@ async def test_connect_profile_mints_from_broker_for_its_workspace(
         return broker_workspace, "broker-bearer"
 
     monkeypatch.setattr(dc, "fetch_broker_bearer", _fetch)
-    _write_ucode(tmp_path / "ucode", "printf 'ucode-token\\n'\n")
-    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}/usr/bin:/bin")
+    helper = tmp_path / "profile-auth"
+    helper.write_text("#!/bin/sh\nprintf 'helper-token\\n'\n", encoding="utf-8")
+    helper.chmod(0o700)
+    info = helper.stat()
 
     token = await mint_profile_token(
-        host=_HOST, profile=dc.HOST_DATABRICKS_PROFILE, _config_file=cfg
+        host=_HOST,
+        profile=dc.HOST_DATABRICKS_PROFILE,
+        _executable=_TrustedExecutable(helper, (info.st_dev, info.st_ino)),
+        _config_file=cfg,
     )
 
     assert token == expected
