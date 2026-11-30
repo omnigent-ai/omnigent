@@ -22,6 +22,10 @@ const state = vi.hoisted(() => ({
    * for a route that doesn't answer.
    */
   served: null as Set<string> | null,
+  /** Holds the host's answer until a test lets it through; none holds it by default. */
+  answerGate: null as Promise<void> | null,
+  /** How many times the session's routes were asked what they serve. */
+  routeChecks: 0,
 }));
 
 // The server route is on, and its host answers what it serves; the page's real decision reads it.
@@ -30,12 +34,16 @@ vi.mock("@/lib/workspaceApi", async (importOriginal) => {
   return {
     ...original,
     enabledWorkspaceRoutes: () => ["server"],
-    servingRoutes: async (sessionId: string) => ({
-      serving: state.served
-        ? [{ route: "server", key: `server:${sessionId}`, served: state.served }]
-        : [],
-      failures: [],
-    }),
+    servingRoutes: async (sessionId: string) => {
+      state.routeChecks += 1;
+      await state.answerGate;
+      return {
+        serving: state.served
+          ? [{ route: "server", key: `server:${sessionId}`, served: state.served }]
+          : [],
+        failures: [],
+      };
+    },
   };
 });
 
@@ -71,6 +79,11 @@ vi.mock("@/lib/desktopFeatureFlags", async (importOriginal) => {
 });
 
 import { ComposerGitStatusSource } from "./ComposerGitStatusSource";
+
+const settle = () =>
+  new Promise((resolve) => {
+    setTimeout(resolve, 0);
+  });
 
 function setPullRequestsV2(on: boolean) {
   state.pullRequestsV2 = on;
@@ -110,6 +123,8 @@ describe("ComposerGitStatusSource", () => {
     const { workspaceMethodName } = await import("@/lib/workspaceApi");
     state.served = new Set(PULL_REQUEST_PAGE_METHODS.map(workspaceMethodName));
     resetPullRequestPageRoutesForTests();
+    state.answerGate = null;
+    state.routeChecks = 0;
     // The host never answers: only what each design starts matters here.
     vi.stubGlobal(
       "fetch",
@@ -123,12 +138,41 @@ describe("ComposerGitStatusSource", () => {
     setPullRequestsV2(false);
   });
 
-  it("reads the classic way without the flag, and starts none of the new page's reads", () => {
+  it("reads the classic way without the flag, and starts none of the new page's reads", async () => {
     const seen = renderSource(client);
     expect(seen.length).toBeGreaterThan(0);
     expect(families(client)).toContain("github-info");
     expect(families(client)).not.toContain("pr-page-github-info");
     expect(state.liveFlags.get(PULL_REQUEST_CHECKS_PACING_FLAG) ?? 0).toBe(0);
+    // Nor does it ask the session's routes which page they serve.
+    await act(async () => {
+      await settle();
+    });
+    expect(state.routeChecks).toBe(0);
+    expect(
+      client.getQueryCache().find({ queryKey: ["pull-request-page-route"], exact: false }),
+    ).toBeUndefined();
+  });
+
+  it("with Pull Requests v2, keeps the classic reads while the route is asked, then swaps", async () => {
+    let answer: () => void = () => {};
+    state.answerGate = new Promise((resolve) => {
+      answer = resolve;
+    });
+    setPullRequestsV2(true);
+    renderSource(client);
+    await act(async () => {
+      await settle();
+    });
+    expect(state.routeChecks).toBe(1);
+    expect(families(client)).toContain("github-info");
+    expect(families(client)).not.toContain("pr-page-github-info");
+    await act(async () => {
+      answer();
+      await settle();
+    });
+    await waitFor(() => expect(families(client)).toContain("pr-page-github-info"));
+    expect(families(client)).not.toContain("github-info");
   });
 
   it("with Pull Requests v2, reads the records the list shares and none of the classic ones", async () => {
