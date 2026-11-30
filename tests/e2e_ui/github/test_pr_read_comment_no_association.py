@@ -28,7 +28,6 @@ import json
 import shutil
 import subprocess
 import tarfile
-import tempfile
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -37,7 +36,7 @@ import httpx
 import pytest
 from playwright.sync_api import Locator, Page, expect
 
-from tests._helpers.server_runner import server_runner
+from tests._helpers.server_runner import ServerRunner, server_runner
 from tests._helpers.session import bind_session_runner, post_session_bundle
 from tests.e2e_ui.conftest import (
     configure_mock_llm,
@@ -45,6 +44,7 @@ from tests.e2e_ui.conftest import (
     set_fallback_mock_llm,
 )
 from tests.e2e_ui.github._gh_shim import (
+    clear_gh_logs,
     refused_gh_calls,
     stack_env,
     unexpected_gh_calls,
@@ -87,13 +87,12 @@ _PR_API_JSON = json.dumps(
         "state": "open",
     }
 )
-# The runner's own gh reads, refused as a signed-out gh would: whether gh is signed in
-# (``auth status``, also with ``--json hosts``), and the linked PR's details. The PR stays
-# linked when they fail, which the tests check.
-_RUNNER_GH_REFUSED = [
-    ["auth", "status"],
-    ["pr", "view", "42", "-R", "github.com/example/one"],
-]
+# The runner's own gh reads, refused as a signed-out gh would and only when the runner itself
+# makes them: whether gh is signed in, and the linked PR's details (any ``--json`` fields). The
+# PR stays linked when they fail, which the tests check.
+_RUNNER_PROCESS = "omnigent.runner._entry"
+_RUNNER_GH_REFUSED = [["auth", "status"], ["auth", "status", "--json", "hosts"]]
+_RUNNER_GH_REFUSED_PREFIXES = [["pr", "view", "42", "-R", "github.com/example/one", "--json"]]
 _GH_ANSWERS = [
     (["pr", "view", "42", "-R", "example/one"], _PR_URL),
     (
@@ -135,10 +134,39 @@ def _git(*args: str) -> None:
     subprocess.run(["git", *args], check=True, capture_output=True)
 
 
+@pytest.fixture(scope="module")
+def pr_probe_stack(
+    built_spa: None, mock_llm_server_url: str, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[tuple[ServerRunner, Path]]:
+    """One server and runner for this file, with the runner's own allow-listed gh first on PATH.
+
+    The runner's gh reads then meet the allow-list too, never the gh of the machine running the
+    tests. Each test clears the runner gh's logs and works in its own workspace under the
+    runner's, where the runner runs gh for that test's session.
+    """
+    root = tmp_path_factory.mktemp("pr-read-comment-stack")
+    # The runner's own gh, apart from the agent's, so it can refuse only the runner's reads.
+    runner_gh = root / "runner-bin"
+    write_allowlisted_gh(
+        runner_gh,
+        [],
+        refused=_RUNNER_GH_REFUSED,
+        refused_prefixes=_RUNNER_GH_REFUSED_PREFIXES,
+        refused_caller=_RUNNER_PROCESS,
+    )
+    runtime = root / "runtime"
+    runtime.mkdir()
+    workspaces = root / "workspaces"
+    workspaces.mkdir()
+    env = stack_env(runner_gh, runtime, mock_llm_server_url)
+    with server_runner(runtime, base_env=env, workspace=workspaces) as stack:
+        stack.start_runner()
+        yield stack, runner_gh
+
+
 @pytest.fixture
 def pr_probe_session(
-    built_spa: None,
-    mock_llm_server_url: str,
+    pr_probe_stack: tuple[ServerRunner, Path],
 ) -> Iterator[tuple[str, str, str, Path, Path, Path]]:
     """An isolated runner-bound session whose workspace can run the commands.
 
@@ -146,13 +174,13 @@ def pr_probe_session(
     repo, so the agent's command runs from a realistic checkout without any
     GitHub access.
     """
-    ws = Path(tempfile.mkdtemp(prefix="omnigent-e2e-pr-read-comment-"))
+    stack, runner_gh = pr_probe_stack
+    clear_gh_logs(runner_gh)
+    ws = stack.workspace / uuid.uuid4().hex[:8]
+    ws.mkdir()
     stub = ws / "stub-bin"
     stub.mkdir()
     write_allowlisted_gh(stub, _GH_ANSWERS)
-    # The runner's own gh, apart from the agent's, so it can refuse only the runner's reads.
-    runner_gh = ws / "runner-bin"
-    write_allowlisted_gh(runner_gh, [], _RUNNER_GH_REFUSED)
     worktree = ws / "worktree"
     _git("init", "-q", "-b", "topic", str(worktree))
     _git(
@@ -171,28 +199,20 @@ def pr_probe_session(
 
     name = f"pr_assoc_probe_{uuid.uuid4().hex[:8]}"
     model = f"pr-assoc-probe-{uuid.uuid4().hex[:8]}"
-    runtime = ws / "runtime"
-    runtime.mkdir()
-    # Its own server and runner with this gh first on their PATH, so the runner's own gh reads
-    # meet the allow-list too and never the gh of the machine running the tests.
-    env = stack_env(runner_gh, runtime, mock_llm_server_url)
+    create_resp = post_session_bundle(
+        httpx.post,
+        f"{stack.base_url}/v1/sessions",
+        _agent_bundle(name, model, "."),
+        metadata={"workspace": str(ws)},
+        timeout=30.0,
+    )
+    create_resp.raise_for_status()
+    session_id = create_resp.json()["session_id"]
     try:
-        with server_runner(runtime, base_env=env, workspace=ws) as stack:
-            stack.start_runner()
-            create_resp = post_session_bundle(
-                httpx.post,
-                f"{stack.base_url}/v1/sessions",
-                _agent_bundle(name, model, "."),
-                metadata={"workspace": str(ws)},
-                timeout=30.0,
-            )
-            create_resp.raise_for_status()
-            session_id = create_resp.json()["session_id"]
-            bind_session_runner(
-                httpx.patch, stack.base_url, session_id, stack.runner_id, timeout=30.0
-            )
-            yield (stack.base_url, session_id, model, stub, worktree, runner_gh)
+        bind_session_runner(httpx.patch, stack.base_url, session_id, stack.runner_id, timeout=30.0)
+        yield (stack.base_url, session_id, model, stub, worktree, runner_gh)
     finally:
+        httpx.delete(f"{stack.base_url}/v1/sessions/{session_id}", timeout=10.0)
         shutil.rmtree(ws, ignore_errors=True)
 
 
@@ -314,4 +334,6 @@ def test_created_pr_remains_tracked(
     expect(page.get_by_test_id("composer-pr-link")).to_have_accessible_name("#42")
     assert unexpected_gh_calls(stub) == []
     assert unexpected_gh_calls(runner_gh) == []
+    # The runner reads for the open page, and the log was cleared after the last test's page
+    # closed, so these are this test's reads.
     assert refused_gh_calls(runner_gh), "the runner's gh reads didn't reach its allow-listed gh"

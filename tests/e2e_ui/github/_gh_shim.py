@@ -96,9 +96,10 @@ def write_gh_shim(
     return gh
 
 
-# Answers only the exact argv listed in ``answers.json``, refuses the argv prefixes in
-# ``refused.json`` as a signed-out gh would, and logs and fails anything else.
-ALLOWLISTED_GH = """import json, sys
+# Answers only the exact argv listed in ``answers.json``. Refuses ``refused.json``'s calls as a
+# signed-out gh would, but only when the calling process's command line names ``caller``.
+# Logs and fails anything else.
+ALLOWLISTED_GH = """import json, os, subprocess, sys
 from pathlib import Path
 
 root = Path(__file__).parent
@@ -108,12 +109,18 @@ for allowed, out in json.loads((root / "answers.json").read_text()):
         if out:
             print(out)
         sys.exit(0)
-for prefix in json.loads((root / "refused.json").read_text()):
-    if args[: len(prefix)] == prefix:
-        with (root / "refused-gh.log").open("a") as log:
-            print(json.dumps(args), file=log)
-        print("You are not logged into any GitHub hosts.", file=sys.stderr)
-        sys.exit(1)
+refused = json.loads((root / "refused.json").read_text())
+listed = args in refused["exact"] or any(args[: len(p)] == p for p in refused["prefixes"])
+# The wrapper execs this script, so the parent is whatever ran gh: ps reads its command line
+# on Linux and macOS alike.
+caller = subprocess.run(
+    ["ps", "-o", "command=", "-p", str(os.getppid())], capture_output=True, text=True
+).stdout.strip()
+if listed and refused["caller"] and refused["caller"] in caller:
+    with (root / "refused-gh.log").open("a") as log:
+        print(json.dumps({"args": args, "cwd": os.getcwd(), "caller": caller[:300]}), file=log)
+    print("You are not logged into any GitHub hosts.", file=sys.stderr)
+    sys.exit(1)
 with (root / "unexpected-gh.log").open("a") as log:
     print(json.dumps(args), file=log)
 print("gh stub: unexpected command " + json.dumps(args), file=sys.stderr)
@@ -124,17 +131,30 @@ sys.exit(1)
 def write_allowlisted_gh(
     binary: Path,
     answers: list[tuple[list[str], str]],
+    *,
     refused: list[list[str]] | None = None,
+    refused_prefixes: list[list[str]] | None = None,
+    refused_caller: str | None = None,
 ) -> Path:
     """Install a ``gh`` into ``binary`` that prints each listed argv's output and fails the rest.
 
-    A call starting with a ``refused`` prefix fails as a signed-out gh does and is recorded for
-    :func:`refused_gh_calls`. Any other unlisted call is recorded for :func:`unexpected_gh_calls`,
-    so a test can fail on it even when the command that made it ignores gh's exit status.
+    A ``refused`` argv, or one starting with a ``refused_prefixes`` entry, fails as a signed-out
+    gh does and is recorded for :func:`refused_gh_calls`, but only when ``refused_caller`` is in
+    the calling process's command line. A runner runs gh directly, so its own calls have the
+    runner process as their parent, while an agent's call always comes from the shell running
+    its command, even when that shell inherited this gh on PATH. That holds whatever the agent's
+    environment carries, which a marker variable wouldn't. Any other call is recorded for
+    :func:`unexpected_gh_calls`, so a test can fail on it even when the command that made it
+    ignores gh's exit status.
     """
     binary.mkdir(parents=True, exist_ok=True)
     (binary / "answers.json").write_text(json.dumps([[list(args), out] for args, out in answers]))
-    (binary / "refused.json").write_text(json.dumps([list(prefix) for prefix in refused or []]))
+    refusals = {
+        "exact": [list(args) for args in refused or []],
+        "prefixes": [list(prefix) for prefix in refused_prefixes or []],
+        "caller": refused_caller,
+    }
+    (binary / "refused.json").write_text(json.dumps(refusals))
     impl = binary / "gh_allowlist.py"
     impl.write_text(ALLOWLISTED_GH)
     gh = binary / "gh"
@@ -143,7 +163,13 @@ def write_allowlisted_gh(
     return gh
 
 
-def _logged_argv(log: Path) -> list[list[str]]:
+def clear_gh_logs(binary: Path) -> None:
+    """Forget the calls the allow-listed ``gh`` in ``binary`` has recorded so far."""
+    for name in ("unexpected-gh.log", "refused-gh.log"):
+        (binary / name).unlink(missing_ok=True)
+
+
+def _logged(log: Path) -> list[Any]:
     if not log.exists():
         return []
     return [json.loads(line) for line in log.read_text().splitlines() if line]
@@ -151,12 +177,12 @@ def _logged_argv(log: Path) -> list[list[str]]:
 
 def unexpected_gh_calls(binary: Path) -> list[list[str]]:
     """Each argv the allow-listed ``gh`` in ``binary`` didn't expect, oldest first."""
-    return _logged_argv(binary / "unexpected-gh.log")
+    return _logged(binary / "unexpected-gh.log")
 
 
-def refused_gh_calls(binary: Path) -> list[list[str]]:
-    """Each argv the allow-listed ``gh`` in ``binary`` refused as signed out, oldest first."""
-    return _logged_argv(binary / "refused-gh.log")
+def refused_gh_calls(binary: Path) -> list[dict[str, Any]]:
+    """The calls the allow-listed ``gh`` in ``binary`` refused: ``args``, ``cwd``, ``caller``."""
+    return _logged(binary / "refused-gh.log")
 
 
 def make_checkout(workspace: Path, *, branch: str, remote: str) -> None:
