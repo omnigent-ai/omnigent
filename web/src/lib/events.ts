@@ -1,4 +1,4 @@
-import type { AssistantMessagePhase } from "./conversationItems";
+import type { AssistantMessagePhase, TerminalCommandSubmission } from "./conversationItems";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 import type { JournalEntry } from "./sessionJournal";
 // Mirrors sdks/python-client/omnigent_client/_events.py.
@@ -252,6 +252,7 @@ export interface ElicitationRequest {
     cwd: string | null;
     reason: string | null;
     execPolicyAmendment: string[] | null;
+    requestFingerprint?: string | null;
   } | null;
   /**
    * Producer-supplied extra (claude-native edit-tool prompts only):
@@ -421,6 +422,7 @@ export interface RoutingDecision {
  */
 export interface TerminalCommandEvent {
   type: "terminal_command";
+  submission?: TerminalCommandSubmission;
   /** `"input"` for the command line; `"output"` for stdout/stderr. */
   kind: "input" | "output";
   input: string | null;
@@ -586,6 +588,7 @@ export const TERMINAL_PROMPT_BLOCKED_ON = "terminal prompt";
  *   (server-computed, the cost-budget total). Present only when the
  *   session is priced; absent on an unpriced session or a broadcast
  *   carrying no cost change, in which case the cached value is kept.
+ * - `costHidden`: the operator hides USD cost; clear any cached cost.
  * - `usageByModel`: per-model breakdown of the subtree usage, keyed by
  *   raw harness model id; absent on a broadcast carrying no per-model
  *   change (the client keeps its cached map).
@@ -596,6 +599,7 @@ export interface SessionUsageEvent {
   contextTokens?: number;
   contextWindow?: number;
   totalCostUsd?: number;
+  costHidden?: true;
   usageByModel?: Record<string, ModelUsage>;
 }
 

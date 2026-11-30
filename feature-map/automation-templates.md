@@ -40,6 +40,11 @@ to customize.
 - `link-posting`: a checkbox below the trigger controls posting the session link
   back to Jira, Slack, GitHub, Linear, or PagerDuty (as an incident note). Sessions
   start whether it is checked or not.
+- `slack-thread-replies`: Slack **Message posted in a channel** triggers also send
+  later replies in a handled message's thread to the session that handled it, which
+  posts in the thread only when a reply needs it; no reply starts a session. The form
+  has no control for it. Threads are followed for 24 hours after their latest reply,
+  at most 10 at a time; DM triggers don't follow threads.
 - `task-session`: when creating a trigger, Advanced shows **Start a new session for
   each match**, on by default. Turning it off sends every match to one task session,
   titled after the automation and started on the first match; later matches arrive
@@ -47,6 +52,10 @@ to customize.
   Instructions for the task session, and Advanced's summary shows One task session.
   The choice is saved in the prompt, survives switching integrations, and isn't
   offered on edit. Archiving the task session makes the next match start a new one.
+  With a workflow chosen, One task session is disabled, since each match runs the
+  workflow in a new session. Saving a workflow trigger that used one task session
+  from the trigger form switches it to a session for each match; one that opens as
+  its prompt text can't be saved until the workflow is removed.
 - `prompt-editing`: the rendered template prompt is never shown or editable; there is
   no System prompt, Preview prompt, or Edit as prompt. A trigger saves its form state
   as a one-line `<!-- omnigent-trigger v1 {...} -->` header above the rendered prompt.
@@ -63,7 +72,8 @@ to customize.
   update future worker instructions without rebinding the polling session.
   Permissions offers only modes that keep approval, and only on servers that advertise
   `session_create_permission_modes`. New templates give workers the automation's mode when
-  it keeps approval and the server supports it; otherwise workers use their agent's default.
+  it keeps approval and the server supports it; otherwise the server chooses their mode, as
+  `session-orchestration`'s `create` describes.
   Existing worker sessions retain their settings. Customized creation calls in a single
   Instructions field keep **Edit worker instructions**, which focuses that field. Edits
   that remove the template signature or add ambiguous section headings show a notice
@@ -146,10 +156,19 @@ to customize.
   Custom schedule expands inline into Repeats, Every, On (for weekly/monthly/yearly),
   Month (yearly), and Start time rows. Changes apply to the form immediately;
   saving the automation persists them, and cancelling discards them.
-  The initial interval respects the server, target, and session-mode minimum.
+  The initial interval respects the server's minimum, which older servers set by target
+  and session mode.
   Custom schedule remains available for other recurrence patterns.
-  The shared modal supports ten-minute connected-host schedules in
-  either session mode and continued-sandbox schedules; new sandbox sessions stay hourly.
+  The shared modal supports ten-minute schedules on connected hosts and in sandboxes, in
+  either session mode; against a server without `scheduled_task_subhour_new_sandbox`,
+  new sandbox sessions stay hourly.
+- `rrule-editor`: the schedule picker opens with a Visual | RRULE toggle (RRULE needs
+  `automations_v2`). RRULE takes one rule line, seeded from the current schedule, with
+  the timezone below it and the end under Ends; the form checks only its shape, and the
+  server reports why a rule can't run on save. A saved rule the visual controls can't show,
+  such as hourly 9 AM to 5 PM on weekdays, opens on RRULE, and an edit that leaves it alone
+  saves it unchanged. Summaries show such rules as written. Rules with `COUNT=1` stay
+  unsupported in the form.
 - `capabilities`: Jira, Slack, GitHub, Linear, and PagerDuty templates require session continuity
   and orchestration. Unsupported servers still allow creation from scratch.
 - `tools-note`: the form says which tools the agent needs where the task runs,
@@ -172,6 +191,9 @@ to customize.
   settings reveal their controls. Escape closes the active selector or folder browser
   without discarding the automation draft. The footer stays visible while the form scrolls.
   Gallery cards use two columns on desktop and one on narrow screens.
+- `prefilled-link`: `/tasks?new=1&name=…&prompt=…&schedule=<RRULE>` opens New
+  automation filled in for review (a gadget's **Make it an automation** uses it);
+  nothing is saved until the user saves, and New afterwards starts empty.
 
 ## How to get to it (user POV)
 
@@ -187,12 +209,26 @@ to customize.
   **Start a new session for each match**. With `automations_v2` on a server
   supporting sub-hour schedules, use Repeat → Interval
   for a connected host or a continued sandbox session.
+- **MCP services:** when the server's MCP registry is on and `/v1/info` reports
+  `scheduled_task_mcp_services`, Advanced has an MCP services row that opens
+  the new-chat service list and its sign-in. A new automation starts with none,
+  and picking or switching triggers never changes them. A trigger whose
+  service is in the catalog shows "Uses <service> MCP" when it is selected,
+  otherwise a yellow "Add <service> MCP" button that signs in if needed (or
+  opens MCP settings for a pasted-token service) and selects it. Create stays
+  disabled, and Advanced opens, while a selected service needs sign-in or the
+  list can't load. An edit that keeps a continued session locks the row, since
+  that session keeps its services.
 - **Editing:** open Edit automation from a row menu or a task's detail page;
   the same workspace and sandbox Repository controls apply. Unrelated edits
   preserve a continued session when the repository is unchanged or a legacy
   directory pin is cleared. Selecting
   another repository unlocks model/permission settings for a new session;
   restoring the saved selection locks them again.
+- **Slack thread follow-ups:** after a Slack **Message posted in a channel** trigger
+  answers a message in its thread, reply in that thread. At the next poll the
+  session that handled the message receives the reply and answers there if the
+  reply asks something; no session starts for the reply.
 - **Mobile web:** use the same tabs and creation paths after opening Automations.
 - **Managed embedded:** open Automations through the host navigation; tabs,
   gallery, and modal use the same components under the host's mount path.
@@ -220,10 +256,17 @@ Minute-schedule checks use the server’s advertised sub-hour capability and `au
 - `tests/e2e_ui/scheduled/test_scheduled_tasks_page.py::test_ten_minute_host_schedule_round_trip`
   covers new-session host creation, nine-minute rejection, reopening, and switching
   to continuation while preserving ten minutes. In either edit entry point, also
-  select a sandbox and turn **Start each run in a new session** off: ten minutes is valid;
-  turning it on blocks saving until the interval reaches sixty.
+  select a sandbox: ten minutes is valid in either session mode. Against a server without
+  `scheduled_task_subhour_new_sandbox`, starting each run in a new session blocks saving
+  until the interval reaches sixty.
   Repeat through the row menu and detail page. Without sub-hour support, the
   editor keeps the hourly minimum and displays saved minute rules without rewriting them.
+- `web/src/components/scheduled/triggerTemplates.test.ts` (`Slack thread replies`)
+  pins the thread-following prompt rules. To check them live, run a Slack channel
+  trigger on a host whose agent has a Slack MCP, post a top-level message, and
+  after its worker answers, reply in the thread: the worker's history gains a
+  `Slack … replies through …` message from the polling session, and the sessions
+  list gains no new session.
 - `web/src/pages/TasksPage.test.tsx` covers populated and empty lists, search and
   filter preservation, deep links with an embedded mount prefix, load failures,
   capability gating, and both creation buttons' paths.
@@ -273,6 +316,10 @@ Minute-schedule checks use the server’s advertised sub-hour capability and `au
   Repeat through the row menu and detail page, including at a narrow viewport.
 - For managed, repeat in a deployment containing this UI version; local
   standalone evidence does not verify host styling or navigation integration.
+- `prefilled-link`: no browser test drives it. `web/src/pages/TasksPage.test.tsx`
+  ("opens it filled in once, and New afterwards starts empty") opens
+  `/tasks?new=1&name=…&prompt=…&schedule=…` and checks the form and a later New.
+  By hand: open such a link, check the filled-in form, cancel, and press New.
 
 ## Gotchas
 

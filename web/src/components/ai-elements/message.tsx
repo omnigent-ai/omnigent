@@ -4,11 +4,13 @@ import { Button } from "@/components/ui/button";
 import { ButtonGroup, ButtonGroupText } from "@/components/ui/button-group";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { copyText } from "@/lib/clipboard";
+import { toggleCodeBlockWordWrap, useCodeBlockWordWrap } from "@/lib/codeWrapPreferences";
 import { getEmbedRoot } from "@/lib/host";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
 import { cn } from "@/lib/utils";
 import { ShellCommandContext } from "@/shell/ShellCommandContext";
 import type { Comment } from "@/hooks/useComments";
+import { useMarkFullscreenOverlayOpen } from "@/hooks/useMarkFullscreenOverlayOpen";
 import { LOCAL_REVIEW_COMMENT_LANGUAGE, parseLocalReviewComment } from "@/lib/localReviewComments";
 import type { UIMessage } from "ai";
 import { ChevronLeftIcon, ChevronRightIcon, PlayIcon, XIcon } from "lucide-react";
@@ -117,7 +119,8 @@ export const MessageAction = ({
       type="button"
       variant={variant}
       className={cn(
-        "mobile-touch-target mobile-app:[&_svg]:size-5!",
+        // Full-height touch targets, narrowed so a row of actions sits closer together.
+        "mobile-touch-target mobile-app:min-w-8! mobile-app:[&_svg]:size-4!",
         "text-muted-foreground hover:text-foreground",
         className,
       )}
@@ -340,6 +343,13 @@ export type MessageResponseProps = Omit<StreamdownProps, "rehypePlugins" | "merm
   isStreaming?: boolean;
   /** Render sent review snapshots as cards; nested comment bodies remain ordinary Markdown. */
   renderLocalReviewComment?: (comment: Comment) => ReactNode;
+  /**
+   * Rehype plugins that run once sanitizing and hardening are done, for markup the caller's own
+   * components draw, such as GitHub's alerts in a pull request comment. Their output isn't
+   * sanitized or hardened again, so a plugin must vet any URL or attribute it takes from the
+   * Markdown. Pass a stable array.
+   */
+  rehypePluginsAfterSanitizing?: NonNullable<StreamdownProps["rehypePlugins"]>;
 };
 
 const LocalReviewCommentRendererContext =
@@ -467,6 +477,7 @@ function ChatTable({ children, className, node: _node, ...props }: ChatTableProp
   const showFullscreen = tableControlEnabled(controls, "fullscreen");
   const showControls = showCopy || showDownload || showFullscreen;
   const closeFullscreen = useCallback(() => setFullscreen(false), []);
+  useMarkFullscreenOverlayOpen(fullscreen);
 
   useEffect(() => {
     if (!fullscreen) return;
@@ -483,6 +494,7 @@ function ChatTable({ children, className, node: _node, ...props }: ChatTableProp
           aria-label="View fullscreen"
           aria-modal="true"
           className="fixed inset-0 z-50 flex flex-col bg-background"
+          data-fullscreen-overlay=""
           data-streamdown="table-fullscreen"
           onClick={closeFullscreen}
           role="dialog"
@@ -657,9 +669,8 @@ export function ChatCodeBlockPre({ children }: ComponentProps<"pre">) {
   const showShellAction = shellCommands && /^(bash|sh|zsh|fish|shell)$/.test(language);
   // Soft-wrap long lines by default so users don't have to scroll horizontally
   // to read code blocks. The toggle restores Streamdown's native
-  // horizontal-scroll view for when column alignment matters.
-  const [wrap, setWrap] = useState(true);
-  const toggleWrap = useCallback(() => setWrap((w) => !w), []);
+  // horizontal-scroll view for every block, and the choice persists.
+  const wrap = useCodeBlockWordWrap();
   const isMermaid = isMermaidPre(children);
   const fenceOpen = useIsCodeFenceIncomplete();
   // A diagram drawn from a fence that is still streaming redraws on every update,
@@ -690,7 +701,7 @@ export function ChatCodeBlockPre({ children }: ComponentProps<"pre">) {
       {/* Match Streamdown's action-pill height and reserve its rightmost slot
           for download. All controls stay anchored to the header. */}
       <div className="absolute top-2 right-12 z-10 -mr-1.5 flex items-center gap-0.5 border-y border-transparent py-1">
-        <ChatCodeBlockWrapToggle onToggle={toggleWrap} wrap={wrap} />
+        <ChatCodeBlockWrapToggle onToggle={toggleCodeBlockWordWrap} wrap={wrap} />
         {showShellAction && (
           <Button
             aria-label="Open in a new shell"
@@ -764,6 +775,7 @@ export const MessageResponse = memo(
     allowShellCommands = false,
     isStreaming = false,
     renderLocalReviewComment,
+    rehypePluginsAfterSanitizing,
     ...props
   }: MessageResponseProps) => {
     const themeMode = useResolvedThemeMode();
@@ -785,11 +797,20 @@ export const MessageResponse = memo(
 
     const messageControls = useMemo(() => getChatCodeControls(controls), [controls]);
     const mermaidOptions = useMemo(() => mermaidOptionsForTheme(themeMode), [themeMode]);
-    let rehypePlugins = SECURE_STREAMDOWN_REHYPE_PLUGINS;
-    if (allowWorkspaceImages) rehypePlugins = WORKSPACE_IMAGE_STREAMDOWN_REHYPE_PLUGINS;
-    else if (markFileLinks) rehypePlugins = FILE_LINK_STREAMDOWN_REHYPE_PLUGINS;
-    else if (allowGitHubAttachmentImages)
-      rehypePlugins = GITHUB_ATTACHMENT_STREAMDOWN_REHYPE_PLUGINS;
+    const rehypePlugins = useMemo(() => {
+      let secured = SECURE_STREAMDOWN_REHYPE_PLUGINS;
+      if (allowWorkspaceImages) secured = WORKSPACE_IMAGE_STREAMDOWN_REHYPE_PLUGINS;
+      else if (markFileLinks) secured = FILE_LINK_STREAMDOWN_REHYPE_PLUGINS;
+      else if (allowGitHubAttachmentImages) secured = GITHUB_ATTACHMENT_STREAMDOWN_REHYPE_PLUGINS;
+      return rehypePluginsAfterSanitizing?.length
+        ? [...secured, ...rehypePluginsAfterSanitizing]
+        : secured;
+    }, [
+      allowWorkspaceImages,
+      markFileLinks,
+      allowGitHubAttachmentImages,
+      rehypePluginsAfterSanitizing,
+    ]);
 
     return (
       <MarkdownErrorBoundary source={props.children}>

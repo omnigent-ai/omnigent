@@ -24,10 +24,11 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol, TypedDict
 
 from cachetools import TTLCache
 
+from omnigent._platform import IS_WINDOWS
 from omnigent.debug_logging import debug_event, runner_primary_session_id
 from omnigent.entities.pagination import PagedList
 from omnigent.entities.session_resources import (
@@ -61,10 +62,14 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 
-_DEFAULT_WORKSPACE_ROOT = os.path.join(
-    os.environ.get("TMPDIR", "/tmp"),
-    "omnigent-sessions",
-)
+
+class _ProgramStatusLaunchArgs(TypedDict, total=False):
+    """Optional program-status arguments accepted by the terminal registry."""
+
+    program_status_app: str
+
+
+_DEFAULT_WORKSPACE_PARENT = os.environ.get("TMPDIR", None if IS_WINDOWS else "/tmp")
 
 CODEX_NATIVE_TERMINAL_ROLE = "codex-native"
 CLAUDE_NATIVE_TERMINAL_ROLE = "claude-native"
@@ -251,6 +256,7 @@ class ToolEnvironmentLease:
     :param sandbox: Sandbox policy resolved from *spec* when it was built.
     :param environment: The live environment; its helper stays warm between calls.
     :param leased: Whether a call currently holds the environment.
+    :param shell_launcher: Trusted host executable selected for this shell lease.
     """
 
     registry: SessionResourceRegistry
@@ -259,6 +265,7 @@ class ToolEnvironmentLease:
     sandbox: SandboxPolicy
     environment: OSEnvironment
     leased: bool = False
+    shell_launcher: str | None = None
 
     async def release(self, *, reusable: bool) -> None:
         """End the call's hold; close the environment unless it stays reusable.
@@ -558,10 +565,12 @@ def _session_workspace(session_id: str) -> str:
     :returns: Absolute path to the session workspace directory.
     :raises ValueError: If the session id escapes the workspace root.
     """
-    root = os.environ.get(
-        "OMNIGENT_RUNNER_OS_ENV_ROOT",
-        _DEFAULT_WORKSPACE_ROOT,
-    )
+    root = os.environ.get("OMNIGENT_RUNNER_OS_ENV_ROOT")
+    if root is None:
+        workspace_parent = _DEFAULT_WORKSPACE_PARENT
+        if workspace_parent is None:
+            workspace_parent = tempfile.gettempdir()
+        root = os.path.join(workspace_parent, "omnigent-sessions")
     return os.path.join(_contained_session_dir(root, session_id), "workspace")
 
 
@@ -1294,7 +1303,7 @@ class SessionResourceRegistry:
         raise ValueError(f"Environment {environment_id!r} not found for session {session_id!r}")
 
     async def lease_tool_environment(
-        self, session_id: str, spec: OSEnvSpec
+        self, session_id: str, spec: OSEnvSpec, *, for_shell: bool = False
     ) -> ToolEnvironmentLease | None:
         """Lease the session's reusable ``sys_os_*`` environment for one call.
 
@@ -1303,6 +1312,7 @@ class SessionResourceRegistry:
 
         :param session_id: Session/conversation identifier.
         :param spec: Effective spec for this call, with a concrete cwd.
+        :param for_shell: Require an independently contained Linux shell request.
         :returns: The lease, or ``None`` while another call holds it so
             concurrent calls fall back to their own environment.
         """
@@ -1312,6 +1322,15 @@ class SessionResourceRegistry:
         # Resolution follows symlinks in the spec's paths, so compare a fresh one.
         cwd = Path(spec.cwd or ".").resolve(strict=False)
         sandbox = resolve_sandbox(spec, cwd)
+        launcher = None
+        if for_shell:
+            from omnigent.inner._bwrap_shell_request import request_launcher
+
+            if spec.fork or spec.start_in_scratch:
+                return None
+            launcher = await asyncio.to_thread(request_launcher, sandbox)
+            if launcher is None:
+                return None
         with self._lock:
             lease = self._tool_envs.get(session_id)
             if (
@@ -1339,6 +1358,7 @@ class SessionResourceRegistry:
                 lease = None
             if lease is not None:
                 lease.leased = True
+                lease.shell_launcher = launcher
         if replaced is not None:
             try:
                 await run_sync_cleanup(
@@ -1676,7 +1696,7 @@ class SessionResourceRegistry:
         from omnigent.terminals.registry import TerminalExitedDuringLaunch
 
         spec = replace(spec, env={**spec.env, **self.client_surface_env(session_id)})
-        program_status_args = (
+        program_status_args: _ProgramStatusLaunchArgs = (
             {"program_status_app": "claude-code"}
             if resource_role == CLAUDE_NATIVE_TERMINAL_ROLE
             and self._feature_flags.enabled(Feature.CLAUDE_OSC_STATUS)
