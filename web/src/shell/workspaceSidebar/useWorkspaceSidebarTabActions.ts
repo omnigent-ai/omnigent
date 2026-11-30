@@ -6,7 +6,7 @@
 import type { KeyboardEvent } from "react";
 
 import { matchesShortcut, type ShortcutId } from "@/lib/shortcuts/registry";
-import { isCommandAvailable } from "@/store/paletteCommands";
+import { type CommandAvailability, isCommandAvailable } from "@/store/paletteCommands";
 
 import {
   tabActionCommandFor,
@@ -102,6 +102,17 @@ export interface WorkspaceSidebarTabActionsOptions {
    * here, and the counts and commands leave them out.
    */
   isHidden?: (tabId: TabId) => boolean;
+}
+
+/** A menu row's disabled state for `availability`, with why it can't run when there's a reason. */
+function unavailableRow(availability: CommandAvailability): {
+  disabled: boolean;
+  description?: string;
+} {
+  if (availability.available) return { disabled: false };
+  return availability.reason === undefined
+    ? { disabled: true }
+    : { disabled: true, description: availability.reason };
 }
 
 function focusStripTab(tabId: TabId) {
@@ -363,7 +374,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
             {
               id: "open-as-pane",
               label: menuLabel("open-as-pane"),
-              disabled: !isCommandAvailable(rowCommand("open-as-pane").availability),
+              ...unavailableRow(rowCommand("open-as-pane").availability),
               onSelect: () => offers.openAsPane?.open(tabId),
               separatorBefore: true,
             },

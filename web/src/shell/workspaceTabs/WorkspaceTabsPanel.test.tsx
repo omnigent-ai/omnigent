@@ -31,6 +31,10 @@ import {
 } from "../appPanes";
 import { paneDividerDrag } from "../paneDividerDrag";
 import { readPaneSplit, resetPaneSplitsCache, updatePaneSplit } from "../paneSplitStore";
+import type { PaneSizing } from "../paneSizing";
+import { registerSplitSizing } from "../splitTargetActions";
+import { mainSplitTarget } from "../terminalSplitTarget";
+import { type TerminalLayout, terminalLayoutKeys } from "@/lib/terminalSplitLayout";
 import { useFileFinderStore } from "@/store/fileFinder";
 import type { TerminalGroup } from "@/lib/terminalGroups";
 import {
@@ -2641,10 +2645,40 @@ describe("a tab shown as a pane", () => {
       await store.open({ place: { kind: "terminal", key: "terminal:a" } }, { opener: "user" });
     });
     fireEvent.contextMenu(screen.getAllByRole("tab")[0]!.closest("[data-tab-strip-entry]")!);
-    expect(await screen.findByRole("menuitem", { name: "Open as Pane" })).toHaveAttribute(
-      "data-disabled",
-    );
+    const item = await screen.findByRole("menuitem", { name: "Open as Pane" });
+    expect(item).toHaveAttribute("data-disabled");
+    // The menu says why, as ⌘K does.
+    expect(item).toHaveAccessibleDescription("This shell has ended.");
     expect(readPaneSplit(conversationId)).toBeUndefined();
+  });
+
+  it("offers Open as Pane, disabled and saying why, where the split has no room left", async () => {
+    const conversationId = "s-no-room-open-as-pane";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY, permissionLevel: LEVEL_OWNER }]);
+    // The split holds two panes, and its size rule has room for no more.
+    const split: TerminalLayout = {
+      axis: "columns",
+      ratio: 0.5,
+      children: [AGENT_KEY, "terminal:x"],
+    };
+    updatePaneSplit(conversationId, () => ({ layout: split, focusedKey: "terminal:x" }));
+    const sizing: PaneSizing = {
+      fits: (layout) => terminalLayoutKeys(layout).length <= 2,
+      keeps: (_before, after) => terminalLayoutKeys(after).length <= 2,
+      toward: (_target, from) => from,
+      refusal: () => "No room for another column.",
+    };
+    const unregister = registerSplitSizing(mainSplitTarget(conversationId).id, () => sizing);
+    onTestFinished(unregister);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "changes" } }, { opener: "user" });
+    });
+    openMenuOf(/^Diffs/);
+    const item = await screen.findByRole("menuitem", { name: "Open as Pane" });
+    expect(item).toHaveAttribute("data-disabled");
+    expect(item).toHaveAccessibleDescription("No room for another column.");
+    expect(readPaneSplit(conversationId)?.layout).toEqual(split);
   });
 
   it("opens a sidebar split's focused shell as a pane from the split's menu", async () => {
