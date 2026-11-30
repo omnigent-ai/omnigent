@@ -20,6 +20,7 @@ keeps Omnigent out of those choices:
 from __future__ import annotations
 
 import dataclasses
+import os
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -49,6 +50,10 @@ _GENIE_OWNED_SETTINGS: dict[str, Any] = {
     "signer_launch_config": None,
 }
 
+# Non-secret selectors genie's onboarded ``databricks auth token`` command needs
+# to read the same CLI config and token store that onboarding used.
+_GENIE_AUTH_SELECTOR_ENV = ("DATABRICKS_CONFIG_FILE", "DATABRICKS_AUTH_STORAGE")
+
 
 def _find_genie_cli() -> str | None:
     """Resolve the ``genie`` CLI binary (override → ``PATH`` → global dirs)."""
@@ -70,6 +75,9 @@ class GenieExecutor(CodexExecutor):
         kwargs["home_dir_name"] = GENIE_HOME_DIR_NAME
         kwargs["cli_owns_config"] = True
         super().__init__(**kwargs)
+        for name in _GENIE_AUTH_SELECTOR_ENV:
+            if value := os.environ.get(name):
+                self._env[name] = value
 
     async def run_turn(
         self,

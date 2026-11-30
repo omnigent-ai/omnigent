@@ -162,11 +162,17 @@ class _FakeProcess:
 
 
 async def _start_session(
-    tmp_path: Path, *, source_config: str | None = None, **session_kwargs: Any
+    tmp_path: Path,
+    *,
+    source_config: str | None = None,
+    env: dict[str, str] | None = None,
+    captured_env: dict[str, str] | None = None,
+    **session_kwargs: Any,
 ) -> tuple[list[str], dict[str, Any]]:
     """Start an app-server session against a fake process; return argv + config."""
     captured_argv: list[str] = []
-    captured_env: dict[str, str] = {}
+    if captured_env is None:
+        captured_env = {}
 
     async def _fake_create_subprocess_exec(*args: str, **kwargs: Any) -> _FakeProcess:
         captured_argv.extend(args)
@@ -178,7 +184,7 @@ async def _start_session(
     if source_config is not None:
         (source_home / "config.toml").write_text(source_config, encoding="utf-8")
     session = _CodexAppServerSession(
-        cwd=str(tmp_path), env={}, tool_executor=None, **session_kwargs
+        cwd=str(tmp_path), env=env or {}, tool_executor=None, **session_kwargs
     )
     session._request = AsyncMock(return_value={"result": {}})
     with (
@@ -219,6 +225,28 @@ class TestConfigOverridesInFile:
         assert config["model_provider"] == onboarded["model_provider"]
         assert config["model_providers"] == onboarded["model_providers"]
         assert "model" not in config
+
+    async def test_genie_worker_keeps_databricks_auth_selectors(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("DATABRICKS_CONFIG_FILE", "/home/dev/alt.databrickscfg")
+        monkeypatch.setenv("DATABRICKS_AUTH_STORAGE", "plaintext")
+        monkeypatch.setenv("DATABRICKS_TOKEN", "dapi-synthetic")
+        ex = _genie_executor()
+        worker_env: dict[str, str] = {}
+        await _start_session(
+            tmp_path,
+            source_config=_ONBOARDED_GENIE_CONFIG,
+            env=ex._env,
+            captured_env=worker_env,
+            codex_path="/usr/bin/genie",
+            home_env_var=GENIE_HOME_ENV_VAR,
+            home_dir_name=GENIE_HOME_DIR_NAME,
+            cli_owns_config=True,
+        )
+        assert worker_env["DATABRICKS_CONFIG_FILE"] == "/home/dev/alt.databrickscfg"
+        assert worker_env["DATABRICKS_AUTH_STORAGE"] == "plaintext"
+        assert "DATABRICKS_TOKEN" not in worker_env
 
     async def test_codex_session_still_passes_c_flags(self, tmp_path: Path) -> None:
         argv, config = await _start_session(

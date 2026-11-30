@@ -1019,15 +1019,15 @@ def harness_install_spec(key: str) -> HarnessInstallSpec | None:
 
 
 def harness_cli_binary(key: str) -> str | None:
-    """Resolve the CLI selected for an install key, including Pi's path override."""
+    """Resolve the CLI selected for an install key, including Pi's and Genie's path overrides."""
     spec = harness_install_spec(key)
     if spec is None:
         return None
     command = spec.binary
-    if key == PI_KEY:
+    if key in (PI_KEY, GENIE_KEY):
         from omnigent.harness_startup_config import resolve_harness_path
 
-        command = resolve_harness_path("pi") or command
+        command = resolve_harness_path("pi" if key == PI_KEY else "genie") or command
     return resolve_cli_binary(command)
 
 

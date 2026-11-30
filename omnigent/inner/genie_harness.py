@@ -153,7 +153,6 @@ def _materialize_genie_agent_spec(tmpdir: Path) -> Path:
             "context_window": 200_000,
         },
     }
-    # Write minimal YAML without external dependencies
     import yaml
 
     with open(yaml_path, "w") as f:
