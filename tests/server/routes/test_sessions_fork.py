@@ -2798,6 +2798,43 @@ async def test_fork_managed_rejects_unoffered_provider(
 
 
 @pytest.mark.asyncio
+async def test_fork_managed_rejects_private_repo_without_github_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A private github.com repo with no GitHub connection fails the POST with a
+    400 pointing at Connect GitHub, instead of an anonymous clone failing inside
+    the started sandbox."""
+
+    class _NoConnectionStore:
+        def get(self, user_id: str, with_tokens: bool = False) -> None:
+            return None
+
+    class _PrivateRepoClient:
+        async def is_publicly_readable(self, full_name: str) -> bool:
+            return False
+
+    conv = _make_conversation()
+    conv_store = _ConversationStore(conversations={"e9f8f58523cec9a57d3bdf93be543e8c": conv})
+    app = _build_app(conv_store, auth_provider=UnifiedAuthProvider(source="header"))
+    launches = _arm_managed_app(app, monkeypatch)
+    app.state.github_store = _NoConnectionStore()
+    app.state.github_client = _PrivateRepoClient()
+    client = TestClient(app)
+
+    resp = client.post(
+        "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
+        json={"host_type": "managed", "workspaces": ["https://github.com/example-org/private"]},
+        headers={"X-Forwarded-Email": "forker@example.com"},
+    )
+
+    assert resp.status_code == 400, f"got {resp.status_code}: {resp.text}"
+    message = resp.json()["error"]["message"]
+    assert "Connect GitHub" in message
+    assert "example-org/private" in message
+    assert launches == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("explicit_selection", [False, True])
 async def test_fork_managed_rejects_multiple_repos_on_single_repo_provider(
     monkeypatch: pytest.MonkeyPatch, explicit_selection: bool

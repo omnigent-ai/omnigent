@@ -10,6 +10,7 @@ import {
   CommandItem,
   CommandList,
 } from "@/components/ui/command";
+import { withBasePath } from "@/lib/basePath";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { cn } from "@/lib/utils";
 import { fetchGithubBranches, fetchGithubRepos, type GithubRepo } from "@/lib/githubIntegration";
@@ -416,6 +417,21 @@ export function SandboxRepositoryPicker({
               )}
               <p className="text-xs text-muted-foreground">or paste a repository URL:</p>
             </>
+          )}
+          {githubEnabled && data?.connected === false && (
+            <p
+              className="text-xs text-muted-foreground"
+              data-testid={`${testIdPrefix}-connect-github`}
+            >
+              <a
+                href={withBasePath("/settings/integrations")}
+                className="underline underline-offset-2 hover:no-underline"
+              >
+                Connect GitHub
+              </a>{" "}
+              to pick from your repositories or clone private ones. Public repositories can be
+              pasted below.
+            </p>
           )}
           {githubEnabled && isError && !connected && (
             <p className="text-sm text-destructive" data-testid={`${testIdPrefix}-error`}>

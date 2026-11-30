@@ -991,6 +991,24 @@ def register_core_routes(
         # launch clones inside the sandbox; parse each now so a malformed
         # URL is a synchronous 4xx, not a background failure.
         repos = [parse_repo_workspace(w) for w in workspaces]
+        # A private repo with no GitHub connection would only fail inside the
+        # started sandbox; reject it here with a pointer to Connect GitHub.
+        github_store = getattr(request.app.state, "github_store", None)
+        github_client = getattr(request.app.state, "github_client", None)
+        if (
+            repos
+            and user_id is not None
+            and github_store is not None
+            and github_client is not None
+        ):
+            from omnigent.server.github_identity import require_connection_for_private_clones
+
+            await require_connection_for_private_clones(
+                [repo.url for repo in repos],
+                user_id=user_id,
+                store=github_store,
+                client=github_client,
+            )
         if requested_host_id is None and _deployment_is_sharded() and routed_slice_key(request):
             # Keyed callers re-address via wrong_replica by host id, so mint one to key
             # the host; keyless callers only reach the default replica, so stay unkeyed.
