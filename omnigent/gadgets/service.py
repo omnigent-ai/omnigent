@@ -5,8 +5,11 @@ every operation against :class:`~omnigent.gadgets.access.GadgetAccess` and
 keeps everything a gadget holds in that gadget's
 :class:`~omnigent.stores.gadget_store.GadgetFiles`, laid out as::
 
-    code/revisions/<revision>.json   # immutable uploaded revisions
+    code/revisions/<revision>.json   # published revisions, copied from drafts/ on publish
     code/state/publication/current/  # which revision is published (a document)
+    code/state/settings/current/     # share mode, name and owner
+    code/state/template/source/      # the template a gadget was made from, if any
+    drafts/<revision>.json           # uploaded revisions; only publishers read them
     data/<collection>/<id>/          # the gadget's records (documents)
     data/_guard/                     # rule state for collections with constraints
     data/_comments/                  # comments
@@ -27,7 +30,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, cast
@@ -68,6 +71,7 @@ from omnigent.gadgets.progress import (
     session_tree_status,
 )
 from omnigent.stores.gadget_store import (
+    MAX_FILE_BYTES,
     MAX_GADGET_NAME_CHARS,
     MAX_OWNED_PAGE_SIZE,
     Gadget,
@@ -95,7 +99,19 @@ _OPERATION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _REVISION = re.compile(r"^[0-9a-f]{32}$")
 # The viewer's pins and session links, in their own files.
 SHELF_ROOT = "shelf"
+# Uploaded revisions, outside code/ so a template grant never reaches them.
+DRAFTS_ROOT = "drafts"
+SHARE_MODES = ("gadget", "template")
 MAX_PINNED_GADGETS = 50
+# Other people's gadgets the viewer opened, newest first: "Shared with you" where the store
+# can't list shares. Reopening one within the interval doesn't rewrite the list.
+MAX_OPENED_GADGETS = 50
+OPENED_REFRESH_S = 3600
+# The most records "Make a copy" copies in one request, over all collections, and the most
+# listing pages it reads to find them: a collection's order keeps deleted records' entries,
+# so a page can hold none, and the pages bound the work however many were deleted.
+MAX_COPIED_RECORDS = 2000
+MAX_COPY_PAGES = 64
 MAX_SESSION_GADGETS = 20
 COMMENT_STATUSES = frozenset({"draft", "addressed"})
 MAX_COMMENT_CHARS = 4000
@@ -327,11 +343,268 @@ def _frontend_input(
     return html, sorted(set(capabilities)), collections, guide, constraints, actions
 
 
+COLLECTION_SCOPES = ("shared", "viewer")
+# Where a viewer's records of ``viewer`` collections live, in their own files.
+VIEWER_DATA_ROOT = "viewer-data"
+
+
+def _collection_scopes(value: Any, collections: dict, constraints: list[dict]) -> dict[str, str]:
+    """The ``viewer`` collections of a revision, ``{name: "viewer"}``; others are shared.
+
+    :raises InvalidInput: For an unknown collection or scope, or a rule spanning scopes:
+        a reference between a ``viewer`` and a ``shared`` collection is not supported.
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise InvalidInput("collection_scopes must map collection names to a scope")
+    scopes: dict[str, str] = {}
+    for name, scope in value.items():
+        if name not in collections:
+            raise InvalidInput(f"collection_scopes names {name!r}, which is not declared")
+        if scope not in COLLECTION_SCOPES:
+            raise InvalidInput(f"Collection {name} scope must be shared or viewer")
+        if scope == "viewer":
+            scopes[name] = scope
+    for rule in constraints:
+        if rule["kind"] == "reference" and (rule["collection"] in scopes) != (
+            rule["target"] in scopes
+        ):
+            raise InvalidInput(
+                f"Constraint {rule['name']} references across scopes: a viewer collection "
+                "can reference only viewer collections, and a shared one only shared ones",
+                details={"constraint": rule["name"]},
+            )
+    return scopes
+
+
+# Written, once, before a viewer's first viewer record: lets identity migration tell they have
+# some in one read instead of listing a directory of every gadget they wrote in.
+VIEWER_DATA_MARKER = "viewer-data.json"
+
+
+def _mark_viewer_data(files: GadgetFiles) -> None:
+    """Note that the viewer keeps viewer records; never removed, so it can only over-report."""
+    try:
+        files.read_json(VIEWER_DATA_MARKER)
+    except NotFound:
+        # Also makes the viewer's file scope, which a viewer without a shelf has not got yet.
+        files.mkdirs(VIEWER_DATA_ROOT)
+        with contextlib.suppress(Conflict):  # Another write made it first.
+            files.create_json(VIEWER_DATA_MARKER, {"viewer_data": True})
+
+
+# Stored in the capabilities of a revision with viewer collections; never granted or shown.
+VIEWER_COLLECTIONS_MARKER = "storage.viewer_collections"
+
+
+def _stored_revision(value: dict) -> dict:
+    """A revision as it is stored: viewer collections' schemas in ``viewer_collections``.
+
+    ``collections`` then holds only the shared ones, which is all a server from before
+    per-viewer collections reads: it can never treat a viewer collection as shared. Rules
+    that name a viewer collection fail its validation, so it refuses the whole revision; a
+    page without such rules loads, and its viewer collections are undeclared there.
+    """
+    scopes = value.get("collection_scopes", {})
+    if not scopes:
+        return value
+    stored = {key: item for key, item in value.items() if key != "collection_scopes"}
+    # A capability no older release knows, so it refuses to load, serve or publish this
+    # revision at all: publishing it there would record only the shared collections.
+    stored["capabilities"] = sorted({*value["capabilities"], VIEWER_COLLECTIONS_MARKER})
+    stored["collections"] = {
+        name: schema for name, schema in value["collections"].items() if name not in scopes
+    }
+    stored["viewer_collections"] = {
+        name: schema for name, schema in value["collections"].items() if name in scopes
+    }
+    return stored
+
+
+def _logical_revision(stored: dict) -> dict:
+    """The stored revision with every collection in ``collections`` and the viewer ones named
+    in ``collection_scopes``, as the rest of the service and clients see it."""
+    viewer = stored.get("viewer_collections")
+    if not viewer:
+        return stored
+    if not isinstance(viewer, dict) or not isinstance(stored.get("collections"), dict):
+        raise CorruptData("Invalid frontend revision")
+    value = {key: item for key, item in stored.items() if key != "viewer_collections"}
+    capabilities = stored.get("capabilities")
+    if not isinstance(capabilities, list) or VIEWER_COLLECTIONS_MARKER not in capabilities:
+        raise CorruptData("Invalid frontend revision")
+    value["capabilities"] = [item for item in capabilities if item != VIEWER_COLLECTIONS_MARKER]
+    value["collections"] = {**stored["collections"], **viewer}
+    value["collection_scopes"] = dict.fromkeys(viewer, "viewer")
+    return value
+
+
+def _encode_template_cursor(position: tuple[int, str]) -> str:
+    return f"{-position[0]}.{position[1]}"
+
+
+def _template_cursor(value: Any) -> tuple[int, str] | None:
+    """The ``(-opened_at, ID)`` a cursor over an opened list (templates or gadgets) names,
+    or ``None``."""
+    if value is None:
+        return None
+    opened, _, template_id = value.partition(".") if isinstance(value, str) else ("", "", "")
+    if re.fullmatch(r"[0-9]{1,12}", opened) is None or not template_id or len(template_id) > 64:
+        raise InvalidInput("Invalid cursor")
+    return (-int(opened), template_id)
+
+
+def gadget_share_mode(store: GadgetStore, gadget: Gadget) -> str:
+    """How *gadget* is shared, ``"gadget"`` or ``"template"``, from its settings."""
+    current = ImmutableDocumentStore(
+        store.gadget_files(gadget.id), "code/state", limits=_STATE_STORE_LIMITS
+    ).get("settings", "current")
+    mode = current.value.get("mode") if current is not None else None
+    return mode if mode in SHARE_MODES else "gadget"
+
+
+def _scope_digest(schema: Any, scope: str) -> str:
+    """A collection's identity: its schema, and its scope when that isn't ``shared``, so
+    publishing a change of either is refused. Shared collections keep their old digest."""
+    if scope == "shared":
+        return hashlib.sha256(canonical_bytes(schema)).hexdigest()
+    return hashlib.sha256(canonical_bytes({"scope": scope, "schema": schema})).hexdigest()
+
+
+class _NoFiles(GadgetFiles):
+    """No storage: the document store is used here only to check values against its limits."""
+
+    def read_json(self, path: str) -> dict:
+        raise NotFound(path)
+
+    def create_json(self, path: str, value: dict) -> None:
+        del value
+        raise NotFound(path)
+
+    def list_paths(self, path: str) -> list[str]:
+        del path
+        return []
+
+    def mkdirs(self, path: str) -> None:
+        raise NotFound(path)
+
+
+# The most default records a revision carries, over all its collections.
+MAX_DEFAULT_RECORDS = 500
+_DEFAULTS_CHECK = ImmutableDocumentStore(_NoFiles(), "data", limits=_DATA_STORE_LIMITS)
+
+
+def _collection_defaults(
+    value: Any, collections: dict, scopes: dict[str, str], constraints: list[dict]
+) -> dict[str, list[dict]]:
+    """The records a gadget made from this revision as a template starts with,
+    ``{collection: [{"id", "value"}]}``: shared collections only, each record matching its
+    schema, and together keeping the revision's rules (unique values, record counts, and
+    references, which must resolve within the defaults: the new gadget has nothing else).
+
+    :raises InvalidInput: Naming the record and rule that don't fit.
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise InvalidInput("collection_defaults must map collection names to records")
+    defaults: dict[str, list[dict]] = {}
+    count = 0
+    for name, records in value.items():
+        if name not in collections:
+            raise InvalidInput(f"collection_defaults names {name!r}, which is not declared")
+        if name in scopes:
+            raise InvalidInput(f"Collection {name} is per viewer, so it has no defaults")
+        if not isinstance(records, list):
+            raise InvalidInput(f"collection_defaults.{name} must be a list of records")
+        seen: set[str] = set()
+        clean = []
+        validator = jsonschema.Draft202012Validator(collections[name])
+        for record in records:
+            if (
+                not isinstance(record, dict)
+                or set(record) - {"id", "value"}
+                or "value" not in record
+            ):
+                raise InvalidInput(f"A default record of {name} must be {{id, value}}")
+            record_id = _identifier(record.get("id"), "default record ID")
+            if record_id in seen:
+                raise InvalidInput(f"Default record {name}/{record_id} is given twice")
+            seen.add(record_id)
+            error = jsonschema.exceptions.best_match(validator.iter_errors(record["value"]))
+            if error is not None:
+                raise InvalidInput(
+                    f"Default record {name}/{record_id} doesn't match its schema: "
+                    f"{error.message[:200]}",
+                    details={"collection": name, "id": record_id},
+                )
+            try:
+                # The data store's own limits (bytes, depth, nodes, integer range), so a
+                # default accepted here can always be written.
+                value = _DEFAULTS_CHECK._validate_value(record["value"])
+            except InvalidInput as exc:
+                raise InvalidInput(
+                    f"Default record {name}/{record_id}: {exc}",
+                    details={"collection": name, "id": record_id},
+                ) from None
+            clean.append({"id": record_id, "value": value})
+        count += len(clean)
+        if (
+            len(clean) > _DATA_STORE_LIMITS.max_records_per_collection
+            or count > MAX_DEFAULT_RECORDS
+        ):
+            raise CapacityExceeded(
+                f"A revision carries at most {MAX_DEFAULT_RECORDS} default records"
+            )
+        if clean:
+            defaults[name] = clean
+    for rule in constraints:
+        records = defaults.get(rule["collection"], [])
+        if not records:
+            continue
+        refuse = rule.get("message") or f"The defaults break rule {rule['name']}"
+        # The live rules' own checks, so defaults are judged as records are.
+        if rule["kind"] == "max_records":
+            matching = [
+                record for record in records if ConstraintGuard._matches(rule, record["value"])
+            ]
+            if len(matching) > rule["max"]:
+                raise InvalidInput(refuse, details={"constraint": rule["name"]})
+        elif rule["kind"] == "unique":
+            keys = set()
+            for record in records:
+                key = ConstraintGuard._unique_key(rule, record["value"])
+                if key is None:
+                    continue
+                if key in keys:
+                    raise InvalidInput(refuse, details={"constraint": rule["name"]})
+                keys.add(key)
+        elif rule["kind"] == "reference":
+            targets = {record["id"] for record in defaults.get(rule["target"], [])}
+            for record in records:
+                if not isinstance(record["value"], dict):
+                    continue
+                named = record["value"].get(rule["field"])
+                if named is None:
+                    continue
+                if not isinstance(named, str) or named not in targets:
+                    raise InvalidInput(
+                        f"Default record {rule['collection']}/{record['id']} references "
+                        f"{rule['target']}/{named!r}, which isn't among the defaults "
+                        f"(rule {rule['name']})",
+                        details={"constraint": rule["name"], "id": record["id"]},
+                    )
+    return defaults
+
+
 # A revision derived from another carries these from it unless the request gives them.
 _REVISION_FIELDS = (
     "sdk_version",
     "capabilities",
     "collections",
+    "collection_scopes",
+    "collection_defaults",
     "guide",
     "constraints",
     "actions",
@@ -478,15 +751,65 @@ class GadgetService:
         publication = self._state(gadget).get("publication", "current")
         return publication.to_dict() if publication is not None else None
 
-    def _frontend(self, gadget: Gadget, revision_id: Any) -> dict:
-        try:
-            value = self._files(gadget).read_json(
-                f"code/revisions/{_revision_id(revision_id)}.json"
+    def _settings(self, gadget: Gadget) -> dict:
+        """The gadget's settings, ``{"mode", "name", "owner_id", "owner_registration"}``; a
+        gadget from before they were kept reads as gadget mode with its metadata's name."""
+        current = self._state(gadget).get("settings", "current")
+        value = current.value if current is not None and isinstance(current.value, dict) else {}
+        return {
+            "mode": value.get("mode") if value.get("mode") in SHARE_MODES else "gadget",
+            "name": value.get("name") if isinstance(value.get("name"), str) else gadget.name,
+            "owner_id": gadget.owner_id,
+            "owner_registration": gadget.owner_registration,
+        }
+
+    def _reconciled_settings(self, gadget: Gadget) -> dict:
+        """The settings, first bringing their name in line with the metadata's (the one a
+        rename writes first) when a rename stopped between the two. Best effort."""
+        settings = self._settings(gadget)
+        stored = self._state(gadget).get("settings", "current")
+        if stored is not None and stored.value.get("name") != gadget.name:
+            try:
+                with self._files(gadget).exclusive("lifecycle") as held:
+                    # Read again under the lock: a rename that finished since this request
+                    # read the gadget must not be undone with its old name.
+                    current = self.store.get(gadget.id) if held else None
+                    if current is not None:
+                        settings = self._save_settings(current, name=current.name)
+            except (StoreError, OSError):
+                _log.warning("could not repair a gadget's settings name", exc_info=True)
+        return settings
+
+    def _save_settings(self, gadget: Gadget, **changes: Any) -> dict:
+        store = self._state(gadget)
+        current = store.get("settings", "current")
+        value = {**self._settings(gadget), **changes}
+        operation_id = "settings-" + _digest(
+            [current.version if current else None, value, self.viewer.user_id]
+        )
+        if current is None:
+            store.create("settings", "current", value, operation_id, self.viewer.user_id)
+        elif current.value != value:
+            store.replace(
+                "settings", "current", value, current.version, operation_id, self.viewer.user_id
             )
+        return value
+
+    def _frontend(self, gadget: Gadget, revision_id: Any) -> dict:
+        """A revision: a published one from ``code/revisions/``, else a draft from
+        ``drafts/`` (callers check who may read drafts)."""
+        name = f"{_revision_id(revision_id)}.json"
+        files = self._files(gadget)
+        try:
+            value = files.read_json(f"code/revisions/{name}")
         except NotFound:
-            raise NotFound("Revision not found") from None
+            try:
+                value = files.read_json(f"{DRAFTS_ROOT}/{name}")
+            except NotFound:
+                raise NotFound("Revision not found") from None
         if value.get("id") != revision_id:
             raise CorruptData("Invalid frontend revision")
+        value = _logical_revision(value)
         try:
             _frontend_input(value)
         except (InvalidInput, CapacityExceeded) as exc:
@@ -506,6 +829,8 @@ class GadgetService:
             "published_revision": publication["value"]["revision_id"] if publication else None,
             "version": publication["version"] if publication else None,
             "permissions": permissions.to_dict(),
+            "share_mode": self._reconciled_settings(gadget)["mode"],
+            "template_id": self.store.template_id(gadget.id),
         }
 
     # -- gadgets ---------------------------------------------------------------
@@ -515,6 +840,8 @@ class GadgetService:
             self.viewer.user_id, _gadget_name(name), owner_registration=self.viewer.registration
         )
         self._after_owned_write()
+        # The name, mode and owner a template reads from code/ alone.
+        self._save_settings(gadget, mode="gadget", name=gadget.name)
         return self._app(gadget, self.access.permissions(self.viewer.user_id, gadget))
 
     def _after_owned_write(self) -> None:
@@ -547,9 +874,16 @@ class GadgetService:
 
     def shared(self, limit: Any = MAX_SHARED_GADGETS, cursor: Any = None) -> dict:
         """One page of other people's gadgets that reach the viewer through their own grant
-        or a group's: ``{"items", "next_cursor"}``."""
+        or a group's: ``{"items", "next_cursor"}``.
+
+        Where the access rules can't list shares (:attr:`GadgetAccess.lists_shared`), these
+        are the gadgets the viewer has opened, newest first, with ``opened_at``;
+        ones they can no longer read drop out, and the list forgets them.
+        """
         if cursor is not None and not isinstance(cursor, str):
             raise InvalidInput("Invalid cursor")
+        if not self.access.lists_shared:
+            return self._opened_shared(limit, cursor)
         page = self.access.shared_with(
             self.viewer.user_id, limit=_page_limit(limit, MAX_SHARED_GADGETS), cursor=cursor
         )
@@ -576,16 +910,129 @@ class GadgetService:
             )
         return {"items": items, "next_cursor": page.next_cursor}
 
+    def _opened(self) -> tuple[Any, list[dict]]:
+        current = self._shelf.get("opened", "all")
+        items = current.value.get("items") if current is not None else None
+        opened = (
+            [
+                item
+                for item in items
+                if isinstance(item, dict)
+                and isinstance(item.get("gadget_id"), str)
+                and isinstance(item.get("opened_at"), int)
+            ]
+            if isinstance(items, list)
+            else []
+        )
+        return current, opened
+
+    def _record_opened(self, gadget: Gadget) -> None:
+        """Note that the viewer opened someone else's gadget, newest first, capped. Best
+        effort: opening a gadget never fails because its shelf couldn't be written."""
+        if owned_by(gadget, self.viewer.user_id, self.viewer.registration):
+            return
+        try:
+            current, opened = self._opened()
+            now = int(time.time())
+            if opened and opened[0]["gadget_id"] == gadget.id:
+                if now - opened[0]["opened_at"] < OPENED_REFRESH_S:
+                    return
+            entries = [{"gadget_id": gadget.id, "opened_at": now}] + [
+                item for item in opened if item["gadget_id"] != gadget.id
+            ]
+            self._save_shelf("opened", "all", current, {"items": entries[:MAX_OPENED_GADGETS]})
+        except (StoreError, OSError):
+            _log.warning("could not record an opened gadget on the shelf", exc_info=True)
+
+    def _opened_shared(self, limit: Any, cursor: Any) -> dict:
+        current, opened = self._opened()
+        found = self.store.get_many([item["gadget_id"] for item in opened])
+        others = [
+            gadget
+            for gadget in found.values()
+            if not owned_by(gadget, self.viewer.user_id, self.viewer.registration)
+        ]
+        permissions = self.access.permissions_many(self.viewer.user_id, others)
+        readable = [
+            item
+            for item in opened
+            if item["gadget_id"] in found and permissions.get(item["gadget_id"], NO_ACCESS).read
+        ]
+        if len(readable) != len(opened):
+            # Revoked, deleted or now the viewer's own: forget them.
+            try:
+                self._save_shelf("opened", "all", current, {"items": readable})
+            except (StoreError, OSError):
+                _log.warning("could not prune the opened gadgets", exc_info=True)
+        # Newest first, then by ID; a cursor names the last entry returned, so entries pruned
+        # between pages never shift the next page past one the viewer can open.
+        readable.sort(key=lambda item: (-item["opened_at"], item["gadget_id"]))
+        after = _template_cursor(cursor)
+        remaining = [
+            item
+            for item in readable
+            if after is None or (-item["opened_at"], item["gadget_id"]) > after
+        ]
+        page = remaining[: _page_limit(limit, MAX_SHARED_GADGETS)]
+        owners = sorted({found[item["gadget_id"]].owner_id for item in page})
+        names = self._display_names(owners) if self._display_names and owners else {}
+        last = (-page[-1]["opened_at"], page[-1]["gadget_id"]) if page else None
+        return {
+            "items": [
+                {
+                    **self._app(found[item["gadget_id"]], permissions[item["gadget_id"]]),
+                    # The values clients already know: it reached the viewer through a share
+                    # of theirs; opened_at says it is from the opened list.
+                    "shared_via": "user",
+                    "owner_email": names.get(
+                        found[item["gadget_id"]].owner_id, found[item["gadget_id"]].owner_id
+                    ),
+                    "opened_at": item["opened_at"],
+                }
+                for item in page
+            ],
+            "next_cursor": _encode_template_cursor(last)
+            if last is not None and len(remaining) > len(page)
+            else None,
+        }
+
     def rename(self, app_id: str, body: dict) -> dict:
         """Renames the gadget for everyone; needs the same access as publishing it."""
         gadget, permissions = self._resolve(app_id)
         self._require(permissions, "publish")
         name = _gadget_name(body.get("name"))
-        if name != gadget.name:
-            renamed = self.store.rename(gadget.id, name)
-            if renamed is None:
-                raise NotFound("Gadget not found")
-            gadget = renamed
+        # Both names under the gadget's lock, so two renames can't interleave them; a settings
+        # write that fails after the metadata's is repaired on the next read (see _app).
+        with self._lifecycle(gadget):
+            if name != gadget.name:
+                renamed = self.store.rename(gadget.id, name)
+                if renamed is None:
+                    raise NotFound("Gadget not found")
+                gadget = renamed
+            if self._settings(gadget)["name"] != name:
+                self._save_settings(gadget, name=name)
+        return self._app(gadget, permissions)
+
+    def set_share_mode(self, app_id: str, body: dict) -> dict:
+        """Switch how the gadget is shared, ``{"mode": "gadget" | "template"}``; needs manage.
+
+        :raises Conflict: ``grants_exist`` while it is shared with anyone: the grants of one
+            mode mean something else in the other, so they are removed first.
+        """
+        gadget, permissions = self._resolve(app_id)
+        self._require(permissions, "manage")
+        mode = body.get("mode")
+        if mode not in SHARE_MODES:
+            raise InvalidInput("mode must be gadget or template")
+        # Under the lock every grant takes, so no grant of the old mode lands meanwhile.
+        with self._lifecycle(gadget):
+            if mode != self._settings(gadget)["mode"]:
+                if self.access.has_grants(gadget.id):
+                    raise Conflict(
+                        "Remove everyone it is shared with before changing how it is shared",
+                        reason="grants_exist",
+                    )
+                self._save_settings(gadget, mode=mode)
         return self._app(gadget, permissions)
 
     @contextlib.contextmanager
@@ -625,6 +1072,322 @@ class GadgetService:
         self.access.forget(gadget.id)
         self.store.delete(gadget.id)
         return {"id": app_id, "deleted": True}
+
+    def copy(self, app_id: str, body: dict) -> dict:
+        """Make a copy the viewer owns: the published revision, published again in the copy,
+        and with ``include_data`` the records of its collections. Comments, grants, the
+        action ledger and gadget sessions stay with the source, and the copy keeps no link
+        to it. Needs read access to a published gadget.
+
+        :param body: ``{"name"?, "include_data"?}``; the name defaults to ``Copy of <name>``.
+        :returns: The copy, as :meth:`get` answers it.
+        :raises CapacityExceeded: When the data to copy exceeds :data:`MAX_COPIED_RECORDS`
+            records; nothing is created.
+        """
+        gadget, _, revision, _ = self._active(app_id)
+        include_data = body.get("include_data", False)
+        if not isinstance(include_data, bool):
+            raise InvalidInput("include_data must be a boolean")
+        name = body.get("name")
+        name = (
+            _gadget_name(name)
+            if name is not None
+            else ("Copy of " + gadget.name)[:MAX_GADGET_NAME_CHARS]
+        )
+        # Read before creating anything, so a refused copy leaves no gadget behind. Viewer
+        # collections' records are each viewer's own and are never copied.
+        shared = set(revision["collections"]) - set(revision.get("collection_scopes", {}))
+        records = self._records_of(gadget, shared) if include_data else []
+        return self._create_copy(name, revision, records)
+
+    def _create_copy(
+        self,
+        name: str,
+        revision: dict,
+        records: list[tuple[str, str, Any]],
+        source: dict | None = None,
+    ) -> dict:
+        """A new gadget of the viewer's with *revision* published and *records* in it.
+
+        :param source: For a gadget made from a template, ``{"template_id", "revision_id"}``
+            of the template, kept with the new gadget.
+        """
+        copied = self.store.create(
+            self.viewer.user_id, name, owner_registration=self.viewer.registration
+        )
+        try:
+            self._after_owned_write()
+            self._save_settings(copied, mode="gadget", name=copied.name)
+            permissions = self.access.permissions(self.viewer.user_id, copied)
+            files = self._files(copied)
+            value = {**revision, "id": uuid.uuid4().hex}
+            files.mkdirs("code/revisions")
+            files.create_json(f"code/revisions/{value['id']}.json", _stored_revision(value))
+            if source is not None:
+                self._state(copied).create(
+                    "template", "source", source, "template-source", self.viewer.user_id
+                )
+            # Before publishing, so the copy's rules count these records as existing data.
+            target = ImmutableDocumentStore(files, "data", limits=_DATA_STORE_LIMITS)
+            for collection, record_id, record in records:
+                target.create(
+                    collection,
+                    record_id,
+                    record,
+                    "copy-" + _digest([collection, record_id]),
+                    self.viewer.user_id,
+                )
+            with self._lifecycle(copied):
+                return self._publish(copied, permissions, {"revision_id": value["id"]})
+        except BaseException:
+            # Best effort, each step on its own: a copy that failed half-way is not left
+            # for the viewer to find, even when its grant cleanup fails too.
+            try:
+                self.access.forget(copied.id)
+            except Exception:  # noqa: BLE001 - logged; the original error is re-raised
+                _log.warning("could not forget the grants of a failed gadget copy", exc_info=True)
+            try:
+                self.store.delete(copied.id)
+            except Exception:  # noqa: BLE001 - logged; the original error is re-raised
+                _log.warning("could not delete a failed gadget copy", exc_info=True)
+            raise
+
+    def _records_of(
+        self, gadget: Gadget, collections: Iterable[str]
+    ) -> list[tuple[str, str, Any]]:
+        """Every record of *collections*, read before anything is created.
+
+        :raises CapacityExceeded: Past :data:`MAX_COPIED_RECORDS` in all.
+        """
+        records: list[tuple[str, str, Any]] = []
+        source = ImmutableDocumentStore(self._files(gadget), "data", limits=_DATA_STORE_LIMITS)
+        pages = 0
+        for collection in sorted(collections):
+            cursor = None
+            while True:
+                pages += 1
+                if pages > MAX_COPY_PAGES:
+                    raise CapacityExceeded(
+                        "This gadget's data has too much history to copy in one go; "
+                        "copy the gadget without its data",
+                        details={"max_pages": MAX_COPY_PAGES},
+                    )
+                page = source.list(collection, _DATA_STORE_LIMITS.max_list_limit, cursor)
+                records.extend((collection, item.id, item.value) for item in page.items)
+                if len(records) > MAX_COPIED_RECORDS:
+                    raise CapacityExceeded(
+                        f"A copy with data can hold at most {MAX_COPIED_RECORDS} records; "
+                        "copy the gadget without its data",
+                        details={"max_records": MAX_COPIED_RECORDS},
+                    )
+                cursor = page.next_cursor
+                if cursor is None:
+                    break
+        return records
+
+    # -- templates ---------------------------------------------------------------
+    # Everything here reads the gadget's code/ alone, by its template ID: a template grant
+    # reaches nothing else (not the gadget's metadata, drafts or data).
+
+    def _template(self, template_id: Any) -> tuple[str, dict, dict]:
+        """``(template ID, settings, published revision)`` of a template the viewer may use.
+
+        :raises NotFound: For a malformed or unknown ID, one not shared with the viewer as a
+            template, or one not published.
+        """
+        if not isinstance(template_id, str):
+            raise NotFound("Template not found")
+        files = self.store.template_files(template_id)
+        if files is None:
+            raise NotFound("Template not found")
+        state = ImmutableDocumentStore(files, "state", limits=_STATE_STORE_LIMITS)
+        try:
+            settings_doc = state.get("settings", "current")
+            publication = state.get("publication", "current")
+        except NotFound:
+            raise NotFound("Template not found") from None
+        settings = settings_doc.value if settings_doc is not None else None
+        if not isinstance(settings, dict) or not isinstance(settings.get("owner_id"), str):
+            raise NotFound("Template not found")
+        owner = settings["owner_id"]
+        registration = settings.get("owner_registration")
+        mine = owner == self.viewer.user_id and registration == self.viewer.registration
+        if not mine and (
+            settings.get("mode") != "template"
+            or not self.access.can_use_template(
+                self.viewer.user_id, template_id, owner, registration
+            )
+        ):
+            raise NotFound("Template not found")
+        if publication is None:
+            raise NotFound("This template has not been published")
+        revision_id = publication.value.get("revision_id")
+        try:
+            stored = files.read_json(f"revisions/{_revision_id(revision_id)}.json")
+        except NotFound:
+            # Published but not yet copied out of drafts/ (the publish is finishing, or the
+            # next read of the gadget finishes it): retryable, not corrupt.
+            raise Conflict("This template is being published; try again", reason="busy") from None
+        revision = _logical_revision(stored)
+        if revision.get("id") != revision_id or hashlib.sha256(
+            canonical_bytes(revision)
+        ).hexdigest() != publication.value.get("digest"):
+            raise CorruptData("Published frontend content changed outside the gadget service")
+        return template_id, settings, revision
+
+    def _shelve_template(self, template_id: str, settings: dict) -> None:
+        """Note a template link the viewer opened, newest first, capped; best effort. The
+        viewer's own templates aren't shared with them, so they aren't noted."""
+        if self._owns_template(settings):
+            return
+        try:
+            current = self._shelf.get("templates", "all")
+            items = current.value.get("items") if current is not None else None
+            entries = [
+                item
+                for item in (items if isinstance(items, list) else [])
+                if isinstance(item, dict) and isinstance(item.get("template_id"), str)
+            ]
+            if entries and entries[0]["template_id"] == template_id:
+                return
+            entries = [{"template_id": template_id, "opened_at": int(time.time())}] + [
+                item for item in entries if item["template_id"] != template_id
+            ]
+            self._save_shelf("templates", "all", current, {"items": entries[:MAX_OPENED_GADGETS]})
+        except (StoreError, OSError):
+            _log.warning("could not record an opened template on the shelf", exc_info=True)
+
+    def _owns_template(self, settings: dict) -> bool:
+        return (
+            settings.get("owner_id") == self.viewer.user_id
+            and settings.get("owner_registration") == self.viewer.registration
+        )
+
+    def _template_item(self, template_id: str, settings: dict, revision: dict) -> dict:
+        owner = settings["owner_id"]
+        names = self._display_names([owner]) if self._display_names else {}
+        return {
+            "template_id": template_id,
+            "name": settings.get("name") if isinstance(settings.get("name"), str) else "",
+            "owner_id": owner,
+            "owner_email": names.get(owner, owner),
+            "browse_url": f"/gadget/template/{template_id}",
+            "revision": {
+                "id": revision["id"],
+                "capabilities": revision["capabilities"],
+                "collections": revision["collections"],
+                "collection_scopes": revision.get("collection_scopes", {}),
+                "actions": revision.get("actions", []),
+                "guide": revision.get("guide"),
+                "default_records": {
+                    name: len(records)
+                    for name, records in revision.get("collection_defaults", {}).items()
+                },
+            },
+        }
+
+    def template(self, template_id: str) -> dict:
+        """A template the viewer opened by its link: its name, owner and published revision's
+        summary. Records the link on the viewer's shelf (``shelf/templates/all``)."""
+        found = self._template(template_id)
+        self._shelve_template(found[0], found[1])
+        return self._template_item(*found)
+
+    def templates(self, limit: Any = MAX_SHARED_GADGETS, cursor: Any = None) -> dict:
+        """One page of the templates shared with the viewer, for New gadget, each as
+        :meth:`template` answers it with ``shared_via``. From their grants where shares can be
+        listed, else from the template links they opened, each checked again (ones they can no
+        longer use are forgotten). A page can be short and continue."""
+        if cursor is not None and not isinstance(cursor, str):
+            raise InvalidInput("Invalid cursor")
+        limit = _page_limit(limit, MAX_SHARED_GADGETS)
+        items: list[dict] = []
+        if self.access.lists_shared:
+            page = self.access.shared_with(self.viewer.user_id, limit=limit, cursor=cursor)
+            for item in page.items:
+                if owned_by(item.gadget, self.viewer.user_id, self.viewer.registration):
+                    continue
+                try:
+                    found = self._template(self.store.template_id(item.gadget.id))
+                except (NotFound, Conflict, CorruptData):
+                    continue
+                items.append({**self._template_item(*found), "shared_via": item.shared_via})
+            return {"items": items, "next_cursor": page.next_cursor}
+        current = self._shelf.get("templates", "all")
+        listed = current.value.get("items") if current is not None else None
+        entries = [
+            item
+            for item in (listed if isinstance(listed, list) else [])
+            if isinstance(item, dict)
+            and isinstance(item.get("template_id"), str)
+            and isinstance(item.get("opened_at"), int)
+        ]
+        # Newest first, then by ID: a cursor names the last entry returned, so entries pruned
+        # or skipped meanwhile never shift what comes next.
+        entries.sort(key=lambda item: (-item["opened_at"], item["template_id"]))
+        after = _template_cursor(cursor)
+        kept, forgotten, more = [], False, False
+        for entry in entries:
+            position = (-entry["opened_at"], entry["template_id"])
+            if after is not None and position <= after:
+                kept.append(entry)
+                continue
+            if len(items) == limit:
+                more = True
+                kept.append(entry)
+                continue
+            try:
+                found = self._template(entry["template_id"])
+                if self._owns_template(found[1]):
+                    raise NotFound("The viewer's own template")
+            except NotFound:
+                forgotten = True  # Gone, no longer shared with the viewer, or theirs.
+                continue
+            except (Conflict, CorruptData):
+                # Unavailable for now (being published, or unreadable): kept for later.
+                kept.append(entry)
+                continue
+            kept.append(entry)
+            items.append(
+                {
+                    **self._template_item(*found),
+                    "shared_via": "opened",
+                    "_position": position,
+                }
+            )
+        if forgotten:
+            try:
+                self._save_shelf("templates", "all", current, {"items": kept})
+            except (StoreError, OSError):
+                _log.warning("could not prune the opened templates", exc_info=True)
+        last = items[-1].pop("_position") if items else None
+        for item in items:
+            item.pop("_position", None)
+        return {
+            "items": items,
+            "next_cursor": _encode_template_cursor(last) if more and last is not None else None,
+        }
+
+    def use_template(self, template_id: str, body: dict) -> dict:
+        """Make a gadget the viewer owns from a template: its published revision, published
+        again, with the revision's ``collection_defaults`` as its records. The template's own
+        records are never read. The new gadget keeps ``{"template_id", "revision_id"}`` as its
+        source; revoking or deleting the template leaves it as it is.
+
+        :param body: ``{"name"?}``; the name defaults to the template's.
+        :returns: The new gadget, as :meth:`get` answers it.
+        """
+        found_id, settings, revision = self._template(template_id)
+        name = body.get("name")
+        default_name = settings.get("name") if isinstance(settings.get("name"), str) else "Gadget"
+        name = _gadget_name(name) if name is not None else default_name[:MAX_GADGET_NAME_CHARS]
+        records = [
+            (collection, record["id"], record["value"])
+            for collection, entries in sorted(revision.get("collection_defaults", {}).items())
+            for record in entries
+        ]
+        source = {"template_id": found_id, "revision_id": revision["id"]}
+        return self._create_copy(name, revision, records, source)
 
     def gadget_session_status(self, app_id: str) -> dict:
         """Whether the viewer's gadget session, with the sessions it started, is working."""
@@ -970,6 +1733,13 @@ class GadgetService:
         ``html``) and the base's other fields unless the request gives them, so a small
         change to a large page need not send the page again.
         """
+        if "starter_collections" in body:
+            # Refused rather than ignored, derived or not, so a caller from before defaults
+            # learns why its template starts empty.
+            raise InvalidInput(
+                "starter_collections was replaced by collection_defaults: give the records a "
+                "gadget made from this one starts with"
+            )
         gadget, permissions = self._resolve(app_id)
         self._require(permissions, "publish")
         if body.get("base_revision_id") is not None:
@@ -1000,16 +1770,49 @@ class GadgetService:
             value["constraints"] = constraints
         if actions:
             value["actions"] = actions
+        scopes = _collection_scopes(body.get("collection_scopes"), collections, constraints)
+        if scopes:
+            value["collection_scopes"] = scopes
+        defaults = _collection_defaults(
+            body.get("collection_defaults"), collections, scopes, constraints
+        )
+        if defaults:
+            value["collection_defaults"] = defaults
+        if len(canonical_bytes(_stored_revision(value))) > MAX_FILE_BYTES:
+            raise CapacityExceeded("The revision, with its defaults, exceeds its size limit")
         files = self._files(gadget)
-        files.mkdirs("code/revisions")
-        files.create_json(f"code/revisions/{revision_id}.json", value)
-        return {"id": revision_id}
+        # A draft until published: only those who may publish read drafts/.
+        files.mkdirs(DRAFTS_ROOT)
+        files.create_json(f"{DRAFTS_ROOT}/{revision_id}.json", _stored_revision(value))
+        # Naming the scopes back lets a client tell a server that kept them from an older one
+        # that dropped the field and would make every collection shared.
+        return {
+            "id": revision_id,
+            "collection_scopes": scopes,
+            # Named back like the scopes, so a caller can tell a server that dropped them.
+            "collection_defaults": {name: len(records) for name, records in defaults.items()},
+        }
 
     def publish(self, app_id: str, body: dict) -> dict:
         gadget, permissions = self._resolve(app_id)
         self._require(permissions, "publish")
         with self._lifecycle(gadget):
             return self._publish(gadget, permissions, body)
+
+    def _promote_draft(self, gadget: Gadget, revision_id: str) -> None:
+        """Copy a draft into ``code/revisions/``, where those who use the gadget, and a
+        template grant, read it; already there, nothing to do."""
+        files = self._files(gadget)
+        name = f"{revision_id}.json"
+        try:
+            files.read_json(f"code/revisions/{name}")
+            return
+        except NotFound:
+            pass
+        draft = files.read_json(f"{DRAFTS_ROOT}/{name}")
+        files.mkdirs("code/revisions")
+        with contextlib.suppress(Conflict):  # Another publish copied it first.
+            files.create_json(f"code/revisions/{name}", draft)
 
     def _publish(self, gadget: Gadget, permissions: Any, body: dict) -> dict:
         revision = self._frontend(gadget, body.get("revision_id"))
@@ -1036,10 +1839,14 @@ class GadgetService:
         ):
             raise CorruptData("Invalid publication schema catalogue")
         identities = dict(identities)
+        scopes = revision.get("collection_scopes", {})
         for name, schema in revision["collections"].items():
-            digest = hashlib.sha256(canonical_bytes(schema)).hexdigest()
+            digest = _scope_digest(schema, scopes.get(name, "shared"))
             if name in identities and identities[name] != digest:
-                raise InvalidInput("An existing collection schema cannot change")
+                raise InvalidInput(
+                    "An existing collection's schema and scope cannot change; "
+                    "use a new collection name"
+                )
             identities[name] = digest
         if len(identities) > MAX_COLLECTION_IDENTITIES:
             raise CapacityExceeded("Gadget has reached its lifetime collection limit")
@@ -1049,6 +1856,13 @@ class GadgetService:
         )
         if (set(approved) - previously_approved) - {"data.read", "data.write"}:
             self._require(permissions, "manage")
+        # Checked again: the rules a draft is published with are the ones its defaults keep.
+        _collection_defaults(
+            revision.get("collection_defaults"),
+            revision["collections"],
+            revision.get("collection_scopes", {}),
+            revision.get("constraints", []),
+        )
         value = {
             "revision_id": revision["id"],
             "digest": hashlib.sha256(canonical_bytes(revision)).hexdigest(),
@@ -1064,6 +1878,10 @@ class GadgetService:
             store.replace(
                 "publication", "current", value, expected, operation_id, self.viewer.user_id
             )
+        # Copied once published, so a refused publish copies nothing. Until it lands, the
+        # server reads the published revision from drafts/ (see _published), and a template
+        # waits for it.
+        self._promote_draft(gadget, revision["id"])
         return self._app(gadget, permissions)
 
     def _active(
@@ -1087,6 +1905,10 @@ class GadgetService:
         revision_id = publication["value"]["revision_id"]
         if requested_revision is not None and requested_revision != revision_id:
             raise FrontendRevisionChanged(revision_id)
+        # A publish that stopped before copying its draft is finished here.
+        # Best effort: a store that can't be written now still serves the draft below.
+        with contextlib.suppress(NotFound, StoreError, OSError):
+            self._promote_draft(gadget, revision_id)
         revision = self._frontend(gadget, revision_id)
         if hashlib.sha256(canonical_bytes(revision)).hexdigest() != publication["value"]["digest"]:
             raise CorruptData("Published frontend content changed outside the gadget service")
@@ -1097,18 +1919,23 @@ class GadgetService:
 
     def content(self, app_id: str) -> dict:
         gadget, permissions, revision, publication = self._active(app_id)
+        # Where shares can't be listed, having opened one is how it reaches "Shared with you".
+        self._record_opened(gadget)
         granted = (
             set(revision["capabilities"])
             & _SUPPORTED_CAPABILITIES
             & set(publication["value"].get("approved_capabilities", []))
         )
-        if not permissions.write_data:
+        scopes = revision.get("collection_scopes", {})
+        # A viewer who can't change shared data still writes their own viewer records.
+        if not permissions.write_data and not scopes:
             granted.discard("data.write")
         return {
             "revision_id": revision["id"],
             "html": revision["html"],
             "sdk_version": 1,
             "capabilities": sorted(granted),
+            "collection_scopes": scopes,
             "viewer": {
                 "id": self._gadget_user_id(gadget, self.viewer.user_id),
                 "display_name": self._shown_name(),
@@ -1193,6 +2020,8 @@ class GadgetService:
             "sdk_version": 1,
             "capabilities": revision["capabilities"],
             "collections": revision["collections"],
+            "collection_scopes": revision.get("collection_scopes", {}),
+            "collection_defaults": revision.get("collection_defaults", {}),
             "guide": revision.get("guide"),
             "constraints": revision.get("constraints", []),
             "actions": revision.get("actions", []),
@@ -1215,6 +2044,10 @@ class GadgetService:
             "published_at": publication["updated_at"] if publication is not None else None,
             "guide": revision.get("guide"),
             "collections": revision.get("collections", {}),
+            # Collections each viewer keeps their own records of; the rest are shared.
+            "collection_scopes": revision.get("collection_scopes", {}),
+            # The records a gadget made from this one as a template starts with.
+            "collection_defaults": revision.get("collection_defaults", {}),
             "constraints": revision.get("constraints", []),
             "actions": revision.get("actions", []),
             "next_steps": _NEXT_STEPS_UNPUBLISHED if publication is None else _NEXT_STEPS,
@@ -1600,7 +2433,23 @@ class GadgetService:
         gadget, permissions, revision, publication = self._active(
             app_id, _revision_id(revision_id)
         )
-        result = self._rpc(gadget, permissions, revision, publication, method, params)
+        viewer_write = (
+            method in {"data.v1.create", "data.v1.replace", "data.v1.delete"}
+            and isinstance(params, dict)
+            and isinstance(params.get("collection"), str)
+            and params["collection"] in revision.get("collection_scopes", {})
+        )
+        try:
+            result = self._rpc(gadget, permissions, revision, publication, method, params)
+        finally:
+            if viewer_write:
+                # Viewer records are the viewer's own files, which their account's deletion
+                # removes: a write that lands after it, even one that then fails part-way,
+                # queues that cleanup again. A failure here must not hide the write's own.
+                try:
+                    self._after_owned_write()
+                except Exception:  # noqa: BLE001 - logged; the write's outcome stands
+                    _log.warning("could not queue a deleted account's cleanup", exc_info=True)
         return self._for_gadget_code(gadget, result)
 
     def _rpc(
@@ -1627,12 +2476,15 @@ class GadgetService:
                 "The published gadget is not approved for this capability",
                 403,
             )
-        if method in writes:
-            self._require(permissions, "write_data")
         collection = _identifier(params.get("collection"), "collection")
         schema = revision["collections"].get(collection)
         if schema is None:
             raise InvalidInput("Collection is not declared by the published gadget")
+        scopes = revision.get("collection_scopes", {})
+        viewer_scope = collection in scopes
+        # Anyone who can read the gadget keeps their own records of a viewer collection.
+        if method in writes and not viewer_scope:
+            self._require(permissions, "write_data")
         if method in {"data.v1.create", "data.v1.replace"}:
             if "value" not in params:
                 raise InvalidInput("Document value is required")
@@ -1641,9 +2493,24 @@ class GadgetService:
             )
             if error is not None:
                 raise _schema_mismatch(collection, error)
-        files = self._files(gadget)
-        store = ImmutableDocumentStore(files, "data", limits=_DATA_STORE_LIMITS)
-        rules = revision.get("constraints", [])
+        if viewer_scope:
+            # The viewer's own files, beside their shelf: no one else reads them.
+            files = self.store.user_files(
+                self.viewer.user_id, owner_registration=self.viewer.registration
+            )
+            root = f"{VIEWER_DATA_ROOT}/{gadget.id}"
+            if method in writes:
+                _mark_viewer_data(files)
+        else:
+            files, root = self._files(gadget), "data"
+        store = ImmutableDocumentStore(files, root, limits=_DATA_STORE_LIMITS)
+        # Each scope's rules are enforced over that scope's records: a viewer's unique values
+        # and limits count only their own.
+        rules = [
+            rule
+            for rule in revision.get("constraints", [])
+            if (rule["collection"] in scopes) == viewer_scope
+        ]
         # `_guard` cannot be a collection name, so the guard never shares a directory with records.
         collections = revision["collections"]
 
@@ -1668,7 +2535,7 @@ class GadgetService:
         guard = (
             ConstraintGuard(
                 files,
-                "data/_guard",
+                f"{root}/_guard",
                 store,
                 rules,
                 self.viewer.user_id,
@@ -1707,7 +2574,7 @@ class GadgetService:
         # never saw it. Marked before the write, so a write the mark can't follow is refused
         # before anything changes; marked again after it (below) in case rules rebuilt in
         # between.
-        stale_marker = guard or ConstraintGuard(files, "data/_guard", store, [], actor)
+        stale_marker = guard or ConstraintGuard(files, f"{root}/_guard", store, [], actor)
         # Reserved until the mark after the write, so a rebuild can't commit in between.
         reservation = _digest([collection, record_id, operation_id, actor], 24)
         stale_marker.mark_stale(unguarded_write=True, reserve=reservation)

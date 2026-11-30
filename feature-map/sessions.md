@@ -419,10 +419,22 @@ the header menu), and each place is a separate entry point.
   `workspace_sidebar_v2` is on, because gadget tabs and full screen live only in
   it. A gadget's toolbar renames it in place from its name, and has **Comments**
   (where **Address all** sends the open comments to its session), **Share** (only where
-  the server offers gadget sharing; the bundled SQL store doesn't), and a **⋯** menu with **Gadget details** and **Delete gadget**. A gadget that asks to
+  the server offers gadget sharing; the bundled SQL store doesn't yet), and a **⋯** menu with
+  **Gadget details**, **Make a copy** (for a published gadget: a copy the viewer owns, with
+  its data if they check **Copy its data too**) and **Delete gadget**.
+  A gadget's collections are shared, or per viewer (`collection_scopes`): in a
+  per-viewer collection each viewer, even one who can only view, keeps their own
+  records, which no one else sees and a copy never takes.
+  A gadget is shared **as a gadget** (Can view, Can edit, Can manage) or **as a template**,
+  chosen at the top of its share dialog; switching is refused while it is shared with anyone.
+  A template's recipients get **Copy template link** (`/gadget/template/<id>`), whose page
+  offers **Use this template**, and find it under New gadget's **Shared with you**; either
+  makes their own gadget from its published code and the records its revision defines as
+  defaults, never the original's data. A gadget that asks to
   read the viewer's sessions waits for **Allow** / **Don’t allow** first; a gadget
   that navigated itself stops with **Reload gadget**, after which it asks again.
-  The Gadget page lists the viewer's gadgets and, with sharing, a **Shared with you** section; each
+  The Gadget page lists the viewer's gadgets and, with sharing, a **Shared with you** section
+  (where the server can't list shares, the shared gadgets the viewer has opened); each
   row's **⋯** menu has **Rename**, **Pin to sidebar** / **Unpin from sidebar** and
   **Delete gadget**, as the viewer's access allows. Closing a gadget's tab takes it out
   of that session's side panel for the viewer who closed it only; it stays linked for

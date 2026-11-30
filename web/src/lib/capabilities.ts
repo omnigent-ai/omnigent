@@ -393,6 +393,19 @@ export interface ServerInfo {
    * can be shared; absent on older servers and on stores without grants (off).
    */
   gadget_sharing?: boolean;
+  /** The server makes copies of gadgets (``/v1/gadgets/{id}/copy``); absent on older servers (off). */
+  gadget_copy?: boolean;
+  /** Gadgets can be shared as templates (``/v1/gadgets/templates``); absent on older servers (off). */
+  gadget_templates?: boolean;
+  /** Share modes and template links (`/v1/gadgets/templates/<id>`); absent on older servers. */
+  gadget_template_links?: boolean;
+  /**
+   * The server lists the gadgets shared with the caller; when false, Shared with you holds the
+   * ones they opened. Absent on older servers, which list them.
+   */
+  gadget_shared_listing?: boolean;
+  /** Gadgets can be shared with the caller at all (Shared with you); absent on older servers. */
+  gadget_shared_list?: boolean;
   /**
    * True when the server stores each user's session title instructions
    * (``/v1/settings/session-title-instructions``); absent on older servers (off).
@@ -414,6 +427,11 @@ export interface ServerInfo {
   scheduled_task_sharing?: boolean;
   /** Agents can post items to this caller's Inbox (``/v1/inbox/items``). */
   inbox_items_available?: boolean;
+  /**
+   * ``POST /v1/inbox/items/mark-read`` marks unread items read in bounded batches,
+   * repeated with the returned cursor until it is null; absent on older servers (off).
+   */
+  inbox_mark_all_read?: boolean;
   /**
    * Automations shared with the viewer can be listed (``/v1/scheduled-tasks/shared``);
    * absent on older servers (off), including some that advertise sharing.
@@ -821,6 +839,11 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           workflows: data.workflows === true,
           workflow_sharing: data.workflow_sharing === true,
           gadget_sharing: data.gadget_sharing === true,
+          gadget_copy: data.gadget_copy === true,
+          gadget_templates: data.gadget_templates === true,
+          gadget_template_links: data.gadget_template_links === true,
+          gadget_shared_listing: data.gadget_shared_listing !== false,
+          gadget_shared_list: data.gadget_shared_list === true,
           session_title_instructions: data.session_title_instructions === true,
           admin_view: data.admin_view === true,
           comment_anchor_metadata: data.comment_anchor_metadata === true,
@@ -829,6 +852,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           scheduled_task_inbox: data.scheduled_task_inbox === true,
           scheduled_task_sharing: data.scheduled_task_sharing === true,
           inbox_items_available: data.inbox_items_available === true,
+          inbox_mark_all_read: data.inbox_mark_all_read === true,
           scheduled_task_shared_with_me: data.scheduled_task_shared_with_me === true,
           scheduled_task_run_pull_requests: data.scheduled_task_run_pull_requests === true,
           scheduled_task_clone: data.scheduled_task_clone === true,

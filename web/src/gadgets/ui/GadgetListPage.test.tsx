@@ -103,6 +103,27 @@ describe("Gadget page", () => {
     expect(screen.queryByRole("button", { name: "Open Launch board" })).toBeNull();
   });
 
+  it("says shared gadgets appear once opened where the server can't list shares", async () => {
+    vi.mocked(listGadgets).mockResolvedValue([]);
+    vi.mocked(listSharedGadgets).mockResolvedValue([]);
+    renderWithGadgets(<GadgetListPage />, {
+      path: "/gadget",
+      // A deployment whose own access rules share gadgets, with no grants kept here.
+      info: {
+        ...GADGETS_INFO,
+        gadget_sharing: false,
+        gadget_shared_listing: false,
+        gadget_shared_list: true,
+      },
+    });
+
+    expect(
+      await screen.findByText(
+        "Nothing yet. Gadgets shared with you show up here after you open their link.",
+      ),
+    ).toBeInTheDocument();
+  });
+
   it("opens New gadget from New and from the empty state", async () => {
     vi.mocked(listGadgets).mockResolvedValue([]);
     vi.mocked(listSharedGadgets).mockResolvedValue([]);

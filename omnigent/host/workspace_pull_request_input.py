@@ -41,6 +41,18 @@ _COMPLETION_KINDS = frozenset({pb.COMPLETION_KIND_MENTION, pb.COMPLETION_KIND_RE
 MAX_IMAGE_URL_CHARACTERS = 2048
 # A ref name's limit on common filesystems.
 MAX_BRANCH_NAME_BYTES = 255
+# GitHub's limit on a comment or review body, which the host also checks.
+MAX_COMMENT_BODY_CHARACTERS = pr_resource._MAX_BODY_CHARS
+_BODY_METHODS = frozenset(
+    {
+        "AddPendingReviewComment",
+        "EditComment",
+        "SubmitPendingReview",
+        "SubmitReview",
+        "SubmitReviewVerdict",
+        "UpdatePendingReviewComment",
+    }
+)
 _LONG_PULL_REQUEST_URL = (
     f"The pull request URL is longer than {MAX_PULL_REQUEST_URL_CHARACTERS} characters"
 )
@@ -118,6 +130,11 @@ def refuse_unserved_request(method: str, request: Any) -> None:
         reason = _list_stats_refusal(request.pr_urls)
     elif method == "ListBranchPullRequests":
         reason = _branch_refusal(request.branch)
+    elif (
+        method == "GetPullRequestNativeStack"
+        and len(request.pr_url) > MAX_PULL_REQUEST_URL_CHARACTERS
+    ):
+        reason = _LONG_PULL_REQUEST_URL
     elif method == "EnableAutoMerge":
         reason = _auto_merge_refusal(request)
     elif method == "ReadPullRequestImage":
@@ -203,4 +220,6 @@ def _review_refusal(method: str, request: Any) -> str | None:
         return "Expected a GitHub reaction, such as THUMBS_UP"
     if method in _DIGEST_METHODS and not SHA256.fullmatch(request.expected_body_sha256):
         return "Expected the text's SHA-256"
+    if method in _BODY_METHODS and len(request.body) > MAX_COMMENT_BODY_CHARACTERS:
+        return f"A comment can be at most {MAX_COMMENT_BODY_CHARACTERS} characters"
     return None

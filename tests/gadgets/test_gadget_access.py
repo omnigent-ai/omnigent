@@ -19,6 +19,7 @@ from omnigent.gadgets.access import (
 from omnigent.gadgets.accounts import DeletedAccountGadgets
 from omnigent.gadgets.service import GadgetService, GadgetViewer
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.session_sharing import LEVEL_GADGET_TEMPLATE
 from omnigent.stores.gadget_store import NotFound
 from omnigent.stores.gadget_store.local import LocalGadgetStore
 from tests.gadgets.grant_store import GadgetGrantStore
@@ -49,8 +50,12 @@ def setup(db_uri: str, tmp_path: Path) -> tuple[LocalGadgetStore, _GroupStore]:
 @pytest.mark.parametrize(
     ("level", "expected"),
     [
-        (LEVEL_READ, GadgetPermissions(read=True)),
-        (LEVEL_EDIT, GadgetPermissions(read=True, write_data=True, publish=True)),
+        (LEVEL_GADGET_TEMPLATE, GadgetPermissions(use_template=True)),
+        (LEVEL_READ, GadgetPermissions(read=True, use_template=True)),
+        (
+            LEVEL_EDIT,
+            GadgetPermissions(read=True, write_data=True, publish=True, use_template=True),
+        ),
         (LEVEL_MANAGE, FULL_ACCESS),
     ],
 )
@@ -254,3 +259,23 @@ def test_a_gadget_belongs_to_its_owner_only_in_the_workspace_it_was_made_in(
             other.delete(made["id"])
     with workspace_scope(1):
         assert service().get(made["id"])["id"] == made["id"]
+
+
+def test_a_template_of_an_old_registration_isnt_usable_after_the_owner_registers_again(
+    setup: tuple[LocalGadgetStore, _GroupStore],
+) -> None:
+    """A template stored with no owner registration (an account without one) stops being
+    usable once the username has a new registration, as ordinary access does."""
+    store, grants = setup
+    access = PermissionStoreGadgetAccess(store, grants)
+    template_id = "0" * 32
+    grants.grant_for_gadget(BOB, template_id, LEVEL_GADGET_TEMPLATE)
+    assert access.can_use_template(BOB, template_id, ALICE, None) is True
+
+    # Alice's username registered again: a live account with a registration now.
+    real = grants.account_registrations
+    grants.account_registrations = lambda ids: {  # type: ignore[method-assign]
+        **real(ids),
+        **({ALICE: "r1767225600"} if ALICE in ids else {}),
+    }
+    assert access.can_use_template(BOB, template_id, ALICE, None) is False
