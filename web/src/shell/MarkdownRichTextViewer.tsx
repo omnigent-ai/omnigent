@@ -459,7 +459,7 @@ function MarkdownRichTextViewerInner({
       <MarkdownSearchBar
         editor={editor}
         searchStateRef={searchStateRef}
-        open={searchOpen}
+        open={visible && searchOpen}
         onClose={() => onSearchHandled?.()}
         inputRef={localSearchInputRef}
       />

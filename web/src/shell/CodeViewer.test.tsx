@@ -480,6 +480,20 @@ describe("CodeViewer editor routing", () => {
     expect(await screen.findByTestId("monaco-editor-stub")).toBeDefined();
   });
 
+  it.each([
+    ["src/a.ts", "source", "monaco-editor-stub"],
+    ["notes.md", "editor", "markdown-editor-stub"],
+  ] as const)(
+    "remounts %s editor synchronization for a new session",
+    async (path, viewMode, testId) => {
+      const options = { viewMode, conversationId: "conv_1" };
+      const view = renderViewer("content", true, path, options);
+      const first = await screen.findByTestId(testId);
+      view.rerender(viewerElement("content", true, path, { ...options, conversationId: "conv_2" }));
+      expect(await screen.findByTestId(testId)).not.toBe(first);
+    },
+  );
+
   it("keeps markdown source on the Shiki path (not Monaco)", () => {
     vi.mocked(highlightCode).mockClear();
     renderViewer("# heading", true, "notes.md");

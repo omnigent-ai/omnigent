@@ -136,6 +136,7 @@ vi.mock("@/hooks/useComments", () => ({
   useAddComment: () => ({ mutate: vi.fn() }),
   useUpdateComment: () => ({ mutate: vi.fn() }),
   useDeleteComment: () => ({ mutate: vi.fn() }),
+  useSendCommentsToAgent: () => ({ mutate: vi.fn(), isPending: false }),
 }));
 vi.mock("@/hooks/useFileDiff", () => ({ useFileDiff: () => ({ data: undefined }) }));
 vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => ({
@@ -171,6 +172,21 @@ function mockWrite(): void {
     reset: vi.fn(),
     mutateAsync,
   } as unknown as ReturnType<typeof writeHook.useWriteFileContent>);
+}
+
+function mockSessionWrites() {
+  const saveA = vi.fn().mockResolvedValue(undefined);
+  const saveB = vi.fn().mockResolvedValue(undefined);
+  vi.mocked(writeHook.useWriteFileContent).mockImplementation(
+    (session) =>
+      ({
+        isPending: false,
+        isError: false,
+        reset: vi.fn(),
+        mutateAsync: session === "conv_a" ? saveA : saveB,
+      }) as unknown as ReturnType<typeof writeHook.useWriteFileContent>,
+  );
+  return { saveA, saveB };
 }
 
 function serverFile(content: string): FileContentResponse {
@@ -228,6 +244,7 @@ beforeEach(() => {
   vi.mocked(fetchFileContent).mockResolvedValue(serverFile(INITIAL));
   // Online → auto-save enabled.
   vi.mocked(runnerHook.useSessionRunnerOnline).mockReturnValue(true);
+  vi.mocked(runnerHook.useSessionHostOnline).mockReturnValue(null);
 });
 
 afterEach(() => {
@@ -522,17 +539,7 @@ describe("MonacoCodeEditor scroll position persistence", () => {
 describe("FileViewer through CodeViewer and Monaco", () => {
   async function setup() {
     localStorage.clear();
-    const saveA = vi.fn().mockResolvedValue(undefined);
-    const saveB = vi.fn().mockResolvedValue(undefined);
-    vi.mocked(writeHook.useWriteFileContent).mockImplementation(
-      (session) =>
-        ({
-          isPending: false,
-          isError: false,
-          reset: vi.fn(),
-          mutateAsync: session === "conv_a" ? saveA : saveB,
-        }) as unknown as ReturnType<typeof writeHook.useWriteFileContent>,
-    );
+    const { saveA, saveB } = mockSessionWrites();
     vi.mocked(useFileContent).mockReturnValue({
       data: serverFile(INITIAL),
       isFetching: false,
@@ -566,9 +573,33 @@ describe("FileViewer through CodeViewer and Monaco", () => {
     await showB();
     await act(async () => vi.advanceTimersByTime(1000));
     expect(saveA).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: EDITED });
+    expect(fetchFileContent).toHaveBeenCalledWith("conv_a", PATH, expect.anything());
+    expect(fetchFileContent).not.toHaveBeenCalledWith("conv_b", PATH, expect.anything());
     expect(saveB).not.toHaveBeenCalled();
     expect(fakeEditor!.getValue()).toBe(INITIAL);
     expect(document.querySelector("[hidden][inert]")).toBeNull();
+  });
+
+  it("finishes A's in-flight write after B has been edited", async () => {
+    const { showB, saveA, saveB } = await setup();
+    let finish!: () => void;
+    saveA.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    await fireEdit(EDITED);
+    await act(async () => vi.advanceTimersByTime(1000));
+    expect(saveA).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: EDITED });
+    await showB();
+    const editB = "const x = 3;\n";
+    await fireEdit(editB);
+    await act(async () => finish());
+    expect(fakeEditor!.getValue()).toBe(editB);
+    expect(saveB).not.toHaveBeenCalled();
+    await act(async () => vi.advanceTimersByTime(1000));
+    expect(saveB).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: editB });
   });
 
   it("keeps a deferred external-conflict check in the retained real host", async () => {
@@ -597,7 +628,7 @@ describe("FileViewer through CodeViewer and Monaco", () => {
 });
 
 describe("Monaco through the retained CodeViewer boundary", () => {
-  function viewer(conversationId: string) {
+  function viewer(conversationId: string, content: string | null = INITIAL) {
     return (
       <RetainedFileEditors owner={JSON.stringify([conversationId, PATH])}>
         {(onDirtyChange, visible) => (
@@ -605,7 +636,9 @@ describe("Monaco through the retained CodeViewer boundary", () => {
             conversationId={conversationId}
             path={PATH}
             fileQuery={
-              { data: serverFile(INITIAL) } as ReturnType<typeof FileContentModule.useFileContent>
+              { data: content === null ? undefined : serverFile(content) } as ReturnType<
+                typeof FileContentModule.useFileContent
+              >
             }
             comments={[]}
             activeSelection={null}
@@ -623,20 +656,22 @@ describe("Monaco through the retained CodeViewer boundary", () => {
     );
   }
 
+  it("loads B's content even when it matches A's last save", async () => {
+    const { rerender } = await renderMounted(viewer("conv_a"));
+    await fireEdit(EDITED);
+    await act(async () => vi.advanceTimersByTime(1000));
+    expect(mutateAsync).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: EDITED });
+    fakeEditor = makeFakeEditor("");
+    await act(async () => rerender(viewer("conv_b", null)));
+    expect(fakeEditor.getValue()).toBe("");
+    await act(async () => rerender(viewer("conv_b", EDITED)));
+    expect(fakeEditor.getValue()).toBe(EDITED);
+  });
+
   it.each([false, true])(
     "keeps A's instance and save binding across a switch (offline: %s)",
     async (offline) => {
-      const saveA = vi.fn().mockResolvedValue(undefined);
-      const saveB = vi.fn().mockResolvedValue(undefined);
-      vi.mocked(writeHook.useWriteFileContent).mockImplementation(
-        (session) =>
-          ({
-            isPending: false,
-            isError: false,
-            reset: vi.fn(),
-            mutateAsync: session === "conv_a" ? saveA : saveB,
-          }) as unknown as ReturnType<typeof writeHook.useWriteFileContent>,
-      );
+      const { saveA, saveB } = mockSessionWrites();
       vi.mocked(runnerHook.useSessionRunnerOnline).mockImplementation(
         (session) => !offline || session !== "conv_a",
       );

@@ -218,7 +218,7 @@ export function useUpdateComment(sessionId: string) {
  * Requires a non-null `agentId` — without an agent there is nowhere to
  * dispatch the formatted message. Callers that may not have an agent
  * should mount this hook only inside `CommentSenderProvider`, which
- * skips the mutation entirely when no agent is registered. Consumers
+ * hides the mutation when no agent is registered. Consumers
  * then read the sender via `useOptionalCommentSender()` and treat
  * `null` as "no agent, hide the button".
  */

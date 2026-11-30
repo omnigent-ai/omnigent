@@ -64,7 +64,7 @@ import {
   Trash2Icon,
   WrapTextIcon,
 } from "lucide-react";
-import { useSearchParams, useRebasePath } from "@/lib/routing";
+import { useLocation, useSearchParams, useRebasePath } from "@/lib/routing";
 import { Button } from "@/components/ui/button";
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import {
@@ -465,18 +465,56 @@ export function FileViewer(props: FileViewerProps) {
   // works for both template agents and session-scoped agents from
   // `omnigent run --server`.
   const agentId = useChatStore((s) => s.boundAgentId);
-  // New retained slots must not consume the previous owner's URL intent.
-  const readInitialUrl = useRef(true);
+  // Bind URL intent to the owner for which the link arrived.
+  const owner = JSON.stringify([props.conversationId, props.path]);
+  const location = useLocation();
+  const rebasePath = useRebasePath();
+  const fileParam = new URLSearchParams(location.search).get("file");
+  const expectedPathname = rebasePath(`/c/${props.conversationId}`);
+  const urlOwner = useRef({
+    owner,
+    search: location.search,
+    pathname: location.pathname,
+    read: true,
+  });
+  const previous = urlOwner.current;
+  const readInitialUrl =
+    previous.owner === owner
+      ? previous.read
+      : location.pathname === expectedPathname &&
+        fileParam === props.path &&
+        location.search !== previous.search;
   useLayoutEffect(() => {
-    readInitialUrl.current = false;
-  }, []);
+    if (previous.owner !== owner) {
+      urlOwner.current = {
+        owner,
+        search: location.search,
+        pathname: location.pathname,
+        read: readInitialUrl,
+      };
+    } else if (
+      (location.pathname === expectedPathname || location.pathname === previous.pathname) &&
+      (fileParam === null || fileParam === props.path)
+    ) {
+      urlOwner.current = { ...previous, search: location.search, pathname: location.pathname };
+    }
+  }, [
+    owner,
+    location.pathname,
+    location.search,
+    expectedPathname,
+    fileParam,
+    props.path,
+    readInitialUrl,
+    previous,
+  ]);
   return (
     <RetainedFileEditors
-      owner={JSON.stringify([props.conversationId, props.path])}
+      owner={owner}
       label={`${props.path} (session ${props.conversationId})`}
       registerLeaveGuard={props.registerLeaveGuard}
     >
-      {(onDirtyChange, visible, guardRetainedLeave) => (
+      {(onDirtyChange, visible, guardRetainedLeave, registerVisibleGuard) => (
         <CommentSenderProvider
           sessionId={props.conversationId}
           agentId={props.agentId === undefined ? agentId : props.agentId}
@@ -484,11 +522,11 @@ export function FileViewer(props: FileViewerProps) {
           <FileViewerBody
             {...props}
             visible={visible}
-            readInitialUrl={readInitialUrl.current}
+            readInitialUrl={readInitialUrl}
             guardRetainedLeave={guardRetainedLeave}
             open={visible && props.open}
             syncUrl={visible && props.syncUrl !== false}
-            registerLeaveGuard={visible ? props.registerLeaveGuard : undefined}
+            registerLeaveGuard={visible ? registerVisibleGuard : undefined}
             onCommentsOpenChange={visible ? props.onCommentsOpenChange : undefined}
             onDirtyChange={onDirtyChange}
           />
@@ -559,11 +597,10 @@ function FileViewerBody({
   const isActiveViewport = viewport === undefined || (viewport === "mobile") === isMobile;
   // Capture URL params once on open — we don't want re-renders caused by our own
   // param writes to re-run the initialization logic.
+  const urlCommentId = readInitialUrl && syncUrl ? searchParams.get("comment") : null;
   const initialDiffRef = useRef(readInitialUrl && syncUrl && searchParams.get("diff") === "1");
   const linkedFileRef = useRef(initialDiffRef.current ? { conversationId, path } : null);
-  const initialCommentIdRef = useRef(
-    linkedCommentId ?? (readInitialUrl && syncUrl ? searchParams.get("comment") : null),
-  );
+  const initialCommentIdRef = useRef(linkedCommentId ?? urlCommentId);
   // Seeded from the parent's persisted state on remount (e.g. returning to a
   // tab); defaults closed on a fresh open. The linked-comment / fresh-open
   // effects below only force it open, never closed, so a restored-open value
@@ -691,7 +728,7 @@ function FileViewerBody({
     handleDirtyChange(false);
     setSaveStatus("idle");
     setTocOpen(false);
-  }, [path, handleDirtyChange]);
+  }, [conversationId, path, handleDirtyChange]);
   // A clean file switch keeps the comments-panel choice; reopening starts a new visit.
   useEffect(() => {
     if (open && !prevOpenRef.current) {
@@ -744,7 +781,7 @@ function FileViewerBody({
   );
 
   const guardClose = useCallback(
-    (action: () => void) => guardDirty(() => guardRetainedLeave(action)),
+    (action: () => void) => guardRetainedLeave(() => guardDirty(action)),
     [guardDirty, guardRetainedLeave],
   );
 
@@ -902,6 +939,37 @@ function FileViewerBody({
     }
   };
 
+  const previousCommentIntentRef = useRef({ conversationId, path, linkedCommentId, urlCommentId });
+  useEffect(() => {
+    const previous = previousCommentIntentRef.current;
+    if (
+      previous.conversationId === conversationId &&
+      previous.path === path &&
+      previous.linkedCommentId === linkedCommentId &&
+      previous.urlCommentId === urlCommentId
+    )
+      return;
+    const ownerChanged = previous.conversationId !== conversationId || previous.path !== path;
+    previousCommentIntentRef.current = { conversationId, path, linkedCommentId, urlCommentId };
+    if (previous.conversationId !== conversationId) {
+      setCommentsOpen(false);
+      setSearchOpen(false);
+      pendingBodyRef.current = "";
+    }
+    if (ownerChanged) {
+      initialDiffRef.current = readInitialUrl && syncUrl && searchParams.get("diff") === "1";
+      linkedFileRef.current = initialDiffRef.current ? { conversationId, path } : null;
+      if (initialDiffRef.current) setDiffActive(true);
+      setCommentLinkFileView(linkedCommentId !== undefined);
+    }
+    initialCommentIdRef.current = linkedCommentId ?? urlCommentId;
+    linkedCommentAppliedRef.current = false;
+    if (initialCommentIdRef.current) {
+      setDeepLinkBiasPath(path);
+      setCommentLinkFileView(linkedCommentId !== undefined);
+    }
+  }, [conversationId, path, linkedCommentId, urlCommentId, readInitialUrl, syncUrl, searchParams]);
+
   // Apply the linked comment (from ?comment= URL param) once per lifecycle.
   // Waits for fileQuery.data so classifyAndRemapComments has run with real content,
   // ensuring activeSelection uses remapped indices that match open comments.
@@ -920,7 +988,7 @@ function FileViewerBody({
       anchor_content: comment.anchor_content ?? "",
       comment_id: comment.id,
     });
-  }, [openComments]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [openComments, fileQuery.data, conversationId, path, linkedCommentId, urlCommentId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Find-in-file state lifted here so the toolbar button can open it.
   const [searchOpen, setSearchOpen] = useState(false);
@@ -1234,15 +1302,17 @@ function FileViewerBody({
 
   const registerNavigationGuard = useContext(FileViewerContext)?.registerNavigationGuard;
   useLayoutEffect(() => {
-    if (!open || !registerNavigationGuard) return;
+    if (!visible || !registerNavigationGuard) return;
     return registerNavigationGuard((destination, options, navigate) => {
-      if (destination !== path || (options?.line && viewMode === "editor")) {
+      if (destination === null) {
+        guardClose(navigate);
+      } else if (open && (destination !== path || (options?.line && viewMode === "editor"))) {
         guardDirty(navigate);
       } else {
         navigate();
       }
     });
-  }, [open, path, viewMode, guardDirty, registerNavigationGuard]);
+  }, [open, visible, path, viewMode, guardDirty, guardClose, registerNavigationGuard]);
 
   useEffect(() => {
     const last = lastNavigationRef.current;

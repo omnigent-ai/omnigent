@@ -18,13 +18,13 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useInertRef } from "@/hooks/useInertRef";
-import { FileViewerContext } from "./FileViewerContext";
 
 type GuardLeave = (apply: () => void, cancel?: () => void) => void;
 type RenderEditor = (
   onDirtyChange: (dirty: boolean) => void,
   visible: boolean,
   guardLeave: GuardLeave,
+  registerLeaveGuard: (guard: () => Promise<"leave" | "cancel">) => () => void,
 ) => ReactNode;
 interface Entry {
   slot: number;
@@ -34,7 +34,7 @@ interface Entry {
   dirty: boolean;
 }
 interface PendingLeave {
-  entries: Entry[];
+  entries: { slot: number; label: string }[];
   apply: () => void;
   cancel?: () => void;
 }
@@ -54,30 +54,55 @@ export function RetainedFileEditors({
   children: RenderEditor;
   registerLeaveGuard?: (guard: () => Promise<"leave" | "cancel">) => () => void;
 }) {
-  const stateRef = useRef({ entries: [] as Entry[], current: null as Entry | null, nextSlot: 0 });
-  const state = stateRef.current;
-  if (state.current?.owner !== owner) {
+  const stateRef = useRef({ entries: [] as Entry[], currentSlot: -1, nextSlot: 0 });
+  let state = stateRef.current;
+  let current = state.entries.find((entry) => entry.slot === state.currentSlot);
+  if (current?.owner !== owner) {
     const retained = state.entries.find((entry) => entry.owner === owner);
     if (retained) {
-      state.entries = state.entries.filter((entry) => entry === retained || entry.dirty);
-      state.current = retained;
-    } else if (state.current && !state.current.dirty) {
-      state.current.owner = owner;
+      state = {
+        ...state,
+        currentSlot: retained.slot,
+        entries: state.entries.filter((entry) => entry.slot === retained.slot || entry.dirty),
+      };
+    } else if (current && !current.dirty) {
+      state = {
+        ...state,
+        entries: state.entries.map((entry) =>
+          entry.slot === current!.slot ? { ...entry, owner } : entry,
+        ),
+      };
     } else {
-      const entry = { slot: state.nextSlot++, owner, label, render: children, dirty: false };
-      state.entries.push(entry);
-      state.current = entry;
+      state = {
+        entries: [
+          ...state.entries,
+          { slot: state.nextSlot, owner, label, render: children, dirty: false },
+        ],
+        currentSlot: state.nextSlot,
+        nextSlot: state.nextSlot + 1,
+      };
     }
   }
-  state.current.render = children;
-  state.current.label = label;
+  state = {
+    ...state,
+    entries: state.entries.map((entry) =>
+      entry.slot === state.currentSlot ? { ...entry, label, render: children } : entry,
+    ),
+  };
+  useLayoutEffect(() => {
+    stateRef.current = state;
+  });
   const [, refresh] = useState(0);
   const reportDirty = useCallback((slot: number, dirty: boolean) => {
-    const current = stateRef.current;
-    const editor = current.entries.find((entry) => entry.slot === slot);
+    const previous = stateRef.current;
+    const editor = previous.entries.find((entry) => entry.slot === slot);
     if (!editor || editor.dirty === dirty) return;
-    editor.dirty = dirty;
-    current.entries = current.entries.filter((entry) => entry === current.current || entry.dirty);
+    stateRef.current = {
+      ...previous,
+      entries: previous.entries
+        .map((entry) => (entry.slot === slot ? { ...entry, dirty } : entry))
+        .filter((entry) => entry.slot === previous.currentSlot || entry.dirty),
+    };
     refresh((version) => version + 1);
   }, []);
   const [pending, setPending] = useState<PendingLeave | null>(null);
@@ -88,8 +113,10 @@ export function RetainedFileEditors({
   }, []);
   const guardLeave = useCallback<GuardLeave>(
     (apply, cancel) => {
-      const current = stateRef.current;
-      const entries = current.entries.filter((entry) => entry !== current.current && entry.dirty);
+      const committed = stateRef.current;
+      const entries = committed.entries
+        .filter((entry) => entry.slot !== committed.currentSlot && entry.dirty)
+        .map((entry) => ({ slot: entry.slot, label: entry.label }));
       if (entries.length === 0) {
         apply();
         return;
@@ -99,33 +126,39 @@ export function RetainedFileEditors({
     },
     [showPending],
   );
-  const hasHiddenEdits = state.entries.some((entry) => entry !== state.current && entry.dirty);
+  const hasHiddenEdits = state.entries.some(
+    (entry) => entry.slot !== state.currentSlot && entry.dirty,
+  );
   useLayoutEffect(() => {
-    pendingRef.current?.cancel?.();
+    if (!pendingRef.current) return;
+    pendingRef.current.cancel?.();
     showPending(null);
   }, [owner, hasHiddenEdits, showPending]);
   useEffect(() => () => pendingRef.current?.cancel?.(), []);
-  const registerNavigationGuard = useContext(FileViewerContext)?.registerNavigationGuard;
-  useLayoutEffect(() => {
-    if (!hasHiddenEdits || !registerNavigationGuard) return;
-    return registerNavigationGuard((destination, _options, navigate) => {
-      if (destination === null) guardLeave(navigate);
-      else navigate();
-    });
-  }, [hasHiddenEdits, registerNavigationGuard, guardLeave]);
+  const anyDirty = state.entries.some((entry) => entry.dirty);
+  const visibleGuardRef = useRef<(() => Promise<"leave" | "cancel">) | null>(null);
+  const registerVisibleGuard = useCallback((guard: () => Promise<"leave" | "cancel">) => {
+    visibleGuardRef.current = guard;
+    return () => {
+      if (visibleGuardRef.current === guard) visibleGuardRef.current = null;
+    };
+  }, []);
   useEffect(() => {
-    if (!hasHiddenEdits || !registerLeaveGuard) return;
+    if (!anyDirty || !registerLeaveGuard) return;
     return registerLeaveGuard(
       () =>
         new Promise((resolve) => {
           guardLeave(
-            () => resolve("leave"),
+            () => {
+              const guard = visibleGuardRef.current;
+              if (guard) void guard().then(resolve);
+              else resolve("leave");
+            },
             () => resolve("cancel"),
           );
         }),
     );
-  }, [hasHiddenEdits, registerLeaveGuard, guardLeave]);
-  const anyDirty = state.entries.some((entry) => entry.dirty);
+  }, [anyDirty, registerLeaveGuard, guardLeave]);
   useEffect(() => {
     if (!anyDirty) return;
     const warn = (event: BeforeUnloadEvent) => event.preventDefault();
@@ -142,9 +175,11 @@ export function RetainedFileEditors({
         <RetainedEditor
           key={entry.slot}
           entry={entry}
-          visible={entry === state.current}
+          render={entry.render}
+          visible={entry.slot === state.currentSlot}
           onDirtyChange={reportDirty}
           guardLeave={guardLeave}
+          registerLeaveGuard={registerVisibleGuard}
         />
       ))}
       <Dialog open={pending !== null} onOpenChange={(open) => !open && cancelLeave()}>
@@ -169,10 +204,15 @@ export function RetainedFileEditors({
               onClick={() => {
                 const leaving = pendingRef.current;
                 if (!leaving) return;
-                const current = stateRef.current;
-                current.entries = current.entries.filter(
-                  (entry) => entry === current.current || !leaving.entries.includes(entry),
-                );
+                const slots = new Set(leaving.entries.map((entry) => entry.slot));
+                const committed = stateRef.current;
+                stateRef.current = {
+                  ...committed,
+                  entries: committed.entries.filter(
+                    (entry) => entry.slot === committed.currentSlot || !slots.has(entry.slot),
+                  ),
+                };
+                refresh((version) => version + 1);
                 showPending(null);
                 leaving.apply();
               }}
@@ -191,11 +231,15 @@ function RetainedEditor({
   visible,
   onDirtyChange,
   guardLeave,
+  registerLeaveGuard,
+  render,
 }: {
   entry: Entry;
+  render: RenderEditor;
   visible: boolean;
   onDirtyChange: (slot: number, dirty: boolean) => void;
   guardLeave: GuardLeave;
+  registerLeaveGuard: (guard: () => Promise<"leave" | "cancel">) => () => void;
 }) {
   const ref = useInertRef<HTMLDivElement>(!visible);
   const reportDirty = useCallback(
@@ -210,7 +254,7 @@ function RetainedEditor({
       className={visible ? "contents" : "hidden"}
     >
       <VisibleEditorContext.Provider value={visible}>
-        {entry.render(reportDirty, visible, guardLeave)}
+        {render(reportDirty, visible, guardLeave, registerLeaveGuard)}
       </VisibleEditorContext.Provider>
     </div>
   );

@@ -216,6 +216,7 @@ beforeEach(() => {
   });
   // Online → auto-save enabled.
   vi.mocked(runnerHook.useSessionRunnerOnline).mockReturnValue(true);
+  vi.mocked(runnerHook.useSessionHostOnline).mockReturnValue(null);
 });
 
 afterEach(() => {
@@ -622,7 +623,7 @@ describe("MarkdownRichTextViewer auto-save wiring (integration)", () => {
 });
 
 describe("Markdown through the retained CodeViewer boundary", () => {
-  function viewer(conversationId: string) {
+  function viewer(conversationId: string, searchOpen = false) {
     return (
       <RetainedFileEditors owner={JSON.stringify([conversationId, PATH])}>
         {(onDirtyChange, visible) => (
@@ -638,7 +639,7 @@ describe("Markdown through the retained CodeViewer boundary", () => {
             activeSelection={null}
             onSetActiveSelection={() => {}}
             panelOpen={visible}
-            searchOpen={false}
+            searchOpen={searchOpen}
             setSearchOpen={() => {}}
             searchInputRef={{ current: null }}
             viewMode="editor"
@@ -649,6 +650,21 @@ describe("Markdown through the retained CodeViewer boundary", () => {
       </RetainedFileEditors>
     );
   }
+
+  it("unmounts the hidden editor's search input", async () => {
+    vi.mocked(runnerHook.useSessionRunnerOnline).mockReturnValue(false);
+    vi.mocked(runnerHook.useSessionHostOnline).mockReturnValue(false);
+    const editorA = fakeEditor!;
+    const view = render(viewer("conv_a", true));
+    expect(screen.getAllByPlaceholderText("Find…")).toHaveLength(1);
+    await act(async () => {
+      editorA.setMarkdown(EDITED);
+      editorA.emit("update");
+    });
+    fakeEditor = makeFakeEditor(INITIAL);
+    await act(async () => view.rerender(viewer("conv_b", true)));
+    expect(screen.getAllByPlaceholderText("Find…")).toHaveLength(1);
+  });
 
   it.each([false, true])(
     "keeps A's buffer and conflict check bound to A (offline: %s)",
@@ -688,6 +704,8 @@ describe("Markdown through the retained CodeViewer boundary", () => {
         expect(saveA).not.toHaveBeenCalled();
       } else {
         expect(saveA).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: EDITED });
+        expect(fetchFileContent).toHaveBeenCalledWith("conv_a", PATH, expect.anything());
+        expect(fetchFileContent).not.toHaveBeenCalledWith("conv_b", PATH, expect.anything());
         expect(document.querySelector("[hidden][inert]")).toBeNull();
       }
     },

@@ -14,10 +14,10 @@
 //  12. Comments are marked seen (inbox-clearing registry) only while the
 //      comments panel is open — never from merely opening the file.
 
-import { type ComponentProps, useMemo } from "react";
+import { StrictMode, type ComponentProps, useMemo } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, type UseQueryResult } from "@tanstack/react-query";
-import { MemoryRouter, useSearchParams } from "react-router-dom";
+import { MemoryRouter, useNavigate, useSearchParams } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import { copyText } from "@/lib/clipboard";
@@ -198,7 +198,13 @@ vi.mock("@/hooks/useResizablePanel", () => ({
 }));
 
 vi.mock("@/hooks/CommentSenderContext", () => ({
-  CommentSenderProvider: ({ children }: { children: React.ReactNode }) => children,
+  CommentSenderProvider: ({
+    children,
+    agentId,
+  }: {
+    children: React.ReactNode;
+    agentId: string | null;
+  }) => (agentId === null ? <section>{children}</section> : <div>{children}</div>),
   useOptionalCommentSender: vi.fn(() => null),
 }));
 
@@ -222,6 +228,10 @@ import { useWorkspaceChangedFiles } from "@/hooks/useWorkspaceChangedFiles";
 import { AskUserQuestionForm } from "@/components/blocks/AskUserQuestionForm";
 import { classifyAndRemapComments, FileViewer } from "./FileViewer";
 import { FileViewerContext, type FileNavigationGuard } from "./FileViewerContext";
+import {
+  workspaceTabsSession,
+  resetWorkspaceTabsSessionsForTests,
+} from "./workspaceTabs/workspaceTabsSessions";
 import { encodePdfAnchor } from "./pdfCommentHelpers";
 import {
   DEFAULT_FILE_VIEW_PREFERENCES,
@@ -274,6 +284,7 @@ function LocationDisplay() {
 
 interface RenderProps {
   conversationId?: string;
+  agentId?: string | null;
   registerLeaveGuard?: ComponentProps<typeof FileViewer>["registerLeaveGuard"];
   syncUrl?: boolean;
   frameless?: boolean;
@@ -320,6 +331,7 @@ interface RenderProps {
  */
 function viewerTree({
   conversationId = "conv_1",
+  agentId,
   syncUrl,
   frameless,
   besideSidebar,
@@ -352,6 +364,7 @@ function viewerTree({
       <MemoryRouter initialEntries={[url]}>
         <LocationDisplay />
         <FileViewer
+          agentId={agentId}
           syncUrl={syncUrl}
           frameless={frameless}
           besideSidebar={besideSidebar}
@@ -385,6 +398,15 @@ function renderViewer(props: RenderProps = {}) {
   return render(viewerTree(props));
 }
 
+function NavigateTo({ url }: { url: string }) {
+  const navigate = useNavigate();
+  return (
+    <button type="button" onClick={() => navigate(url)}>
+      Follow link
+    </button>
+  );
+}
+
 /** Viewer context for a session running on this machine's desktop host. */
 function localDesktopContext() {
   return {
@@ -397,6 +419,32 @@ function localDesktopContext() {
     workspaceHome: null,
     sessionHostId: "this-mac",
   };
+}
+
+function GuardedViewer({
+  conversationId,
+  guards,
+}: {
+  conversationId: string;
+  guards: Set<FileNavigationGuard>;
+}) {
+  const context = useMemo(
+    () => ({
+      ...localDesktopContext(),
+      registerNavigationGuard: (guard: FileNavigationGuard) => {
+        guards.add(guard);
+        return () => {
+          guards.delete(guard);
+        };
+      },
+    }),
+    [guards],
+  );
+  return (
+    <FileViewerContext.Provider value={context}>
+      {viewerTree({ open: true, conversationId })}
+    </FileViewerContext.Provider>
+  );
 }
 
 // ── Setup / teardown ──────────────────────────────────────────────────────────
@@ -1304,6 +1352,16 @@ describe("FileViewer URL sync — diff param", () => {
 });
 
 describe("FileViewer URL sync — comment param", () => {
+  it("opens a URL-linked comment in StrictMode when data settles later", () => {
+    const comment = makeComment("c1");
+    useCommentsMock.mockReturnValue(makeCommentsQuery(undefined));
+    const props = { open: true, path: "file1.py", initialSearch: "file=file1.py&comment=c1" };
+    const view = render(<StrictMode>{viewerTree(props)}</StrictMode>);
+    useCommentsMock.mockReturnValue(makeCommentsQuery([comment]));
+    view.rerender(<StrictMode>{viewerTree(props)}</StrictMode>);
+    expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-active-comment-id", "c1");
+  });
+
   it("opens the comments panel when ?comment= matches a loaded comment", () => {
     const comment = makeComment("c1");
     useCommentsMock.mockReturnValue(makeCommentsQuery([comment]));
@@ -1314,6 +1372,49 @@ describe("FileViewer URL sync — comment param", () => {
     // Failure: linkedCommentAppliedRef logic did not run, or commentsQuery.data
     // was not available when the effect fired.
     expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+  });
+
+  it("restores the linked comment after the sender provider changes its child tree", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery(undefined));
+    const props = { open: true, path: "file1.py", initialSearch: "file=file1.py&comment=c1" };
+    const view = render(viewerTree({ ...props, agentId: null }));
+    view.rerender(viewerTree({ ...props, agentId: "agent_1" }));
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+    view.rerender(viewerTree({ ...props, agentId: "agent_1" }));
+    expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-active-comment-id", "c1");
+  });
+
+  it("opens a URL comment when URL synchronization becomes active", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+    const props = { open: true, path: "file1.py", initialSearch: "file=file1.py&comment=c1" };
+    const view = render(viewerTree({ ...props, syncUrl: false }));
+    view.rerender(viewerTree({ ...props, syncUrl: true }));
+    expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-active-comment-id", "c1");
+  });
+
+  it("opens a comment link received after a clean viewer mounts", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+    const props = { open: true, path: "file1.py" };
+    const view = render(viewerTree(props));
+    view.rerender(viewerTree({ ...props, linkedCommentId: "c1" }));
+    expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-active-comment-id", "c1");
+  });
+
+  it("opens a linked comment when its file settles after the comments", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+    vi.mocked(useFileContent).mockReturnValue({ data: undefined } as ReturnType<
+      typeof useFileContent
+    >);
+    const props = { open: true, path: "file1.py", linkedCommentId: "c1" };
+    const view = render(<StrictMode>{viewerTree(props)}</StrictMode>);
+    vi.mocked(useFileContent).mockReturnValue({
+      data: { content: "hello", path: "file1.py" },
+    } as ReturnType<typeof useFileContent>);
+    view.rerender(<StrictMode>{viewerTree(props)}</StrictMode>);
+    expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-active-comment-id", "c1");
+    vi.mocked(useFileContent).mockReturnValue({
+      data: { content: "", path: "file1.py" },
+    } as ReturnType<typeof useFileContent>);
   });
 
   it("opens the comments panel for a linked comment it's given, with no ?comment= in the URL", async () => {
@@ -3556,7 +3657,7 @@ describe("file position navigation", () => {
       guard = next;
       return unregister;
     });
-    function GuardedViewer({ mediaActive = true }: { mediaActive?: boolean }) {
+    function MediaGuardedViewer({ mediaActive = true }: { mediaActive?: boolean }) {
       const contextValue = useMemo(
         () => ({
           openFile: vi.fn(),
@@ -3575,11 +3676,11 @@ describe("file position navigation", () => {
         </FileViewerContext.Provider>
       );
     }
-    const { rerender, unmount } = render(<GuardedViewer />);
+    const { rerender, unmount } = render(<MediaGuardedViewer />);
     const draft = screen.getByRole("textbox", { name: "Draft text" });
     fireEvent.change(draft, { target: { value: "Unsaved draft" } });
     // Opening the Files drawer hides the rail but must keep its dirty guard registered.
-    rerender(<GuardedViewer mediaActive={false} />);
+    rerender(<MediaGuardedViewer mediaActive={false} />);
     expect(unregister).not.toHaveBeenCalled();
     const navigate = vi.fn();
     act(() => guard!("file2.md", { line: 12 }, navigate));
@@ -3603,7 +3704,7 @@ describe("file position navigation", () => {
       guard = next;
       return () => {};
     });
-    function GuardedViewer() {
+    function NavigationGuardedViewer() {
       const contextValue = useMemo(
         () => ({
           openFile: vi.fn(),
@@ -3622,7 +3723,7 @@ describe("file position navigation", () => {
         </FileViewerContext.Provider>
       );
     }
-    render(<GuardedViewer />);
+    render(<NavigationGuardedViewer />);
     const close = vi.fn();
     // A clean editor lets the tab close straight away.
     act(() => guard!(null, undefined, close));
@@ -3848,7 +3949,7 @@ it("keeps grid file viewers independent of shared URL parameters and copies a se
 describe("FileViewer retained owners", () => {
   beforeEach(() => useCommentsMock.mockReturnValue(makeCommentsQuery([])));
 
-  it("retains the dirty instance and its named leave guard until A is clean", async () => {
+  it("retains the dirty instance and its named leave guard until A is clean", () => {
     const registerLeaveGuard = vi.fn(() => vi.fn());
     const props = { open: true, registerLeaveGuard };
     const { rerender } = render(viewerTree(props));
@@ -3862,8 +3963,8 @@ describe("FileViewer retained owners", () => {
     expect(editorA).toBeInTheDocument();
     expect(editorA.closest("[hidden]")).toHaveAttribute("inert");
     expect(editorA.closest("[hidden]")).toHaveAttribute("aria-hidden", "true");
-    expect(unregisterA).toHaveBeenCalledOnce();
-    expect(registerLeaveGuard).toHaveBeenCalledOnce();
+    expect(unregisterA).not.toHaveBeenCalled();
+    expect(registerLeaveGuard).not.toHaveBeenCalled();
     const unload = new Event("beforeunload", { cancelable: true });
     window.dispatchEvent(unload);
     expect(unload.defaultPrevented).toBe(true);
@@ -3883,7 +3984,7 @@ describe("FileViewer retained owners", () => {
     expect(cleanUnload.defaultPrevented).toBe(false);
   });
 
-  it("cancels a stale discard dialog instead of applying it to another owner", async () => {
+  it("cancels a stale discard dialog instead of applying it to another owner", () => {
     const onClose = vi.fn();
     const { rerender } = render(viewerTree({ open: true, onClose }));
     fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
@@ -3897,7 +3998,7 @@ describe("FileViewer retained owners", () => {
     expect(screen.getByRole("dialog")).toBeInTheDocument();
   });
 
-  it("asks separately before discarding hidden owners after a visible discard", () => {
+  it("asks about hidden owners before the visible owner", () => {
     const closeA = vi.fn();
     const closeB = vi.fn();
     const { rerender } = render(viewerTree({ open: true, onClose: closeA }));
@@ -3910,18 +4011,106 @@ describe("FileViewer retained owners", () => {
     expect(screen.getAllByTestId("code-viewer")).toHaveLength(3);
     rerender(viewerTree({ open: true, conversationId: "conv_2", onClose: closeB }));
     fireEvent.click(screen.getByRole("button", { name: "Close file viewer" }));
+    expect(screen.getByRole("dialog")).toHaveTextContent("file1.py (session conv_1)");
     fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
     expect(closeB).not.toHaveBeenCalled();
     expect(closeA).not.toHaveBeenCalled();
-    expect(screen.getByRole("dialog")).toHaveTextContent("file1.py (session conv_1)");
+    expect(screen.getByRole("dialog")).toHaveTextContent("Your edits will be lost");
     fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
     rerender(viewerTree({ open: true, conversationId: "conv_3" }));
-    expect(editorA).toBeInTheDocument();
-    rerender(viewerTree({ open: true, onClose: closeA }));
-    expect(screen.getByRole("button", { name: "make dirty" }).parentElement).toBe(editorA);
-    expect(editorB).not.toBeInTheDocument();
+    expect(editorA).not.toBeInTheDocument();
+    rerender(viewerTree({ open: true, conversationId: "conv_2", onClose: closeB }));
+    expect(screen.getByRole("button", { name: "make dirty" }).parentElement).toBe(editorB);
     fireEvent.click(screen.getByRole("button", { name: "Close file viewer" }));
     expect(screen.getByRole("dialog")).toBeInTheDocument();
+  });
+
+  it("keeps one real tab guard as visible edits become dirty and clean", async () => {
+    resetWorkspaceTabsSessionsForTests();
+    const session = workspaceTabsSession("guard-test");
+    const tabId = session.store.selectedTabId()!;
+    const registerLeaveGuard = (guard: () => Promise<"leave" | "cancel">) =>
+      session.registerLeaveGuard(tabId, guard);
+    const props = { open: true, registerLeaveGuard };
+    const view = render(viewerTree(props));
+    fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+    view.rerender(viewerTree({ ...props, conversationId: "conv_2" }));
+    fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+    fireEvent.click(screen.getByRole("button", { name: "finish saving" }));
+    expect(session.dirtyTabIds().has(tabId)).toBe(true);
+    let result!: Promise<"leave" | "cancel">;
+    act(() => {
+      result = session.requestLeave([tabId], "close");
+    });
+    expect(screen.getByRole("dialog")).toHaveTextContent("conv_1");
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    await expect(result).resolves.toBe("cancel");
+
+    fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+    act(() => {
+      result = session.requestLeave([tabId], "close");
+    });
+    expect(screen.getByRole("dialog")).toHaveTextContent("conv_1");
+    fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
+    await act(async () => {});
+    expect(screen.getByRole("dialog")).toHaveTextContent("Your edits will be lost");
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    await expect(result).resolves.toBe("cancel");
+    expect(session.dirtyTabIds().has(tabId)).toBe(true);
+  });
+
+  it("cancels a pending leave if hidden edits finish saving", () => {
+    const onClose = vi.fn();
+    const props = { open: true, onClose };
+    const view = render(viewerTree(props));
+    const editorA = screen.getByTestId("code-viewer");
+    fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+    view.rerender(viewerTree({ ...props, conversationId: "conv_2" }));
+    fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+    fireEvent.click(screen.getByRole("button", { name: "Close file viewer" }));
+    expect(screen.getByRole("dialog")).toHaveTextContent("conv_1");
+    fireEvent.click(within(editorA).getByRole("button", { name: "finish saving", hidden: true }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Close file viewer" }));
+    expect(screen.getByRole("dialog")).toHaveTextContent("Your edits will be lost");
+  });
+
+  it.each([false, true])("only reads a new owner's changed URL intent (dirty: %s)", (dirty) => {
+    useCommentsMock.mockImplementation((conversationId) =>
+      makeCommentsQuery([makeComment(conversationId === "conv_1" ? "c1" : "c2")]),
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const tree = (conversationId: string) => (
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={["/c/conv_1?file=file1.py&comment=c1"]}>
+          <NavigateTo url="/c/conv_2?file=file1.py&comment=c2" />
+          <FileViewer open conversationId={conversationId} path="file1.py" onClose={vi.fn()} />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+    const view = render(tree("conv_1"));
+    expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-active-comment-id", "c1");
+    if (dirty) fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+    fireEvent.click(screen.getByRole("button", { name: "Follow link" }));
+    view.rerender(tree("conv_2"));
+    const visiblePanel = screen
+      .getAllByTestId("comments-panel")
+      .find((panel) => !panel.closest("[hidden]"));
+    expect(visiblePanel).toHaveAttribute("data-active-comment-id", "c2");
+  });
+
+  it("resets the comments and search panels on a clean same-path owner switch", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+    const view = render(viewerTree({ open: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    fireEvent.click(screen.getByRole("button", { name: "comment c1" }));
+    fireEvent.pointerDown(screen.getByRole("button", { name: "View settings" }), { button: 0 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Find in file" }));
+    expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-search-open", "true");
+    view.rerender(viewerTree({ open: true, conversationId: "conv_2" }));
+    expect(screen.queryByTestId("comments-panel")).toBeNull();
+    expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-search-open", "false");
   });
 
   it("does not replay stale comment intent into a newly allocated dirty-switch slot", () => {
@@ -3958,28 +4147,11 @@ describe("FileViewer retained owners", () => {
     expect(next).toHaveFocus();
   });
 
-  it("guards the shared close, Changes and terminal boundary while a hidden owner is dirty", () => {
+  it("guards a null navigation destination while a hidden owner is dirty", () => {
     const guards = new Set<FileNavigationGuard>();
-    function GuardedViewer({ conversationId }: { conversationId: string }) {
-      const context = useMemo(
-        () => ({
-          ...localDesktopContext(),
-          registerNavigationGuard: (guard: FileNavigationGuard) => {
-            guards.add(guard);
-            return () => {
-              guards.delete(guard);
-            };
-          },
-        }),
-        [],
-      );
-      return (
-        <FileViewerContext.Provider value={context}>
-          {viewerTree({ open: true, conversationId })}
-        </FileViewerContext.Provider>
-      );
-    }
-    const tree = (conversationId: string) => <GuardedViewer conversationId={conversationId} />;
+    const tree = (conversationId: string) => (
+      <GuardedViewer conversationId={conversationId} guards={guards} />
+    );
     const view = render(tree("conv_1"));
     const editorA = screen.getByTestId("code-viewer");
     fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
