@@ -79,7 +79,11 @@ import {
   resetWorkspaceTabsSessionsForTests,
   workspaceTabsSession,
 } from "./workspaceTabsSessions";
-import { MAX_WORKSPACE_TABS, saveWorkspaceTabsSession } from "./workspaceTabsPersistence";
+import {
+  MAX_WORKSPACE_TABS,
+  readWorkspaceTabsSession,
+  saveWorkspaceTabsSession,
+} from "./workspaceTabsPersistence";
 
 // The tabs' content has its own suites; these tests cover which panel owns the keyboard, and
 // what the panel hands each place view.
@@ -2482,8 +2486,44 @@ describe("a tab shown as a pane", () => {
     ]);
   });
 
-  it("keeps a pane another window opened for a tab this window doesn't have", async () => {
-    const conversationId = "s-app-pane-other-window";
+  /** Another window's tabs, saved for the session: this window's saved tabs plus `tabIds`. */
+  function saveOtherWindowsTabs(conversationId: string, tabIds: readonly string[]) {
+    const saved = readWorkspaceTabsSession(conversationId);
+    const state = saved.status === "saved" ? saved.state : undefined;
+    expect(state).toBeDefined();
+    saveWorkspaceTabsSession(conversationId, {
+      ...state!,
+      tabs: [
+        ...state!.tabs,
+        ...tabIds.map((id) => ({
+          id,
+          place: { kind: "files" as const },
+          openedBy: "user" as const,
+        })),
+      ],
+    });
+  }
+
+  /** The session's split as another window writes it: this window's pane beside `foreignKey`. */
+  function syncSplitFromAnotherWindow(conversationId: string, ownTab: string, foreignKey: string) {
+    const layout = {
+      axis: "columns",
+      ratio: 0.5,
+      children: [
+        { axis: "columns", ratio: 0.5, children: [AGENT_KEY, `app:${ownTab}`] },
+        foreignKey,
+      ],
+    };
+    const newValue = JSON.stringify({
+      sessions: { [conversationId]: { layout, focusedKey: foreignKey } },
+    });
+    window.localStorage.setItem(PANE_SPLITS_KEY, newValue);
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", { key: PANE_SPLITS_KEY, newValue }));
+    });
+  }
+
+  async function withOwnPane(conversationId: string) {
     renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY }]);
     const { store } = workspaceTabsSession(conversationId);
     await act(async () => {
@@ -2492,36 +2532,46 @@ describe("a tab shown as a pane", () => {
     });
     const diffs = store.tabs()[0]!.id;
     act(() => void openTabAsPane(conversationId, diffs, { agentKey: AGENT_KEY }));
-    // Another window of the session shows its own tab as a pane too; the split syncs here.
-    const layout = {
-      axis: "columns",
-      ratio: 0.5,
-      children: [
-        { axis: "columns", ratio: 0.5, children: [AGENT_KEY, `app:${diffs}`] },
-        "app:tab-from-another-window",
-      ],
-    };
-    const newValue = JSON.stringify({
-      sessions: { [conversationId]: { layout, focusedKey: "app:tab-from-another-window" } },
-    });
-    window.localStorage.setItem(PANE_SPLITS_KEY, newValue);
-    act(() => {
-      window.dispatchEvent(new StorageEvent("storage", { key: PANE_SPLITS_KEY, newValue }));
-    });
+    await waitFor(() => expect(readWorkspaceTabsSession(conversationId).status).toBe("saved"));
+    return { store, diffs };
+  }
+  const paneKeys = (conversationId: string) =>
+    terminalLayoutKeys(readPaneSplit(conversationId)!.layout);
+
+  it("keeps a pane another window opened for a tab the saved tabs list", async () => {
+    const conversationId = "s-app-pane-other-window";
+    const { store, diffs } = await withOwnPane(conversationId);
+    // Another window of the session opened a tab, saved it, and shows it as a pane.
+    saveOtherWindowsTabs(conversationId, ["tab-from-another-window"]);
+    syncSplitFromAnotherWindow(conversationId, diffs, "app:tab-from-another-window");
     await act(async () => {});
-    expect(terminalLayoutKeys(readPaneSplit(conversationId)!.layout)).toContain(
-      "app:tab-from-another-window",
-    );
+    expect(paneKeys(conversationId)).toContain("app:tab-from-another-window");
     // Closing this window's own pane tab still takes its pane out, and leaves the other.
     await act(async () => {
       await store.close(diffs);
     });
     await waitFor(() =>
-      expect(terminalLayoutKeys(readPaneSplit(conversationId)!.layout)).toEqual([
-        AGENT_KEY,
-        "app:tab-from-another-window",
-      ]),
+      expect(paneKeys(conversationId)).toEqual([AGENT_KEY, "app:tab-from-another-window"]),
     );
+  });
+
+  it("takes out a pane for a tab no window has, as after a reload or a lost save", async () => {
+    const conversationId = "s-app-pane-orphan";
+    const { diffs } = await withOwnPane(conversationId);
+    // The split still names a tab that the saved tabs don't list.
+    syncSplitFromAnotherWindow(conversationId, diffs, "app:tab-gone-everywhere");
+    await waitFor(() => expect(paneKeys(conversationId)).toEqual([AGENT_KEY, `app:${diffs}`]));
+  });
+
+  it("closes a pane from its pane when this window doesn't have its tab", async () => {
+    const conversationId = "s-app-pane-close-unheld";
+    const { diffs } = await withOwnPane(conversationId);
+    saveOtherWindowsTabs(conversationId, ["tab-elsewhere"]);
+    syncSplitFromAnotherWindow(conversationId, diffs, "app:tab-elsewhere");
+    await act(async () => {});
+    expect(paneKeys(conversationId)).toContain("app:tab-elsewhere");
+    act(() => appPaneTabActions(conversationId)!.close("tab-elsewhere"));
+    expect(paneKeys(conversationId)).toEqual([AGENT_KEY, `app:${diffs}`]);
   });
 
   it("takes a closed tab's pane out of the split", async () => {

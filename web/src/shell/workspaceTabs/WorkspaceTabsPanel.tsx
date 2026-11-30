@@ -175,6 +175,7 @@ import { LOCAL_CHANGES_LABEL, type PlaceIcon, placeTitle, truncateMiddle } from 
 import type { TabId } from "./workspacePlace";
 import { isUnknownTab, type WorkspaceTab, type WorkspaceTabRecord } from "./workspaceTab";
 import { isOnlyEmptyNewTab, LAST_NEW_TAB_REASON, type RecentPlace } from "./workspaceTabsStore";
+import { readWorkspaceTabsSession } from "./workspaceTabsPersistence";
 import {
   type LeaveGuard,
   openWorkspaceFile,
@@ -1268,14 +1269,15 @@ function WorkspaceTabsPanelImpl({
       });
     }
   });
-  // A tab closed here while it's a pane takes its pane with it. Only a tab this window has held
-  // can close here: the split is shared with the session's other windows, whose tabs this one
-  // doesn't have, so a pane for a tab it never had stays.
+  // A pane whose tab this window doesn't have goes, unless another window of the session has it:
+  // the split is shared, the tabs aren't. A tab counts as another window's if this window never
+  // had it and the saved tabs listed it when its pane first showed here; each window's save
+  // rewrites that list, so it's read once. A tab closed here, or gone everywhere, goes.
   const knownTabIds = new Set(tabs.map((tab) => tab.id));
   const heldTabIds = useRef(new Map<string, Set<TabId>>());
-  const held = heldTabIds.current.get(conversationId);
-  const closedAppPanes = appPaneTabIds(splitKeys)
-    .filter((tabId) => !knownTabIds.has(tabId) && held?.has(tabId))
+  const otherWindowsTabIds = useRef(new Map<string, Set<TabId>>());
+  const missingAppPanes = appPaneTabIds(splitKeys)
+    .filter((tabId) => !knownTabIds.has(tabId))
     .join("\n");
   useEffect(() => {
     if (pending) return;
@@ -1284,11 +1286,22 @@ function WorkspaceTabsPanelImpl({
     heldTabIds.current.set(conversationId, ids);
   });
   useEffect(() => {
-    if (pending || !closedAppPanes) return;
-    for (const tabId of closedAppPanes.split("\n")) {
+    if (pending || !missingAppPanes) return;
+    const saved = readWorkspaceTabsSession(conversationId);
+    // A newer app owns the saved tabs: this window can't tell, so it keeps the panes.
+    if (saved.status === "read-only") return;
+    const savedIds = new Set(saved.status === "saved" ? saved.state.tabs.map((tab) => tab.id) : []);
+    const held = heldTabIds.current.get(conversationId);
+    const others = otherWindowsTabIds.current.get(conversationId) ?? new Set<TabId>();
+    otherWindowsTabIds.current.set(conversationId, others);
+    for (const tabId of missingAppPanes.split("\n")) {
+      if (!held?.has(tabId) && (others.has(tabId) || savedIds.has(tabId))) {
+        others.add(tabId);
+        continue;
+      }
       removeSplitPane(mainSplitTarget(conversationId), appPaneKey(tabId));
     }
-  }, [pending, closedAppPanes, conversationId]);
+  }, [pending, missingAppPanes, conversationId]);
   // A strip tab dragged out over the session's panes opens there as a pane, on the side it meets.
   // Frames stop taking the pointer meanwhile, as for a divider, so the drag reaches the panes.
   const framesPaused = useRef<(() => void) | null>(null);
@@ -1343,7 +1356,11 @@ function WorkspaceTabsPanelImpl({
   paneTabActions.current = { closeTab, onReveal };
   useEffect(() => {
     setAppPaneTabActions(conversationId, {
-      close: (tabId) => paneTabActions.current.closeTab(tabId),
+      // A pane whose tab this window doesn't have closes on its own.
+      close: (tabId) => {
+        if (store.findTab(tabId)) paneTabActions.current.closeTab(tabId);
+        else removeSplitPane(mainSplitTarget(conversationId), appPaneKey(tabId));
+      },
       moveToSidebar: (tabId) => {
         removeSplitPane(mainSplitTarget(conversationId), appPaneKey(tabId));
         store.select(tabId);
