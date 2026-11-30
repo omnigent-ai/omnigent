@@ -5515,6 +5515,13 @@ function NewChatLandingContent({
             harness: skillsHarness,
             path: skillsPath,
             agentId: selectedAgent?.id,
+            ...(shouldCreateWorktree &&
+            (isCodexHarness(skillsHarness) ||
+              ["claude", "claude-sdk", "claude_sdk", "claude-native", "native-claude"].includes(
+                skillsHarness,
+              ))
+              ? { baseRef: baseBranch.trim() || "HEAD" }
+              : {}),
           }
         : null,
     enabled: canDiscoverHostSkills,

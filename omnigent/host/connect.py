@@ -4139,6 +4139,7 @@ class HostProcess:
                 session_id=frame.session_id,
                 agent_id=frame.agent_id,
                 warnings=warnings,
+                base_ref=frame.base_ref,
             )
         except Exception as exc:
             _logger.exception(

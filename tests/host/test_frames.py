@@ -193,6 +193,10 @@ def test_import_local_frames_round_trip() -> None:
     [
         HostSkillsFrame(request_id="req_skills", harness="claude-native", path="~/my project"),
         HostSkillsFrame(
+            request_id="base", harness="codex-native", path="/repo", base_ref="origin/main"
+        ),
+        HostSkillsResultFrame(request_id="base", status="ok", base_ref="origin/main"),
+        HostSkillsFrame(
             request_id="filtered", harness="claude-sdk", path="/repo", skills_filter=["review"]
         ),
         HostSkillsFrame(

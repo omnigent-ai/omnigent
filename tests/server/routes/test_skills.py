@@ -30,6 +30,7 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.host_registry import HostRegistry
+from omnigent.server.routes import skills as skills_routes
 from omnigent.server.routes.sessions.routes_agent import register_agent_routes
 from omnigent.server.routes.skills import create_skills_router
 from omnigent.spec.skill_sources import resolve_session_skills
@@ -118,6 +119,52 @@ def presession_app(skills_app):
     _, _, conn, _, _, hosts = skills_app
     hosts.upsert_on_connect(conn.host_id, "host", "owner")
     return skills_app
+
+
+@pytest.mark.parametrize("acknowledged", [True, False])
+@pytest.mark.parametrize("harness", ["codex-native", "claude-native", "claude-sdk"])
+async def test_presession_base_revision_requires_host_acknowledgement(
+    presession_app, acknowledged: bool, harness: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def immediate(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    monkeypatch.setattr(
+        skills_routes, "asyncio", SimpleNamespace(**{**vars(asyncio), "to_thread": immediate})
+    )
+    app, _, conn, _, _, _ = presession_app
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        task = asyncio.create_task(
+            client.get(
+                "/v1/skills",
+                params={
+                    "host_id": conn.host_id,
+                    "harness": harness,
+                    "path": "/repo",
+                    "base_ref": "origin/main",
+                },
+                headers={"x-test-user": "owner"},
+            )
+        )
+        frame = decode_host_frame(
+            (await asyncio.wait_for(conn.outbound_queue.get(), budget(2))).data
+        )
+        assert isinstance(frame, HostSkillsFrame)
+        assert frame.base_ref == "origin/main"
+        conn.pending_skills[frame.request_id].set_result(
+            HostSkillsResultFrame(
+                frame.request_id,
+                "ok",
+                base_ref=frame.base_ref if acknowledged else None,
+            )
+        )
+        response = await task
+    assert response.status_code == (200 if acknowledged else 502)
+    assert response.headers.get("X-Omnigent-Skills-Base-Preview") == (
+        "1" if acknowledged else None
+    )
 
 
 @pytest.mark.parametrize("user", ["owner", "editor"])

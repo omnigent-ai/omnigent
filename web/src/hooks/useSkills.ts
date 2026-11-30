@@ -10,6 +10,7 @@ export type SkillsTarget =
       harness?: never;
       path?: never;
       agentId?: never;
+      baseRef?: never;
       /** Cache dependencies for the scope derived by the server. */
       scope?: Pick<Session, "hostId" | "harness" | "workspace" | "agentId" | "subAgentName">;
     }
@@ -19,6 +20,7 @@ export type SkillsTarget =
       harness: string;
       path: string;
       agentId?: string;
+      baseRef?: string;
       scope?: never;
     };
 
@@ -32,9 +34,16 @@ export async function fetchSkills(
       ? new URLSearchParams({ session_id: target.sessionId })
       : new URLSearchParams({ host_id: target.hostId, harness: target.harness, path: target.path });
   if (target.agentId !== undefined) params.set("agent_id", target.agentId);
+  if (target.baseRef !== undefined) params.set("base_ref", target.baseRef);
   const response = await authenticatedFetch(`/v1/skills?${params}`, { signal });
   if (!response.ok) {
     throw new ApiError(`${response.status} ${response.statusText}`, response.status, null);
+  }
+  if (
+    target.baseRef !== undefined &&
+    response.headers.get("X-Omnigent-Skills-Base-Preview") !== "1"
+  ) {
+    throw new Error("Update Omnigent to preview skills from a worktree base.");
   }
   const body = (await response.json()) as { skills?: SkillSummary[]; warnings?: unknown };
   if (!Array.isArray(body.skills)) throw new Error("Invalid host skills response");

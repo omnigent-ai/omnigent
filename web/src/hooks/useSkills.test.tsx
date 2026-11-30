@@ -80,6 +80,25 @@ describe("useSkills", () => {
     },
   );
 
+  it.each([true, false])(
+    "checks that worktree base previews are supported: %s",
+    async (supported) => {
+      fetchMock.mockResolvedValue(
+        new Response(JSON.stringify({ skills }), {
+          headers: supported ? { "X-Omnigent-Skills-Base-Preview": "1" } : {},
+        }),
+      );
+      const { result } = renderHook(
+        () => useSkills({ target: { ...target, baseRef: "origin/main" } }),
+        { wrapper },
+      );
+      await waitFor(() => expect(result.current.skillsStatus).toBe(supported ? "ready" : "error"));
+      const url = new URL(fetchMock.mock.calls[0]![0], "http://test");
+      expect(url.searchParams.get("base_ref")).toBe("origin/main");
+      expect(result.current.skills).toEqual(supported ? skills : []);
+    },
+  );
+
   it("clears the warning once a retry reads the full catalog", async () => {
     const warning =
       "Codex plugin skills unavailable: `codex plugin list` exited 1; see the host log for details.";

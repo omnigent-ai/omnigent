@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 import secrets
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
-from omnigent.harness_aliases import canonicalize_harness
+from omnigent.harness_aliases import canonicalize_harness, harness_account_key
 from omnigent.host.frames import (
     CAP_MEMORY_IMPORT_SKILL,
     CAP_WORKFLOWS,
@@ -58,11 +58,13 @@ def create_skills_router(
     @router.get("/skills")
     async def get_skills(
         request: Request,
+        response: Response,
         session_id: str | None = Query(None, min_length=1),
         host_id: str | None = Query(None, min_length=1),
         harness: str | None = Query(None, min_length=1),
         path: str | None = Query(None, min_length=1),
         agent_id: str | None = Query(None, min_length=1),
+        base_ref: str | None = Query(None, min_length=1),
     ) -> SkillsResponse:
         """Discover skills using a session or an explicit host, harness, and directory.
 
@@ -80,7 +82,7 @@ def create_skills_router(
         spec: AgentSpec | None = None
         host = None
         if session_id is not None:
-            if any(value is not None for value in (host_id, harness, path, agent_id)):
+            if any(value is not None for value in (host_id, harness, path, agent_id, base_ref)):
                 raise HTTPException(
                     status_code=422,
                     detail="Provide session_id alone, or host_id, harness, and path",
@@ -117,6 +119,10 @@ def create_skills_router(
                 resolve_host_owner, user_id=user_id, host_id=host_id, host_store=host_store
             )
             harness = canonicalize_harness(harness) or harness
+            if base_ref is not None and harness_account_key(harness) not in {"codex", "claude"}:
+                raise HTTPException(
+                    status_code=422, detail="worktree base preview supports Claude and Codex"
+                )
             if agent_id is not None:
                 if agent_store is None or agent_cache is None:
                     raise HTTPException(
@@ -158,6 +164,7 @@ def create_skills_router(
             sub_agent_name=sub_agent_name,
             skills_filter=spec.skills_filter if spec is not None else "all",
             workflows_enabled=workflows_enabled,
+            base_ref=base_ref,
         )
         if result.status != "ok":
             raise HTTPException(
@@ -172,6 +179,13 @@ def create_skills_router(
             )
         if spec is not None and result.agent_id != agent_id:
             raise HTTPException(status_code=502, detail="update the host to discover agent skills")
+        if base_ref is not None:
+            if result.base_ref != base_ref:
+                raise HTTPException(
+                    status_code=502, detail="update the host to preview worktree skills"
+                )
+            response.headers["X-Omnigent-Skills-Base-Preview"] = "1"
+            response.headers["Access-Control-Expose-Headers"] = "X-Omnigent-Skills-Base-Preview"
         skills = [SkillSummary.model_validate(skill) for skill in result.skills]
         if spec is not None:
             # Hidden bundled skills also reserve their names against host collisions.
@@ -219,6 +233,7 @@ async def request_host_skills(
     sub_agent_name: str | None = None,
     skills_filter: str | list[str] = "all",
     workflows_enabled: bool = False,
+    base_ref: str | None = None,
 ) -> HostSkillsResultFrame:
     """Request skill metadata over the host tunnel, with bounded waiting and cleanup."""
     request_id = secrets.token_hex(8)
@@ -238,6 +253,7 @@ async def request_host_skills(
                     sub_agent_name=sub_agent_name,
                     skills_filter=skills_filter,
                     workflows_enabled=workflows_enabled,
+                    base_ref=base_ref,
                 )
             ),
         )

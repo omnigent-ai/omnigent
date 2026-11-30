@@ -1439,6 +1439,7 @@ class HostSkillsFrame:
     sub_agent_name: str | None = None
     skills_filter: str | list[str] = "all"
     workflows_enabled: bool = False
+    base_ref: str | None = None
 
 
 @dataclass
@@ -1454,6 +1455,7 @@ class HostSkillsResultFrame:
     agent_id: str | None = None
     # Sources the host could not read; non-empty means ``skills`` is incomplete.
     warnings: list[str] = field(default_factory=list)
+    base_ref: str | None = None
 
 
 @dataclass
@@ -2385,6 +2387,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "sub_agent_name": frame.sub_agent_name,
                 "skills_filter": frame.skills_filter,
                 "workflows_enabled": frame.workflows_enabled,
+                "base_ref": frame.base_ref,
             }
         )
     if isinstance(frame, HostSkillsResultFrame):
@@ -2399,6 +2402,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "session_id": frame.session_id,
                 "agent_id": frame.agent_id,
                 "warnings": frame.warnings,
+                "base_ref": frame.base_ref,
             }
         )
     if isinstance(frame, HostPluginsFrame):
@@ -2977,6 +2981,7 @@ def _decode_known_host_frame(
                 sub_agent_name=_optional_nullable_str(msg, "sub_agent_name"),
                 skills_filter=skills_filter,
                 workflows_enabled=msg.get("workflows_enabled") is True,
+                base_ref=_optional_nullable_str(msg, "base_ref"),
             )
         case HostFrameKind.SKILLS_RESULT:
             return _decode_skills_result(msg)
@@ -3702,6 +3707,7 @@ def _decode_skills_result(msg: _JsonObject) -> HostSkillsResultFrame:
         agent_id=_optional_nullable_str(msg, "agent_id"),
         # Absent from older hosts, which never reported partial catalogs.
         warnings=_optional_str_list(msg, "warnings"),
+        base_ref=_optional_nullable_str(msg, "base_ref"),
     )
 
 

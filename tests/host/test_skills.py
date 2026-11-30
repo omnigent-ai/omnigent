@@ -347,6 +347,63 @@ def test_directory_catalog_never_downloads_a_session_bundle(tmp_path: Path) -> N
     fetch.assert_not_called()
 
 
+@pytest.mark.parametrize("harness", ["codex-native", "claude-native", "claude-sdk"])
+def test_new_worktree_catalog_uses_its_base_revision(tmp_path: Path, harness: str) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                *args,
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    git("init", "-b", "old")
+    (repo / "README").write_text("old checkout\n")
+    git("add", "README")
+    old = git("commit-tree", git("write-tree"), "-m", "old")
+    git("update-ref", "refs/heads/old", old)
+    skill = repo / ".agents/skills/new-skill/SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text(_skill("new-skill"))
+    native_skill = repo / ".claude/skills/native-skill/SKILL.md"
+    native_skill.parent.mkdir(parents=True)
+    native_skill.write_text(_skill("native-skill"))
+    git("add", ".agents", ".claude")
+    new = git("commit-tree", git("write-tree"), "-p", old, "-m", "new")
+    git("update-ref", "refs/heads/new-base", new)
+    git("rm", "--cached", str(skill.relative_to(repo)))
+    skill.unlink()
+    git("rm", "--cached", str(native_skill.relative_to(repo)))
+    native_skill.unlink()
+
+    discovery = HostSkillDiscovery(lambda _: pytest.fail("No bundle expected"))
+    frame = HostSkillsFrame("request", harness, str(repo))
+    old_frame = replace(frame, base_ref="old")
+    new_frame = replace(frame, base_ref="new-base")
+    assert discovery.discover(old_frame, repo) == []
+    expected = {"new-skill"} if harness == "codex-native" else {"new-skill", "native-skill"}
+    assert {item["name"] for item in discovery.discover(new_frame, repo)} == expected
+    # A moving ref must not reuse the previous revision's catalog.
+    git("update-ref", "refs/heads/new-base", old)
+    assert discovery.discover(new_frame, repo) == []
+    with pytest.raises(ValueError, match="base revision"):
+        discovery.discover(replace(frame, base_ref="--help"), repo)
+    with pytest.raises(ValueError, match="supports Claude and Codex"):
+        discovery.discover(replace(frame, harness="devin-native", base_ref="old"), repo)
+
+
 def test_incomplete_codex_catalog_reports_warnings_and_is_cached_only_briefly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
