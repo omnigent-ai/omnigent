@@ -42,6 +42,7 @@ from omnigent.harnesses.claude_native.bridge import (
     compute_transcript_cumulative_cost,
     inject_interrupt,
     read_active_session_id,
+    read_background_shells_since_stop,
     read_bridge_id,
     read_claude_context_state,
     read_claude_session_id,
@@ -147,7 +148,8 @@ _SUBAGENT_IDLE_THRESHOLD_S = 5.0
 _SUBAGENT_MID_TURN_IDLE_THRESHOLD_S = 600.0
 # Claude's tool that hands a sub-agent's report back and ends its turn.
 _SUBAGENT_HANDBACK_TOOL = "SubagentHandback"
-_SUBAGENT_INTERRUPT_PREFIX = "[Request interrupted by user"
+_INTERRUPT_PREFIX = "[Request interrupted by user"
+_BACKGROUND_SHELLS_AFTER_INTERRUPT_KEY = "background_shells_after_interrupt"
 
 # Meta-file glob inside ``~/.claude/projects/<encoded>/<session>/subagents/``.
 # One per Claude Task-tool subagent; appears alongside the matching
@@ -1026,6 +1028,11 @@ class _ForwardDedupeState:
     # whose ``PreCompact`` was missed from later hijacking an unrelated
     # genuine compaction's token.
     pending_compaction_dismiss_seq: int | None = None
+    # An interrupted turn fires no ``Stop``, so its background-shell tally is
+    # posted after the hook phase instead (see
+    # :func:`_post_background_shells_after_interrupt`).
+    background_tally_pending: bool = False
+    background_tally_unsupported: bool = False
     # /btw side-chat relay. The overlay is never persisted (transcript,
     # deltas and hooks are all empty for it), so it is scraped read-only from
     # the shared pane capture. ``posted_btw_keys`` rings the (question, answer)
@@ -1548,12 +1555,11 @@ async def forward_claude_transcript_to_session(
                         session_id = rotation
                         state = None
                         hook_state = None
-                        # After a /clear or /fork the parent now resolves
-                        # to a new ``<session_uuid>/subagents/`` directory
-                        # on disk, so old sub-agent entries are dead. Drop
-                        # them; the watcher will rediscover any new ones
-                        # under the rotated session's dir.
-                        subagent_state = SubagentForwardState(subagents={})
+                        # A child still running keeps writing under the rotated
+                        # session's ``subagents/`` dir, so keep tailing it there.
+                        subagent_state = _subagents_continuing_after_rotation(
+                            await asyncio.to_thread(_read_subagent_forward_state, bridge_dir)
+                        )
                         await _write_subagent_forward_state_async(bridge_dir, subagent_state)
                         item_retries = _PostRetryTracker()
                         status_retries = _PostRetryTracker()
@@ -1592,12 +1598,11 @@ async def forward_claude_transcript_to_session(
                         session_id = rotation
                         state = None
                         hook_state = None
-                        # After a /clear or /fork the parent now resolves
-                        # to a new ``<session_uuid>/subagents/`` directory
-                        # on disk, so old sub-agent entries are dead. Drop
-                        # them; the watcher will rediscover any new ones
-                        # under the rotated session's dir.
-                        subagent_state = SubagentForwardState(subagents={})
+                        # A child still running keeps writing under the rotated
+                        # session's ``subagents/`` dir, so keep tailing it there.
+                        subagent_state = _subagents_continuing_after_rotation(
+                            await asyncio.to_thread(_read_subagent_forward_state, bridge_dir)
+                        )
                         await _write_subagent_forward_state_async(bridge_dir, subagent_state)
                         item_retries = _PostRetryTracker()
                         status_retries = _PostRetryTracker()
@@ -1756,6 +1761,17 @@ async def forward_claude_transcript_to_session(
                                 bridge_dir=bridge_dir,
                                 seq=dismiss_seq,
                             )
+                        # After the hook phase, so an earlier ``Stop`` forwarded in
+                        # this poll cannot overwrite the interrupted turn's tally.
+                        if dedupe.background_tally_pending:
+                            await _post_background_shells_after_interrupt(
+                                client,
+                                session_id=current_session_id,
+                                bridge_dir=bridge_dir,
+                                transcript_path=transcript_path,
+                                dedupe=dedupe,
+                                retry_tracker=status_retries,
+                            )
                         # Child history is an independent lane: a large backlog
                         # must never delay the next parent delta/transcript poll.
                         if subagent_task is None:
@@ -1889,6 +1905,25 @@ def _subagents_dir_for_transcript(transcript_path: Path) -> Path:
         sub-agents have been spawned yet" case).
     """
     return transcript_path.parent / transcript_path.stem / "subagents"
+
+
+def _subagents_continuing_after_rotation(state: SubagentForwardState) -> SubagentForwardState:
+    """
+    Move sub-agent cursors to the rotated session's ``subagents/`` directory.
+
+    A child that outlives ``/clear`` or ``/fork`` appends its remaining records
+    to a new ``agent-<id>.jsonl`` under the rotated session, so each cursor
+    restarts at that file's beginning. The child stays in its original chat.
+
+    :param state: Cursor map for the superseded session.
+    :returns: The same entries with ``byte_offset`` reset to ``0``.
+    """
+    return SubagentForwardState(
+        subagents={
+            subagent_id: replace(entry, byte_offset=0)
+            for subagent_id, entry in state.subagents.items()
+        }
+    )
 
 
 def _read_subagent_forward_state(bridge_dir: Path) -> SubagentForwardState:
@@ -2348,14 +2383,15 @@ def _leaves_turn_open(item: ClaudeTranscriptItem, *, open_before: bool) -> bool:
         return True
     if item.data.get("role") == "assistant":
         return False
+    return not _has_interrupt_text(item)
+
+
+def _has_interrupt_text(item: ClaudeTranscriptItem) -> bool:
+    """Whether a message item carries Claude's ``[Request interrupted by user`` marker."""
     content = item.data.get("content")
-    return not (
-        isinstance(content, list)
-        and any(
-            isinstance(block, dict)
-            and str(block.get("text", "")).startswith(_SUBAGENT_INTERRUPT_PREFIX)
-            for block in content
-        )
+    return isinstance(content, list) and any(
+        isinstance(block, dict) and str(block.get("text", "")).startswith(_INTERRUPT_PREFIX)
+        for block in content
     )
 
 
@@ -2479,17 +2515,22 @@ async def _forward_one_subagent(
         # large child transcript on every poll while its capped backoff runs.
         return
     jsonl_path = subagents_dir / f"agent-{entry.subagent_id}.jsonl"
-    if not jsonl_path.exists():
-        return
-    result = await asyncio.to_thread(
-        read_transcript_items_from_offset,
-        jsonl_path,
-        entry.byte_offset,
-        start_line=0,
-        agent_name=agent_name,
-        current_response_id=None,
-        include_sidechains=True,
-    )
+    if jsonl_path.exists():
+        result = await asyncio.to_thread(
+            read_transcript_items_from_offset,
+            jsonl_path,
+            entry.byte_offset,
+            start_line=0,
+            agent_name=agent_name,
+            current_response_id=None,
+            include_sidechains=True,
+        )
+    else:
+        # A child carried across a session rotation may never write again;
+        # the inactivity check below must still settle it.
+        result = TranscriptReadResult(
+            line_cursor=0, byte_offset=entry.byte_offset, current_response_id=None, items=[]
+        )
     seen_source_ids = list(entry.seen_source_ids)
     seen = set(seen_source_ids)
     pending, safe_offset = _pending_items_from_records(result, seen, entry.byte_offset)
@@ -3057,7 +3098,7 @@ async def _forward_available_subagents(
         existing sub-agents' cursors advanced.
     """
     subagents_dir = _subagents_dir_for_transcript(transcript_path)
-    if not subagents_dir.is_dir():
+    if not state.subagents and not subagents_dir.is_dir():
         return state
     if batch_capability is None:
         batch_capability = _SessionEventBatchCapability()
@@ -5760,6 +5801,12 @@ async def _forward_available_items(
             refused = _read_compaction_state(bridge_dir).pending
             if refused is not None:
                 dedupe.pending_compaction_dismiss_seq = refused.seq
+        if (
+            item.item_type == "message"
+            and item.data.get("role") == "user"
+            and _has_interrupt_text(item)
+        ):
+            dedupe.background_tally_pending = True
         if skip_user_messages and item.item_type == "message" and item.data.get("role") == "user":
             seen_source_ids.append(item.source_id)
             seen.add(item.source_id)
@@ -8353,6 +8400,84 @@ async def _discard_pending_compaction(bridge_dir: Path, seq: int) -> bool:
         return True
 
     return await asyncio.to_thread(_mutate)
+
+
+async def _post_background_shells_after_interrupt(
+    client: httpx.AsyncClient,
+    *,
+    session_id: str,
+    bridge_dir: Path,
+    transcript_path: Path,
+    dedupe: _ForwardDedupeState,
+    retry_tracker: _PostRetryTracker,
+) -> None:
+    """
+    Post the background-shell tally for a turn the user interrupted.
+
+    Esc fires no ``Stop`` hook, so the count its edge would carry is rebuilt from
+    the last ``Stop`` and the transcript since (see
+    :func:`read_background_shells_since_stop`). A failed post is retried on a
+    later poll; an old server that rejects a tally-only report is not asked again.
+
+    :param client: Omnigent HTTP client.
+    :param session_id: Omnigent session/conversation id, e.g. ``"conv_abc123"``.
+    :param bridge_dir: Native Claude bridge directory.
+    :param transcript_path: Main transcript being forwarded.
+    :param dedupe: Per-session forward state; its pending flag is cleared once
+        the tally is delivered or abandoned.
+    :param retry_tracker: Retry/backoff tracker for status posts.
+    :returns: None.
+    """
+    if dedupe.background_tally_unsupported:
+        dedupe.background_tally_pending = False
+        return
+    if retry_tracker.retry_delay_s(_BACKGROUND_SHELLS_AFTER_INTERRUPT_KEY) is not None:
+        return
+    tally = await asyncio.to_thread(read_background_shells_since_stop, bridge_dir, transcript_path)
+    if tally is None:
+        dedupe.background_tally_pending = False
+        return
+    count, tasks = tally
+    try:
+        resp = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "external_background_work",
+                "data": {"background_task_count": count, "background_tasks": tasks},
+            },
+        )
+        if resp.status_code == 400 and (
+            "Unknown event type" in resp.text or "requires data.running" in resp.text
+        ):
+            _logger.info(
+                "Omnigent server does not accept background-task tallies; "
+                "an interrupted turn keeps its last count; session=%s",
+                session_id,
+                extra={"session_id": session_id},
+            )
+            dedupe.background_tally_unsupported = True
+            dedupe.background_tally_pending = False
+            return
+        resp.raise_for_status()
+    except httpx.HTTPError as exc:
+        decision = retry_tracker.record_failure(
+            _BACKGROUND_SHELLS_AFTER_INTERRUPT_KEY, exc, session_id=session_id
+        )
+        _logger.warning(
+            "Failed to report background shells after an interrupted turn; session=%s "
+            "attempt=%s permanent=%s http_status=%s",
+            session_id,
+            decision.attempts,
+            decision.permanent,
+            _http_status_for_log(exc),
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+        if decision.exhausted:
+            dedupe.background_tally_pending = False
+        return
+    retry_tracker.clear(_BACKGROUND_SHELLS_AFTER_INTERRUPT_KEY)
+    dedupe.background_tally_pending = False
 
 
 async def _maybe_dismiss_stranded_compaction_spinner(

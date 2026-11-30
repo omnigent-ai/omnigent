@@ -64,6 +64,7 @@ from omnigent.harnesses.claude_native.bridge import (
     prepare_bridge_dir,
     program_status_turn_error,
     read_assistant_text_since,
+    read_background_shells_since_stop,
     read_claude_session_id,
     read_hook_events_from_offset,
     read_launch_model,
@@ -974,6 +975,212 @@ def test_background_agent_mark_rescans_a_rewritten_transcript(
     assert reader.read() is False
     _append_entries(transcript_path, padding)
     assert reader.read() is False
+
+
+def _background_shell_launch(tool_use_id: str, task_id: str, command: str) -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": tool_use_id,
+                        "name": "Bash",
+                        "input": {
+                            "command": command,
+                            "description": "Long job",
+                            "run_in_background": True,
+                        },
+                    }
+                ]
+            },
+        },
+        {
+            "type": "user",
+            "message": {
+                "content": [{"type": "tool_result", "tool_use_id": tool_use_id, "content": "ok"}]
+            },
+            "toolUseResult": {"backgroundTaskId": task_id},
+        },
+    ]
+
+
+def _task_notification(task_id: str, status: str) -> str:
+    return (
+        f"<task-notification>\n<task-id>{task_id}</task-id>\n"
+        f"<status>{status}</status>\n</task-notification>"
+    )
+
+
+def test_background_shells_since_stop_continue_the_last_stop_tally(tmp_path: Path) -> None:
+    """An interrupted turn's tally adds its launches to the last Stop's, minus finished shells."""
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "transcript.jsonl"
+    _write_turn(transcript_path)
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "Stop",
+            "session_id": "claude-session",
+            "transcript_path": str(transcript_path),
+            "background_tasks": [
+                {"id": "b1", "type": "local_bash", "status": "running", "command": "sleep 1"},
+                {"id": "b2", "type": "local_bash", "status": "running", "command": "sleep 2"},
+                {"id": "b0", "type": "local_bash", "status": "completed", "command": "true"},
+                {"id": "a1", "type": "subagent", "status": "running"},
+                "undetailed shell",
+            ],
+        },
+    )
+    assert read_background_shells_since_stop(bridge_dir, transcript_path) == (
+        3,
+        [
+            {"id": "b1", "type": "local_bash", "status": "running", "command": "sleep 1"},
+            {"id": "b2", "type": "local_bash", "status": "running", "command": "sleep 2"},
+        ],
+    )
+
+    _append_entries(
+        transcript_path,
+        {"type": "user", "message": {"content": "next"}},
+        *_background_shell_launch("toolu_3", "b3", "sleep 3"),
+        *_background_shell_launch("toolu_4", "b4", "sleep 4"),
+        {"type": "queue-operation", "content": _task_notification("b1", "killed")},
+        {
+            "type": "attachment",
+            "attachment": {"type": "queued_command", "prompt": _task_notification("b4", "failed")},
+        },
+        {"type": "user", "message": {"content": _task_notification("b2", "running")}},
+        {
+            "type": "user",
+            "isSidechain": True,
+            "message": {"content": _task_notification("b2", "completed")},
+        },
+        {
+            "type": "user",
+            "message": {"content": [{"type": "text", "text": "[Request interrupted by user]"}]},
+        },
+    )
+    with transcript_path.open("a", encoding="utf-8") as transcript:
+        transcript.write(
+            json.dumps(
+                {"type": "queue-operation", "content": _task_notification("b3", "completed")}
+            )
+        )
+
+    assert read_background_shells_since_stop(bridge_dir, transcript_path) == (
+        3,
+        [
+            {"id": "b2", "type": "local_bash", "status": "running", "command": "sleep 2"},
+            {
+                "id": "b3",
+                "type": "local_bash",
+                "status": "running",
+                "description": "Long job",
+                "command": "sleep 3",
+            },
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    ("notification_entry", "still_running"),
+    [
+        ({"type": "user", "message": {"content": _task_notification("b1", "stopped")}}, False),
+        (
+            {
+                "type": "user",
+                "message": {
+                    "content": [{"type": "text", "text": _task_notification("b1", "cancelled")}]
+                },
+            },
+            False,
+        ),
+        ({"type": "queue-operation", "content": _task_notification("b1", "running")}, True),
+        ({"type": "queue-operation", "content": _task_notification("b9", "completed")}, True),
+    ],
+)
+def test_background_shells_since_stop_drop_shells_a_notification_finishes(
+    tmp_path: Path, notification_entry: dict[str, Any], still_running: bool
+) -> None:
+    """Only a terminal notification for the shell's own id removes it from the tally."""
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "transcript.jsonl"
+    transcript_path.write_text("")
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+            "session_id": "claude-session",
+            "transcript_path": str(transcript_path),
+        },
+    )
+    _append_entries(
+        transcript_path, *_background_shell_launch("toolu_1", "b1", "sleep 1"), notification_entry
+    )
+
+    count, _tasks = read_background_shells_since_stop(bridge_dir, transcript_path) or (None, None)
+
+    assert count == (1 if still_running else 0)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected_count"), [("compact", 1), ("clear", 0), ("resume", 0)]
+)
+def test_background_shell_snapshot_resets_at_a_new_session_but_not_a_compaction(
+    tmp_path: Path, source: str, expected_count: int
+) -> None:
+    """Compaction keeps the process's shells; a new session starts the tally from zero."""
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "transcript.jsonl"
+    _write_turn(transcript_path)
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "Stop",
+            "session_id": "claude-session",
+            "transcript_path": str(transcript_path),
+            "background_tasks": [{"id": "b1", "type": "local_bash", "status": "running"}],
+        },
+    )
+
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "SessionStart",
+            "source": source,
+            "session_id": "claude-session",
+            "transcript_path": str(transcript_path),
+        },
+    )
+
+    tally = read_background_shells_since_stop(bridge_dir, transcript_path)
+    assert tally is not None
+    assert tally[0] == expected_count
+
+
+def test_background_shells_since_stop_need_a_snapshot_of_the_same_transcript(
+    tmp_path: Path,
+) -> None:
+    """Without a turn-end snapshot for this transcript there is nothing to continue."""
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "transcript.jsonl"
+    _write_turn(transcript_path)
+    assert read_background_shells_since_stop(bridge_dir, transcript_path) is None
+
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "Stop",
+            "session_id": "claude-session",
+            "transcript_path": str(tmp_path / "other.jsonl"),
+            "background_tasks": [],
+        },
+    )
+
+    assert read_background_shells_since_stop(bridge_dir, transcript_path) is None
 
 
 @pytest.mark.parametrize("updated_file", ["hook_identity", "model_vocabulary"])

@@ -515,6 +515,155 @@ async def test_forwarder_posts_idle_with_count_when_stop_has_background_tasks(
     }
 
 
+def _write_interrupted_turn_after_stop(bridge_dir: Path, transcript_path: Path) -> None:
+    """A turn whose Stop left no shells, then one that starts a shell and is interrupted."""
+    turn_one = [
+        {"type": "user", "uuid": "u1", "message": {"role": "user", "content": "hello"}},
+        {
+            "type": "assistant",
+            "uuid": "a1",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "hi"}]},
+        },
+    ]
+    transcript_path.write_text("".join(json.dumps(entry) + "\n" for entry in turn_one))
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "Stop",
+            "session_id": "claude-session",
+            "transcript_path": str(transcript_path),
+            "background_tasks": [],
+        },
+    )
+    turn_two = [
+        {"type": "user", "uuid": "u2", "message": {"role": "user", "content": "start the job"}},
+        {
+            "type": "assistant",
+            "uuid": "a2",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_job",
+                        "name": "Bash",
+                        "input": {"command": "sleep 120", "run_in_background": True},
+                    }
+                ],
+            },
+        },
+        {
+            "type": "user",
+            "uuid": "u3",
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_job", "content": "ok"}],
+            },
+            "toolUseResult": {"backgroundTaskId": "bjob"},
+        },
+        {
+            "type": "user",
+            "uuid": "u4",
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": "[Request interrupted by user]"}],
+            },
+        },
+    ]
+    with transcript_path.open("a", encoding="utf-8") as transcript:
+        transcript.writelines(json.dumps(entry) + "\n" for entry in turn_two)
+
+
+@pytest.mark.asyncio
+async def test_forwarder_posts_background_shells_after_an_interrupted_turn(
+    tmp_path: Path,
+) -> None:
+    """Esc fires no Stop; the shell the turn left running is still counted, after older Stops."""
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "session.jsonl"
+    _write_interrupted_turn_after_stop(bridge_dir, transcript_path)
+    server, thread, base_url = _start_recording_server()
+    task = asyncio.create_task(
+        forwarder.forward_claude_transcript_to_session(
+            base_url=base_url,
+            headers={},
+            session_id="conv_abc",
+            bridge_dir=bridge_dir,
+            agent_name="claude-native-ui",
+            start_at_end=False,
+            poll_interval_s=0.01,
+        )
+    )
+    event_types: list[str] = []
+    try:
+        while "external_background_work" not in event_types:
+            request = await _get_recorded_request(server)
+            event_types.append(request["body"]["type"])
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+    assert event_types.index("external_session_status") < len(event_types) - 1
+    assert request["body"] == {
+        "type": "external_background_work",
+        "data": {
+            "background_task_count": 1,
+            "background_tasks": [
+                {"id": "bjob", "type": "local_bash", "status": "running", "command": "sleep 120"}
+            ],
+        },
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status_code", "body", "unsupported", "still_pending"),
+    [
+        (400, "Unknown event type: 'external_background_work'.", True, False),
+        (400, "external_background_work requires data.running to be a boolean", True, False),
+        (503, "unavailable", False, True),
+        (200, "{}", False, False),
+    ],
+)
+async def test_background_shells_after_interrupt_post_outcomes(
+    tmp_path: Path, status_code: int, body: str, unsupported: bool, still_pending: bool
+) -> None:
+    """An old server is not asked again; a transient failure waits for a later poll."""
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "session.jsonl"
+    _write_interrupted_turn_after_stop(bridge_dir, transcript_path)
+    posted: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posted.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(status_code, text=body)
+
+    dedupe = forwarder._ForwardDedupeState(background_tally_pending=True)
+    retry_tracker = forwarder._PostRetryTracker(base_delay_s=60.0)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://ap"
+    ) as client:
+        for _attempt in range(2):
+            dedupe.background_tally_pending = True
+            await forwarder._post_background_shells_after_interrupt(
+                client,
+                session_id="conv_abc",
+                bridge_dir=bridge_dir,
+                transcript_path=transcript_path,
+                dedupe=dedupe,
+                retry_tracker=retry_tracker,
+            )
+
+    assert len(posted) == (2 if status_code == 200 else 1)
+    assert posted[0]["data"]["background_task_count"] == 1
+    assert dedupe.background_tally_unsupported is unsupported
+    assert dedupe.background_tally_pending is still_pending
+
+
 @pytest.mark.asyncio
 async def test_post_external_session_status_includes_and_omits_response_id() -> None:
     """

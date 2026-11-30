@@ -3530,6 +3530,11 @@ def record_hook_event(bridge_dir: Path, payload: _JsonObject) -> None:
                 state["background_agents_after_turn"] = _background_agent_hold(payload)
             elif event_name in {"UserPromptSubmit", "StopFailure", "SessionStart"}:
                 state["background_agents_after_turn"] = None
+            # Compaction keeps the same process and its shells.
+            if event_name == "Stop" or (
+                event_name == "SessionStart" and payload.get("source") != "compact"
+            ):
+                state[_BACKGROUND_SHELL_SNAPSHOT_KEY] = _background_shell_snapshot(payload)
         else:
             _logger.debug(
                 "Ignoring identity fields from side-channel hook event; "
@@ -4581,6 +4586,17 @@ _BACKGROUND_TASK_FIELD_MAX_CHARS = 512
 _BACKGROUND_TASK_FIELDS: tuple[str, ...] = ("id", "type", "status", "description", "command")
 _BACKGROUND_AGENT_TASK_TYPES: frozenset[str] = frozenset({"agent", "local_agent", "subagent"})
 _TURN_END_SCAN_BYTES = 256 * 1024
+_BACKGROUND_SHELL_SNAPSHOT_KEY = "background_shells_at_turn_end"
+# Lines that can launch a shell, carry its command, or report it finished.
+_BACKGROUND_SHELL_SCAN_MARKERS: tuple[bytes, ...] = (
+    b'"backgroundTaskId"',
+    b'"run_in_background"',
+    b"<task-notification>",
+)
+_FINISHED_TASK_NOTIFICATION_STATUSES = _TERMINAL_BACKGROUND_TASK_STATUSES | {"cancelled"}
+_TASK_NOTIFICATION_RE = re.compile(r"<task-notification>(.*?)</task-notification>", re.DOTALL)
+_TASK_NOTIFICATION_ID_RE = re.compile(r"<task-id>([^<]*)</task-id>")
+_TASK_NOTIFICATION_STATUS_RE = re.compile(r"<status>([^<]*)</status>")
 
 
 def _is_background_shell(raw: object) -> bool:
@@ -4612,12 +4628,195 @@ def _background_agent_hold(payload: _JsonObject) -> _JsonObject | None:
     offset = _offset_after_last_main_reply(transcript_path)
     if offset is None:
         return None
-    agents = [
+    agents = _background_task_details(running)
+    return {"transcript_path": transcript_path, "transcript_offset": offset, "agents": agents}
+
+
+def _running_background_shells(raw_tasks: list[object]) -> list[object]:
+    """Shell entries of a hook's ``background_tasks`` that have not finished.
+
+    Claude leaves finished shells in the array (see
+    :data:`_TERMINAL_BACKGROUND_TASK_STATUSES`); an unknown or absent status
+    counts as running so a payload variant can never hide a live shell.
+    """
+    return [
+        task
+        for task in raw_tasks
+        if _is_background_shell(task)
+        and not (
+            isinstance(task, dict) and task.get("status") in _TERMINAL_BACKGROUND_TASK_STATUSES
+        )
+    ]
+
+
+def _background_task_details(tasks: Sequence[object]) -> list[_JsonObject]:
+    """Display fields for up to :data:`_BACKGROUND_TASK_FORWARD_LIMIT` tasks.
+
+    Non-dict and field-less entries drop out; callers still count them.
+    """
+    return [
         detail
-        for task in running[:_BACKGROUND_TASK_FORWARD_LIMIT]
+        for task in tasks[:_BACKGROUND_TASK_FORWARD_LIMIT]
         if (detail := _normalize_background_task(task)) is not None
     ]
-    return {"transcript_path": transcript_path, "transcript_offset": offset, "agents": agents}
+
+
+def _background_shell_snapshot(payload: _JsonObject) -> _JsonObject | None:
+    """The shells a ``Stop`` left running, or none at a fresh ``SessionStart``, and where.
+
+    :func:`read_background_shells_since_stop` continues the tally from here.
+    """
+    transcript_path = payload.get("transcript_path")
+    if not isinstance(transcript_path, str) or not transcript_path:
+        return None
+    raw_tasks = payload.get("background_tasks")
+    running = (
+        _running_background_shells(raw_tasks)
+        if payload.get("hook_event_name") == "Stop" and isinstance(raw_tasks, list)
+        else []
+    )
+    try:
+        offset = os.path.getsize(transcript_path)
+    except OSError:
+        offset = 0
+    return {
+        "transcript_path": transcript_path,
+        "transcript_offset": offset,
+        "count": len(running),
+        "tasks": _background_task_details(running),
+    }
+
+
+def read_background_shells_since_stop(
+    bridge_dir: Path, transcript_path: Path
+) -> tuple[int, list[_JsonObject]] | None:
+    """
+    Tally the background shells running now, for a turn that ended without ``Stop``.
+
+    An interrupted turn fires no ``Stop`` hook, so this continues from the last
+    snapshot (see :func:`_background_shell_snapshot`): it adds the shells
+    launched in the main transcript since then and drops those a
+    ``<task-notification>`` reports finished. Synchronous file I/O.
+
+    :param bridge_dir: Bridge directory path.
+    :param transcript_path: Main transcript the caller is forwarding.
+    :returns: ``(count, tasks)`` with display fields for the counted shells,
+        e.g. ``(1, [{"id": "b1", "status": "running", "command": "sleep 120"}])``,
+        or ``None`` when no snapshot exists for ``transcript_path``.
+    """
+    state = _read_json_file(bridge_dir / _STATE_FILE)
+    snapshot = state.get(_BACKGROUND_SHELL_SNAPSHOT_KEY) if isinstance(state, dict) else None
+    if not isinstance(snapshot, dict):
+        return None
+    snapshot_path = snapshot.get("transcript_path")
+    if not isinstance(snapshot_path, str) or Path(snapshot_path) != Path(transcript_path):
+        return None
+    offset = snapshot.get("transcript_offset")
+    count = snapshot.get("count")
+    raw_tasks = snapshot.get("tasks")
+    if (
+        not isinstance(offset, int)
+        or not isinstance(count, int)
+        or not isinstance(raw_tasks, list)
+    ):
+        return None
+    tasks = [task for task in raw_tasks if isinstance(task, dict)]
+    tool_inputs: dict[str, _JsonObject] = {}
+    launched: dict[str, _JsonObject] = {}
+    finished: set[str] = set()
+    try:
+        with open(transcript_path, "rb") as handle:
+            handle.seek(offset)
+            for line in handle:
+                if not line.endswith(b"\n"):
+                    break
+                if not any(marker in line for marker in _BACKGROUND_SHELL_SCAN_MARKERS):
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(entry, dict) and not entry.get("isSidechain"):
+                    _collect_background_shell_changes(entry, tool_inputs, launched, finished)
+    except OSError:
+        return None
+    known_ids = {task.get("id") for task in tasks}
+    running = [task for task in tasks if task.get("id") not in finished]
+    running.extend(
+        task
+        for task_id, task in launched.items()
+        if task_id not in finished and task_id not in known_ids
+    )
+    undetailed = max(0, count - len(tasks))
+    return len(running) + undetailed, running[:_BACKGROUND_TASK_FORWARD_LIMIT]
+
+
+def _collect_background_shell_changes(
+    entry: _JsonObject,
+    tool_inputs: dict[str, _JsonObject],
+    launched: dict[str, _JsonObject],
+    finished: set[str],
+) -> None:
+    """Record the shell launches and terminal task notifications in one transcript entry."""
+    entry_type = entry.get("type")
+    if entry_type == "queue-operation":
+        _collect_finished_task_ids(entry.get("content"), finished)
+        return
+    if entry_type == "attachment":
+        attachment = entry.get("attachment")
+        if isinstance(attachment, dict) and attachment.get("type") == "queued_command":
+            _collect_finished_task_ids(attachment.get("prompt"), finished)
+        return
+    message = entry.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if entry_type == "assistant" and isinstance(content, list):
+        for block in content:
+            if (
+                isinstance(block, dict)
+                and block.get("type") == "tool_use"
+                and isinstance(block.get("id"), str)
+                and isinstance(block.get("input"), dict)
+            ):
+                tool_inputs[block["id"]] = block["input"]
+        return
+    if entry_type != "user":
+        return
+    if isinstance(content, str):
+        _collect_finished_task_ids(content, finished)
+        return
+    if not isinstance(content, list):
+        return
+    tool_result = entry.get("toolUseResult")
+    task_id = tool_result.get("backgroundTaskId") if isinstance(tool_result, dict) else None
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "text":
+            _collect_finished_task_ids(block.get("text"), finished)
+        elif block.get("type") == "tool_result" and isinstance(task_id, str) and task_id:
+            tool_input = tool_inputs.get(str(block.get("tool_use_id")), {})
+            detail = _normalize_background_task(
+                {
+                    "id": task_id,
+                    "type": "local_bash",
+                    "status": "running",
+                    "description": tool_input.get("description"),
+                    "command": tool_input.get("command"),
+                }
+            )
+            if detail is not None:
+                launched[task_id] = detail
+
+
+def _collect_finished_task_ids(text: object, finished: set[str]) -> None:
+    """Add the ids of tasks that ``<task-notification>`` blocks in ``text`` report finished."""
+    if not isinstance(text, str):
+        return
+    for notification in _TASK_NOTIFICATION_RE.findall(text):
+        task_id = _TASK_NOTIFICATION_ID_RE.search(notification)
+        status = _TASK_NOTIFICATION_STATUS_RE.search(notification)
+        if task_id and status and status.group(1).strip() in _FINISHED_TASK_NOTIFICATION_STATUSES:
+            finished.add(task_id.group(1).strip())
 
 
 def _offset_after_last_main_reply(transcript_path: str) -> int | None:
@@ -4755,29 +4954,9 @@ def _hook_record_from_jsonl_record(record: _JsonlRecord) -> ClaudeHookRecord:
     if event_name == "Stop" and isinstance(payload, dict):
         raw_bg = payload.get("background_tasks")
         if isinstance(raw_bg, list):
-            # Keep only shells still running: Claude Code leaves finished
-            # shells in the array (see _TERMINAL_BACKGROUND_TASK_STATUSES), so a
-            # raw len() over-counts and pins the indicator after they exit. An
-            # unknown/absent status counts as running so a payload variant can
-            # never re-hide a genuinely running shell.
-            running = [
-                task
-                for task in raw_bg
-                if _is_background_shell(task)
-                and not (
-                    isinstance(task, dict)
-                    and task.get("status") in _TERMINAL_BACKGROUND_TASK_STATUSES
-                )
-            ]
+            running = _running_background_shells(raw_bg)
             background_task_count = len(running)
-            # Detail for the UI. Non-dict / field-less entries drop out here
-            # but still count above, so the tally can't under-count.
-            details = [
-                detail
-                for task in running[:_BACKGROUND_TASK_FORWARD_LIMIT]
-                if (detail := _normalize_background_task(task)) is not None
-            ]
-            background_tasks = details or None
+            background_tasks = _background_task_details(running) or None
     failure_category: str | None = None
     failure_message: str | None = None
     failure_context: FailureContext | None = None

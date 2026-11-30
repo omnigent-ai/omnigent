@@ -828,6 +828,121 @@ async def test_subagent_idle_observation_waits_out_an_open_turn(
         assert statuses == ["running", "idle", "running", "idle", "running", "idle"]
 
 
+@pytest.mark.parametrize("child_writes_again", [True, False], ids=["continues", "never-writes"])
+async def test_subagent_carried_across_rotation_settles_in_its_original_chat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, child_writes_again: bool
+) -> None:
+    """A child that outlives ``/clear`` keeps reporting to its chat until a lull settles it."""
+    now = 1000.0
+    monkeypatch.setattr(
+        forwarder, "time", SimpleNamespace(time=lambda: now, monotonic=time.monotonic)
+    )
+    bridge_dir = tmp_path / "bridge"
+    old_transcript = tmp_path / "old.jsonl"
+    old_transcript.touch()
+    tool_use = {"type": "tool_use", "id": "toolu_sleep", "name": "Bash", "input": {}}
+    _seed_subagent_on_disk(
+        transcript_path=old_transcript,
+        subagent_id="worker",
+        agent_type="Explore",
+        description="background check",
+        tool_use_id="toolu_worker",
+        transcript_records=[
+            {
+                "isSidechain": True,
+                "type": "assistant",
+                "uuid": "call",
+                "message": {"role": "assistant", "content": [tool_use]},
+            }
+        ],
+    )
+    state = forwarder.SubagentForwardState(
+        subagents={
+            "worker": forwarder.SubagentEntry(
+                subagent_id="worker", child_conversation_id="conv_child"
+            )
+        }
+    )
+    posts: list[tuple[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        posts.append((request.url.path, body))
+        if isinstance(body, list):
+            return httpx.Response(202, json=[{"item_id": "item"} for _ in body])
+        return httpx.Response(202, json={"queued": False})
+
+    def statuses() -> list[str]:
+        return [
+            "idle" if body["type"] == "subagent.status" else body["data"]["status"]
+            for _path, body in posts
+            if isinstance(body, dict)
+        ]
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://ap"
+    ) as client:
+
+        async def tick(transcript_path: Path) -> None:
+            nonlocal state
+            state = await forwarder._forward_available_subagents(
+                client=client,
+                parent_session_id="conv_parent",
+                bridge_dir=bridge_dir,
+                transcript_path=transcript_path,
+                state=state,
+                agent_name="claude-native-ui",
+                start_retry_tracker=forwarder._PostRetryTracker(),
+                item_retry_tracker=forwarder._PostRetryTracker(),
+                status_retry_tracker=forwarder._PostRetryTracker(),
+                status_capability=forwarder._SubagentStatusCapability(),
+            )
+
+        await tick(old_transcript)
+        assert statuses() == ["running"]
+
+        state = forwarder._subagents_continuing_after_rotation(state)
+        new_transcript = tmp_path / "new.jsonl"
+        new_transcript.touch()
+        if child_writes_again:
+            child_path = tmp_path / "new" / "subagents" / "agent-worker.jsonl"
+            child_path.parent.mkdir(parents=True)
+            records = [
+                {
+                    "isSidechain": True,
+                    "type": "user",
+                    "uuid": "result",
+                    "message": {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "toolu_sleep", "content": "ok"}
+                        ],
+                    },
+                },
+                {
+                    "isSidechain": True,
+                    "type": "assistant",
+                    "uuid": "reply",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "The background check passed."}],
+                    },
+                },
+            ]
+            child_path.write_text("".join(json.dumps(record) + "\n" for record in records))
+        await tick(new_transcript)
+        assert {path for path, _body in posts} == {"/v1/sessions/conv_child/events"}
+        assert ("The background check passed." in json.dumps(posts)) is child_writes_again
+
+        now += forwarder._SUBAGENT_IDLE_THRESHOLD_S + 1
+        await tick(new_transcript)
+        if not child_writes_again:
+            assert statuses() == ["running"]
+            now += forwarder._SUBAGENT_MID_TURN_IDLE_THRESHOLD_S
+            await tick(new_transcript)
+        assert statuses() == ["running", "idle"]
+
+
 async def test_subagent_idle_unsupported_cache_covers_other_children(tmp_path: Path) -> None:
     """One old-server rejection suppresses other children's idle events, not failures."""
     transcript_path = tmp_path / "session.jsonl"
