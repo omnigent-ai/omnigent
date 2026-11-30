@@ -65,11 +65,12 @@ vi.mock("./CodeViewer", () => ({
     }, [conversationId, onDirtyChange]);
     useEffect(() => {
       if (!discardRef) return;
-      discardRef.current = discardEditor;
+      const discard = () => discardEditor(conversationId, path);
+      discardRef.current = discard;
       return () => {
-        if (discardRef.current === discardEditor) discardRef.current = null;
+        if (discardRef.current === discard) discardRef.current = null;
       };
-    }, [discardRef]);
+    }, [conversationId, path, discardRef]);
     return (
       <div
         data-testid="code-viewer"
@@ -517,6 +518,56 @@ function clearIOSViewport(): void {
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 describe("FileViewer session switching", () => {
+  it.each([
+    ["session", "conv_b", "notes.md"],
+    ["file", "conv_a", "other.md"],
+  ])(
+    "cancels an old %s's discard question before the new editor can be discarded",
+    (_kind, nextSession, nextPath) => {
+      useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+      const onClose = vi.fn();
+      const props = { open: true, path: "notes.md", escapeCloses: true, onClose };
+      const view = renderViewer({ ...props, conversationId: "conv_a" });
+      fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+
+      view.rerender(viewerTree({ ...props, conversationId: nextSession, path: nextPath }));
+      const staleDiscard = screen.queryByRole("button", { name: "Discard changes" });
+      if (staleDiscard) fireEvent.click(staleDiscard);
+      expect(discardEditor).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+      expect(screen.queryByText("Unsaved changes")).toBeNull();
+
+      fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+      fireEvent.keyDown(window, { key: "Escape" });
+      fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
+      expect(discardEditor).toHaveBeenCalledExactlyOnceWith(nextSession, nextPath);
+      expect(onClose).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("cancels the old host's pending leave request on a session switch", async () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    let guard!: () => Promise<"leave" | "cancel">;
+    const registerLeaveGuard = vi.fn((next: () => Promise<"leave" | "cancel">) => {
+      guard = next;
+      return () => {};
+    });
+    const props = { open: true, path: "notes.md", registerLeaveGuard };
+    const view = renderViewer({ ...props, conversationId: "conv_a" });
+    fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+    let answer!: Promise<"leave" | "cancel">;
+    act(() => {
+      answer = guard();
+    });
+    expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+    view.rerender(viewerTree({ ...props, conversationId: "conv_b" }));
+    await expect(answer).resolves.toBe("cancel");
+    expect(discardEditor).not.toHaveBeenCalled();
+    expect(screen.queryByText("Unsaved changes")).toBeNull();
+  });
+
   it("keeps leave and unload guards for a draft restored during a session switch", () => {
     useCommentsMock.mockReturnValue(makeCommentsQuery([]));
     const registerLeaveGuard = vi.fn(() => vi.fn());

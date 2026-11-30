@@ -96,27 +96,32 @@ export function useEditorAutoSave({
   getContent,
   isEditorDirty,
 }: UseEditorAutoSaveOptions): UseEditorAutoSaveResult {
-  const writeFile = useWriteFileContent(conversationId);
+  const owner = useRef({ conversationId, path }).current;
+  const ownerIsCurrent = owner.conversationId === conversationId && owner.path === path;
+  const ownerIsCurrentRef = useRef(ownerIsCurrent);
+  ownerIsCurrentRef.current = ownerIsCurrent;
+  const writeFile = useWriteFileContent(owner.conversationId);
   const writeFileRef = useRef(writeFile);
   writeFileRef.current = writeFile;
   // A reachable host lets the save endpoint reconnect a sleeping runner.
   // Only buffer edits when neither the runner nor its host is reachable.
-  const saveDisabled = useWorkspaceServeable(conversationId) === false;
+  const saveDisabled = useWorkspaceServeable(owner.conversationId) === false;
   const draftRef = useRef<FileEditorDraft | null>(null);
   const discardedRef = useRef(false);
   const discardVersionRef = useRef(0);
   const claimDraft = useCallback(
     (serverContent: string) => {
-      const draft = claimFileDraft(conversationId, path);
+      if (!ownerIsCurrentRef.current) return undefined;
+      const draft = claimFileDraft(owner.conversationId, owner.path);
       if (!draft) return undefined;
       if (draft.content === serverContent && draft.external === null) {
-        clearFileDraft(conversationId, path, draft);
+        clearFileDraft(owner.conversationId, owner.path, draft);
         return undefined;
       }
       draftRef.current = draft;
       return draft;
     },
-    [conversationId, path],
+    [owner],
   );
 
   // A detached save must not mutate sync state now owned by another file.
@@ -133,11 +138,12 @@ export function useEditorAutoSave({
   const handleSaveRef = useRef<(value: string) => Promise<void>>(async () => {});
   const handleSave = useCallback(
     async (value: string) => {
-      if (discardedRef.current) return;
+      if (discardedRef.current || (mountedRef.current && !ownerIsCurrentRef.current)) return;
       const discardVersion = discardVersionRef.current;
       if (value === baselineRef.current) {
         if (mountedRef.current) setDirty(false);
-        else if (draftRef.current) clearFileDraft(conversationId, path, draftRef.current);
+        else if (draftRef.current)
+          clearFileDraft(owner.conversationId, owner.path, draftRef.current);
         return;
       }
       writeFileRef.current.reset();
@@ -150,14 +156,22 @@ export function useEditorAutoSave({
         const timer = window.setTimeout(() => checkTimeout.abort(), CONFLICT_CHECK_TIMEOUT_MS);
         let serverContent: string | null = null;
         try {
-          const fresh = await fetchFileContent(conversationId, path, checkTimeout.signal);
+          const fresh = await fetchFileContent(
+            owner.conversationId,
+            owner.path,
+            checkTimeout.signal,
+          );
           if (fresh.encoding === "utf-8") serverContent = fresh.content;
         } catch {
           // Best-effort: a failed or timed-out conflict-check GET must not block saving.
         } finally {
           window.clearTimeout(timer);
         }
-        if (discardVersion !== discardVersionRef.current) return;
+        if (
+          discardVersion !== discardVersionRef.current ||
+          (mountedRef.current && !ownerIsCurrentRef.current)
+        )
+          return;
         let saveContent = value;
         if (mountedRef.current) {
           const outcome = finishCheck(serverContent);
@@ -176,13 +190,13 @@ export function useEditorAutoSave({
           if (
             !draft ||
             draft.claimed ||
-            !isCurrentFileDraft(conversationId, path, draft) ||
+            !isCurrentFileDraft(owner.conversationId, owner.path, draft) ||
             draft.external !== null ||
             serverContent === null
           )
             return;
           if (serverContent === draft.content) {
-            clearFileDraft(conversationId, path, draft);
+            clearFileDraft(owner.conversationId, owner.path, draft);
             return;
           }
           if (serverContent !== draft.baseline) {
@@ -191,11 +205,16 @@ export function useEditorAutoSave({
           }
           saveContent = draft.content;
         }
-        await writeFileRef.current.mutateAsync({ path, content: saveContent });
-        if (!mountedRef.current) {
+        await writeFileRef.current.mutateAsync({ path: owner.path, content: saveContent });
+        if (!mountedRef.current || !ownerIsCurrentRef.current) {
           const draft = draftRef.current;
-          if (draft && !draft.claimed && isCurrentFileDraft(conversationId, path, draft)) {
-            if (draft.content === saveContent) clearFileDraft(conversationId, path, draft);
+          if (
+            draft &&
+            !draft.claimed &&
+            isCurrentFileDraft(owner.conversationId, owner.path, draft)
+          ) {
+            if (draft.content === saveContent)
+              clearFileDraft(owner.conversationId, owner.path, draft);
             else draft.baseline = saveContent;
           }
           return;
@@ -210,7 +229,7 @@ export function useEditorAutoSave({
         const stillDirty = isEditorDirty();
         setDirty(stillDirty);
         if (!stillDirty && draftRef.current) {
-          clearFileDraft(conversationId, path, draftRef.current);
+          clearFileDraft(owner.conversationId, owner.path, draftRef.current);
           draftRef.current = null;
         }
         // The user's save wins; drop any stashed external content so the
@@ -221,8 +240,7 @@ export function useEditorAutoSave({
       }
     },
     [
-      conversationId,
-      path,
+      owner,
       setDirty,
       dismissExternalUpdate,
       markSaved,
@@ -237,7 +255,7 @@ export function useEditorAutoSave({
   // Auto-save is suppressed when read-only, the workspace is unreachable, or an
   // external-edit conflict is unresolved (user must pick Keep mine / Load latest
   // first).
-  const autoSaveEnabled = canEdit && !saveDisabled && !hasExternalUpdate;
+  const autoSaveEnabled = ownerIsCurrent && canEdit && !saveDisabled && !hasExternalUpdate;
 
   const autoSave = useAutoSave({
     delayMs: AUTOSAVE_DELAY_MS,
@@ -248,13 +266,14 @@ export function useEditorAutoSave({
   });
 
   const discardChanges = useCallback(() => {
+    if (!ownerIsCurrentRef.current) return;
     discardedRef.current = true;
     discardVersionRef.current += 1;
     autoSave.cancel();
-    if (draftRef.current) clearFileDraft(conversationId, path, draftRef.current);
+    if (draftRef.current) clearFileDraft(owner.conversationId, owner.path, draftRef.current);
     draftRef.current = null;
     discardAndApplyExternal();
-  }, [autoSave, conversationId, path, discardAndApplyExternal]);
+  }, [autoSave, owner, discardAndApplyExternal]);
   useEffect(() => {
     if (!discardRef) return;
     discardRef.current = discardChanges;
@@ -264,11 +283,24 @@ export function useEditorAutoSave({
   }, [discardRef, discardChanges]);
 
   useEffect(() => {
-    if (isDirty) discardedRef.current = false;
-  }, [isDirty]);
+    if (ownerIsCurrent && isDirty) discardedRef.current = false;
+  }, [ownerIsCurrent, isDirty]);
 
-  const draftStateRef = useRef({ getContent, isEditorDirty, getServerState });
-  draftStateRef.current = { getContent, isEditorDirty, getServerState };
+  // Freeze the outgoing file's server state once props move to another file.
+  const draftStateRef = useRef({
+    getContent,
+    isEditorDirty,
+    getServerState,
+    serverState: getServerState(),
+  });
+  if (ownerIsCurrent) {
+    draftStateRef.current = {
+      getContent,
+      isEditorDirty,
+      getServerState,
+      serverState: getServerState(),
+    };
+  }
   useEffect(
     () => () => {
       if (discardedRef.current) {
@@ -277,24 +309,24 @@ export function useEditorAutoSave({
       }
       const draftState = draftStateRef.current;
       if (draftState.isEditorDirty()) {
-        draftRef.current = rememberFileDraft(conversationId, path, {
+        draftRef.current = rememberFileDraft(owner.conversationId, owner.path, {
           content: draftState.getContent(),
-          ...draftState.getServerState(),
+          ...(ownerIsCurrentRef.current ? draftState.getServerState() : draftState.serverState),
         });
       } else if (draftRef.current) {
-        clearFileDraft(conversationId, path, draftRef.current);
+        clearFileDraft(owner.conversationId, owner.path, draftRef.current);
       }
       autoSave.flushOnUnmount();
     },
-    [autoSave], // eslint-disable-line react-hooks/exhaustive-deps
+    [autoSave, owner],
   );
 
   useEffect(() => {
-    if (!isDirty && draftRef.current) {
-      clearFileDraft(conversationId, path, draftRef.current);
+    if (ownerIsCurrent && !isDirty && draftRef.current) {
+      clearFileDraft(owner.conversationId, owner.path, draftRef.current);
       draftRef.current = null;
     }
-  }, [conversationId, path, isDirty]);
+  }, [owner, ownerIsCurrent, isDirty]);
 
   // Flush edits accumulated while auto-save was blocked, once it's eligible
   // again (the workspace is reachable again, or the conflict is resolved via

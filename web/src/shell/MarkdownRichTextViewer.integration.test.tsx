@@ -9,6 +9,7 @@
 // with the edited content.
 
 import { Schema, type Node } from "@tiptap/pm/model";
+import { useRef } from "react";
 import type * as TipTapEditorHelpers from "./TipTapEditorHelpers";
 import type * as FileContentModule from "@/hooks/useFileContent";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
@@ -76,10 +77,16 @@ let fakeEditor: FakeEditor | null = null;
 
 vi.mock("@tiptap/react", () => ({
   useEditor: (config: {
+    content: string;
     onCreate?: (p: { editor: FakeEditor }) => void;
     onUpdate?: (p: { editor: FakeEditor; transaction?: FakeTr }) => void;
   }) => {
-    const f = fakeEditor;
+    const instance = useRef<FakeEditor | null>(null);
+    if (!instance.current) {
+      if (fakeEditor?.wired) fakeEditor = makeFakeEditor(config.content);
+      instance.current = fakeEditor;
+    }
+    const f = instance.current;
     if (f && !f.wired) {
       f.wired = true;
       // onCreate sets the editor's baseline; real TipTap also registers the
@@ -152,7 +159,7 @@ vi.mock("@/hooks/RunnerHealthProvider", () => ({
 }));
 
 import { CodeViewer } from "./CodeViewer";
-import { clearFileDraft } from "./fileEditorDrafts";
+import { claimFileDraft, clearFileDraft, rememberFileDraft } from "./fileEditorDrafts";
 import { MarkdownRichTextViewer } from "./MarkdownRichTextViewer";
 import { CODE_BLOCK_LANGUAGE_EDIT_META } from "./codeBlockLanguageEdit";
 import * as writeHook from "@/hooks/useWriteFileContent";
@@ -162,6 +169,7 @@ import { rememberSourceBlocks } from "./markdownSourceBlocks";
 import { markdownKeepingSource } from "./tiptapMarkdownPatches";
 
 const PATH = "/doc.md";
+const OTHER_PATH = "/other.md";
 const INITIAL = "# Doc\n\ninitial body\n";
 const EDITED = "# Doc\n\nedited body\n";
 // Round-trip drift with no user edit. It sits inside the document, so saving's
@@ -183,12 +191,12 @@ function mockWrite(): void {
 // A fresh element each call: passing the same element reference to rerender()
 // makes React bail out (identical-element optimization), which would skip
 // re-reading the runner-online mock in the reconnect test.
-function makeViewer(content: string = INITIAL) {
+function makeViewer(content: string = INITIAL, path: string = PATH) {
   return (
     <MarkdownRichTextViewer
       content={content}
       conversationId="conv_int"
-      path={PATH}
+      path={path}
       isSettled={true}
       comments={[]}
       activeSelection={null}
@@ -220,6 +228,7 @@ afterEach(() => {
   cleanup();
   for (const conversationId of ["conv_a", "conv_b", "conv_int"]) {
     clearFileDraft(conversationId, PATH);
+    clearFileDraft(conversationId, OTHER_PATH);
   }
   vi.useRealTimers();
   vi.clearAllMocks();
@@ -275,6 +284,25 @@ describe("CodeViewer markdown session switching", () => {
 });
 
 describe("MarkdownRichTextViewer auto-save wiring (integration)", () => {
+  it("restores a cached draft only in its own file after a same-session path change", async () => {
+    vi.mocked(runnerHook.useSessionRunnerOnline).mockReturnValue(false);
+    vi.mocked(runnerHook.useSessionHostOnline).mockReturnValue(false);
+    const otherBaseline = "# Other\n";
+    const otherDraft = "# Other draft\n";
+    rememberFileDraft("conv_int", OTHER_PATH, {
+      content: otherDraft,
+      baseline: otherBaseline,
+      external: null,
+    });
+    const { rerender } = render(makeViewer());
+    await act(async () => rerender(makeViewer(otherBaseline, OTHER_PATH)));
+
+    expect(fakeEditor!.getMarkdown()).toBe(otherDraft);
+    expect(screen.getByText(/Runner offline/)).toBeInTheDocument();
+    expect(claimFileDraft("conv_int", PATH)).toBeUndefined();
+    expect(mutateAsync).not.toHaveBeenCalled();
+  });
+
   it("recovers an unreachable workspace's draft after unmount", async () => {
     vi.mocked(runnerHook.useSessionRunnerOnline).mockReturnValue(false);
     vi.mocked(runnerHook.useSessionHostOnline).mockReturnValue(false);

@@ -11,6 +11,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Comment } from "@/hooks/useComments";
 import { type FileContentResponse, useFileContent } from "@/hooks/useFileContent";
+import { clearFileDraft } from "@/shell/fileEditorDrafts";
 
 import { FilesPageViewer } from "./FilesPageViewer";
 
@@ -67,6 +68,7 @@ function Providers({ children }: { children: ReactNode }) {
 
 afterEach(() => {
   cleanup();
+  clearFileDraft("conv_1", "src/greeting.py");
   saving.write = undefined;
 });
 

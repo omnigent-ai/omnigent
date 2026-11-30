@@ -20,7 +20,7 @@ import { fetchFileContent, type FileContentResponse } from "@/hooks/useFileConte
 import * as permissions from "@/hooks/usePermissions";
 import * as writeHook from "@/hooks/useWriteFileContent";
 import * as runnerHook from "@/hooks/RunnerHealthProvider";
-import { clearFileDraft } from "../fileEditorDrafts";
+import { claimFileDraft, clearFileDraft, rememberFileDraft } from "../fileEditorDrafts";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import {
   CodeMirrorFileEditor,
@@ -43,6 +43,7 @@ beforeAll(() => {
 afterAll(() => Object.assign(Range.prototype, originalRangeRects));
 
 const PATH = "src/values.ts";
+const OTHER_PATH = "src/other.ts";
 const SOURCE = "const alpha = 1;\nconst beta = (alpha);\n";
 const CRLF_SOURCE = "const alpha = 1;\r\nconst beta = 2;\r\n";
 
@@ -131,12 +132,31 @@ afterEach(() => {
   cleanup();
   for (const conversationId of ["conv_a", "conv_b", "conv_editor"]) {
     clearFileDraft(conversationId, PATH);
+    clearFileDraft(conversationId, OTHER_PATH);
   }
   vi.useRealTimers();
   vi.clearAllMocks();
 });
 
 describe("CodeMirrorFileEditor saving", () => {
+  it("restores a cached draft only in its own file after a same-session path change", async () => {
+    vi.mocked(runnerHook.useSessionRunnerOnline).mockReturnValue(false);
+    vi.mocked(runnerHook.useSessionHostOnline).mockReturnValue(false);
+    const otherBaseline = "const other = 1;\n";
+    const otherDraft = "const other = 2;\n";
+    rememberFileDraft("conv_editor", OTHER_PATH, {
+      content: otherDraft,
+      baseline: otherBaseline,
+      external: null,
+    });
+    const { view, rerender } = renderEditor();
+    await act(async () => rerender({ path: OTHER_PATH, content: otherBaseline }));
+
+    expect(view().state.doc.toString()).toBe(otherDraft);
+    expect(claimFileDraft("conv_editor", PATH)).toBeUndefined();
+    expect(mutateAsync).not.toHaveBeenCalled();
+  });
+
   it("recovers a draft when an unreachable session is reopened", async () => {
     vi.mocked(runnerHook.useSessionRunnerOnline).mockReturnValue(false);
     vi.mocked(runnerHook.useSessionHostOnline).mockReturnValue(false);

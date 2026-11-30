@@ -373,6 +373,8 @@ function useToolbarOverflow(actionsKey: string): {
 
 /** The Unsaved changes dialog's pending choice; `answersHost` marks a host's leave question. */
 interface PendingLeave {
+  conversationId: string;
+  path: string;
   apply: () => void;
   cancel?: () => void;
   answersHost?: boolean;
@@ -653,6 +655,16 @@ function FileViewerBody({
     pendingActionRef.current = next;
     setPendingAction(next);
   }, []);
+  const activePendingAction =
+    pendingAction?.conversationId === conversationId && pendingAction.path === path
+      ? pendingAction
+      : null;
+  useEffect(() => {
+    const pending = pendingActionRef.current;
+    if (!pending || (pending.conversationId === conversationId && pending.path === path)) return;
+    showPendingAction(null);
+    pending.cancel?.();
+  }, [conversationId, path, showPendingAction]);
   // TOC panel state (for markdown preview)
   const [tocOpen, setTocOpen] = useState(false);
   // Reset selection state whenever the session or file changes.
@@ -710,14 +722,14 @@ function FileViewerBody({
     (action: () => void, cancel?: () => void, answersHost = false) => {
       if (isEditorDirtyRef.current) {
         const replaced = pendingActionRef.current;
-        showPendingAction({ apply: action, cancel, answersHost });
+        showPendingAction({ conversationId, path, apply: action, cancel, answersHost });
         // A host still waiting on the dialog hears "cancel": a newer request took its place.
         if (replaced?.answersHost) replaced.cancel?.();
         return;
       }
       action();
     },
-    [showPendingAction],
+    [conversationId, path, showPendingAction],
   );
 
   // A host leaving the file, such as a tab closing, asks the same question first.
@@ -2369,10 +2381,10 @@ function FileViewerBody({
         </div>
       </BesideSidebarContent>
       <Dialog
-        open={pendingAction !== null}
+        open={activePendingAction !== null}
         onOpenChange={(isOpen) => {
-          if (!isOpen) {
-            pendingAction?.cancel?.();
+          if (!isOpen && activePendingAction) {
+            activePendingAction.cancel?.();
             showPendingAction(null);
           }
         }}
@@ -2388,7 +2400,7 @@ function FileViewerBody({
             <Button
               variant="outline"
               onClick={() => {
-                pendingAction?.cancel?.();
+                activePendingAction?.cancel?.();
                 showPendingAction(null);
               }}
             >
@@ -2397,9 +2409,11 @@ function FileViewerBody({
             <Button
               variant="destructive"
               onClick={() => {
+                if (!activePendingAction || pendingActionRef.current !== activePendingAction)
+                  return;
                 discardEditorRef.current?.();
                 handleDirtyChange(false);
-                pendingAction?.apply();
+                activePendingAction.apply();
                 showPendingAction(null);
               }}
             >

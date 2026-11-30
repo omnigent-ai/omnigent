@@ -133,7 +133,8 @@ vi.mock("@/hooks/RunnerHealthProvider", () => ({
 }));
 
 import { CodeViewer } from "./CodeViewer";
-import { clearFileDraft } from "./fileEditorDrafts";
+import { claimFileDraft, clearFileDraft, rememberFileDraft } from "./fileEditorDrafts";
+import * as monacoSetup from "./monacoSetup";
 import { MonacoCodeEditor } from "./MonacoCodeEditor";
 import { CONFLICT_CHECK_TIMEOUT_MS } from "./useEditorAutoSave";
 import { getSavedScrollTop, saveScrollTop } from "./useScrollRestore";
@@ -142,6 +143,7 @@ import * as runnerHook from "@/hooks/RunnerHealthProvider";
 import { fetchFileContent, type FileContentResponse } from "@/hooks/useFileContent";
 
 const PATH = "src/a.ts";
+const OTHER_PATH = "src/other.ts";
 const INITIAL = "const x = 1;\n";
 const EDITED = "const x = 2;\n";
 
@@ -219,6 +221,7 @@ afterEach(() => {
   cleanup();
   for (const conversationId of ["conv_a", "conv_b", "conv_monaco_autosave"]) {
     clearFileDraft(conversationId, PATH);
+    clearFileDraft(conversationId, OTHER_PATH);
   }
   vi.useRealTimers();
   vi.clearAllMocks();
@@ -414,6 +417,77 @@ describe("CodeViewer session switching", () => {
 });
 
 describe("MonacoCodeEditor auto-save wiring (integration)", () => {
+  it("does not claim another file's draft when the outgoing editor mounts late", async () => {
+    vi.mocked(runnerHook.useSessionRunnerOnline).mockReturnValue(false);
+    vi.mocked(runnerHook.useSessionHostOnline).mockReturnValue(false);
+    const otherBaseline = "const other = 1;\n";
+    const otherDraft = "const other = 2;\n";
+    rememberFileDraft("conv_monaco_autosave", OTHER_PATH, {
+      content: otherDraft,
+      baseline: otherBaseline,
+      external: null,
+    });
+    let finishSetup!: () => void;
+    vi.mocked(monacoSetup.ensureMonacoReady).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishSetup = () =>
+          resolve({} as Awaited<ReturnType<typeof monacoSetup.ensureMonacoReady>>);
+      }),
+    );
+    const editor = (path: string, content: string, isSettled: boolean) => (
+      <MonacoCodeEditor
+        content={content}
+        conversationId="conv_monaco_autosave"
+        path={path}
+        isSettled={isSettled}
+        comments={[]}
+        activeSelection={null}
+        onSetActiveSelection={() => {}}
+      />
+    );
+    const { rerender } = render(editor(PATH, INITIAL, true));
+    await act(async () => rerender(editor(OTHER_PATH, otherBaseline, false)));
+    await act(async () => finishSetup());
+    expect(fakeEditor!.getValue()).toBe(INITIAL);
+
+    fakeEditor = makeFakeEditor(otherBaseline);
+    await act(async () => rerender(editor(OTHER_PATH, otherBaseline, true)));
+    expect(fakeEditor.getValue()).toBe(otherDraft);
+    expect(claimFileDraft("conv_monaco_autosave", PATH)).toBeUndefined();
+    expect(mutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("retains a dirty outgoing file under its original path while the next file loads", async () => {
+    vi.mocked(runnerHook.useSessionRunnerOnline).mockReturnValue(false);
+    vi.mocked(runnerHook.useSessionHostOnline).mockReturnValue(false);
+    const otherBaseline = "const other = 1;\n";
+    const editor = (path: string, content: string, isSettled: boolean) => (
+      <MonacoCodeEditor
+        content={content}
+        conversationId="conv_monaco_autosave"
+        path={path}
+        isSettled={isSettled}
+        comments={[]}
+        activeSelection={null}
+        onSetActiveSelection={() => {}}
+      />
+    );
+    const { rerender } = await renderMounted(editor(PATH, INITIAL, true));
+    await fireEdit(EDITED);
+    await act(async () => rerender(editor(OTHER_PATH, otherBaseline, false)));
+    await act(async () => vi.advanceTimersByTime(1000));
+    expect(mutateAsync).not.toHaveBeenCalled();
+    fakeEditor = makeFakeEditor(otherBaseline);
+    await act(async () => rerender(editor(OTHER_PATH, otherBaseline, true)));
+    expect(fakeEditor.getValue()).toBe(otherBaseline);
+    expect(claimFileDraft("conv_monaco_autosave", OTHER_PATH)).toBeUndefined();
+
+    fakeEditor = makeFakeEditor(INITIAL);
+    await act(async () => rerender(editor(PATH, INITIAL, true)));
+    expect(fakeEditor.getValue()).toBe(EDITED);
+    expect(screen.queryByText(/modified externally/)).toBeNull();
+  });
+
   it("debounced save fires after an edit (onChange → schedule → write)", async () => {
     await renderMounted(makeEditor());
     // onMount must have registered the ⌘S command and blur listener.
@@ -487,6 +561,55 @@ describe("MonacoCodeEditor auto-save wiring (integration)", () => {
     fakeEditor = makeFakeEditor(INITIAL);
     await renderMounted(makeEditor());
     expect(fakeEditor.getValue()).toBe(EDITED);
+  });
+
+  it("recovers newer edits after an in-flight write succeeds during unmount", async () => {
+    let finishWrite!: () => void;
+    mutateAsync.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finishWrite = resolve;
+        }),
+    );
+    const { unmount } = await renderMounted(makeEditor());
+    await fireEdit(EDITED);
+    await act(async () => vi.advanceTimersByTime(1000));
+    const newer = `${EDITED}// newer\n`;
+    await fireEdit(newer);
+    await act(async () => unmount());
+    await act(async () => finishWrite());
+    expect(mutateAsync).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: EDITED });
+
+    vi.mocked(fetchFileContent).mockResolvedValue(serverFile(EDITED));
+    fakeEditor = makeFakeEditor(EDITED);
+    await renderMounted(makeEditor(EDITED));
+    expect(fakeEditor.getValue()).toBe(newer);
+    expect(screen.queryByText(/modified externally/)).toBeNull();
+  });
+
+  it("keeps the saved baseline when newer edits remain before unmount", async () => {
+    let finishWrite!: () => void;
+    mutateAsync.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finishWrite = resolve;
+        }),
+    );
+    vi.mocked(fetchFileContent)
+      .mockResolvedValueOnce(serverFile(INITIAL))
+      .mockRejectedValueOnce(new Error("offline"));
+    const { unmount } = await renderMounted(makeEditor());
+    await fireEdit(EDITED);
+    await act(async () => vi.advanceTimersByTime(1000));
+    const newer = `${EDITED}// newer\n`;
+    await fireEdit(newer);
+    await act(async () => finishWrite());
+    await act(async () => unmount());
+
+    fakeEditor = makeFakeEditor(EDITED);
+    await renderMounted(makeEditor(EDITED));
+    expect(fakeEditor.getValue()).toBe(newer);
+    expect(screen.queryByText(/modified externally/)).toBeNull();
   });
 
   it("retains edits when an in-flight write fails after unmount", async () => {
