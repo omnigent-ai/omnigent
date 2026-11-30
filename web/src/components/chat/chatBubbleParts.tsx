@@ -93,7 +93,6 @@ import {
   imagePreview,
   isPendingBlockingElicitation,
   isTextBlock,
-  itemIdsShownBy,
   keyedAttachments,
   PENDING_FILE_PREFIX,
   slashCommandEchoItemId,
@@ -385,15 +384,6 @@ function itemSpan(spans: Map<string, BubbleSpan>, id: string): BubbleSpan | unde
         : { first: Math.min(combined.first, span.first), last: Math.max(combined.last, span.last) };
   }
   return combined;
-}
-
-// Snapshot item ids include entries the renderer drops; live blocks extend that order.
-export function orderedTranscriptItemIds(loadedItemIds: string[], blocks: AnyBlock[]): string[] {
-  const ids = new Set(loadedItemIds);
-  for (const block of blocks) {
-    for (const id of itemIdsShownBy(block)) ids.add(id);
-  }
-  return [...ids];
 }
 
 // A skill's typed echo and an answered card render under ids derived from their item, and

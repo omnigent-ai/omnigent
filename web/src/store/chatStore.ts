@@ -59,6 +59,7 @@ import { clearAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
 import {
   itemIdsShownBy,
   LIVE_ITEM_PREFIX,
+  orderedTranscriptItemIds,
   PENDING_FILE_PREFIX,
   structuredErrorFields,
 } from "@/lib/blocks";
@@ -831,7 +832,7 @@ export interface ConversationState {
    * `text_done` branch of `pumpStreamEvents`.
    */
   blocks: AnyBlock[];
-  /** Fetched item order, including items that do not produce blocks. */
+  /** Fetched item order, including items that do not produce blocks; live blocks extend it. */
   loadedItemIds: string[];
   /** User messages POSTed but not yet acked via session.input.consumed. */
   pendingUserMessages: PendingUserMessage[];
@@ -4604,8 +4605,7 @@ function setActive(partial: Partial<ChatState> | ((state: ChatState) => Partial<
 // ── Internal helpers ─────────────────────────────────────
 
 // Merge chronological id windows. Ids past the last one they share keep the incoming window's
-// side: an older page goes before what was held, a newer reconnect page after it. A newer page
-// can overlap only live blocks, never the held ids, so overlap alone can't order the two.
+// side: an older page goes before what was held, a newer reconnect page after it.
 function mergeLoadedItemIds(
   existing: string[],
   incoming: string[],
@@ -7178,10 +7178,19 @@ async function reconcileOnReconnect(
         ? withoutInterruptedNativePreviews(currentBlocks, ignoredNativeMessageIds)
         : currentBlocks;
     const shellSettlement = recoverShellInputs(s, snapshotBlocks);
+    // Live items older than the page were never fetched; fold them in first so the page lands
+    // after them. Newer live items stay last at render.
+    const pageStart = currentBlocks.findIndex((block) =>
+      itemIdsShownBy(block).some((itemId) => snapshotItemIds.has(itemId)),
+    );
+    const heldItemIds = orderedTranscriptItemIds(
+      s.loadedItemIds,
+      currentBlocks.slice(0, Math.max(pageStart, 0)),
+    );
     const patch: Partial<ChatState> = {
       ...statusPatchFor(s),
       loadedItemIds: mergeLoadedItemIds(
-        s.loadedItemIds,
+        heldItemIds,
         items.map((item) => item.id),
         "newer",
       ),

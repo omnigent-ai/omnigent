@@ -46,15 +46,13 @@ import type {
   ToolGroup,
   UserMessageBlock,
 } from "@/lib/blocks";
+import { orderedTranscriptItemIds } from "@/lib/blocks";
 import type { ConversationItem, MessageItem } from "@/lib/conversationItems";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import { latestActivityErrorState } from "@/lib/sessionError";
 import { RECONNECT_BASE_MS } from "@/lib/reconnectBackoff";
 import { buildBubbles } from "@/lib/renderItems";
-import {
-  orderedTranscriptItemIds,
-  withUncommittedUserBubbles,
-} from "@/components/chat/chatBubbleParts";
+import { withUncommittedUserBubbles } from "@/components/chat/chatBubbleParts";
 import {
   getSessionSlim,
   INITIAL_WINDOW_ITEMS,
@@ -19362,59 +19360,66 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     return userMessage(`${prefix}_${idx.toString().padStart(4, "0")}`, `${prefix} ${idx}`);
   }
 
-  it("keeps fetched history before a reconnect page that overlaps only live items", async () => {
-    const [hidden, anchor] = [{ ...gapUser("hidden", 0), is_meta: true }, gapUser("anchor", 0)];
-    // More than a page arrived over the live stream: rendered, but never fetched.
-    const live = Array.from({ length: SESSION_HISTORY_PAGE_SIZE + 5 }, (_, i) =>
-      gapUser("live", i),
-    );
-    const gap = gapUser("gap", 0);
-    seedSession("conv_live_gap", [hidden, anchor, ...live]);
-    const sinks = routeStreamOpens();
-    const controller = new AbortController();
-    useChatStore.setState({
-      conversationId: "conv_live_gap",
-      abortController: controller,
-      blocks: itemsToBlocks([hidden, anchor, ...live]),
-      loadedItemIds: [hidden.id, anchor.id],
-      hasMoreHistory: false,
-      oldestItemId: hidden.id,
-    });
-    const loop = startStreamPump("conv_live_gap", controller, setState, getState);
-    await drainAsync();
-    seedSessionItems("conv_live_gap", [hidden, anchor, ...live, gap]);
-    sinks[0]!.error();
-    await drainAsync();
-    expect(sinks).toHaveLength(2);
+  it.each([
+    { fetched: "with a visible anchor", fetchedCount: 2 },
+    { fetched: "hidden only", fetchedCount: 1 },
+  ])(
+    "keeps fetched history before a reconnect page that overlaps only live items ($fetched)",
+    async ({ fetchedCount }) => {
+      const [hidden, anchor] = [{ ...gapUser("hidden", 0), is_meta: true }, gapUser("anchor", 0)];
+      // More than a page arrived over the live stream: rendered, but never fetched.
+      const live = Array.from({ length: SESSION_HISTORY_PAGE_SIZE + 5 }, (_, i) =>
+        gapUser("live", i),
+      );
+      const gap = gapUser("gap", 0);
+      // Streamed after the reconnect page was read, so the page doesn't have it.
+      const late = gapUser("late", 0);
+      seedSession("conv_live_gap", [hidden, anchor, ...live]);
+      const sinks = routeStreamOpens();
+      const controller = new AbortController();
+      useChatStore.setState({
+        conversationId: "conv_live_gap",
+        abortController: controller,
+        blocks: itemsToBlocks([hidden, anchor, ...live, late]),
+        loadedItemIds: [hidden.id, anchor.id].slice(0, fetchedCount),
+        hasMoreHistory: false,
+        oldestItemId: hidden.id,
+      });
+      const loop = startStreamPump("conv_live_gap", controller, setState, getState);
+      await drainAsync();
+      seedSessionItems("conv_live_gap", [hidden, anchor, ...live, gap]);
+      sinks[0]!.error();
+      await drainAsync();
+      expect(sinks).toHaveLength(2);
 
-    const state = useChatStore.getState();
-    expect(state.loadedItemIds.slice(0, 2)).toEqual([hidden.id, anchor.id]);
-    expect(state.loadedItemIds.at(-1)).toBe(gap.id);
-    const placed = withUncommittedUserBubbles(
-      buildBubbles(state.blocks, state.activeResponse),
-      [],
-      [
-        {
-          pendingId: "pending_first",
-          content: [],
-          precedingItemIds: [hidden.id],
-          followingItemIds: [anchor.id],
-        },
-      ],
-      null,
-      [],
-      orderedTranscriptItemIds(state.loadedItemIds, state.blocks),
-    );
-    expect(
-      placed.slice(0, 2).map((bubble) => (bubble.kind === "user" ? bubble.itemId : null)),
-    ).toEqual(["pending_first", anchor.id]);
+      const state = useChatStore.getState();
+      expect(state.loadedItemIds).toEqual([hidden, anchor, ...live, gap].map((item) => item.id));
+      const placed = withUncommittedUserBubbles(
+        buildBubbles(state.blocks, state.activeResponse),
+        [],
+        [
+          {
+            pendingId: "pending_first",
+            content: [],
+            precedingItemIds: [hidden.id],
+            followingItemIds: [anchor.id],
+          },
+        ],
+        null,
+        [],
+        orderedTranscriptItemIds(state.loadedItemIds, state.blocks),
+      );
+      expect(
+        placed.slice(0, 2).map((bubble) => (bubble.kind === "user" ? bubble.itemId : null)),
+      ).toEqual(["pending_first", anchor.id]);
 
-    const last = sinks[1]!;
-    last.push("data: [DONE]\n\n");
-    last.close();
-    await drainAsync(2);
-    await loop;
-  });
+      const last = sinks[1]!;
+      last.push("data: [DONE]\n\n");
+      last.close();
+      await drainAsync(2);
+      await loop;
+    },
+  );
 
   it("keeps a streamed thought exactly once when its answer is still streaming across a reconnect", async () => {
     const question = gapUser("question", 0);

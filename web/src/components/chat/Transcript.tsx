@@ -16,7 +16,7 @@ import { cn } from "@/lib/utils";
 import { getCurrentAuthorId } from "@/lib/identity";
 import { hasCommandModifier } from "@/lib/hotkeys";
 import { isSystemUserContent, parseSystemMessage } from "@/lib/systemMessage";
-import { isTerminalCommandInput, isTextBlock } from "@/lib/blocks";
+import { isTerminalCommandInput, isTextBlock, orderedTranscriptItemIds } from "@/lib/blocks";
 import {
   type Bubble,
   type BubbleCache,
@@ -60,7 +60,6 @@ import {
   extractUserText,
   isSystemBubble,
   keyboardActiveQuestionId,
-  orderedTranscriptItemIds,
   reorderCommittedRequestElicitations,
   shouldShowWorkingIndicator,
   stripGatedSubagentRoutingChips,

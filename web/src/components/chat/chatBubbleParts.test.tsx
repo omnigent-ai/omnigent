@@ -3,7 +3,11 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ELICITATION_RESPONSE_PREFIX, type ElicitationBlock } from "@/lib/blocks";
+import {
+  ELICITATION_RESPONSE_PREFIX,
+  type ElicitationBlock,
+  orderedTranscriptItemIds,
+} from "@/lib/blocks";
 import { buildBubbles, type Bubble, type RenderItem } from "@/lib/renderItems";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import type { ConversationItem } from "@/lib/conversationItems";
@@ -27,7 +31,6 @@ import {
   ConversationScrollRefBridge,
   containsMermaidDiagram,
   keyboardActiveQuestionId,
-  orderedTranscriptItemIds,
   placeUndeliveredBubbles,
   reorderCommittedRequestElicitations,
   withUncommittedUserBubbles,
