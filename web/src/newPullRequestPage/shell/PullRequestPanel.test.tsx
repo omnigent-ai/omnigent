@@ -879,7 +879,9 @@ beforeEach(() => {
 afterEach(() => {
   pageV2.set(false);
   vi.unstubAllGlobals();
-  vi.clearAllMocks();
+  // Tests swap in their own mock answers and spies; reset both so none reaches the next test.
+  vi.resetAllMocks();
+  vi.restoreAllMocks();
   // Title and description drafts outlive the panel, as they do in the app.
   resetPullRequestDescriptionDrafts();
 });
