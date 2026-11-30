@@ -548,7 +548,7 @@ function GroupedTicketBoard({
       ))}
       <div className="flex min-w-fit flex-col gap-2">
         <div
-          className="sticky top-0 z-10 grid gap-3 bg-background/95 pb-1 backdrop-blur-sm"
+          className="sticky top-0 z-10 grid items-end gap-3 bg-background/95 pb-1 backdrop-blur-sm"
           style={columns}
         >
           {shownStages.map((stage) =>
