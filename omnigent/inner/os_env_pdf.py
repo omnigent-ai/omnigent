@@ -17,12 +17,14 @@ PDF_WHOLE_DOCUMENT_MAX_PAGES: int = 10
 # Same cap as ``content_resolver.MAX_PDF_UPLOAD_BYTES``; not imported to keep the helper light.
 MAX_PDF_UPLOAD_BYTES: int = 20 * 1024 * 1024
 PDF_MAX_PAGES_PER_READ: int = 20
-# Anthropic downscales images past this edge, so larger renders only add bytes.
+# Anthropic downscales images past this edge or area, so larger renders only add bytes.
 PDF_RENDER_MAX_EDGE_PX: int = 1568
+PDF_RENDER_MAX_PIXELS: int = 1_150_000
 # Scans and photos compress badly as PNG; past this size a page is sent as JPEG.
 PDF_PNG_MAX_BYTES: int = 1024 * 1024
-# Under the Claude SDK's 10 MiB per-message cap, which the echoed tool result must fit.
-PDF_MAX_IMAGE_BYTES_PER_READ: int = 8 * 1024 * 1024
+# The Claude CLI may echo a tool result twice in one message, and the SDK rejects
+# messages over 10 MiB, so keep one copy well under half of that.
+PDF_MAX_IMAGE_BYTES_PER_READ: int = 4 * 1024 * 1024
 _JPEG_QUALITY = 80
 
 _PDF_MAGIC = b"%PDF-"
@@ -100,11 +102,13 @@ def read_pdf_pages(path: Path, pages: str | None) -> JsonObject:
             page = {"page": number, **_render_page(document[number - 1])}
             image_bytes += len(str(page["image_base64"]))
             if image_bytes > PDF_MAX_IMAGE_BYTES_PER_READ:
+                fit = max(len(rendered), 1)
                 return {
                     "error": (
                         f"Pages {selected[0]}-{number} exceed the "
                         f"{PDF_MAX_IMAGE_BYTES_PER_READ} byte image limit; "
-                        "pass a smaller pages range."
+                        f"about {fit} of these pages fit in one read. "
+                        "Pass a smaller pages range."
                     ),
                     "total_pages": total_pages,
                 }
@@ -127,8 +131,13 @@ def _render_page(page: object) -> JsonObject:
             text = text_page.get_text_range().strip()
         finally:
             text_page.close()
-        scale = PDF_RENDER_MAX_EDGE_PX / max(page.get_size())
-        image = page.render(scale=scale).to_pil()
+        width, height = page.get_size()
+        scale = min(
+            PDF_RENDER_MAX_EDGE_PX / max(width, height),
+            (PDF_RENDER_MAX_PIXELS / (width * height)) ** 0.5,
+        )
+        # Greyscale keeps text pages about a third the size; JPEG below handles photos.
+        image = page.render(scale=scale, grayscale=True).to_pil()
     finally:
         page.close()
     buffer = io.BytesIO()
@@ -136,7 +145,7 @@ def _render_page(page: object) -> JsonObject:
     media_type = "image/png"
     if buffer.tell() > PDF_PNG_MAX_BYTES:
         buffer = io.BytesIO()
-        image.convert("RGB").save(buffer, format="JPEG", quality=_JPEG_QUALITY)
+        image.save(buffer, format="JPEG", quality=_JPEG_QUALITY)
         media_type = "image/jpeg"
     return {
         "text": text,

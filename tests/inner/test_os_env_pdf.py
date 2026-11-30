@@ -12,6 +12,7 @@ from PIL import Image
 from omnigent.inner import os_env_pdf
 from omnigent.inner.os_env_pdf import (
     PDF_RENDER_MAX_EDGE_PX,
+    PDF_RENDER_MAX_PIXELS,
     is_pdf_file,
     parse_page_range,
     read_pdf_pages,
@@ -74,6 +75,8 @@ def test_read_pdf_pages_whole_small_document(tmp_path: Path) -> None:
     image = Image.open(io.BytesIO(base64.b64decode(result["pages"][0]["image_base64"])))
     assert image.format == "PNG"
     assert max(image.size) <= PDF_RENDER_MAX_EDGE_PX
+    assert image.width * image.height <= PDF_RENDER_MAX_PIXELS * 1.01  # pdfium rounds sizes up
+    assert image.mode == "L"
 
 
 def test_read_pdf_pages_large_document_requires_range(tmp_path: Path) -> None:
@@ -135,3 +138,4 @@ def test_read_pdf_pages_total_image_cap_errors(
     result = read_pdf_pages(make_pdf(tmp_path, ["Alpha", "Beta"]), None)
     assert result["total_pages"] == 2
     assert "smaller pages range" in result["error"]
+    assert "about 1 of these pages fit" in result["error"]
