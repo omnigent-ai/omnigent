@@ -60,7 +60,7 @@ def test_parse_page_range_single_and_span() -> None:
 
 @pytest.mark.parametrize(
     ("spec", "total_pages"),
-    [("0", 10), ("5-2", 10), ("8-12", 10), ("abc", 10), ("1-21", 30)],
+    [("0", 10), ("5-2", 10), ("8-12", 10), ("abc", 10), ("1-21", 30), ("3-", 10)],
 )
 def test_parse_page_range_rejects_invalid(spec: str, total_pages: int) -> None:
     with pytest.raises(ValueError):
@@ -115,6 +115,14 @@ def test_pdf_size_cap_matches_attachment_cap() -> None:
     assert os_env_pdf.MAX_PDF_UPLOAD_BYTES == MAX_PDF_UPLOAD_BYTES
 
 
+def test_read_pdf_pages_text_counts_toward_result_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(os_env_pdf, "PDF_MAX_RESULT_BYTES_PER_READ", 20_000)
+    result = read_pdf_pages(make_pdf(tmp_path, ["word " * 2000, "word " * 2000]), None)
+    assert "smaller pages range" in result["error"]
+
+
 def test_read_pdf_pages_rejects_oversized_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -131,10 +139,10 @@ def test_read_pdf_pages_heavy_page_falls_back_to_jpeg(
     assert Image.open(io.BytesIO(base64.b64decode(page["image_base64"]))).format == "JPEG"
 
 
-def test_read_pdf_pages_total_image_cap_errors(
+def test_read_pdf_pages_total_result_cap_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(os_env_pdf, "PDF_MAX_IMAGE_BYTES_PER_READ", 10)
+    monkeypatch.setattr(os_env_pdf, "PDF_MAX_RESULT_BYTES_PER_READ", 10)
     result = read_pdf_pages(make_pdf(tmp_path, ["Alpha", "Beta"]), None)
     assert result["total_pages"] == 2
     assert "smaller pages range" in result["error"]

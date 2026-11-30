@@ -1220,7 +1220,7 @@ async def test_runner_sys_os_read_pdf_stays_binary_on_other_harnesses(tmp_path: 
 
     output = await execute_tool(
         tool_name="sys_os_read",
-        arguments=json.dumps({"path": "doc.pdf"}),
+        arguments=json.dumps({"path": "doc.pdf", "pages": "1"}),
         agent_spec=_pdf_spec(tmp_path, "copilot"),
         conversation_id=_CONVERSATION_ID,
     )

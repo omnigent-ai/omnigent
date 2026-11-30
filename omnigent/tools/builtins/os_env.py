@@ -218,7 +218,7 @@ class SysOsReadTool(_OSEnvBackedTool):
     @classmethod
     def description(cls) -> str:
         """:returns: Description shown to the LLM."""
-        return "Read a text file, or a PDF as page text plus page images, from the OS environment."
+        return "Read a text file, or (claude-sdk only) a PDF as page text plus images."
 
     @classmethod
     def get_schema(cls) -> dict[str, Any]:

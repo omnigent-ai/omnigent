@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 from pathlib import Path
 
 from omnigent.util.json_types import JsonObject
@@ -23,7 +24,7 @@ PDF_RENDER_MAX_PIXELS: int = 1_150_000
 PDF_PNG_MAX_BYTES: int = 1024 * 1024
 # The Claude CLI may echo a tool result twice in one message, and the SDK rejects
 # messages over 10 MiB, so keep one copy well under half of that.
-PDF_MAX_IMAGE_BYTES_PER_READ: int = 4 * 1024 * 1024
+PDF_MAX_RESULT_BYTES_PER_READ: int = 4 * 1024 * 1024
 _JPEG_QUALITY = 80
 
 _PDF_MAGIC = b"%PDF-"
@@ -40,10 +41,10 @@ def parse_page_range(spec: str, total_pages: int) -> list[int]:
 
     :raises ValueError: For malformed, out-of-bounds or oversized ranges.
     """
-    first_text, _, last_text = spec.strip().partition("-")
+    first_text, dash, last_text = spec.strip().partition("-")
     try:
         first = int(first_text)
-        last = int(last_text) if last_text else first
+        last = int(last_text) if dash else first
     except ValueError:
         raise ValueError(f'Invalid pages {spec!r}; use e.g. "3" or "1-5".') from None
     if first < 1 or last < first or last > total_pages:
@@ -88,16 +89,17 @@ def read_pdf_pages(path: Path, pages: str | None) -> JsonObject:
             except ValueError as exc:
                 return {"error": str(exc), "total_pages": total_pages}
         rendered: list[JsonObject] = []
-        image_bytes = 0
+        result_bytes = 0
         for number in selected:
             page = {"page": number, **_render_page(document[number - 1])}
-            image_bytes += len(str(page["image_base64"]))
-            if image_bytes > PDF_MAX_IMAGE_BYTES_PER_READ:
+            # JSON-escaped text can be several times its length; budget it like the images.
+            result_bytes += len(str(page["image_base64"])) + len(json.dumps(page["text"]))
+            if result_bytes > PDF_MAX_RESULT_BYTES_PER_READ:
                 fit = max(len(rendered), 1)
                 return {
                     "error": (
                         f"Pages {selected[0]}-{number} exceed the "
-                        f"{PDF_MAX_IMAGE_BYTES_PER_READ} byte image limit; "
+                        f"{PDF_MAX_RESULT_BYTES_PER_READ} byte result limit; "
                         f"about {fit} of these pages fit in one read. "
                         "Pass a smaller pages range."
                     ),
