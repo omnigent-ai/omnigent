@@ -222,7 +222,7 @@ async def authorize_rollover(
     )
 
     conversations, projects, _, _ = _stores(request.app)
-    if not user_id or permission_store is None:
+    if not user_id and permission_store is None:
         raise OmnigentError("Rolling over requires an owner", code=ErrorCode.FORBIDDEN)
     project = (
         await asyncio.to_thread(projects.get, conv.project_id, user_id=user_id)

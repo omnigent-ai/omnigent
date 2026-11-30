@@ -298,3 +298,46 @@ async def test_relay_carries_mentions_follow_ups_and_late_replies_once(
     assert (await client.get(f"{relay}/replies", headers=_as_user(BOB))).status_code == 403
     unknown = f"/v1/slack-relay/{'0' * 32}/replies"
     assert (await client.get(unknown, headers=watcher)).status_code == 404
+
+
+async def test_the_owners_agents_on_this_server_cannot_call_the_slack_relay(
+    multi_user_app, multi_user_client
+):
+    """Only the owner's watcher, calling in from another workspace, speaks for Slack."""
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
+
+    client = multi_user_client
+    project = await _project(client, ALICE, "zz-slack-agents (throwaway)")
+    other = await _project(client, ALICE, "zz-slack-agents-other (throwaway)")
+    base = f"/v1/projects/{project['id']}/slack"
+    assert (await client.put(base, json=LINK, headers=_as_user(ALICE))).status_code == 200
+    binding = multi_user_app.state.project_slack_store.set_state(
+        project["id"], "active", actor_user_id=ALICE
+    )
+    relay = f"/v1/slack-relay/{binding.id}"
+    assert (await client.get(f"{relay}/state", headers=_as_user(ALICE))).status_code == 200
+    identity = {
+        "channel_id": "C0ZZTEST1",
+        "team_id": "T0ZZTEST1",
+        "user_id": "U0BOT",
+        "name": "omni",
+        "is_bot": True,
+    }
+    calls = [
+        ("GET", f"{relay}/state", None),
+        ("POST", f"{relay}/events", {"events": [], "cursor": None}),
+        ("GET", f"{relay}/replies", None),
+        ("POST", f"{relay}/identity", identity),
+        ("POST", f"{relay}/threads/{THREAD}/worker", {"session_id": "12345"}),
+    ]
+    agents = {
+        "source header": {ORCHESTRATION_SOURCE_HEADER: other["main_session_id"]},
+        "runner token": {RUNNER_TUNNEL_TOKEN_HEADER: "zz-runner-token"},
+    }
+    for marker in agents.values():
+        headers = {**_as_user(ALICE), **marker}
+        for method, path, body in calls:
+            refused = await client.request(method, path, headers=headers, json=body)
+            assert refused.status_code == 403, (method, path, refused.text)
+    state = (await client.get(f"{relay}/state", headers=_as_user(ALICE))).json()
+    assert state["bot_user_id"] is None  # no agent call pinned an identity

@@ -21,6 +21,7 @@ from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.server.agent_session_scope import is_agent_connection
 from omnigent.server.persona_mentions import MentionRateLimiter
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.slack_watcher_prompt import REPLY_MARKER_PREFIX
@@ -202,7 +203,12 @@ def create_slack_relay_router(
     limiter = MentionRateLimiter(limit=SLACK_MESSAGES_PER_PERSON_HOUR, window_seconds=3600)
 
     async def relay_link(request: Request, binding_id: str) -> tuple[SlackBinding, Project]:
-        # The watcher and its thread workers call with the link owner's own login.
+        # The watcher and its thread workers call with the link owner's own login, from
+        # another workspace. The owner's agents on this server never speak for Slack.
+        if is_agent_connection(request):
+            raise OmnigentError(
+                "Agents on this server can't call the Slack relay", code=ErrorCode.FORBIDDEN
+            )
         caller = require_user(request, auth_provider)
         if caller is None:
             raise OmnigentError(
