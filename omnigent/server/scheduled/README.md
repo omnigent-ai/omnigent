@@ -459,21 +459,27 @@ sub-agent's session or a side chat, which the route answers with `durable: false
 instead of saving. Enable the separate `session_loops` feature once all schedulers
 sharing the database understand loop timers.
 
-Loop creation accepts a UUID `request_id`. The task and its `loop_operations`
-record commit together; the conversation slot and its commit receipt also commit
-together, including when the stores use different databases. An uncertain response
-returns `202` with the request ID. Clients can repeat that request or read
-`GET /v1/sessions/{id}/timers/operations/{request_id}` until it settles. Recovery
-leases expired operations in bounded batches, fences delayed arms, and preserves
-the committed slot. Results are retained for one day. A tick during preparation
-skips that occurrence without deleting the task.
+`/loop` is a non-critical convenience feature. Durable operation journals, worker
+leases, and background recovery would add disproportionate complexity and ongoing
+overhead to handle rare interruption cases. Loops reuse the existing timer rows
+and conversation labels, with these tradeoffs:
 
-Session moves record their prepared successor before detaching the source, so
-recovery can finish the same move after a restart. Native bridges save pending
-supersession notifications on disk and retry them after outages and restarts.
-Apply the `loop_operations` migration before deploying this recovery code.
-`/v1/info.session_loops` reports API support even when creation is disabled;
-`session_loop_creation` reports the creation flag. Cancellation remains available.
+- Successfully armed loops survive server and runner restarts. Creating a loop
+  first saves a paused timer, names it in the caller's session slot, then activates
+  it. The scheduler cannot claim the candidate before it is named.
+- An interrupted arm or replacement may leave a paused timer or an unknown result.
+  There is no automatic completion or restoration of the previous loop. Stop and
+  re-arm the loop after the server recovers. An unnamed paused row may remain and
+  can be removed through the existing timer-by-ID endpoint.
+- A stop prevents later firings; a prompt already being delivered may still arrive.
+  Failed firings follow existing timer behavior and are not retried individually.
+- An interrupted clear/rewind may require retrying the command. A native bridge
+  retries its notification a bounded number of times while running; an outage that
+  outlasts those retries or a bridge restart can leave the old loop running until
+  the user stops it in the old session.
+
+`/v1/info.session_loops` reports API support, and `session_loop_creation` reports
+whether new loops are enabled. Cancellation remains available when creation is off.
 
 - **Schedule.** `FREQ=SECONDLY;INTERVAL=<n>`, plus `COUNT=1` for a one-shot, with `n`
   the delay rounded up to whole seconds. Firings fall at `created_at + k * n`

@@ -2525,20 +2525,10 @@ def create_app(
                     fire_deps, fire_identity=dispatch_hooks.fire_identity
                 )
 
-                async def recover_loop_operations() -> None:
-                    from omnigent.server.scheduled.loop_recovery import (
-                        recover_loop_operations as recover,
-                    )
-
-                    operations = getattr(scheduled_task_store, "loop_operations", None)
-                    if operations is not None:
-                        await recover(operations, conversation_store, scheduled_task_store)
-
                 scheduled_task_scheduler = PersistentTaskScheduler(
                     store=scheduled_task_store,
                     on_fire=dispatch_hooks.on_fire or executor.fire,
                     on_expired=dispatch_hooks.on_expired or executor.recover,
-                    recover_operations=recover_loop_operations,
                     owned_hosts=dispatch_hooks.owned_hosts,
                     dispatch_enabled=dispatch_hooks.dispatch_enabled,
                     poll_interval=dispatch_hooks.poll_interval,
@@ -2708,7 +2698,6 @@ def create_app(
     app.state.permission_store = permission_store
     app.state.host_store = host_store
     app.state.scheduled_task_store = scheduled_task_store
-    app.state.loop_operations = getattr(scheduled_task_store, "loop_operations", None)
     app.state.mcp_gateway_backend = mcp_gateway_backend
     app.state.mcp_registry = mcp_registry
     app.state.mcp_registry_auth = auth_provider

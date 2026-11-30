@@ -454,7 +454,6 @@ class PersistentTaskScheduler:
         store: ScheduledTaskDispatchStore,
         on_fire: ClaimedFire,
         on_expired: ReconcileStartup,
-        recover_operations: Callable[[], Awaitable[None]] | None = None,
         *,
         owned_hosts: OwnedHosts = _owns_every_host,
         dispatch_enabled: DispatchEnabled = _always_enabled,
@@ -482,7 +481,6 @@ class PersistentTaskScheduler:
         self._store = store
         self._on_fire = on_fire
         self._on_expired = on_expired
-        self._recover_operations = recover_operations
         self._owned_hosts = owned_hosts
         self._dispatch_enabled = dispatch_enabled
         self._poll_interval = poll_interval
@@ -773,11 +771,6 @@ class PersistentTaskScheduler:
         return True
 
     async def _recover(self) -> None:
-        try:
-            if self._recover_operations is not None:
-                await self._recover_operations()
-        except Exception:
-            _logger.exception("Could not recover loop operations; retrying next poll")
         try:
             await self._reconcile()
         except Exception:

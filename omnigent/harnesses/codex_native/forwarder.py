@@ -87,8 +87,6 @@ from omnigent.native._native_post_delivery import (
 from omnigent.native._native_supersession import (
     clear_replacement_create_body,
     post_clear_supersession,
-    queue_native_supersession,
-    retry_native_supersessions,
     unfiled_clear_replacement_body,
 )
 from omnigent.process_logging import log_info_once
@@ -2928,16 +2926,13 @@ async def supervise_forwarder(
         await client.connect()
     from omnigent.cli_auth import open_server_client
 
-    async with (
-        open_server_client(
-            base_url,
-            headers=headers,
-            auth=auth,
-            timeout=httpx.Timeout(30.0),
-            transport=ap_transport,
-        ) as ap_client,
-        retry_native_supersessions(ap_client, bridge_dir),
-    ):
+    async with open_server_client(
+        base_url,
+        headers=headers,
+        auth=auth,
+        timeout=httpx.Timeout(30.0),
+        transport=ap_transport,
+    ) as ap_client:
         # Synthesize the thread's MCP startup round (see the comment on
         # _CODEX_MCP_STARTUP_STATUS_METHOD): the fresh-launch forwarder
         # starts right at thread creation, which is when codex boots its
@@ -3358,7 +3353,6 @@ async def _maybe_rotate_session_on_thread_started(
         old_session_id=old_session_id,
         new_session_id=new_session_id,
         agent_name=_AGENT_NAME,
-        bridge_dir=bridge_dir,
     )
     return True
 
@@ -3438,7 +3432,6 @@ async def _create_thread_replacement_session(
     )
     transfer_resp.raise_for_status()
 
-    queue_native_supersession(bridge_dir, old_session_id, new_session_id)
     write_bridge_state(
         bridge_dir,
         CodexNativeBridgeState(
