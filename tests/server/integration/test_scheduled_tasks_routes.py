@@ -38,7 +38,7 @@ from omnigent.runner.identity import (
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, SharingMode
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ, SharingMode
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
 from omnigent.server.routes import scheduled_tasks as scheduled_tasks_routes
@@ -8217,11 +8217,20 @@ async def test_a_loop_replaces_the_callers_loop_and_stops_on_request(
     )
     assert bobs["replaced_timer_id"] is None
     assert store.get(second["timer_id"]).state == "active"
-    # Stopping takes only the loop and only the caller's; the agent's timer stays. Any
-    # other origin is refused, and repeating is safe.
+    # An editor can stop another creator's loop without disturbing their own slot.
+    listed = await auth_client.get(
+        f"/v1/sessions/{session_id}/timers?origin=loop", headers=_headers("bob@example.com")
+    )
+    assert {loop["timer_id"] for loop in listed.json()["loops"]} == {
+        second["timer_id"],
+        bobs["timer_id"],
+    }
     assert (await stop(origin="cron")).status_code == 400
     assert (await stop()).status_code == 400
-    stopped = await stop(origin="loop")
+    stopped = await auth_client.delete(
+        f"/v1/sessions/{session_id}/timers/{second['timer_id']}?origin=loop",
+        headers=_headers("bob@example.com"),
+    )
     assert stopped.status_code == 200, stopped.text
     assert stopped.json() == {"timer_id": second["timer_id"], "status": "cancelled"}
     assert (await stop(origin="loop")).json() == {"timer_id": None, "status": "none"}
@@ -8248,6 +8257,84 @@ async def test_a_loop_replaces_the_callers_loop_and_stops_on_request(
     )
     assert read_only.status_code == 403, read_only.text
     assert (await stop("dave@example.com", origin="loop")).status_code == 403
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize(
+    "level,list_status,cancel_status",
+    [
+        (None, 404, 404),
+        (LEVEL_READ, 200, 403),
+        (LEVEL_EDIT, 200, 200),
+        (LEVEL_MANAGE, 200, 200),
+        (LEVEL_OWNER, 200, 200),
+    ],
+)
+async def test_session_access_controls_loop_visibility_and_cancellation(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    level: int | None,
+    list_status: int,
+    cancel_status: int,
+) -> None:
+    """Loop management follows session access while ordinary timers remain creator-only."""
+    session_id = _owned_session(db_uri)
+    other_session = _owned_session(db_uri)
+    url = f"/v1/sessions/{session_id}/timers"
+    _make_user(db_uri, "bob@example.com")
+    if level is not None:
+        SqlAlchemyPermissionStore(db_uri).grant("bob@example.com", session_id, level)
+    loop = await auth_client.post(
+        url,
+        json={"seconds": 300, "repeat": True, "note": "check CI", "origin": "loop"},
+        headers=_headers(),
+    )
+    assert loop.status_code == 201, loop.text
+    timer_id = loop.json()["timer_id"]
+    ordinary = await auth_client.post(url, json={"seconds": 300}, headers=_headers())
+    assert ordinary.status_code == 201, ordinary.text
+    ordinary_id = ordinary.json()["timer_id"]
+    # Inspection and cleanup remain available after the creation flag is disabled.
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "automations_v2,session_timers"}
+    )
+    headers = _headers("bob@example.com")
+    listed = await auth_client.get(f"{url}?origin=loop", headers=headers)
+    assert listed.status_code == list_status, listed.text
+    if list_status == 200:
+        assert listed.json()["loops"] == [
+            {
+                "timer_id": timer_id,
+                "prompt": "check CI",
+                "interval_seconds": 300,
+                "created_by": "alice@example.com",
+                "state": "active",
+            }
+        ]
+    # Even the creator's /loop-specific cancellation cannot cancel an ordinary timer.
+    refused = await auth_client.delete(f"{url}/{ordinary_id}?origin=loop", headers=_headers())
+    assert refused.status_code == 404, refused.text
+    cross_session = await auth_client.delete(
+        f"/v1/sessions/{other_session}/timers/{timer_id}?origin=loop", headers=_headers()
+    )
+    assert cross_session.status_code == 404, cross_session.text
+    ordinary_cancel = await auth_client.delete(f"{url}/{ordinary_id}", headers=headers)
+    assert ordinary_cancel.status_code == (404 if cancel_status == 200 else cancel_status)
+    stopped = await auth_client.delete(f"{url}/{timer_id}?origin=loop", headers=headers)
+    assert stopped.status_code == cancel_status, stopped.text
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    assert store.get(ordinary_id).state == "active"
+    labels = SqlAlchemyConversationStore(db_uri).get_conversation(session_id).labels
+    if cancel_status == 200:
+        assert store.get(timer_id) is None
+        assert loop_timer_label_key("alice@example.com") not in labels
+        assert (await auth_client.get(f"{url}?origin=loop", headers=headers)).json() == {
+            "loops": []
+        }
+    else:
+        assert store.get(timer_id).state == "active"
+        assert labels[loop_timer_label_key("alice@example.com")] == timer_id
 
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
