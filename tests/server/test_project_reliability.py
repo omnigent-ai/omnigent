@@ -855,3 +855,60 @@ async def test_finished_branches_are_asked_merged_and_retired_with_their_copy(
     assert "Caterer?" in world.inputs.sent[0][1]
     # A new branch takes the next number, never a retired one's.
     assert branches.next_branch_number(world.conversations, "lead", "b6") == 6
+
+
+async def test_the_lead_hears_once_when_an_automation_stops_running_when_expected(world) -> None:
+    project = world.projects.get()
+    world.tickets.tickets.clear()
+    day = 24 * 60 * MINUTE
+    start = 1_800_000_000.0
+
+    def daily(task_id: str, name: str, **fields: Any) -> SimpleNamespace:
+        return SimpleNamespace(
+            id=task_id,
+            name=name,
+            project_id="p1",
+            rrule="FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+            timezone="UTC",
+            kind="automation",
+            state="active",
+            created_at=int(start - 10 * day),
+            **fields,
+        )
+
+    quiet = daily("task1", "Daily summary", last_run_at=int(start - 3 * day))
+    fresh = daily("task2", "Fresh", last_run_at=int(start - day / 2))
+    paused = daily("task3", "Paused", last_run_at=int(start - 9 * day))
+    paused.state = "paused"
+    broken = daily("task4", "Broken", last_run_at=int(start - 5 * day))
+    latest = {"task1": "succeeded", "task2": "succeeded", "task3": "succeeded", "task4": "failed"}
+    world.loop.app.state.scheduled_task_store = SimpleNamespace(
+        list=lambda **owner_filter: [] if owner_filter else [quiet, fresh, paused, broken],
+        list_latest_run_status_for_tasks=lambda ids: {i: latest[i] for i in ids},
+        list_latest_run_error_codes_for_tasks=lambda ids: {"task4": "host_offline"},
+    )
+
+    def notices() -> list[str]:
+        return [text for sid, text in world.inputs.sent if "automation" in text.lower()]
+
+    await world.loop.check_project(project.id, None, now=start)
+    assert len(notices()) == 1
+    message = notices()[0]
+    # One message: the failure and the quiet one, each under its own heading.
+    assert "just failed to run" in message and '"Broken"' in message
+    assert "Automations that haven't run when expected:" in message
+    quiet_section = message.split("Automations that haven't run when expected:")[1]
+    assert '"Daily summary"' in quiet_section and "every 24 hours" in quiet_section
+    # Failing is announced as failing only; fresh and paused ones aren't news.
+    assert '"Broken"' not in quiet_section
+    assert '"Fresh"' not in message and '"Paused"' not in message
+    # Still quiet after a restart: no second notice.
+    await world.new_loop().check_project(project.id, None, now=start + MINUTE)
+    assert len(notices()) == 1
+    # It runs again, then goes quiet again: that's news again, on its own.
+    quiet.last_run_at = int(start + day)
+    await world.loop.check_project(project.id, None, now=start + day + MINUTE)
+    await world.loop.check_project(project.id, None, now=start + 4 * day)
+    assert len(notices()) == 2
+    assert notices()[1].count("Automations that haven't run when expected:") == 1
+    assert "just failed to run" not in notices()[1]

@@ -41,6 +41,7 @@ import re
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -356,6 +357,8 @@ class ProjectState:
     memory_reviews: dict[str, RoleReview] = field(default_factory=dict)
     # Automations of the project whose current failure streak the Lead was told about.
     failing_automations: set[str] = field(default_factory=set)
+    # Automations of the project the Lead was told stopped running when expected.
+    overdue_automations: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -392,6 +395,7 @@ def _dump_ladders(state: dict[str, ProjectState]) -> dict[str, Any]:
                 role_id: asdict(review) for role_id, review in project.memory_reviews.items()
             },
             "failing_automations": sorted(project.failing_automations),
+            "overdue_automations": sorted(project.overdue_automations),
         }
         for project_id, project in state.items()
         if project.tickets
@@ -399,6 +403,7 @@ def _dump_ladders(state: dict[str, ProjectState]) -> dict[str, Any]:
         or project.ship_reminded
         or project.memory_reviews
         or project.failing_automations
+        or project.overdue_automations
     }
 
 
@@ -437,6 +442,9 @@ def _load_ladders(now: float) -> dict[str, ProjectState]:
             failing_automations = {
                 str(task_id) for task_id in entry.get("failing_automations") or []
             }
+            overdue_automations = {
+                str(task_id) for task_id in entry.get("overdue_automations") or []
+            }
         except (AttributeError, KeyError, TypeError, ValueError):
             continue
         loaded[str(project_id)] = ProjectState(
@@ -446,6 +454,7 @@ def _load_ladders(now: float) -> dict[str, ProjectState]:
             ship_reminded=ship_reminded,
             memory_reviews=memory_reviews,
             failing_automations=failing_automations,
+            overdue_automations=overdue_automations,
         )
     return loaded
 
@@ -647,7 +656,7 @@ class ReliabilityLoop:
         state = self.state.setdefault(project.id, ProjectState(started_at=now))
         await self._check_memory_reviews(project, state, now)
         # Not a nudge about stalled work, so it runs even where those are turned off.
-        await self._check_automations(project, state)
+        await self._check_automations(project, state, now)
         await self._retire_branches(project, now)
         if not config.enabled:
             state.tickets.clear()
@@ -1298,12 +1307,16 @@ class ReliabilityLoop:
 
     # -- automations ---------------------------------------------------------
 
-    async def _check_automations(self, project: Any, state: ProjectState) -> None:
-        """Tell the Lead once when one of the project's automations starts failing to run.
+    async def _check_automations(self, project: Any, state: ProjectState, now: float) -> None:
+        """Tell the Lead once when one of the project's automations fails or stops running.
 
-        The owner's Inbox lists the failure only until a later run succeeds, and nobody
-        may look while it lasts, so the Lead hears once per failure streak.
+        The owner's Inbox lists a failure only until a later run succeeds, and a run that
+        never starts leaves nothing at all, while nobody may look. So the Lead hears once
+        per failure streak, and once per spell of not running when expected: in one message
+        when both turn up together.
         """
+        from omnigent.server.project_automations import describe_gap, not_run_since
+
         store = getattr(self.app.state, "scheduled_task_store", None)
         if store is None:
             return
@@ -1313,34 +1326,63 @@ class ReliabilityLoop:
         tasks = grouped.get(project.id, {})
         if not tasks:
             state.failing_automations.clear()
+            state.overdue_automations.clear()
             return
         ids = list(tasks)
         statuses = await asyncio.to_thread(store.list_latest_run_status_for_tasks, ids)
         reasons = await asyncio.to_thread(store.list_latest_run_error_codes_for_tasks, ids)
         failing = {task_id for task_id in ids if statuses.get(task_id) == "failed"}
-        new = sorted(failing - state.failing_automations)
-        # A streak that ended is forgotten; a new one counts as told only once it's sent.
+        moment = datetime.fromtimestamp(now, UTC)
+        # A failing task is announced as failing, never twice.
+        quiet = {
+            task_id: found
+            for task_id in ids
+            if task_id not in failing and (found := not_run_since(tasks[task_id], moment))
+        }
+        new_failing = sorted(failing - state.failing_automations)
+        new_quiet = sorted(set(quiet) - state.overdue_automations)
+        # A streak or spell that ended is forgotten; a new one counts as told once sent.
         state.failing_automations &= failing
-        if not new:
+        state.overdue_automations &= set(quiet)
+        if not new_failing and not new_quiet:
             return
         router = await router_session_id(self.app, project)
         if router is None:
             return
-        lines = [
-            f'- "{tasks[task_id].name}" (`{task_id}`): '
-            + automation_failure_reason(reasons.get(task_id))
-            for task_id in new
-        ]
+        sections: list[str] = []
+        if new_failing:
+            lines = [
+                f'- "{tasks[task_id].name}" (`{task_id}`): '
+                + automation_failure_reason(reasons.get(task_id))
+                for task_id in new_failing
+            ]
+            sections.append(
+                "An automation in this project just failed to run, and its runs will keep "
+                "failing until the cause is fixed; nobody may be watching them:\n"
+                + "\n".join(lines)
+            )
+        if new_quiet:
+            lines = []
+            for task_id in new_quiet:
+                since, gap = quiet[task_id]
+                last = datetime.fromtimestamp(since, UTC).strftime("%Y-%m-%d %H:%M UTC")
+                lines.append(
+                    f'- "{tasks[task_id].name}" (`{task_id}`): '
+                    f"hasn't run since {last}; it's due at least every {describe_gap(gap)}. "
+                    "Check that its host is "
+                    "online and that it isn't paused by mistake"
+                )
+            sections.append("Automations that haven't run when expected:\n" + "\n".join(lines))
         await self._send(
             router,
-            f"[{NOTE_PREFIX}] An automation in this project just failed to run, and its runs "
-            "will keep failing until the cause is fixed; nobody may be watching them:\n"
-            + "\n".join(lines)
+            f"[{NOTE_PREFIX}] "
+            + "\n\n".join(sections)
             + "\nTell the owner what happened and what they need to do; don't retry it "
             "yourself unless they ask. You won't hear about this streak again.",
             project.user_id,
         )
-        state.failing_automations |= set(new)
+        state.failing_automations |= set(new_failing)
+        state.overdue_automations |= set(new_quiet)
 
     async def _retire_branches(self, project: Any, now: float) -> None:
         """Merge each finished branch back into its role, then retire it; see project_branches."""

@@ -53,3 +53,18 @@ def test_overdue_after_two_longest_gaps_without_a_success() -> None:
 def test_spend_adds_only_the_task_run_sessions() -> None:
     rows = [("a", "2026-12-01", 1.5), ("b", "2026-12-01", 4.0), ("a", "2026-11-30", 0.5)]
     assert spend_by_session(rows, {"a"}) == 2.0
+
+
+def test_a_task_that_never_fired_goes_quiet_after_two_gaps() -> None:
+    from omnigent.server.project_automations import describe_gap, not_run_since
+
+    daily = "FREQ=DAILY;BYHOUR=9;BYMINUTE=0"
+    task = _task(daily, created_hours_ago=60)
+    task.last_run_at = None
+    found = not_run_since(task, NOW)
+    assert found is not None and found[1] == 24 * 3600
+    task.last_run_at = int(NOW.timestamp() - 30 * 3600)
+    assert not_run_since(task, NOW) is None
+    assert not_run_since(SimpleNamespace(name="no schedule"), NOW) is None
+    assert describe_gap(12 * 3600) == "12 hours" and describe_gap(7 * 86400) == "7 days"
+    assert describe_gap(900) == "15 minutes"

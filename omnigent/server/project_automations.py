@@ -76,6 +76,39 @@ def is_overdue(task: ScheduledTask, runs: Sequence[ScheduledTaskRun], now: datet
     return now.timestamp() - since > OVERDUE_GAP_MULTIPLE * gap
 
 
+def not_run_since(task: object, now: datetime) -> tuple[int, float] | None:
+    """When an active automation last fired, and its longest gap, if it's gone quiet.
+
+    "Quiet" is no run at all for :data:`OVERDUE_GAP_MULTIPLE` longest gaps, counted from
+    its last firing, or its creation if it never fired: a run that never started leaves
+    no failed run behind. ``None`` when it's fine, inactive, or its schedule can't tell.
+    """
+    rule = getattr(task, "rrule", None)
+    if getattr(task, "state", None) != "active" or getattr(task, "kind", None) != "automation":
+        return None
+    if not isinstance(rule, str):
+        return None
+    gap = longest_gap_seconds(rule, getattr(task, "timezone", "UTC"), now)
+    since = getattr(task, "last_run_at", None) or getattr(task, "created_at", None)
+    if gap is None or not since:
+        return None
+    if now.timestamp() - since <= OVERDUE_GAP_MULTIPLE * gap:
+        return None
+    return int(since), gap
+
+
+def describe_gap(seconds: float) -> str:
+    """A schedule's gap in plain words, e.g. "12 hours" or "7 days"."""
+    hours = seconds / 3600
+    if hours < 1:
+        return f"{max(1, round(seconds / 60))} minutes"
+    if hours < 48:
+        value = round(hours)
+        return f"{value} hour{'' if value == 1 else 's'}"
+    days = round(hours / 24)
+    return f"{days} days"
+
+
 def spend_by_session(costs: Iterable[tuple[str, str, float]], session_ids: set[str]) -> float:
     """Total spend of *session_ids* in ``(root_session_id, day, usd)`` cost rows."""
     return sum(usd for root, _day, usd in costs if root in session_ids)
