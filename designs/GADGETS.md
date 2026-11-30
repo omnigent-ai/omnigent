@@ -362,6 +362,12 @@ Grants must match the mode: a template-mode gadget takes only level `0`, a gadge
 only `1`–`3`, and changing the mode is refused while any grant exists (remove them first).
 The owner and managers keep full access in either mode.
 
+Under the `read_only` and `restricted_read_only` sharing modes a gadget takes Can view and
+"Can use as template" grants, since template use gives less than Can view, so both share modes
+stay available there; Can edit and Can manage are refused. Only gadget grants get level `0`
+this way (`GADGET_EXTRA_READ_ONLY_LEVELS`); session, automation and workflow grants stay at
+read.
+
 ### What a template grant reaches
 
 A gadget's files are split so a template grant maps to one place:

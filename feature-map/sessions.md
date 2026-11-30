@@ -427,6 +427,9 @@ the header menu), and each place is a separate entry point.
   records, which no one else sees and a copy never takes.
   A gadget is shared **as a gadget** (Can view, Can edit, Can manage) or **as a template**,
   chosen at the top of its share dialog; switching is refused while it is shared with anyone.
+  Under the read-only sharing modes (`read_only`, `restricted_read_only`) the dialog still
+  offers **Share as** → Template and template invitations, while Can edit and Can manage stay
+  unavailable.
   A template's recipients get **Copy template link** (`/gadget/template/<id>`), whose page
   offers **Use this template**, and find it under New gadget's **Shared with you**; either
   makes their own gadget from its published code and the records its revision defines as
