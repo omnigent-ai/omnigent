@@ -1721,14 +1721,14 @@ describe("seeded warm switch race", () => {
   )("keeps pending commits isolated for seed %i", async (seed) => runPendingRace(seed), 30000);
 });
 
-/** The workspace rail's mask state: CSS-hidden contents, inert rail, placeholder. */
+/** The workspace rail's mask state: skipped contents, rail inertness, placeholder. */
 function panelMaskSnapshot() {
   const rail = document.querySelector<HTMLElement>('aside[aria-label="Workspace"]');
   const inner = rail?.querySelector<HTMLElement>("[data-workspace-panel-inner]") ?? null;
   return {
     railState: rail?.getAttribute("data-state") ?? null,
     maximized: rail?.hasAttribute("data-maximized") ?? false,
-    masked: inner?.classList.contains("invisible") ?? false,
+    masked: inner?.classList.contains("[content-visibility:hidden]") ?? false,
     inert: rail?.hasAttribute("inert") ?? false,
     contentNode: rail?.querySelector<HTMLElement>("[data-workspace-panel-content]") ?? null,
     stripText: rail?.querySelector<HTMLElement>(".workspace-tab-strip")?.textContent ?? "",
@@ -1758,10 +1758,10 @@ describe("warm switch panel mask", () => {
 
     fireEvent.click(screen.getByRole("link", { name: "open beta" }));
 
-    // The contents stay mounted (same node) but are hidden, inert and behind a
+    // The contents stay mounted (same node) but are skipped behind a
     // placeholder; the mask itself performs no URL or persistence work.
     const pending = panelMaskSnapshot();
-    expect(pending).toMatchObject({ railState: "open", masked: true, inert: true });
+    expect(pending).toMatchObject({ railState: "open", masked: true, inert: false });
     expect(pending.contentNode).toBe(before.contentNode);
     expect(screen.getByText("Loading workspace…")).toBeInTheDocument();
     expect(window.location.pathname).toBe("/c/conv_b");

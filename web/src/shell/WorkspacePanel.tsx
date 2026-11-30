@@ -1578,7 +1578,7 @@ function WorkspacePanelImpl({
   for (const tabId of sideChats.tabs) {
     chatTabLabels[tabId] = subagentTabLabels[tabId] ?? `Side chat ${++sideChatNumber}`;
   }
-  const railInertRef = useInertRef<HTMLElement>((inert ?? false) || masked, railRef);
+  const railInertRef = useInertRef<HTMLElement>(inert ?? false, railRef);
   const selectedSideChat = sideChats.selected;
   const selectedSubagentId =
     selectedSideChat === null ? null : subagentSessionIdFromTab(selectedSideChat);
@@ -2220,7 +2220,12 @@ function WorkspacePanelImpl({
     >
       <div
         data-workspace-panel-inner
-        className={cn("relative flex h-full min-h-0 shrink-0 flex-col", masked && "invisible")}
+        className={cn(
+          "relative flex h-full min-h-0 shrink-0 flex-col",
+          // Skips rendering the subtree without discarding it, so a warm switch
+          // never shows the outgoing session's contents but pays no full recalc.
+          masked && "[content-visibility:hidden]",
+        )}
         style={{ width: maximized ? "100%" : width }}
       >
         {/* Left-edge horizontal resize handle — suppressed while maximized. */}
@@ -2639,12 +2644,12 @@ function WorkspacePanelImpl({
             ) : null}
           </RenderErrorBoundary>
         </div>
-        {masked && (
-          <div className="visible absolute inset-0 flex items-center justify-center text-muted-foreground">
-            <span className="text-ui">Loading workspace…</span>
-          </div>
-        )}
       </div>
+      {masked && (
+        <div className="absolute inset-0 flex items-center justify-center text-muted-foreground">
+          <span className="text-ui">Loading workspace…</span>
+        </div>
+      )}
     </aside>
   );
   return (
