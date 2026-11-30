@@ -10,7 +10,8 @@ import { cn } from "@/lib/utils";
 import { useChatPaneViewToggleHost, useChatPaneViewToggleHostRef } from "./chatPaneToolbarHost";
 
 export function ChatPaneStrip({ conversationId }: { conversationId: string }) {
-  const claim = useChatPaneViewToggleHostRef(conversationId);
+  // A fallback: a pane row that holds the switch keeps it, whichever of the two mounted last.
+  const claim = useChatPaneViewToggleHostRef(conversationId, { fallback: true });
   const [ownHost, setOwnHost] = useState<HTMLElement | null>(null);
   const viewToggleHostRef = useCallback(
     (element: HTMLElement | null) => {

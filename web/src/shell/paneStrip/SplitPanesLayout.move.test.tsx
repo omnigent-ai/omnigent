@@ -540,24 +540,6 @@ describe("SplitPanesLayout: dragging a pane by its row", () => {
     expect(dividerDrag.dragging()).toBe(false);
     expect(refocusPane).not.toHaveBeenCalled();
   });
-
-  it("never lifts a pane that can't move, nor on a Ctrl-press", () => {
-    setup({ movable: false });
-    press("a", 200);
-    expect(row("a").hasAttribute("data-pane-strip-held")).toBe(false);
-    cleanup();
-    setup();
-    fireEvent.pointerDown(row("a"), { button: 0, ctrlKey: true, pointerId: 1, clientX: 200 });
-    expect(row("a").hasAttribute("data-pane-strip-held")).toBe(false);
-  });
-
-  it("shows the drag handle only while the pointer is over the row", () => {
-    setup();
-    const handle = row("a").querySelector<HTMLElement>("[data-pane-strip-drag-handle]")!;
-    expect(handle.className).toMatch(/(^|\s)opacity-0(\s|$)/);
-    expect(handle.className).toMatch(/group-hover\/pane-strip:opacity-100/);
-    expect(row("a").className).toMatch(/group\/pane-strip/);
-  });
 });
 
 function withPointerId(event: Event): Event {

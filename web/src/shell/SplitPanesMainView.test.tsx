@@ -1,7 +1,7 @@
 import type * as CapabilitiesModule from "@/lib/capabilities";
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
 
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { FolderTreeIcon } from "lucide-react";
 import { useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -14,6 +14,7 @@ import { usePaletteCommandsStore } from "@/store/paletteCommands";
 
 import { resetAppPanes, setAppPaneTabActions, setAppPaneTitle } from "./appPanes";
 import { ChatPaneBody } from "./ChatPaneBody";
+import { ChatPaneStrip } from "./ChatPaneStrip";
 import { useSplitBesideChat, useSplitOnScreen } from "./chatPaneToolbarHost";
 import { isPaneShellEnded, resetEndedPaneShellsForTests } from "./paneShellExit";
 import { readPaneSplit, resetPaneSplitsCache, updatePaneSplit } from "./paneSplitStore";
@@ -299,6 +300,38 @@ describe("SplitPanesMainView", () => {
 
     act(() => updatePaneSplit(conversationId, () => SIDE_BY_SIDE));
     rerender(<View conversationId={conversationId} />);
+    expect(toggleHosts()).toHaveLength(1);
+  });
+
+  it("with floating panes, keeps one toolbar row on a lone pane once its split closes", async () => {
+    const conversationId = nextConversation();
+    // AppShell shows the chat card's own row only while no split is on screen.
+    function Shell() {
+      const splitOnScreen = useSplitOnScreen(conversationId);
+      return (
+        <>
+          {!splitOnScreen && <ChatPaneStrip conversationId={conversationId} />}
+          <View conversationId={conversationId} cards />
+        </>
+      );
+    }
+    const chatRowShown = () => {
+      const row = document.querySelector<HTMLElement>("[data-chat-pane-strip]");
+      return row !== null && !row.hidden;
+    };
+    const toggleHosts = () => document.querySelectorAll("[data-pane-strip-view-toggle-host]");
+    updatePaneSplit(conversationId, () => SIDE_BY_SIDE);
+    render(<Shell />);
+    expect(await screen.findByTestId(`terminal-${SHELL_ID}`)).toBeInTheDocument();
+    expect(chatRowShown()).toBe(false);
+    expect(toggleHosts()).toHaveLength(1);
+
+    act(() => {
+      updatePaneSplit(conversationId, () => ({ layout: AGENT, focusedKey: AGENT }));
+    });
+    // The chat row mounts again, after the agent's row already holds the switch.
+    await waitFor(() => expect(document.querySelector("[data-chat-pane-strip]")).not.toBeNull());
+    expect(chatRowShown()).toBe(false);
     expect(toggleHosts()).toHaveLength(1);
   });
 
