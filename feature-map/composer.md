@@ -260,8 +260,11 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   warns it may not run as a command. Offered in Claude Code native, claude-sdk,
   Codex native and codex sessions, top-level only (a sub-agent's or side chat's
   timers aren't saved), when `/v1/info` reports `session_loops`; arming also
-  needs `session_timers`, and without it the hint says loops can't be armed while
-  `/loop stop` still works. Otherwise a typed `/loop` is sent as text, so Claude
+  needs `session_timers` and `session_loop_creation`. With either disabled, the
+  hint refuses new loops while `/loop stop` still works. An uncertain save keeps
+  checking the same request before sending the first prompt; after 90 seconds it
+  reports that the loop may be running. Retrying the command in the current page
+  keeps its request ID. Without loop support, a typed `/loop` is sent as text, so Claude
   Code's own `/loop` runs in a native session. A prompt that a native harness
   records as a command (`/loop 5m /some-skill`) comes back as a command item,
   which carries no "Loop" label; it names the queued entry it settles, so it
