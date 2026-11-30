@@ -2187,9 +2187,11 @@ describe("PermissionsModal", () => {
       async (mode) => {
         const template = { ...gadget, share_mode: "template" as const, template_id: "tpl-1" };
         listGadgetMock.mockResolvedValue(grantList([grantee("bob@example.com", 0, "Bob")]));
-        render(<PermissionsModal gadget={template} open onOpenChange={() => {}} />, {
-          wrapper: createInfoWrapper({ ...TEMPLATES, sharing_mode: mode }),
-        });
+        grantShareMock.mockResolvedValue(grantee("dan@example.com", 0));
+        const { container } = render(
+          <PermissionsModal gadget={template} open onOpenChange={() => {}} />,
+          { wrapper: createInfoWrapper({ ...TEMPLATES, sharing_mode: mode }) },
+        );
         const writeText = vi.fn().mockResolvedValue(undefined);
         Object.assign(navigator, { clipboard: { writeText } });
         expect(await screen.findByText("Bob")).toBeInTheDocument();
@@ -2206,6 +2208,11 @@ describe("PermissionsModal", () => {
         await waitFor(() =>
           expect(grantShareMock).toHaveBeenCalledWith(gadgetTarget, "dan@example.com", 0, true),
         );
+        // The grant completed: the field clears, and no error is shown.
+        await waitFor(() =>
+          expect(screen.getByPlaceholderText("alice@example.com")).toHaveValue(""),
+        );
+        expect(container.querySelector("p.text-destructive")).toBeNull();
       },
     );
 
