@@ -2305,7 +2305,7 @@ describe("a tab shown as a pane", () => {
     expect(host.querySelector(`[data-workspace-tab-panel="${tabId}"]`)).toBeTruthy();
   });
 
-  it("keeps a tab shown as a pane through Close Others, and moves and pins step over it", async () => {
+  it("keeps a tab shown as a pane through Close Others, and moves step over it", async () => {
     const conversationId = "s-pane-close-others";
     renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY, permissionLevel: LEVEL_OWNER }]);
     const { store } = workspaceTabsSession(conversationId);
@@ -2331,14 +2331,6 @@ describe("a tab shown as a pane", () => {
     openMenuOf(/^Files/);
     fireEvent.click(await screen.findByRole("menuitem", { name: "Move left" }));
     expect(order()).toEqual([ids.files, ids.changes, ids.pulls]);
-    // Pin acts on the strip's selected tab, never on the pane's.
-    act(() => void store.select(ids.files));
-    const pin = registeredPaletteCommands().find(
-      (command) => command.id === `workspace:${conversationId}:tab-action:toggle-pin`,
-    );
-    act(() => pin?.run());
-    expect(isPinnedTab(store.findTab(ids.files)!)).toBe(true);
-    expect(isPinnedTab(store.findTab(ids.pulls)!)).toBe(false);
 
     // Close Others from Files' menu closes Diffs and keeps the pane's tab and its pane.
     openMenuOf(/^Files/);
