@@ -213,24 +213,16 @@ def register_permissions_routes(
         :param request: The incoming FastAPI request (for auth).
         :param session_id: Session to revoke access from,
             e.g. ``"conv_abc123"``.
-        :param target_user_id: User whose grant to revoke, in any spelling the
-            grant route accepts, or the caller's own id to leave, e.g.
-            ``"alice@example.com"``.
+        :param target_user_id: The grantee ID returned by the grant or list
+            response, or the caller's own ID to leave, e.g. ``"alice@example.com"``.
         :returns: 204 No Content.
         :raises OmnigentError: 404 if no session or no access, 403 when the
             target holds the owner grant, 400 when leaving a sub-agent
             session, 401 if unauthenticated.
         """
         user_id = _require_user(request, auth_provider)
-        canonical_id = canonical_grantee_id(auth_provider, target_user_id)
-        # Leaving needs only read access; revoking someone else needs manage. Another
-        # spelling of the caller's ID leaves too, unless that exact ID holds a grant.
+        # Leaving needs only read access; revoking someone else needs manage.
         leaving_self = target_user_id == user_id
-        if not leaving_self and canonical_id == user_id and permission_store is not None:
-            exact = await asyncio.to_thread(permission_store.get, target_user_id, session_id)
-            if exact is None:
-                leaving_self = True
-                target_user_id = canonical_id
         await _require_access(
             user_id,
             session_id,
@@ -263,10 +255,6 @@ def register_permissions_routes(
                     code=ErrorCode.INVALID_INPUT,
                 )
         existing = await asyncio.to_thread(permission_store.get, target_user_id, session_id)
-        if existing is None and not leaving_self and canonical_id != target_user_id:
-            # A grant stores the canonical ID, so the spelling it was given in removes it too.
-            target_user_id = canonical_id
-            existing = await asyncio.to_thread(permission_store.get, target_user_id, session_id)
         if existing is not None and existing.level == LEVEL_OWNER:
             raise OmnigentError(
                 "Cannot leave a session you own. Delete or archive it instead."
