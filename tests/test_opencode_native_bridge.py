@@ -28,6 +28,7 @@ from omnigent.harnesses.opencode_native.bridge import (
     update_last_applied_model,
     update_last_event_id,
     update_model_override,
+    update_opencode_session_id,
     user_opencode_config_paths,
     write_bridge_state,
     write_cost_popup_config,
@@ -130,6 +131,40 @@ def test_update_model_override(bridge_dir: Path) -> None:
 def test_update_model_override_no_state_returns_false(bridge_dir: Path) -> None:
     # No bridge state written yet (server not launched).
     assert update_model_override(bridge_dir, "x/y") is False
+
+
+def test_concurrent_bridge_updates_keep_every_change(
+    bridge_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A model update racing a TUI session switch keeps both the new root and the model."""
+    write_bridge_state(bridge_dir, _state(bridge_dir))
+    model_update_read = threading.Event()
+    root_switched = threading.Event()
+    real_read_bridge_state = bridge.read_bridge_state
+
+    def _pause_model_update_after_read(path: Path) -> OpenCodeNativeBridgeState | None:
+        state = real_read_bridge_state(path)
+        if threading.current_thread().name == "model-update":
+            model_update_read.set()
+            # Serialized updates hold the switch until this update has written.
+            root_switched.wait(timeout=0.5)
+        return state
+
+    monkeypatch.setattr(bridge, "read_bridge_state", _pause_model_update_after_read)
+    model_update = threading.Thread(
+        target=update_last_applied_model, args=(bridge_dir, "p/m"), name="model-update"
+    )
+    model_update.start()
+    try:
+        assert model_update_read.wait(timeout=5.0)
+        update_opencode_session_id(bridge_dir, "ses_next")
+        root_switched.set()
+    finally:
+        model_update.join(timeout=5.0)
+
+    loaded = real_read_bridge_state(bridge_dir)
+    assert loaded is not None
+    assert (loaded.opencode_session_id, loaded.last_applied_model) == ("ses_next", "p/m")
 
 
 def test_write_relay_bridge_config_writes_token_and_is_idempotent(bridge_dir: Path) -> None:

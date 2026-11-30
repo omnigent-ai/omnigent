@@ -1521,7 +1521,7 @@ async def test_opencode_native_web_message_keeps_forwarded_running_status(
         events = _drain_session_event_queue(_session_event_queues_ref.get(conv_id))
 
     statuses = [e.get("status") for e in events if e.get("type") == "session.status"]
-    assert "idle" not in statuses, statuses
+    assert "running" in statuses and "idle" not in statuses, statuses
 
 
 @pytest.mark.asyncio

@@ -34,10 +34,12 @@ import secrets
 import sqlite3
 import tempfile
 import urllib.parse
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
+
+from filelock import FileLock
 
 from omnigent.native import native_bridge_common
 
@@ -65,6 +67,7 @@ OPENCODE_DB_ENV_VAR = "OPENCODE_DB"
 OPENCODE_DB_FILENAME = "opencode.db"
 
 _STATE_FILE = "state.json"
+_STATE_LOCK_FILE = "state.lock"
 _AUTH_SECRET_FILE = "auth.secret"
 _XDG_DATA_DIR = "xdg-data"
 _XDG_CONFIG_DIR = "xdg-config"
@@ -838,6 +841,30 @@ def read_bridge_state(bridge_dir: Path) -> OpenCodeNativeBridgeState | None:
     )
 
 
+def _update_bridge_state(
+    bridge_dir: Path,
+    change: Callable[[OpenCodeNativeBridgeState], OpenCodeNativeBridgeState],
+) -> bool:
+    """
+    Apply *change* to the bridge state as one cross-process transaction.
+
+    The forwarder, harness transport and runner model controls each update
+    different fields; unserialized, one writer can restore another's stale value.
+
+    :param bridge_dir: Native OpenCode bridge directory.
+    :param change: Returns the updated state from the current one.
+    :returns: ``True`` when state existed and was updated, ``False`` otherwise.
+    """
+    if not bridge_dir.is_dir():
+        return False
+    with FileLock(str(bridge_dir / _STATE_LOCK_FILE), mode=0o600):
+        state = read_bridge_state(bridge_dir)
+        if state is None:
+            return False
+        write_bridge_state(bridge_dir, change(state))
+    return True
+
+
 def update_active_message_id(
     bridge_dir: Path,
     active_message_id: str | None,
@@ -853,14 +880,9 @@ def update_active_message_id(
         leaves the existing status untouched.
     :returns: None.
     """
-    state = read_bridge_state(bridge_dir)
-    if state is None:
-        return
-    import dataclasses
-
-    write_bridge_state(
+    _update_bridge_state(
         bridge_dir,
-        dataclasses.replace(
+        lambda state: replace(
             state,
             active_message_id=active_message_id,
             status=status if status is not None else state.status,
@@ -878,13 +900,9 @@ def update_opencode_session_id(bridge_dir: Path, opencode_session_id: str) -> No
     :param opencode_session_id: Root session id, e.g. ``"ses_abc"``.
     :returns: None.
     """
-    state = read_bridge_state(bridge_dir)
-    if state is None:
-        return
-    import dataclasses
-
-    write_bridge_state(
-        bridge_dir, dataclasses.replace(state, opencode_session_id=opencode_session_id)
+    _update_bridge_state(
+        bridge_dir,
+        lambda state: replace(state, opencode_session_id=opencode_session_id),
     )
 
 
@@ -896,12 +914,7 @@ def update_last_event_id(bridge_dir: Path, last_event_id: str) -> None:
     :param last_event_id: Last SSE event id, e.g. ``"evt_..."``.
     :returns: None.
     """
-    state = read_bridge_state(bridge_dir)
-    if state is None:
-        return
-    import dataclasses
-
-    write_bridge_state(bridge_dir, dataclasses.replace(state, last_event_id=last_event_id))
+    _update_bridge_state(bridge_dir, lambda state: replace(state, last_event_id=last_event_id))
 
 
 def update_model_override(bridge_dir: Path, model_override: str | None) -> bool:
@@ -920,14 +933,10 @@ def update_model_override(bridge_dir: Path, model_override: str | None) -> bool:
     :returns: ``True`` when the state existed and was updated, ``False`` when
         no bridge state is present (server not launched yet).
     """
-    state = read_bridge_state(bridge_dir)
-    if state is None:
-        return False
-    import dataclasses
-
     normalized = model_override.strip() if isinstance(model_override, str) else None
-    write_bridge_state(bridge_dir, dataclasses.replace(state, model_override=normalized or None))
-    return True
+    return _update_bridge_state(
+        bridge_dir, lambda state: replace(state, model_override=normalized or None)
+    )
 
 
 def update_last_applied_model(bridge_dir: Path, model: str | None) -> bool:
@@ -940,16 +949,10 @@ def update_last_applied_model(bridge_dir: Path, model: str | None) -> bool:
     :returns: ``True`` when the state existed and was updated, ``False`` when
         no bridge state is present.
     """
-    state = read_bridge_state(bridge_dir)
-    if state is None:
-        return False
-    import dataclasses
-
     normalized = model.strip() if isinstance(model, str) else None
-    write_bridge_state(
-        bridge_dir, dataclasses.replace(state, last_applied_model=normalized or None)
+    return _update_bridge_state(
+        bridge_dir, lambda state: replace(state, last_applied_model=normalized or None)
     )
-    return True
 
 
 def native_input_ready(session_id: str, instance: TerminalInstance) -> bool:

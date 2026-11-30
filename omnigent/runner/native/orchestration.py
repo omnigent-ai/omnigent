@@ -2177,11 +2177,18 @@ async def _auto_create_opencode_terminal(
                 fork_source_session_id=fork_source_session_id,
                 fresh=fresh,
             )
+            # Persist a newly created or forked session id so a relaunch resumes it.
             if (
                 server_client is not None
                 and opencode_session_id != launch_config.external_session_id
             ):
-                await _persist_opencode_session_id(server_client, session_id, opencode_session_id)
+                with contextlib.suppress(httpx.HTTPError):
+                    await server_client.patch(
+                        f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+                        json={"external_session_id": opencode_session_id},
+                        params={"include_usage": "false"},
+                        timeout=10.0,
+                    )
         finally:
             await client.aclose()
 
@@ -2228,9 +2235,6 @@ async def _auto_create_opencode_terminal(
             policy_evaluator=_build_opencode_policy_evaluator(
                 server_client=server_client,
                 conversation_id=session_id,
-            ),
-            on_root_session_changed=functools.partial(
-                _persist_opencode_session_id, server_client, session_id
             ),
         )
         forwarder_task = asyncio.create_task(
@@ -2339,27 +2343,6 @@ _OPENCODE_POLICY_ACTION_TO_DECISION = {
     "POLICY_ACTION_DENY": "deny",
     "POLICY_ACTION_ASK": "ask",
 }
-
-
-async def _persist_opencode_session_id(
-    server_client: httpx.AsyncClient, session_id: str, opencode_session_id: str
-) -> None:
-    """
-    Record the OpenCode root session as the session's ``external_session_id``.
-
-    A relaunch resumes this id, so it must follow a new, forked or TUI-switched session.
-
-    :param server_client: Runner's Omnigent server client.
-    :param session_id: Omnigent session id.
-    :param opencode_session_id: OpenCode root session id, e.g. ``"ses_abc"``.
-    """
-    with contextlib.suppress(httpx.HTTPError):
-        await server_client.patch(
-            f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
-            json={"external_session_id": opencode_session_id},
-            params={"include_usage": "false"},
-            timeout=10.0,
-        )
 
 
 def _build_opencode_policy_evaluator(

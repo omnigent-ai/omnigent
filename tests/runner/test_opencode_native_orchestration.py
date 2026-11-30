@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import inspect
 import subprocess
 import sys
@@ -362,31 +361,13 @@ async def test_killed_serve_mid_turn_ends_the_running_turn() -> None:
     )
 
     supervise = orchestration._supervise_opencode_forwarder
-    with contextlib.suppress(TimeoutError):
-        await asyncio.wait_for(
-            supervise("conv_1", server, forwarder),  # type: ignore[arg-type]
-            timeout=budget(10),
-        )
+    await asyncio.wait_for(
+        supervise("conv_1", server, forwarder),  # type: ignore[arg-type]
+        timeout=budget(10),
+    )
 
     statuses = [
         post["data"]["status"] for post in posts.posts if post["type"] == "external_session_status"
     ]
-    assert statuses[:1] == ["running"]
-    assert statuses[-1] in {"failed", "idle"}, statuses
-
-
-async def test_persisted_opencode_session_id_becomes_the_relaunch_target() -> None:
-    server_client = SimpleNamespace(patch=AsyncMock(side_effect=httpx.ConnectError("down")))
-
-    await orchestration._persist_opencode_session_id(
-        server_client,  # type: ignore[arg-type]
-        "conv/1",
-        "ses_next",
-    )
-
-    server_client.patch.assert_awaited_once_with(
-        "/v1/sessions/conv%2F1",
-        json={"external_session_id": "ses_next"},
-        params={"include_usage": "false"},
-        timeout=10.0,
-    )
+    assert statuses == ["running", "failed"]
+    server.close.assert_awaited_once()

@@ -21,7 +21,7 @@ from omnigent.harnesses.opencode_native.bridge import (
     read_bridge_state,
     write_bridge_state,
 )
-from omnigent.harnesses.opencode_native.client import OpenCodeEvent, OpenCodeSession
+from omnigent.harnesses.opencode_native.client import OpenCodeEvent
 from tests.opencode_v2_fixtures import load_messages
 
 _SESSION = "ses_reconnect"
@@ -50,14 +50,12 @@ class _FakeOpenCodeClient:
         self._batch_index = 0
         self.permission_replies: list[tuple[str, str, str]] = []
         self.pending_permissions: dict[str, list[dict[str, Any]]] = {}
-        self.sessions: dict[str, OpenCodeSession] = {}
-
-    async def get_session(self, session_id: str) -> OpenCodeSession | None:
-        return self.sessions.get(session_id)
+        self.history_sessions: list[str] = []
 
     async def list_messages(
         self, session_id: str, *, after_id: str | None = None
     ) -> list[dict[str, Any]]:
+        self.history_sessions.append(session_id)
         self.after_ids.append(after_id)
         if self._message_snapshot_index < len(self.message_snapshots):
             messages = self.message_snapshots[self._message_snapshot_index]
@@ -539,9 +537,8 @@ def _user_texts(server: _RecordingServerClient) -> list[str]:
     ]
 
 
-@pytest.mark.parametrize("switch", ["new", "picker"])
-async def test_tui_session_switch_moves_the_web_conversation(tmp_path: Path, switch: str) -> None:
-    """After ``/new`` or the picker, TUI turns mirror and web prompts target the new session."""
+async def test_tui_new_session_moves_the_web_conversation(tmp_path: Path) -> None:
+    """After ``/new``, TUI turns mirror, catch-up reads the new session, web prompts target it."""
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     write_bridge_state(
         tmp_path,
@@ -551,22 +548,14 @@ async def test_tui_session_switch_moves_the_web_conversation(tmp_path: Path, swi
             opencode_session_id=_SESSION,
         ),
     )
-    persisted: list[str] = []
+    fwd = _forwarder(server, opencode, bridge_dir=tmp_path)
+    opencode.messages = [
+        {"id": "msg_h1", "type": "user", "text": "earlier", "time": {"created": 1}},
+        _assistant("msg_h2", _text("earlier answer")),
+    ]
+    await fwd.seed_dedupe_from_history()
 
-    async def _persist(session_id: str) -> None:
-        persisted.append(session_id)
-
-    fwd = _forwarder(server, opencode, bridge_dir=tmp_path, on_root_session_changed=_persist)
-    if switch == "new":
-        await fwd.handle_event(_ev("session.created", sessionID="ses_next", title="New session"))
-    else:
-        opencode.sessions["ses_next"] = OpenCodeSession(id="ses_next")
-        opencode.messages = [
-            {"id": "msg_h1", "type": "user", "text": "earlier", "time": {"created": 1}},
-            _assistant("msg_h2", _text("earlier answer")),
-        ]
-    history_end = opencode.messages[-1]["id"] if opencode.messages else None
-
+    await fwd.handle_event(_ev("session.created", sessionID="ses_next", title="New session"))
     await fwd.handle_event(
         _ev(
             "session.inbox.enqueued",
@@ -578,36 +567,53 @@ async def test_tui_session_switch_moves_the_web_conversation(tmp_path: Path, swi
     await fwd.handle_event(_ev("session.inbox.delivered", sessionID="ses_next", inboxID="msg_u"))
     for event in _live_text_turn("msg_a", "new reply", session_id="ses_next"):
         await fwd.handle_event(event)
-    opencode.messages = [*opencode.messages, _assistant("msg_a", _text("new reply"))]
+    opencode.messages = [
+        {"id": "msg_u", "type": "user", "text": "in the new session", "time": {"created": 3}},
+        _assistant("msg_a", _text("new reply")),
+    ]
     await fwd.catch_up_from_history()
 
     assert _user_texts(server) == ["in the new session"]
     assert _assistant_texts(server) == ["new reply"]
-    assert opencode.after_ids[-1] == history_end
+    assert (opencode.history_sessions[-1], opencode.after_ids[-1]) == ("ses_next", None)
     state = read_bridge_state(tmp_path)
     assert state is not None and state.opencode_session_id == "ses_next"
-    assert persisted == ["ses_next"]
 
 
-async def test_prompt_in_an_unregistered_child_session_is_not_followed(tmp_path: Path) -> None:
-    """Only a root session can be the TUI's; a subagent prompt never moves the conversation."""
+def _status_edges(server: _RecordingServerClient) -> list[tuple[str, str]]:
+    return [
+        (body["data"]["status"], body["data"]["response_id"])
+        for _u, body in server.posts
+        if body["type"] == "external_session_status"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("new_session_runs", "expected"),
+    [
+        (True, [("running", "msg_old"), ("running", "msg_new"), ("idle", "msg_new")]),
+        (False, [("running", "msg_old"), ("idle", "msg_old")]),
+    ],
+)
+async def test_previous_session_finishing_never_settles_the_new_session_turn(
+    new_session_runs: bool, expected: list[tuple[str, str]]
+) -> None:
+    """A previous session's turn settles the web only while the new session is idle."""
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
-    opencode.sessions["ses_child"] = OpenCodeSession(id="ses_child", parent_id="ses_elsewhere")
-    persisted: list[str] = []
+    fwd = _forwarder(server, opencode)
+    old_turn = _live_text_turn("msg_old", "old reply")
+    new_turn = _live_text_turn("msg_new", "new reply", session_id="ses_next")
+    for event in old_turn[:2]:
+        await fwd.handle_event(event)
+    await fwd.handle_event(_ev("session.created", sessionID="ses_next", title="New session"))
+    if new_session_runs:
+        for event in new_turn[:2]:
+            await fwd.handle_event(event)
+    for event in old_turn[2:]:
+        await fwd.handle_event(event)
+    if new_session_runs:
+        for event in new_turn[2:]:
+            await fwd.handle_event(event)
 
-    async def _persist(session_id: str) -> None:
-        persisted.append(session_id)
-
-    fwd = _forwarder(server, opencode, on_root_session_changed=_persist)
-    await fwd.handle_event(
-        _ev(
-            "session.inbox.enqueued",
-            sessionID="ses_child",
-            inboxID="msg_u",
-            item={"type": "user", "payload": {"text": "subagent task"}},
-        )
-    )
-    await fwd.handle_event(_ev("session.inbox.delivered", sessionID="ses_child", inboxID="msg_u"))
-
-    assert server.posts == []
-    assert persisted == []
+    assert _status_edges(server) == expected
+    assert "old reply" in _assistant_texts(server)
