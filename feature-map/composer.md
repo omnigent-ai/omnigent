@@ -21,13 +21,15 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   the same send, history, and completion keys. Side chats and New Chat follow
   the same choice. Mobile widths always use the plain text box. It also stays
   while the editor loads, and stays if loading fails; a failed load retries on
-  window focus, at most once a minute. In this editor a paste of files becomes one
-  chip per file at the caret, named after the file it sends as. A plain-text
-  paste of 40 lines or 4,000 characters becomes a `pasted-text.txt` chip. Chips
-  show in the main chat and New Chat; side-chat pastes stay in the tray. A draft
-  that leaves the editor (switching sessions, a new-session handoff, a recovered
-  send) keeps each chip's file as a tray attachment with its `@name` text
-  unchanged.
+  window focus, at most once a minute. In this editor a paste of files adds each
+  file to the tray and puts a chip for it at the caret, named after the file it
+  sends as. A plain-text paste of 40 lines or 4,000 characters becomes a
+  `pasted-text.txt` file and chip. The tray decides what is sent: deleting a chip
+  (Backspace, undo) keeps its file, and a tile's X removes the file and leaves its
+  chip's `@name` as plain text. Chips show in the main chat and New Chat;
+  side-chat pastes go to the tray only. A draft that leaves the editor (switching
+  sessions, a new-session handoff, a recovered send) keeps its tray files, and
+  chips come back as plain `@name` text.
 - `reply-quote-cards`: with the CodeMirror editor (see `codemirror-input`),
   selecting text in a chat message and choosing **Reply** quotes it in the main
   chat's one editor, each quote a card on a line of its own. Arrow keys step over a card, and the caret never rests on one. Backspace
@@ -295,9 +297,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `new-command`: `/new` opens a blank new-session composer in the same project;
   working-directory selection follows the project's defaults, not the old session.
 - `attachments`: attach button, paste, and drop onto the transcript; chips can
-  be removed. With the CodeMirror editor, pasted files and large text are chips
-  at the caret instead (see `codemirror-input`). Supported native coding agents receive binary attachments, including
-  MP4 uploads up to 50 MiB, as local files.
+  be removed. With the CodeMirror editor, pasted files and large text also get a
+  chip at the caret (see `codemirror-input`). Supported native coding agents receive binary attachments, including
+  MP4, MOV, and WebM uploads up to 50 MiB, as local files.
   State: unsupported file type rejected without losing the message.
 - `at-mentions`: a bare `@` in the in-session or new-session composer shows a
   "Sessions" row. Opening it (click, Enter, Tab or →) shows a "Subagents" row
@@ -435,6 +437,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   (`web/src/components/composer/useComposerAddPaletteCommands.test.tsx`).
 - `mobile-labels`: on narrow screens labels collapse to icons without
   overlapping the stop button.
+- `gadget-quotes`: selecting text inside a gadget offers **Reply**, **Ask in
+  side chat** and **Add comment**; the first two quote the selection, with where it
+  is in the gadget, in the session's composer or a side chat, and the third saves a
+  comment on it in the gadget's Comments. New session opened from a full screen
+  gadget keeps the gadget full screen; its **Create session** menu holds the
+  host, permission and harness pickers in one row and starts the session there.
 
 ## How to get to it (user POV)
 
@@ -1237,6 +1245,13 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   server agent keeps the dialog open with the server's reason.
 - **`mobile-labels`, new-session composer:**
   `tests/e2e_ui/mobile/test_composer_model_label_stop_overlap.py::test_new_session_composer_collapses_labels_to_icons_on_mobile`
+- **`gadget-quotes`:** no browser test drives it.
+  `web/src/lib/gadgetComposerQuotes.test.tsx` covers quotes reaching the session's
+  composer once it can take them, `web/src/pages/ChatPage.composer.test.tsx` the
+  composer accepting a queued quote, `web/src/components/chat/SelectionPopup.test.tsx`
+  the Reply / Ask in side chat buttons, and `web/src/shell/NewChatDialog.flow.test.tsx`
+  ("starts the session from a full screen gadget's Create session menu as Start does")
+  the Create session menu.
 
 ## Gotchas
 

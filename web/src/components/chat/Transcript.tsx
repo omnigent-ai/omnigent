@@ -1,4 +1,13 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  startTransition,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { flushSync } from "react-dom";
 import { measureElement, useVirtualizer } from "@tanstack/react-virtual";
 import { useStickToBottomContext } from "use-stick-to-bottom";
@@ -16,7 +25,7 @@ import { cn } from "@/lib/utils";
 import { getCurrentAuthorId } from "@/lib/identity";
 import { hasCommandModifier } from "@/lib/hotkeys";
 import { isSystemUserContent, parseSystemMessage } from "@/lib/systemMessage";
-import { isTerminalCommandInput, isTextBlock } from "@/lib/blocks";
+import { isTerminalCommandInput, isTextBlock, orderedTranscriptItemIds } from "@/lib/blocks";
 import {
   type Bubble,
   type BubbleCache,
@@ -118,6 +127,74 @@ function isSessionMessageBubble(bubble: Bubble): boolean {
   return bubble.kind === "user" && userMessageOrigin(bubble.content) !== null;
 }
 
+function isUserTurnBubble(
+  bubble: Bubble,
+  hideSessionMessages: boolean,
+): bubble is Extract<Bubble, { kind: "user" }> {
+  return (
+    bubble.kind === "user" &&
+    !isSystemBubble(bubble) &&
+    !(hideSessionMessages && isSessionMessageBubble(bubble))
+  );
+}
+
+function* transcriptTurnChunks(
+  bubbles: readonly Bubble[],
+  previous: readonly Turn[],
+  hideSessionMessages: boolean,
+  timeExpired: () => boolean,
+): Generator<void, readonly Turn[]> {
+  let out: Turn[] | null = null;
+  let turnIndex = 0;
+  let user: Extract<Bubble, { kind: "user" }> | null = null;
+  let preview = "";
+  const finishTurn = () => {
+    if (!user) return;
+    const userText = extractUserText(user.content);
+    const responsePreview = preview.slice(0, 240);
+    const previousTurn = previous[turnIndex];
+    if (
+      previousTurn?.itemId === user.itemId &&
+      previousTurn.userText === userText &&
+      previousTurn.responsePreview === responsePreview
+    ) {
+      out?.push(previousTurn);
+    } else {
+      out ??= previous.slice(0, turnIndex);
+      out.push({ itemId: user.itemId, userText, responsePreview });
+    }
+    turnIndex++;
+  };
+  for (let index = 0; index < bubbles.length; index++) {
+    // Yield even in a long run without user turns or assistant text.
+    if (index > 0 && (index % 100 === 0 || (index % 16 === 0 && timeExpired()))) yield;
+    const bubble = bubbles[index]!;
+    if (isUserTurnBubble(bubble, hideSessionMessages)) {
+      finishTurn();
+      user = bubble;
+      preview = "";
+    } else if (user && !preview && bubble.kind === "assistant") {
+      const textItem = bubble.items.find((item) => item.kind === "text" && item.text.trim());
+      if (textItem && textItem.kind === "text") preview = textItem.text.trim();
+    }
+  }
+  finishTurn();
+  return out ?? (turnIndex === previous.length ? previous : previous.slice(0, turnIndex));
+}
+
+/** One rail tick per user turn, reusing records and the array when their previews match. */
+export function buildTranscriptTurns(
+  bubbles: readonly Bubble[],
+  previous: readonly Turn[] = [],
+  hideSessionMessages = false,
+): readonly Turn[] {
+  const chunks = transcriptTurnChunks(bubbles, previous, hideSessionMessages, () => false);
+  for (;;) {
+    const result = chunks.next();
+    if (result.done) return result.value;
+  }
+}
+
 /**
  * Keep model-facing sub-agent wake messages out of the visible row geometry.
  *
@@ -177,6 +254,7 @@ function TranscriptImpl({
   spacerMeasureRef,
 }: TranscriptProps) {
   const blocks = useChatStore((s) => s.blocks);
+  const loadedItemIds = useChatStore((s) => s.loadedItemIds);
   const pendingUserMessages = useChatStore((s) => s.pendingUserMessages);
   const failedUploads = useChatStore((s) => s.failedUploads);
   const failedInputs = useChatStore((s) => s.failedInputs);
@@ -204,8 +282,8 @@ function TranscriptImpl({
   // cache so a streaming append rebuilds only the active bubble, reusing the
   // finalized prefix by reference. Pending user messages (POSTed but not yet
   // acked) render as trailing user bubbles so the input is visible immediately.
-  // Undelivered startup messages replace their pending bubbles, above the
-  // failure notice that explains them.
+  // Undelivered startup messages replace their pending bubbles, where they
+  // were sent.
   const bubbleCacheRef = useRef<BubbleCache>(createBubbleCache());
   const bubbles = useMemo<Bubble[]>(() => {
     const committed = stripGatedSubagentRoutingChips(
@@ -226,9 +304,11 @@ function TranscriptImpl({
       failedInputs,
       getCurrentAuthorId(),
       failedUploads,
+      failedInputs.length > 0 ? orderedTranscriptItemIds(loadedItemIds, blocks) : [],
     );
   }, [
     blocks,
+    loadedItemIds,
     activeResponse,
     interruptedResponseIds,
     pendingUserMessages,
@@ -343,16 +423,12 @@ function TranscriptImpl({
   // Single nav instance shared by hotkey + buttons. System-message bubbles are
   // excluded — the hotkey is for navigating real user turns, not markers.
   // Hidden messages from other sessions aren't turns the reader can reach either.
-  const isUserTurnBubble = useCallback(
-    (b: Bubble): b is Extract<Bubble, { kind: "user" }> =>
-      b.kind === "user" &&
-      !isSystemBubble(b) &&
-      !(hideSessionMessages && isSessionMessageBubble(b)),
-    [hideSessionMessages],
-  );
   const userMessageIds = useMemo(
-    () => display.bubbles.filter(isUserTurnBubble).map((b) => b.itemId),
-    [display.bubbles, isUserTurnBubble],
+    () =>
+      display.bubbles
+        .filter((bubble) => isUserTurnBubble(bubble, hideSessionMessages))
+        .map((bubble) => bubble.itemId),
+    [display.bubbles, hideSessionMessages],
   );
   const nav = useUserMessageNav(userMessageIds, ensureItemVisible, scroller?.el);
   useMessageDeepLink(conversationId ?? null, {
@@ -361,34 +437,6 @@ function TranscriptImpl({
     ready: display.conversationId === conversationId && !!scroller?.el && !!scrollToItemRef.current,
     rangeNonce: spacerMeasureNonce,
   });
-
-  // One rail tick per real user turn, paired with a preview of the reply that
-  // followed. Mirrors the transcript's loaded window and grows lazily.
-  const turns = useMemo<Turn[]>(() => {
-    const out: Turn[] = [];
-    for (let i = 0; i < display.bubbles.length; i++) {
-      const b = display.bubbles[i];
-      if (!isUserTurnBubble(b)) continue;
-      let preview = "";
-      for (let j = i + 1; j < display.bubbles.length; j++) {
-        const next = display.bubbles[j];
-        if (isUserTurnBubble(next)) break;
-        if (next.kind === "assistant") {
-          const textItem = next.items.find((it) => it.kind === "text" && it.text.trim());
-          if (textItem && textItem.kind === "text") {
-            preview = textItem.text.trim();
-            break;
-          }
-        }
-      }
-      out.push({
-        itemId: b.itemId,
-        userText: extractUserText(b.content),
-        responsePreview: preview.slice(0, 240),
-      });
-    }
-    return out;
-  }, [display.bubbles, isUserTurnBubble]);
 
   const lastAssistantIndex = useMemo(
     () => liveCandidateAssistantIndex(display.streamBubbles),
@@ -487,6 +535,7 @@ function TranscriptImpl({
                   sessionIdle={sessionStatus === "idle"}
                   conversationId={display.conversationId}
                   hasTasks={display.hasTasks}
+                  loadingMoreHistory={display.loadingMoreHistory}
                   disableVirtualization={disableVirtualization}
                   messageId={messageId}
                   onGeometryChange={onGeometryChange}
@@ -566,8 +615,10 @@ function TranscriptImpl({
         </FloatingBannerStack>
         {/* Left-edge minimap: one tick per turn. Desktop-only. */}
         {!isMobileViewport && (
-          <TurnRail
-            turns={turns}
+          <TranscriptTurnRail
+            conversationId={display.conversationId}
+            bubbles={display.bubbles}
+            hideSessionMessages={hideSessionMessages}
             hasMoreHistory={display.hasMoreHistory}
             loadingMoreHistory={display.loadingMoreHistory}
             ensureItemVisible={ensureItemVisible}
@@ -576,6 +627,112 @@ function TranscriptImpl({
         )}
       </div>
     </TaskMarkersProvider>
+  );
+}
+
+interface TranscriptTurnRailProps {
+  conversationId: string | null;
+  bubbles: readonly Bubble[];
+  hideSessionMessages: boolean;
+  hasMoreHistory: boolean;
+  loadingMoreHistory: boolean;
+  ensureItemVisible: (id: string) => boolean;
+  activeTurnId: string | null;
+}
+
+export function TranscriptTurnRail(props: TranscriptTurnRailProps) {
+  const key = props.conversationId === null ? "landing" : `session:${props.conversationId}`;
+  return <DeferredTranscriptTurnRail key={key} {...props} />;
+}
+
+function DeferredTranscriptTurnRail(props: TranscriptTurnRailProps) {
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => startTransition(() => setReady(true)));
+    });
+    return () => cancelAnimationFrame(frame);
+  }, []);
+
+  return ready ? <TranscriptTurnRailContent {...props} /> : null;
+}
+
+function TranscriptTurnRailContent({
+  bubbles,
+  hideSessionMessages,
+  hasMoreHistory,
+  loadingMoreHistory,
+  ensureItemVisible,
+  activeTurnId,
+}: TranscriptTurnRailProps) {
+  const turnsRef = useRef<readonly Turn[]>([]);
+  const inputRef = useRef({ bubbles, hideSessionMessages });
+  const startRef = useRef<(() => void) | null>(null);
+  const [result, setResult] = useState<{
+    turns: readonly Turn[];
+    hideSessionMessages: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    let timer = 0;
+    let running = false;
+    let cancelled = false;
+    const start = () => {
+      if (running) return;
+      running = true;
+      const input = inputRef.current;
+      let deadline = 0;
+      const chunks = transcriptTurnChunks(
+        input.bubbles,
+        turnsRef.current,
+        input.hideSessionMessages,
+        () => performance.now() >= deadline,
+      );
+      const step = () => {
+        if (cancelled) return;
+        deadline = performance.now() + 4;
+        const next = chunks.next();
+        if (!next.done) {
+          timer = window.setTimeout(step, 0);
+          return;
+        }
+        turnsRef.current = next.value;
+        startTransition(() =>
+          setResult({ turns: next.value, hideSessionMessages: input.hideSessionMessages }),
+        );
+        running = false;
+        // Finish a snapshot before taking the newest input so streaming can't starve the rail.
+        if (inputRef.current !== input) start();
+      };
+      timer = window.setTimeout(step, 0);
+    };
+    startRef.current = start;
+    start();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      startRef.current = null;
+    };
+  }, []);
+  useEffect(() => {
+    if (
+      inputRef.current.bubbles === bubbles &&
+      inputRef.current.hideSessionMessages === hideSessionMessages
+    )
+      return;
+    inputRef.current = { bubbles, hideSessionMessages };
+    startRef.current?.();
+  }, [bubbles, hideSessionMessages]);
+
+  if (!result || result.hideSessionMessages !== hideSessionMessages) return null;
+  return (
+    <TurnRail
+      turns={result.turns}
+      hasMoreHistory={hasMoreHistory}
+      loadingMoreHistory={loadingMoreHistory}
+      ensureItemVisible={ensureItemVisible}
+      activeTurnId={activeTurnId}
+    />
   );
 }
 
@@ -729,6 +886,7 @@ export function VirtualBubbleList({
   sessionIdle,
   conversationId,
   hasTasks,
+  loadingMoreHistory,
   disableVirtualization,
   messageId,
   onGeometryChange,
@@ -740,6 +898,7 @@ export function VirtualBubbleList({
   sessionIdle: boolean;
   conversationId: string | null | undefined;
   hasTasks: boolean;
+  loadingMoreHistory: boolean;
   disableVirtualization: boolean;
   messageId?: string | null;
   /** Publishes virtualizer-derived geometry up to the rail/spacer. */
@@ -806,6 +965,7 @@ export function VirtualBubbleList({
   const listOffsetRef = useRef<{ el: HTMLElement; offset: number; scrollable: boolean } | null>(
     null,
   );
+  const measureListOffsetRef = useRef<((observed: boolean) => void) | null>(null);
   useLayoutEffect(() => {
     const wrapper = wrapperRef.current;
     if (!wrapper || !scrollEl) return;
@@ -823,9 +983,9 @@ export function VirtualBubbleList({
       // change, so their writes add rather than double-count.
       // Native scroll anchoring would also answer the virtualizer's own row
       // corrections, so it is off for this scroller (data-virtualized-transcript).
-      // Only the observer sees the net change per painted frame; a layout
-      // effect can catch the indicator mid unmount-and-remount. At the very
-      // top the indicator is meant to be seen, so nothing moves there.
+      // Outside a restore, only the observer sees the net change per painted
+      // frame; a layout effect can catch the indicator mid unmount-and-remount.
+      // At the very top the indicator is meant to be seen, so nothing moves there.
       // While the transcript is shorter than its viewport the column is
       // bottom-aligned, so the list's offset moves with every growth; only a
       // scrollable transcript's offset reflects content above the list.
@@ -850,8 +1010,13 @@ export function VirtualBubbleList({
       }
       setScrollMargin((prev) => (Math.abs(prev - offset) >= 1 ? offset : prev));
     };
+    measureListOffsetRef.current = measure;
     measure(false);
-    if (typeof ResizeObserver === "undefined") return;
+    if (typeof ResizeObserver === "undefined") {
+      return () => {
+        measureListOffsetRef.current = null;
+      };
+    }
     let viewportHeight = scrollEl.clientHeight;
     const observer = new ResizeObserver(() => {
       const nextViewportHeight = scrollEl.clientHeight;
@@ -864,7 +1029,10 @@ export function VirtualBubbleList({
     });
     observer.observe(scrollEl); // viewport height changes
     if (wrapper.parentElement) observer.observe(wrapper.parentElement); // content reflow above
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      measureListOffsetRef.current = null;
+    };
   }, [scrollEl, bubbles.length, hasTasks, disableVirtualization]);
 
   // Marks the scroller as virtualized so the stylesheet turns native scroll
@@ -891,6 +1059,8 @@ export function VirtualBubbleList({
   const renderedBubblesRef = useRef<readonly Bubble[]>([]);
   const renderedFirstKeyRef = useRef<string | undefined>(undefined);
   const prevFirstKeyRef = useRef<string | undefined>(undefined);
+  const previousLoadingMoreHistoryRef = useRef(false);
+  const undeliveredRowSnapshotRef = useRef<{ key: string; start: number; end: number }[]>([]);
   // Mounted rows with the offsets they hold, refreshed every render that is not
   // a prepend (react-virtual re-renders after each measurement, so this tracks
   // measured offsets) and after a prepend's own measurements below. The prepend
@@ -908,71 +1078,45 @@ export function VirtualBubbleList({
     renderedBubblesRef.current = [];
     renderedFirstKeyRef.current = undefined;
     rowSnapshotRef.current = [];
+    undeliveredRowSnapshotRef.current = [];
     prevFirstKeyRef.current = undefined;
+    previousLoadingMoreHistoryRef.current = false;
   }
-
-  const virtualizer = useVirtualizer({
-    enabled: !disableVirtualization,
-    count: bubbles.length,
-    getScrollElement: () => scrollEl,
-    // Corrected per row by measureElement; a middling bubble keeps the initial
-    // total close enough that the first paint doesn't jump.
-    estimateSize: () => 280,
-    getItemKey: (index) => {
-      const key = bubbleKey(bubbles[index]!);
-      return rowKeyAliasRef.current.get(key) ?? key;
-    },
-    gap: ROW_GAP_PX,
-    overscan: 6,
-    scrollMargin,
-    // Unrounded, unlike the library default: in-flow rows sit at their exact
-    // heights, so rounded sizes would drift each row off its virtual offset.
-    measureElement: (element, entry, instance) => {
-      const observed = entry?.borderBoxSize?.[0]?.blockSize;
-      if (observed !== undefined) return observed;
-      // On mount the library falls back to a cached size, else the rounded offsetHeight.
-      const key = instance.options.getItemKey(instance.indexFromElement(element));
-      return instance.itemSizeCache.has(key)
-        ? measureElement(element, entry, instance)
-        : element.getBoundingClientRect().height;
-    },
-  });
-
-  // A row mounted mid-scroll is only measured by its ResizeObserver, after the layout
-  // has recorded its shift. Measuring it right after the commit corrects the scroll first.
-  const measureRow = useCallback(
-    (node: HTMLDivElement | null) => {
-      virtualizer.measureElement(node);
-      if (node === null) return;
-      queueMicrotask(() => {
-        const key = node.dataset.bubbleKey;
-        if (!node.isConnected || key === undefined || virtualizer.itemSizeCache.has(key)) return;
-        // The cached offset lags scroll writes until the next scroll event, and the
-        // correction below writes an absolute position built from it.
-        const scroller = virtualizer.scrollElement;
-        if (scroller) virtualizer.scrollOffset = scroller.scrollTop;
-        virtualizer.resizeItem(Number(node.dataset.index), node.getBoundingClientRect().height);
-      });
-    },
-    [virtualizer],
-  );
+  useLayoutEffect(() => {
+    previousLoadingMoreHistoryRef.current = loadingMoreHistory;
+  }, [conversationId, loadingMoreHistory]);
 
   // An assistant bubble is keyed by its first item, so a history page that
   // continues the top turn renames it. Keep rendering it under the key its row
   // already has: React keeps the node (a remount replays the action row's hover
   // fade on every page) and react-virtual keeps the measured height.
-  // Only a prepend can rename a bubble, and a prepend always changes the first
-  // bubble's key, so the alias map is only rebuilt then.
-  const firstBubbleKey = bubbles.length > 0 ? bubbleKey(bubbles[0]!) : undefined;
+  // Undelivered copies can stay at the top across history prepends, so they
+  // cannot identify the first historical row.
+  const firstHistoricalIndex = bubbles.findIndex(
+    (bubble) => bubble.kind !== "user" || !bubble.undelivered,
+  );
+  const firstBubbleKey =
+    firstHistoricalIndex < 0 ? undefined : bubbleKey(bubbles[firstHistoricalIndex]!);
+  // A copy anchors a page only when it survives below a newly loaded historical row.
+  const fallbackRows =
+    previousLoadingMoreHistoryRef.current &&
+    !loadingMoreHistory &&
+    renderedFirstKeyRef.current === undefined &&
+    firstHistoricalIndex >= 0
+      ? undeliveredRowSnapshotRef.current.filter(
+          (row) =>
+            bubbles.findIndex((bubble) => bubbleKey(bubble) === row.key) > firstHistoricalIndex,
+        )
+      : [];
+  const previousRenderedKey = renderedFirstKeyRef.current ?? fallbackRows[0]?.key;
   if (
-    renderedFirstKeyRef.current !== undefined &&
+    previousRenderedKey !== undefined &&
     firstBubbleKey !== undefined &&
-    firstBubbleKey !== renderedFirstKeyRef.current
+    firstBubbleKey !== previousRenderedKey
   ) {
     // Flagged in render so the mount-time measurements of this commit's rows
     // (which run before the layout effect below) already see it.
     prependCommitRef.current = true;
-    virtualizer.shouldAdjustScrollPositionOnItemSizeChange = () => false;
     const aliases = rowKeyAliasRef.current;
     const renamed = renamedRowKeysRef.current;
     renamed.clear();
@@ -1006,6 +1150,80 @@ export function VirtualBubbleList({
     const key = bubbleKey(bubble);
     return rowKeyAliasRef.current.get(key) ?? key;
   };
+
+  // Finalized bubbles retain their references; only replaced objects need key checks.
+  const previousKeyBubblesRef = useRef(bubbles);
+  const keyTopologyRef = useRef({ conversationId, bubbles });
+  const previousKeyBubbles = previousKeyBubblesRef.current;
+  if (
+    keyTopologyRef.current.conversationId !== conversationId ||
+    previousKeyBubbles.length !== bubbles.length ||
+    (previousKeyBubbles !== bubbles &&
+      bubbles.some(
+        (bubble, index) =>
+          bubble !== previousKeyBubbles[index] &&
+          bubbleKey(bubble) !== bubbleKey(previousKeyBubbles[index]!),
+      ))
+  ) {
+    keyTopologyRef.current = { conversationId, bubbles };
+  }
+  previousKeyBubblesRef.current = bubbles;
+  const keyTopology = keyTopologyRef.current;
+  // Alias changes accompany a prepend/rename or conversation switch, which invalidate this too.
+  const getItemKey = useCallback(
+    (index: number) => {
+      const key = bubbleKey(keyTopology.bubbles[index]!);
+      return rowKeyAliasRef.current.get(key) ?? key;
+    },
+    [keyTopology],
+  );
+
+  const virtualizer = useVirtualizer({
+    enabled: !disableVirtualization,
+    count: bubbles.length,
+    getScrollElement: () => scrollEl,
+    // Corrected per row by measureElement; a middling bubble keeps the initial
+    // total close enough that the first paint doesn't jump.
+    estimateSize: () => 280,
+    getItemKey,
+    gap: ROW_GAP_PX,
+    overscan: 6,
+    scrollMargin,
+    // Unrounded, unlike the library default: in-flow rows sit at their exact
+    // heights, so rounded sizes would drift each row off its virtual offset.
+    measureElement: (element, entry, instance) => {
+      const observed = entry?.borderBoxSize?.[0]?.blockSize;
+      if (observed !== undefined) return observed;
+      // On mount the library falls back to a cached size, else the rounded offsetHeight.
+      const key = instance.options.getItemKey(instance.indexFromElement(element));
+      return instance.itemSizeCache.has(key)
+        ? measureElement(element, entry, instance)
+        : element.getBoundingClientRect().height;
+    },
+  });
+
+  if (prependCommitRef.current) {
+    virtualizer.shouldAdjustScrollPositionOnItemSizeChange = () => false;
+  }
+
+  // A row mounted mid-scroll is only measured by its ResizeObserver, after the layout
+  // has recorded its shift. Measuring it right after the commit corrects the scroll first.
+  const measureRow = useCallback(
+    (node: HTMLDivElement | null) => {
+      virtualizer.measureElement(node);
+      if (node === null) return;
+      queueMicrotask(() => {
+        const key = node.dataset.bubbleKey;
+        if (!node.isConnected || key === undefined || virtualizer.itemSizeCache.has(key)) return;
+        // The cached offset lags scroll writes until the next scroll event, and the
+        // correction below writes an absolute position built from it.
+        const scroller = virtualizer.scrollElement;
+        if (scroller) virtualizer.scrollOffset = scroller.scrollTop;
+        virtualizer.resizeItem(Number(node.dataset.index), node.getBoundingClientRect().height);
+      });
+    },
+    [virtualizer],
+  );
 
   // Latest bubbles/virtualizer read through refs so published callbacks keep a
   // stable identity across renders.
@@ -1150,13 +1368,17 @@ export function VirtualBubbleList({
   // edge: the page grew it at its top (the turn's earlier items), and what the
   // reader sees below it aligns to that edge, not to its start. Measured purely
   // from the virtualizer, so content above the list is irrelevant.
-  const snapshotRows = () =>
-    virtualizer
-      .getVirtualItems()
-      .flatMap((item) =>
-        typeof item.key === "string" ? [{ key: item.key, start: item.start, end: item.end }] : [],
-      );
-  if (!prependCommitRef.current) rowSnapshotRef.current = snapshotRows();
+  const snapshotRows = (undelivered: boolean) =>
+    virtualizer.getVirtualItems().flatMap((item) => {
+      const bubble = bubbles[item.index];
+      const isUndelivered = bubble?.kind === "user" && bubble.undelivered === true;
+      if (isUndelivered !== undelivered || typeof item.key !== "string") return [];
+      return [{ key: item.key, start: item.start, end: item.end }];
+    });
+  if (!prependCommitRef.current) {
+    rowSnapshotRef.current = snapshotRows(false);
+    undeliveredRowSnapshotRef.current = snapshotRows(true);
+  }
   useLayoutEffect(() => {
     // react-virtual skips its mount-time measurement while the pane counts as
     // scrolling and leaves it to a ResizeObserver that fires after paint — so
@@ -1173,19 +1395,22 @@ export function VirtualBubbleList({
         if (virtualizer.itemSizeCache.has(key) && !renamedRowKeysRef.current.has(key)) continue;
         virtualizer.resizeItem(Number(node.dataset.index), node.getBoundingClientRect().height);
       }
+      // The restore can pin before the observer delivers the list's new offset.
+      if (conversationId && restoringRef.current === conversationId)
+        measureListOffsetRef.current?.(true);
     }
     prependCommitRef.current = false;
     virtualizer.shouldAdjustScrollPositionOnItemSizeChange = undefined;
-    const firstKey = bubbles.length > 0 ? bubbleKey(bubbles[0]!) : undefined;
-    const prevFirstKey = prevFirstKeyRef.current;
-    const prevSnapshot = rowSnapshotRef.current;
-    prevFirstKeyRef.current = firstKey;
+    const prevFirstKey = prevFirstKeyRef.current ?? fallbackRows[0]?.key;
+    const prevSnapshot = fallbackRows.length > 0 ? fallbackRows : rowSnapshotRef.current;
+    prevFirstKeyRef.current = firstBubbleKey;
     // The rows as measured in this commit, for the next prepend.
-    rowSnapshotRef.current = snapshotRows();
+    rowSnapshotRef.current = snapshotRows(false);
+    undeliveredRowSnapshotRef.current = snapshotRows(true);
     // Only a prepend (grew or was renamed at the top, some earlier row still
     // present). A switch replaces the list (no row survives) — handled by the
     // mount scroll-to-bottom. Streaming appends leave the first key unchanged.
-    if (!scrollEl || prevFirstKey === undefined || firstKey === prevFirstKey) return;
+    if (!scrollEl || prevFirstKey === undefined || firstBubbleKey === prevFirstKey) return;
     const indexByKey = new Map(bubbles.map((bubble, index) => [rowKey(bubble), index]));
     const survivors = prevSnapshot.filter((row) => indexByKey.has(row.key));
     const unrenamed = survivors.find((row) => !renamedRowKeysRef.current.has(row.key));

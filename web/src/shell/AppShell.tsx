@@ -15,7 +15,6 @@ import {
   showWorkspaceTabOrChooser,
   useTabsSidebar,
 } from "@/shell/workspaceTabsRouting";
-import type { WorkspaceFileOpenOptions } from "@/shell/workspaceTabs/workspacePlaceNavigation";
 import {
   type ComponentProps,
   type CSSProperties,
@@ -150,6 +149,7 @@ import { useWorkspaceResources } from "./useWorkspaceResources";
 import { relativizeToWorkspace } from "@/hooks/useWorkspaceChangedFiles";
 import { useUiOpenFile } from "@/hooks/useUiOpenFile";
 import { citedFilePosition } from "./filePositionState";
+import { fileLinkOpenOptions, useArrivedFileLink } from "./arrivedFileLink";
 import { cn } from "@/lib/utils";
 import {
   isNativeWrapper as isNativeWrapperLabel,
@@ -176,7 +176,13 @@ import { ChatHeader } from "./ChatHeader";
 import { ProjectHomeHeaderActions, ProjectHomeTitle } from "@/projectHome/ProjectHomeHeader";
 import { projectNameFromHomePath } from "@/projectHome/projectHomeNavigation";
 import { MobileHeaderControlsProvider } from "./MobileHeaderControlsSlot";
-import type { FilePosition, OpenFileOptions, FileNavigationGuard } from "./FileViewerContext";
+import type {
+  FilePosition,
+  OpenFileOptions,
+  FileNavigationGuard,
+  PullRequestsTarget,
+  ShowPullRequestsOptions,
+} from "./FileViewerContext";
 import { revealFolderInFilesPanel } from "./FilesPanel";
 import { selectPullRequestInPanel } from "./PullRequestPanel";
 import type { ChangedSort } from "./FlatFileList";
@@ -219,6 +225,11 @@ import {
   useIsWideViewport,
 } from "./SessionOverview";
 import type { RightRailTab } from "./railTabs";
+import { requestGadgetRailTab, useGadgetRailRequest } from "@/lib/gadgetRailTabs";
+import { gadgetRailKey } from "@/gadgets/host/gadgetSession";
+import { GadgetNewSessionPanel } from "@/gadgets/ui/GadgetRailTabs";
+import { useSessionGadgets } from "@/gadgets/ui/gadgetQueries";
+import { useAdoptStartedGadgetSession } from "@/gadgets/ui/useAdoptStartedGadgetSession";
 
 /**
  * Top-level layout. The sidebar and right panels are responsive:
@@ -603,6 +614,7 @@ function AppShellImpl() {
     extensionId: string;
     gridId: string;
   }>();
+  const headerConversationId = useWarmSwitchConversationId(conversationId);
   const location = useLocation();
   const navigateTo = useNavigate();
   const rebasePath = useRebasePath();
@@ -859,6 +871,8 @@ function AppShellImpl() {
   // Sidebar open-state captured when entering full screen, so exiting can
   // restore whatever the user had (collapsed stays collapsed; open reopens).
   const sidebarOpenBeforeMaximizeRef = useRef(false);
+  // Set while a full screen left the sidebar as it was, so leaving it does too.
+  const maximizeKeptSidebarRef = useRef(false);
   // Scope of the mobile Files drawer: false = full folder tree, true =
   // changed-files-only flat list. On desktop the scope is the selected rail
   // tab (Files vs Changes); on a phone there's no tab strip, so the two FAB
@@ -904,9 +918,32 @@ function AppShellImpl() {
   const workspaceTabListRef = useRef<HTMLDivElement>(null);
   const focusWorkspaceTabsOnOpenRef = useRef(false);
   const rightPanelOpenRef = useRef(rightPanelOpen);
+  const pendingRailCollapseRef = useRef<{ conversationId: string; search: string } | null>(null);
   const localFileUrlRef = useRef<URLSearchParams | null>(null);
   rightPanelOpenRef.current = rightPanelOpen;
   const [rightPanelVisibilityAnimating, setRightPanelVisibilityAnimating] = useState(false);
+  // The rail frame follows the transcript while the router is still catching up.
+  const [restoredRail, setRestoredRail] = useState<{
+    conversationId: string | undefined;
+    canvasMode: boolean;
+  } | null>(null);
+  if (
+    restoredRail === null ||
+    restoredRail.conversationId !== headerConversationId ||
+    restoredRail.canvasMode !== canvasMode
+  ) {
+    const params =
+      headerConversationId === conversationId
+        ? searchParams
+        : new URLSearchParams(window.location.search);
+    setRestoredRail({ conversationId: headerConversationId, canvasMode });
+    // ?file= / ?comment= deep links reveal the rail even if the session left it closed.
+    // No session → no rail (false, so rail-gated effects stay quiet off session routes).
+    setRightPanelOpen(
+      headerConversationId ? restoredRailOpen(headerConversationId, canvasMode, params) : false,
+    );
+    setRightPanelVisibilityAnimating(false);
+  }
   const rightPanelMotionTimerRef = useRef<number | null>(null);
   const cancelRightPanelVisibilityMotion = useCallback(() => {
     if (rightPanelMotionTimerRef.current !== null) {
@@ -1005,7 +1042,6 @@ function AppShellImpl() {
     [conversationsData],
   );
   useSeedReadState(allConversations);
-  const headerConversationId = useWarmSwitchConversationId(conversationId);
   const header = useHeaderConversation(
     headerConversationId,
     allConversations,
@@ -1289,6 +1325,19 @@ function AppShellImpl() {
   useEffect(() => {
     if (rootSessionResolved) stickyRootRef.current = rootSessionId;
   }, [rootSessionId, rootSessionResolved]);
+  const warmRailSessionId =
+    headerConversationId !== conversationId ? header.serverConversationId : undefined;
+  const warmRailRoot = useRootSessionId(
+    warmRailSessionId ?? null,
+    warmRailSessionId ? header.activeSession?.parentSessionId : undefined,
+  );
+  const railWidthSessionId = warmRailSessionId
+    ? (warmRailRoot ??
+      (rootSessionId &&
+      cachedTreeContains(queryClient, rootSessionId, warmRailSessionId, MAX_TREE_DEPTH)
+        ? rootSessionId
+        : (header.activeSession?.parentSessionId ?? warmRailSessionId)))
+    : rootSessionId;
   const {
     panelWidth: inlinePanelWidth,
     widthInWiderWindow: inlinePanelWidthInWiderWindow,
@@ -1296,10 +1345,10 @@ function AppShellImpl() {
     handleProps: inlinePanelHandleProps,
     isDragging: inlinePanelResizing,
   } = useResizableInlinePanel(
-    rootSessionId,
+    railWidthSessionId,
     inlinePanelMinWidth,
     (sidebarOpen ? sidebarWidth : 0) + (canvasMode ? canvasReservedWidth : 0),
-    rootSessionResolved,
+    rootSessionResolved && !warmRailSessionId,
     canvasMode ? CANVAS_CONVERSATION_MIN_WIDTH : undefined,
   );
   // How many children are actively working — surfaced in the tab badge so
@@ -1547,12 +1596,8 @@ function AppShellImpl() {
     setSideChatsPanelOpen(false);
     setFilesPanelShowHidden(true);
     setFileNavigation(undefined);
-    setRightPanelVisibilityAnimating(false);
     if (!conversationId) {
-      // No session → no rail; false (not the open default) so rail-gated
-      // effects stay quiet on non-session routes.
       setRestoredWorkspace({ conversationId, canvasMode, exitedMaximized: false });
-      setRightPanelOpen(false);
       setRightRailTab(null);
       setOpenPanels([]);
       setSelectedFilePath(null);
@@ -1646,10 +1691,6 @@ function AppShellImpl() {
           ? [...restoredPanels, nextTab]
           : restoredPanels,
       );
-
-      // ?file= / ?comment= deep links reveal the rail even if this session left
-      // it closed, so the linked target isn't rendered into a collapsed panel.
-      setRightPanelOpen(restoredRailOpen(conversationId, canvasMode, searchParams));
     }
   }
   if (previousRootSessionId !== rootSessionId) setPreviousRootSessionId(rootSessionId);
@@ -1747,6 +1788,7 @@ function AppShellImpl() {
         if (!sessionJustRestored || !restoredWorkspace?.exitedMaximized) {
           sidebarOpenBeforeMaximizeRef.current = currentLayout.sidebarOpen;
         }
+        maximizeKeptSidebarRef.current = false;
         setSidebarOpen(false);
       } else if (!maximized && currentLayout.rightPanelMaximized) {
         restoreSidebarAfterMaximize();
@@ -1817,7 +1859,8 @@ function AppShellImpl() {
       // "sidechat" is a dynamic mode (a side-chat tab is selected), not a
       // gated nav tab — always valid, and never a fallback target.
       if (tab === null) return fallbackTab;
-      if (tab === "sidechat") return tab;
+      // A gadget tab is a dynamic mode too; the rail falls back itself when it goes away.
+      if (tab === "sidechat" || tab === "gadget") return tab;
       if (tab === "content-search" && serverInfo === "loading") return tab;
       if (railTabsAvailable[tab]) return tab;
       return fallbackTab;
@@ -2001,34 +2044,36 @@ function AppShellImpl() {
   // ``setSearchParams`` so it always closes over react-router's *current*
   // ``navigate`` — which is bound to the live ``locationPathname`` — rather
   // than a stale one captured at first mount (see ``showScopeView`` below).
-  const clearFileViewerUrl = useCallback(() => {
-    setSearchParams(
-      (prev) => {
-        const next = new URLSearchParams(prev);
-        next.delete("file");
-        next.delete("diff");
-        next.delete("comment");
-        next.delete("line");
-        next.delete("column");
-        next.delete("endLine");
-        next.delete("fullscreen");
-        localFileUrlRef.current = next;
-        return next;
-      },
-      { replace: true },
-    );
-  }, [setSearchParams]);
+  const clearFileViewerUrl = useCallback(
+    (clearAgents = false) => {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.delete("file");
+          next.delete("diff");
+          next.delete("comment");
+          next.delete("line");
+          next.delete("column");
+          next.delete("endLine");
+          next.delete("fullscreen");
+          if (clearAgents && next.get("panel") === "agents") next.delete("panel");
+          localFileUrlRef.current = next;
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
   // In the tabs sidebar, a ?file= link opens the file's tab at its cited line, its diff in
   // Changes, or its comment's thread, and the request leaves the URL once it's handed over.
+  // It opens as it arrived: before the sidebar choice is known, the classic one can rewrite it.
+  const arrivedFileLink = useArrivedFileLink();
   useEffect(() => {
     const tabsSession = tabsSessionRef.current;
     if (tabsSession === null || !citationPath) return;
-    const commentId = searchParams.get("comment") || undefined;
-    const options: WorkspaceFileOpenOptions = {
-      ...urlNavigation?.position,
-      ...(searchParams.get("diff") === "1" ? { view: "diff" } : {}),
-      ...(commentId !== undefined ? { commentId } : {}),
-    };
+    const link = arrivedFileLink.peek(citationPath) ?? searchParams;
+    const options = fileLinkOpenOptions(link);
     void routeToWorkspaceTabs((tabs) =>
       tabs.openWorkspaceFileLink(tabsSession, citationPath, options, "link"),
     );
@@ -2037,7 +2082,7 @@ function AppShellImpl() {
       setRightPanelOpenImmediately(true);
       // ?fullscreen=1 fills the window with the sidebar, as its Full screen button does. Arriving
       // from another session's full screen, the left sidebar it closed is the one to restore.
-      if (urlFileFullscreen && !rightPanelMaximized) {
+      if (link.get("fullscreen") === "1" && !rightPanelMaximized) {
         const leftFullScreen =
           tabsLinkRestoreRef.current !== restoredWorkspace && !!restoredWorkspace?.exitedMaximized;
         if (!leftFullScreen) sidebarOpenBeforeMaximizeRef.current = sidebarOpen;
@@ -2047,6 +2092,25 @@ function AppShellImpl() {
     }
     clearFileViewerUrl();
   }, [tabsSidebar, conversationId, citationPath, urlNavigation, clearFileViewerUrl]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Strip the incoming link only after the router owns that session.
+  useEffect(() => {
+    const pending = pendingRailCollapseRef.current;
+    if (pending?.conversationId !== headerConversationId) {
+      pendingRailCollapseRef.current = null;
+      return;
+    }
+    if (!conversationId || pending?.conversationId !== conversationId) return;
+    pendingRailCollapseRef.current = null;
+    if (pending.search !== searchParams.toString()) return;
+    clearFileViewerUrl(true);
+    setRightPanelOpenImmediately(false);
+  }, [
+    conversationId,
+    headerConversationId,
+    searchParams,
+    clearFileViewerUrl,
+    setRightPanelOpenImmediately,
+  ]);
   // The session restore the link effect above saw, so it knows the commit that restored one.
   const tabsLinkRestoreRef = useRef(restoredWorkspace);
   useEffect(() => {
@@ -2083,8 +2147,8 @@ function AppShellImpl() {
       return;
     }
     const next = !rightPanelOpen;
-    if (conversationId) {
-      writeSessionWorkspaceState(conversationId, { open: next });
+    if (headerConversationId) {
+      writeSessionWorkspaceState(headerConversationId, { open: next });
       // Remember the choice app-wide as well, so a collapsed rail stays
       // collapsed in the next chat the user opens (and on reload) until they
       // reopen it. Sessions with their own saved open-state still win over
@@ -2093,20 +2157,29 @@ function AppShellImpl() {
       // must not rewrite the remembered state.
       writeDefaultWorkspacePanelOpen(next);
     }
-    if (next) {
-      // Reopening lands back on the remembered file, so keep its URL shareable.
-      // URL-only diff/comment state intentionally stays cleared.
-      restoreSelectedFileUrl();
+    if (headerConversationId !== conversationId) {
+      const params = new URLSearchParams(window.location.search);
+      pendingRailCollapseRef.current =
+        !next && headerConversationId && hasWorkspaceUrlSignal(params)
+          ? { conversationId: headerConversationId, search: params.toString() }
+          : null;
     } else {
-      // Collapsing the rail hides the workspace, so strip the deep-
-      // link params that point into it; otherwise the URL advertises
-      // a workspace view a reload would re-open.
-      clearFileViewerUrl();
+      if (next) {
+        // Reopening lands back on the remembered file, so keep its URL shareable.
+        // URL-only diff/comment state intentionally stays cleared.
+        restoreSelectedFileUrl();
+      } else {
+        // Collapsing the rail hides the workspace, so strip the deep-
+        // link params that point into it; otherwise the URL advertises
+        // a workspace view a reload would re-open.
+        clearFileViewerUrl();
+      }
     }
     setRightPanelOpenAnimated(next);
   }, [
     rightPanelOpen,
     conversationId,
+    headerConversationId,
     clearFileViewerUrl,
     restoreSelectedFileUrl,
     setRightPanelOpenAnimated,
@@ -2121,7 +2194,8 @@ function AppShellImpl() {
     (visibleSelectedTab ?? tabList)?.focus({ preventScroll: true });
   }, []);
   const revealRightPanel = useCallback(() => {
-    if (!conversationId) return;
+    if (!headerConversationId) return;
+    pendingRailCollapseRef.current = null;
     if (tabsModeRef.current && isMobileViewport()) {
       setTabsDrawerOpen(true);
       return;
@@ -2130,11 +2204,11 @@ function AppShellImpl() {
     setExecutionLogsKey(null);
     setFilesPanelOpen(false);
     if (rightPanelOpen) return;
-    writeSessionWorkspaceState(conversationId, { open: true });
+    writeSessionWorkspaceState(headerConversationId, { open: true });
     writeDefaultWorkspacePanelOpen(true);
     setRightPanelOpenAnimated(true);
   }, [
-    conversationId,
+    headerConversationId,
     rightPanelOpen,
     setPanelInitialKey,
     setRightPanelOpenAnimated,
@@ -2285,10 +2359,23 @@ function AppShellImpl() {
   // setter stays a plain boolean flip. ``restoreSidebarAfterMaximize`` is
   // shared with the session-switch reset, which also drops out of full screen.
   const restoreSidebarAfterMaximize = useCallback(() => {
+    if (maximizeKeptSidebarRef.current) {
+      maximizeKeptSidebarRef.current = false;
+      return;
+    }
     setSidebarOpen(sidebarOpenBeforeMaximizeRef.current);
   }, [setSidebarOpen]);
+  // A gadget opened from inside Omnigent fills the screen and leaves the sidebar as it was, open
+  // or closed, and leaving full screen leaves it as the viewer then has it. A gadget tab never
+  // has a file selected, so the file URL is left alone.
+  const maximizeRightPanelKeepingSidebar = useCallback(() => {
+    if (rightPanelMaximized) return;
+    maximizeKeptSidebarRef.current = true;
+    setRightPanelMaximized(true);
+  }, [rightPanelMaximized]);
   const toggleRightPanelMaximized = useCallback(() => {
     if (!rightPanelMaximized) {
+      maximizeKeptSidebarRef.current = false;
       sidebarOpenBeforeMaximizeRef.current = sidebarOpen;
       setSidebarOpen(false);
     } else {
@@ -2585,6 +2672,31 @@ function AppShellImpl() {
     setRightPanelOpenAnimated,
     revealTabsSidebar,
   ]);
+  // A gadget tab requested for this session shows the rail too.
+  const gadgetRailRequest = useGadgetRailRequest((state) => state.requested);
+  useEffect(() => {
+    if (gadgetRailRequest !== null && gadgetRailRequest.conversationId === conversationId)
+      setRightPanelOpenAnimated(true);
+  }, [gadgetRailRequest, conversationId, setRightPanelOpenAnimated]);
+  // A session started beside a gadget shows that gadget once it is created.
+  useAdoptStartedGadgetSession();
+  // Phones list the session's gadgets in its menu, which opens one over the session.
+  const sessionGadgets = useSessionGadgets(
+    serverConversationId ?? "",
+    serverConversationId !== undefined,
+  );
+  const mobileGadgetItems = useMemo(
+    () =>
+      conversationId
+        ? (sessionGadgets ?? []).map((gadget) => ({
+            key: gadgetRailKey(gadget.id),
+            label: gadget.name,
+            onSelect: () =>
+              requestGadgetRailTab(conversationId, gadgetRailKey(gadget.id), { maximize: true }),
+          }))
+        : [],
+    [conversationId, sessionGadgets],
+  );
   // A click on the task preview or a task's marker, the agent's first plan, or opening a
   // session with tasks asks for its Tasks tab; clear the one-shot request, then show it.
   const tasksTabToOpen = useSessionTasksActions((state) => state.tasksTabToOpen);
@@ -3066,6 +3178,24 @@ function AppShellImpl() {
       setRightPanelOpenAnimated,
     ],
   );
+  // In the tabs sidebar, one PR or the list shows in a tab of its own; elsewhere, as `options` say.
+  const showPullRequests = useCallback(
+    (target: PullRequestsTarget, options: ShowPullRequestsOptions) => {
+      const tabsSession = tabsSessionRef.current;
+      if (!tabsModeRef.current || tabsSession === null) {
+        if (options.classic === "open")
+          openGithubTab(target.kind === "pull" ? target.url : undefined);
+        return;
+      }
+      void routeToWorkspaceTabs((tabs) =>
+        tabs.showWorkspacePullRequests(tabsSession, target, { background: options.background }),
+      );
+      if (options.background) return;
+      revealTabsSidebar();
+      writeSessionWorkspaceState(tabsSession, { open: true });
+    },
+    [openGithubTab, revealTabsSidebar],
+  );
 
   function openMainExecutionLog() {
     // Mobile FAB → "Execution logs" jumps straight to the main thread.
@@ -3136,6 +3266,7 @@ function AppShellImpl() {
       registerNavigationGuard,
       guardFileNavigation,
       openGithubTab,
+      showPullRequests,
       openFolder: showFilesPanel ? openFolderInFiles : undefined,
       isChangedPath,
       conversationId,
@@ -3148,6 +3279,7 @@ function AppShellImpl() {
       registerNavigationGuard,
       guardFileNavigation,
       openGithubTab,
+      showPullRequests,
       showFilesPanel,
       openFolderInFiles,
       isChangedPath,
@@ -3709,6 +3841,7 @@ function AppShellImpl() {
                       onOpenSideChats: tabsSidebar
                         ? () => showTabsTabOf("chat")
                         : openSideChatsPanel,
+                      gadgets: mobileGadgetItems,
                       onOpenMainExecutionLog: openMainExecutionLog,
                     }}
                   />
@@ -3774,6 +3907,7 @@ function AppShellImpl() {
                     mobile={mobileViewport}
                     mobileTarget={tabsDrawerTarget}
                     layout="contents"
+                    keepsScroll
                   >
                     <Suspense fallback={null}>
                       <LazyWorkspaceTabsHost
@@ -3880,6 +4014,9 @@ function AppShellImpl() {
                     onCloseTerminals={requestCloseTerminals}
                     maximized={rightPanelMaximized}
                     onToggleMaximized={toggleRightPanelMaximized}
+                    onMaximizeKeepingSidebar={maximizeRightPanelKeepingSidebar}
+                    sidebarOpen={sidebarOpen}
+                    onOpenSidebar={handleSidebarOpen}
                     permissionLevel={permissionLevel}
                     filesPanelSort={filesPanelSort}
                     onSortChange={handleFilesSortChange}
@@ -3894,6 +4031,13 @@ function AppShellImpl() {
                     subagentPanelOpener={openSubagentInPanel}
                   />
                 )}
+                {/* The gadget a New session starts from, beside its composer. */}
+                <GadgetNewSessionPanel
+                  active={!conversationId}
+                  sidebarOpen={sidebarOpen}
+                  onOpenSidebar={handleSidebarOpen}
+                  onSidebarOpenChange={setSidebarOpen}
+                />
               </div>
 
               {conversationId && workspacePanelMounted && tabsSidebar && mobileViewport && (

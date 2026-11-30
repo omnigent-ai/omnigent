@@ -8,12 +8,28 @@ declared schemas.
 
 from __future__ import annotations
 
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+from omnigent.policies.builtins import cel
 from omnigent.policies.registry import (
     get_params_schema,
     get_registry,
     is_registered_handler,
     load_registry,
     validate_factory_params,
+)
+
+_CEL_HANDLER = "omnigent.policies.builtins.cel.cel_policy"
+# OR-chained tool-name checks read tool-call fields on events that lack them.
+_UNGUARDED_TOOL_NAME_CHAIN = (
+    "("
+    + " || ".join(f'event.data.name == "tool_{index}"' for index in range(64))
+    + ') ? {"result": "DENY"} : {"result": "ALLOW"}'
 )
 
 # ── load_registry + get_registry ────────────────────────────────────────────
@@ -181,6 +197,212 @@ def test_validate_skips_unknown_handler() -> None:
         {"anything": "goes"},
     )
     assert error is None
+
+
+@pytest.mark.usefixtures("restore_recursion_limit")
+@pytest.mark.parametrize(
+    ("expression", "failing_phase"),
+    [
+        (_UNGUARDED_TOOL_NAME_CHAIN, "request"),
+        ('event.type == "tool_call" && event.data.arguments.command == "rm"', "tool_call"),
+        ('event.type == "tool_result" && event.data.missing == "x"', "tool_result"),
+        ('event.type == "response" && event.data.missing == "x"', "response"),
+        ('event.type == "llm_request" && event.data.missing == "x"', "llm_request"),
+        ('event.type == "llm_response" && event.data.missing == "x"', "llm_response"),
+        ('{"result": event.data.name == "sys_os_shell" ? "DENY" : "ALLOW"}', "request"),
+        (
+            '{"state_updates": [{"key": "count", "action": "set", "value": event.data.name}]}',
+            "request",
+        ),
+        ('int(1e309) > 0 ? {"result": "DENY"} : null', "request"),
+        ('"%100s" % "x"', "request"),
+    ],
+    ids=[
+        "unguarded-tool-name-chain",
+        "missing-tool-argument",
+        "tool-result",
+        "response",
+        "llm-request",
+        "llm-response",
+        "error-inside-result-map",
+        "error-inside-state-update-list",
+        "numeric-overflow",
+        "python-string-formatting",
+    ],
+)
+def test_validate_cel_rejects_expression_failing_on_a_phase(
+    expression: str, failing_phase: str
+) -> None:
+    """A CEL expression that fails on one event type is rejected, naming that type."""
+    load_registry()
+    error = validate_factory_params(_CEL_HANDLER, {"expression": expression})
+    assert error is not None
+    assert f"fails to evaluate a {failing_phase} event" in error
+
+
+@pytest.mark.usefixtures("restore_recursion_limit")
+def test_validate_cel_rejects_too_deeply_nested_expression() -> None:
+    """Exhausting the evaluator's recursion limit is a validation error, not a crash."""
+    load_registry()
+    error = validate_factory_params(_CEL_HANDLER, {"expression": "(" * 2000 + "true" + ")" * 2000})
+    assert error is not None
+    assert "nested too deeply to evaluate a request event" in error
+
+
+@pytest.mark.usefixtures("restore_recursion_limit")
+def test_validate_cel_rejects_syntax_error() -> None:
+    """A CEL syntax error is reported when the policy is created."""
+    load_registry()
+    error = validate_factory_params(_CEL_HANDLER, {"expression": "event.type ==== bad"})
+    assert error is not None
+    assert "compile error" in error
+
+
+@pytest.mark.usefixtures("restore_recursion_limit")
+@pytest.mark.parametrize(
+    "expression",
+    [
+        'event.type == "tool_call" && event.data.name == "sys_os_shell"'
+        ' ? {"result": "DENY"} : {"result": "ALLOW"}',
+        'event.type == "tool_call" && event.data.name == "sys_os_shell"'
+        ' && event.data.arguments.command.contains("rm") ? {"result": "DENY"} : null',
+        "event.target == 'sys_os_shell' ? {'result': 'DENY'} : null",
+        'event.type == "request" && event.data.contains("secret") ? {"result": "DENY"} : null',
+        'event.context.usage.total_cost_usd > 5.0 ? {"result": "ASK"} : null',
+        'event.context.actor.run_as.endsWith("@example.com") ? null : {"result": "DENY"}',
+        "has(event.session_state.count) && event.session_state.count > 5"
+        ' ? {"result": "DENY"} : null',
+        'event.type == "tool_call" && ' + _UNGUARDED_TOOL_NAME_CHAIN,
+        '"tool" in [' + ",".join(f'"tool_{index}"' for index in range(500)) + "]",
+        '4 % 2 == 0 ? {"result": "ALLOW"} : null',
+        '[1, 2].all(x, [3, 4].exists(y, x + y > 0)) ? {"result": "ALLOW"} : null',
+        'duration("1h30m").getMinutes() == 90 ? {"result": "ALLOW"} : 1 / 0',
+        'type(duration("1s")) == duration ? null : 1 / 0',
+        '[duration("1s")].all(value, type(value) == duration) ? null : 1 / 0',
+        "[1].all(duration, duration == 1) ? null : 1 / 0",
+    ],
+    ids=[
+        "guarded-tool-name",
+        "guarded-tool-argument",
+        "tool-target",
+        "request-text",
+        "session-cost",
+        "actor",
+        "guarded-session-state",
+        "guarded-long-chain",
+        "large-membership-list",
+        "numeric-remainder",
+        "nested-macro-bindings",
+        "duration-units",
+        "duration-type",
+        "duration-type-in-macro",
+        "duration-shadowed-in-macro",
+    ],
+)
+def test_validate_cel_accepts_expression_evaluating_on_every_phase(expression: str) -> None:
+    """Guarded expressions and engine-provided context fields pass the dry run."""
+    load_registry()
+    assert validate_factory_params(_CEL_HANDLER, {"expression": expression}) is None
+
+
+@pytest.mark.usefixtures("restore_recursion_limit")
+@pytest.mark.parametrize("macro", ["map", "filter", "all", "exists", "exists_one"])
+def test_validate_cel_aborts_nested_macros(macro: str) -> None:
+    """Nested macro work cannot reset the budget or suppress its exception."""
+    load_registry()
+    values = "[" + ",".join(str(index) for index in range(12)) + "]"
+    expression = "false" if macro.startswith("exists") else "true"
+    for depth in range(4):
+        expression = f"{values}.{macro}(item_{depth}, {expression})"
+        if macro == "filter":
+            expression += ".size() > 0"
+    if macro == "map":
+        expression += ".size() > 0"
+    error = validate_factory_params(
+        _CEL_HANDLER, {"expression": f"({expression}) || true ? null : null"}
+    )
+    assert error is not None
+    assert "validation work limit on a request event" in error
+
+
+@pytest.mark.usefixtures("restore_recursion_limit")
+@pytest.mark.parametrize(
+    ("seed", "step"),
+    [('"x"', "acc + acc"), ("[0]", "acc + acc"), ("[0]", "[acc, acc]")],
+    ids=["string", "flat-list", "shared-nested-list"],
+)
+def test_validate_cel_bounds_intermediate_values(seed: str, step: str) -> None:
+    """A short reduction must not grow large values before exhausting AST steps."""
+    load_registry()
+    values = "[" + ",".join("0" for _ in range(20)) + "]"
+    error = validate_factory_params(
+        _CEL_HANDLER, {"expression": f"{values}.reduce(acc, item, {seed}, {step})"}
+    )
+    assert error is not None
+    assert "validation work limit on a request event" in error
+
+
+@pytest.mark.usefixtures("restore_recursion_limit")
+def test_validate_cel_shares_budget_across_phases(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Even cheap phases must spend from one request-wide budget."""
+    load_registry()
+    # One null evaluation plus result inspection takes eleven interpreter steps.
+    monkeypatch.setattr(cel, "_MAX_VALIDATION_STEPS", 15)
+    error = validate_factory_params(_CEL_HANDLER, {"expression": "null"})
+    assert error is not None
+    assert "validation work limit on a tool_call event" in error
+
+
+@pytest.mark.usefixtures("restore_recursion_limit")
+def test_validate_cel_budget_is_per_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cached programs do not retain exhausted budgets or limit runtime evaluation."""
+    load_registry()
+    params = {"expression": 'event.type == "tool_call" ? {"result": "DENY"} : null'}
+    monkeypatch.setattr(cel, "_MAX_VALIDATION_STEPS", 0)
+    assert "validation work limit" in (validate_factory_params(_CEL_HANDLER, params) or "")
+    policy = cel.cel_policy(**params)
+    assert policy({"type": "tool_call"}) == {"result": "DENY", "reason": "Denied by policy."}
+    monkeypatch.setattr(cel, "_MAX_VALIDATION_STEPS", 1_000)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(
+            executor.map(lambda _: validate_factory_params(_CEL_HANDLER, params), range(4))
+        )
+    assert results == [None] * 4
+
+
+@pytest.mark.usefixtures("restore_recursion_limit")
+@pytest.mark.parametrize("extra", [0, 1])
+def test_validate_cel_source_length_boundary(extra: int) -> None:
+    """Cap source before parsing as well as work during evaluation."""
+    load_registry()
+    expression = "null".ljust(cel._MAX_VALIDATION_SOURCE_LENGTH + extra)
+    error = validate_factory_params(_CEL_HANDLER, {"expression": expression})
+    if extra:
+        assert error is not None
+        assert "expression exceeds 16384 characters" in error
+    else:
+        assert error is None
+
+
+def test_validate_cel_rejects_malformed_duration_without_blocking() -> None:
+    """Keep a parser regression's GIL-holding regex in a killable child process."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from omnigent.policies.registry import load_registry, validate_factory_params\n"
+            "load_registry()\n"
+            "expression = 'duration(\"' + 'a' * 1024 + '!\") > duration(\"1s\") ? null : null'\n"
+            f"error = validate_factory_params({_CEL_HANDLER!r}, {{'expression': expression}})\n"
+            "assert error is not None, 'Malformed duration was accepted'\n"
+            "assert 'fails to evaluate a request event' in error, error\n",
+        ],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 # ── is_registered_handler (allowlist) ──────────────────────────────

@@ -15,6 +15,12 @@
 // Session metadata and item pages are shimmed through `seedSession`
 // helpers so tests can model capped snapshots and full transcripts.
 
+import {
+  acceptedFirstInput,
+  noteSessionCreatedHere,
+  onFirstInputAccepted,
+  resetSessionCreations,
+} from "@/lib/sessionCreations";
 import type * as IdentityModule from "@/lib/identity";
 import { sideChatSettingsMutationKey } from "@/lib/sideChat";
 
@@ -40,11 +46,13 @@ import type {
   ToolGroup,
   UserMessageBlock,
 } from "@/lib/blocks";
+import { orderedTranscriptItemIds } from "@/lib/blocks";
 import type { ConversationItem, MessageItem } from "@/lib/conversationItems";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import { latestActivityErrorState } from "@/lib/sessionError";
 import { RECONNECT_BASE_MS } from "@/lib/reconnectBackoff";
 import { buildBubbles } from "@/lib/renderItems";
+import { withUncommittedUserBubbles } from "@/components/chat/chatBubbleParts";
 import {
   getSessionSlim,
   INITIAL_WINDOW_ITEMS,
@@ -2694,6 +2702,21 @@ describe("chatStore — switchTo", () => {
     });
   });
 
+  it("keeps hidden item ids in order while older history is loaded", async () => {
+    const items = Array.from({ length: INITIAL_WINDOW_ITEMS + 2 }, (_, index) => ({
+      ...userMessage(`item_${index}`, `Message ${index}`),
+      ...(index % 2 === 0 ? { is_meta: true } : {}),
+    }));
+    seedSession("conv_hidden_pages", items);
+    await useChatStore.getState().switchTo("conv_hidden_pages");
+    expect(useChatStore.getState().loadedItemIds).toEqual(
+      items.slice(-INITIAL_WINDOW_ITEMS).map((item) => item.id),
+    );
+    await useChatStore.getState().loadMoreHistory();
+    expect(useChatStore.getState().loadedItemIds).toEqual(items.map((item) => item.id));
+    expect(useChatStore.getState().blocks.length).toBeLessThan(items.length);
+  });
+
   it("keeps undelivered messages a failure re-read found while the bind snapshot was out", async () => {
     // The bind's snapshot predates the launch failure; both failure re-reads
     // land first.
@@ -4354,6 +4377,69 @@ describe("chatStore — send (first-send ordering)", () => {
     // sidebar row running without a server turn to finish it.
     expect(state.status).toBe("idle");
     expect(state.sessionStatus).toBe("idle");
+  });
+
+  it.each([
+    ["accepts", { queued: false }, ["conv_existing"]],
+    ["denies", { queued: false, denied: true }, []],
+  ])(
+    "reports a created session's first message accepted only when the server %s it",
+    async (_case, reply, expected) => {
+      useChatStore.setState({
+        conversationId: "conv_existing",
+        abortController: new AbortController(),
+        status: "idle",
+        sessionStatus: "idle",
+      });
+      noteSessionCreatedHere("conv_existing", "first");
+      const accepted: string[] = [];
+      const stop = onFirstInputAccepted((sessionId) => accepted.push(sessionId));
+      fetchMock.mockImplementation((input, init) => {
+        if (String(input).endsWith("/v1/sessions/conv_existing/events")) {
+          return mockResponse(reply);
+        }
+        return defaultFetchHandler(input, init);
+      });
+      try {
+        await useChatStore.getState().send("first", "agent_xyz");
+        expect(accepted).toEqual(expected);
+      } finally {
+        stop();
+        resetSessionCreations();
+      }
+    },
+  );
+
+  it("reports the text the server accepted, not the text the session was created with", async () => {
+    // The first send is refused; the viewer then sends something else, which is accepted. That
+    // message is the session's first accepted input, and it carries none of the first one.
+    useChatStore.setState({
+      conversationId: "conv_existing",
+      abortController: new AbortController(),
+      status: "idle",
+      sessionStatus: "idle",
+    });
+    noteSessionCreatedHere("conv_existing", "gadget request");
+    const accepted: [string, string | null][] = [];
+    const stop = onFirstInputAccepted((sessionId, text) => accepted.push([sessionId, text]));
+    let reply: Record<string, unknown> = { queued: false, denied: true };
+    fetchMock.mockImplementation((input, init) => {
+      if (String(input).endsWith("/v1/sessions/conv_existing/events")) {
+        return mockResponse(reply);
+      }
+      return defaultFetchHandler(input, init);
+    });
+    try {
+      await useChatStore.getState().send("gadget request", "agent_xyz");
+      expect(accepted).toEqual([]);
+      reply = { queued: false };
+      await useChatStore.getState().send("something else", "agent_xyz");
+      expect(accepted).toEqual([["conv_existing", "something else"]]);
+      expect(acceptedFirstInput("conv_existing")).toBe("something else");
+    } finally {
+      stop();
+      resetSessionCreations();
+    }
   });
 
   it("does not settle a later active chat when an old denied send resolves after navigation", async () => {
@@ -10417,6 +10503,65 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
     });
 
     it.each([
+      ["failed", false],
+      ["is still waiting", true],
+    ])(
+      "rereads the Files panel once the sandbox is ready, after a read that %s",
+      async (_case, pending) => {
+        // A still-waiting read is answered, with stale data, only after the reread lands.
+        const lateAnswers: (() => void)[] = [];
+        const readBeforeLaunch = () =>
+          pending
+            ? new Promise((resolve) => {
+                lateAnswers.push(() => resolve({ available: false }));
+              })
+            : Promise.reject(new Error("409 "));
+        const observe = (queryKey: string[]) => {
+          const read = vi
+            .fn()
+            .mockImplementationOnce(readBeforeLaunch)
+            .mockResolvedValue({ available: true });
+          const observer = new QueryObserver(client, {
+            queryKey,
+            queryFn: read,
+            staleTime: 60_000,
+          });
+          onTestFinished(observer.subscribe(() => {}));
+          return read;
+        };
+        const keys = [
+          ["workspace-environment", "conv_abc"],
+          ["workspace-changed-files", "conv_abc"],
+          ["workspace-all-files", "conv_abc", ""],
+        ];
+        const reads = keys.map(observe);
+        const otherSessionRead = observe(["workspace-environment", "other-session"]);
+        await tick();
+
+        handleSessionEvent({
+          type: "session_sandbox_status",
+          conversationId: "conv_abc",
+          stage: "ready",
+          error: null,
+        });
+
+        await vi.waitFor(() => {
+          for (const queryKey of keys) {
+            expect(client.getQueryData(queryKey)).toEqual({ available: true });
+          }
+        });
+        expect(lateAnswers).toHaveLength(pending ? keys.length + 1 : 0);
+        for (const answer of lateAnswers) answer();
+        await tick();
+        for (const queryKey of keys) {
+          expect(client.getQueryData(queryKey)).toEqual({ available: true });
+        }
+        for (const read of reads) expect(read).toHaveBeenCalledTimes(2);
+        expect(otherSessionRead).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.each([
       ["clears it when the launch moved on", "provisioning", null],
       ["keeps it while the launch still asks", "action_required", "Sign in."],
     ] as const)(
@@ -15362,6 +15507,88 @@ describe("chatStore — pumpStreamEvents frame batching", () => {
   const setState = useChatStore.setState as unknown as Parameters<typeof pumpStreamEvents>[3];
   const getState = useChatStore.getState as unknown as Parameters<typeof pumpStreamEvents>[4];
 
+  it.each([
+    { section: "still open", speakFirst: false, closeWithText: false, onScreen: false },
+    { section: "closed by text", speakFirst: false, closeWithText: true, onScreen: false },
+    { section: "already on screen", speakFirst: false, closeWithText: false, onScreen: true },
+    { section: "after text in the reply", speakFirst: true, closeWithText: false, onScreen: false },
+  ])(
+    "tags a streamed thought with its item when the item arrives (section $section)",
+    async ({ speakFirst, closeWithText, onScreen }) => {
+      const question = userMessage("resp_question", "Question");
+      useChatStore.setState({ conversationId: "conv_thought", blocks: itemsToBlocks([question]) });
+      const sink = pushableStream();
+      const manual = manualScheduler();
+      const pump = pumpStreamEvents(
+        "conv_thought",
+        sink.stream,
+        new AbortController(),
+        setState,
+        getState,
+        manual.scheduler,
+      );
+      sink.push(sse("response.created", { id: "resp_thought", status: "in_progress", output: [] }));
+      if (speakFirst) sink.push(sse("response.output_text.delta", { delta: "Let me check. " }));
+      sink.push(sse("response.reasoning.started", {}));
+      sink.push(sse("response.reasoning_text.delta", { delta: "plan the answer\n" }));
+      if (closeWithText) sink.push(sse("response.output_text.delta", { delta: "Answer" }));
+      if (onScreen) {
+        await vi.waitFor(() => expect(manual.pending()).toBe(true));
+        manual.fire();
+        expect(useChatStore.getState().blocks.map((block) => block.type)).toContain(
+          "reasoning_start",
+        );
+      }
+      sink.push(
+        sse("response.output_item.done", {
+          item: {
+            id: "rs_thought",
+            type: "reasoning",
+            status: "completed",
+            response_id: "resp_thought",
+            content: [{ type: "reasoning_text", text: "plan the answer\n" }],
+            summary: [],
+          },
+        }),
+      );
+      sink.push("data: [DONE]\n\n");
+      sink.close();
+      await pump;
+
+      // The thought still renders once, from its deltas, now tagged with the persisted item,
+      // while its block identity stays in flight for reconnect and dedupe.
+      const blocks = useChatStore.getState().blocks;
+      expect(blocks.filter((block) => block.type === "reasoning_block")).toEqual([]);
+      expect(blocks.find((block) => block.type === "reasoning_start")).toMatchObject({
+        ctx: { itemId: null },
+        streamedItemId: "rs_thought",
+      });
+      const bubbles = buildBubbles(blocks, null);
+      expect(bubbles.find((bubble) => bubble.kind === "assistant")?.itemIds).toContain(
+        "rs_thought",
+      );
+      // Placed the way the transcript does, from the fetched order extended by live blocks.
+      const placed = withUncommittedUserBubbles(
+        bubbles,
+        [],
+        [
+          {
+            pendingId: "pending_first",
+            content: [],
+            precedingItemIds: ["rs_thought", question.id],
+            followingItemIds: [],
+          },
+        ],
+        null,
+        [],
+        orderedTranscriptItemIds(useChatStore.getState().loadedItemIds, blocks),
+      );
+      expect(
+        placed.map((bubble) => (bubble.kind === "assistant" ? "reply" : bubble.itemId)),
+      ).toEqual([question.id, "reply", "pending_first"]);
+    },
+  );
+
   it("coalesces multiple buffered blocks into one in-order append per frame", async () => {
     useChatStore.setState({ conversationId: "conv_batch", blocks: [] });
     const sink = pushableStream();
@@ -19132,6 +19359,154 @@ describe("chatStore — startStreamPump reconnect loop", () => {
   function gapUser(prefix: string, idx: number): ConversationItem {
     return userMessage(`${prefix}_${idx.toString().padStart(4, "0")}`, `${prefix} ${idx}`);
   }
+
+  it.each([
+    { fetched: "with a visible anchor", fetchedCount: 2 },
+    { fetched: "hidden only", fetchedCount: 1 },
+  ])(
+    "keeps fetched history before a reconnect page that overlaps only live items ($fetched)",
+    async ({ fetchedCount }) => {
+      const [hidden, anchor] = [{ ...gapUser("hidden", 0), is_meta: true }, gapUser("anchor", 0)];
+      // More than a page arrived over the live stream: rendered, but never fetched.
+      const live = Array.from({ length: SESSION_HISTORY_PAGE_SIZE + 5 }, (_, i) =>
+        gapUser("live", i),
+      );
+      const gap = gapUser("gap", 0);
+      // Streamed after the reconnect page was read, so the page doesn't have it.
+      const late = gapUser("late", 0);
+      seedSession("conv_live_gap", [hidden, anchor, ...live]);
+      const sinks = routeStreamOpens();
+      const controller = new AbortController();
+      useChatStore.setState({
+        conversationId: "conv_live_gap",
+        abortController: controller,
+        blocks: itemsToBlocks([hidden, anchor, ...live, late]),
+        loadedItemIds: [hidden.id, anchor.id].slice(0, fetchedCount),
+        hasMoreHistory: false,
+        oldestItemId: hidden.id,
+      });
+      const loop = startStreamPump("conv_live_gap", controller, setState, getState);
+      await drainAsync();
+      seedSessionItems("conv_live_gap", [hidden, anchor, ...live, gap]);
+      sinks[0]!.error();
+      await drainAsync();
+      expect(sinks).toHaveLength(2);
+
+      const state = useChatStore.getState();
+      expect(state.loadedItemIds).toEqual([hidden, anchor, ...live, gap].map((item) => item.id));
+      const placed = withUncommittedUserBubbles(
+        buildBubbles(state.blocks, state.activeResponse),
+        [],
+        [
+          {
+            pendingId: "pending_first",
+            content: [],
+            precedingItemIds: [hidden.id],
+            followingItemIds: [anchor.id],
+          },
+        ],
+        null,
+        [],
+        orderedTranscriptItemIds(state.loadedItemIds, state.blocks),
+      );
+      expect(
+        placed.slice(0, 2).map((bubble) => (bubble.kind === "user" ? bubble.itemId : null)),
+      ).toEqual(["pending_first", anchor.id]);
+
+      const last = sinks[1]!;
+      last.push("data: [DONE]\n\n");
+      last.close();
+      await drainAsync(2);
+      await loop;
+    },
+  );
+
+  it("keeps a streamed thought exactly once when its answer is still streaming across a reconnect", async () => {
+    const question = gapUser("question", 0);
+    const thought = {
+      id: "rs_gap",
+      type: "reasoning",
+      status: "completed",
+      response_id: "resp_gap",
+      content: [{ type: "reasoning_text", text: "plan the answer\n" }],
+      summary: [],
+    } as ConversationItem;
+    seedSession("conv_thought_gap", [question]);
+    const sinks = routeStreamOpens();
+    const controller = new AbortController();
+    useChatStore.setState({
+      conversationId: "conv_thought_gap",
+      abortController: controller,
+      blocks: itemsToBlocks([question]),
+    });
+    const loop = startStreamPump("conv_thought_gap", controller, setState, getState);
+    await drainAsync();
+    const first = sinks[0]!;
+    first.push(sse("response.created", { id: "resp_gap", status: "in_progress", output: [] }));
+    first.push(sse("response.reasoning.started", {}));
+    first.push(sse("response.reasoning_text.delta", { delta: "plan the answer\n" }));
+    first.push(sse("response.output_item.done", { item: thought }));
+    first.push(sse("response.output_text.delta", { delta: "Answer so far" }));
+    await drainAsync();
+    expect(useChatStore.getState().activeResponse?.state).toBe("streaming");
+
+    // The answer is still streaming when the connection drops; history now holds the thought.
+    seedSessionItems("conv_thought_gap", [question, thought]);
+    first.error();
+    await drainAsync();
+    expect(sinks).toHaveLength(2);
+    const thoughts = useChatStore
+      .getState()
+      .blocks.filter(
+        (block) =>
+          (block.type === "reasoning_chunk" && block.text.includes("plan the answer")) ||
+          (block.type === "reasoning_block" && block.reasoningText.includes("plan the answer")),
+      );
+    expect(thoughts).toHaveLength(1);
+
+    const last = sinks[1]!;
+    last.push("data: [DONE]\n\n");
+    last.close();
+    await drainAsync(2);
+    await loop;
+  });
+
+  it.each([5, 100])(
+    "retains hidden item ids after a reconnect gap of %i items",
+    async (gapLength) => {
+      const preGap = Array.from({ length: 30 }, (_, index) => gapUser("pre_hidden", index));
+      const windowItems = preGap.slice(-SESSION_HISTORY_PAGE_SIZE);
+      seedSession("conv_hidden_gap", preGap);
+      const sinks = routeStreamOpens();
+      const controller = new AbortController();
+      useChatStore.setState({
+        conversationId: "conv_hidden_gap",
+        abortController: controller,
+        blocks: itemsToBlocks(windowItems),
+        loadedItemIds: windowItems.map((item) => item.id),
+        hasMoreHistory: true,
+        oldestItemId: windowItems[0]!.id,
+      });
+      const loop = startStreamPump("conv_hidden_gap", controller, setState, getState);
+      await drainAsync();
+      const gap = Array.from({ length: gapLength }, (_, index) => ({
+        ...gapUser("gap_hidden", index),
+        ...(index === gapLength - 2 ? { is_meta: true } : {}),
+      }));
+      seedSessionItems("conv_hidden_gap", [...preGap, ...gap]);
+      sinks[0]!.error();
+      await drainAsync();
+      const expected = gapLength > 80 ? gap.slice(-INITIAL_WINDOW_ITEMS) : [...windowItems, ...gap];
+      expect(useChatStore.getState().loadedItemIds).toEqual(expected.map((item) => item.id));
+      expect(
+        useChatStore.getState().blocks.some((block) => block.ctx.itemId === gap.at(-2)!.id),
+      ).toBe(false);
+      sinks[1]!.push("data: [DONE]\n\n");
+      sinks[1]!.close();
+      await drainAsync(2);
+      await loop;
+    },
+  );
 
   it("backfills a multi-page disconnect gap until it reaches the rendered transcript", async () => {
     // 30 committed items; the rendered window is the newest 20.

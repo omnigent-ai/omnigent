@@ -12,7 +12,9 @@ from connectrpc.code import Code
 from connectrpc.errors import ConnectError
 
 from omnigent.api.workspace.v1alpha1 import workspace_pb2 as pb
+from omnigent.host.git_worktree import WorktreeError, validate_branch_name
 from omnigent.runner import pr_resource
+from omnigent.runner.github_lookup import MAX_PULL_REQUEST_URLS
 from omnigent.runner.github_review_fields import (
     COMMENT_KINDS,
     COMMENT_REVIEW_EVENT,
@@ -37,6 +39,20 @@ MAX_LABEL_SEARCH_CHARACTERS = 256
 MAX_SEARCH_CHARACTERS = MAX_LABEL_SEARCH_CHARACTERS
 _COMPLETION_KINDS = frozenset({pb.COMPLETION_KIND_MENTION, pb.COMPLETION_KIND_REFERENCE})
 MAX_IMAGE_URL_CHARACTERS = 2048
+# A ref name's limit on common filesystems.
+MAX_BRANCH_NAME_BYTES = 255
+# GitHub's limit on a comment or review body, which the host also checks.
+MAX_COMMENT_BODY_CHARACTERS = pr_resource._MAX_BODY_CHARS
+_BODY_METHODS = frozenset(
+    {
+        "AddPendingReviewComment",
+        "EditComment",
+        "SubmitPendingReview",
+        "SubmitReview",
+        "SubmitReviewVerdict",
+        "UpdatePendingReviewComment",
+    }
+)
 _LONG_PULL_REQUEST_URL = (
     f"The pull request URL is longer than {MAX_PULL_REQUEST_URL_CHARACTERS} characters"
 )
@@ -108,6 +124,17 @@ def refuse_unserved_request(method: str, request: Any) -> None:
         reason = f"The label search is longer than {MAX_LABEL_SEARCH_CHARACTERS} characters"
     elif method in {"SearchReviewers", "SearchCompletions"}:
         reason = _search_refusal(method, request)
+    elif method == "LookupPullRequest":
+        reason = _named_url_refusal(request.pr_url)
+    elif method == "GetPullRequestListStats":
+        reason = _list_stats_refusal(request.pr_urls)
+    elif method == "ListBranchPullRequests":
+        reason = _branch_refusal(request.branch)
+    elif (
+        method == "GetPullRequestNativeStack"
+        and len(request.pr_url) > MAX_PULL_REQUEST_URL_CHARACTERS
+    ):
+        reason = _LONG_PULL_REQUEST_URL
     elif method == "EnableAutoMerge":
         reason = _auto_merge_refusal(request)
     elif method == "ReadPullRequestImage":
@@ -147,6 +174,35 @@ def _search_refusal(method: str, request: Any) -> str | None:
     return None
 
 
+def _named_url_refusal(pr_url: str) -> str | None:
+    if not pr_url:
+        return "Expected a pull request URL"
+    if len(pr_url) > MAX_PULL_REQUEST_URL_CHARACTERS:
+        return _LONG_PULL_REQUEST_URL
+    return None
+
+
+def _list_stats_refusal(pr_urls: Any) -> str | None:
+    """Why a list-stats read can't be sent: no URLs, too many, or one empty or too long."""
+    if not 1 <= len(pr_urls) <= MAX_PULL_REQUEST_URLS:
+        return f"Ask for 1 to {MAX_PULL_REQUEST_URLS} pull requests"
+    return next(filter(None, (_named_url_refusal(url) for url in pr_urls)), None)
+
+
+def _branch_refusal(branch: str) -> str | None:
+    """Why ``branch`` can't name a branch, by git's ref rules and its length limit."""
+    if len(branch.encode()) > MAX_BRANCH_NAME_BYTES:
+        return f"The branch name is longer than {MAX_BRANCH_NAME_BYTES} bytes"
+    # ``git check-ref-format --branch`` refuses it; it names the checkout, not a branch.
+    if branch == "HEAD":
+        return "branch name must not be 'HEAD'"
+    try:
+        validate_branch_name(branch)
+    except WorktreeError as exc:
+        return str(exc)
+    return None
+
+
 def _review_refusal(method: str, request: Any) -> str | None:
     """Why a review or comment change's fields are malformed, or ``None``."""
     if method in _EVENTS and request.event not in _EVENTS[method]:
@@ -164,4 +220,6 @@ def _review_refusal(method: str, request: Any) -> str | None:
         return "Expected a GitHub reaction, such as THUMBS_UP"
     if method in _DIGEST_METHODS and not SHA256.fullmatch(request.expected_body_sha256):
         return "Expected the text's SHA-256"
+    if method in _BODY_METHODS and len(request.body) > MAX_COMMENT_BODY_CHARACTERS:
+        return f"A comment can be at most {MAX_COMMENT_BODY_CHARACTERS} characters"
     return None
