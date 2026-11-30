@@ -115,8 +115,9 @@ def test_unstreamed_retained_records_do_not_block_the_checkpoint(id_field: str) 
     """Retained IDs include hook summaries and attachments the CLI never streams."""
     transcript = ClaudeCompactionTranscript()
     transcript.observe({"type": "user", "uuid": "seen", "message": {"content": "Read @file.txt"}})
+    transcript.observe({"type": "assistant", "uuid": "reply", "message": {"content": "done"}})
     preserved = {"anchor_uuid": "summary", "uuids": ["seen"]}
-    preserved[id_field] = ["seen", "unstreamed-hook-summary"]
+    preserved[id_field] = ["seen", "unstreamed-hook-summary", "reply"]
     transcript.observe(
         {
             "type": "system",
@@ -131,7 +132,49 @@ def test_unstreamed_retained_records_do_not_block_the_checkpoint(id_field: str) 
     assert transcript.checkpoint_since(0) == [
         {"type": "message", "role": "user", "content": "summary"},
         {"type": "message", "role": "user", "content": "Read @file.txt"},
+        {"type": "message", "role": "assistant", "content": "done"},
     ]
+
+
+@pytest.mark.parametrize(
+    ("tail", "expected"),
+    [
+        ("kept-2", ["summary", "kept-1", "kept-2"]),
+        ("hook-summary", ["summary", "kept-1", "kept-2"]),
+    ],
+)
+def test_retained_segment_spans_head_to_tail_or_boundary(tail: str, expected: list[str]) -> None:
+    transcript = ClaudeCompactionTranscript()
+    for uuid in ["old", "kept-1", "kept-2"]:
+        transcript.observe({"type": "user", "uuid": uuid, "message": {"content": uuid}})
+    _compact(transcript, {"anchor_uuid": "summary", "head_uuid": "kept-1", "tail_uuid": tail})
+    checkpoint = transcript.checkpoint_since(0)
+    assert checkpoint is not None
+    assert [entry["content"] for entry in checkpoint] == expected
+
+
+@pytest.mark.parametrize(("head", "tail"), [("unseen", "kept"), ("kept", "old")])
+def test_inconsistent_retained_segment_withholds_the_checkpoint(head: str, tail: str) -> None:
+    """An unseen head or a tail before the head cannot be trusted, and must not raise."""
+    transcript = ClaudeCompactionTranscript()
+    for uuid in ["old", "kept"]:
+        transcript.observe({"type": "user", "uuid": uuid, "message": {"content": uuid}})
+    _compact(transcript, {"anchor_uuid": "summary", "head_uuid": head, "tail_uuid": tail})
+    assert transcript.checkpoint_since(0) is None
+
+
+def _compact(transcript: ClaudeCompactionTranscript, segment: dict[str, str]) -> None:
+    transcript.observe(
+        {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "uuid": "boundary",
+            "compact_metadata": {"preserved_segment": segment},
+        }
+    )
+    transcript.observe(
+        {"type": "user", "uuid": "summary", "isSynthetic": True, "message": {"content": "summary"}}
+    )
 
 
 def test_multiple_compactions_only_export_the_latest_complete_boundary() -> None:

@@ -104,8 +104,11 @@ class ClaudeCompactionTranscript:
                 return None
             # The tail is often a hook-summary record; the segment then runs to the boundary.
             uuids = ordered[ordered.index(preserved["head_uuid"]) :]
-            if preserved.get("tail_uuid") in self._messages:
-                uuids = uuids[: uuids.index(preserved["tail_uuid"]) + 1]
+            tail = preserved.get("tail_uuid")
+            if isinstance(tail, str) and tail in uuids:
+                uuids = uuids[: uuids.index(tail) + 1]
+            elif tail in self._messages:
+                return None  # the tail precedes the head: inconsistent metadata
         # Retained IDs also name hook summaries and attachments, which never reach stdout.
         # shortcut: an unstreamed retained message is dropped too; require the IDs once
         # the CLI marks which ones are conversation messages.
@@ -123,6 +126,11 @@ class ClaudeCompactionTranscript:
         if anchor == boundary.get("uuid"):
             return retained, {}
         return None
+
+    def invalidate(self) -> None:
+        """Withhold checkpoints until the next complete compaction."""
+        self._boundary = None
+        self._valid_checkpoint = False
 
     def checkpoint_since(self, generation: int) -> list[Message] | None:
         """Return current context only after a new, complete summary arrives.
@@ -149,7 +157,12 @@ def compaction_transport(
     class CapturingTransport(SubprocessCLITransport):
         async def read_messages(self) -> AsyncIterator[Message]:
             async for frame in super().read_messages():
-                transcript.observe(frame)
+                try:
+                    transcript.observe(frame)
+                except Exception:
+                    # Checkpoints are best-effort; a recorder fault must not end the session.
+                    logger.warning("Failed to record Claude compaction frame", exc_info=True)
+                    transcript.invalidate()
                 yield frame
 
     async def streaming_prompt() -> AsyncIterator[Message]:
