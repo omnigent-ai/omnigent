@@ -13,6 +13,21 @@ import * as commandPaletteModule from "./CommandPalette";
 import { CommandPalette } from "./CommandPalette";
 import type { WorkspaceHistoryFacts } from "./workspaceCommands/model";
 import { useWorkspaceHistoryCommands } from "./workspaceCommands/useWorkspaceHistoryCommands";
+import type * as ServerOriginModule from "@/lib/serverOrigin";
+import type { Session } from "@/lib/types";
+import { FileActionHost } from "./fileCommands/FileActionHost";
+import { publishFocusedFile, useFocusedFileStore } from "./fileCommands/focusedFile";
+import { WORKSPACE_FILES_NOT_SHARED_REASON } from "./fileCommands/model";
+import { resolveFileCommandTarget } from "./fileCommands/target";
+import { useFileCommands } from "./fileCommands/useFileCommands";
+import { useFilePaletteCommands } from "./fileCommands/useFilePaletteCommands";
+import { FileViewerContext } from "./FileViewerContext";
+
+// The test origin is localhost, where sharing is unavailable; the Share file cases are remote.
+vi.mock("@/lib/serverOrigin", async (importOriginal) => ({
+  ...(await importOriginal<typeof ServerOriginModule>()),
+  isCurrentServerLocal: () => false,
+}));
 
 const navigate = vi.fn();
 vi.mock("@/lib/routing", () => ({
@@ -1660,5 +1675,83 @@ describe("CommandPalette reopened during its exit animation", () => {
     await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     // Radix returns focus just after the content unmounts.
     await vi.waitFor(() => expect(editor).toHaveFocus());
+  });
+});
+
+/** The viewer's context for the session whose file the Share file cases share. */
+const SHARE_FILE_VIEWER = {
+  openFile: vi.fn(),
+  registerNavigationGuard: () => () => {},
+  openGithubTab: vi.fn(),
+  isChangedPath: () => false,
+  conversationId: "conv_1",
+  workspaceRoot: "/repo",
+  workspaceHome: null,
+  sessionHostId: null,
+};
+
+describe("CommandPalette — Share file", () => {
+  /** A surface listing the viewed file's actions in ⌘K, with no Share of its own there. */
+  function ViewedFile() {
+    useFilePaletteCommands("viewer", useFileCommands("docs/guide.md"), true);
+    return null;
+  }
+
+  afterEach(() => useFocusedFileStore.setState({ target: null, element: null }));
+
+  async function openWithFocusedRow(shareWorkspaceFiles: boolean) {
+    // ⌘K lists the commands features offer only with the tabs sidebar.
+    serverInfo.mockReturnValue({
+      session_search_scope: true,
+      single_user: false,
+      sharing_mode: "on",
+      features: { workspace_sidebar_v2: true },
+    });
+    const queryClient = new QueryClient();
+    queryClient.setQueryData<Partial<Session>>(["session", "conv_1"], {
+      id: "conv_1",
+      permissionLevel: 4,
+      parentSessionId: null,
+      workspace: "/repo",
+      shareWorkspaceFiles,
+    });
+    render(
+      <FileViewerContext.Provider value={SHARE_FILE_VIEWER}>
+        <ViewedFile />
+        <FileActionHost />
+      </FileViewerContext.Provider>,
+      { wrapper: withQueryClient(queryClient) },
+    );
+    // The Files tree row for the same file the viewer shows has keyboard focus.
+    const row = document.createElement("button");
+    document.body.append(row);
+    onTestFinished(() => row.remove());
+    const target = resolveFileCommandTarget("docs/guide.md", {
+      root: "/repo",
+      hostId: null,
+      conversationId: "conv_1",
+    });
+    act(() => {
+      row.focus();
+      publishFocusedFile(row, target);
+    });
+    renderPalette({}, queryClient);
+    fireEvent.change(screen.getByTestId("command-palette-input"), {
+      target: { value: "Share file" },
+    });
+    return screen.findAllByRole("option", { name: /^Share file/ });
+  }
+
+  it("lists one Share file, the focused row's, once the workspace's files are shared", async () => {
+    const shares = await openWithFocusedRow(true);
+    expect(shares).toHaveLength(1);
+    expect(shares[0]).not.toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("greys the focused row's Share file with how to share the workspace's files", async () => {
+    const shares = await openWithFocusedRow(false);
+    expect(shares).toHaveLength(1);
+    expect(shares[0]).toHaveAttribute("aria-disabled", "true");
+    expect(shares[0].textContent).toContain(WORKSPACE_FILES_NOT_SHARED_REASON);
   });
 });
