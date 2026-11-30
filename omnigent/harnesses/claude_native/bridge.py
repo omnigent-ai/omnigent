@@ -50,6 +50,7 @@ import shlex
 import socket
 import socketserver
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -338,6 +339,7 @@ _TMUX_READY_SLOW_BOOT_TIMEOUT_S = 180.0
 # server starved by parallel worker boots on a large worktree can stall
 # past 5s while still healthy, and a shorter budget kills the delivery.
 _TMUX_SEND_TIMEOUT_S = 10.0
+_TMUX_PROCESS_START_RETRY_S = 1.0
 # Claude Code renders this prompt glyph in its input box once the TUI
 # is interactive. We poll ``capture-pane`` for it before injecting the
 # first message so keystrokes typed during Claude's boot aren't dropped.
@@ -6590,6 +6592,37 @@ class _UnixHTTPConnection(HTTPConnection):
         self.sock = sock
 
 
+def _run_tmux_client(cmd: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+    """Run one tmux client, retrying only resource failures before it starts."""
+    from omnigent.inner.terminal import _is_transient_tmux_process_start_error
+
+    deadline = time.monotonic() + timeout
+    timeout_s = timeout
+    while True:
+        _check_injection_cancelled()
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            break
+        except OSError as exc:
+            # A failed spawn sent no keys; a started command must never be replayed.
+            remaining_s = deadline - time.monotonic()
+            if not _is_transient_tmux_process_start_error(exc) or remaining_s <= 0:
+                raise
+            time.sleep(min(_TMUX_PROCESS_START_RETRY_S, remaining_s))
+            _check_injection_cancelled()
+            timeout_s = deadline - time.monotonic()
+            if timeout_s <= 0:
+                raise
+    with proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_s)
+        except BaseException:
+            proc.kill()
+            proc.wait()
+            raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
 def _run_tmux(socket_path: str, *args: str, allow_missing_target: bool = False) -> None:
     """
     Invoke ``tmux -S <socket_path> <args...>`` and raise on failure.
@@ -6618,13 +6651,7 @@ def _run_tmux(socket_path: str, *args: str, allow_missing_target: bool = False) 
         args = ("copy-mode", "-q", "-t", target, ";", *args)
     cmd = ["tmux", "-S", socket_path, *args]
     try:
-        proc = subprocess.run(
-            cmd,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=_TMUX_SEND_TIMEOUT_S,
-        )
+        proc = _run_tmux_client(cmd, timeout=_TMUX_SEND_TIMEOUT_S)
     except subprocess.TimeoutExpired as exc:
         delivery_diagnostics.record_tmux_failure(operation, timeout_s=_TMUX_SEND_TIMEOUT_S)
         raise RuntimeError(f"tmux command timed out after {_TMUX_SEND_TIMEOUT_S}s") from exc
