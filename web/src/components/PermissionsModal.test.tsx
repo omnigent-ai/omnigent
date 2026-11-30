@@ -2169,7 +2169,7 @@ describe("PermissionsModal", () => {
     });
 
     it.each(["read_only", "restricted_read_only"] as const)(
-      "doesn't offer template mode where sharing is %s",
+      "offers template mode where sharing is %s",
       async (mode) => {
         listGadgetMock.mockResolvedValue(grantList([]));
         render(<PermissionsModal gadget={gadget} open onOpenChange={() => {}} />, {
@@ -2178,12 +2178,12 @@ describe("PermissionsModal", () => {
         expect(
           await screen.findByRole("heading", { name: "Share this gadget" }),
         ).toBeInTheDocument();
-        expect(screen.queryByRole("combobox", { name: "Share as" })).toBeNull();
+        expect(screen.getByRole("combobox", { name: "Share as" })).toBeInTheDocument();
       },
     );
 
     it.each(["read_only", "restricted_read_only"] as const)(
-      "keeps an existing template's link where sharing is %s",
+      "grants template use on a template where sharing is %s",
       async (mode) => {
         const template = { ...gadget, share_mode: "template" as const, template_id: "tpl-1" };
         listGadgetMock.mockResolvedValue(grantList([grantee("bob@example.com", 0, "Bob")]));
@@ -2199,7 +2199,13 @@ describe("PermissionsModal", () => {
             expect.stringMatching(/\/gadget\/template\/tpl-1$/),
           ),
         );
-        expect(screen.queryByPlaceholderText("alice@example.com")).toBeNull();
+        fireEvent.change(screen.getByPlaceholderText("alice@example.com"), {
+          target: { value: "dan@example.com" },
+        });
+        fireEvent.click(screen.getByRole("button", { name: /grant/i }));
+        await waitFor(() =>
+          expect(grantShareMock).toHaveBeenCalledWith(gadgetTarget, "dan@example.com", 0, true),
+        );
       },
     );
 
