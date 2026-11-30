@@ -45,6 +45,7 @@ import {
 import { paneCornersSetting } from "@/shell/settingsCommands";
 import { usePaneCorners } from "@/shell/useFloatingPanes";
 import { useViewerId } from "@/hooks/useViewerId";
+import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { useProactiveAgentSettings } from "@/hooks/useProactiveAgentSettings";
 import {
   ArchiveRestoreIcon,
@@ -75,6 +76,7 @@ import {
   UserCogIcon,
   XIcon,
   ClockIcon,
+  SearchIcon,
 } from "lucide-react";
 import { useTheme } from "next-themes";
 import { PageScroll } from "@/components/PageScroll";
@@ -3343,9 +3345,25 @@ function ImportSection() {
   );
 }
 
+/** Wait after the last keystroke before searching archived sessions. */
+const ARCHIVED_SEARCH_DEBOUNCE_MS = 300;
+
+/** The Archived list's empty state for the active search and project filter. */
+function archivedEmptyMessage(searchQuery: string, project: string | undefined): string {
+  if (searchQuery) {
+    return project
+      ? `No archived sessions in this project match “${searchQuery}”.`
+      : `No archived sessions match “${searchQuery}”.`;
+  }
+  return project ? "No archived sessions in this project." : "No archived sessions.";
+}
+
 function ArchivedSection() {
   // `undefined` = all projects; a name scopes the list to that project.
   const [project, setProject] = useState<string | undefined>(undefined);
+  // Matches titles and message text server-side, as the sidebar and ⌘K search do.
+  const [searchInput, setSearchInput] = useState("");
+  const searchQuery = useDebouncedValue(searchInput.trim(), ARCHIVED_SEARCH_DEBOUNCE_MS);
   const [retentionDays, setRetentionDays] = useState<number | null>(() => readRetentionDays());
   const [deleteExpiredOpen, setDeleteExpiredOpen] = useState(false);
   const bulkDelete = useBulkDeleteConversations();
@@ -3378,7 +3396,7 @@ function ArchivedSection() {
   // The unfiltered view can request only archives across all accessible sessions.
   // Keep includeArchived for older servers that ignore visibility.
   const listQuery = useConversations(
-    "",
+    searchQuery,
     true,
     undefined,
     project,
@@ -3469,6 +3487,18 @@ function ArchivedSection() {
         title={ARCHIVED_SESSIONS_ENTRY.label}
         description={ARCHIVED_SESSIONS_ENTRY.description}
       >
+        <div className="mb-3 flex h-8 max-w-md items-center gap-2 rounded-lg border border-border px-2.5">
+          <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+          <input
+            {...settingsControlProps(ARCHIVED_SESSIONS_ENTRY, "search")}
+            type="search"
+            data-testid="archived-search"
+            placeholder="Search archived sessions…"
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
+            className="min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-muted-foreground/50"
+          />
+        </div>
         <div className="mb-4 flex flex-wrap items-center gap-x-6 gap-y-2">
           <div className="flex items-center gap-2">
             <label htmlFor="archived-retention" className="text-ui text-muted-foreground">
@@ -3637,12 +3667,31 @@ function ArchivedSection() {
         )}
 
         {listQuery.isLoading ? (
-          <p className="text-ui text-muted-foreground">Loading…</p>
+          <p className="text-ui text-muted-foreground">{searchQuery ? "Searching…" : "Loading…"}</p>
+        ) : listQuery.isError && archived.length === 0 ? (
+          // A timed-out search must not read as "no matches".
+          <div className="flex items-center gap-3">
+            <p className="text-ui text-muted-foreground">
+              {searchQuery
+                ? "Couldn't search archived sessions."
+                : "Couldn't load archived sessions."}
+            </p>
+            <Button
+              {...settingsControlProps(ARCHIVED_SESSIONS_ENTRY, "retry")}
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="archived-retry"
+              onClick={() => void listQuery.refetch()}
+            >
+              Retry
+            </Button>
+          </div>
         ) : archived.length === 0 && !listQuery.hasNextPage ? (
           // Definitive empty only when there are no archived rows AND no further
           // pages to fetch.
           <p className="text-ui text-muted-foreground">
-            {project ? "No archived sessions in this project." : "No archived sessions."}
+            {archivedEmptyMessage(searchQuery, project)}
           </p>
         ) : (
           <>
@@ -3677,9 +3726,11 @@ function ArchivedSection() {
               // onto later pages, so a page with none isn't the end. Offer to page
               // forward instead of dead-ending on the definitive empty state.
               <p className="text-ui text-muted-foreground">
-                {project
-                  ? "No archived sessions in this project on this page."
-                  : "No archived sessions on this page."}
+                {searchQuery
+                  ? "No matching archived sessions on this page."
+                  : project
+                    ? "No archived sessions in this project on this page."
+                    : "No archived sessions on this page."}
               </p>
             )}
             {/* Keep the pager visible whenever more pages exist, independent of the
@@ -3969,10 +4020,13 @@ function ArchivedRow({
             className="gap-1.5 dark:bg-secondary dark:hover:bg-secondary/80"
             data-testid="unarchive-conversation"
             disabled={busy}
+            // Unarchiving drops this row from the list before the request settles, and
+            // react-query skips mutate's own callbacks once the row unmounts.
             onClick={() =>
-              archive.mutate(
-                { id: conversation.id, archived: false },
-                { onSuccess: () => navigate(`/c/${conversation.id}`) },
+              void archive.mutateAsync({ id: conversation.id, archived: false }).then(
+                () => navigate(`/c/${conversation.id}`),
+                // useArchiveConversation already reports the failure.
+                () => undefined,
               )
             }
           >

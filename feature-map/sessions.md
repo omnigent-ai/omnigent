@@ -159,7 +159,9 @@ the header menu), and each place is a separate entry point.
   (`web/src/shell/projectCommands/ProjectActionHost.test.tsx`,
   `web/src/shell/NewProjectButton.test.tsx`).
 - `archive`: archived sessions leave the main list and appear in the archived
-  view, which can be filtered by project and paged. On a server with worktree
+  view (Settings › Archived), which can be searched by title or message text,
+  filtered by project, and paged. A search with no match names the query;
+  clearing it restores the list. On a server with worktree
   cleanup, archiving a session that has a git worktree first asks whether to
   also delete the worktree (the branch is kept); Remember my choice saves the
   answer, which Settings → Git can change later. Archiving a session whose agent
@@ -194,7 +196,8 @@ the header menu), and each place is a separate entry point.
   interleaved comments and existing attachments; removing a quote keeps its comments.
   Live side chats accept pasted images in every reply text field.
 - `unarchive`: offered on archived rows, in bulk selection, and in the header
-  menu of an archived session. An archived session opened from ⌘K search or a
+  menu of an archived session. Unarchiving a row in Settings › Archived opens
+  the restored session. An archived session opened from ⌘K search or a
   link also gets its row on the live sidebar views while it is open, outside
   Pinned and project folders, so you can unarchive it from that row. A shared
   session opened from search lists on All and Shared, without Unarchive unless
@@ -1114,9 +1117,13 @@ plain `uv run pytest`, which starts a private server for the test.
   covered in `web/src/shell/Sidebar.openSession.test.tsx`. Direct link,
   manually: archive one of your sessions, paste its `/c/<id>` URL into a new
   tab, and expect its row in the sidebar with Unarchive on hover.
-- **`unarchive`, Archived view row and bulk selection:** web unit coverage
-  only. Manually: archive a session, open the archived view, choose Unarchive
-  on the row, and expect the session back in the main list.
+- **`archive`, Archived view search, and `unarchive` from its row:**
+  `tests/e2e_ui/sessions/test_archived_search.py::test_search_finds_an_archived_session_and_unarchives_it`
+  searches Settings › Archived (no match, clear, combined with a project), then
+  unarchives a match and lands in the restored session.
+- **`unarchive`, Archived view bulk selection:** web unit coverage only.
+  Manually: archive two sessions, open the archived view, choose Select, pick
+  both, and choose Unarchive; expect both back in the main list.
 - **`unarchive`, Undo toast:**
   `tests/e2e_ui/sessions/test_sidebar_lifecycle.py::test_sidebar_session_organization_round_trip`
   archives two sessions and restores both to Mine through Undo, including after
