@@ -4514,9 +4514,14 @@ describe("chatStore — navigate-first first send (B1/B2 regressions)", () => {
     expect(posts).toHaveLength(1);
   });
 
-  it.each(["pending_first", null])(
-    "binds an accepted managed first input without posting or retaining an unsent draft",
-    async (clearedPendingId) => {
+  it.each<[string | null, string]>([
+    ["pending_first", "review"],
+    [null, "review"],
+    ["pending_first", "tools:review"],
+    [null, "tools:review"],
+  ])(
+    "binds an accepted managed first input (%s, %s) without posting or retaining an unsent draft",
+    async (clearedPendingId, name) => {
       seedSession("conv_real");
       const { tempConvId, pendingMsgTempId } = beginLocalConversation(
         "/review the parser",
@@ -4550,7 +4555,7 @@ describe("chatStore — navigate-first first send (B1/B2 regressions)", () => {
       handleSessionEvent({
         type: "slash_command",
         kind: "skill",
-        name: "review",
+        name,
         arguments: "the parser",
         output: null,
         agentName: "claude-native-ui",
@@ -12200,10 +12205,10 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       expect(useChatStore.getState().pendingUserMessages).toEqual([]);
     });
 
-    const command = (clearedPendingId: string | null): StreamEvent => ({
+    const command = (clearedPendingId: string | null, name = "review"): StreamEvent => ({
       type: "slash_command",
       kind: "skill",
-      name: "review",
+      name,
       arguments: "the parser",
       output: null,
       agentName: "claude-native-ui",
@@ -12250,45 +12255,60 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       expect(useChatStore.getState().pendingUserMessages).toEqual([mine]);
     });
 
-    it("uses only a unique posted local command after correlation expires", () => {
-      const typed = {
-        ...mine,
-        content: [{ type: "input_text" as const, text: "/review the parser" }],
-      };
-      const draft = {
-        ...typed,
-        tempId: "draft",
-        initialDraft: { text: "/review the parser", files: [] },
-      };
-      const inflight = { ...typed, tempId: "inflight", posted: false };
-      useChatStore.setState({ pendingUserMessages: [mine, queuedRun, draft, inflight, typed] });
-      handleSessionEvent(command(null));
-      expect(useChatStore.getState().pendingUserMessages).toEqual([
-        mine,
-        queuedRun,
-        draft,
-        inflight,
-      ]);
-      // A duplicate receipt cannot settle the next identical submission.
-      useChatStore.setState({ pendingUserMessages: [typed] });
-      handleSessionEvent(command(null));
-      expect(useChatStore.getState().pendingUserMessages).toEqual([typed]);
-    });
+    it.each(["review", "tools:review"])(
+      "uses only a unique posted local command after correlation expires (%s)",
+      (name) => {
+        const typed = {
+          ...mine,
+          content: [{ type: "input_text" as const, text: "/review the parser" }],
+        };
+        const draft = {
+          ...typed,
+          tempId: "draft",
+          initialDraft: { text: "/review the parser", files: [] },
+        };
+        const inflight = { ...typed, tempId: "inflight", posted: false };
+        useChatStore.setState({ pendingUserMessages: [mine, queuedRun, draft, inflight, typed] });
+        handleSessionEvent(command(null, name));
+        expect(useChatStore.getState().pendingUserMessages).toEqual([
+          mine,
+          queuedRun,
+          draft,
+          inflight,
+        ]);
+        // A duplicate receipt cannot settle the next identical submission.
+        useChatStore.setState({ pendingUserMessages: [typed] });
+        handleSessionEvent(command(null, name));
+        expect(useChatStore.getState().pendingUserMessages).toEqual([typed]);
+      },
+    );
 
-    it("leaves ambiguous duplicates and another author's command alone", () => {
-      const typed = {
-        ...mine,
-        author: "owner@example.com",
-        content: [{ type: "input_text" as const, text: "/review the parser" }],
-      };
-      const later = { ...typed, tempId: "later", pendingId: "pending_later" };
-      useChatStore.setState({ pendingUserMessages: [typed, later] });
-      handleSessionEvent(command(null));
-      expect(useChatStore.getState().pendingUserMessages).toEqual([typed, later]);
-      useChatStore.setState({ settledCommandIds: [], pendingUserMessages: [typed] });
-      handleSessionEvent({ ...command(null), createdBy: "editor@example.com" } as StreamEvent);
-      expect(useChatStore.getState().pendingUserMessages).toEqual([typed]);
-    });
+    it.each(["review", "tools:review"])(
+      "leaves ambiguous duplicates and another author's command alone (%s)",
+      (name) => {
+        const typed = {
+          ...mine,
+          author: "owner@example.com",
+          content: [{ type: "input_text" as const, text: "/review the parser" }],
+        };
+        const later = {
+          ...typed,
+          tempId: "later",
+          pendingId: "pending_later",
+          content: [{ type: "input_text" as const, text: `/${name} the parser` }],
+        };
+        useChatStore.setState({ pendingUserMessages: [typed, later] });
+        handleSessionEvent(command(null, name));
+        expect(useChatStore.getState().pendingUserMessages).toEqual([typed, later]);
+        useChatStore.setState({ settledCommandIds: [], pendingUserMessages: [typed] });
+        handleSessionEvent({
+          ...command(null),
+          name,
+          createdBy: "editor@example.com",
+        } as StreamEvent);
+        expect(useChatStore.getState().pendingUserMessages).toEqual([typed]);
+      },
+    );
 
     it("settles a command whose receipt beat its POST acknowledgement", async () => {
       useChatStore.setState({
