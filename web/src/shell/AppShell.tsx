@@ -1068,8 +1068,7 @@ function AppShellImpl() {
   const forkSourceReady = !forkSourceSessionId || scopedForkSourceSession !== null;
   // While a warm switch pends (store switched, router not committed), the rail
   // frame already shows the incoming session but its contents still render the
-  // outgoing session's tabs, file and tree — mask them until the commit lands.
-  // Even a matching file can't skip it: tabs, shells and hosts can still differ.
+  // outgoing session's — mask them until the commit lands, matching file or not.
   const workspacePanelMasked = headerConversationId !== conversationId;
   useEffect(() => {
     if (

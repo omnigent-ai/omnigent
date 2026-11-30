@@ -26,7 +26,6 @@ import {
   useCallback,
   useContext,
   useEffect,
-  useLayoutEffect,
   useRef,
   useState,
 } from "react";
@@ -74,6 +73,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { BrowserPane } from "@/components/BrowserPane/BrowserPane";
 import { browserViewId, useBrowserTabs } from "@/hooks/useBrowserTabs";
 import { useInertRef } from "@/hooks/useInertRef";
+import { WorkspaceMaskPlaceholder, useMaskFocusPark } from "./WorkspaceMaskPlaceholder";
 import { requestSandboxWake } from "@/hooks/useSandboxAutoWake";
 import { useWorkspaceTabHotkeys } from "@/hooks/useWorkspaceTabHotkeys";
 import { useSideChats } from "@/hooks/useSideChats";
@@ -1580,15 +1580,7 @@ function WorkspacePanelImpl({
     chatTabLabels[tabId] = subagentTabLabels[tabId] ?? `Side chat ${++sideChatNumber}`;
   }
   const railInertRef = useInertRef<HTMLElement>(inert ?? false, railRef);
-  const maskPlaceholderRef = useRef<HTMLDivElement>(null);
-  // Keyboard focus can sit in the outgoing session's contents when the mask
-  // begins; skipped contents can't hold it, so park it on the placeholder.
-  useLayoutEffect(() => {
-    if (!masked) return;
-    if (railRef.current?.contains(document.activeElement) === true) {
-      maskPlaceholderRef.current?.focus();
-    }
-  }, [masked]);
+  const maskPlaceholderRef = useMaskFocusPark(masked, railRef);
   const selectedSideChat = sideChats.selected;
   const selectedSubagentId =
     selectedSideChat === null ? null : subagentSessionIdFromTab(selectedSideChat);
@@ -2185,6 +2177,7 @@ function WorkspacePanelImpl({
       aria-label="Workspace"
       ref={railInertRef}
       aria-hidden={!open}
+      tabIndex={-1}
       // The resize hook can starve the rail to width 0 while it stays mounted;
       // marking it collapsed keeps index.css's safe-area padding off it so a
       // zero-width rail can't paint a ghost bg-card strip on native shells.
@@ -2655,19 +2648,7 @@ function WorkspacePanelImpl({
           </RenderErrorBoundary>
         </div>
       </div>
-      {masked && (
-        <div
-          ref={maskPlaceholderRef}
-          role="status"
-          aria-busy="true"
-          tabIndex={-1}
-          className="absolute inset-0 flex items-center justify-center text-muted-foreground focus:outline-none"
-        >
-          <span className="text-ui">Loading workspace…</span>
-          {/* The native browser view paints above the DOM, so it must hide too. */}
-          <SuppressBrowserView />
-        </div>
-      )}
+      {masked && <WorkspaceMaskPlaceholder ref={maskPlaceholderRef} />}
     </aside>
   );
   return (

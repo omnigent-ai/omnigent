@@ -1822,9 +1822,7 @@ describe("warm switch panel mask", () => {
       openFiles: ["beta.txt"],
     });
     const browserSetSuppressed = vi.fn().mockResolvedValue({ ok: true });
-    (window as unknown as { omnigentDesktop?: unknown }).omnigentDesktop = {
-      browserSetSuppressed,
-    };
+    vi.stubGlobal("omnigentDesktop", { browserSetSuppressed });
     renderHeaderPage(false, [], true, "?file=alpha.txt");
     await screen.findByText("alpha transcript");
     await waitFor(() => expect(panelMaskSnapshot().railState).toBe("open"));
@@ -1839,7 +1837,6 @@ describe("warm switch panel mask", () => {
     fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
     // ...and reappears once the commit lifts the mask.
     expect(browserSetSuppressed.mock.calls).toEqual([[true], [false]]);
-    delete (window as unknown as { omnigentDesktop?: unknown }).omnigentDesktop;
   });
 
   it("keeps focus out of the masked contents while pending", async () => {
@@ -1869,6 +1866,10 @@ describe("warm switch panel mask", () => {
     // The panel parks rail focus on its placeholder; the composer's own
     // switch effect may also claim it — either way nothing masked keeps it.
     expect(rail?.contains(document.activeElement)).toBe(false);
+    const composer = document.querySelector<HTMLElement>("[data-composer-input]");
+    expect([screen.queryByText("Loading workspace…")?.parentElement, composer]).toContain(
+      document.activeElement,
+    );
   });
 
   it("leaves a collapsed incoming rail unmasked", async () => {
