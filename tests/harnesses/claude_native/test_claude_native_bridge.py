@@ -13238,6 +13238,7 @@ class _EditableComposer:
         pane_rows: int | None = None,
         box_rows: int | None = None,
         unavailable_clear_captures: int = 0,
+        swallowed_enters: int = 0,
     ) -> None:
         """
         :param draft: Text the person left in the box.
@@ -13255,6 +13256,7 @@ class _EditableComposer:
             taller draft keeps its end under a "↑ N more" opening rule.
         :param unavailable_clear_captures: Captures that fail after clearing
             starts; readiness captures remain readable.
+        :param swallowed_enters: Leading Enters ignored, leaving the draft in the box.
         """
         self.text = draft
         self.cursor = cursor
@@ -13262,6 +13264,7 @@ class _EditableComposer:
         self._pane_rows = pane_rows
         self._box_rows = box_rows
         self._unavailable_clear_captures = unavailable_clear_captures
+        self._swallowed_enters = swallowed_enters
         self._clearing_started = False
         self.submitted: list[str] = []
         self._paste_buffer = ""
@@ -13297,6 +13300,8 @@ class _EditableComposer:
         elif args[0] == "send-keys" and args[-1] == "Space":
             self._clearing_started = True
             self._insert(" ")
+        elif args[0] == "send-keys" and args[-1] == "Enter" and self._swallowed_enters:
+            self._swallowed_enters -= 1
         elif args[0] == "send-keys" and args[-1] == "Enter":
             self.submitted.append(self.text)
             self.text, self.cursor = "", 0
@@ -13556,6 +13561,7 @@ def test_a_draft_taller_than_the_pane_is_cleared_before_delivery(
     assert [text.strip() for text in composer.submitted] == [expected]
 
 
+@pytest.mark.parametrize("swallowed_enters", [0, 1], ids=["accepted", "first-enter-swallowed"])
 @pytest.mark.parametrize("draft", ["", _TALL_DRAFT], ids=["empty-box", "leftover-draft"])
 @pytest.mark.parametrize(
     "content",
@@ -13567,16 +13573,23 @@ def test_a_draft_taller_than_the_pane_is_cleared_before_delivery(
     ids=["sub-agent-wake-notice", "dialog-wording"],
 )
 def test_a_message_overflowing_a_capped_input_box_is_delivered(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, draft: str, content: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    draft: str,
+    content: str,
+    swallowed_enters: int,
 ) -> None:
     """
     A message taller than the capped input box is submitted once its end shows.
 
     The box hides the ``❯`` row under a "↑ N more" rule, so the draft must be
-    read from the visible rows for the paste to be seen and verified.
+    read from the visible rows for the paste to be seen, verified and, after a
+    swallowed Enter, resubmitted.
     """
     bridge_dir = _picker_bridge_dir(tmp_path)
-    composer = _EditableComposer(draft, cursor=len(draft), box_rows=3)
+    composer = _EditableComposer(
+        draft, cursor=len(draft), box_rows=3, swallowed_enters=swallowed_enters
+    )
     composer.install(monkeypatch)
     verified: list[bool] = []
     verify = claude_native_bridge._verify_submit_accepted
