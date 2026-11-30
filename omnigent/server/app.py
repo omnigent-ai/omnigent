@@ -325,7 +325,8 @@ class ServerInfoResponse(BaseModel):
     automations_enabled: bool = False
     # Whether agents can post to this caller's Inbox (``/v1/inbox/items``).
     inbox_items_available: bool = False
-    # Whether ``POST /v1/inbox/items/mark-read`` marks every unread item read in one call.
+    # Whether ``POST /v1/inbox/items/mark-read`` marks unread items read in bounded
+    # batches; a caller repeats it with the returned cursor until that is null.
     inbox_mark_all_read: bool = False
     # Whether the deployment offers the proactive agent to this caller; each
     # user's own on/off state is at ``GET /v1/proactive-agent/settings``.

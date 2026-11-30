@@ -218,6 +218,10 @@ const PREVIEW_SCAN_ITEMS = 12;
 const UNREAD_ONLY = ["unread"] as const;
 // "Mark all as read" lists at most this many pages of unread suggestions per click.
 const MARK_ALL_SUGGESTION_PAGES = 20;
+// A capped run, on either path; on the advisor tab it may have passed only other
+// agents' items, so it says where it stopped rather than what is still unread.
+const MARK_ALL_STOPPED_PARTWAY =
+  "Stopped partway through your suggestions. Click Mark all as read again to continue.";
 const PREVIEW_MAX_CHARS = 280;
 
 /** One inbox card, tagged by kind, with the epoch-seconds time it sorts and groups by. */
@@ -477,7 +481,7 @@ export function InboxPage() {
   // lists only approvals, so it never offers the action.
   const showMarkAllRead = filter !== "awaiting" && (markAllReadCount > 0 || markingAll);
   const markSuggestionsRead = async () => {
-    // One call covers every page; on the advisor tab, only that agent's items.
+    // The server marks across every page; on the advisor tab, only that agent's items.
     if (proactiveInbox.canMarkAllRead) {
       if (advisorOnly && advisorSettings === undefined) return;
       const outcome = await proactiveInbox.markAllRead(
@@ -485,17 +489,14 @@ export function InboxPage() {
       );
       if (outcome === "failed") showToast("Couldn’t mark every suggestion as read. Try again.");
       else if (outcome === "partial") {
-        // On the advisor tab a capped run may have passed only other agents' items,
-        // so say where it stopped, not that the agent's own are still unread.
-        showToast(
-          "Stopped partway through your suggestions. Click Mark all as read again to continue.",
-        );
+        showToast(MARK_ALL_STOPPED_PARTWAY);
       }
       return;
     }
     // Older servers mark one suggestion at a time, so list those past the loaded pages.
     const targets = new Set(unreadSuggestions.map((item) => item.id));
     let listingFailed = false;
+    let listingCapped = false;
     if (showSuggestions && proactiveInbox.hasNextPage) {
       try {
         let cursor: string | null = null;
@@ -508,6 +509,7 @@ export function InboxPage() {
           cursor = page.nextCursor;
           if (cursor === null) break;
         }
+        listingCapped = cursor !== null;
       } catch {
         listingFailed = true;
       }
@@ -525,6 +527,8 @@ export function InboxPage() {
       );
     } else if (listingFailed) {
       showToast("Couldn’t load every unread suggestion, so some are still unread. Try again.");
+    } else if (listingCapped) {
+      showToast(MARK_ALL_STOPPED_PARTWAY);
     }
   };
   const markAllRead = () => {

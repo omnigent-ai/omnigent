@@ -426,8 +426,8 @@ export interface ServerInfo {
   /** Agents can post items to this caller's Inbox (``/v1/inbox/items``). */
   inbox_items_available?: boolean;
   /**
-   * ``POST /v1/inbox/items/mark-read`` marks every unread item read in one call;
-   * absent on older servers (off).
+   * ``POST /v1/inbox/items/mark-read`` marks unread items read in bounded batches,
+   * repeated with the returned cursor until it is null; absent on older servers (off).
    */
   inbox_mark_all_read?: boolean;
   /**

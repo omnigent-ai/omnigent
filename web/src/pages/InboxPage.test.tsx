@@ -2352,6 +2352,39 @@ describe("InboxPage mark all as read", () => {
     expect(update).toHaveBeenCalledWith("sug_unread", { status: "read" }, expect.anything());
   });
 
+  it("says when listing stops at the page cap on a server without one-call marking", async () => {
+    // WHY: the run leaves the rest unread on purpose, and the user needs to know to click again.
+    const toasts: unknown[] = [];
+    const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    const update = vi.fn().mockResolvedValue(true);
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({ items: [], unreadCount: 5_000, hasNextPage: true, update }),
+    );
+    let listed = 0;
+    vi.mocked(proactiveInboxApi.listSuggestions).mockImplementation(async () => {
+      listed += 1;
+      return {
+        data: [suggestionItem({ id: `sug_${listed}` })],
+        nextCursor: `cursor_${listed}`,
+        unreadCount: 5_000,
+        unreadCountCapped: true,
+      };
+    });
+    renderPage();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    await waitFor(() =>
+      expect(toasts).toEqual([
+        "Stopped partway through your suggestions. Click Mark all as read again to continue.",
+      ]),
+    );
+    expect(proactiveInboxApi.listSuggestions).toHaveBeenCalledTimes(20);
+    expect(update).toHaveBeenCalledTimes(20);
+  });
+
   it("uses one call for every suggestion when the server offers it", async () => {
     const markAllRead = vi.fn().mockResolvedValue("done");
     const update = vi.fn().mockResolvedValue(true);
