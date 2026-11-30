@@ -24,9 +24,9 @@ from playwright.sync_api import Locator, Page, Route, expect
 from tests._helpers.polling import poll_until
 from tests._helpers.server_runner import server_runner
 from tests.e2e_ui.conftest import _BUILD_OUTPUT, open_right_rail
+from tests.e2e_ui.github._gh_shim import gh_calls
 from tests.e2e_ui.github._pull_request_page_gh import (
-    gh_calls,
-    pending_state,
+    fake_state,
     pull_request_config,
     write_fake_gh,
 )
@@ -35,7 +35,6 @@ _REPO = "acme/app"
 _NUMBER = 7
 _PR_URL = f"https://github.com/{_REPO}/pull/{_NUMBER}"
 _TITLE = "Teach the parser to strip input"
-_THREAD_COMMENT = "Should this handle an empty line?"
 
 
 @dataclass
@@ -46,13 +45,9 @@ class PullRequestSession:
 
 
 @contextmanager
-def _pull_request_stack(
-    tmp_path: Path, *, linked: bool, draft: bool = False
-) -> Iterator[PullRequestSession]:
-    """A session on a real host, in a checkout of the PR's branch.
+def _pull_request_stack(tmp_path: Path, *, draft: bool = False) -> Iterator[PullRequestSession]:
+    """A session on a real host, in a checkout of the PR's branch, with the PR linked.
 
-    :param linked: Link the PR to the session up front; otherwise the branch has no PR and
-        the session links none, so its Pull Requests list starts empty.
     :param draft: Whether the PR starts as a draft.
     """
     workspace = tmp_path / "workspace"
@@ -82,8 +77,6 @@ def _pull_request_stack(
             number=_NUMBER,
             title=_TITLE,
             login="contributor",
-            thread_comment=_THREAD_COMMENT,
-            branch_has_pr=linked,
             draft=draft,
         ),
     )
@@ -108,31 +101,30 @@ def _pull_request_stack(
         )
         created.raise_for_status()
         session_id = created.json()["id"]
-        if linked:
-            response = client.post(
-                f"/v1/sessions/{session_id}/resources/github/prs",
-                json={"url": _PR_URL, "action": "attach"},
-            )
-            response.raise_for_status()
+        response = client.post(
+            f"/v1/sessions/{session_id}/resources/github/prs",
+            json={"url": _PR_URL, "action": "attach"},
+        )
+        response.raise_for_status()
         yield PullRequestSession(stack.base_url, session_id, binary)
 
 
 @pytest.fixture
 def pull_request_session(built_spa: None, tmp_path: Path) -> Iterator[PullRequestSession]:
     """A session on a real host, in a checkout of the PR's branch, with the PR linked."""
-    with _pull_request_stack(tmp_path, linked=True) as session:
+    with _pull_request_stack(tmp_path) as session:
         yield session
 
 
 @pytest.fixture
 def draft_pull_request_session(built_spa: None, tmp_path: Path) -> Iterator[PullRequestSession]:
     """The same host and linked PR, as a draft."""
-    with _pull_request_stack(tmp_path, linked=True, draft=True) as session:
+    with _pull_request_stack(tmp_path, draft=True) as session:
         yield session
 
 
 def _open_pull_request_list(page: Page, session: PullRequestSession) -> Locator:
-    """Open the session, then its Pull Requests app; return the PR's row in the list."""
+    """Open the session, then its Pull Requests app; return the sidebar."""
     page.set_viewport_size({"width": 1440, "height": 900})
     page.goto(f"{session.base_url}/c/{session.session_id}")
     open_right_rail(page)
@@ -143,20 +135,20 @@ def _open_pull_request_list(page: Page, session: PullRequestSession) -> Locator:
     expect(picker).to_be_focused(timeout=10_000)
     # The app's card, not the recent-pages row for the same page.
     sidebar.get_by_role("option", name=re.compile(r"^Pull Requests Review")).click()
-    # The new page's list: each PR is a row named for its repository, number and title.
-    return sidebar.get_by_role("row", name=f"{_REPO} #{_NUMBER} — {_TITLE}", exact=True)
+    return sidebar
 
 
-def _open_row_menu_showing(page: Page, row: Locator, item: Locator) -> None:
-    """Right-click ``row`` until its menu shows ``item``, offered once the row's read answers."""
-    for _ in range(10):
-        row.click(button="right")
-        try:
-            expect(item).to_be_visible(timeout=3_000)
-            return
-        except AssertionError:
-            page.keyboard.press("Escape")
-    expect(item).to_be_visible()
+def _row_in_group(sidebar: Locator, group: str) -> Locator:
+    """The PR's row in the list's ``group``, named for its repository, number and title."""
+    return sidebar.get_by_role("region", name=group, exact=True).get_by_role(
+        "row", name=f"{_REPO} #{_NUMBER} — {_TITLE}", exact=True
+    )
+
+
+def _assert_no_gh_call_failed(binary: Path) -> None:
+    """Every ``gh`` call the host made was one the stand-in knows, and none failed."""
+    failed = [call["args"] for call in gh_calls(binary) if call["rc"] != 0]
+    assert failed == [], failed
 
 
 def test_a_draft_list_row_is_marked_ready_through_the_host(
@@ -164,27 +156,34 @@ def test_a_draft_list_row_is_marked_ready_through_the_host(
 ) -> None:
     """Ready for review on a draft's row marks it ready through the host's ``gh pr ready``."""
     session = draft_pull_request_session
-    row = _open_pull_request_list(page, session)
-    expect(row).to_be_visible(timeout=60_000)
-    # The row offers what its read says the PR takes, once that read answers.
+    sidebar = _open_pull_request_list(page, session)
+    # Grouped by status, as the list is by default: the row's own read puts it under Draft.
+    draft_row = _row_in_group(sidebar, "Draft")
+    expect(draft_row).to_be_visible(timeout=60_000)
+    draft_row.click(button="right")
     ready = page.get_by_role("menuitem", name="Ready for review", exact=True)
-    _open_row_menu_showing(page, row, ready)
+    expect(ready).to_be_visible(timeout=30_000)
     ready.click()
 
     poll_until(
-        lambda: pending_state(session.gh_binary).get("draft_changes"), timeout_s=30, interval_s=0.2
+        lambda: fake_state(session.gh_binary).get("draft_changes"), timeout_s=30, interval_s=0.2
     )
-    assert pending_state(session.gh_binary)["draft_changes"] == [False]
+    assert fake_state(session.gh_binary)["draft_changes"] == [False]
     ready_calls = [
         call["args"] for call in gh_calls(session.gh_binary) if call["args"][:2] == ["pr", "ready"]
     ]
     assert [args[:3] for args in ready_calls] == [["pr", "ready", str(_NUMBER)]], ready_calls
     expect(page.get_by_text(f"Marked #{_NUMBER} ready for review")).to_be_visible(timeout=30_000)
-    # The row reads as ready now: its menu offers the way back to a draft instead.
-    _open_row_menu_showing(
-        page, row, page.get_by_role("menuitem", name="Convert to draft", exact=True)
+    # Ready now, the row moves to Open, and its menu offers the way back to a draft instead.
+    open_row = _row_in_group(sidebar, "Open")
+    expect(open_row).to_be_visible(timeout=60_000)
+    expect(draft_row).to_have_count(0)
+    open_row.click(button="right")
+    expect(page.get_by_role("menuitem", name="Convert to draft", exact=True)).to_be_visible(
+        timeout=30_000
     )
     expect(ready).to_have_count(0)
+    _assert_no_gh_call_failed(session.gh_binary)
 
 
 def test_the_classic_page_shows_with_pull_requests_v2_off(
@@ -214,6 +213,7 @@ def test_the_classic_page_shows_with_pull_requests_v2_off(
     expect(classic_list.get_by_role("button", name=name, exact=True)).to_be_visible(timeout=60_000)
     expect(sidebar.get_by_role("row", name=name, exact=True)).to_have_count(0)
     expect(sidebar.locator(".pr-page-header[data-sections]")).to_have_count(0)
+    _assert_no_gh_call_failed(pull_request_session.gh_binary)
 
 
 @pytest.fixture(autouse=True)
