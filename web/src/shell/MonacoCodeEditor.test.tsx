@@ -127,6 +127,8 @@ function setupHooks(
     dismissExternalUpdate: vi.fn(),
     markSaved: vi.fn(),
     beginServerCheck: vi.fn(() => () => "write"),
+    getServerState: () => ({ baseline: "", external: null }),
+    restoreDraft: vi.fn(),
   });
   vi.mocked(writeHook.useWriteFileContent).mockReturnValue({
     isPending: overrides.isPending ?? false,

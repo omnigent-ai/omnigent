@@ -629,6 +629,13 @@ function FileViewerBody({
   const [isEditorDirty, setIsEditorDirty] = useState(false);
   // Acceptance clears this synchronously before entering another navigation guard.
   const isEditorDirtyRef = useRef(false);
+  const discardEditorRef = useRef<(() => void) | null>(null);
+  const [dirtyOwner, setDirtyOwner] = useState({ conversationId, path });
+  if (dirtyOwner.conversationId !== conversationId || dirtyOwner.path !== path) {
+    setDirtyOwner({ conversationId, path });
+    isEditorDirtyRef.current = false;
+    setIsEditorDirty(false);
+  }
   const handleDirtyChange = useCallback((dirty: boolean) => {
     isEditorDirtyRef.current = dirty;
     setIsEditorDirty(dirty);
@@ -651,10 +658,9 @@ function FileViewerBody({
   // Reset selection state whenever the session or file changes.
   useEffect(() => {
     setActiveSelection(null);
-    handleDirtyChange(false);
     setSaveStatus("idle");
     setTocOpen(false);
-  }, [conversationId, path, handleDirtyChange]);
+  }, [conversationId, path]);
   // Reset comments initialization when the viewer transitions from closed to open,
   // so the panel state is derived from the freshly-opened file's comments.
   // When navigating via < > arrows (path changes while already open), the
@@ -2268,6 +2274,7 @@ function FileViewerBody({
                   path={path}
                   fileQuery={fileQuery}
                   onDirtyChange={handleDirtyChange}
+                  discardRef={discardEditorRef}
                   onSaveStatusChange={setSaveStatus}
                   comments={openComments}
                   addressedComments={addressedComments}
@@ -2390,6 +2397,7 @@ function FileViewerBody({
             <Button
               variant="destructive"
               onClick={() => {
+                discardEditorRef.current?.();
                 handleDirtyChange(false);
                 pendingAction?.apply();
                 showPendingAction(null);

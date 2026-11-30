@@ -79,6 +79,7 @@ interface MarkdownRichTextViewerProps {
    */
   truncated?: boolean;
   onDirtyChange?: (isDirty: boolean) => void;
+  discardRef?: React.RefObject<(() => void) | null>;
   /** All saved comments for this file, used to restore highlights on mount. */
   comments: Comment[];
   /** The parent's current active selection. */
@@ -100,6 +101,7 @@ export function MarkdownRichTextViewer({
   isSettled,
   truncated = false,
   onDirtyChange,
+  discardRef,
   comments,
   activeSelection,
   onSetActiveSelection,
@@ -130,6 +132,8 @@ export function MarkdownRichTextViewer({
     dismissExternalUpdate,
     markSaved,
     beginServerCheck,
+    getServerState,
+    restoreDraft,
   } = useMarkdownEditorSync({
     content,
     path,
@@ -160,9 +164,12 @@ export function MarkdownRichTextViewer({
       setDirty={setDirty}
       hasExternalUpdate={hasExternalUpdate}
       discardAndApplyExternal={discardAndApplyExternal}
+      discardRef={discardRef}
       dismissExternalUpdate={dismissExternalUpdate}
       markSaved={markSaved}
       beginServerCheck={beginServerCheck}
+      getServerState={getServerState}
+      restoreDraft={restoreDraft}
       comments={comments}
       activeSelection={activeSelection}
       onSetActiveSelection={onSetActiveSelection}
@@ -193,9 +200,12 @@ interface InnerProps {
   setDirty: (dirty: boolean) => void;
   hasExternalUpdate: boolean;
   discardAndApplyExternal: () => void;
+  discardRef?: React.RefObject<(() => void) | null>;
   dismissExternalUpdate: () => void;
   markSaved: (content: string) => void;
   beginServerCheck: () => FinishServerCheck;
+  getServerState: () => { baseline: string; external: string | null };
+  restoreDraft: (baseline: string, external: string | null) => void;
   comments: Comment[];
   activeSelection: ActiveSelection | null;
   onSetActiveSelection: (sel: ActiveSelection | null) => void;
@@ -219,9 +229,12 @@ function MarkdownRichTextViewerInner({
   setDirty,
   hasExternalUpdate,
   discardAndApplyExternal,
+  discardRef,
   dismissExternalUpdate,
   markSaved,
   beginServerCheck,
+  getServerState,
+  restoreDraft,
   comments,
   activeSelection,
   onSetActiveSelection,
@@ -328,7 +341,7 @@ function MarkdownRichTextViewerInner({
   // All save orchestration — write mutation, pre-write conflict check, teardown
   // guard, and debounce/flush wiring — lives in the shared hook, identical to
   // the Monaco editor. This surface only supplies its own content access.
-  const { autoSave, saveDisabled, writeFile } = useEditorAutoSave({
+  const { autoSave, saveDisabled, writeFile, claimDraft, discardChanges } = useEditorAutoSave({
     conversationId,
     path,
     canEdit,
@@ -337,7 +350,10 @@ function MarkdownRichTextViewerInner({
     hasExternalUpdate,
     markSaved: markDocumentSaved,
     beginServerCheck,
+    getServerState,
     dismissExternalUpdate,
+    discardAndApplyExternal,
+    discardRef,
     baselineRef,
     getContent,
     isEditorDirty,
@@ -446,6 +462,21 @@ function MarkdownRichTextViewerInner({
       setContentRef.current = null;
     };
   }, [editor, setContentRef, setDirty, path]);
+
+  useEffect(() => {
+    if (!editor || isEditorDirty()) return;
+    const draft = claimDraft(content);
+    if (!draft) return;
+    applyExternalMarkdown(editor, draft.baseline);
+    endsWithNewlineRef.current = draft.baseline.endsWith("\n");
+    baselineRef.current = savedMarkdown(editor, endsWithNewlineRef.current);
+    baselineDocRef.current = editor.state.doc;
+    applyExternalMarkdown(editor, draft.content);
+    rememberSourceBlocks(editor, draft.content);
+    hasUserEditedRef.current = true;
+    restoreDraft(draft.baseline, draft.external);
+    autoSave.schedule();
+  }, [editor, content, isEditorDirty, claimDraft, restoreDraft, autoSave]);
 
   // Keep editor editable flag in sync with canEdit changes. Pass emitUpdate:
   // false so toggling editability doesn't fire a doc-less "update" (which the
@@ -570,7 +601,7 @@ function MarkdownRichTextViewerInner({
           <button
             type="button"
             className="rounded bg-primary px-2 py-0.5 font-medium text-primary-foreground hover:opacity-90 transition-opacity"
-            onClick={discardAndApplyExternal}
+            onClick={discardChanges}
           >
             Load latest
           </button>

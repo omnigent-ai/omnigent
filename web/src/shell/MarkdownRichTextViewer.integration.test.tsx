@@ -11,7 +11,7 @@
 import { Schema, type Node } from "@tiptap/pm/model";
 import type * as TipTapEditorHelpers from "./TipTapEditorHelpers";
 import type * as FileContentModule from "@/hooks/useFileContent";
-import { act, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // --- Thin fake TipTap editor: an event emitter over a mutable markdown string ---
@@ -152,6 +152,7 @@ vi.mock("@/hooks/RunnerHealthProvider", () => ({
 }));
 
 import { CodeViewer } from "./CodeViewer";
+import { clearFileDraft } from "./fileEditorDrafts";
 import { MarkdownRichTextViewer } from "./MarkdownRichTextViewer";
 import { CODE_BLOCK_LANGUAGE_EDIT_META } from "./codeBlockLanguageEdit";
 import * as writeHook from "@/hooks/useWriteFileContent";
@@ -212,9 +213,14 @@ beforeEach(() => {
   });
   // Online → auto-save enabled.
   vi.mocked(runnerHook.useSessionRunnerOnline).mockReturnValue(true);
+  vi.mocked(runnerHook.useSessionHostOnline).mockReturnValue(true);
 });
 
 afterEach(() => {
+  cleanup();
+  for (const conversationId of ["conv_a", "conv_b", "conv_int"]) {
+    clearFileDraft(conversationId, PATH);
+  }
   vi.useRealTimers();
   vi.clearAllMocks();
   fakeEditor = null;
@@ -269,6 +275,45 @@ describe("CodeViewer markdown session switching", () => {
 });
 
 describe("MarkdownRichTextViewer auto-save wiring (integration)", () => {
+  it("recovers an unreachable workspace's draft after unmount", async () => {
+    vi.mocked(runnerHook.useSessionRunnerOnline).mockReturnValue(false);
+    vi.mocked(runnerHook.useSessionHostOnline).mockReturnValue(false);
+    const { unmount } = render(makeViewer());
+    await act(async () => {
+      fakeEditor!.setMarkdown(EDITED);
+      fakeEditor!.emit("update");
+    });
+    await act(async () => unmount());
+    expect(mutateAsync).not.toHaveBeenCalled();
+    fakeEditor = makeFakeEditor(INITIAL);
+    await act(async () => render(makeViewer()));
+    expect(fakeEditor.getMarkdown()).toBe(EDITED);
+    expect(screen.getByText(/Runner offline/)).toBeInTheDocument();
+  });
+
+  it("restores a draft as conflicted when the file changed while it was away", async () => {
+    vi.mocked(runnerHook.useSessionRunnerOnline).mockReturnValue(false);
+    vi.mocked(runnerHook.useSessionHostOnline).mockReturnValue(false);
+    const { unmount } = render(makeViewer());
+    await act(async () => {
+      fakeEditor!.setMarkdown(EDITED);
+      fakeEditor!.emit("update");
+    });
+    await act(async () => unmount());
+    const external = "# Another writer\n";
+    fakeEditor = makeFakeEditor(external);
+    const restored = render(makeViewer(external));
+    expect(fakeEditor.getMarkdown()).toBe(EDITED);
+    expect(screen.getByText(/modified externally/)).toBeInTheDocument();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Load latest" })));
+    expect(fakeEditor.getMarkdown()).toBe(external);
+    await act(async () => restored.unmount());
+    fakeEditor = makeFakeEditor(external);
+    render(makeViewer(external));
+    expect(fakeEditor.getMarkdown()).toBe(external);
+    expect(mutateAsync).not.toHaveBeenCalled();
+  });
+
   it("serializes once at save time, never for each keystroke or a clean blur", async () => {
     render(makeViewer());
     const serialize = vi.spyOn(fakeEditor!, "getMarkdown");
@@ -303,6 +348,15 @@ describe("MarkdownRichTextViewer auto-save wiring (integration)", () => {
 
   it("does not add a final newline the file did not have", async () => {
     const withoutNewline = INITIAL.replace(/\n$/, "");
+    fakeEditor = makeFakeEditor(withoutNewline);
+    vi.mocked(fetchFileContent).mockResolvedValue({
+      object: "session.environment.filesystem.file_content",
+      path: PATH,
+      content_type: "text/markdown",
+      encoding: "utf-8",
+      content: withoutNewline,
+      bytes: withoutNewline.length,
+    });
     render(makeViewer(withoutNewline));
     await act(async () => {
       fakeEditor!.setMarkdown(`${withoutNewline} more`);

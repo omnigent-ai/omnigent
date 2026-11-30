@@ -22,6 +22,7 @@ export interface CodeMirrorFileEditorProps extends Omit<
   isSettled: boolean;
   /** Reports unsaved edits up to FileViewer, which guards navigation. */
   onDirtyChange?: (isDirty: boolean) => void;
+  discardRef?: React.RefObject<(() => void) | null>;
   /** Reports the auto-save lifecycle to the toolbar's status chip. */
   onSaveStatusChange?: (status: SaveStatus) => void;
 }
@@ -68,11 +69,12 @@ function CodeMirrorFileEditorSession({
   truncated,
   sync,
   setContentRef,
+  discardRef,
   onSaveStatusChange,
   commentOptions,
   ...props
 }: SessionProps) {
-  const { isDirty, setDirty, hasExternalUpdate, markSaved, beginServerCheck } = sync;
+  const { isDirty, setDirty, hasExternalUpdate, markSaved, beginServerCheck, restoreDraft } = sync;
   // A truncated buffer is never editable: saving it would cut off the rest of the file.
   const hasEditAccess = useCanEdit(conversationId);
   const canEdit = hasEditAccess && !truncated;
@@ -83,14 +85,14 @@ function CodeMirrorFileEditorSession({
       : NO_EDIT_ACCESS_REASON;
   const editorRef = useRef<CodeMirrorEditorHandle | null>(null);
   // Saves keep the file's usual line break, so an unedited CRLF file writes back unchanged.
-  const lineBreak = useMemo(() => preferredLineBreak(content), [content]);
+  const lineBreakRef = useRef(preferredLineBreak(content));
   // The saved text, and its lines: edits are dirty when the document differs from them.
   const baselineRef = useRef<string | null>(content);
   const baselineDocumentRef = useRef<Text>(documentOf(content));
   const documentRef = useRef<Text>(baselineDocumentRef.current);
 
   const isEditorDirty = useCallback(() => !documentRef.current.eq(baselineDocumentRef.current), []);
-  const getContent = useCallback(() => savedTextOf(documentRef.current, lineBreak), [lineBreak]);
+  const getContent = useCallback(() => savedTextOf(documentRef.current, lineBreakRef.current), []);
   const markSavedText = useCallback(
     (saved: string) => {
       baselineDocumentRef.current = documentOf(saved);
@@ -99,7 +101,7 @@ function CodeMirrorFileEditorSession({
     },
     [markSaved],
   );
-  const { autoSave, saveDisabled, writeFile } = useEditorAutoSave({
+  const { autoSave, saveDisabled, writeFile, claimDraft, discardChanges } = useEditorAutoSave({
     conversationId,
     path,
     canEdit,
@@ -108,7 +110,10 @@ function CodeMirrorFileEditorSession({
     hasExternalUpdate,
     markSaved: markSavedText,
     beginServerCheck,
+    getServerState: sync.getServerState,
     dismissExternalUpdate: sync.dismissExternalUpdate,
+    discardAndApplyExternal: sync.discardAndApplyExternal,
+    discardRef,
     baselineRef,
     getContent,
     isEditorDirty,
@@ -119,6 +124,7 @@ function CodeMirrorFileEditorSession({
   // A newer copy of the file, from a refresh or "Load latest", replaces a clean buffer in place.
   useEffect(() => {
     setContentRef.current = (next: string) => {
+      lineBreakRef.current = preferredLineBreak(next);
       baselineRef.current = next;
       baselineDocumentRef.current = documentOf(next);
       documentRef.current = baselineDocumentRef.current;
@@ -129,6 +135,19 @@ function CodeMirrorFileEditorSession({
       setContentRef.current = null;
     };
   }, [setContentRef, setDirty]);
+
+  useEffect(() => {
+    if (isEditorDirty()) return;
+    const draft = claimDraft(content);
+    if (!draft) return;
+    lineBreakRef.current = preferredLineBreak(draft.content);
+    baselineRef.current = draft.baseline;
+    baselineDocumentRef.current = documentOf(draft.baseline);
+    documentRef.current = documentOf(draft.content);
+    editorRef.current?.loadContent(draft.content);
+    restoreDraft(draft.baseline, draft.external);
+    autoSave.schedule();
+  }, [claimDraft, content, isEditorDirty, restoreDraft, autoSave]);
 
   const { isPending: writePending, isError: writeError, isSuccess: writeSuccess } = writeFile;
   useSaveStatusReport(
@@ -174,7 +193,7 @@ function CodeMirrorFileEditorSession({
           <EditorSyncBanner
             hasExternalUpdate={hasExternalUpdate}
             onKeepMine={sync.dismissExternalUpdate}
-            onLoadLatest={sync.discardAndApplyExternal}
+            onLoadLatest={discardChanges}
           />
         )
       }

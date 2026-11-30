@@ -19,6 +19,8 @@ vi.mock("@/hooks/RunnerHealthProvider", () => ({
 import { fetchFileContent, type FileContentResponse } from "@/hooks/useFileContent";
 import * as permissions from "@/hooks/usePermissions";
 import * as writeHook from "@/hooks/useWriteFileContent";
+import * as runnerHook from "@/hooks/RunnerHealthProvider";
+import { clearFileDraft } from "../fileEditorDrafts";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import {
   CodeMirrorFileEditor,
@@ -121,15 +123,68 @@ beforeEach(() => {
   } as unknown as ReturnType<typeof writeHook.useWriteFileContent>);
   vi.mocked(fetchFileContent).mockImplementation(async () => serverFile(SOURCE));
   vi.mocked(permissions.useCanEdit).mockReturnValue(true);
+  vi.mocked(runnerHook.useSessionRunnerOnline).mockReturnValue(true);
+  vi.mocked(runnerHook.useSessionHostOnline).mockReturnValue(true);
 });
 
 afterEach(() => {
   cleanup();
+  for (const conversationId of ["conv_a", "conv_b", "conv_editor"]) {
+    clearFileDraft(conversationId, PATH);
+  }
   vi.useRealTimers();
   vi.clearAllMocks();
 });
 
 describe("CodeMirrorFileEditor saving", () => {
+  it("recovers a draft when an unreachable session is reopened", async () => {
+    vi.mocked(runnerHook.useSessionRunnerOnline).mockReturnValue(false);
+    vi.mocked(runnerHook.useSessionHostOnline).mockReturnValue(false);
+    const onDirtyChange = vi.fn();
+    const { view, rerender } = renderEditor({ conversationId: "conv_a", onDirtyChange });
+    type(view(), 0, "// draft\n");
+    await act(async () => rerender({ conversationId: "conv_b" }));
+    expect(view().state.doc.toString()).toBe(SOURCE);
+    await act(async () => rerender({ conversationId: "conv_a" }));
+    expect(view().state.doc.toString()).toBe(`// draft\n${SOURCE}`);
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    expect(mutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("does not restore a recovered draft after it is discarded", async () => {
+    vi.mocked(runnerHook.useSessionRunnerOnline).mockReturnValue(false);
+    vi.mocked(runnerHook.useSessionHostOnline).mockReturnValue(false);
+    const discardRef = { current: null as (() => void) | null };
+    const first = renderEditor({ discardRef });
+    type(first.view(), 0, "// draft\n");
+    await act(async () => first.unmount());
+    const restored = renderEditor({ discardRef });
+    expect(restored.view().state.doc.toString()).toBe(`// draft\n${SOURCE}`);
+    await act(async () => discardRef.current?.());
+    await act(async () => restored.unmount());
+    expect(renderEditor().view().state.doc.toString()).toBe(SOURCE);
+    expect(mutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("keeps a recovered draft's line breaks after a conflicting refresh", async () => {
+    vi.mocked(runnerHook.useSessionRunnerOnline).mockReturnValue(false);
+    vi.mocked(runnerHook.useSessionHostOnline).mockReturnValue(false);
+    const first = renderEditor({ content: CRLF_SOURCE });
+    type(first.view(), 0, "// draft\n");
+    await act(async () => first.unmount());
+
+    const external = "different\ncontent\n";
+    vi.mocked(runnerHook.useSessionRunnerOnline).mockReturnValue(true);
+    vi.mocked(fetchFileContent).mockResolvedValue(serverFile(external));
+    renderEditor({ content: external });
+    expect(screen.getByText(/modified externally/)).toBeInTheDocument();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Keep mine" })));
+    expect(mutateAsync).toHaveBeenCalledExactlyOnceWith({
+      path: PATH,
+      content: `// draft\r\n${CRLF_SOURCE}`,
+    });
+  });
+
   it("flushes edits to their session before opening the same file in another", async () => {
     const saveA = vi.fn().mockResolvedValue(undefined);
     const saveB = vi.fn().mockResolvedValue(undefined);

@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
-import { type ComponentProps, type ReactNode, useState } from "react";
+import { type ComponentProps, type ReactNode, useEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Comment } from "@/hooks/useComments";
@@ -20,6 +20,7 @@ import { useFileFinderStore } from "@/store/fileFinder";
 
 import { type FilesPageLeaveGuard, FilesPageViewer, showsInFileViewer } from "./FilesPageViewer";
 
+const discardEditor = vi.hoisted(() => vi.fn());
 const captured = vi.hoisted(() => ({
   editor: null as ComponentProps<typeof CodeMirrorFileEditor> | null,
   viewer: null as ComponentProps<typeof FileViewer> | null,
@@ -49,6 +50,14 @@ vi.mock("@/hooks/useComparisonFileDiff", () => ({
 vi.mock("@/shell/codeMirror/CodeMirrorFileEditor", () => ({
   CodeMirrorFileEditor: (props: ComponentProps<typeof CodeMirrorFileEditor>) => {
     captured.editor = props;
+    useEffect(() => {
+      const ref = props.discardRef;
+      if (!ref) return;
+      ref.current = discardEditor;
+      return () => {
+        if (ref.current === discardEditor) ref.current = null;
+      };
+    }, [props.discardRef]);
     // As the real find bar does, an opened find takes focus.
     return (
       <div data-testid="editor">
@@ -108,6 +117,7 @@ function renderViewer(
 }
 
 beforeEach(() => {
+  discardEditor.mockClear();
   captured.editor = null;
   captured.viewer = null;
   sessionComments.data = undefined;
@@ -556,11 +566,13 @@ describe("FilesPageViewer", () => {
         answer = guard()();
       });
       await userEvent.click(await screen.findByRole("button", { name: "Discard changes" }));
+      expect(discardEditor).toHaveBeenCalledTimes(1);
       await expect(answer!).resolves.toBe("leave");
       act(() => {
         answer = guard()();
       });
       await userEvent.click(await screen.findByRole("button", { name: "Keep editing" }));
+      expect(discardEditor).toHaveBeenCalledTimes(1);
       await expect(answer!).resolves.toBe("cancel");
     });
 

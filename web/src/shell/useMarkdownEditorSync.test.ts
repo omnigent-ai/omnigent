@@ -207,6 +207,41 @@ describe("markSaved echo dedupe", () => {
 // beginServerCheck — pre-write conflict check
 // ---------------------------------------------------------------------------
 
+describe("draft restoration", () => {
+  it("keeps the original baseline and exposes an external update", () => {
+    const setContent = vi.fn();
+    const setContentRef = { current: setContent };
+    const { result, rerender } = renderHook(
+      (props: { content: string; path: string; isSettled: boolean }) =>
+        useMarkdownEditorSync({ ...props, setContentRef }),
+      { initialProps: { content: "base", path: "/file.md", isSettled: true } },
+    );
+    act(() => result.current.setDirty(true));
+    rerender({ content: "external", path: "/file.md", isSettled: true });
+    expect(result.current.getServerState()).toEqual({ baseline: "base", external: "external" });
+    act(() => result.current.dismissExternalUpdate());
+    expect(result.current.getServerState()).toEqual({ baseline: "external", external: null });
+  });
+
+  it("raises a conflict when a recovered draft's baseline differs from the file", () => {
+    const setContent = vi.fn();
+    const { result } = renderHook(() =>
+      useMarkdownEditorSync({
+        content: "external",
+        path: "/file.md",
+        isSettled: true,
+        setContentRef: { current: setContent },
+      }),
+    );
+    act(() => result.current.restoreDraft("base", null));
+    expect(result.current.isDirty).toBe(true);
+    expect(result.current.hasExternalUpdate).toBe(true);
+    act(() => result.current.discardAndApplyExternal());
+    expect(setContent).toHaveBeenCalledWith("external");
+    expect(result.current.getServerState()).toEqual({ baseline: "external", external: null });
+  });
+});
+
 describe("beginServerCheck", () => {
   function renderWithSetter(content: string) {
     const setContentFn = vi.fn();

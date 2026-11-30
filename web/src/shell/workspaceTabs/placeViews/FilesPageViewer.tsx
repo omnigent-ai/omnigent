@@ -338,7 +338,8 @@ function TextFile({
     [comments, onOpenComment],
   );
   const stickyScroll = useStickyScroll();
-  const leave = useUnsavedChangesQuestion();
+  const discardEditorRef = useRef<(() => void) | null>(null);
+  const leave = useUnsavedChangesQuestion(discardEditorRef);
   useEffect(() => {
     if (!dirty || !registerLeaveGuard) return undefined;
     return registerLeaveGuard(leave.ask);
@@ -360,6 +361,7 @@ function TextFile({
         onSearchOpened={() => onSearchOpenChange(true)}
         onSearchHandled={() => onSearchOpenChange(false)}
         onDirtyChange={setDirty}
+        discardRef={discardEditorRef}
         onSaveStatusChange={onSaveStatusChange}
         commentOptions={commentOptions}
       />
@@ -385,7 +387,7 @@ function useOpenFileComments(conversationId: string, path: string, content: stri
 }
 
 /** The Unsaved changes question, as a promise the tab's leave guard awaits. */
-function useUnsavedChangesQuestion() {
+function useUnsavedChangesQuestion(discardRef: React.RefObject<(() => void) | null>) {
   const [open, setOpen] = useState(false);
   const answer = useRef<((choice: "leave" | "cancel") => void) | null>(null);
   const settle = (choice: "leave" | "cancel") => {
@@ -417,7 +419,13 @@ function useUnsavedChangesQuestion() {
           <Button variant="outline" onClick={() => settle("cancel")}>
             Keep editing
           </Button>
-          <Button variant="destructive" onClick={() => settle("leave")}>
+          <Button
+            variant="destructive"
+            onClick={() => {
+              discardRef.current?.();
+              settle("leave");
+            }}
+          >
             Discard changes
           </Button>
         </DialogFooter>

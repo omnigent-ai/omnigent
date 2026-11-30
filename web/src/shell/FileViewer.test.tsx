@@ -14,7 +14,7 @@
 //  12. Comments are marked seen (inbox-clearing registry) only while the
 //      comments panel is open — never from merely opening the file.
 
-import { type ComponentProps, useMemo } from "react";
+import { type ComponentProps, useEffect, useMemo } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, type UseQueryResult } from "@tanstack/react-query";
 import { MemoryRouter, useSearchParams } from "react-router-dom";
@@ -25,6 +25,8 @@ import type { Comment } from "@/hooks/useComments";
 import { isFilePositionPending } from "./filePositionState";
 
 const codeViewerRenders = vi.hoisted(() => vi.fn());
+const discardEditor = vi.hoisted(() => vi.fn());
+const restoredDraft = vi.hoisted(() => ({ conversationId: null as string | null }));
 
 vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn(() => Promise.resolve()) }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
@@ -37,6 +39,7 @@ vi.mock("./CodeViewer", () => ({
   // The "make dirty" button lets a test drive the editor's unsaved-edits signal
   // (onDirtyChange) so the mode-switch / navigation guard can be exercised.
   CodeViewer: ({
+    conversationId,
     path,
     position,
     viewMode,
@@ -44,7 +47,9 @@ vi.mock("./CodeViewer", () => ({
     searchOpen,
     wrapLines,
     onDirtyChange,
+    discardRef,
   }: {
+    conversationId: string;
     path: string;
     position?: { line: number };
     viewMode: string;
@@ -52,8 +57,19 @@ vi.mock("./CodeViewer", () => ({
     searchOpen?: boolean;
     wrapLines?: boolean;
     onDirtyChange?: (dirty: boolean) => void;
+    discardRef?: React.RefObject<(() => void) | null>;
   }) => {
     codeViewerRenders({ path, position, viewMode });
+    useEffect(() => {
+      if (restoredDraft.conversationId === conversationId) onDirtyChange?.(true);
+    }, [conversationId, onDirtyChange]);
+    useEffect(() => {
+      if (!discardRef) return;
+      discardRef.current = discardEditor;
+      return () => {
+        if (discardRef.current === discardEditor) discardRef.current = null;
+      };
+    }, [discardRef]);
     return (
       <div
         data-testid="code-viewer"
@@ -412,6 +428,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  restoredDraft.conversationId = null;
   vi.clearAllMocks();
   vi.unstubAllGlobals();
   // Restore any getBoundingClientRect spy installed by the width-gating tests.
@@ -500,6 +517,20 @@ function clearIOSViewport(): void {
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 describe("FileViewer session switching", () => {
+  it("keeps leave and unload guards for a draft restored during a session switch", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    const registerLeaveGuard = vi.fn(() => vi.fn());
+    const props = { open: true, path: "notes.md", registerLeaveGuard };
+    const view = renderViewer({ ...props, conversationId: "conv_a" });
+    restoredDraft.conversationId = "conv_b";
+    view.rerender(viewerTree({ ...props, conversationId: "conv_b" }));
+
+    const event = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+    expect(registerLeaveGuard).toHaveBeenCalledTimes(1);
+  });
+
   it("resets the leave and unload guards for the new session's clean editor", () => {
     useCommentsMock.mockReturnValue(makeCommentsQuery([]));
     const unregister = vi.fn();
@@ -2407,6 +2438,7 @@ describe("FileViewer markdown preview/edit/source modes", () => {
     expect(viewModeOf()).toBe("editor");
     // Confirming the discard performs the deferred switch.
     fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
+    expect(discardEditor).toHaveBeenCalledTimes(1);
     expect(viewModeOf()).toBe("source");
   });
 

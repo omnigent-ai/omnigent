@@ -9,7 +9,7 @@
 // mocked out (irrelevant to save wiring); only the write endpoint is mocked, to
 // assert the PUT fires with the edited content.
 
-import { act, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as FileContentModule from "@/hooks/useFileContent";
 
@@ -133,6 +133,7 @@ vi.mock("@/hooks/RunnerHealthProvider", () => ({
 }));
 
 import { CodeViewer } from "./CodeViewer";
+import { clearFileDraft } from "./fileEditorDrafts";
 import { MonacoCodeEditor } from "./MonacoCodeEditor";
 import { CONFLICT_CHECK_TIMEOUT_MS } from "./useEditorAutoSave";
 import { getSavedScrollTop, saveScrollTop } from "./useScrollRestore";
@@ -169,10 +170,11 @@ function serverFile(content: string): FileContentResponse {
 
 // Fresh element each call so rerender() doesn't bail on an identical reference
 // (the reconnect test relies on re-reading the runner-online mock).
-function makeEditor(content: string = INITIAL) {
+function makeEditor(content: string = INITIAL, discardRef?: React.RefObject<(() => void) | null>) {
   return (
     <MonacoCodeEditor
       content={content}
+      discardRef={discardRef}
       conversationId="conv_monaco_autosave"
       path={PATH}
       isSettled={true}
@@ -214,19 +216,23 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  cleanup();
+  for (const conversationId of ["conv_a", "conv_b", "conv_monaco_autosave"]) {
+    clearFileDraft(conversationId, PATH);
+  }
   vi.useRealTimers();
   vi.clearAllMocks();
   fakeEditor = null;
 });
 
 describe("CodeViewer session switching", () => {
-  function viewer(conversationId: string) {
+  function viewer(conversationId: string, content = INITIAL) {
     return (
       <CodeViewer
         conversationId={conversationId}
         path={PATH}
         fileQuery={
-          { data: serverFile(INITIAL) } as ReturnType<typeof FileContentModule.useFileContent>
+          { data: serverFile(content) } as ReturnType<typeof FileContentModule.useFileContent>
         }
         comments={[]}
         activeSelection={null}
@@ -270,6 +276,35 @@ describe("CodeViewer session switching", () => {
     expect(saveA).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: EDITED });
   });
 
+  it("recovers an unreachable session's draft after switching away and back", async () => {
+    const { saveA, saveB } = sessionWrites();
+    vi.mocked(runnerHook.useSessionRunnerOnline).mockImplementation((id) => id !== "conv_a");
+    vi.mocked(runnerHook.useSessionHostOnline).mockImplementation((id) => id !== "conv_a");
+    const { rerender } = await renderMounted(viewer("conv_a"));
+    await fireEdit(EDITED);
+    fakeEditor = makeFakeEditor(INITIAL);
+    await act(async () => rerender(viewer("conv_b")));
+    expect(fakeEditor.getValue()).toBe(INITIAL);
+    expect(saveA).not.toHaveBeenCalled();
+    expect(saveB).not.toHaveBeenCalled();
+
+    fakeEditor = makeFakeEditor(INITIAL);
+    await act(async () => rerender(viewer("conv_a")));
+    expect(fakeEditor.getValue()).toBe(EDITED);
+    expect(screen.getByText(/Save your changes/)).toBeInTheDocument();
+
+    vi.mocked(runnerHook.useSessionRunnerOnline).mockReturnValue(true);
+    await act(async () => rerender(viewer("conv_a")));
+    expect(saveA).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: EDITED });
+    expect(saveB).not.toHaveBeenCalled();
+    fakeEditor = makeFakeEditor(INITIAL);
+    await act(async () => rerender(viewer("conv_b")));
+    fakeEditor = makeFakeEditor(EDITED);
+    await act(async () => rerender(viewer("conv_a", EDITED)));
+    expect(fakeEditor.getValue()).toBe(EDITED);
+    expect(screen.queryByText(/Save your changes/)).toBeNull();
+  });
+
   it("keeps an in-flight conflict check and write on the original session", async () => {
     const { saveA, saveB } = sessionWrites();
     let finishCheck!: (value: FileContentResponse) => void;
@@ -289,6 +324,81 @@ describe("CodeViewer session switching", () => {
 
     expect(saveB).not.toHaveBeenCalled();
     expect(saveA).toHaveBeenCalledWith({ path: PATH, content: EDITED });
+  });
+
+  it("recovers the draft without writing when an in-flight check finds a conflict", async () => {
+    const { saveA, saveB } = sessionWrites();
+    let finishCheck!: (value: FileContentResponse) => void;
+    vi.mocked(fetchFileContent).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishCheck = resolve;
+        }),
+    );
+    const { rerender } = await renderMounted(viewer("conv_a"));
+    await fireEdit(EDITED);
+    await act(async () => vi.advanceTimersByTime(1000));
+    fakeEditor = makeFakeEditor(INITIAL);
+    await act(async () => rerender(viewer("conv_b")));
+    const external = "const x = 3;\n";
+    await act(async () => finishCheck(serverFile(external)));
+    expect(saveA).not.toHaveBeenCalled();
+    expect(saveB).not.toHaveBeenCalled();
+
+    fakeEditor = makeFakeEditor(external);
+    await act(async () => rerender(viewer("conv_a", external)));
+    expect(fakeEditor.getValue()).toBe(EDITED);
+    expect(screen.getByText(/modified externally/)).toBeInTheDocument();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Load latest" })));
+    expect(fakeEditor.getValue()).toBe(external);
+    fakeEditor = makeFakeEditor(INITIAL);
+    await act(async () => rerender(viewer("conv_b")));
+    fakeEditor = makeFakeEditor(external);
+    await act(async () => rerender(viewer("conv_a", external)));
+    expect(fakeEditor.getValue()).toBe(external);
+    expect(screen.queryByText(/modified externally/)).toBeNull();
+  });
+
+  it("saves a recovered conflict only after Keep mine", async () => {
+    const { saveA, saveB } = sessionWrites();
+    const external = "const x = 3;\n";
+    vi.mocked(fetchFileContent).mockResolvedValue(serverFile(external));
+    const { rerender } = await renderMounted(viewer("conv_a"));
+    await fireEdit(EDITED);
+    fakeEditor = makeFakeEditor(INITIAL);
+    await act(async () => rerender(viewer("conv_b")));
+    expect(saveA).not.toHaveBeenCalled();
+    fakeEditor = makeFakeEditor(external);
+    await act(async () => rerender(viewer("conv_a", external)));
+    expect(screen.getByText(/modified externally/)).toBeInTheDocument();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Keep mine" })));
+    expect(saveA).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: EDITED });
+    expect(saveB).not.toHaveBeenCalled();
+  });
+
+  it("does not let an old check overwrite a draft reclaimed by a reopened editor", async () => {
+    const { saveA, saveB } = sessionWrites();
+    let finishCheck!: (value: FileContentResponse) => void;
+    vi.mocked(fetchFileContent).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishCheck = resolve;
+        }),
+    );
+    const { rerender } = await renderMounted(viewer("conv_a"));
+    await fireEdit(EDITED);
+    await act(async () => vi.advanceTimersByTime(1000));
+    fakeEditor = makeFakeEditor(INITIAL);
+    await act(async () => rerender(viewer("conv_b")));
+    fakeEditor = makeFakeEditor(INITIAL);
+    await act(async () => rerender(viewer("conv_a")));
+    expect(fakeEditor.getValue()).toBe(EDITED);
+    await fireEdit(`${EDITED}// newer\n`);
+    await act(async () => finishCheck(serverFile(INITIAL)));
+    expect(saveA).not.toHaveBeenCalled();
+    await act(async () => vi.advanceTimersByTime(1000));
+    expect(saveA).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: `${EDITED}// newer\n` });
+    expect(saveB).not.toHaveBeenCalled();
   });
 
   it("edits the new session after switching a clean same-path file", async () => {
@@ -356,21 +466,100 @@ describe("MonacoCodeEditor auto-save wiring (integration)", () => {
     expect(mutateAsync).toHaveBeenCalledWith({ path: PATH, content: EDITED });
   });
 
-  it("cannot flush a pending edit on unmount while the workspace is unreachable", async () => {
+  it("recovers a pending edit after unmount while the workspace is unreachable", async () => {
     vi.mocked(runnerHook.useSessionRunnerOnline).mockReturnValue(false);
     vi.mocked(runnerHook.useSessionHostOnline).mockReturnValue(false);
     const { unmount } = await renderMounted(makeEditor());
     await fireEdit(EDITED);
     await act(async () => unmount());
     expect(mutateAsync).not.toHaveBeenCalled();
+    fakeEditor = makeFakeEditor(INITIAL);
+    await renderMounted(makeEditor());
+    expect(fakeEditor.getValue()).toBe(EDITED);
   });
 
-  it("writes on unmount even if the conflict check finds another writer's edit", async () => {
-    vi.mocked(fetchFileContent).mockResolvedValue(serverFile("external change"));
+  it("retains the draft when the teardown conflict check fails", async () => {
+    vi.mocked(fetchFileContent).mockRejectedValueOnce(new Error("offline"));
     const { unmount } = await renderMounted(makeEditor());
     await fireEdit(EDITED);
     await act(async () => unmount());
-    expect(mutateAsync).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: EDITED });
+    expect(mutateAsync).not.toHaveBeenCalled();
+    fakeEditor = makeFakeEditor(INITIAL);
+    await renderMounted(makeEditor());
+    expect(fakeEditor.getValue()).toBe(EDITED);
+  });
+
+  it("retains edits when an in-flight write fails after unmount", async () => {
+    let rejectWrite!: () => void;
+    mutateAsync.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectWrite = () => reject(new Error("write failed"));
+        }),
+    );
+    const { unmount } = await renderMounted(makeEditor());
+    await fireEdit(EDITED);
+    await act(async () => vi.advanceTimersByTime(1000));
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+    await act(async () => unmount());
+    await act(async () => rejectWrite());
+    fakeEditor = makeFakeEditor(INITIAL);
+    await renderMounted(makeEditor());
+    expect(fakeEditor.getValue()).toBe(EDITED);
+  });
+
+  it("forgets a recovered draft when the user discards it", async () => {
+    vi.mocked(runnerHook.useSessionRunnerOnline).mockReturnValue(false);
+    vi.mocked(runnerHook.useSessionHostOnline).mockReturnValue(false);
+    const discardRef = { current: null as (() => void) | null };
+    const first = await renderMounted(makeEditor(INITIAL, discardRef));
+    await fireEdit(EDITED);
+    await act(async () => first.unmount());
+    fakeEditor = makeFakeEditor(INITIAL);
+    const second = await renderMounted(makeEditor(INITIAL, discardRef));
+    expect(fakeEditor.getValue()).toBe(EDITED);
+    expect(discardRef.current).not.toBeNull();
+    await act(async () => discardRef.current?.());
+    await act(async () => second.unmount());
+    fakeEditor = makeFakeEditor(INITIAL);
+    await renderMounted(makeEditor());
+    expect(fakeEditor.getValue()).toBe(INITIAL);
+    expect(mutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("does not write a discarded draft after its conflict check resolves", async () => {
+    let finishCheck!: (value: FileContentResponse) => void;
+    vi.mocked(fetchFileContent).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishCheck = resolve;
+        }),
+    );
+    const discardRef = { current: null as (() => void) | null };
+    await renderMounted(makeEditor(INITIAL, discardRef));
+    await fireEdit(EDITED);
+    await act(async () => vi.advanceTimersByTime(1000));
+    fakeEditor = makeFakeEditor(INITIAL);
+    await act(async () => discardRef.current?.());
+    const newer = "const x = 4;\n";
+    await fireEdit(newer);
+    await act(async () => finishCheck(serverFile(INITIAL)));
+    expect(mutateAsync).not.toHaveBeenCalled();
+    await act(async () => vi.advanceTimersByTime(1000));
+    expect(mutateAsync).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: newer });
+  });
+
+  it("retains a draft on unmount when the conflict check finds another writer's edit", async () => {
+    const external = "external change";
+    vi.mocked(fetchFileContent).mockResolvedValue(serverFile(external));
+    const { unmount } = await renderMounted(makeEditor());
+    await fireEdit(EDITED);
+    await act(async () => unmount());
+    expect(mutateAsync).not.toHaveBeenCalled();
+    fakeEditor = makeFakeEditor(external);
+    await renderMounted(makeEditor(external));
+    expect(fakeEditor.getValue()).toBe(EDITED);
+    expect(screen.getByText(/modified externally/)).toBeInTheDocument();
   });
 
   it("manual ⌘S coalesces with an in-flight auto-save (single-flight, no overlapping PUT)", async () => {

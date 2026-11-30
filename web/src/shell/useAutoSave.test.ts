@@ -198,6 +198,24 @@ describe("useAutoSave flush", () => {
 });
 
 describe("useAutoSave single-flight + trailing save", () => {
+  it("leaves trailing edits for the retained draft when unmounting during a save", async () => {
+    let release!: () => void;
+    const save = vi.fn<SaveFn>(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    const ctl = makeCtl({ save });
+    const { result } = renderAutoSave(ctl);
+    act(() => result.current.flush());
+    ctl.content = "newer";
+    act(() => result.current.flush());
+    act(() => result.current.flushOnUnmount());
+    await act(async () => release());
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+
   it("does not start a second write while one is in flight, then saves the latest", async () => {
     // A save() whose promise is held open so we can observe overlap behaviour.
     let releaseFirst: (() => void) | null = null;

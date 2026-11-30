@@ -94,6 +94,7 @@ interface MonacoCodeEditorProps extends CommentProps {
   wrapLines?: boolean;
   /** Reports unsaved-edit state up to FileViewer (navigation guard, etc.). */
   onDirtyChange?: (isDirty: boolean) => void;
+  discardRef?: React.RefObject<(() => void) | null>;
   /** Reports the auto-save lifecycle up to FileViewer's toolbar status chip. */
   onSaveStatusChange?: (status: SaveStatus) => void;
   /**
@@ -133,6 +134,7 @@ export function MonacoCodeEditor({
   largeMarkdown = false,
   wrapLines = false,
   onDirtyChange,
+  discardRef,
   onSaveStatusChange,
   searchOpen,
   searchFocusNonce,
@@ -159,6 +161,8 @@ export function MonacoCodeEditor({
     dismissExternalUpdate,
     markSaved,
     beginServerCheck,
+    getServerState,
+    restoreDraft,
   } = useMarkdownEditorSync({ content, path, isSettled, onDirtyChange, setContentRef });
 
   return (
@@ -176,9 +180,12 @@ export function MonacoCodeEditor({
       setDirty={setDirty}
       hasExternalUpdate={hasExternalUpdate}
       discardAndApplyExternal={discardAndApplyExternal}
+      discardRef={discardRef}
       dismissExternalUpdate={dismissExternalUpdate}
       markSaved={markSaved}
       beginServerCheck={beginServerCheck}
+      getServerState={getServerState}
+      restoreDraft={restoreDraft}
       setContentRef={setContentRef}
       onSaveStatusChange={onSaveStatusChange}
       searchOpen={searchOpen}
@@ -206,9 +213,12 @@ interface InnerProps extends CommentProps {
   setDirty: (dirty: boolean) => void;
   hasExternalUpdate: boolean;
   discardAndApplyExternal: () => void;
+  discardRef?: React.RefObject<(() => void) | null>;
   dismissExternalUpdate: () => void;
   markSaved: (content: string) => void;
   beginServerCheck: () => FinishServerCheck;
+  getServerState: () => { baseline: string; external: string | null };
+  restoreDraft: (baseline: string, external: string | null) => void;
   setContentRef: React.RefObject<((content: string) => void) | null>;
   onSaveStatusChange?: (status: SaveStatus) => void;
   searchOpen?: boolean;
@@ -237,9 +247,12 @@ function MonacoCodeEditorInner({
   setDirty,
   hasExternalUpdate,
   discardAndApplyExternal,
+  discardRef,
   dismissExternalUpdate,
   markSaved,
   beginServerCheck,
+  getServerState,
+  restoreDraft,
   setContentRef,
   onSaveStatusChange,
   searchOpen,
@@ -306,7 +319,7 @@ function MonacoCodeEditorInner({
   // All save orchestration — write mutation, pre-write conflict check, teardown
   // guard, and debounce/flush wiring — lives in the shared hook, identical to
   // the markdown editor. This surface only supplies its own content access.
-  const { autoSave, saveDisabled, writeFile } = useEditorAutoSave({
+  const { autoSave, saveDisabled, writeFile, claimDraft, discardChanges } = useEditorAutoSave({
     conversationId,
     path,
     canEdit,
@@ -315,7 +328,10 @@ function MonacoCodeEditorInner({
     hasExternalUpdate,
     markSaved,
     beginServerCheck,
+    getServerState,
     dismissExternalUpdate,
+    discardAndApplyExternal,
+    discardRef,
     baselineRef,
     getContent: () => latestContentRef.current,
     isEditorDirty,
@@ -373,6 +389,14 @@ function MonacoCodeEditorInner({
         setDirty(false);
         if (viewState) ed.restoreViewState(viewState);
       };
+      const draft = claimDraft(content);
+      if (draft) {
+        baselineRef.current = draft.baseline;
+        latestContentRef.current = draft.content;
+        editor.setValue(draft.content);
+        restoreDraft(draft.baseline, draft.external);
+        autoSave.schedule();
+      }
       // Reopening a file (or switching sessions and back) lands where the user
       // left off, and further scrolling is cached under the current file's key.
       cancelScrollRestoreRef.current = attachEditorScrollRestore(
@@ -383,7 +407,7 @@ function MonacoCodeEditorInner({
       );
       setMounted(true);
     },
-    [setContentRef, setDirty, content],
+    [setContentRef, setDirty, content, claimDraft, restoreDraft, autoSave],
   );
 
   useEffect(
@@ -550,7 +574,7 @@ function MonacoCodeEditorInner({
             <button
               type="button"
               className="rounded bg-primary px-2 py-0.5 font-medium text-primary-foreground hover:opacity-90 transition-opacity"
-              onClick={discardAndApplyExternal}
+              onClick={discardChanges}
             >
               Load latest
             </button>

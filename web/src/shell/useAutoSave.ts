@@ -23,13 +23,15 @@ interface UseAutoSaveResult {
   schedule: () => void;
   /** Cancel the pending timer and save immediately if enabled + dirty. */
   flush: () => void;
+  /** Flush only if no save is already running; a retained draft owns later edits. */
+  flushOnUnmount: () => void;
   /** Cancel the pending timer without saving. */
   cancel: () => void;
 }
 
 /**
  * Debounced auto-save with single-flight + trailing-save semantics. Returns
- * stable schedule/flush/cancel — safe as an effect dependency.
+ * stable controls — safe as an effect dependency.
  */
 export function useAutoSave({
   delayMs,
@@ -88,6 +90,12 @@ export function useAutoSave({
     void runSave();
   }, [cancel, runSave]);
 
+  const flushOnUnmount = useCallback(() => {
+    cancel();
+    resaveQueuedRef.current = false;
+    if (!inFlightRef.current) void runSave();
+  }, [cancel, runSave]);
+
   const schedule = useCallback(() => {
     cancel();
     timerRef.current = window.setTimeout(() => {
@@ -105,5 +113,8 @@ export function useAutoSave({
   );
 
   // Stable identity (schedule/flush/cancel are stable) — safe as an effect dep.
-  return useMemo(() => ({ schedule, flush, cancel }), [schedule, flush, cancel]);
+  return useMemo(
+    () => ({ schedule, flush, flushOnUnmount, cancel }),
+    [schedule, flush, flushOnUnmount, cancel],
+  );
 }

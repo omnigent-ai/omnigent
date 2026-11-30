@@ -188,6 +188,8 @@ beforeEach(() => {
     dismissExternalUpdate,
     markSaved,
     beginServerCheck,
+    getServerState: () => ({ baseline: INITIAL, external: null }),
+    restoreDraft: vi.fn(),
   } as unknown as ReturnType<typeof syncHook.useMarkdownEditorSync>);
 
   writePromise = new Promise<void>((r) => {

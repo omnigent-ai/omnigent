@@ -61,6 +61,8 @@ interface Result {
    * the caller should start its save over from the current buffer.
    */
   beginServerCheck: () => FinishServerCheck;
+  getServerState: () => { baseline: string; external: string | null };
+  restoreDraft: (baseline: string, external: string | null) => void;
 }
 
 export function useMarkdownEditorSync({
@@ -88,6 +90,7 @@ export function useMarkdownEditorSync({
   const lastSavedRef = useRef<string | null>(null);
 
   const prevContentRef = useRef(content);
+  const serverBaselineRef = useRef(content);
   const prevPathRef = useRef(path);
   // Counts server content the query delivered, so a pre-write check can tell
   // whether a refresh landed while its GET was in flight.
@@ -98,6 +101,7 @@ export function useMarkdownEditorSync({
 
   const setDirty = useCallback(
     (value: boolean) => {
+      isDirtyRef.current = value;
       setIsDirty(value);
       onDirtyChange?.(value);
     },
@@ -110,6 +114,7 @@ export function useMarkdownEditorSync({
     if (prevPathRef.current === path) return;
     prevPathRef.current = path;
     prevContentRef.current = content; // suppress the content-change effect below
+    serverBaselineRef.current = content;
     pendingContentRef.current = null;
     lastSavedRef.current = null;
     setHasExternalUpdate(false);
@@ -126,6 +131,7 @@ export function useMarkdownEditorSync({
     // Sync prevContentRef so the content-change effect below doesn't see a
     // stale "previous" value and trigger a second remount after this one.
     prevContentRef.current = content;
+    serverBaselineRef.current = content;
     setEditorKey((k) => k + 1);
   }, [isSettled, path, content]);
 
@@ -151,6 +157,7 @@ export function useMarkdownEditorSync({
       setHasExternalUpdate(true);
       return;
     }
+    serverBaselineRef.current = content;
     if (setContentRef?.current) {
       setContentRef.current(content);
     } else {
@@ -161,9 +168,10 @@ export function useMarkdownEditorSync({
   // Once the editor becomes clean (after save or full undo), apply any stashed
   // server content so the editor catches up to what the server has.
   useEffect(() => {
-    if (isDirty || pendingContentRef.current === null) return;
+    if (isDirtyRef.current || pendingContentRef.current === null) return;
     const pending = pendingContentRef.current;
     pendingContentRef.current = null;
+    serverBaselineRef.current = pending;
     setHasExternalUpdate(false);
     if (setContentRef?.current) {
       setContentRef.current(pending);
@@ -176,6 +184,7 @@ export function useMarkdownEditorSync({
   const discardAndApplyExternal = useCallback(() => {
     const pending = pendingContentRef.current;
     pendingContentRef.current = null;
+    if (pending !== null) serverBaselineRef.current = pending;
     setHasExternalUpdate(false);
     setDirty(false);
     if (setContentRef?.current && pending !== null) {
@@ -187,6 +196,7 @@ export function useMarkdownEditorSync({
 
   // Drop the stash — the user's next save will overwrite the external change.
   const dismissExternalUpdate = useCallback(() => {
+    if (pendingContentRef.current !== null) serverBaselineRef.current = pendingContentRef.current;
     pendingContentRef.current = null;
     setHasExternalUpdate(false);
   }, []);
@@ -194,7 +204,27 @@ export function useMarkdownEditorSync({
   // Record the content just persisted so its server echo is ignored above.
   const markSaved = useCallback((saved: string) => {
     lastSavedRef.current = saved;
+    serverBaselineRef.current = saved;
   }, []);
+
+  const getServerState = useCallback(
+    () => ({ baseline: serverBaselineRef.current, external: pendingContentRef.current }),
+    [],
+  );
+  const restoreDraft = useCallback(
+    (baseline: string, external: string | null) => {
+      const current = prevContentRef.current;
+      const latest = current !== baseline ? current : external;
+      serverBaselineRef.current = baseline;
+      if (latest !== null && latest !== baseline) {
+        prevContentRef.current = latest;
+        pendingContentRef.current = latest;
+        setHasExternalUpdate(true);
+      }
+      setDirty(true);
+    },
+    [setDirty],
+  );
 
   // Imperative counterpart to the content-change effect, for content fetched
   // outside the query (the pre-write conflict check). See the Result doc.
@@ -233,5 +263,7 @@ export function useMarkdownEditorSync({
     dismissExternalUpdate,
     markSaved,
     beginServerCheck,
+    getServerState,
+    restoreDraft,
   };
 }

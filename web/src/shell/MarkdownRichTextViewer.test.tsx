@@ -96,6 +96,8 @@ function makeSyncResult(
     dismissExternalUpdate: vi.fn(),
     markSaved: vi.fn(),
     beginServerCheck: vi.fn(() => () => "write"),
+    getServerState: () => ({ baseline: "", external: null }),
+    restoreDraft: vi.fn(),
     ...overrides,
   };
 }

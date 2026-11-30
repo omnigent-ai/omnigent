@@ -13,6 +13,13 @@ import { fetchFileContent } from "@/hooks/useFileContent";
 import { useWorkspaceServeable } from "@/hooks/useWorkspaceChangedFiles";
 import { useAutoSave } from "./useAutoSave";
 import type { FinishServerCheck } from "./useMarkdownEditorSync";
+import {
+  claimFileDraft,
+  clearFileDraft,
+  isCurrentFileDraft,
+  rememberFileDraft,
+  type FileEditorDraft,
+} from "./fileEditorDrafts";
 
 // Debounce between the last edit and an auto-save — long enough to coalesce a
 // burst of typing, short enough to keep the dirty window brief. Shared so both
@@ -36,7 +43,10 @@ interface UseEditorAutoSaveOptions {
   hasExternalUpdate: boolean;
   markSaved: (content: string) => void;
   beginServerCheck: () => FinishServerCheck;
+  getServerState: () => { baseline: string; external: string | null };
   dismissExternalUpdate: () => void;
+  discardAndApplyExternal: () => void;
+  discardRef?: RefObject<(() => void) | null>;
   // ── Editor-specific content access ──
   /**
    * Last-saved baseline. Compared against on save (to skip a no-op write) and
@@ -57,6 +67,8 @@ interface UseEditorAutoSaveResult {
   saveDisabled: boolean;
   /** The write mutation, for save-status UI (isPending / isError / isSuccess). */
   writeFile: ReturnType<typeof useWriteFileContent>;
+  claimDraft: (serverContent: string) => FileEditorDraft | undefined;
+  discardChanges: () => void;
 }
 
 /**
@@ -76,7 +88,10 @@ export function useEditorAutoSave({
   hasExternalUpdate,
   markSaved,
   beginServerCheck,
+  getServerState,
   dismissExternalUpdate,
+  discardAndApplyExternal,
+  discardRef,
   baselineRef,
   getContent,
   isEditorDirty,
@@ -87,13 +102,25 @@ export function useEditorAutoSave({
   // A reachable host lets the save endpoint reconnect a sleeping runner.
   // Only buffer edits when neither the runner nor its host is reachable.
   const saveDisabled = useWorkspaceServeable(conversationId) === false;
+  const draftRef = useRef<FileEditorDraft | null>(null);
+  const discardedRef = useRef(false);
+  const discardVersionRef = useRef(0);
+  const claimDraft = useCallback(
+    (serverContent: string) => {
+      const draft = claimFileDraft(conversationId, path);
+      if (!draft) return undefined;
+      if (draft.content === serverContent && draft.external === null) {
+        clearFileDraft(conversationId, path, draft);
+        return undefined;
+      }
+      draftRef.current = draft;
+      return draft;
+    },
+    [conversationId, path],
+  );
 
-  // False once this editor instance unmounts (path switch / key remount / panel
-  // close). A save in flight can resolve after teardown: the network write still
-  // lands, but the post-write mutations on the *persistent* outer sync hook are
-  // gated on this so a late markSaved()/setDirty(false) can't leak this file's
-  // saved-state into the file the hook now tracks. Set in setup (not just
-  // cleanup) so StrictMode's mount→unmount→remount restores it to true.
+  // A detached save must not mutate sync state now owned by another file.
+  // Reset on setup so StrictMode's effect replay still treats it as mounted.
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -106,8 +133,11 @@ export function useEditorAutoSave({
   const handleSaveRef = useRef<(value: string) => Promise<void>>(async () => {});
   const handleSave = useCallback(
     async (value: string) => {
+      if (discardedRef.current) return;
+      const discardVersion = discardVersionRef.current;
       if (value === baselineRef.current) {
-        setDirty(false);
+        if (mountedRef.current) setDirty(false);
+        else if (draftRef.current) clearFileDraft(conversationId, path, draftRef.current);
         return;
       }
       writeFileRef.current.reset();
@@ -127,8 +157,8 @@ export function useEditorAutoSave({
         } finally {
           window.clearTimeout(timer);
         }
-        // Torn down during the GET → don't touch the outer sync hook (it now
-        // tracks a different file); fall through and let the write land.
+        if (discardVersion !== discardVersionRef.current) return;
+        let saveContent = value;
         if (mountedRef.current) {
           const outcome = finishCheck(serverContent);
           if (outcome === "conflict") return;
@@ -141,19 +171,48 @@ export function useEditorAutoSave({
             setDirty(false);
             return;
           }
+        } else {
+          const draft = draftRef.current;
+          if (
+            !draft ||
+            draft.claimed ||
+            !isCurrentFileDraft(conversationId, path, draft) ||
+            draft.external !== null ||
+            serverContent === null
+          )
+            return;
+          if (serverContent === draft.content) {
+            clearFileDraft(conversationId, path, draft);
+            return;
+          }
+          if (serverContent !== draft.baseline) {
+            draft.external = serverContent;
+            return;
+          }
+          saveContent = draft.content;
         }
-        await writeFileRef.current.mutateAsync({ path, content: value });
-        // The write lands regardless, but if this editor was torn down mid-write
-        // the outer sync hook now tracks another file — skip the mutations below.
-        if (!mountedRef.current) return;
-        baselineRef.current = value;
+        await writeFileRef.current.mutateAsync({ path, content: saveContent });
+        if (!mountedRef.current) {
+          const draft = draftRef.current;
+          if (draft && !draft.claimed && isCurrentFileDraft(conversationId, path, draft)) {
+            if (draft.content === saveContent) clearFileDraft(conversationId, path, draft);
+            else draft.baseline = saveContent;
+          }
+          return;
+        }
+        baselineRef.current = saveContent;
         // Mark so the server echo is recognised as our own write, not an
         // external edit (which would falsely raise hasExternalUpdate).
-        markSaved(value);
+        markSaved(saveContent);
         // Edits typed during the write stay unsaved, so an external update must
         // raise a conflict rather than replace them. isEditorDirty compares the
         // buffer or document snapshot just saved, never re-serialised Markdown.
-        setDirty(isEditorDirty());
+        const stillDirty = isEditorDirty();
+        setDirty(stillDirty);
+        if (!stillDirty && draftRef.current) {
+          clearFileDraft(conversationId, path, draftRef.current);
+          draftRef.current = null;
+        }
         // The user's save wins; drop any stashed external content so the
         // "became clean" sync effect doesn't overwrite the editor with it.
         dismissExternalUpdate();
@@ -188,14 +247,54 @@ export function useEditorAutoSave({
     save: handleSave,
   });
 
-  // Flush a pending debounce on unmount (file switch / panel close) so an edit
-  // made within the debounce window isn't lost; the write lands via React Query.
+  const discardChanges = useCallback(() => {
+    discardedRef.current = true;
+    discardVersionRef.current += 1;
+    autoSave.cancel();
+    if (draftRef.current) clearFileDraft(conversationId, path, draftRef.current);
+    draftRef.current = null;
+    discardAndApplyExternal();
+  }, [autoSave, conversationId, path, discardAndApplyExternal]);
+  useEffect(() => {
+    if (!discardRef) return;
+    discardRef.current = discardChanges;
+    return () => {
+      if (discardRef.current === discardChanges) discardRef.current = null;
+    };
+  }, [discardRef, discardChanges]);
+
+  useEffect(() => {
+    if (isDirty) discardedRef.current = false;
+  }, [isDirty]);
+
+  const draftStateRef = useRef({ getContent, isEditorDirty, getServerState });
+  draftStateRef.current = { getContent, isEditorDirty, getServerState };
   useEffect(
     () => () => {
-      autoSave.flush();
+      if (discardedRef.current) {
+        autoSave.cancel();
+        return;
+      }
+      const draftState = draftStateRef.current;
+      if (draftState.isEditorDirty()) {
+        draftRef.current = rememberFileDraft(conversationId, path, {
+          content: draftState.getContent(),
+          ...draftState.getServerState(),
+        });
+      } else if (draftRef.current) {
+        clearFileDraft(conversationId, path, draftRef.current);
+      }
+      autoSave.flushOnUnmount();
     },
-    [autoSave],
+    [autoSave], // eslint-disable-line react-hooks/exhaustive-deps
   );
+
+  useEffect(() => {
+    if (!isDirty && draftRef.current) {
+      clearFileDraft(conversationId, path, draftRef.current);
+      draftRef.current = null;
+    }
+  }, [conversationId, path, isDirty]);
 
   // Flush edits accumulated while auto-save was blocked, once it's eligible
   // again (the workspace is reachable again, or the conflict is resolved via
@@ -207,5 +306,5 @@ export function useEditorAutoSave({
     if (!wasEnabled && autoSaveEnabled && isDirty) autoSave.flush();
   }, [autoSaveEnabled, isDirty, autoSave]);
 
-  return { autoSave, saveDisabled, writeFile };
+  return { autoSave, saveDisabled, writeFile, claimDraft, discardChanges };
 }

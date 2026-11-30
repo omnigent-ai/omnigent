@@ -582,6 +582,7 @@ export interface CodeViewerProps {
   /** Soft-wrap long lines in the Monaco editor; the Shiki source view always wraps. */
   wrapLines?: boolean;
   onDirtyChange?: (isDirty: boolean) => void;
+  discardRef?: RefObject<(() => void) | null>;
   /**
    * Forwarded to the Monaco editor only — it reports its auto-save lifecycle so
    * FileViewer can render a status chip. The markdown editor carries its own
@@ -624,6 +625,7 @@ export function CodeViewer({
   markdownSourceFallback,
   wrapLines = false,
   onDirtyChange,
+  discardRef,
   onSaveStatusChange,
   pendingBodyRef,
   tocOpen = false,
@@ -1088,6 +1090,7 @@ export function CodeViewer({
         isSettled={fileQuery.data !== undefined}
         truncated={truncated}
         onDirtyChange={onDirtyChange}
+        discardRef={discardRef}
         comments={comments}
         activeSelection={activeSelection}
         onSetActiveSelection={onSetActiveSelection}
@@ -1163,6 +1166,7 @@ export function CodeViewer({
           largeMarkdown={markdownSourceFallback}
           wrapLines={wrapLines}
           onDirtyChange={onDirtyChange}
+          discardRef={discardRef}
           onSaveStatusChange={onSaveStatusChange}
           searchOpen={searchOpen}
           searchFocusNonce={searchFocusNonce}
