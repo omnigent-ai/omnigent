@@ -2177,18 +2177,11 @@ async def _auto_create_opencode_terminal(
                 fork_source_session_id=fork_source_session_id,
                 fresh=fresh,
             )
-            # Persist a newly created or forked session id so a relaunch resumes it.
             if (
                 server_client is not None
                 and opencode_session_id != launch_config.external_session_id
             ):
-                with contextlib.suppress(httpx.HTTPError):
-                    await server_client.patch(
-                        f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
-                        json={"external_session_id": opencode_session_id},
-                        params={"include_usage": "false"},
-                        timeout=10.0,
-                    )
+                await _persist_opencode_session_id(server_client, session_id, opencode_session_id)
         finally:
             await client.aclose()
 
@@ -2235,6 +2228,9 @@ async def _auto_create_opencode_terminal(
             policy_evaluator=_build_opencode_policy_evaluator(
                 server_client=server_client,
                 conversation_id=session_id,
+            ),
+            on_root_session_changed=functools.partial(
+                _persist_opencode_session_id, server_client, session_id
             ),
         )
         forwarder_task = asyncio.create_task(
@@ -2308,7 +2304,7 @@ async def _supervise_opencode_forwarder(
     Run the OpenCode SSE forwarder, closing the server when it ends.
 
     Mirrors the codex forwarder task's ``finally``: when forwarding stops
-    (the SSE connection dropped or the task was cancelled on session
+    (``opencode serve`` exited or the task was cancelled on session
     teardown) the per-session ``opencode serve`` subprocess is ours to
     stop, else it orphans one process per session.
 
@@ -2317,8 +2313,9 @@ async def _supervise_opencode_forwarder(
     :param forwarder: The :class:`OpenCodeNativeForwarder` to run.
     :returns: None.
     """
+    process = server.process
     try:
-        await forwarder.run()
+        await forwarder.run(server_exit_code=process.poll if process is not None else None)
     finally:
         leftover = _AUTO_OPENCODE_SERVERS.pop(session_id, None)
         if leftover is not None:
@@ -2342,6 +2339,27 @@ _OPENCODE_POLICY_ACTION_TO_DECISION = {
     "POLICY_ACTION_DENY": "deny",
     "POLICY_ACTION_ASK": "ask",
 }
+
+
+async def _persist_opencode_session_id(
+    server_client: httpx.AsyncClient, session_id: str, opencode_session_id: str
+) -> None:
+    """
+    Record the OpenCode root session as the session's ``external_session_id``.
+
+    A relaunch resumes this id, so it must follow a new, forked or TUI-switched session.
+
+    :param server_client: Runner's Omnigent server client.
+    :param session_id: Omnigent session id.
+    :param opencode_session_id: OpenCode root session id, e.g. ``"ses_abc"``.
+    """
+    with contextlib.suppress(httpx.HTTPError):
+        await server_client.patch(
+            f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+            json={"external_session_id": opencode_session_id},
+            params={"include_usage": "false"},
+            timeout=10.0,
+        )
 
 
 def _build_opencode_policy_evaluator(

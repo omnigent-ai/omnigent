@@ -868,6 +868,26 @@ def update_active_message_id(
     )
 
 
+def update_opencode_session_id(bridge_dir: Path, opencode_session_id: str) -> None:
+    """
+    Point the bridge at another OpenCode root session (the TUI switched sessions).
+
+    Web prompts, interrupts, compaction and model switches target this id.
+
+    :param bridge_dir: Native OpenCode bridge directory.
+    :param opencode_session_id: Root session id, e.g. ``"ses_abc"``.
+    :returns: None.
+    """
+    state = read_bridge_state(bridge_dir)
+    if state is None:
+        return
+    import dataclasses
+
+    write_bridge_state(
+        bridge_dir, dataclasses.replace(state, opencode_session_id=opencode_session_id)
+    )
+
+
 def update_last_event_id(bridge_dir: Path, last_event_id: str) -> None:
     """
     Record the last SSE event id seen by the forwarder.

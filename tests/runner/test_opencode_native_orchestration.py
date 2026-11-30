@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import inspect
+import subprocess
+import sys
+from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 import omnigent.runner.native.orchestration as orchestration
@@ -15,6 +23,8 @@ from omnigent.harnesses.opencode_native.bridge import (
     opencode_db_path_for_bridge_dir,
     write_bridge_state,
 )
+from omnigent.harnesses.opencode_native.client import OpenCodeEvent
+from omnigent.harnesses.opencode_native.forwarder import OpenCodeNativeForwarder
 from omnigent.runner.native.orchestration import (
     _opencode_model_options_from_catalog,
     _opencode_model_ref,
@@ -22,6 +32,7 @@ from omnigent.runner.native.orchestration import (
     _prepare_opencode_native_fork,
     _sanitize_opencode_tui_args,
 )
+from tests.budgets import budget
 
 
 class _Resp:
@@ -286,3 +297,96 @@ def test_model_options_from_v2_catalog() -> None:
             "isDefault": False,
         }
     ]
+
+
+class _ServeKilledMidTurnClient:
+    """OpenCode client whose ``serve`` dies after the turn starts."""
+
+    def __init__(self) -> None:
+        self.connections = 0
+
+    async def list_messages(self, session_id: str, *, after_id: str | None = None) -> list[Any]:
+        if self.connections > 1:
+            raise httpx.ConnectError("All connection attempts failed")
+        return []
+
+    async def list_pending_permissions(self, session_id: str) -> list[Any]:
+        return []
+
+    async def list_pending_forms(self, session_id: str) -> list[Any]:
+        return []
+
+    async def stream_events(self) -> AsyncIterator[OpenCodeEvent]:
+        self.connections += 1
+        if self.connections > 1:
+            raise httpx.ConnectError("All connection attempts failed")
+        yield OpenCodeEvent(id=None, type="server.connected", data={}, location=None)
+        for event_type, data in (
+            ("session.execution.started", {}),
+            (
+                "session.step.started",
+                {
+                    "assistantMessageID": "msg_a",
+                    "agent": "build",
+                    "model": {"id": "m", "providerID": "p"},
+                    "started": 1,
+                },
+            ),
+        ):
+            yield OpenCodeEvent(
+                id=None, type=event_type, data={"sessionID": "ses_1", **data}, location=None
+            )
+        raise httpx.RemoteProtocolError("peer closed connection")
+
+
+class _RecordingPosts:
+    def __init__(self) -> None:
+        self.posts: list[dict[str, Any]] = []
+
+    async def post(self, url: str, *, json: dict[str, Any]) -> httpx.Response:
+        self.posts.append(json)
+        return httpx.Response(200, request=httpx.Request("POST", url))
+
+
+async def test_killed_serve_mid_turn_ends_the_running_turn() -> None:
+    serve = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    serve.kill()
+    serve.wait()
+    server = SimpleNamespace(process=serve, close=AsyncMock())
+    posts = _RecordingPosts()
+    forwarder = OpenCodeNativeForwarder(
+        session_id="conv_1",
+        opencode_session_id="ses_1",
+        opencode_client=_ServeKilledMidTurnClient(),  # type: ignore[arg-type]
+        server_client=posts,  # type: ignore[arg-type]
+    )
+
+    supervise = orchestration._supervise_opencode_forwarder
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(
+            supervise("conv_1", server, forwarder),  # type: ignore[arg-type]
+            timeout=budget(10),
+        )
+
+    statuses = [
+        post["data"]["status"] for post in posts.posts if post["type"] == "external_session_status"
+    ]
+    assert statuses[:1] == ["running"]
+    assert statuses[-1] in {"failed", "idle"}, statuses
+
+
+async def test_persisted_opencode_session_id_becomes_the_relaunch_target() -> None:
+    server_client = SimpleNamespace(patch=AsyncMock(side_effect=httpx.ConnectError("down")))
+
+    await orchestration._persist_opencode_session_id(
+        server_client,  # type: ignore[arg-type]
+        "conv/1",
+        "ses_next",
+    )
+
+    server_client.patch.assert_awaited_once_with(
+        "/v1/sessions/conv%2F1",
+        json={"external_session_id": "ses_next"},
+        params={"include_usage": "false"},
+        timeout=10.0,
+    )

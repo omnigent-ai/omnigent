@@ -15851,6 +15851,54 @@ describe("chatStore — pumpStreamEvents frame batching", () => {
     controller.abort();
   });
 
+  it.each([
+    {
+      sessionStatus: "running" as const,
+      settled: { responseId: "native_turn_1", state: "streaming", status: "streaming" },
+    },
+    {
+      sessionStatus: "idle" as const,
+      settled: { responseId: "resp_wrap", state: "completed", status: "idle" },
+    },
+  ])(
+    "a web send's wrapper response settles to $settled.state when the native session is $sessionStatus",
+    async ({ sessionStatus, settled }) => {
+      useChatStore.setState({
+        conversationId: "conv_join",
+        blocks: [],
+        isNativeTerminalSession: true,
+        activeResponse: { responseId: "native_turn_1", state: "streaming", error: null },
+        status: "streaming",
+        sessionStatus,
+      });
+      const sink = pushableStream();
+      const controller = new AbortController();
+      void pumpStreamEvents(
+        "conv_join",
+        sink.stream,
+        controller,
+        setState,
+        getState,
+        manualScheduler().scheduler,
+      );
+
+      sink.push(
+        sse("response.in_progress", { id: "resp_wrap", status: "in_progress", output: [] }),
+      );
+      sink.push(sse("response.completed", { id: "resp_wrap", status: "completed", output: [] }));
+      sink.close();
+      await tick();
+      await tick();
+
+      const state = useChatStore.getState();
+      expect(state.activeResponse?.responseId).toBe(settled.responseId);
+      expect(state.activeResponse?.state).toBe(settled.state);
+      expect(state.status).toBe(settled.status);
+
+      controller.abort();
+    },
+  );
+
   it("dedupes a stream block whose itemId already exists (snapshot collision)", async () => {
     // Seed a block as if the snapshot hydrated item "fc_dup" already.
     const seeded: AnyBlock = {

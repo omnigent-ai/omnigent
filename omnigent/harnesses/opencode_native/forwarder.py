@@ -27,7 +27,10 @@ from urllib.parse import quote
 
 import httpx
 
-from omnigent.harnesses.opencode_native.bridge import update_active_message_id
+from omnigent.harnesses.opencode_native.bridge import (
+    update_active_message_id,
+    update_opencode_session_id,
+)
 from omnigent.harnesses.opencode_native.client import (
     OpenCodeClient,
     OpenCodeEvent,
@@ -502,6 +505,9 @@ class OpenCodeNativeForwarder:
     :param default_decision: Decision used when no evaluator is provided or it
         returns ``None``. Defaults to ``reject`` so an unconfigured policy
         fails closed.
+    :param on_root_session_changed: Awaited with the new root session id when
+        the TUI switches sessions; production persists it as the Omnigent
+        session's ``external_session_id``.
     """
 
     def __init__(
@@ -515,9 +521,13 @@ class OpenCodeNativeForwarder:
         workspace: str | None = None,
         policy_evaluator: PolicyEvaluator | None = None,
         default_decision: PolicyDecision = "reject",
+        on_root_session_changed: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self._session_id = session_id
+        # The TUI's current root session; it moves when the TUI switches sessions.
         self._opencode_session_id = opencode_session_id
+        self._dedupe_scope = opencode_session_id
+        self._on_root_session_changed = on_root_session_changed
         self._opencode = opencode_client
         self._server = server_client
         self._bridge_dir = bridge_dir
@@ -552,7 +562,12 @@ class OpenCodeNativeForwarder:
         # Newest history message known settled; the reconnect catch-up cursor.
         self._last_seen_message_id: str | None = None
 
-    async def run(self, *, max_reconnects: int | None = None) -> None:
+    async def run(
+        self,
+        *,
+        max_reconnects: int | None = None,
+        server_exit_code: Callable[[], int | None] | None = None,
+    ) -> None:
         """
         Run the SSE consume loop with reconnect/backoff and gap-fill.
 
@@ -562,6 +577,9 @@ class OpenCodeNativeForwarder:
 
         :param max_reconnects: Reconnect cap (``None`` = unbounded); used by
             tests to bound the loop.
+        :param server_exit_code: Returns the ``opencode serve`` exit code, or
+            ``None`` while it runs. Once it has exited, active turns end as
+            failed and the loop stops instead of reconnecting.
         """
         attempt = 0
         backoff = 0.5
@@ -578,6 +596,12 @@ class OpenCodeNativeForwarder:
                         self._session_id,
                         exc_info=True,
                     )
+                exit_code = server_exit_code() if server_exit_code is not None else None
+                if exit_code is not None:
+                    await self._fail_active_turns(
+                        f"The OpenCode server exited unexpectedly (exit code {exit_code})."
+                    )
+                    return
                 attempt += 1
                 if max_reconnects is not None and attempt > max_reconnects:
                     return
@@ -585,6 +609,13 @@ class OpenCodeNativeForwarder:
                 backoff = min(backoff * 2, 5.0)
         finally:
             await self._cancel_background_tasks()
+
+    async def _fail_active_turns(self, message: str) -> None:
+        """End every mirrored turn still in flight as failed with *message*."""
+        _logger.warning("%s session=%s", message, self._session_id)
+        for turn in list(self._turns.values()):
+            if turn.turn_active and turn.conversation_id is not None:
+                await self._end_turn(turn, status=_STATUS_FAILED, extra={"output": message})
 
     async def _cancel_background_tasks(self) -> None:
         """Cancel and await every parked permission and form task."""
@@ -652,17 +683,18 @@ class OpenCodeNativeForwarder:
         Return whether *event* belongs to a mirrored session.
 
         Events carry ``data.sessionID`` (``form.created`` nests it under
-        ``form``). The root session and known subagent children pass; a
-        ``session.created`` whose ``parentID`` is mirrored passes so the child
-        can be registered. Events without a session id pass through.
+        ``form``). Mirrored sessions pass; a ``session.created`` passes for a
+        root or a child of a mirrored session so it can be registered, and a
+        ``session.inbox.enqueued`` passes so a TUI prompt in another session
+        can be followed. Events without a session id pass through.
         """
         session_id = _event_session_id(event)
         if session_id is None or session_id in self._turns:
             return True
         if event.type == "session.created":
             parent_id = _str_field(event.data, "parentID")
-            return parent_id is not None and parent_id in self._turns
-        return False
+            return parent_id is None or parent_id in self._turns
+        return event.type == "session.inbox.enqueued"
 
     async def _active_turn(self, event: OpenCodeEvent) -> _SessionTurn | None:
         """Return the event's session state once its Omnigent conversation exists."""
@@ -683,9 +715,9 @@ class OpenCodeNativeForwarder:
         Build a forwarder-scoped dedupe key.
 
         :param parts: Key segments, e.g. ``("tool-call", "call_1")``.
-        :returns: ``"opencode:<root sessionID>:<part>:..."``.
+        :returns: ``"opencode:<initial root sessionID>:<part>:..."``.
         """
-        return "opencode:" + ":".join((self._opencode_session_id, *parts))
+        return "opencode:" + ":".join((self._dedupe_scope, *parts))
 
     async def _post_event(
         self,
@@ -1406,9 +1438,70 @@ class OpenCodeNativeForwarder:
         item = event.data.get("item")
         if inbox_id is None or not isinstance(item, Mapping) or item.get("type") != "user":
             return
+        session_id = _event_session_id(event)
+        if session_id is not None and not await self._follow_prompt_session(session_id):
+            return
         payload = item.get("payload")
         if isinstance(payload, Mapping):
             self._inbox_items[inbox_id] = dict(payload)
+
+    async def _follow_prompt_session(self, session_id: str) -> bool:
+        """
+        Return whether a prompt queued in *session_id* is mirrored here.
+
+        A prompt in another root session means the TUI switched sessions
+        (``/new`` or the session picker); web prompts, interrupts and the
+        next relaunch follow it there.
+        """
+        turn = self._turns.get(session_id)
+        if turn is None:
+            if not await self._is_root_session(session_id):
+                return False
+            turn = _SessionTurn(session_id=session_id, conversation_id=self._session_id)
+            self._turns[session_id] = turn
+        if turn.conversation_id == self._session_id:
+            await self._switch_root(session_id)
+        return True
+
+    async def _switch_root(self, session_id: str) -> None:
+        """Make *session_id* the root session the web conversation mirrors and targets."""
+        if session_id == self._opencode_session_id:
+            return
+        _logger.info(
+            "OpenCode TUI switched session=%s to opencode session=%s", self._session_id, session_id
+        )
+        self._opencode_session_id = session_id
+        await self._seed_catch_up_cursor()
+        if self._bridge_dir is not None:
+            update_opencode_session_id(self._bridge_dir, session_id)
+        if self._on_root_session_changed is not None:
+            try:
+                await self._on_root_session_changed(session_id)
+            except Exception:
+                _logger.warning("OpenCode root session change hook failed", exc_info=True)
+
+    async def _is_root_session(self, session_id: str) -> bool:
+        """Whether *session_id* is a root session on this conversation's server."""
+        try:
+            session = await self._opencode.get_session(session_id)
+        except Exception:
+            _logger.debug("OpenCode forwarder could not look up session", exc_info=True)
+            return False
+        return session is not None and session.parent_id is None
+
+    async def _seed_catch_up_cursor(self) -> None:
+        """Start the reconnect cursor after the current root's settled history."""
+        self._last_seen_message_id = None
+        try:
+            messages = await self._opencode.list_messages(self._opencode_session_id)
+        except Exception:
+            _logger.debug("OpenCode forwarder could not read switched session", exc_info=True)
+            return
+        for message in messages:
+            message_id = _str_field(message, "id")
+            if message_id is None or not _history_message_settled(message):
+                return
+            self._last_seen_message_id = message_id
 
     async def _on_inbox_delivered(self, event: OpenCodeEvent) -> None:
         """Handle ``session.inbox.delivered`` — the prompt joined the transcript.
@@ -1737,10 +1830,17 @@ class OpenCodeNativeForwarder:
         await self._post_event(_EXTERNAL_ELICITATION_RESOLVED, {"elicitation_id": form_id})
 
     async def _on_session_created(self, event: OpenCodeEvent) -> None:
-        """Handle ``session.created {parentID}`` — register a subagent child session."""
+        """Handle ``session.created`` — register a subagent child or a TUI root session."""
         child_id = _str_field(event.data, "sessionID")
         parent_id = _str_field(event.data, "parentID")
-        if child_id is None or parent_id is None or child_id in self._turns:
+        if child_id is None or child_id in self._turns:
+            return
+        if parent_id is None:
+            # Only the TUI creates root sessions once the forwarder runs (``/new``).
+            self._turns[child_id] = _SessionTurn(
+                session_id=child_id, conversation_id=self._session_id
+            )
+            await self._switch_root(child_id)
             return
         self._turns[child_id] = _SessionTurn(session_id=child_id, conversation_id=None)
         self._pending_children[child_id] = _PendingChild(

@@ -9,12 +9,19 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 
 import omnigent.harnesses.opencode_native.forwarder as fwd_mod
-from omnigent.harnesses.opencode_native.client import OpenCodeEvent
+from omnigent.harnesses.opencode_native.bridge import (
+    OpenCodeNativeBridgeState,
+    read_bridge_state,
+    write_bridge_state,
+)
+from omnigent.harnesses.opencode_native.client import OpenCodeEvent, OpenCodeSession
 from tests.opencode_v2_fixtures import load_messages
 
 _SESSION = "ses_reconnect"
@@ -43,6 +50,10 @@ class _FakeOpenCodeClient:
         self._batch_index = 0
         self.permission_replies: list[tuple[str, str, str]] = []
         self.pending_permissions: dict[str, list[dict[str, Any]]] = {}
+        self.sessions: dict[str, OpenCodeSession] = {}
+
+    async def get_session(self, session_id: str) -> OpenCodeSession | None:
+        return self.sessions.get(session_id)
 
     async def list_messages(
         self, session_id: str, *, after_id: str | None = None
@@ -88,12 +99,14 @@ def _forwarder(
     opencode: _FakeOpenCodeClient,
     *,
     opencode_session_id: str = _SESSION,
+    **kwargs: Any,
 ) -> fwd_mod.OpenCodeNativeForwarder:
     return fwd_mod.OpenCodeNativeForwarder(
         session_id="conv_1",
         opencode_session_id=opencode_session_id,
         opencode_client=opencode,  # type: ignore[arg-type]
         server_client=server,  # type: ignore[arg-type]
+        **kwargs,
     )
 
 
@@ -122,26 +135,36 @@ def _text(text: str) -> dict[str, Any]:
     return {"type": "text", "text": text}
 
 
-def _live_text_turn(message_id: str, text: str) -> list[OpenCodeEvent]:
+def _live_text_turn(
+    message_id: str, text: str, *, session_id: str = _SESSION
+) -> list[OpenCodeEvent]:
     """The live frames for one assistant step that says *text*."""
     return [
-        _ev("session.execution.started"),
+        _ev("session.execution.started", sessionID=session_id),
         _ev(
             "session.step.started",
+            sessionID=session_id,
             assistantMessageID=message_id,
             agent="build",
             model={"id": "m", "providerID": "p"},
             started=1,
         ),
-        _ev("session.text.ended", assistantMessageID=message_id, ordinal=0, text=text),
+        _ev(
+            "session.text.ended",
+            sessionID=session_id,
+            assistantMessageID=message_id,
+            ordinal=0,
+            text=text,
+        ),
         _ev(
             "session.step.ended",
+            sessionID=session_id,
             assistantMessageID=message_id,
             finish="stop",
             cost=0.0,
             tokens={"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
         ),
-        _ev("session.execution.succeeded"),
+        _ev("session.execution.succeeded", sessionID=session_id),
     ]
 
 
@@ -489,3 +512,102 @@ async def test_permission_asked_during_an_outage_is_answered_once() -> None:
 
     # No evaluator is wired, so the reply fails closed.
     assert opencode.permission_replies == [(_SESSION, "per_1", "reject")]
+
+
+async def test_server_exit_fails_the_turn_instead_of_reconnecting() -> None:
+    """Once ``opencode serve`` has exited, the running turn fails and no reconnect follows."""
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    fwd = _forwarder(server, opencode)
+    opencode._event_batches = [_live_text_turn("msg_1", "partial")[:2], []]
+
+    await fwd.run(max_reconnects=1, server_exit_code=lambda: -9)
+
+    edges = [
+        body["data"] for _u, body in server.posts if body["type"] == "external_session_status"
+    ]
+    assert [edge["status"] for edge in edges] == ["running", "failed"]
+    assert edges[-1]["output"] == "The OpenCode server exited unexpectedly (exit code -9)."
+    assert opencode.after_ids == [None]
+
+
+def _user_texts(server: _RecordingServerClient) -> list[str]:
+    return [
+        body["data"]["item_data"]["content"][0]["text"]
+        for _u, body in server.posts
+        if body["type"] == "external_conversation_item"
+        and body["data"]["item_data"].get("role") == "user"
+    ]
+
+
+@pytest.mark.parametrize("switch", ["new", "picker"])
+async def test_tui_session_switch_moves_the_web_conversation(tmp_path: Path, switch: str) -> None:
+    """After ``/new`` or the picker, TUI turns mirror and web prompts target the new session."""
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    write_bridge_state(
+        tmp_path,
+        OpenCodeNativeBridgeState(
+            session_id="conv_1",
+            server_base_url="http://127.0.0.1:4096",
+            opencode_session_id=_SESSION,
+        ),
+    )
+    persisted: list[str] = []
+
+    async def _persist(session_id: str) -> None:
+        persisted.append(session_id)
+
+    fwd = _forwarder(server, opencode, bridge_dir=tmp_path, on_root_session_changed=_persist)
+    if switch == "new":
+        await fwd.handle_event(_ev("session.created", sessionID="ses_next", title="New session"))
+    else:
+        opencode.sessions["ses_next"] = OpenCodeSession(id="ses_next")
+        opencode.messages = [
+            {"id": "msg_h1", "type": "user", "text": "earlier", "time": {"created": 1}},
+            _assistant("msg_h2", _text("earlier answer")),
+        ]
+    history_end = opencode.messages[-1]["id"] if opencode.messages else None
+
+    await fwd.handle_event(
+        _ev(
+            "session.inbox.enqueued",
+            sessionID="ses_next",
+            inboxID="msg_u",
+            item={"type": "user", "payload": {"text": "in the new session"}},
+        )
+    )
+    await fwd.handle_event(_ev("session.inbox.delivered", sessionID="ses_next", inboxID="msg_u"))
+    for event in _live_text_turn("msg_a", "new reply", session_id="ses_next"):
+        await fwd.handle_event(event)
+    opencode.messages = [*opencode.messages, _assistant("msg_a", _text("new reply"))]
+    await fwd.catch_up_from_history()
+
+    assert _user_texts(server) == ["in the new session"]
+    assert _assistant_texts(server) == ["new reply"]
+    assert opencode.after_ids[-1] == history_end
+    state = read_bridge_state(tmp_path)
+    assert state is not None and state.opencode_session_id == "ses_next"
+    assert persisted == ["ses_next"]
+
+
+async def test_prompt_in_an_unregistered_child_session_is_not_followed(tmp_path: Path) -> None:
+    """Only a root session can be the TUI's; a subagent prompt never moves the conversation."""
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    opencode.sessions["ses_child"] = OpenCodeSession(id="ses_child", parent_id="ses_elsewhere")
+    persisted: list[str] = []
+
+    async def _persist(session_id: str) -> None:
+        persisted.append(session_id)
+
+    fwd = _forwarder(server, opencode, on_root_session_changed=_persist)
+    await fwd.handle_event(
+        _ev(
+            "session.inbox.enqueued",
+            sessionID="ses_child",
+            inboxID="msg_u",
+            item={"type": "user", "payload": {"text": "subagent task"}},
+        )
+    )
+    await fwd.handle_event(_ev("session.inbox.delivered", sessionID="ses_child", inboxID="msg_u"))
+
+    assert server.posts == []
+    assert persisted == []

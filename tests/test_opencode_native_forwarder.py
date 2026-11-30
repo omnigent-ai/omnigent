@@ -2020,6 +2020,40 @@ async def test_unrelated_session_created_is_ignored() -> None:
     assert "ses_other_child" not in fwd._turns
 
 
+async def test_tui_new_session_turn_reaches_the_web_conversation() -> None:
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    fwd = _forwarder(server, opencode)
+    new_session = {"sessionID": "ses_new"}
+    root_created = _child_created("ses_new")
+    root_created.data.pop("parentID")
+    await fwd.handle_event(root_created)
+    await fwd.handle_event(
+        _event(
+            "session.inbox.enqueued",
+            inboxID="msg_u",
+            item={"type": "user", "payload": {"text": "after new"}, "delivery": "steer"},
+            **new_session,
+        )
+    )
+    await fwd.handle_event(_event("session.execution.started", **new_session))
+    await fwd.handle_event(_event("session.inbox.delivered", inboxID="msg_u", **new_session))
+    await fwd.handle_event(_step_started("msg_a", **new_session))
+    await fwd.handle_event(
+        _event(
+            "session.text.ended",
+            assistantMessageID="msg_a",
+            ordinal=0,
+            text="new session reply",
+            **new_session,
+        )
+    )
+    await fwd.handle_event(_step_ended("msg_a", **new_session))
+    await fwd.handle_event(_event("session.execution.succeeded", **new_session))
+    items = _items(server.posts)
+    assert [i["item_data"]["role"] for i in items] == ["user", "assistant"]
+    assert {url for url, _body in server.posts} == {"/v1/sessions/conv_1/events"}
+
+
 async def test_child_permission_replies_to_the_child_session() -> None:
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     fwd = _forwarder(server, opencode)

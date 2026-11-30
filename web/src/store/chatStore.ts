@@ -8247,6 +8247,22 @@ export function isStaleCompletedResponse(s: { activeResponse: ActiveResponse | n
   );
 }
 
+/**
+ * Whether `responseId` is the runner wrapper response of a web message sent into
+ * a native-terminal turn that is still running. That turn stays the active one,
+ * so the wrapper's own end cannot settle it.
+ */
+function joinsLiveNativeTurn(s: ChatState, responseId: string): boolean {
+  const active = s.activeResponse;
+  return (
+    s.isNativeTerminalSession &&
+    s.sessionStatus === "running" &&
+    active?.state === "streaming" &&
+    active.responseId !== "" &&
+    active.responseId !== responseId
+  );
+}
+
 /** Elicitation ids whose verdict POST (`submitApproval`) has not returned. */
 const elicitationVerdictsInFlight = new Set<string>();
 
@@ -8573,6 +8589,10 @@ export async function pumpStreamEvents(
       if (isConversationDisposed(id)) return "switched";
 
       if (block.type === "response_start") {
+        if (joinsLiveNativeTurn(get(), block.responseId)) {
+          flush(block);
+          continue;
+        }
         // New response: force-flush whatever is buffered, then land the
         // marker + lifecycle in one commit. Reset the first-paint latch.
         paintedFirstContent = false;
