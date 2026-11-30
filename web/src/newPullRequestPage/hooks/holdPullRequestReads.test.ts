@@ -44,7 +44,7 @@ describe("holdPullRequestReads", () => {
     const read = slowRead(client, ["pr-page-github-info", "conv_1", PR]);
     const stopList = read.observe();
     await settle();
-    holdPullRequestReads(client, PR);
+    holdPullRequestReads(client, "conv_1", PR);
     stopList();
     const stopPage = read.observe();
     await settle();
@@ -73,7 +73,7 @@ describe("holdPullRequestReads", () => {
     const read = slowRead(client, key);
     const stopList = read.observe();
     await settle();
-    holdPullRequestReads(client, PR);
+    holdPullRequestReads(client, "conv_1", PR);
     stopList();
     expect(client.getQueryCache().find({ queryKey: key })!.getObserversCount()).toBe(1);
     read.answer("answer");
@@ -87,7 +87,7 @@ describe("holdPullRequestReads", () => {
     const read = slowRead(client, key);
     const stopList = read.observe();
     await vi.advanceTimersByTimeAsync(0);
-    holdPullRequestReads(client, PR, 1_000);
+    holdPullRequestReads(client, "conv_1", PR, 1_000);
     stopList();
     await vi.advanceTimersByTimeAsync(999);
     expect(read.signals[0]!.aborted).toBe(false);
@@ -101,7 +101,7 @@ describe("holdPullRequestReads", () => {
     const stopMine = mine.observe();
     const stopOther = other.observe();
     await settle();
-    const release = holdPullRequestReads(client, PR);
+    const release = holdPullRequestReads(client, "conv_1", PR);
     stopOther();
     expect(other.signals[0]!.aborted).toBe(true);
     stopMine();
@@ -110,12 +110,23 @@ describe("holdPullRequestReads", () => {
     expect(mine.signals[0]!.aborted).toBe(true);
   });
 
+  it("holds no other session's read of the PR, nor a key outside the PR read families", async () => {
+    const elsewhere = slowRead(client, ["pr-page-github-info", "conv_2", PR]);
+    const unrelated = slowRead(client, ["some-other-read", "conv_1", PR]);
+    const stops = [elsewhere.observe(), unrelated.observe()];
+    await settle();
+    holdPullRequestReads(client, "conv_1", PR);
+    for (const stop of stops) stop();
+    expect(elsewhere.signals[0]!.aborted).toBe(true);
+    expect(unrelated.signals[0]!.aborted).toBe(true);
+  });
+
   it("leaves an idle query of the PR unobserved and unread", async () => {
     const key = ["pr-page-github-info", "conv_1", PR];
     client.setQueryData(key, "cached");
     const queryFn = vi.fn();
     client.setQueryDefaults(key, { queryFn });
-    holdPullRequestReads(client, PR);
+    holdPullRequestReads(client, "conv_1", PR);
     await settle();
     expect(client.getQueryCache().find({ queryKey: key })!.getObserversCount()).toBe(0);
     expect(queryFn).not.toHaveBeenCalled();

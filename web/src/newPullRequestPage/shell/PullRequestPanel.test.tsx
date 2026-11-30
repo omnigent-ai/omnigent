@@ -7192,9 +7192,9 @@ describe("pull request list", () => {
   });
 
   describe("a row's reads in flight as it opens its PR", () => {
-    /** A read of `url` still in flight, and how many observers keep it alive. */
-    function readInFlight(client: QueryClient, url: string) {
-      const queryKey = ["pr-read-in-flight", url];
+    /** `session`'s read of `url`'s overview still in flight, and how many observers keep it alive. */
+    function readInFlight(client: QueryClient, url: string, session = "conv_1") {
+      const queryKey = ["pr-page-github-info", session, url];
       void client.prefetchQuery({ queryKey, queryFn: () => new Promise<never>(() => {}) });
       return {
         observers: () => client.getQueryCache().find({ queryKey })!.getObserversCount(),
@@ -7212,13 +7212,15 @@ describe("pull request list", () => {
       );
       const read = readInFlight(client, OPEN);
       const other = readInFlight(client, MERGED);
+      const elsewhere = readInFlight(client, OPEN, "conv_2");
       const grid = await screen.findByRole("grid", { name: "Linked pull requests" });
       fireEvent.click(within(grid).getByText("Retry uploads"));
       expect(onOpenPullRequest).toHaveBeenCalledWith(OPEN, expect.anything());
       expect(read.observers()).toBe(1);
-      // Only the opened PR's reads are held.
+      // Only this session's reads of the opened PR are held.
       expect(other.observers()).toBe(0);
-      await Promise.all([read.cancel(), other.cancel()]);
+      expect(elsewhere.observers()).toBe(0);
+      await Promise.all([read.cancel(), other.cancel(), elsewhere.cancel()]);
     });
 
     it("on the classic list, are left as they are", async () => {

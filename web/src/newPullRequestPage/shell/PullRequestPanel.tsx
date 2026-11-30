@@ -2630,9 +2630,9 @@ export function PullRequestPanel({
             {...(pageV2 ? { focusHandle: listFocus } : {})}
             {...(pageV2 && inMobileDrawer ? { showHeading: false } : {})}
             onSelect={(prUrl: string, intent: PullRequestOpenIntent) => {
-              // The new list's reads for the row carry over to the page that opens in its place,
-              // or in a new tab.
-              if (pageV2) holdPullRequestReads(queryClient, prUrl);
+              // The new list's reads of the PR for this session carry over to the page that opens
+              // in the row's place, or in a new tab.
+              if (pageV2) holdPullRequestReads(queryClient, conversationId, prUrl);
               if (tabsMode?.kind === "overview") {
                 tabsMode.onOpenPullRequest(prUrl, {
                   background: intent === "background",
