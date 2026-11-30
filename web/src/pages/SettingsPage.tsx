@@ -3540,6 +3540,26 @@ function ArchivedSection() {
     </div>
   );
 
+  /** What shows in place of the list, if anything; an error wins over "no matches". */
+  function archivedListStatus(): ReactNode {
+    if (listQuery.isLoading) {
+      return (
+        <p className="text-ui text-muted-foreground">{searchQuery ? "Searching…" : "Loading…"}</p>
+      );
+    }
+    if (listQuery.isError && archived.length === 0) return loadError;
+    // Definitive empty only when there are no archived rows and no further pages to fetch.
+    if (archived.length === 0 && !listQuery.hasNextPage) {
+      return (
+        <p className="text-ui text-muted-foreground">
+          {archivedEmptyMessage(searchQuery, project)}
+        </p>
+      );
+    }
+    return null;
+  }
+  const listStatus = archivedListStatus();
+
   return (
     <SettingsItem entry={ARCHIVED_SESSIONS_ENTRY}>
       <Section
@@ -3725,17 +3745,7 @@ function ArchivedSection() {
           </div>
         )}
 
-        {listQuery.isLoading ? (
-          <p className="text-ui text-muted-foreground">{searchQuery ? "Searching…" : "Loading…"}</p>
-        ) : listQuery.isError && archived.length === 0 ? (
-          loadError
-        ) : archived.length === 0 && !listQuery.hasNextPage ? (
-          // Definitive empty only when there are no archived rows AND no further
-          // pages to fetch.
-          <p className="text-ui text-muted-foreground">
-            {archivedEmptyMessage(searchQuery, project)}
-          </p>
-        ) : (
+        {listStatus ?? (
           <>
             {loadError}
             {archived.length > 0 && (
