@@ -16,7 +16,7 @@ import { createPortal } from "react-dom";
 import { Separator } from "@/components/ui/separator";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { closeTool, editDrafts, tabTools, toggleTool, useTabTools } from "./core/designToolsStore";
-import { desktopDesignTools } from "./desktopBridge";
+import { desktopDesignTools, desktopHasLiveEdit } from "./desktopBridge";
 import { setTabDesignPlatform } from "./core/designPlatform";
 import { desktopDesignPlatform } from "./desktopDesignPlatform";
 import { DesignOverlay, type OverlayDocument } from "./desktopOverlay";
@@ -311,14 +311,16 @@ export function DesktopDesignTools({
         onClick={() => toggleTool(viewId, "draw")}
         onEscape={() => closeTool(viewId)}
       />
-      <ToolButton
-        label="Live Edit text"
-        icon={TypeIcon}
-        active={tool === "edit"}
-        disabled={!usable}
-        onClick={() => toggleTool(viewId, "edit")}
-        onEscape={() => closeTool(viewId)}
-      />
+      {desktopHasLiveEdit() && (
+        <ToolButton
+          label="Live Edit text"
+          icon={TypeIcon}
+          active={tool === "edit"}
+          disabled={!usable}
+          onClick={() => toggleTool(viewId, "edit")}
+          onEscape={() => closeTool(viewId)}
+        />
+      )}
       {unplaced && (
         <span
           role="status"

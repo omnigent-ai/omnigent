@@ -344,7 +344,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   sends once the host reconnects; no failed turn is recorded.
 - `browser-pointer-queue`: desktop Design-mode instructions (older shells) follow
   the same queue and always-steer preference, keeping their element screenshots.
-  Annotate/Draw requests skip the queue: they wait in their own outbox, saved in
+  Annotate/Draw/Live Edit requests skip the queue: they wait in their own outbox, saved in
   the browser, send once the session is idle and its account is still the one
   signed in, and show Retry/Remove above the composer (a side chat's too).
 - `pi-compact`: `/compact` follows the normal queue/Always steer preference.
@@ -495,12 +495,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 
 - Choose **+ → Browser** to open a Browser soft tab and navigate to a page. Use
   Annotate to click an element and type an instruction, or Draw to mark up the
-  page and add a note, then send. Where they're unavailable (older shells),
+  page and add a note, or Live Edit to retype a text on it, then send. Where they're unavailable (older shells),
   enable Design mode instead, click an element, type an instruction in the
   floating popup, and use Send or Enter.
 - Change Settings → Always steer (on by default) to choose whether
   busy-session Design-mode follow-ups queue or send immediately. Existing queued
-  messages retain FIFO ordering. Annotate/Draw requests ignore it: they wait above
+  messages retain FIFO ordering. Annotate/Draw/Live Edit requests ignore it: they wait above
   the composer (Send/Enter, then Retry or Remove) until the turn ends. With
   `quick_pick_palette` on, ⌘K also lists Always steer as a setting row: type
   "always steer", press Enter, and pick On or Off
@@ -1118,7 +1118,7 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   Repeat in a fresh session with Always steer on: both entry points send while
   busy and the pointer popup says "Sent to agent." If older messages are already
   queued, new pointer instructions must join them even with Always steer on.
-  With Annotate or Draw instead, the request waits above the composer while the
+  With Annotate, Draw or Live Edit instead, the request waits above the composer while the
   turn runs and sends once it ends; after a reload it comes back for Retry or
   Remove.
 - **`pi-compact`:** in a Pi session, start a long turn, type `/comp`, press Tab,

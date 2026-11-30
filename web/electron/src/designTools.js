@@ -606,10 +606,13 @@ function createDesignTools({
     return run;
   };
 
-  /** Run `task` for scope `state` once older scopes have ended, counted as its until done. */
+  /**
+   * Run `task` for scope `state` once older scopes have ended (an open one that never ends
+   * fails it, as an unanswered page does), counted as its until done.
+   */
   function scoped(liveEdit, state, task) {
     state.pending += 1;
-    const run = state.ready.then(() => serial(liveEdit, task));
+    const run = withTimeout(state.ready, opTimeoutMs).then(() => serial(liveEdit, task));
     return run.finally(() => {
       state.pending -= 1;
       state.lastActive = Date.now();

@@ -75,6 +75,28 @@ describe("tool session: its end", () => {
     expect(run.mock.calls.map(([name]) => name)).toEqual(["pick"]);
   });
 
+  it("still ends the session, and runs the rest, when one end work can't be built", async () => {
+    const failed = vi.fn();
+    const stop = onEndFailed(failed);
+    try {
+      run.mockResolvedValue("");
+      openTool(TAB, "edit");
+      const session = toolSession(TAB)!;
+      session.atEnd(() => {
+        throw new Error("gone");
+      });
+      session.atEnd(() => op("forget"));
+      await session.run(op("pick"));
+      closeTool(TAB);
+      await flush();
+      expect(run.mock.calls.map(([name]) => name)).toEqual(["pick", "forget"]);
+      expect(failed).toHaveBeenCalledWith(TAB);
+      expect(toolSession(TAB)).toBeNull();
+    } finally {
+      stop();
+    }
+  });
+
   it("asks once more for end work the page didn't take, and says when it still doesn't", async () => {
     const failed = vi.fn();
     const stop = onEndFailed(failed);

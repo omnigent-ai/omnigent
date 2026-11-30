@@ -247,6 +247,13 @@ describe("Live Edit: main's scopes", () => {
     assert.equal((await pick).ok, true);
   });
 
+  it("fails a newer scope's work, rather than hanging, while an older scope is still open", async () => {
+    const t = await liveEdit({ opTimeoutMs: 20 });
+    const next = (await t.ask("liveEditBegin")).scope;
+    // The older scope never ends, so the newer one's pick has nothing to wait for.
+    await assert.rejects(t.ask("liveEditPick", { scope: next, x: 1, y: 1 }), /the page didn't answer/);
+  });
+
   it("puts the page back, once it's idle, for a Discard whose end the page didn't take", async () => {
     const t = await liveEdit({ opTimeoutMs: 20, endGraceMs: 30 });
     await t.ask("liveEditPick", { scope: t.scope, x: 1, y: 1 });
@@ -315,6 +322,11 @@ describe("Live Edit: page scripts", () => {
     const [, ada] = [...split.childNodes];
     p.document.caretPositionFromPoint = () => ({ offsetNode: ada, offset: 1 });
     assert.equal(p.pick(split).caret, 8);
+    // Nonbreaking spaces are text, not collapsible whitespace: each one counts.
+    const spaced = p.byId("title");
+    spaced.textContent = "Hello  world";
+    p.document.caretPositionFromPoint = () => ({ offsetNode: spaced.firstChild, offset: 7 });
+    assert.equal(p.pick(spaced).caret, 7);
     // Off the element's own text: no caret.
     p.document.caretPositionFromPoint = () => ({ offsetNode: p.byId("title").firstChild });
     assert.equal(p.pick(split).caret, -1);

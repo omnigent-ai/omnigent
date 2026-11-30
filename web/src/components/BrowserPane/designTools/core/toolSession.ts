@@ -145,13 +145,19 @@ export class ToolSession {
     for (const stop of [...this.cleanup]) stop();
     this.cleanup.clear();
     // Built now, from the state then; run once the queue gets to them, if the page was used.
-    const ops = this.endOps
-      .splice(0)
-      .map((build) => build())
-      .filter((op): op is PageOp => op !== null);
+    const { tabId } = this;
+    const ops: PageOp[] = [];
+    for (const build of this.endOps.splice(0)) {
+      try {
+        const op = build();
+        if (op !== null) ops.push(op);
+      } catch {
+        // One that can't be built is an end the page didn't take; the others still run.
+        for (const listener of [...endFailures]) listener(tabId);
+      }
+    }
     if (ops.length === 0 || this.pageReady === null) return;
     const ready = this.pageReady;
-    const { tabId } = this;
     this.tail = this.tail.then(async () => {
       const page = await ready.catch(() => "gone");
       if (typeof page === "string") return;

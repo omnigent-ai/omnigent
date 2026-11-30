@@ -53,6 +53,7 @@ function fakeShell() {
       return { ok: true };
     }),
     onBrowserDesignToolsEvent: () => () => {},
+    browserDesignToolsLiveEdit: true,
   };
   (window as unknown as { omnigentDesktop?: unknown }).omnigentDesktop = bridge;
   return { page, end, ops: (op: string) => calls.filter((call) => call.op === op) };

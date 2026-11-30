@@ -33,6 +33,8 @@ export interface DesignToolsBridge {
     args: { conversationId: string; op: string } & Record<string, unknown>,
   ) => Promise<Answer>;
   onBrowserDesignToolsEvent: (callback: (event: DesignToolsEvent) => void) => () => void;
+  /** Set by a shell that has Live Edit's page operations; Annotate and Draw come without it. */
+  browserDesignToolsLiveEdit?: boolean;
 }
 
 /** The desktop shell's design tools, or null (the web app, or an older shell). */
@@ -43,4 +45,9 @@ export function desktopDesignTools(): DesignToolsBridge | null {
   return bridge?.browserDesignTools && bridge.onBrowserDesignToolsEvent
     ? (bridge as DesignToolsBridge)
     : null;
+}
+
+/** Whether the shell has Live Edit (an older one with the other tools doesn't). */
+export function desktopHasLiveEdit(): boolean {
+  return desktopDesignTools()?.browserDesignToolsLiveEdit === true;
 }

@@ -63,7 +63,7 @@ const CARET_JS =
   "if (!node || node.nodeType !== 3 || node.parentNode !== el) return -1; " +
   "let before = ''; for (const n of el.childNodes) { if (n === node) { before += n.data.slice(0, offset); break; } if (n.nodeType === 3) before += n.data; } " +
   "if (/^pre/.test(getComputedStyle(el).whiteSpace)) return before.length; " +
-  "return before.replace(/\\s+/g, ' ').replace(/^ /, '').length; }; ";
+  "return before.replace(/[ \\t\\n\\r\\f]+/g, ' ').replace(/^ /, '').length; }; ";
 
 /** In-page JS defining `textOf(el)` (innerText where the engine has it). */
 const TEXT_JS =

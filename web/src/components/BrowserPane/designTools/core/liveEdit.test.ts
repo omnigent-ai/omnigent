@@ -20,7 +20,10 @@ const replies: string[] = [];
 const ran: string[] = [];
 const answer = async (done: string) => {
   ran.push(done);
-  return replies.shift() ?? "";
+  const reply = replies.shift() ?? "";
+  // A reply of `fail` is the page's rejection (an IPC error, say), not an answer.
+  if (reply === "fail") throw new Error("the page didn't answer");
+  return reply;
 };
 const designPage: DesignPage = {
   hitTest: () => answer("hit"),
@@ -173,6 +176,21 @@ describe("Live Edit", () => {
     closeTool(TAB);
     await flush();
     expect(ran.at(-1)).toBe("settle []");
+  });
+
+  it("says when the page couldn't pick or preview, rather than saying nothing or that the text left", async () => {
+    const onNotice = vi.fn();
+    const live = openLiveEdit(onNotice);
+    replies.push("fail");
+    await live.pick(5, 5);
+    expect(onNotice).toHaveBeenLastCalledWith("Couldn't pick that text. Try again.");
+    replies.push(picked(1, "Old"));
+    await live.pick(5, 5);
+    replies.push("fail");
+    live.type(1, "New");
+    await flush();
+    expect(onNotice).toHaveBeenLastCalledWith("Couldn't preview that edit. Try again.");
+    expect(onNotice).not.toHaveBeenCalledWith("That text isn't on the page any more.");
   });
 
   it("previews only the newest text of what was typed while a preview ran", async () => {

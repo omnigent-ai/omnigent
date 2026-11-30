@@ -14,6 +14,8 @@ export const LIVE_EDIT_MAX_TEXT = 100_000;
 export const changed = (edit: TextEdit) => edit.after !== edit.before;
 
 const GONE = "That text isn't on the page any more.";
+const PICK_FAILED = "Couldn't pick that text. Try again.";
+const PREVIEW_FAILED = "Couldn't preview that edit. Try again.";
 const RESTORE_FAILED = "Couldn't put the original text back. Try Discard again.";
 // The page's refusals of a pick, by what it answered.
 const REFUSED: Record<string, string> = {
@@ -86,6 +88,8 @@ export class LiveEditActions {
       answer = JSON.parse(await session.run((page) => page.liveEditPick(session.scope, x, y)));
     } catch (error) {
       if (isSessionEnded(error)) return;
+      if (pick === this.picks) this.onNotice(PICK_FAILED);
+      return;
     }
     if (pick !== this.picks) return;
     if (answer && typeof answer === "object") {
@@ -137,11 +141,11 @@ export class LiveEditActions {
         return answer;
       })
       .then(
-        (answer) => answer === "gone",
-        (error: unknown) => !isSessionEnded(error),
+        (answer) => (answer === "gone" ? GONE : null),
+        (error: unknown) => (isSessionEnded(error) ? null : PREVIEW_FAILED),
       )
-      .then((gone) => {
-        if (gone) this.onNotice(GONE);
+      .then((notice) => {
+        if (notice) this.onNotice(notice);
       });
   }
 
