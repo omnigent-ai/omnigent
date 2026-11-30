@@ -5036,17 +5036,19 @@ async def test_codex_discover_thread_and_forward_ends_a_still_starting_record_on
 
 
 @pytest.mark.parametrize(
-    ("role", "backend_alive", "startup_error", "expected"),
+    ("role", "backend_alive", "startup_code", "expected"),
     [
         # A healthy runner-owned pane is reused as before.
-        ("codex-native", True, False, True),
-        ("codex-native", False, False, True),
+        ("codex-native", True, None, True),
+        ("codex-native", False, None, True),
         # Backend alive but startup still pending (e.g. a sign-in prompt): reuse.
-        ("codex-native", True, True, True),
+        ("codex-native", True, "codex_thread_not_started", True),
+        # Backend alive but recorded stopped after it stopped answering: replace.
+        ("codex-native", True, "codex_app_server_stopped", False),
         # Backend gone after a recorded startup failure: replace on the next ensure.
-        ("codex-native", False, True, False),
+        ("codex-native", False, "codex_thread_not_started", False),
         # A generic terminal that merely shares the id is never the native TUI.
-        ("generic", True, False, False),
+        ("generic", True, None, False),
     ],
 )
 @pytest.mark.parametrize("rotated", [False, True], ids=["session-dir", "label-dir"])
@@ -5055,7 +5057,7 @@ def test_codex_terminal_reuse_requires_a_live_backend_after_a_startup_failure(
     tmp_path: Path,
     role: str,
     backend_alive: bool,
-    startup_error: bool,
+    startup_code: str | None,
     expected: bool,
     rotated: bool,
 ) -> None:
@@ -5081,15 +5083,15 @@ def test_codex_terminal_reuse_requires_a_live_backend_after_a_startup_failure(
     bridge_dir = codex_native_bridge.prepare_bridge_dir(bridge_id)
     if rotated:
         _AUTO_CODEX_BRIDGE_DIRS[session_id] = bridge_dir
-        if not startup_error:
+        if startup_code is None:
             codex_native_bridge.write_bridge_startup_error(
                 codex_native_bridge.prepare_bridge_dir(session_id),
                 "Stale record from an earlier launch.",
                 code="codex_thread_not_started",
             )
-    if startup_error:
+    if startup_code is not None:
         codex_native_bridge.write_bridge_startup_error(
-            bridge_dir, "Codex stopped before it could start.", code="codex_thread_not_started"
+            bridge_dir, "Codex stopped before it could start.", code=startup_code
         )
 
     class _Registry:

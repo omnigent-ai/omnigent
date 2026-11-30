@@ -60,6 +60,7 @@ from omnigent.harnesses.codex_native.bridge import (
     read_unmirrored_codex_settings,
     reconcile_shell_command_state,
     record_acknowledged_turn_id,
+    record_app_server_stopped,
 )
 from omnigent.harnesses.codex_native.shell_input import (
     native_shell_command_is_authorized,
@@ -324,17 +325,72 @@ def _require_codex_binding(bridge_dir: Path, expected: CodexNativeBridgeState) -
         )
 
 
-async def _connect_to_app_server(state: CodexNativeBridgeState) -> CodexAppServerClient | None:
+def _bridge_names_app_server(bridge_dir: Path, state: CodexNativeBridgeState) -> bool:
+    """Return whether the bridge still names the session, thread and transport in ``state``."""
+    current = read_bridge_state(bridge_dir)
+    return (
+        current is not None
+        and current.session_id == state.session_id
+        and current.thread_id == state.thread_id
+        and current.socket_path == state.socket_path
+    )
+
+
+async def _initialize_app_server_client(
+    client: CodexAppServerClient, state: CodexNativeBridgeState, *, bridge_dir: Path
+) -> None:
+    """
+    Connect ``client`` within the delivery deadline.
+
+    An app-server that keeps its socket open without answering is recorded as
+    stopped, so the next terminal ensure replaces it instead of reusing it.
+
+    :param client: Client for the app-server named by ``state``.
+    :param state: Bridge state naming the app-server transport.
+    :param bridge_dir: Bridge directory that records an unresponsive app-server.
+    :raises TimeoutError: When the handshake goes unanswered.
+    """
+    deadline = asyncio.timeout(_DELIVERY_RPC_TIMEOUT_SECONDS)
+    try:
+        async with deadline:
+            await client.connect()
+    except TimeoutError:
+        # Before this deadline, only the websocket opening handshake times out.
+        stage = "initialize" if deadline.expired() else "connect"
+        _logger.warning(
+            "Codex native app-server did not answer %s",
+            stage,
+            extra=with_input_attributes(
+                debug_event(
+                    "codex_app_server_unresponsive",
+                    session_id=state.session_id,
+                    thread_id=state.thread_id,
+                    stage=stage,
+                    outcome="undelivered",
+                )
+            ),
+        )
+        # A relaunch during the wait published a new transport this record would condemn.
+        if _bridge_names_app_server(bridge_dir, state):
+            record_app_server_stopped(bridge_dir)
+        raise
+
+
+async def _connect_to_app_server(
+    state: CodexNativeBridgeState, bridge_dir: Path
+) -> CodexAppServerClient | None:
     """
     Connect to the bridge's app-server, or return ``None`` when it is unreachable.
 
-    A socket/handshake failure or explicit drain refusal during initialization
-    leaves the turn provably undelivered. Other protocol failures remain the
-    caller's responsibility.
+    A socket/handshake failure, unanswered handshake, or explicit drain refusal
+    during initialization leaves the turn provably undelivered. Other protocol
+    failures remain the caller's responsibility.
     Any other exit, a cancel included, closes the half-open client first.
 
     :param state: Bridge state naming the app-server transport.
-    :returns: A connected client, or ``None`` when the connection was refused or lost.
+    :param bridge_dir: Bridge directory that records an unresponsive app-server.
+    :returns: A connected client, or ``None`` when the connection was refused,
+        lost or left unanswered.
     """
     client = client_for_transport(
         state.socket_path,
@@ -342,9 +398,12 @@ async def _connect_to_app_server(state: CodexNativeBridgeState) -> CodexAppServe
     )
     connected = False
     try:
-        await client.connect()
+        await _initialize_app_server_client(client, state, bridge_dir=bridge_dir)
         connected = True
         return client
+    except TimeoutError:
+        # Logged and recorded by the handshake; TimeoutError would otherwise match OSError.
+        return None
     except CodexAppServerResponseError as exc:
         if not is_server_draining_error(exc):
             raise
@@ -416,7 +475,7 @@ async def _native_delivery_request(
         )
         try:
             await client.close()
-            await client.connect()
+            await _initialize_app_server_client(client, state, bridge_dir=bridge_dir)
         except Exception as exc:
             # The rejected request cannot have delivered input, and reconnecting
             # does not send any. Keep the sender's copy if this step fails.
@@ -438,26 +497,16 @@ async def _read_native_delivery_receipt(
     requested_turn_id: str | None,
 ) -> str | None:
     """Confirm input identity from native history without submitting or changing a turn."""
-
-    def same_session() -> bool:
-        current = read_bridge_state(bridge_dir)
-        return (
-            current is not None
-            and current.session_id == state.session_id
-            and current.thread_id == state.thread_id
-            and current.socket_path == state.socket_path
-        )
-
     try:
         async with asyncio.timeout(_DELIVERY_RECEIPT_TIMEOUT_SECONDS):
-            if not same_session():
+            if not _bridge_names_app_server(bridge_dir, state):
                 return None
             await client.close()
             await client.connect()
             response = await client.request(
                 "thread/read", {"threadId": state.thread_id, "includeTurns": True}
             )
-            if not same_session():
+            if not _bridge_names_app_server(bridge_dir, state):
                 return None
             result = _json_object(response.get("result"))
             thread = _json_object(result.get("thread")) if result is not None else None
@@ -1120,7 +1169,7 @@ class CodexNativeExecutor(Executor):
             if state.active_turn_id is None:
                 _logger.info("Codex native injection skipped: no active turn")
                 return False
-            client = await _connect_to_app_server(state)
+            client = await _connect_to_app_server(state, self._bridge_dir)
             if client is None:
                 return False
             try:
@@ -1447,7 +1496,7 @@ class CodexNativeExecutor(Executor):
                 elif not _session_is_active(state.session_id, self._request_session_id):
                     error_msg = "Codex native session is no longer active"
                     undelivered = True
-                elif (client := await _connect_to_app_server(state)) is None:
+                elif (client := await _connect_to_app_server(state, self._bridge_dir)) is None:
                     # Nothing reached the app-server, so the sender's copy is the only record.
                     startup_failure = CODEX_APP_SERVER_STOPPED
                     error_msg = startup_failure.message

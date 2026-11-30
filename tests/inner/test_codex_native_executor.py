@@ -26,6 +26,7 @@ from omnigent.harnesses.codex_native.bridge import (
     clear_active_turn_id_if_matches,
     clear_bridge_startup_error,
     end_startup_pending,
+    read_bridge_startup_failure,
     read_bridge_state,
     read_codex_config_effort,
     read_codex_config_model,
@@ -4216,10 +4217,18 @@ def test_run_turn_error_after_submit_is_not_marked_undelivered(
         "settings-disconnected",
         "settings-timeout",
         "settings-replaced",
+        "initialize-timeout",
+        "draining-initialize-timeout",
+        "live-initialize-timeout",
+        "live-draining-initialize-timeout",
+        "replaced-initialize-timeout",
     ],
 )
 async def test_transport_failure_keeps_native_work_running(
-    tmp_path: Path, submission: str, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    submission: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A failed submission cannot interrupt existing work or resend accepted input."""
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
@@ -4233,18 +4242,46 @@ async def test_transport_failure_keeps_native_work_running(
         else "turn/steer"
     )
     requests: list[str] = []
-    native_running = submission == "before-send"
-    if settings_failure:
+    initialize_timeout = submission.endswith("initialize-timeout")
+    draining = "draining" in submission
+    native_running = submission == "before-send" or initialize_timeout
+    initialize_requests = 0
+    caplog.set_level(logging.WARNING, logger=codex_native_executor.__name__)
+    if settings_failure or initialize_timeout:
         monkeypatch.setattr(codex_native_executor, "_DELIVERY_RPC_TIMEOUT_SECONDS", 1.0)
 
     async def handle(websocket: ServerConnection) -> None:
-        nonlocal native_running
+        nonlocal native_running, initialize_requests
         async for raw in websocket:
             request = json.loads(raw)
             rpc_method = request["method"]
             if "id" not in request:
                 continue
             requests.append(rpc_method)
+            if rpc_method == "initialize":
+                initialize_requests += 1
+                if initialize_timeout and initialize_requests == (2 if draining else 1):
+                    if submission == "replaced-initialize-timeout":
+                        state = read_bridge_state(tmp_path)
+                        assert state is not None
+                        write_bridge_state(
+                            tmp_path, replace(state, session_id="conv_new", thread_id="thread_new")
+                        )
+                    await websocket.wait_closed()
+                    return
+            if draining and rpc_method == method:
+                await websocket.send(
+                    json.dumps(
+                        {
+                            "id": request["id"],
+                            "error": {
+                                "code": -32600,
+                                "message": "Server is draining; retry after reconnecting",
+                            },
+                        }
+                    )
+                )
+                continue
             if rpc_method == "thread/settings/update":
                 native_running = True
                 state = read_bridge_state(tmp_path)
@@ -4318,7 +4355,14 @@ async def test_transport_failure_keeps_native_work_running(
         ctx = TurnContext(
             response_id="resp_delivery", event_queue=asyncio.Queue(), cancelled=asyncio.Event()
         )
-        if submission == "live-steer":
+        if submission in {"live-initialize-timeout", "live-draining-initialize-timeout"}:
+            assert (
+                await asyncio.wait_for(
+                    executor.enqueue_session_message("main", "keep working"), timeout=5
+                )
+                is False
+            )
+        elif submission == "live-steer":
             ctx._push_injection(request.model_copy(update={"injection_id": "inj_delivery"}))
             watcher = asyncio.create_task(adapter._watch_injections(ctx, executor))
             try:
@@ -4334,8 +4378,9 @@ async def test_transport_failure_keeps_native_work_running(
                 await asyncio.wait_for(adapter.run_turn(request, ctx), timeout=5)
             if adapter._abandoned_executor_cleanup is not None:
                 await adapter._abandoned_executor_cleanup
-            if submission == "before-send":
+            if submission == "before-send" or initialize_timeout:
                 assert str(caught.value) == CODEX_APP_SERVER_STOPPED.message
+                assert caught.value.code == CODEX_APP_SERVER_STOPPED.code
                 assert caught.value.undelivered is True
             elif submission == "binding-change":
                 assert "changed" in str(caught.value)
@@ -4348,15 +4393,31 @@ async def test_transport_failure_keeps_native_work_running(
             else:
                 assert "may already be running" in str(caught.value)
 
+        unsubmitted = {
+            "before-send",
+            "binding-change",
+            "initialize-timeout",
+            "live-initialize-timeout",
+            "replaced-initialize-timeout",
+        }
         assert requests.count(method) == (
-            0 if submission in {"before-send", "binding-change"} or settings_failure else 1
+            0 if submission in unsubmitted or settings_failure else 1
         )
         if settings_failure:
             assert requests.count("thread/settings/update") == 1
         assert "turn/interrupt" not in requests
         assert native_running
-        if submission != "live-steer":
+        if not submission.startswith("live-"):
             assert adapter._executor is executor
+        # Only an unanswered handshake on the bridge's current transport marks it stopped.
+        recorded = read_bridge_startup_failure(tmp_path)
+        if initialize_timeout and submission != "replaced-initialize-timeout":
+            assert recorded == CODEX_APP_SERVER_STOPPED
+        else:
+            assert recorded is None
+        assert ("Codex native app-server did not answer initialize" in caplog.messages) is (
+            initialize_timeout
+        )
 
         # Explicit user Stop still owns cancellation of the native turn.
         await executor.interrupt_session("main")

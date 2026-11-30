@@ -524,6 +524,26 @@ def codex_native_bridge_dir(session_id: str) -> Path:
     return _AUTO_CODEX_BRIDGE_DIRS.get(session_id) or bridge_dir_for_bridge_id(session_id)
 
 
+def _codex_app_server_recorded_stopped(bridge_dir: Path) -> bool:
+    """
+    Return whether the bridge records its app-server as stopped.
+
+    The executor records a still-running app-server as stopped once it stops
+    answering, so its pane must be replaced rather than reused.
+
+    :param bridge_dir: Bridge directory of the session's Codex launch.
+    :returns: ``True`` only for the stopped record, not for other recorded
+        causes such as a pending sign-in.
+    """
+    from omnigent.harnesses.codex_native.bridge import (
+        CODEX_APP_SERVER_STOPPED,
+        read_bridge_startup_failure,
+    )
+
+    failure = read_bridge_startup_failure(bridge_dir)
+    return failure is not None and failure.code == CODEX_APP_SERVER_STOPPED.code
+
+
 def _codex_backend_key_for_session(
     session_id: str, bridge_state: CodexNativeBridgeState | None
 ) -> str:
@@ -5599,8 +5619,10 @@ async def _auto_create_codex_terminal(
     app_server = _AUTO_CODEX_APP_SERVERS.get(backend_key)
     forwarder = _AUTO_FORWARDER_TASKS.get(backend_key)
     process = getattr(app_server, "proc", None)
+    app_server_stopped = app_server is not None and _codex_app_server_recorded_stopped(bridge_dir)
     if (
         app_server is not None
+        and not app_server_stopped
         and process is not None
         and process.returncode is None
         and forwarder is not None
@@ -5628,6 +5650,12 @@ async def _auto_create_codex_terminal(
             agent_spec=agent_spec,
         )
         return launched.view
+    if app_server_stopped:
+        _logger.warning(
+            "Replacing the Codex app-server recorded as stopped for session=%s",
+            session_id,
+            extra=debug_event("codex_app_server_replaced", session_id=session_id),
+        )
     # Route across all offerings: a configured provider (omnigent setup),
     # a Databricks ucode profile from provider config, or Codex's own
     # login — parity with the in-process codex harness and the CLI path.
@@ -8479,7 +8507,8 @@ def _is_runner_owned_codex_terminal(
     would fail fast on the saved startup error until the terminal is recreated.
     Reporting it as not owned makes the ensure close it and launch again,
     which also clears the saved error. A pane whose backend is alive (for
-    example one still waiting on a sign-in prompt) stays reusable. The saved
+    example one still waiting on a sign-in prompt) stays reusable, unless that
+    backend was recorded as stopped because it stopped answering. The saved
     error is read from the bridge directory the session's last launch used.
 
     :param resource_registry: Runner resource registry that owns private
@@ -8495,11 +8524,13 @@ def _is_runner_owned_codex_terminal(
         != CODEX_NATIVE_TERMINAL_ROLE
     ):
         return False
+    bridge_dir = codex_native_bridge_dir(resource.session_id)
     app_server = _AUTO_CODEX_APP_SERVERS.get(resource.session_id)
     if app_server is not None:
         process = getattr(app_server, "proc", None)
-        return process is None or process.returncode is None
-    return read_bridge_startup_error(codex_native_bridge_dir(resource.session_id)) is None
+        alive = process is None or process.returncode is None
+        return alive and not _codex_app_server_recorded_stopped(bridge_dir)
+    return read_bridge_startup_error(bridge_dir) is None
 
 
 def _is_runner_owned_antigravity_terminal(

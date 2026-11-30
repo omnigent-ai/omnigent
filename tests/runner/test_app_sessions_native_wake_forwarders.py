@@ -907,6 +907,8 @@ async def test_auto_create_claude_terminal_recreate_cancels_prior_forwarder(
         "launch_cancelled",
         "rotated",
         "rotated_exited",
+        "app_server_stopped",
+        "sign_in_pending",
     ],
 )
 @pytest.mark.asyncio
@@ -1139,6 +1141,13 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
             await asyncio.gather(original_forwarder, return_exceptions=True)
         elif recovery_state == "missing_bridge":
             codex_native_bridge.clear_bridge_state(bridge_dir)
+        elif recovery_state == "app_server_stopped":
+            # What the executor records once the live app-server stops answering.
+            codex_native_bridge.record_app_server_stopped(bridge_dir)
+        elif recovery_state == "sign_in_pending":
+            codex_native_bridge.write_bridge_startup_error(
+                bridge_dir, "Codex is waiting for a sign-in.", code="databricks_sign_in_pending"
+            )
         if recovery_state == "different_thread" or rotated:
             codex_native_bridge.write_bridge_state(
                 bridge_dir,
@@ -1169,7 +1178,13 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
             await recovery
         await asyncio.sleep(0)
 
-        reused = recovery_state in {"live", "launch_error", "launch_cancelled", "rotated"}
+        reused = recovery_state in {
+            "live",
+            "launch_error",
+            "launch_cancelled",
+            "rotated",
+            "sign_in_pending",
+        }
         assert len(app_servers) == (1 if reused else 2)
         assert len(runs) == (1 if reused else 2)
         assert runs[0].cancelled is not reused
@@ -1181,6 +1196,9 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
         else:
             assert runner_app_mod._AUTO_CODEX_APP_SERVERS[recovered_session_id] is app_servers[1]
             assert runs[1].cancelled is False
+        if recovery_state == "app_server_stopped":
+            # The replacement clears the record, so the next ensure reuses it.
+            assert codex_native_bridge.read_bridge_startup_failure(bridge_dir) is None
         recovered_thread_id = rotated_thread_id if rotated else thread_id
         assert len(launched_specs) == 2
         for spec, launched_thread_id in zip(
