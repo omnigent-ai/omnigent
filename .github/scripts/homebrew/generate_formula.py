@@ -98,8 +98,7 @@ SELF_EXCLUSIONS = {"omnigent"}
 # superenv ("RequiredDependencyException: ... jpeg"). A wheel miss must fail
 # generation loudly rather than pin an sdist that breaks every `brew install`.
 #
-# pypdfium2's sdist fetches a prebuilt pdfium at build time, and Homebrew's
-# sandbox has no network, so the source build fails; its macOS wheels bundle pdfium.
+# pypdfium2's sdist downloads pdfium at build time, which Homebrew's sandbox blocks.
 WHEEL_REQUIRED = {"google-re2", "pillow", "pypdfium2"}
 
 # Compiled extensions we PREFER to take as an upstream wheel, falling back to the

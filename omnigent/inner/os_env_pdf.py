@@ -20,7 +20,6 @@ PDF_MAX_PAGES_PER_READ: int = 20
 # Anthropic downscales images past this edge or area, so larger renders only add bytes.
 PDF_RENDER_MAX_EDGE_PX: int = 1568
 PDF_RENDER_MAX_PIXELS: int = 1_150_000
-# Scans and photos compress badly as PNG; past this size a page is sent as JPEG.
 PDF_PNG_MAX_BYTES: int = 1024 * 1024
 # The Claude CLI may echo a tool result twice in one message, and the SDK rejects
 # messages over 10 MiB, so keep one copy well under half of that.
@@ -31,22 +30,15 @@ _PDF_MAGIC = b"%PDF-"
 
 
 def is_pdf_file(path: Path) -> bool:
-    """Return whether *path* starts with the PDF header.
-
-    :param path: File to sniff.
-    :returns: ``True`` when the first bytes are ``%PDF-``.
-    """
+    """Return whether *path* starts with the ``%PDF-`` header."""
     with path.open("rb") as handle:
         return handle.read(len(_PDF_MAGIC)) == _PDF_MAGIC
 
 
 def parse_page_range(spec: str, total_pages: int) -> list[int]:
-    """Parse a 1-indexed inclusive page range such as ``"3"`` or ``"1-5"``.
+    """Parse a 1-indexed inclusive range such as ``"3"`` or ``"1-5"`` into page numbers.
 
-    :param spec: Page range text from the model.
-    :param total_pages: Page count of the document.
-    :returns: The selected page numbers, in order.
-    :raises ValueError: For malformed, empty, out-of-bounds or oversized ranges.
+    :raises ValueError: For malformed, out-of-bounds or oversized ranges.
     """
     first_text, _, last_text = spec.strip().partition("-")
     try:
@@ -62,9 +54,8 @@ def parse_page_range(spec: str, total_pages: int) -> list[int]:
 
 
 def read_pdf_pages(path: Path, pages: str | None) -> JsonObject:
-    """Extract text and render a PNG for each requested page of a PDF.
+    """Extract text and render an image for each requested page of a PDF.
 
-    :param path: Absolute path of the PDF.
     :param pages: Page range, or ``None`` for the whole (short) document.
     :returns: ``{"path", "total_pages", "pages": [{"page", "text",
         "media_type", "image_base64"}]}``, or ``{"error"}`` (with ``total_pages`` once known).
@@ -136,7 +127,6 @@ def _render_page(page: object) -> JsonObject:
             PDF_RENDER_MAX_EDGE_PX / max(width, height),
             (PDF_RENDER_MAX_PIXELS / (width * height)) ** 0.5,
         )
-        # Greyscale keeps text pages about a third the size; JPEG below handles photos.
         image = page.render(scale=scale, grayscale=True).to_pil()
     finally:
         page.close()

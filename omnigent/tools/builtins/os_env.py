@@ -248,12 +248,9 @@ class SysOsReadTool(_OSEnvBackedTool):
 async def read_for_agent(
     os_env: OSEnvironment, args: Mapping[str, Any], *, pdf: bool = False
 ) -> dict[str, Any]:
-    """Run ``sys_os_read`` against *os_env*; shared by the tool and the runner dispatch.
+    """Run ``sys_os_read``; shared by the tool and the runner dispatch.
 
-    :param os_env: Environment to read from.
-    :param args: Tool arguments (``path``, optional ``offset``, ``limit``, ``pages``).
-    :param pdf: Render PDFs as page text plus images; only the claude-sdk harness
-        delivers the images, so other harnesses keep the binary descriptor.
+    :param pdf: Render PDFs as page text plus images (claude-sdk only).
     :returns: The read OpResult, or a text + image envelope for a PDF.
     """
     result = dict(
@@ -277,11 +274,7 @@ async def read_for_agent(
 
 
 def _pdf_pages_envelope(result: dict[str, Any]) -> dict[str, Any]:
-    """Wrap PDF pages as MCP text + image blocks so harnesses send real images.
-
-    :param result: :func:`omnigent.inner.os_env_pdf.read_pdf_pages` success result.
-    :returns: The decoded image-result envelope (see ``encode_mcp_image_result``).
-    """
+    """Wrap ``read_pdf_pages`` output as the MCP text + image envelope."""
     pages = result["pages"]
     total = result["total_pages"]
     summary = {"path": result["path"], "total_pages": total, "pages_returned": len(pages)}

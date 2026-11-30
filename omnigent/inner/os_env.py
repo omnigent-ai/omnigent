@@ -2181,10 +2181,9 @@ def _read_impl(
         :data:`_DEFAULT_READ_LIMIT` explicitly.  Ignored for binary files.
     :param max_bytes: Byte cap applied before text line-windowing. ``None``
         leaves text uncapped and returns a descriptor only for binary files.
-    :param pdf: Render PDFs as page text plus images (the agent ``sys_os_read``
-        path); other callers keep the binary descriptor.
-    :param pages: PDF page range for the agent path (see
-        :func:`omnigent.inner.os_env_pdf.read_pdf_pages`); an error for other files.
+    :param pdf: Render PDFs as page text plus images; other callers get the
+        binary descriptor.
+    :param pages: PDF page range; an error when *pdf* is set and the file is not a PDF.
     :returns: For text, an :class:`OpResult` with ``encoding="utf-8"``,
         ``content``, ``offset``, ``limit``, ``returned_lines``, and
         ``total_lines`` (unknown when byte-truncated), and ``truncated``.
