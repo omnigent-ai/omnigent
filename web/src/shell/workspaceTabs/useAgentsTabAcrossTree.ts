@@ -11,51 +11,49 @@ interface ShownChat {
   rootSessionId: string | null;
 }
 
-/** A move off an Agents tab to a chat whose root wasn't the tree's yet, as for an unloaded link. */
-interface AwaitedRoot {
+/**
+ * A move off an Agents tab, waiting until the chat it reached has loaded and shows the tree's
+ * root: a link to an unloaded sub-agent reads as its own root until its ancestry arrives.
+ */
+interface CarriedAgentsTab {
   conversationId: string;
   rootSessionId: string;
-  /** The chat's selected tab at the move; another one by the time the root arrives was picked. */
-  selectedTabId: TabId | null;
+  /** The chat's selected tab once it loaded; another one when the move resolves was picked. */
+  selectedTabId?: TabId | null;
 }
 
-/** While `enabled`, a switch from a chat on its Agents tab to a chat of the same tree opens Agents. */
+/**
+ * While `enabled`, a switch from a chat on its Agents tab to a chat of the same tree opens
+ * Agents there, once that chat is `ready` and its root is known.
+ */
 export function useAgentsTabAcrossTree(
   conversationId: string,
   rootSessionId: string | null,
-  enabled: boolean,
+  { enabled, ready }: { enabled: boolean; ready: boolean },
 ): void {
   const previous = useRef<ShownChat | null>(null);
-  const awaited = useRef<AwaitedRoot | null>(null);
+  const carried = useRef<CarriedAgentsTab | null>(null);
   useEffect(() => {
     const left = previous.current;
     previous.current = { conversationId, rootSessionId };
-    if (!enabled || left === null) return;
-    const { store } = workspaceTabsSession(conversationId);
-    if (left.conversationId === conversationId) {
-      // The chat's root arrived after the move: it's the tree's, and no tab was picked since.
-      const waiting = awaited.current;
-      if (waiting?.conversationId !== conversationId || rootSessionId !== waiting.rootSessionId) {
-        return;
+    if (!enabled) {
+      carried.current = null;
+      return;
+    }
+    if (left !== null && left.conversationId !== conversationId) {
+      carried.current = null;
+      const leftOn = workspaceTabsSession(left.conversationId).store.selectedTab();
+      if (left.rootSessionId !== null && leftOn?.place.kind === "agents") {
+        carried.current = { conversationId, rootSessionId: left.rootSessionId };
       }
-      awaited.current = null;
-      if (store.selectedTabId() === waiting.selectedTabId)
-        void openWorkspacePage(conversationId, "subagents");
-      return;
     }
-    awaited.current = null;
-    if (left.rootSessionId === null) return;
-    const leftOn = workspaceTabsSession(left.conversationId).store.selectedTab();
-    if (leftOn?.place.kind !== "agents") return;
-    if (rootSessionId === left.rootSessionId) {
-      void openWorkspacePage(conversationId, "subagents");
-      return;
-    }
-    // Its root may still be loading; a later one in the same tree opens Agents then.
-    awaited.current = {
-      conversationId,
-      rootSessionId: left.rootSessionId,
-      selectedTabId: store.selectedTabId(),
-    };
-  }, [conversationId, rootSessionId, enabled]);
+    const move = carried.current;
+    if (move?.conversationId !== conversationId || !ready) return;
+    const selected = workspaceTabsSession(conversationId).store.selectedTabId();
+    if (move.selectedTabId === undefined) move.selectedTabId = selected;
+    if (rootSessionId !== move.rootSessionId) return;
+    carried.current = null;
+    // A tab picked while the root was still loading stays.
+    if (selected === move.selectedTabId) void openWorkspacePage(conversationId, "subagents");
+  }, [conversationId, rootSessionId, enabled, ready]);
 }

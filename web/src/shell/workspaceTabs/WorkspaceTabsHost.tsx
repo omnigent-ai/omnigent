@@ -53,12 +53,12 @@ export function WorkspaceTabsHost({
   const { conversationId, onReveal } = panelProps;
   // Diffs finds the highlighting workers already started, rather than waiting for its own.
   useWarmSharedDiffWorkers();
-  // Only the sidebar that binds history follows the chat on screen through its agent tree.
-  useAgentsTabAcrossTree(
-    conversationId,
-    panelProps.rootSessionId,
-    bindsHistory && !(panelProps.pending ?? false),
-  );
+  // Only the sidebar that binds history follows the chat on screen through its agent tree,
+  // opening Agents once the chat it moved to has loaded.
+  useAgentsTabAcrossTree(conversationId, panelProps.rootSessionId, {
+    enabled: bindsHistory,
+    ready: !(panelProps.pending ?? false),
+  });
   // Going inert restyles everything in the rail, so a collapse takes it in a frame of its own,
   // after the toggle's. Leaving inert stays immediate, so what an expand focuses can take focus.
   const inertNow = panelProps.inert ?? false;

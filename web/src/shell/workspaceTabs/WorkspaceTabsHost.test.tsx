@@ -317,6 +317,16 @@ describe("WorkspaceTabsHost moving through an agent tree", () => {
     expect(selectedKind(CHILD)).toBe("agents");
   });
 
+  it("opens the Agents tab once the chat it moved to has loaded", async () => {
+    const { rerender } = host({ conversationId: ROOT, rootSessionId: ROOT });
+    await onAgentsTab(ROOT);
+    await act(async () => rerender({ conversationId: CHILD, rootSessionId: CHILD, pending: true }));
+    await act(async () => rerender({ conversationId: CHILD, rootSessionId: ROOT, pending: true }));
+    expect(agentsTabs(CHILD)).toHaveLength(0);
+    await act(async () => rerender({ conversationId: CHILD, rootSessionId: ROOT, pending: false }));
+    expect(selectedKind(CHILD)).toBe("agents");
+  });
+
   it("keeps a tab picked while the chat's root was still loading", async () => {
     const { rerender } = host({ conversationId: ROOT, rootSessionId: ROOT });
     await onAgentsTab(ROOT);
