@@ -8391,6 +8391,11 @@
             "title": "Session List Scoped Archives",
             "type": "boolean"
           },
+          "session_loop_creation": {
+            "default": false,
+            "title": "Session Loop Creation",
+            "type": "boolean"
+          },
           "session_loops": {
             "default": false,
             "title": "Session Loops",
