@@ -1102,6 +1102,8 @@ class _ClaudeClientState:
     # A status or reconnect request from the /mcp panel timed out, so the CLI may
     # still be busy with it and would hold the next prompt.
     mcp_control_timed_out: bool = False
+    # A tool result reported Omnigent's SDK MCP server stopped; it stays down for this client.
+    omnigent_mcp_stopped: bool = False
     # The CLI answers MCP control requests one at a time; the panel and turn-start
     # reconnects take turns rather than queue behind each other's budgets.
     mcp_control_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -1192,6 +1194,24 @@ def _inventory_mcp_server_name(live_name: str) -> str:
 
 # Omnigent's own tool server, which the /mcp panel does not list.
 _OMNIGENT_MCP_SERVER_NAME = "omnigent"
+
+# What the SDK answers every call once the server's session has ended under the CLI.
+_OMNIGENT_MCP_STOPPED_TEXT = f"SDK MCP server {_OMNIGENT_MCP_SERVER_NAME!r} stopped"
+
+
+def _reports_omnigent_mcp_stopped(content: object) -> bool:
+    """Whether a tool result's content says Omnigent's SDK MCP server has stopped."""
+    if isinstance(content, str):
+        return _OMNIGENT_MCP_STOPPED_TEXT in content
+    if not isinstance(content, list):
+        return False
+    return any(
+        isinstance(block, Mapping)
+        and isinstance(text := block.get("text"), str)
+        and _OMNIGENT_MCP_STOPPED_TEXT in text
+        for block in content
+    )
+
 
 _MCP_BUSY_COMPACT_MESSAGE = (
     "Claude Code is still busy with an MCP request that timed out, so it can't compact now. "
@@ -1422,6 +1442,13 @@ def _mark_mcp_error(response: McpResponse) -> McpResponse:
     return response
 
 
+def _mcp_error_response(error: str) -> McpResponse:
+    """An SDK MCP handler response reporting *error* to the model as a tool error."""
+    return _mark_mcp_error(
+        {"content": [{"type": "text", "text": json_dumps_transport_safe({"error": error})}]}
+    )
+
+
 def _build_mcp_tools(
     tool_schemas: list[ToolSpec],
     tool_executor: ToolExecutor | None,
@@ -1449,18 +1476,7 @@ def _build_mcp_tools(
         def _make_handler(tool_name: str) -> Callable[[ToolArgs], Awaitable[McpResponse]]:
             async def handler(args: ToolArgs) -> McpResponse:
                 if tool_executor is None:
-                    return _mark_mcp_error(
-                        {
-                            "content": [
-                                {
-                                    "type": "text",
-                                    "text": json_dumps_transport_safe(
-                                        {"error": f"No tool executor for '{tool_name}'"}
-                                    ),
-                                }
-                            ],
-                        }
-                    )
+                    return _mcp_error_response(f"No tool executor for '{tool_name}'")
                 try:
                     # ``tool_executor`` is declared as ``Awaitable[ToolResult]``
                     # so we always await. The isinstance guard below preserves
@@ -1482,17 +1498,16 @@ def _build_mcp_tools(
                     ):
                         return _mark_mcp_error(response)
                     return response
+                except asyncio.CancelledError:
+                    current = asyncio.current_task()
+                    if current is not None and current.cancelling():
+                        raise
+                    # A cancellation from inside the tool, not of this call: escaping the
+                    # handler, it stops the SDK's MCP server for the rest of the client.
+                    logger.warning("Omnigent tool %r was cancelled from inside", tool_name)
+                    return _mcp_error_response(f"Tool '{tool_name}' was cancelled")
                 except Exception as exc:  # noqa: BLE001 — tool handler converts any error to MCP error response
-                    return _mark_mcp_error(
-                        {
-                            "content": [
-                                {
-                                    "type": "text",
-                                    "text": json_dumps_transport_safe({"error": str(exc)}),
-                                }
-                            ],
-                        }
-                    )
+                    return _mcp_error_response(str(exc))
 
             return handler
 
@@ -4099,10 +4114,15 @@ class ClaudeSDKExecutor(Executor):
             yield ExecutorError(message=_MCP_BUSY_COMPACT_MESSAGE)
             return
         if state is not None and prompt != "/compact":
-            # Effort is a launch option, and a CLI busy with a timed-out MCP reconnect
-            # holds the prompt. Rebuild with history for conversational turns, but let
-            # /compact operate on the existing client's context.
-            rebuild = state.effort != reasoning_effort or state.mcp_control_timed_out
+            # Effort is a launch option, a CLI busy with a timed-out MCP reconnect holds
+            # the prompt, and a stopped Omnigent MCP server stays down for the client.
+            # Rebuild with history for conversational turns, but let /compact operate on
+            # the existing client's context.
+            rebuild = (
+                state.effort != reasoning_effort
+                or state.mcp_control_timed_out
+                or state.omnigent_mcp_stopped
+            )
             if not rebuild:
                 try:
                     rebuild = not await self._reconnect_signed_in_mcp_servers(state)
@@ -4740,6 +4760,18 @@ class ClaudeSDKExecutor(Executor):
                                     if result_block.is_error and not error:
                                         status = ToolCallStatus.ERROR
                                         error = "tool error"
+                                    if (
+                                        client_state is not None
+                                        and not client_state.omnigent_mcp_stopped
+                                        and result_block.is_error
+                                        and _reports_omnigent_mcp_stopped(result_block.content)
+                                    ):
+                                        logger.warning(
+                                            "Omnigent MCP server stopped in session %s; "
+                                            "the next turn restarts the Claude CLI",
+                                            session_key,
+                                        )
+                                        client_state.omnigent_mcp_stopped = True
                                     yield ToolCallComplete(
                                         name=tool_name,
                                         status=status,
