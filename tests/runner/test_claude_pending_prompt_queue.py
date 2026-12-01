@@ -13,6 +13,7 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from fastapi import FastAPI
@@ -104,12 +105,17 @@ def _default_human_wait_hold(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def pending_prompt(monkeypatch: pytest.MonkeyPatch) -> dict[str, bool]:
+    """Model the input hold without starting a terminal or a tool relay."""
     state = {"pending": True}
+    relay = Mock(spec=claude_native_bridge.ClaudeNativeToolRelay)
+    relay.is_current.return_value = True
 
     async def skip_terminal_launch(*_args: Any, **_kwargs: Any) -> bool:
         return True
 
     monkeypatch.setattr(runner_app, "_launch_native_terminal", skip_terminal_launch)
+    monkeypatch.setattr(claude_native_bridge, "start_tool_relay", lambda **_: relay)
+    monkeypatch.setattr(claude_native_bridge, "post_tools_changed", lambda *_a, **_k: None)
     monkeypatch.setattr(
         claude_native_bridge, "has_pending_user_prompt", lambda _: state["pending"]
     )
