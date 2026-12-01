@@ -67,6 +67,7 @@ from omnigent.extensions.assets import (
     parse_dev_bundle_overrides,
 )
 from omnigent.extensions.registry import plugin_state as load_extension_plugin_state
+from omnigent.factory.instructions import FactoryInstructionsProvider
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.gadgets.access import GadgetAccess, PermissionStoreGadgetAccess
 from omnigent.gadgets.accounts import DeletedAccountGadgets
@@ -201,6 +202,7 @@ from omnigent.server.server_config import (
     RESTRICT_TO_AGENT_NAMES_KEY,
     PickerCuration,
 )
+from omnigent.server.session_instructions import register_session_instructions_provider
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
 from omnigent.stores import (
     AgentStore,
@@ -2680,10 +2682,18 @@ def create_app(
 
         session_pull_requests.install_refresher(pull_request_refresher)
         install_background_title_coordinator(background_title_coordinator)
+        # Gated per project inside the provider; it reads nothing with the flag off.
+        unregister_factory_instructions = (
+            register_session_instructions_provider(FactoryInstructionsProvider(app.state.factory))
+            if app.state.factory is not None
+            else None
+        )
         try:
             with monitor_event_loop():
                 yield
         finally:
+            if unregister_factory_instructions is not None:
+                unregister_factory_instructions()
             install_background_title_coordinator(None)
             session_pull_requests.install_refresher(None)
             await pull_request_refresher.aclose()
