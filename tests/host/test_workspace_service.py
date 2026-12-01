@@ -126,12 +126,13 @@ def _server_app(
     remote_host: bool = False,
     content_search: bool = False,
     read_only_code_hosts: tuple[str, ...] = (),
+    access: dict[str, Any] | None = None,
 ) -> FastAPI:
     """The sessions API, with the session's host answering over an in-memory tunnel.
 
     Each keyword can break one precondition of the server route, make the
     session a side chat of a host-bound source, or put the host's tunnel on
-    another replica.
+    another replica. ``access`` passes the router an auth provider and permission store.
     """
     from fastapi import Request
     from fastapi.responses import JSONResponse
@@ -208,6 +209,7 @@ def _server_app(
         _StubAgentStore(),  # type: ignore[arg-type]
         host_registry=registry,
         read_only_code_hosts=read_only_code_hosts,
+        **(access or {}),
     )
     app.include_router(router, prefix="/v1")
     return app

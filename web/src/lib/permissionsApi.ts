@@ -429,6 +429,25 @@ export function workflowSharingAvailable(info: ServerInfo | "loading"): boolean 
  * Whether the server has gadgets, keeps their grants and has other users to share
  * them with; a viewer also needs manage access to the gadget.
  */
+/** Whether the server makes copies of gadgets; an older server that doesn't say can't. */
+export function gadgetCopyAvailable(info: ServerInfo | "loading"): boolean {
+  return isFeatureEnabled(info, "gadgets") && info !== "loading" && info.gadget_copy === true;
+}
+
+/** Whether gadgets can be shared as templates: gadget sharing, on a server that says it can. */
+/**
+ * Whether templates can be shared with the viewer: the server says so, through its own grants
+ * or a deployment's access rules, so not only where it keeps gadget grants (gadget_sharing).
+ */
+export function gadgetTemplatesAvailable(info: ServerInfo | "loading"): boolean {
+  return (
+    isFeatureEnabled(info, "gadgets") &&
+    info !== "loading" &&
+    info.gadget_template_links === true &&
+    !isSingleUserMode(info)
+  );
+}
+
 export function gadgetSharingAvailable(info: ServerInfo | "loading"): boolean {
   return (
     isFeatureEnabled(info, "gadgets") &&

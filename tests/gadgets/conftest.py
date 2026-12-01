@@ -58,6 +58,14 @@ class GrantedAccess(GadgetAccess):
     def forget(self, gadget_id: str) -> None:
         self.grants = {key: value for key, value in self.grants.items() if key[1] != gadget_id}
 
+    def has_grants(self, gadget_id: str) -> bool:
+        return any(app == gadget_id for _, app in self.grants)
+
+    def can_use_template(self, viewer_id, template_id, owner_id, owner_registration=None):  # type: ignore[no-untyped-def]
+        # This store's template IDs are its gadget IDs.
+        found = self.grants.get((viewer_id, template_id), NO_ACCESS)
+        return found.use_template or found.read
+
 
 class HookedFiles(GadgetFiles):
     """A gadget's real files, with test hooks before a create and after a listing."""
@@ -112,6 +120,13 @@ class HookedStore(LocalGadgetStore):
 
     def gadget_files(self, gadget_id: str) -> GadgetFiles:
         return HookedFiles(super().gadget_files(gadget_id), self)
+
+    def user_files(self, user_id: str, *, owner_registration: str | None = None) -> GadgetFiles:
+        # Each user's own files take the same hooks: drafts, viewer records and gadget
+        # sessions live there.
+        return HookedFiles(
+            super().user_files(user_id, owner_registration=owner_registration), self
+        )
 
 
 class Fixture:

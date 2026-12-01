@@ -13,7 +13,8 @@
 import type React from "react";
 import { useInRouterContext } from "react-router-dom";
 import { Link } from "@/lib/routing";
-import { useContext, useMemo } from "react";
+import { createContext, useContext, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   BotIcon,
   CopyIcon,
@@ -50,7 +51,7 @@ import {
   ContextMenuItem,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
-import { VideoPlayer } from "@/components/VideoPlayer";
+import { VideoPlayer, type VideoPlayerProps } from "@/components/VideoPlayer";
 import { isRemoteVideoUrl, isVideoFile } from "@/lib/video";
 import { useThrottledValue } from "@/hooks/useThrottledValue";
 import { withBasePath } from "@/lib/basePath";
@@ -382,15 +383,6 @@ function WorkspaceFileLink({
         </PullRequestRefLink>
       );
     }
-    if (typeof href === "string" && isRemoteVideoUrl(href)) {
-      return (
-        <VideoPlayer
-          compact
-          src={href}
-          title={typeof children === "string" ? children : "Video recording"}
-        />
-      );
-    }
     const sessionPath = currentServerSessionPath(href);
     if (sessionPath) {
       return (
@@ -408,11 +400,12 @@ function WorkspaceFileLink({
     // popup fallback so a click still works where new tabs can't open.
     const blankHref = props.target === "_blank" && typeof rebased === "string" ? rebased : null;
     const pullRequest = githubPullRequest(rebased);
-    return (
+    const video = typeof href === "string" && isRemoteVideoUrl(href) ? href : null;
+    const link = (
       <a
         href={rebased}
         className={cn(STREAMDOWN_LINK_CLASS, className)}
-        title={title ?? (pullRequest ? rebased : undefined)}
+        title={title ?? (pullRequest || video ? rebased : undefined)}
         data-streamdown="link"
         {...props}
         onClick={
@@ -430,6 +423,16 @@ function WorkspaceFileLink({
           children
         )}
       </a>
+    );
+    if (!video) return link;
+    return (
+      <>
+        {link}
+        <MessageVideo
+          src={video}
+          title={typeof children === "string" ? children : "Video recording"}
+        />
+      </>
     );
   }
 
@@ -485,20 +488,6 @@ function WorkspaceFileLink({
     );
   }
 
-  if (conversationId && !isFolder && isVideoFile(resolvedPath)) {
-    return (
-      <VideoPlayer
-        compact
-        conversationId={conversationId}
-        path={resolvedPath}
-        title={
-          typeof children === "string" ? children : (resolvedPath.split("/").pop() ?? resolvedPath)
-        }
-        onOpenFile={openWorkspaceFile}
-      />
-    );
-  }
-
   // Link text that spells out the linked file and position shows just its name;
   // a descriptive label, or text citing a different place, is kept as written.
   const linkText = typeof children === "string" ? children : null;
@@ -509,7 +498,7 @@ function WorkspaceFileLink({
 
   // No href: the parked fragment would still navigate on cmd/middle-click, and
   // no URL opens the FileViewer. role/tabIndex/onKeyDown restore button semantics.
-  return (
+  const link = (
     <FileLinkContextMenu path={copyPath}>
       <a
         {...props}
@@ -534,6 +523,27 @@ function WorkspaceFileLink({
       </a>
     </FileLinkContextMenu>
   );
+  if (!conversationId || isFolder || !isVideoFile(resolvedPath)) return link;
+  return (
+    <>
+      {link}
+      <MessageVideo
+        conversationId={conversationId}
+        path={resolvedPath}
+        title={linkText ?? resolvedPath.split("/").pop() ?? resolvedPath}
+        onOpenFile={openWorkspaceFile}
+      />
+    </>
+  );
+}
+
+/** The element after a message's text that holds its video players. */
+const MessageVideoRowContext = createContext<HTMLElement | null>(null);
+
+/** Plays a linked video below the message, so the player never splits the text. */
+function MessageVideo(props: VideoPlayerProps) {
+  const row = useContext(MessageVideoRowContext);
+  return row ? createPortal(<VideoPlayer compact className="shrink-0" {...props} />, row) : null;
 }
 
 /** Resolve a parked PR reference once session repo data arrives; text until then. */
@@ -917,6 +927,7 @@ export function FilePathAwareMessageResponse({
 }) {
   const components =
     leadingCommand === undefined ? FILE_PATH_AWARE_COMPONENTS : LEADING_COMMAND_COMPONENTS;
+  const [videoRow, setVideoRow] = useState<HTMLElement | null>(null);
 
   // Extend (don't replace) Streamdown's defaults so remark-gfm survives. With
   // no option set we pass `undefined` so Streamdown uses its defaults unchanged.
@@ -965,19 +976,27 @@ export function FilePathAwareMessageResponse({
   }
 
   return (
-    <MessageResponse
-      // Streamdown's memo ignores plugin changes, so a command published after
-      // the first render needs a fresh tree.
-      key={leadingCommand}
-      {...props}
-      components={components}
-      remarkPlugins={remarkPlugins}
-      markFileLinks
-      // The shown text can trail the latest by one interval after the stream ends.
-      isStreaming={isStreaming || throttledText !== normalizedText}
-    >
-      {isString ? throttledText : children}
-    </MessageResponse>
+    <MessageVideoRowContext.Provider value={videoRow}>
+      <MessageResponse
+        // Streamdown's memo ignores plugin changes, so a command published after
+        // the first render needs a fresh tree.
+        key={leadingCommand}
+        {...props}
+        components={components}
+        remarkPlugins={remarkPlugins}
+        markFileLinks
+        // The shown text can trail the latest by one interval after the stream ends.
+        isStreaming={isStreaming || throttledText !== normalizedText}
+      >
+        {isString ? throttledText : children}
+      </MessageResponse>
+      {/* Several videos scroll sideways instead of stacking. */}
+      <div
+        ref={setVideoRow}
+        data-testid="message-videos"
+        className="flex gap-2 overflow-x-auto empty:hidden"
+      />
+    </MessageVideoRowContext.Provider>
   );
 }
 

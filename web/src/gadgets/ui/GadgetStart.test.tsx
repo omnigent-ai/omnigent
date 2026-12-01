@@ -50,10 +50,11 @@ describe("New gadget", () => {
     expect(description).toHaveValue("An incident tracker for my team");
     fireEvent.keyDown(description, { key: "Enter", ctrlKey: true });
 
-    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+    // The dialog reports its close before the router renders the new location, so wait on that.
+    await waitFor(() => expect(location().pathname).toBe("/"));
+    expect(onOpenChange).toHaveBeenCalledWith(false);
     expect(createGadget).toHaveBeenCalledWith("An incident tracker for my team");
     const opened = location();
-    expect(opened.pathname).toBe("/");
     expect(opened.searchParams.get(GADGET_START_PARAM)).toBe("new-1");
     // The session is not started here: the build instructions wait in the composer.
     expect(opened.searchParams.get("prompt")).toMatch(/gadget_id new-1/);

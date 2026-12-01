@@ -1,11 +1,12 @@
 """Gadget store: gadget metadata and the create-only JSON files gadgets keep.
 
 A gadget's metadata (owner and name) is one small record. Everything else a
-gadget holds (revisions, publication, records, comments, the action ledger and
-rule state) lives in create-only JSON files under its own scope, which
+gadget holds (published revisions, publication, records, comments, the action
+ledger and rule state) lives in create-only JSON files under its own scope, which
 :mod:`omnigent.gadgets.documents` builds revisioned records on. Each user also
-has a file scope for their shelf (pins and the gadgets shown beside each of
-their sessions).
+has a file scope of their own: their shelf (pins and the gadgets shown beside each
+of their sessions), and what they keep for each gadget they worked on (drafts,
+their records of its viewer collections, their gadget session).
 
 The default implementation keeps everything under ``<data_dir>/gadgets``
 (:class:`~omnigent.stores.gadget_store.local.LocalGadgetStore`). A deployment
@@ -41,6 +42,7 @@ __all__ = [
     "GadgetStore",
     "InvalidInput",
     "NotFound",
+    "PrefixedFiles",
     "StoreError",
     "is_gadget_id",
     "validate_relative_path",
@@ -251,6 +253,45 @@ class GadgetFiles(ABC):
         """
 
 
+class PrefixedFiles(GadgetFiles):
+    """Another scope's files under one directory, as a scope of their own (a gadget's
+    ``code/``, which is all a template grant reaches)."""
+
+    def __init__(self, inner: GadgetFiles, prefix: str) -> None:
+        validate_relative_path(prefix)
+        self._inner = inner
+        self._prefix = prefix
+        self.supports_delete = inner.supports_delete
+
+    def _path(self, path: str) -> str:
+        validate_relative_path(path)
+        return f"{self._prefix}/{path}"
+
+    def delete_tree(self, path: str) -> None:
+        self._inner.delete_tree(self._path(path))
+
+    @contextlib.contextmanager
+    def exclusive(self, name: str) -> Iterator[bool]:
+        # The name full-scope users of these files lock, so both sides exclude each other.
+        with self._inner.exclusive(f"{self._prefix}/{name}") as held:
+            yield held
+
+    def read_json(self, path: str) -> dict:
+        return self._inner.read_json(self._path(path))
+
+    def create_json(self, path: str, value: dict) -> None:
+        self._inner.create_json(self._path(path), value)
+
+    def list_paths(self, path: str) -> list[str]:
+        return self._inner.list_paths(self._path(path))
+
+    def list_page(self, path: str, *, after: str | None, limit: int) -> tuple[list[str], bool]:
+        return self._inner.list_page(self._path(path), after=after, limit=limit)
+
+    def mkdirs(self, path: str) -> None:
+        self._inner.mkdirs(self._path(path))
+
+
 # A gadget's ID is its store's: 1 to 64 lowercase letters, digits, "_" or "-", starting with a
 # letter or digit (the file store uses 32 hex digits; another store may use, say, decimal IDs).
 GADGET_ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
@@ -380,9 +421,29 @@ class GadgetStore(ABC):
     def gadget_files(self, gadget_id: str) -> GadgetFiles:
         """The file scope of an existing gadget."""
 
+    def template_id(self, gadget_id: str) -> str:
+        """The ID of the gadget's ``code/`` scope, which a template grant names and a template
+        link carries. The default is the gadget's own ID; a store backed by folder permissions
+        uses the ``code/`` folder's, so a grant is read on that folder alone."""
+        return gadget_id
+
+    def template_files(self, template_id: str) -> GadgetFiles | None:
+        """The ``code/`` scope a template ID names, opened without reading anything outside it
+        (not the gadget's metadata), or ``None`` when the ID is malformed or unknown."""
+        if not is_gadget_id(template_id):
+            return None
+        try:
+            return PrefixedFiles(self.gadget_files(template_id), "code")
+        except NotFound:
+            return None
+
     @abstractmethod
     def user_files(self, user_id: str, *, owner_registration: str | None = None) -> GadgetFiles:
-        """One user's own file scope, for their shelf; one per account registration."""
+        """One user's own file scope, one per account registration: their shelf, and a folder
+        per gadget they worked on (``gadgets/<gadget id>/``: their drafts, records of its
+        viewer collections and gadget session). Only that user's requests read it, so a store
+        backed by folder permissions puts it where only they have access and grants nothing
+        on it to anyone else, the gadget's owner included."""
 
     @abstractmethod
     def delete_user_files(self, user_id: str, *, owner_registration: str | None = None) -> None:

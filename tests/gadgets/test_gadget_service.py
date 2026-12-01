@@ -111,6 +111,7 @@ def test_sharing_data_does_not_grant_frontend_publication(gadgets: Fixture) -> N
         "write_data": True,
         "publish": False,
         "manage": False,
+        "use_template": False,
     }
     assert seen["viewer_id"] == person(2)
     assert seen["owner_id"] == person(1)
@@ -3082,7 +3083,7 @@ def test_a_retried_action_never_pushes_out_another_open_one(gadgets: Fixture) ->
     failed = {"once": False}
 
     def fail_viewer_save(path: str) -> None:
-        if "viewers" in path and not failed["once"]:
+        if "/session/" in path and not failed["once"]:
             failed["once"] = True
             raise OSError("viewer record not saved")
 
@@ -3514,7 +3515,14 @@ def test_only_publishers_read_unpublished_revisions(gadgets: Fixture) -> None:
     )
     with pytest.raises(NotFound):
         viewer.get_revision(app["id"], draft["id"])
-    assert editor.get_revision(app["id"], draft["id"])["revision_id"] == draft["id"]
+    # Each editor's drafts are their own: another editor finds none of them.
+    with pytest.raises(NotFound):
+        editor.get_revision(app["id"], draft["id"])
+    assert owner.get_revision(app["id"], draft["id"])["revision_id"] == draft["id"]
+    mine = make_revision(editor, app, CARDS)
+    assert editor.get_revision(app["id"], mine["id"])["revision_id"] == mine["id"]
+    with pytest.raises(NotFound):
+        owner.get_revision(app["id"], mine["id"])
 
 
 def test_describe_answers_for_an_unpublished_gadget_and_points_to_the_skill(

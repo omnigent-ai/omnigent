@@ -1171,6 +1171,7 @@ class ClaudeHookRecord:
     task_status: str | None = None
     background_task_count: int = 0
     background_tasks: list[_JsonObject] | None = None
+    background_task_summary: str = "absent"
     failure_category: str | None = None
     failure_message: str | None = None
     failure_context: FailureContext | None = None
@@ -2962,6 +2963,19 @@ def build_hook_settings(
             "mcp__omnigent__sys_scheduled_task_update",
         )
     )
+    # A workflow run's timer wakes it with no one watching, so its own journal and
+    # timer calls must not wait on a prompt or classifier; Omnigent policies still apply.
+    allow_rules.extend(
+        f"mcp__omnigent__{name}"
+        for name in (
+            "sys_timer_set",
+            "sys_timer_cancel",
+            "sys_journal_read",
+            "sys_journal_write_plan",
+            "sys_journal_write_status",
+            "sys_journal_write_note",
+        )
+    )
     permissions["allow"] = allow_rules
     if permissions:
         settings["permissions"] = permissions
@@ -4675,6 +4689,31 @@ def _normalize_background_task(raw: object) -> _JsonObject | None:
     return out or None
 
 
+def _background_task_summary(raw: object) -> str:
+    """Bound both work and output; never log task descriptions, commands or ids."""
+    if type(raw) is not list:
+        return "absent" if raw is None else "malformed"
+    counts: dict[str, int] = {}
+    for task in raw[:100]:
+        values = []
+        for key, allowed in (
+            (
+                "type",
+                r"shell|local_bash|agent|local_agent|subagent|teammate|remote_agent|cloud_session|workflow"
+                r"|cloud session|monitor|MCP task|dream|auto-mode scan|memory import",
+            ),
+            ("status", r"running|pending|waiting|in_progress|completed|failed|stopped|killed"),
+        ):
+            value = task.get(key) if type(task) is dict else None
+            known = type(value) is str and len(value) < 32 and re.fullmatch(allowed, value)
+            values.append(value if known else "other")
+        group = ":".join(values)
+        counts[group] = counts.get(group, 0) + 1
+    return (
+        f"counts={dict(sorted(counts.items())[:12])} capped={len(raw) > 100 or len(counts) > 12}"
+    )
+
+
 def _hook_record_from_jsonl_record(record: _JsonlRecord) -> ClaudeHookRecord:
     """
     Convert one complete hook JSONL line into a hook record.
@@ -4752,8 +4791,11 @@ def _hook_record_from_jsonl_record(record: _JsonlRecord) -> ClaudeHookRecord:
         task_status = "completed"
     background_task_count = 0
     background_tasks: list[_JsonObject] | None = None
+    background_task_summary = "absent"
     if event_name == "Stop" and isinstance(payload, dict):
         raw_bg = payload.get("background_tasks")
+        with contextlib.suppress(Exception):
+            background_task_summary = _background_task_summary(raw_bg)
         if isinstance(raw_bg, list):
             # Keep only shells still running: Claude Code leaves finished
             # shells in the array (see _TERMINAL_BACKGROUND_TASK_STATUSES), so a
@@ -4843,6 +4885,7 @@ def _hook_record_from_jsonl_record(record: _JsonlRecord) -> ClaudeHookRecord:
         task_status=task_status,
         background_task_count=background_task_count,
         background_tasks=background_tasks,
+        background_task_summary=background_task_summary,
         failure_category=failure_category,
         failure_message=failure_message,
         failure_context=failure_context,
