@@ -1667,7 +1667,7 @@ def test_usage_rows_seed_the_policy_engine_like_full_rows(
     conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The engine's usage seeds and the session's own row are the same from usage rows."""
-    root_id, child_id, _grandchild_id = _usage_tree(conversation_store)
+    _root_id, child_id, _grandchild_id = _usage_tree(conversation_store)
     spec = AgentSpec(spec_version=1, name="child")
     full_engine = build_policy_engine(
         spec=spec, conversation_id=child_id, conversation_store=conversation_store
