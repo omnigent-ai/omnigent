@@ -1,8 +1,9 @@
 """Roll a project's orchestrator over to a fresh conversation seeded with a handoff.
 
 A long-lived orchestrator accumulates thousands of items and slows down. A
-rollover waits until the orchestrator is idle, builds a compact handoff (board,
-active workers, human asks, recent worker handoffs and owner messages), archives
+rollover waits until the orchestrator is idle, builds a compact handoff (every
+unfinished ticket, live workers and helpers, human asks, recent worker handoffs,
+owner messages and the orchestrator's last replies), archives
 the old session as read-only history, and starts a new main session through the
 ordinary create pipeline. The project pointer moves by compare-and-set only after
 the new row exists, and the store remembers every replaced main session so
@@ -52,6 +53,20 @@ _DEFAULT_AUTO_CONTEXT_RATIO = float(
 )
 _HANDOFF_MAX_CHARS = 24_000
 _NOTES_MAX_CHARS = 8_000
+# Each handoff section's share of the cap, so a long board can't crowd out the chat.
+_BOARD_MAX_CHARS = 8_000
+_WORKERS_MAX_CHARS = 3_000
+_ASKS_MAX_CHARS = 2_000
+_HANDOFFS_MAX_CHARS = 2_500
+_OWNER_MAX_CHARS = 3_000
+_REPLIES_MAX_CHARS = 3_000
+_OPEN_TICKETS_MAX = 200
+_TICKET_PAGE = 100
+_HELPER_SCAN_PAGES = 3
+_OWNER_MESSAGES = 6
+_LEAD_REPLIES = 3
+# Wake-ups the Lead's harness records as user turns, such as background-task results.
+_HARNESS_PREFIXES = ("<task-notification>", "<system-reminder>")
 _PEER_PREFIX = "[Message from session "
 _TICKET_UPDATE_PREFIX = (
     "Automatic ticket update for project ",
@@ -277,6 +292,152 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
+def _fit(lines: list[str], budget: int, overflow: Callable[[int], str]) -> list[str]:
+    """The leading *lines* that fit in *budget* characters, then a note for the rest."""
+    kept: list[str] = []
+    used = 0
+    for index, line in enumerate(lines):
+        if used + len(line) + 1 > budget:
+            return [*kept, overflow(len(lines) - index)]
+        kept.append(line)
+        used += len(line) + 1
+    return kept
+
+
+def _label_text(row: dict[str, Any]) -> str:
+    return ", ".join(
+        label["key"] + (f": {label['value']}" if label.get("value") else "")
+        for label in row.get("labels", [])
+    )
+
+
+async def _unfinished_tickets(
+    tickets: Any, project: Project
+) -> tuple[list[dict[str, Any]], dict[str, str], list[tuple[str, int]]]:
+    """Every unfinished ticket, closest to done first, with each stage's count in order."""
+    first = await asyncio.to_thread(tickets.list, project.id, user_id=project.user_id, limit=1)
+    stages = first.get("stages", [])
+    complete = {stage["id"] for stage in stages if stage.get("is_complete")}
+    if not complete and stages:
+        complete = {stages[-1]["id"]}
+    names = {stage["id"]: stage["name"] for stage in stages}
+    totals: dict[str, int] = {}
+    rows: list[dict[str, Any]] = []
+    # Later stages first: those tickets are nearest landing, so a cap never drops them.
+    for stage in reversed(stages):
+        after: str | None = None
+        while True:
+            # Finished stages are only counted, so one row is enough to read the total.
+            page = await asyncio.to_thread(
+                tickets.list,
+                project.id,
+                user_id=project.user_id,
+                stage_id=stage["id"],
+                after=after,
+                limit=1 if stage["id"] in complete else _TICKET_PAGE,
+            )
+            if after is None:
+                totals[stage["id"]] = int(page.get("total", len(page["data"])))
+            if stage["id"] in complete:
+                break
+            rows += page["data"][: _OPEN_TICKETS_MAX - len(rows)]
+            if len(rows) >= _OPEN_TICKETS_MAX or not page.get("has_more"):
+                break
+            after = page.get("last_id")
+            if after is None:
+                break
+    counts = [(stage["name"], totals.get(stage["id"], 0)) for stage in stages]
+    return rows, names, counts
+
+
+async def _live_workers(
+    conversations: Any,
+    projects: Any,
+    tickets: Any,
+    project: Project,
+    old: Conversation,
+    open_rows: list[dict[str, Any]],
+) -> list[str]:
+    """The project's live role sessions, the helpers *old* started, and ticket workers."""
+    from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
+
+    found: dict[str, tuple[Conversation, str]] = {}
+    on_tickets: dict[str, list[str]] = {}
+    involvement: dict[str, str] = {}
+    try:
+        identities = await asyncio.to_thread(
+            projects.list_identities, project.id, user_id=project.user_id
+        )
+    except OmnigentError:
+        identities = []
+    roles = {
+        identity.active_session_id: identity.name
+        for identity in identities
+        if identity.active_session_id and identity.active_session_id != old.id
+    }
+    for session_id, session in (
+        await asyncio.to_thread(conversations.get_conversations, list(roles))
+    ).items():
+        if not session.archived:
+            found[session_id] = (session, roles[session_id])
+    after: str | None = None
+    for _ in range(_HELPER_SCAN_PAGES):
+        try:
+            page = await asyncio.to_thread(
+                conversations.list_conversations,
+                limit=100,
+                after=after,
+                project=project.name,
+                project_owner=project.user_id,
+                sort_by="updated_at",
+            )
+        except OmnigentError:
+            break
+        for session in page.data:
+            if (
+                session.project_id == project.id
+                and not session.archived
+                and (session.labels or {}).get(CREATED_BY_SESSION_LABEL_KEY) == old.id
+            ):
+                found.setdefault(session.id, (session, "helper"))
+        if not page.has_more or page.last_id is None:
+            break
+        after = page.last_id
+    for row in open_rows:
+        try:
+            linked = await asyncio.to_thread(
+                tickets.sessions, project.id, row["id"], user_id=project.user_id, limit=10
+            )
+        except OmnigentError:
+            continue
+        for entry in linked.get("data", []):
+            session_id = entry["session_id"]
+            if session_id == old.id:
+                continue
+            if session_id not in found:
+                session = await asyncio.to_thread(conversations.get_conversation, session_id)
+                if session is None or session.archived:
+                    continue
+                found[session_id] = (session, "worker")
+            on_tickets.setdefault(session_id, []).append(f"`{row['id'][:8]}`")
+            if entry.get("involvement"):
+                involvement.setdefault(session_id, entry["involvement"])
+    return [
+        f"- `{session_id}` {kind} ({session.live_status or 'idle'})"
+        + (f" on {', '.join(on_tickets[session_id])}" if session_id in on_tickets else "")
+        + f" — {_clip(involvement.get(session_id) or session.title or '', 140)}"
+        for session_id, (session, kind) in found.items()
+    ]
+
+
+def _is_harness_turn(item: Any, text: str) -> bool:
+    """A wake-up the harness or server posted as a user turn, not a person's words."""
+    data = getattr(item, "data", None)
+    if getattr(data, "is_meta", False) and not getattr(data, "user_authored", False):
+        return True
+    return text.startswith((*_TICKET_UPDATE_PREFIX, "[System:", *_HARNESS_PREFIXES))
+
+
 async def build_handoff(
     app: Any, project: Project, old: Conversation, *, notes: str | None, reason: str
 ) -> tuple[str, str | None]:
@@ -286,7 +447,7 @@ async def build_handoff(
     :returns: ``(text, last_item_id)`` where ``last_item_id`` is the newest item
         of *old* that the handoff accounts for.
     """
-    conversations, _, tickets, _ = _stores(app)
+    conversations, projects, tickets, _ = _stores(app)
     lines: list[str] = [
         f"You are the project orchestrator for project {project.name!r} ({project.id}), "
         f"continuing from the previous orchestrator session {old.id}, which was rolled "
@@ -299,63 +460,47 @@ async def build_handoff(
     if notes and notes.strip():
         lines += ["## Notes from the previous orchestrator", _clip(notes, _NOTES_MAX_CHARS), ""]
 
-    board = await asyncio.to_thread(tickets.list, project.id, user_id=project.user_id, limit=100)
-    stages = board.get("stages", [])
-    complete_id = stages[-1]["id"] if stages else None
-    names = {stage["id"]: stage["name"] for stage in stages}
-    rows = list(board.get("data", []))
-    open_rows = [row for row in rows if row.get("stage_id") != complete_id]
-    done_count = len(rows) - len(open_rows)
+    open_rows, names, counts = await _unfinished_tickets(tickets, project)
     lines.append("## Board")
-    counts: dict[str, int] = {}
-    for row in rows:
-        counts[row.get("stage_id")] = counts.get(row.get("stage_id"), 0) + 1
-    lines.append(
-        ", ".join(f"{names.get(sid, sid)}: {count}" for sid, count in counts.items())
-        + (" (first 100 tickets)" if board.get("has_more") else "")
-        if counts
-        else "No tickets."
-    )
+    shown = [f"{name}: {count}" for name, count in counts if count]
+    lines.append(", ".join(shown) if shown else "No tickets.")
+    ticket_lines: list[str] = []
     human_asks: list[str] = []
-    workers: list[str] = []
     for row in open_rows:
-        labels = ", ".join(
-            label["key"] + (f": {label['value']}" if label.get("value") else "")
-            for label in row.get("labels", [])
-        )
-        lines.append(
+        labels = _label_text(row)
+        ticket_lines.append(
             f"- `{row['id']}` [{names.get(row.get('stage_id'), row.get('stage_id'))}] "
             f"{_clip(row.get('title', ''), 120)}"
-            + (f" — labels: {labels}" if labels else "")
+            + (f" — labels: {_clip(labels, 240)}" if labels else "")
             + (
                 f" — latest: {_clip(row['latest_update'], 160)}"
                 if row.get("latest_update")
                 else ""
             )
         )
-        if any(label.get("key") == "needs-human" for label in row.get("labels", [])):
-            human_asks.append(f"- `{row['id']}` {_clip(row.get('title', ''), 120)}")
-        try:
-            linked = await asyncio.to_thread(
-                tickets.sessions, project.id, row["id"], user_id=project.user_id, limit=10
+        ask = next(
+            (label for label in row.get("labels", []) if label.get("key") == "needs-human"),
+            None,
+        )
+        if ask is not None:
+            human_asks.append(
+                f"- `{row['id']}` {_clip(row.get('title', ''), 120)}"
+                + (f" — asks: {_clip(ask['value'], 240)}" if ask.get("value") else "")
             )
-        except OmnigentError:
-            continue
-        for entry in linked.get("data", []):
-            sid = entry["session_id"]
-            if sid == old.id:
-                continue
-            session = await asyncio.to_thread(conversations.get_conversation, sid)
-            if session is None or session.archived:
-                continue
-            workers.append(
-                f"- `{sid}` ({session.live_status or 'idle'}) on `{row['id'][:8]}` — "
-                f"{_clip(entry.get('involvement') or session.title or '', 140)}"
-            )
-    if done_count:
-        lines.append(f"Completed tickets: {done_count}.")
-    lines += ["", "## Active workers"] + (workers or ["None linked to open tickets."])
-    lines += ["", "## Open human requests (needs-human)"] + (human_asks or ["None."])
+    if ticket_lines:
+        lines.append(f"Unfinished tickets ({len(open_rows)}):")
+        lines += _fit(
+            ticket_lines,
+            _BOARD_MAX_CHARS,
+            lambda rest: f"…and {rest} more unfinished; read them with sys_ticket_list.",
+        )
+    workers = await _live_workers(conversations, projects, tickets, project, old, open_rows)
+    lines += ["", "## Live workers and helpers"] + (
+        _fit(workers, _WORKERS_MAX_CHARS, lambda rest: f"…and {rest} more.") or ["None."]
+    )
+    lines += ["", "## Open human requests (needs-human)"] + (
+        _fit(human_asks, _ASKS_MAX_CHARS, lambda rest: f"…and {rest} more.") or ["None."]
+    )
 
     page = await asyncio.to_thread(
         conversations.list_items, old.id, limit=300, order="desc", type="message"
@@ -364,34 +509,48 @@ async def build_handoff(
     last_item_id = items[0].id if items else None
     handoffs: list[str] = []
     owner: list[str] = []
-    last_note: str | None = None
+    replies: list[str] = []
+    replied = False
     for item in items:
         role = getattr(item.data, "role", None)
         text = _item_text(item)
         if not text:
             continue
         if role == "assistant":
-            if last_note is None and len(text) > 40:
-                last_note = text
-            continue
-        if text.startswith((*_TICKET_UPDATE_PREFIX, "[System:")):
+            replied = True
+            if len(replies) < _LEAD_REPLIES and len(text) > 40:
+                replies.append(text)
             continue
         if text.startswith(_PEER_PREFIX):
             if len(handoffs) < 10:
                 handoffs.append(f"- {_clip(text, 600)}")
-        elif len(owner) < 6:
-            owner.append(f"- {_clip(text, 800)}")
+        elif _is_harness_turn(item, text):
+            continue
+        elif len(owner) < _OWNER_MESSAGES:
+            # Newest first: one read before any reply came after the Lead's last reply.
+            unanswered = "**Not answered yet:** " if not replied else ""
+            owner.append(f"- {unanswered}{_clip(text, 800)}")
     lines += [
         "",
         "## Recent worker handoffs, newest first (check for branches awaiting landing)",
-    ] + (handoffs or ["None."])
-    lines += ["", "## Recent owner messages, newest first"] + (owner or ["None."])
-    if last_note:
-        lines += ["", "## The previous orchestrator's last reply", _clip(last_note, 2500)]
+    ] + (_fit(handoffs, _HANDOFFS_MAX_CHARS, lambda rest: f"…and {rest} more.") or ["None."])
+    lines += ["", "## Recent owner messages, newest first"] + (
+        _fit(owner, _OWNER_MAX_CHARS, lambda rest: f"…and {rest} more.") or ["None."]
+    )
+    if replies:
+        budget = _REPLIES_MAX_CHARS // len(replies)
+        lines += [
+            "",
+            "## The previous orchestrator's last replies, newest first "
+            "(carry on with anything it promised)",
+        ]
+        lines += [f"- {_clip(reply, budget)}" for reply in replies]
     lines += [
         "",
         "Start by re-reading the board with sys_ticket_list and confirming which branches "
-        "are still waiting to land. Don't redo work that the handoffs say is done.",
+        "are still waiting to land. Don't redo work that the handoffs say is done. "
+        "Background timers and monitors the previous orchestrator started don't carry "
+        "over: re-arm any you still need.",
     ]
     text = "\n".join(lines)
     if len(text) > _HANDOFF_MAX_CHARS:
