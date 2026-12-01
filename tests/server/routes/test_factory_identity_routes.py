@@ -12,9 +12,11 @@ import pytest
 import pytest_asyncio
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory import tickets
+from omnigent.factory.access import FactoryCaller
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.routes.test_factory_routes import (
     ALICE,
@@ -260,7 +262,6 @@ async def test_the_service_rechecks_levels_for_callers_that_skip_the_routes(
     board: Any, db_uri: str
 ) -> None:
     from omnigent.factory import identities
-    from omnigent.factory.access import FactoryCaller
 
     _client, app, project_id = board
     factory = app.state.factory
@@ -352,3 +353,42 @@ async def test_a_manager_still_sets_model_effort_cost_control_and_subagent_routi
     created = await client.post(_url(project_id), json=body, headers=AS_BOB)
     assert created.status_code == 200, created.text
     assert created.json()["session_overrides"] == MANAGER_OVERRIDES
+
+
+async def test_a_renamed_role_keeps_its_tickets_and_its_old_name_stops_resolving(
+    board: Any,
+) -> None:
+    client, app, project_id = board
+    factory = app.state.factory
+    role = await _create(client, project_id, "Reviewer")
+    project = factory.project(project_id)
+    owner = FactoryCaller(ALICE, project, LEVEL_OWNER)
+    by_name = [{"key": "assignee", "value": "Reviewer"}]
+    filed = tickets.create_ticket(factory, owner, title="Review the login", labels=by_name)
+    other = tickets.create_ticket(factory, owner, title="Review the export")
+    tickets.update_ticket(factory, owner, other["id"], add_labels=by_name)
+
+    renamed = await client.patch(
+        _url(project_id, f"/{role}"), json={"name": "Code reviewer"}, headers=AS_ALICE
+    )
+    assert renamed.status_code == 200, renamed.text
+    assert (renamed.json()["id"], renamed.json()["name"]) == (role, "Code reviewer")
+
+    shown = {"key": "assignee", "value": "Code reviewer", "identity_id": role}
+    for ticket_id in (filed["id"], other["id"]):
+        assert shown in tickets.get_ticket(factory, owner, ticket_id)["labels"]
+    listed = {ticket["id"]: ticket for ticket in tickets.list_tickets(factory, owner)["data"]}
+    assert all(shown in listed[ticket_id]["labels"] for ticket_id in (filed["id"], other["id"]))
+    [created] = tickets.list_events(factory, owner, filed["id"])["data"]
+    assert shown in created["payload"]["labels"]
+    updated = tickets.list_events(factory, owner, other["id"])["data"][-1]
+    assert shown in updated["payload"]["changes"]["labels"]
+
+    # The old name no longer names the role; the new one does, case-insensitively.
+    with pytest.raises(OmnigentError) as refused:
+        tickets.create_ticket(factory, owner, title="Old name", labels=by_name)
+    assert refused.value.code == ErrorCode.INVALID_INPUT
+    again = tickets.create_ticket(
+        factory, owner, title="New name", labels=[{"key": "assignee", "value": "code REVIEWER"}]
+    )
+    assert shown in again["labels"]

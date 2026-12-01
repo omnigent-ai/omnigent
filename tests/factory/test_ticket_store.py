@@ -18,10 +18,12 @@ from omnigent.factory.ticket_store import (
     NOTIFICATION_SKIPPED,
     EventActor,
     SqlAlchemyProjectTicketStore,
+    TicketChange,
     TicketEventCapError,
     TicketStoreError,
     TicketValueTooLargeError,
 )
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
 PERSON = EventActor(user_id="owner@example.com")
 AGENT = EventActor(session_id=uuid.uuid4().hex, agent_id=uuid.uuid4().hex)
@@ -119,6 +121,75 @@ def test_an_update_changes_fields_and_records_an_event(
     latest = store.latest_event(project, ticket.id, "updated")
     assert latest is not None and latest.payload == {"moved": "review"} and latest.actor == AGENT
     assert store.update_ticket(project, uuid.uuid4().hex, actor=PERSON, title="x") is None
+
+
+def test_an_edit_chooses_its_change_from_the_locked_ticket(
+    db_uri: str, store: SqlAlchemyProjectTicketStore, project: str
+) -> None:
+    ticket = _create(store, project, "Edit")
+    seen: list[Any] = []
+
+    def edit(locked: Any, current: Any) -> TicketChange:
+        seen.append((locked, current.title))
+        return TicketChange(
+            title="Edited",
+            latest_update="Edited it",
+            payload={"changes": {"title": "Edited"}},
+            comment={"text": "why"},
+        )
+
+    written = store.edit_ticket(project, ticket.id, actor=PERSON, edit=edit)
+    assert written is not None and seen == [(None, "Edit")]
+    edited, events = written
+    assert (edited.title, edited.latest_update, edited.comment_count) == ("Edited", "Edited it", 1)
+    assert [(event.kind, event.position) for event in events] == [("updated", 1), ("comment", 2)]
+    # A change to the current values records nothing.
+    unchanged = store.edit_ticket(
+        project, ticket.id, actor=PERSON, edit=lambda *_: TicketChange(title="Edited")
+    )
+    assert unchanged == (edited, [])
+    assert store.edit_ticket(project, uuid.uuid4().hex, actor=PERSON, edit=edit) is None
+
+    # Locking the project needs its row, and passes it to the edit.
+    assert (
+        store.edit_ticket(project, ticket.id, actor=PERSON, edit=edit, lock_project=True) is None
+    )
+    SqlAlchemyProjectStore(db_uri).create(project, "Board", "owner@example.com")
+
+    def into_named_stage(locked: Any, _ticket: Any) -> TicketChange:
+        return TicketChange(stage_id=locked.name.lower())
+
+    moved = store.edit_ticket(
+        project, ticket.id, actor=PERSON, edit=into_named_stage, lock_project=True
+    )
+    assert moved is not None and moved[0].stage_id == "board"
+
+    def choose(locked: Any) -> tuple[str, dict[str, Any]]:
+        return "review", {"stage": locked.id}
+
+    chosen = store.create_ticket(
+        project,
+        title="Chosen",
+        description="",
+        actor=PERSON,
+        choose_stage=choose,
+        payload={"title": "Chosen"},
+    )
+    assert chosen.stage_id == "review"
+    [created] = store.list_events(project, chosen.id).items
+    assert created.payload == {"title": "Chosen", "stage": project}
+    with pytest.raises(TicketStoreError):
+        store.create_ticket(project, title="t", description="", actor=PERSON)
+    with pytest.raises(TicketStoreError):
+        store.create_ticket(
+            project, title="t", description="", actor=PERSON, stage_id="open", choose_stage=choose
+        )
+    for listing in (
+        store.list_tickets,
+        lambda *_, **kw: store.list_events(project, ticket.id, **kw),
+    ):
+        with pytest.raises(TicketStoreError):
+            listing(project, after="x:y")
 
 
 def test_events_take_consecutive_positions_and_count_comments(
