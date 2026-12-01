@@ -6,17 +6,24 @@ changes only the keys it names and keeps the rest, including keys this version
 doesn't know, so a newer server's settings survive an older one's write.
 
 A project is a Factory project only once its owner turns ``enabled`` on.
+
+Known settings are checked before they're stored. ``stages`` changes only through
+:meth:`SqlAlchemyFactorySettingsStore.update_stages`, which also moves the tickets of
+removed stages.
 """
 
 from __future__ import annotations
 
+import json
+import re
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Any
 
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import require_active_account
-from omnigent.db.db_models import SqlProject, current_workspace_id
+from omnigent.db.db_models import SqlProject, SqlProjectTicket, current_workspace_id
 from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
@@ -25,7 +32,22 @@ from omnigent.db.utils import (
 )
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.identity_store import insert_lead_if_missing, parse_id
+from omnigent.factory.identity_store import insert_lead_if_missing
+from omnigent.factory.stages import (
+    STAGE_EDIT_TICKET_MAX,
+    STAGES_SETTING,
+    Stage,
+    Stages,
+    project_stages,
+    stage_change,
+)
+from omnigent.factory.ticket_store import (
+    EventActor,
+    lock_stage_tickets,
+    move_locked_ticket,
+    parse_id,
+)
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, level_satisfies
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY
 from omnigent.stores.project_store.sqlalchemy_store import (
     decode_config,
@@ -33,11 +55,24 @@ from omnigent.stores.project_store.sqlalchemy_store import (
     project_entity,
 )
 
-#: Settings someone other than the owner may change, given access the caller checked.
+#: Settings someone other than the owner may change, with the project level each needs.
 #: Every other key is owner-only, including keys this version doesn't know, so an older
 #: server never lets others write a newer one's owner-only setting. The opt-in
-#: (``enabled``), which creates the Lead that runs as the owner, is never listed here.
-NON_OWNER_SETTINGS: frozenset[str] = frozenset()
+#: (``enabled``), which creates the Lead that runs as the owner, is never listed here,
+#: nor are settings that act as the owner (``landing``) or steer other projects' Leads
+#: (``board_readers``).
+NON_OWNER_SETTINGS: Mapping[str, int] = MappingProxyType(
+    {STAGES_SETTING: LEVEL_EDIT, "mandate": LEVEL_MANAGE}
+)
+#: Largest mandate, in UTF-8 bytes.
+PROJECT_MANDATE_MAX_BYTES = 32_000
+#: Largest mandate as stored, JSON-escaped. Non-ASCII text escapes to up to six
+#: characters per character, so this keeps a mandate from crowding the 64 KiB config;
+#: with :data:`~omnigent.factory.stages.STAGES_MAX_STORED` both always fit.
+PROJECT_MANDATE_MAX_STORED = 40_000
+#: Most projects whose Lead may read one project's board.
+MAX_BOARD_READERS = 20
+_PROJECT_ID = re.compile(r"^[0-9a-f]{32}$")
 
 
 def factory_settings(config: Mapping[str, Any]) -> dict[str, Any]:
@@ -49,6 +84,84 @@ def factory_settings(config: Mapping[str, Any]) -> dict[str, Any]:
 def factory_turned_on(config: Mapping[str, Any]) -> bool:
     """Whether the project with this *config* has turned Factory on."""
     return factory_settings(config).get("enabled") is True
+
+
+def _invalid(message: str) -> OmnigentError:
+    return OmnigentError(message, code=ErrorCode.INVALID_INPUT)
+
+
+def validate_mandate(value: object) -> str:
+    """*value* as a mandate: text of at most :data:`PROJECT_MANDATE_MAX_BYTES` bytes,
+    and :data:`PROJECT_MANDATE_MAX_STORED` characters once stored.
+
+    :raises OmnigentError: ``INVALID_INPUT`` otherwise.
+    """
+    if not isinstance(value, str):
+        raise _invalid("The mandate must be text")
+    if len(value.encode()) > PROJECT_MANDATE_MAX_BYTES:
+        raise _invalid(f"The mandate can be at most {PROJECT_MANDATE_MAX_BYTES} bytes")
+    if len(json.dumps(value)) > PROJECT_MANDATE_MAX_STORED:
+        raise _invalid("The mandate is too long to store; non-ASCII text takes more room")
+    return value
+
+
+def validate_board_readers(value: object, project_id: str) -> list[str]:
+    """*value* as the projects whose Lead may read project *project_id*'s board.
+
+    :raises OmnigentError: ``INVALID_INPUT`` unless it's a list of at most
+        :data:`MAX_BOARD_READERS` distinct project ids other than *project_id*.
+    """
+    if not isinstance(value, list) or not all(
+        isinstance(entry, str) and _PROJECT_ID.match(entry) for entry in value
+    ):
+        raise _invalid("board_readers must be a list of project ids")
+    if len(set(value)) != len(value):
+        raise _invalid("board_readers lists a project twice")
+    if len(value) > MAX_BOARD_READERS:
+        raise _invalid(f"At most {MAX_BOARD_READERS} projects may read a board")
+    if project_id in value:
+        raise _invalid("A project can't list itself in board_readers")
+    return list(value)
+
+
+def _checked(key: str, value: object, project_id: str) -> object:
+    """*value*, checked, for the known setting *key*; other keys are stored as given."""
+    if key == "enabled" and not isinstance(value, bool):
+        raise _invalid("enabled must be true or false")
+    if key == "mandate":
+        return validate_mandate(value)
+    if key == "board_readers":
+        return validate_board_readers(value, project_id)
+    return value
+
+
+def _require_allowed(
+    row: SqlProject, keys: list[str], actor_user_id: str | None, actor_level: int | None
+) -> None:
+    """Refuse unless the actor owns the project or holds each key's level in it."""
+    if row.user_id == actor_user_id:
+        return
+    # Without a user, nobody is attributable; on a single-user server the owner check
+    # above already matched.
+    if actor_user_id is None:
+        raise OmnigentError(
+            "Only a signed-in person can change these settings", code=ErrorCode.FORBIDDEN
+        )
+    owner_only = sorted(key for key in keys if key not in NON_OWNER_SETTINGS)
+    if owner_only:
+        raise OmnigentError(
+            f"Only the project owner can change {', '.join(owner_only)}",
+            code=ErrorCode.FORBIDDEN,
+        )
+    if not all(level_satisfies(actor_level, NON_OWNER_SETTINGS[key]) for key in keys):
+        raise OmnigentError(
+            f"You don't have access to change {', '.join(sorted(keys))}",
+            code=ErrorCode.FORBIDDEN,
+        )
+
+
+def _stage_snapshot(stage: Stage) -> dict[str, Any]:
+    return stage.model_dump(mode="json", exclude={"instructions"}, exclude_none=True)
 
 
 class SqlAlchemyFactorySettingsStore:
@@ -65,28 +178,37 @@ class SqlAlchemyFactorySettingsStore:
         )
 
     def update(
-        self, project_id: str, *, actor_user_id: str | None, changes: Mapping[str, Any]
+        self,
+        project_id: str,
+        *,
+        actor_user_id: str | None,
+        changes: Mapping[str, Any],
+        actor_level: int | None = None,
     ) -> Project | None:
         """Merge *changes* into the project's Factory settings; a ``None`` value removes a key.
 
-        Only the project's owner may change a key outside :data:`NON_OWNER_SETTINGS`,
-        checked against the locked row's ``user_id``, never a level, so a Manager can't;
-        callers check the actor's access to the rest.
-        Turning ``enabled`` on also creates the project's Lead when it has none, in the
-        same transaction.
+        The owner may change any key. Anyone else needs *actor_level*, their level in
+        the project as the caller resolved it, to satisfy each key's level in
+        :data:`NON_OWNER_SETTINGS`; both are checked against the locked row. Turning
+        ``enabled`` on also creates the project's Lead when it has none, in the same
+        transaction.
 
         :returns: The updated project, or ``None`` when it doesn't exist.
-        :raises OmnigentError: ``FORBIDDEN`` for an owner-only setting changed by anyone
-            else; ``INVALID_INPUT`` for a non-boolean ``enabled`` or an oversized config.
+        :raises OmnigentError: ``FORBIDDEN`` for a change the actor may not make;
+            ``INVALID_INPUT`` for an invalid value, a ``stages`` change (use
+            :meth:`update_stages`) or an oversized config.
         """
-        enabled = changes.get("enabled")
-        if enabled is not None and not isinstance(enabled, bool):
-            raise OmnigentError("enabled must be true or false", code=ErrorCode.INVALID_INPUT)
         parsed = parse_id(project_id)
         if parsed is None:
             return None
         project_id = parsed
-        owner_only = sorted(set(changes) - NON_OWNER_SETTINGS)
+        if STAGES_SETTING in changes:
+            raise _invalid("Change stages with their own edit, which moves their tickets")
+        checked = {
+            key: None if value is None else _checked(key, value, project_id)
+            for key, value in changes.items()
+        }
+        enabled = checked.get("enabled")
 
         def write(session: Session) -> Project | None:
             require_active_account(session, actor_user_id)
@@ -95,15 +217,11 @@ class SqlAlchemyFactorySettingsStore:
             )
             if row is None:
                 return None
-            if owner_only and row.user_id != actor_user_id:
-                raise OmnigentError(
-                    f"Only the project owner can change {', '.join(owner_only)}",
-                    code=ErrorCode.FORBIDDEN,
-                )
+            _require_allowed(row, list(checked), actor_user_id, actor_level)
             config = decode_config(row.config)
             settings = factory_settings(config)
             was_on = settings.get("enabled") is True
-            for key, value in changes.items():
+            for key, value in checked.items():
                 if value is None:
                     settings.pop(key, None)
                 else:
@@ -119,3 +237,89 @@ class SqlAlchemyFactorySettingsStore:
             return project_entity(row)
 
         return run_write_transaction(self._session, "update_factory_settings", write)
+
+    def update_stages(
+        self,
+        project_id: str,
+        *,
+        actor: EventActor,
+        document: object,
+        moves: Mapping[str, str],
+        actor_level: int | None = None,
+    ) -> Stages | None:
+        """Replace the project's stages with *document*, moving removed stages' tickets.
+
+        Each key of *moves* is a removed stage and its value the remaining stage its
+        tickets move to; a removed stage that still holds tickets must be listed. The
+        moves, their ``updated`` events and the new document commit together, under the
+        project row's lock, and at most :data:`STAGE_EDIT_TICKET_MAX` tickets move.
+        The owner may edit stages; anyone else needs *actor_level* to satisfy the
+        ``stages`` level in :data:`NON_OWNER_SETTINGS`.
+
+        :returns: The new stages, or ``None`` when the project doesn't exist.
+        :raises OmnigentError: ``FORBIDDEN`` when the actor may not edit stages;
+            ``INVALID_INPUT`` for an invalid document or move, a removed stage that
+            holds tickets but has no move, or an edit that moves too many tickets.
+        """
+        parsed = parse_id(project_id)
+        if parsed is None:
+            return None
+        project_id = parsed
+
+        def write(session: Session) -> Stages | None:
+            require_active_account(session, actor.user_id)
+            row = session.get(
+                SqlProject, (current_workspace_id(), project_id), with_for_update=True
+            )
+            if row is None:
+                return None
+            _require_allowed(row, [STAGES_SETTING], actor.user_id, actor_level)
+            config = decode_config(row.config)
+            settings = factory_settings(config)
+            before = project_stages(settings)
+            change = stage_change(before, document, moves)
+            previous = {stage.id: stage for stage in before.stages}
+            removed = sorted(previous.keys() - {stage.id for stage in change.stages.stages})
+            moving: list[tuple[str, SqlProjectTicket]] = []
+            for stage_id in removed:
+                tickets = lock_stage_tickets(
+                    session,
+                    project_id,
+                    stage_id,
+                    limit=STAGE_EDIT_TICKET_MAX - len(moving) + 1,
+                )
+                if tickets and stage_id not in change.moves:
+                    raise _invalid(
+                        f"{previous[stage_id].name} holds tickets; "
+                        "choose a remaining stage for them"
+                    )
+                moving += [(stage_id, ticket) for ticket in tickets]
+                if len(moving) > STAGE_EDIT_TICKET_MAX:
+                    raise _invalid(
+                        f"This edit would move more than {STAGE_EDIT_TICKET_MAX} tickets; "
+                        "move some of them first"
+                    )
+            for stage_id, ticket in moving:
+                target = change.moves[stage_id]
+                move_locked_ticket(
+                    session,
+                    ticket,
+                    target.id,
+                    latest_update=f"Moved to {target.name} (stage removed)",
+                    payload={
+                        "changes": {"stage_id": target.id},
+                        "stage": _stage_snapshot(target),
+                        "previous_stage": _stage_snapshot(previous[stage_id]),
+                        "reason": "stage_removed",
+                    },
+                    actor=actor,
+                )
+            settings[STAGES_SETTING] = change.stages.document()
+            config[FACTORY_CONFIG_KEY] = settings
+            encoded = encode_config(config)
+            if encoded != row.config:
+                row.config = encoded
+                row.updated_at = now_epoch()
+            return change.stages
+
+        return run_write_transaction(self._session, "update_factory_stages", write)

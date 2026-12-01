@@ -9,17 +9,25 @@ import pytest
 
 from omnigent.db.db_models import workspace_scope
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory import project_settings
+from omnigent.factory import project_settings, ticket_store
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import (
+    MAX_BOARD_READERS,
+    NON_OWNER_SETTINGS,
+    PROJECT_MANDATE_MAX_BYTES,
     SqlAlchemyFactorySettingsStore,
     factory_settings,
     factory_turned_on,
 )
+from omnigent.factory.stages import default_stages, project_stages
+from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
+from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
 OWNER = "owner@example.com"
 MANAGER = "manager@example.com"
+OWNER_ACTOR = EventActor(user_id=OWNER)
+EDITOR = EventActor(user_id="editor@example.com", session_id=uuid.uuid4().hex)
 
 
 @pytest.fixture
@@ -30,6 +38,22 @@ def projects(db_uri: str) -> SqlAlchemyProjectStore:
 @pytest.fixture
 def settings(db_uri: str) -> SqlAlchemyFactorySettingsStore:
     return SqlAlchemyFactorySettingsStore(db_uri)
+
+
+@pytest.fixture
+def tickets(db_uri: str) -> SqlAlchemyProjectTicketStore:
+    return SqlAlchemyProjectTicketStore(db_uri)
+
+
+def _stages(*ids: str) -> dict[str, object]:
+    names = {stage.id: stage.name for stage in default_stages().stages}
+    return {"stages": [{"id": stage_id, "name": names[stage_id]} for stage_id in ids]}
+
+
+def _ticket(tickets: SqlAlchemyProjectTicketStore, project_id: str, stage: str) -> str:
+    return tickets.create_ticket(
+        project_id, title=stage, description="", stage_id=stage, actor=OWNER_ACTOR
+    ).id
 
 
 def test_the_owner_turns_factory_on_and_that_creates_the_lead(
@@ -69,11 +93,8 @@ def test_the_owner_turns_factory_on_and_that_creates_the_lead(
 
 
 def test_writes_change_only_the_keys_they_name(
-    projects: SqlAlchemyProjectStore,
-    settings: SqlAlchemyFactorySettingsStore,
-    monkeypatch: pytest.MonkeyPatch,
+    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
 ) -> None:
-    monkeypatch.setattr(project_settings, "NON_OWNER_SETTINGS", frozenset({"mandate", "stages"}))
     project_id = uuid.uuid4().hex
     projects.create(project_id, "Board", OWNER)
     settings.update(
@@ -81,20 +102,228 @@ def test_writes_change_only_the_keys_they_name(
         actor_user_id=OWNER,
         changes={"enabled": True, "from_a_newer_server": {"keep": 1}},
     )
-    # A listed key is open to others; one unlisted key refuses the whole write.
+    # A listed key is open to others at its level; one unlisted key refuses the whole write.
     with pytest.raises(OmnigentError) as refused:
-        settings.update(project_id, actor_user_id=MANAGER, changes={"mandate": "x", "landing": {}})
+        settings.update(
+            project_id,
+            actor_user_id=MANAGER,
+            actor_level=LEVEL_MANAGE,
+            changes={"mandate": "x", "landing": {}},
+        )
     assert refused.value.code == ErrorCode.FORBIDDEN
     edited = settings.update(
-        project_id, actor_user_id=MANAGER, changes={"mandate": "Be careful.", "stages": None}
+        project_id, actor_user_id=MANAGER, actor_level=LEVEL_MANAGE, changes={"mandate": "Be."}
     )
     assert edited is not None and factory_settings(edited.config) == {
         "enabled": True,
         "from_a_newer_server": {"keep": 1},
-        "mandate": "Be careful.",
+        "mandate": "Be.",
     }
-    removed = settings.update(project_id, actor_user_id=MANAGER, changes={"mandate": None})
+    removed = settings.update(
+        project_id, actor_user_id=MANAGER, actor_level=LEVEL_MANAGE, changes={"mandate": None}
+    )
     assert removed is not None and "mandate" not in factory_settings(removed.config)
+
+
+@pytest.mark.parametrize(
+    ("level", "allowed"),
+    [
+        (None, False),
+        (LEVEL_READ, False),
+        (LEVEL_COMMENT, False),
+        (LEVEL_EDIT, False),
+        (LEVEL_MANAGE, True),
+    ],
+)
+def test_the_mandate_needs_manage_from_anyone_but_the_owner(
+    projects: SqlAlchemyProjectStore,
+    settings: SqlAlchemyFactorySettingsStore,
+    level: int | None,
+    allowed: bool,
+) -> None:
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Board", OWNER)
+    assert NON_OWNER_SETTINGS == {"stages": LEVEL_EDIT, "mandate": LEVEL_MANAGE}
+    change = {"mandate": "Ship it."}
+    if allowed:
+        assert settings.update(
+            project_id, actor_user_id=MANAGER, actor_level=level, changes=change
+        )
+    else:
+        with pytest.raises(OmnigentError) as refused:
+            settings.update(project_id, actor_user_id=MANAGER, actor_level=level, changes=change)
+        assert refused.value.code == ErrorCode.FORBIDDEN
+    # Someone without an account isn't attributable, whatever level is passed.
+    for anonymous in (
+        lambda: settings.update(
+            project_id, actor_user_id=None, actor_level=LEVEL_MANAGE, changes=change
+        ),
+        lambda: settings.update_stages(
+            project_id,
+            actor=EventActor(),
+            actor_level=LEVEL_MANAGE,
+            document=_stages("open", "done"),
+            moves={},
+        ),
+    ):
+        with pytest.raises(OmnigentError) as refused:
+            anonymous()
+        assert refused.value.code == ErrorCode.FORBIDDEN
+    # The owner needs no level, and a level never opens an owner-only key.
+    assert settings.update(project_id, actor_user_id=OWNER, changes=change)
+    for owner_only in ({"board_readers": []}, {"enabled": True}, {"router_identity": "x"}):
+        with pytest.raises(OmnigentError) as refused:
+            settings.update(
+                project_id, actor_user_id=MANAGER, actor_level=LEVEL_MANAGE, changes=owner_only
+            )
+        assert refused.value.code == ErrorCode.FORBIDDEN
+
+
+def test_known_settings_are_checked_before_they_are_stored(
+    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
+) -> None:
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Board", OWNER)
+    other = uuid.uuid4().hex
+    accepted = settings.update(
+        project_id,
+        actor_user_id=OWNER,
+        changes={"mandate": "a" * PROJECT_MANDATE_MAX_BYTES, "board_readers": [other]},
+    )
+    assert accepted is not None and factory_settings(accepted.config)["board_readers"] == [other]
+    for changes in (
+        {"enabled": "yes"},
+        {"mandate": 7},
+        # The limit counts UTF-8 bytes, not characters.
+        {"mandate": "a" * (PROJECT_MANDATE_MAX_BYTES - 1) + "é"},
+        # Under the byte limit, but too long once escaped for the config.
+        {"mandate": "漢" * 10_000},
+        {"board_readers": other},
+        {"board_readers": [other.upper()]},
+        {"board_readers": [other, other]},
+        {"board_readers": [project_id]},
+        {"board_readers": [uuid.uuid4().hex for _ in range(MAX_BOARD_READERS + 1)]},
+        {"stages": default_stages().document()},
+    ):
+        with pytest.raises(OmnigentError) as refused:
+            settings.update(project_id, actor_user_id=OWNER, changes=changes)
+        assert refused.value.code == ErrorCode.INVALID_INPUT, changes
+    current = projects.get(project_id, user_id=OWNER)
+    assert current is not None and factory_settings(current.config) == factory_settings(
+        accepted.config
+    )
+
+
+def _tickets_in(tickets: SqlAlchemyProjectTicketStore, project_id: str, stage: str) -> list[str]:
+    return sorted(ticket.id for ticket in tickets.list_tickets(project_id, stage_id=stage).items)
+
+
+def test_a_stage_edit_moves_the_tickets_of_removed_stages_with_the_document(
+    projects: SqlAlchemyProjectStore,
+    settings: SqlAlchemyFactorySettingsStore,
+    tickets: SqlAlchemyProjectTicketStore,
+) -> None:
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Board", OWNER)
+    reviewing = sorted(_ticket(tickets, project_id, "review") for _ in range(3))
+    working = _ticket(tickets, project_id, "in_progress")
+    edited = _stages("open", "in_progress", "done")
+    stages = settings.update_stages(
+        project_id, actor=EDITOR, actor_level=LEVEL_EDIT, document=edited, moves={"review": "done"}
+    )
+    assert stages is not None and [stage.id for stage in stages.stages] == [
+        "open",
+        "in_progress",
+        "done",
+    ]
+    stored = projects.get(project_id, user_id=OWNER)
+    assert stored is not None and project_stages(factory_settings(stored.config)) == stages
+    assert _tickets_in(tickets, project_id, "done") == reviewing
+    assert _tickets_in(tickets, project_id, "in_progress") == [working]
+    moved = tickets.get_ticket(project_id, reviewing[0])
+    assert moved is not None and moved.latest_update == "Moved to Done (stage removed)"
+    event = tickets.latest_event(project_id, reviewing[0], "updated")
+    assert event is not None and event.actor == EDITOR
+    assert event.payload == {
+        "changes": {"stage_id": "done"},
+        "stage": {"id": "done", "name": "Done", "is_complete": True},
+        "previous_stage": {"id": "review", "name": "Review", "is_complete": False},
+        "reason": "stage_removed",
+    }
+    # An empty stage can go without a move.
+    assert settings.update_stages(
+        project_id, actor=OWNER_ACTOR, document=_stages("in_progress", "done"), moves={}
+    )
+    missing = uuid.uuid4().hex
+    assert settings.update_stages(missing, actor=OWNER_ACTOR, document=edited, moves={}) is None
+    assert settings.update_stages("nope", actor=OWNER_ACTOR, document=edited, moves={}) is None
+
+
+@pytest.mark.parametrize("level", [None, LEVEL_READ, LEVEL_COMMENT])
+def test_stage_edits_need_edit_from_anyone_but_the_owner(
+    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore, level: int | None
+) -> None:
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Board", OWNER)
+    with pytest.raises(OmnigentError) as refused:
+        settings.update_stages(
+            project_id, actor=EDITOR, actor_level=level, document=_stages("open"), moves={}
+        )
+    assert refused.value.code == ErrorCode.FORBIDDEN
+    current = projects.get(project_id, user_id=OWNER)
+    assert current is not None and "stages" not in factory_settings(current.config)
+
+
+def test_a_stage_edit_that_would_strand_or_move_too_many_tickets_changes_nothing(
+    projects: SqlAlchemyProjectStore,
+    settings: SqlAlchemyFactorySettingsStore,
+    tickets: SqlAlchemyProjectTicketStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(project_settings, "STAGE_EDIT_TICKET_MAX", 2)
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Board", OWNER)
+    reviewing = sorted(_ticket(tickets, project_id, "review") for _ in range(2))
+    working = _ticket(tickets, project_id, "in_progress")
+    for document, moves in (
+        (_stages("open", "in_progress", "done"), {}),
+        (_stages("open", "done"), {"review": "done", "in_progress": "done"}),
+        (_stages("open", "done"), {"review": "done"}),
+    ):
+        with pytest.raises(OmnigentError) as refused:
+            settings.update_stages(project_id, actor=OWNER_ACTOR, document=document, moves=moves)
+        assert refused.value.code == ErrorCode.INVALID_INPUT
+    assert _tickets_in(tickets, project_id, "review") == reviewing
+    assert _tickets_in(tickets, project_id, "in_progress") == [working]
+    current = projects.get(project_id, user_id=OWNER)
+    assert current is not None and "stages" not in factory_settings(current.config)
+    assert all(tickets.latest_event(project_id, ticket, "updated") is None for ticket in reviewing)
+
+
+def test_a_ticket_with_a_full_history_still_moves_when_its_stage_is_removed(
+    projects: SqlAlchemyProjectStore,
+    settings: SqlAlchemyFactorySettingsStore,
+    tickets: SqlAlchemyProjectTicketStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ticket_store, "TICKET_EVENT_CAP", 4)
+    monkeypatch.setattr(ticket_store, "STAGE_MOVE_RESERVE", 2)
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Board", OWNER)
+    busy, full = _ticket(tickets, project_id, "review"), _ticket(tickets, project_id, "review")
+    tickets.append_event(project_id, busy, kind="comment", payload={}, actor=OWNER_ACTOR)
+    for stage in ("in_progress", "done", "review"):
+        tickets.update_ticket(project_id, full, actor=OWNER_ACTOR, stage_id=stage)
+    settings.update_stages(
+        project_id, actor=OWNER_ACTOR, document=_stages("open", "done"), moves={"review": "done"}
+    )
+    # The busy ticket uses the reserve; the full one moves without an event.
+    assert _tickets_in(tickets, project_id, "done") == sorted([busy, full])
+    event = tickets.latest_event(project_id, busy, "updated")
+    assert event is not None and event.payload["reason"] == "stage_removed"
+    moved = tickets.get_ticket(project_id, full)
+    assert moved is not None and moved.next_event_position == 4
+    assert moved.latest_update == "Moved to Done (stage removed)"
 
 
 def test_generic_config_writes_keep_the_factory_namespace(
