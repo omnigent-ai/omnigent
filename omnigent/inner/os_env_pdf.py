@@ -129,7 +129,7 @@ def _render_page(page: object) -> JsonObject:
             PDF_RENDER_MAX_EDGE_PX / max(width, height),
             (PDF_RENDER_MAX_PIXELS / (width * height)) ** 0.5,
         )
-        image = page.render(scale=scale, grayscale=True).to_pil()
+        image = page.render(scale=scale).to_pil()
     finally:
         page.close()
     buffer = io.BytesIO()

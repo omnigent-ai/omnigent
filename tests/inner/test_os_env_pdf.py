@@ -19,8 +19,10 @@ from omnigent.inner.os_env_pdf import (
 )
 
 
-def make_pdf(directory: Path, page_texts: list[str], name: str = "doc.pdf") -> Path:
-    """Write a minimal PDF with one Helvetica text line per page."""
+def make_pdf(
+    directory: Path, page_texts: list[str], name: str = "doc.pdf", graphics: str = ""
+) -> Path:
+    """Write a minimal PDF with one Helvetica text line, plus *graphics* operators, per page."""
     page_count = len(page_texts)
     font_id = 3 + 2 * page_count
     objects = [
@@ -30,7 +32,7 @@ def make_pdf(directory: Path, page_texts: list[str], name: str = "doc.pdf") -> P
         ),
     ]
     for index, text in enumerate(page_texts):
-        stream = f"BT /F1 24 Tf 72 700 Td ({text}) Tj ET" if text else ""
+        stream = (f"BT /F1 24 Tf 72 700 Td ({text}) Tj ET" if text else "") + graphics
         objects.append(
             f"<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]"
             f"/Resources<</Font<</F1 {font_id} 0 R>>>>/Contents {4 + 2 * index} 0 R>>"
@@ -44,6 +46,14 @@ def make_pdf(directory: Path, page_texts: list[str], name: str = "doc.pdf") -> P
         f"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n{body}trailer<</Root 1 0 R>>\n%%EOF\n", encoding="latin-1"
     )
     return path
+
+
+def test_read_pdf_pages_keeps_colour(tmp_path: Path) -> None:
+    path = make_pdf(tmp_path, [""], graphics="1 0 0 rg 100 100 400 400 re f")
+    page = read_pdf_pages(path, None)["pages"][0]
+    image = Image.open(io.BytesIO(base64.b64decode(page["image_base64"]))).convert("RGB")
+    red, green, blue = image.getpixel((image.width // 2, image.height // 2))
+    assert red > 200 and green < 50 and blue < 50
 
 
 def test_is_pdf_file_checks_header(tmp_path: Path) -> None:
@@ -76,7 +86,7 @@ def test_read_pdf_pages_whole_small_document(tmp_path: Path) -> None:
     assert image.format == "PNG"
     assert max(image.size) <= PDF_RENDER_MAX_EDGE_PX
     assert image.width * image.height <= PDF_RENDER_MAX_PIXELS * 1.01  # pdfium rounds sizes up
-    assert image.mode == "L"
+    assert image.mode == "RGB"
 
 
 def test_read_pdf_pages_large_document_requires_range(tmp_path: Path) -> None:
