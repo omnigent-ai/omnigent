@@ -993,16 +993,24 @@ function SideChatComposer({
     if (!failed) return;
     const { accepted, errors } = validateAttachments(failed.files, attachmentPolicy);
     errors.forEach((message) => toast.error(message));
-    // A grid cell restores its tags as tokens, as its edit-and-resend does.
-    const recalled = gridCell ? recallGridDraft(failed.text) : null;
-    updateComposer(composerKey, () => ({ text: recalled?.text ?? failed.text, files: accepted }));
+    // A grid cell restores its tags as tokens and its quote cards as cards, as its
+    // edit-and-resend does.
+    const recalled = gridCell ? recallGridQueuedDraft(failed) : null;
+    updateComposer(composerKey, () => ({
+      ...(recalled ? recalled.draft : { text: failed.text }),
+      files: accepted,
+    }));
     if (recalled) setSessionMentions(childId, recalled.mentions);
     // Track the displayed draft for delivery; filtered files require a fresh send ID.
     const entry = conversationRegistry.peek(childId)!;
     const restored = entry.getState().restoredSendDraft;
     if (restored)
       entry.setState({
-        restoredSendDraft: { ...restored, files: accepted, replyDraft: undefined },
+        restoredSendDraft: {
+          ...restored,
+          files: accepted,
+          replyDraft: recalled?.draft.quotes.length ? restored.replyDraft : undefined,
+        },
         pendingRetryStableId: errors.length > 0 ? null : entry.getState().pendingRetryStableId,
       });
   }, [

@@ -634,9 +634,35 @@ describe("Composer session drafts", () => {
       setSessionDraft("conv_draft", { text: "edited in the dock", files: [] }, { shared: true }),
     );
     await waitFor(() => expect(textarea()).toHaveValue("edited in the dock"));
-    // The composer didn't edit it since, so switching away keeps the dock's text.
+
+    // A quote card and an attachment come in as a card and a chip.
+    const notes = new File(["n"], "notes.txt", { type: "text/plain" });
+    const replyDraft = {
+      version: 1 as const,
+      quotes: [{ before: "", text: "Signups climbed" }],
+      text: "Make it bars",
+    };
+    act(() =>
+      setSessionDraft(
+        "conv_draft",
+        { text: serializeReplyDraft(replyDraft), replyDraft, files: [notes] },
+        { shared: true },
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Signups climbed"),
+    );
+    expect(textarea()).toHaveValue("Make it bars");
+    expect(screen.getByText("notes.txt")).toBeTruthy();
+
+    // The dock sends it: the draft empties here too.
+    act(() => setSessionDraft("conv_draft", { text: "", files: [] }, { shared: true }));
+    await waitFor(() => expect(textarea()).toHaveValue(""));
+    expect(screen.queryByTestId("composer-reply-quote")).toBeNull();
+    expect(screen.queryByText("notes.txt")).toBeNull();
+    // The composer didn't edit it since, so switching away leaves the draft empty.
     act(() => useChatStore.setState({ conversationId: "conv_other" }));
-    expect(getSessionDraft("conv_draft")?.text).toBe("edited in the dock");
+    expect(getSessionDraft("conv_draft")).toBeUndefined();
   });
 
   it("takes in a tag picked in the dock after its token, so sending keeps the target", async () => {

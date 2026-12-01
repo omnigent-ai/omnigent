@@ -1793,46 +1793,6 @@ describe("grid cell composer shares its session's draft", () => {
     expect(useChatStore.getState().sideChatComposers[gridCellComposerKey(childId)]).toBeUndefined();
   });
 
-  it("edits and sends the shared draft from a composer away from the grid, under its own key", () => {
-    const dockKey = `gadget-dock:${childId}`;
-    setSessionDraft(childId, { text: "From the dock", files: [] });
-    renderHook(() => useSharedSessionDraft(childId, dockKey));
-    const onSend = vi.fn();
-    renderPane(
-      <SessionDraftComposer
-        sessionId={childId}
-        composerKey={dockKey}
-        placeholder="Reply about this gadget..."
-        onSend={onSend}
-      />,
-    );
-    const input = screen.getByPlaceholderText("Reply about this gadget...");
-    expect(input).toHaveValue("From the dock");
-    fireEvent.change(input, { target: { value: "From the dock, edited" } });
-    expect(getSessionDraft(childId)?.text).toBe("From the dock, edited");
-
-    fireEvent.click(screen.getByTestId("side-chat-send"));
-
-    expect(send).toHaveBeenCalledExactlyOnceWith("From the dock, edited", "agent_side", undefined, {
-      pinnedConversationId: childId,
-    });
-    expect(onSend).toHaveBeenCalledExactlyOnceWith("sent");
-    expect(useChatStore.getState().sideChatComposers[dockKey]).toBeUndefined();
-    expect(getSessionDraft(childId)).toBeUndefined();
-
-    // The send fails: the session hands the draft back, under the dock's key and to the session.
-    act(() =>
-      conversationRegistry.acquire(childId).setState({
-        sessionStatus: "idle",
-        abortController: new AbortController(),
-        failedSendDraft: { conversationId: childId, text: "From the dock, edited", files: [] },
-      }),
-    );
-    expect(useChatStore.getState().sideChatComposers[dockKey]?.text).toBe("From the dock, edited");
-    expect(input).toHaveValue("From the dock, edited");
-    expect(getSessionDraft(childId)?.text).toBe("From the dock, edited");
-  });
-
   /** The dock's composer over this session's shared draft, under the dock's own key. */
   function dockComposer(onSend = vi.fn()) {
     const dockKey = `gadget-dock:${childId}`;
@@ -1847,6 +1807,24 @@ describe("grid cell composer shares its session's draft", () => {
     );
     return { dockKey, input: screen.getByPlaceholderText("Reply about this gadget...") };
   }
+
+  it("edits and sends the shared draft from a composer away from the grid, under its own key", () => {
+    setSessionDraft(childId, { text: "From the dock", files: [] });
+    const onSend = vi.fn();
+    const { dockKey, input } = dockComposer(onSend);
+    expect(input).toHaveValue("From the dock");
+    fireEvent.change(input, { target: { value: "From the dock, edited" } });
+    expect(getSessionDraft(childId)?.text).toBe("From the dock, edited");
+
+    fireEvent.click(screen.getByTestId("side-chat-send"));
+
+    expect(send).toHaveBeenCalledExactlyOnceWith("From the dock, edited", "agent_side", undefined, {
+      pinnedConversationId: childId,
+    });
+    expect(onSend).toHaveBeenCalledExactlyOnceWith("sent");
+    expect(useChatStore.getState().sideChatComposers[dockKey]).toBeUndefined();
+    expect(getSessionDraft(childId)).toBeUndefined();
+  });
 
   it("sends from the dock's composer on Return only where the session composer does", () => {
     device.mobile = true;
@@ -1913,10 +1891,34 @@ describe("grid cell composer shares its session's draft", () => {
         failedSendDraft: { conversationId: childId, text, files: [shot], replyDraft },
       }),
     );
+    // The quote comes back as a card, with the comment after it and the attachment.
     const restored = useChatStore.getState().sideChatComposers[dockKey]!;
-    expect(serializeReplyDraft({ quotes: restored.quotes ?? [], text: restored.text })).toBe(text);
+    expect(restored.quotes).toEqual([
+      expect.objectContaining({ before: "", text: "Signups climbed" }),
+    ]);
+    expect(restored.text).toBe("Make it bars");
     expect(restored.files).toEqual([shot]);
+    expect(screen.getByPlaceholderText("Reply about this gadget...")).toHaveValue("Make it bars");
     expect(getSessionDraft(childId)).toMatchObject({ text, files: [shot] });
+    expect(getSessionDraft(childId)?.replyDraft?.quotes).toEqual([
+      { before: "", text: "Signups climbed" },
+    ]);
+
+    // Sending again sends the same quote, comment and attachment.
+    send.mockClear();
+    fireEvent.click(screen.getByTestId("side-chat-send"));
+    expect(send).toHaveBeenCalledExactlyOnceWith(
+      text,
+      "agent_side",
+      [shot],
+      expect.objectContaining({
+        pinnedConversationId: childId,
+        replyDraft: expect.objectContaining({
+          quotes: [{ before: "", text: "Signups climbed" }],
+          text: "Make it bars",
+        }),
+      }),
+    );
   });
 
   it("sends a pasted chip's file with the cell's message, directly", () => {
