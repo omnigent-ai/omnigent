@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import errno
 import functools
 import json
 import logging
@@ -44,7 +43,11 @@ if TYPE_CHECKING:
     from omnigent.terminals.shell_inspection import ShellInspection
 
 from . import _proc
-from ._subprocess_lifecycle import await_cleanup_task
+from ._subprocess_lifecycle import (
+    TRANSIENT_PROCESS_START_ERRNOS,
+    await_cleanup_task,
+    retry_process_start,
+)
 from .agent_env import strip_desktop_session_env
 from .claude_gateway_shim import gateway_body_transform
 from .claude_model_access import ClaudeModelAccess
@@ -341,19 +344,6 @@ _TMUX_PROBE_START_FAILURE_BACKOFF_SECONDS = 1.0
 # view of the screen no longer says whether the pane is producing output.
 _SCREEN_WATCH_STALE_SECONDS = 10.0
 
-# Process creation can fail temporarily while the host is under resource
-# pressure. Only those errno values leave terminal liveness unknown; permanent
-# launch failures retain the existing confirmed-failure behavior.
-_TRANSIENT_TMUX_PROCESS_START_ERRNOS = frozenset(
-    {
-        errno.EAGAIN,
-        errno.EWOULDBLOCK,
-        errno.ENOMEM,
-        errno.EMFILE,
-        errno.ENFILE,
-    }
-)
-
 
 class _TmuxCommandError(RuntimeError):
     """Retain subprocess evidence without parsing a human-readable error."""
@@ -379,7 +369,7 @@ class _TmuxProcessStartError(RuntimeError):
 
 def _is_transient_tmux_process_start_error(exc: OSError) -> bool:
     """Return whether a tmux process launch can reasonably be retried."""
-    return exc.errno in _TRANSIENT_TMUX_PROCESS_START_ERRNOS
+    return exc.errno in TRANSIENT_PROCESS_START_ERRNOS
 
 
 async def _communicate_or_kill(proc: asyncio.subprocess.Process) -> tuple[bytes, bytes]:
@@ -2002,11 +1992,13 @@ class TerminalInstance:
         try:
             if self._clipboard_bridge is not None:
                 self._clipboard_bridge.start()
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
+            proc = await retry_process_start(
+                lambda: asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=env,
+                )
             )
             stdout, stderr = await proc.communicate()
             if proc.returncode != 0:
@@ -3134,10 +3126,12 @@ class TerminalInstance:
         """Run a tmux command against this instance's server."""
         cmd = [*self._tmux_base_cmd(), *args]
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.PIPE,
+            proc = await retry_process_start(
+                lambda: asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
+                )
             )
         except OSError as exc:
             raise _tmux_process_start_error(cmd, exc) from exc
