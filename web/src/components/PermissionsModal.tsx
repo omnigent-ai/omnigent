@@ -69,6 +69,7 @@ import type { Session } from "@/lib/types";
 import { type Gadget, setGadgetShareMode } from "@/gadgets/api/gadgetApi";
 import { updateCachedGadget } from "@/gadgets/ui/gadgetQueries";
 import { gadgetLink, gadgetTemplateLink } from "@/gadgets/ui/gadgetNavigation";
+import { useOmnigentAnalytics } from "@/lib/analytics";
 import { cn } from "@/lib/utils";
 
 const PUBLIC_USER = "__public__";
@@ -488,14 +489,15 @@ export function PermissionsModal(props: PermissionsModalProps) {
           </DialogDescription>
         </DialogHeader>
         {gadget && templatesSupported && (
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex flex-col gap-2">
             <span id="gadget-share-mode-label" className="text-sm font-medium">
               Share as
             </span>
-            <Select
-              value={shareMode}
-              onValueChange={(value) => {
-                const next = value === "template" ? "template" : "gadget";
+            <ShareModeToggle
+              labelledBy="gadget-share-mode-label"
+              componentId="diagnostics.permissions.gadget_share_mode"
+              value={shareMode === "template" ? "template" : "gadget"}
+              onSelect={(next) => {
                 setError(null);
                 setGadgetShareMode(gadget.id, next).then(
                   (saved) => {
@@ -514,17 +516,7 @@ export function PermissionsModal(props: PermissionsModalProps) {
                     ),
                 );
               }}
-              componentId="diagnostics.permissions.gadget_share_mode"
-              valueHasNoPii
-            >
-              <SelectTrigger className="w-40" aria-labelledby="gadget-share-mode-label">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent position="popper" align="end">
-                <SelectItem value="gadget">Gadget</SelectItem>
-                <SelectItem value="template">Template</SelectItem>
-              </SelectContent>
-            </Select>
+            />
           </div>
         )}
         {gadget && templateMode && (
@@ -1086,6 +1078,77 @@ function getDeepLink(
 }
 
 /** Copies the link that opens a gadget; only the people it is shared with can open it. */
+const SHARE_MODES = [
+  { value: "gadget", label: "Gadget" },
+  { value: "template", label: "Template" },
+] as const;
+
+type ShareMode = (typeof SHARE_MODES)[number]["value"];
+
+/** Two full-width choices, Gadget and Template, as a radio group. */
+function ShareModeToggle({
+  labelledBy,
+  componentId,
+  value,
+  onSelect,
+}: {
+  labelledBy: string;
+  componentId: string;
+  value: ShareMode;
+  onSelect: (value: ShareMode) => void;
+}) {
+  const { trackValueChange } = useOmnigentAnalytics();
+  const refs = useRef(new Map<ShareMode, HTMLButtonElement | null>());
+  const select = (next: ShareMode) => {
+    if (next === value) return;
+    trackValueChange(componentId, "select", next, { valueHasNoPii: true });
+    onSelect(next);
+  };
+  return (
+    <div
+      role="radiogroup"
+      aria-labelledby={labelledBy}
+      className="grid grid-cols-2 gap-1 rounded-lg bg-muted p-1"
+    >
+      {SHARE_MODES.map((mode, index) => {
+        const selected = mode.value === value;
+        return (
+          <button
+            key={mode.value}
+            ref={(element) => {
+              refs.current.set(mode.value, element);
+            }}
+            type="button"
+            role="radio"
+            aria-checked={selected}
+            tabIndex={selected ? 0 : -1}
+            onClick={() => select(mode.value)}
+            onKeyDown={(event) => {
+              const forward = event.key === "ArrowRight" || event.key === "ArrowDown";
+              const backward = event.key === "ArrowLeft" || event.key === "ArrowUp";
+              if (!forward && !backward) return;
+              event.preventDefault();
+              const next =
+                SHARE_MODES[(index + (forward ? 1 : -1) + SHARE_MODES.length) % SHARE_MODES.length]
+                  .value;
+              select(next);
+              refs.current.get(next)?.focus();
+            }}
+            className={cn(
+              "h-9 rounded-md text-sm font-medium transition-colors focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none",
+              selected
+                ? "bg-background text-foreground shadow-sm ring-1 ring-border"
+                : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
+            )}
+          >
+            {mode.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 function GadgetCopyLinkButton({
   link,
   label,

@@ -8,6 +8,7 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { basenamedRouting, RoutingProvider } from "@/lib/routing";
 import { PermissionsModal, type SharedAutomation } from "./PermissionsModal";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
+import type * as GadgetApiModule from "@/gadgets/api/gadgetApi";
 
 vi.mock("@/hooks/useSharing", () => ({
   usePublicSharingMaxLevel: () => ({ data: undefined }),
@@ -47,6 +48,10 @@ vi.mock("qrcode.react", () => ({
 
 // Host config is read-once at render to decide plain-input vs combobox and to
 // transform the share link. Mock both getters so we can drive each branch.
+vi.mock("@/gadgets/api/gadgetApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof GadgetApiModule>()),
+  setGadgetShareMode: vi.fn(),
+}));
 vi.mock("@/lib/host", async (importOriginal) => {
   const actual = await importOriginal<typeof host>();
   return {
@@ -60,6 +65,7 @@ import * as api from "@/lib/permissionsApi";
 import * as host from "@/lib/host";
 import { useSession } from "@/hooks/useSession";
 import { updateSession } from "@/lib/sessionsApi";
+import { setGadgetShareMode } from "@/gadgets/api/gadgetApi";
 import type { Session } from "@/lib/types";
 
 const listMock = vi.mocked(api.listPermissions);
@@ -178,6 +184,7 @@ beforeEach(() => {
   listAutomationMock.mockReset();
   grantShareMock.mockReset();
   revokeShareMock.mockReset();
+  vi.mocked(setGadgetShareMode).mockReset();
   // Default: standalone (no host providers). Combobox/transform tests opt in.
   userSearchMock.mockReturnValue(undefined);
   transformLinkMock.mockReturnValue(undefined);
@@ -2178,7 +2185,7 @@ describe("PermissionsModal", () => {
         expect(
           await screen.findByRole("heading", { name: "Share this gadget" }),
         ).toBeInTheDocument();
-        expect(screen.getByRole("combobox", { name: "Share as" })).toBeInTheDocument();
+        expect(screen.getByRole("radiogroup", { name: "Share as" })).toBeInTheDocument();
       },
     );
 
@@ -2222,12 +2229,61 @@ describe("PermissionsModal", () => {
       render(<PermissionsModal gadget={template} open onOpenChange={() => {}} />, {
         wrapper: createInfoWrapper({ ...TEMPLATES, gadget_sharing: false }),
       });
-      expect(await screen.findByRole("combobox", { name: "Share as" })).toHaveTextContent(
-        "Template",
-      );
+      expect(await screen.findByRole("radio", { name: "Template" })).toBeChecked();
       expect(screen.getByRole("button", { name: "Copy template link" })).toBeInTheDocument();
       expect(screen.queryByPlaceholderText("alice@example.com")).toBeNull();
       expect(listGadgetMock).not.toHaveBeenCalled();
+    });
+
+    it("switches how a gadget is shared with the Gadget and Template buttons", async () => {
+      listGadgetMock.mockResolvedValue(grantList([]));
+      const switchMode = vi.mocked(setGadgetShareMode);
+      switchMode.mockResolvedValue({
+        ...gadget,
+        share_mode: "template",
+        template_id: "tpl-1",
+      } as Awaited<ReturnType<typeof setGadgetShareMode>>);
+      render(
+        <PermissionsModal
+          gadget={{ ...gadget, share_mode: "gadget" }}
+          open
+          onOpenChange={() => {}}
+        />,
+        { wrapper: createInfoWrapper(TEMPLATES) },
+      );
+
+      const gadgetButton = await screen.findByRole("radio", { name: "Gadget" });
+      expect(gadgetButton).toBeChecked();
+      fireEvent.click(gadgetButton);
+      expect(switchMode).not.toHaveBeenCalled();
+
+      fireEvent.keyDown(gadgetButton, { key: "ArrowRight" });
+      await waitFor(() => expect(switchMode).toHaveBeenCalledWith(gadget.id, "template"));
+      await waitFor(() => expect(screen.getByRole("radio", { name: "Template" })).toBeChecked());
+      expect(screen.getByRole("radio", { name: "Template" })).toHaveFocus();
+    });
+
+    it("keeps the mode and explains why when a shared gadget can't switch", async () => {
+      listGadgetMock.mockResolvedValue(grantList([grantee("bob@example.com", 1, "Bob")]));
+      vi.mocked(setGadgetShareMode).mockRejectedValue(
+        new Error("Remove everyone it's shared with first"),
+      );
+      render(
+        <PermissionsModal
+          gadget={{ ...gadget, share_mode: "gadget" }}
+          open
+          onOpenChange={() => {}}
+        />,
+        { wrapper: createInfoWrapper(TEMPLATES) },
+      );
+
+      fireEvent.click(await screen.findByRole("radio", { name: "Template" }));
+      expect(
+        await screen.findByText(
+          "Remove everyone it’s shared with before changing how it’s shared.",
+        ),
+      ).toBeInTheDocument();
+      expect(screen.getByRole("radio", { name: "Gadget" })).toBeChecked();
     });
 
     it("in gadget mode offers view, edit and manage, not template use", async () => {
@@ -2243,7 +2299,8 @@ describe("PermissionsModal", () => {
         },
       );
 
-      expect(await screen.findByRole("combobox", { name: "Share as" })).toHaveTextContent("Gadget");
+      expect(await screen.findByRole("radio", { name: "Gadget" })).toBeChecked();
+      expect(screen.getByRole("radio", { name: "Template" })).not.toBeChecked();
       const trigger = await screen.findByRole("combobox", { name: "New user permission" });
       await waitFor(() => expect(trigger).toBeEnabled());
       trigger.focus();
