@@ -5,6 +5,7 @@ import {
   FilePlusIcon,
   HistoryIcon,
   Loader2Icon,
+  MountainIcon,
   type LucideIcon,
 } from "lucide-react";
 
@@ -49,6 +50,7 @@ const UNTITLED_GADGET = "Untitled gadget";
 const TEMPLATE_ICONS: Record<GadgetTemplate["id"], LucideIcon> = {
   "where-was-i": HistoryIcon,
   "data-story": ChartLineIcon,
+  "hill-climber": MountainIcon,
   blank: FilePlusIcon,
 };
 
