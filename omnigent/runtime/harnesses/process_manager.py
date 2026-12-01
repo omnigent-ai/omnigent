@@ -43,7 +43,11 @@ from omnigent.debug_logging import debug_event
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.harness_plugins import missing_install_packages
 from omnigent.inner import _proc
-from omnigent.inner._subprocess_lifecycle import await_cleanup_task, close_subprocess_transport
+from omnigent.inner._subprocess_lifecycle import (
+    await_cleanup_task,
+    close_subprocess_transport,
+    retry_process_start,
+)
 from omnigent.inner.agent_env import strip_desktop_session_env
 from omnigent.native.owner_claim import owner_is_gone, read_owner_claim, write_owner_claim
 from omnigent.runner.identity import strip_runner_auth_secrets
@@ -1518,17 +1522,18 @@ class HarnessProcessManager:
                     "Harness zygote unavailable (%s); falling back to direct exec", exc
                 )
                 self._harness_zygote_disabled = True
-        return await asyncio.create_subprocess_exec(
-            sys.executable,
-            # -P keeps the inherited workspace cwd off sys.path so it can't
-            # shadow the installed omnigent the harness module comes from.
-            "-P",
-            "-m",
-            "omnigent.runtime.harnesses._runner",
-            *runner_argv,
-            stdout=None,
-            stderr=None,
-            env=effective_env,
+        return await retry_process_start(
+            lambda: asyncio.create_subprocess_exec(
+                sys.executable,
+                # Keep the workspace cwd off sys.path so it can't shadow omnigent.
+                "-P",
+                "-m",
+                "omnigent.runtime.harnesses._runner",
+                *runner_argv,
+                stdout=None,
+                stderr=None,
+                env=effective_env,
+            )
         )
 
     async def _close_entry(self, entry: _SubprocessEntry) -> None:

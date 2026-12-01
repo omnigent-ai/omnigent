@@ -15,13 +15,44 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import logging
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Awaitable, Callable
+from typing import Any, TypeVar
 
 from . import _proc
 
 logger = logging.getLogger(__name__)
+_Process = TypeVar("_Process")
+_PROCESS_START_RETRY_DELAYS_S = (0.1, 0.25, 0.5, 1.0)
+TRANSIENT_PROCESS_START_ERRNOS = frozenset(
+    {errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOMEM, errno.EMFILE, errno.ENFILE}
+)
+
+
+async def retry_process_start(start: Callable[[], Awaitable[_Process]]) -> _Process:
+    """Retry refused process creation for at most 1.85s of backoff.
+
+    The callable must only create the child. Once it returns, communication
+    and exit failures belong to its caller and must never replay the command.
+    Cancellation and permanent creation failures propagate immediately.
+    """
+    delays = iter(_PROCESS_START_RETRY_DELAYS_S)
+    while True:
+        try:
+            return await start()
+        except OSError as exc:
+            if exc.errno not in TRANSIENT_PROCESS_START_ERRNOS:
+                raise
+            delay = next(delays, None)
+            if delay is None:
+                raise
+            logger.warning(
+                "Process allocation refused (errno=%s); retrying creation in %.2fs",
+                exc.errno,
+                delay,
+            )
+            await asyncio.sleep(delay)
 
 
 async def subprocess_exited(proc: asyncio.subprocess.Process, *, timeout: float = 0.25) -> bool:
@@ -150,9 +181,11 @@ async def await_cleanup_task(task: asyncio.Task[Any]) -> None:  # type: ignore[e
 
 
 __all__ = [
+    "TRANSIENT_PROCESS_START_ERRNOS",
     "await_cleanup_task",
     "close_anyio_subprocess_transport",
     "close_subprocess_transport",
+    "retry_process_start",
     "terminate_direct_subprocess",
     "terminate_subprocess",
 ]

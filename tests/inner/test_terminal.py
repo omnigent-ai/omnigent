@@ -14,10 +14,11 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, replace
+from itertools import chain, repeat
 from pathlib import Path
 from types import SimpleNamespace
 from typing import NoReturn
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import DEFAULT, AsyncMock, Mock
 
 import httpx
 import pytest
@@ -26,6 +27,7 @@ import omnigent.inner.terminal as terminal_mod
 import omnigent.util.tmux_compat as tmux_compat
 from omnigent.errors import ErrorCategory, ErrorImpact, classify_exception
 from omnigent.harnesses.diagnostics import sanitize_diagnostic_text
+from omnigent.inner import _subprocess_lifecycle as subprocess_lifecycle
 from omnigent.inner.claude_model_access import ClaudeModelAccess
 from omnigent.inner.datamodel import (
     GitSshBinding,
@@ -1127,6 +1129,52 @@ class _ProcessWithStdout:
         return self.stdout, self.stderr
 
 
+@pytest.mark.parametrize("operation", ["launch", "command"])
+@pytest.mark.parametrize("failure_phase", ["creation", "communication", "exit"])
+async def test_tmux_process_creation_recovers_without_replaying_a_started_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    failure_phase: str,
+) -> None:
+    """Only an OS refusal to create tmux may retry a mutating command."""
+    failure = BlockingIOError(errno.EAGAIN, "process allocation refused")
+    process = SimpleNamespace(
+        returncode=1 if failure_phase == "exit" else 0,
+        communicate=AsyncMock(
+            return_value=(b"", b""),
+            side_effect=failure if failure_phase == "communication" else None,
+        ),
+    )
+    spawn = AsyncMock(side_effect=[failure, process] if failure_phase == "creation" else [process])
+    monkeypatch.setattr(
+        terminal_mod,
+        "asyncio",
+        SimpleNamespace(**(vars(asyncio) | {"create_subprocess_exec": spawn})),
+    )
+    monkeypatch.setattr(subprocess_lifecycle, "_PROCESS_START_RETRY_DELAYS_S", (0,))
+    instance = TerminalInstance(
+        name="bash",
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path,
+    )
+    action = (
+        instance.launch(cwd=tmp_path)
+        if operation == "launch"
+        else instance._tmux("send-keys", "-t", "main", "Enter")
+    )
+    if failure_phase == "creation":
+        await action
+        assert spawn.await_count == 2
+        assert spawn.await_args_list[0] == spawn.await_args_list[1]
+    else:
+        with pytest.raises(OSError if failure_phase == "communication" else RuntimeError):
+            await action
+        spawn.assert_awaited_once()
+    process.communicate.assert_awaited_once()
+
+
 @pytest.mark.parametrize(
     "error_number",
     [errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOMEM, errno.EMFILE, errno.ENFILE],
@@ -2225,8 +2273,16 @@ async def test_terminal_io_preserves_liveness_on_transient_failure(
             else b"error connecting to socket (Connection timed out)"
         )
         failed_probe = _ProcessWithStdout(returncode=1, stderr=stderr)
-    probe = AsyncMock(side_effect=[failed_probe, _ProcessWithStdout(stdout=b"recovered")])
-    monkeypatch.setattr(terminal_mod.asyncio, "create_subprocess_exec", probe)
+    monkeypatch.setattr(subprocess_lifecycle, "_PROCESS_START_RETRY_DELAYS_S", (0,))
+    refusals = 2 if operation == "send" and failure == "transient-start" else 1
+    probe = AsyncMock(
+        side_effect=[*[failed_probe] * refusals, _ProcessWithStdout(stdout=b"recovered")]
+    )
+    monkeypatch.setattr(
+        terminal_mod,
+        "asyncio",
+        SimpleNamespace(**(vars(asyncio) | {"create_subprocess_exec": probe})),
+    )
     instance = TerminalInstance(
         name="runtime",
         session_key="main",
@@ -2237,6 +2293,7 @@ async def test_terminal_io_preserves_liveness_on_transient_failure(
     action = instance.read if operation == "read" else instance.send
 
     assert "error" in await action()
+    assert probe.await_count == refusals
     assert instance.running is (failure != "gone")
     if failure != "gone":
         result = await action()
@@ -2285,7 +2342,7 @@ async def test_is_alive_false_when_probe_communication_fails(
 
 
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
-@pytest.mark.parametrize("start_on_attach", [False, True])
+@pytest.mark.parametrize(("start_on_attach", "refuse_first_spawn"), [(False, False), (True, True)])
 @pytest.mark.parametrize(
     "prompt",
     [
@@ -2299,9 +2356,26 @@ async def test_is_alive_false_when_probe_communication_fails(
     ],
 )
 async def test_launch_preserves_prompt_and_following_args_real_tmux(
-    tmp_path: Path, short_tmp_parent: Path, prompt: str, start_on_attach: bool
+    tmp_path: Path,
+    short_tmp_parent: Path,
+    prompt: str,
+    start_on_attach: bool,
+    refuse_first_spawn: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Prompt text must stay one argument without consuming later connection flags."""
+    if refuse_first_spawn:
+        spawn = AsyncMock(
+            wraps=asyncio.create_subprocess_exec,
+            side_effect=chain(
+                [BlockingIOError(errno.EAGAIN, "process allocation refused")], repeat(DEFAULT)
+            ),
+        )
+        monkeypatch.setattr(
+            terminal_mod,
+            "asyncio",
+            SimpleNamespace(**(vars(asyncio) | {"create_subprocess_exec": spawn})),
+        )
     output = tmp_path / "argv.json"
     script = (
         "import json, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(json.dumps(sys.argv[2:]))"
@@ -2325,6 +2399,9 @@ async def test_launch_preserves_prompt_and_following_args_real_tmux(
     )
     try:
         await instance.launch(cwd=tmp_path)
+        if refuse_first_spawn:
+            assert spawn.await_count == 2
+            assert spawn.await_args_list[0] == spawn.await_args_list[1]
         if start_on_attach:
             await instance._tmux("wait-for", "-S", terminal_mod._TMUX_START_ON_ATTACH_CHANNEL)
         async with asyncio.timeout(5):

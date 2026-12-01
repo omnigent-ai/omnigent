@@ -3,13 +3,78 @@
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import Mock
+import errno
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
+import pytest
+
+from omnigent.inner import _subprocess_lifecycle as lifecycle
 from omnigent.inner._subprocess_lifecycle import (
+    retry_process_start,
     subprocess_exited,
     terminate_direct_subprocess,
     terminate_subprocess,
 )
+
+
+@pytest.mark.parametrize("error_number", [errno.EAGAIN, errno.ENOMEM, errno.EMFILE, errno.ENFILE])
+async def test_process_creation_recovers_from_refused_allocation(
+    monkeypatch: pytest.MonkeyPatch, error_number: int
+) -> None:
+    monkeypatch.setattr(lifecycle, "_PROCESS_START_RETRY_DELAYS_S", (0, 0))
+    process = Mock(returncode=0)
+    start = AsyncMock(side_effect=[OSError(error_number, "resource pressure"), process])
+
+    assert await retry_process_start(start) is process
+    assert start.await_count == 2
+    process.communicate.assert_not_called()
+
+
+@pytest.mark.parametrize("error_number", [errno.ENOENT, errno.EACCES, errno.EINVAL])
+async def test_process_creation_keeps_permanent_failures(error_number: int) -> None:
+    failure = OSError(error_number, "permanent failure")
+    start = AsyncMock(side_effect=failure)
+
+    with pytest.raises(OSError) as caught:
+        await retry_process_start(start)
+
+    assert caught.value is failure
+    start.assert_awaited_once()
+
+
+async def test_process_creation_exhaustion_preserves_the_last_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(lifecycle, "_PROCESS_START_RETRY_DELAYS_S", (0, 0))
+    failures = [OSError(errno.EAGAIN, f"refusal {index}") for index in range(3)]
+    start = AsyncMock(side_effect=failures)
+
+    with pytest.raises(OSError) as caught:
+        await retry_process_start(start)
+
+    assert caught.value is failures[-1]
+    assert start.await_count == 3
+
+
+async def test_process_creation_backoff_is_cancellable(monkeypatch: pytest.MonkeyPatch) -> None:
+    backing_off = asyncio.Event()
+
+    async def wait_for_retry(_delay: float) -> None:
+        backing_off.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(lifecycle, "asyncio", SimpleNamespace(sleep=wait_for_retry))
+    start = AsyncMock(side_effect=OSError(errno.EAGAIN, "resource pressure"))
+    task = asyncio.create_task(retry_process_start(start))
+    try:
+        await asyncio.wait_for(backing_off.wait(), timeout=1)
+    finally:
+        task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    start.assert_awaited_once()
 
 
 class _NeverReapedProcess:
