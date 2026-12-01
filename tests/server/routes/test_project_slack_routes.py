@@ -1,5 +1,7 @@
 """Only people change a project's Slack link, and only its Lead replies in Slack."""
 
+from types import SimpleNamespace
+
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.stores.project_slack_relay_store import SlackEvent, SlackRelayStore
 from tests.server.routes.test_project_intake import _project
@@ -355,3 +357,23 @@ async def test_the_owners_agents_on_this_server_cannot_call_the_slack_relay(
             assert refused.status_code == 403, (method, path, refused.text)
     state = (await client.get(f"{relay}/state", headers=_as_user(ALICE))).json()
     assert state["bot_user_id"] is None  # no agent call pinned an identity
+
+
+async def test_joining_or_leaving_the_project_updates_who_sees_the_watcher(
+    multi_user_app, multi_user_client, monkeypatch
+):
+    client = multi_user_client
+    synced: list[str] = []
+    monkeypatch.setattr(
+        multi_user_app.state,
+        "slack_provisioner",
+        SimpleNamespace(sync_sharing=lambda project: synced.append(project.id)),
+        raising=False,
+    )
+    project = await _project(client, ALICE, "zz-slack-share (throwaway)")
+    shares = f"/v1/projects/{project['id']}/shares"
+    added = await client.post(shares, json={"user_id": BOB}, headers=_as_user(ALICE))
+    assert added.status_code == 200, added.text
+    removed = await client.delete(f"{shares}/{BOB}", headers=_as_user(ALICE))
+    assert removed.status_code == 200, removed.text
+    assert synced == [project["id"], project["id"]]

@@ -50,10 +50,39 @@ def test_refuses_anything_but_scheduled_task_calls_without_resolving_a_login() -
         _frame(url="https://user:pw@automation.example.com/api/2.0/agent/scheduled-tasks"),
         _frame(method="PUT"),
         _frame(url=API + "?page_size=50"),
+        _frame(url=API + "/t1/permissions/bo@example.com", method="PUT"),
+        _frame(url=API + "/t1/runs/r1/permissions", method="PUT"),
+        # Dot segments are resolved before sending, which would reach other APIs.
+        _frame(url=API + "/../permissions", method="PUT"),
+        _frame(url=API + "/t1/permissions/..", method="DELETE"),
+        _frame(url=API + "/t1/permissions/%2E%2E", method="DELETE"),
+        _frame(
+            url="https://automation.example.com/api/2.0/clusters/delete/a/scheduled-tasks/../.."
+        ),
     ):
         result = run_automation_request(frame, resolve_auth=resolve)
         assert result.status_code == 0 and result.error, frame
     assert calls == []
+
+
+def test_sharing_one_task_with_a_person_is_allowed() -> None:
+    resolve, calls = _resolver()
+    sent: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append((request.method, request.url.path))
+        return httpx.Response(200, json={})
+
+    for frame in (
+        _frame(url=API + "/t1/permissions", method="PUT", body={"user_id": "bo@example.com"}),
+        _frame(url=API + "/t1/permissions/cy%2Bops@example.com", method="DELETE"),
+    ):
+        result = run_automation_request(
+            frame, resolve_auth=resolve, transport=httpx.MockTransport(handler)
+        )
+        assert result.status_code == 200 and not result.error, (frame, result.error)
+    assert [method for method, _ in sent] == ["PUT", "DELETE"]
+    assert len(calls) == 2
 
 
 def test_token_only_goes_to_its_own_workspace() -> None:

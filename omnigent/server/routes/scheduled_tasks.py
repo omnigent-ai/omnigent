@@ -685,7 +685,7 @@ def create_scheduled_tasks_router(
 
     async def _role_binding(
         project_id: str | None, role: str, project_owner: str | None
-    ) -> tuple[str, str, str]:
+    ) -> tuple[str, str, str | None]:
         """``(role id, role session, its agent)`` for an automation that runs as *role*.
 
         The task also continues that session, so a server without role runs keeps
@@ -1473,6 +1473,7 @@ def create_scheduled_tasks_router(
                 project = None
         if project is None:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        assert project_store is not None
         tasks = [
             task
             for task in await asyncio.to_thread(

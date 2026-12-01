@@ -236,9 +236,11 @@ async def authorize_rollover(
     headers = getattr(request, "headers", None)
     source_header = headers.get(ORCHESTRATION_SOURCE_HEADER) if headers is not None else None
     runner_header = headers.get(RUNNER_TUNNEL_TOKEN_HEADER) if headers is not None else None
+    # A server without sign-in has no user; no grant belongs to "", as none to None.
+    caller = user_id or ""
     if source_header:
         source = await asyncio.to_thread(
-            require_private_bound_source, request, user_id, conversations, permission_store
+            require_private_bound_source, request, caller, conversations, permission_store
         )
         if source.id != conv.id:
             raise OmnigentError(
@@ -251,7 +253,7 @@ async def authorize_rollover(
             "Runners must name their source session to roll over", code=ErrorCode.FORBIDDEN
         )
     await asyncio.to_thread(
-        require_owned_session, conv.id, user_id, conversations, permission_store
+        require_owned_session, conv.id, caller, conversations, permission_store
     )
     return project
 
