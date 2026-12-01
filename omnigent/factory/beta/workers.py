@@ -1,7 +1,8 @@
-"""Leased, paced background workers over the beta tables: the expiry purge and the
-deleted-project sweep.
+"""Leased, paced background workers over the beta tables: the expiry purge, the
+deleted-project sweep and day compaction.
 
-Neither is gated: retention keeps running while Factory is off. A run takes its
+The purge and the sweep aren't gated, so retention keeps running while Factory is
+off; compaction asks each project's gate. A run takes its
 lease in the default workspace (``DEFAULT_WORKSPACE_ID``, 0) whatever the caller's
 scope, so every pod contends for the same lease. It then works in bounded batches,
 pausing after each full one and renewing the lease, and stops when its time budget
@@ -19,7 +20,7 @@ from typing import Any
 
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, workspace_scope
 from omnigent.factory.beta import store as beta_store
-from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
+from omnigent.factory.beta.store import BetaStoreError, Fold, Merge, SqlAlchemyBetaFactoryStore
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 _logger = logging.getLogger(__name__)
@@ -192,6 +193,46 @@ def run_sweep(
             if run.stopped or run.renew({"cursor": cursor}) is None or cursor is None:
                 break
             sleep(pacing.pause_seconds)
+    finally:
+        run.finish()
+    return run.deleted
+
+
+def run_compaction(
+    store: SqlAlchemyBetaFactoryStore,
+    stream: str,
+    kind: str,
+    fold: Fold,
+    merge: Merge,
+    *,
+    holder: str,
+    pacing: Pacing = DEFAULT_PACING,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> int:
+    """One leased run folding *stream*'s closed days into *kind* documents.
+
+    Gated per project: a project whose gate is closed is skipped, and its events are
+    left for the purge. A group whose fold hits a cap or size limit is skipped and
+    logged. Returns how many events the run folded.
+
+    :param holder: This worker's identity, unique per process, e.g. ``"host:pid"``.
+    """
+    run = _Run(store, f"compact:{stream}", holder, pacing, monotonic, sleep)
+    if run.renew() is None:
+        return 0
+    try:
+        for group in store.compaction_groups(stream):
+            if run.out_of_time():
+                break
+            if group is None:
+                continue
+            batch = partial(store.compact_batch, stream, kind, group, fold, merge)
+            try:
+                while run.batch(batch) >= beta_store.DELETE_BATCH:
+                    pass
+            except BetaStoreError as exc:
+                _logger.warning("Skipped compacting a beta %s day: %s", stream, exc)
     finally:
         run.finish()
     return run.deleted

@@ -16,8 +16,8 @@ data may be lost, payloads carry ``{"v": n}``, and reads skip rows they can't op
   so with N pods a day can reach N times its cap.
 - **Queue:** claims lease due items through ``FOR UPDATE SKIP LOCKED``; items that
   run out of attempts become dead-letter documents that expire like any other.
-- **Retention:** ``omnigent.factory.beta.workers`` runs the purge and the
-  deleted-project sweep here, in leased, paced batches.
+- **Retention:** ``omnigent.factory.beta.workers`` runs the purge, the
+  deleted-project sweep and day compaction here, in leased, paced batches.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ import threading
 import time
 import uuid
 from collections import Counter, OrderedDict, defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, Generic, TypeVar
@@ -45,7 +45,7 @@ from omnigent.db.beta_factory_models import (
     SqlBetaFactoryEvent,
     SqlBetaFactoryQueue,
 )
-from omnigent.db.db_models import SqlProject, current_workspace_id
+from omnigent.db.db_models import SqlProject, current_workspace_id, workspace_scope
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, open_envelope
 from omnigent.db.keyset import keyset_after
 from omnigent.db.utils import (
@@ -116,6 +116,11 @@ _DEAD_LETTERS = DocKind(
 
 _ItemT = TypeVar("_ItemT")
 _T = TypeVar("_T")
+
+#: ``(project_id, day, payloads)`` to ``{document key: increment}``.
+Fold = Callable[[str, int, list[dict[str, Any]]], dict[str, dict[str, Any]]]
+#: ``(current payload or None, increment)`` to the document's new payload.
+Merge = Callable[[dict[str, Any] | None, dict[str, Any]], dict[str, Any]]
 
 
 class BetaStoreError(ValueError):
@@ -931,6 +936,104 @@ class SqlAlchemyBetaFactoryStore:
         if table_index >= len(tables):
             return missing, None
         return missing, [table_index, *(cursor or ())]
+
+    # ── Compaction ──────────────────────────────────────────────────────────
+
+    def compaction_groups(self, stream: str) -> Iterator[tuple[int, int, str] | None]:
+        """Each closed ``(day, workspace, project)`` with events in *stream*, oldest first.
+
+        Walks the purge index one (day, workspace, project, stream) group per query,
+        across workspaces, from the stream's oldest kept day to yesterday. Yields
+        ``None`` after skipping another stream's group, so a caller can stop between
+        queries. Not gated; :meth:`compact_batch` asks the gate.
+        """
+        spec, today = _stream(stream), day_of(self._clock())
+        events = SqlBetaFactoryEvent
+        columns = (events.day, events.workspace_id, events.project_id, events.stream)
+        cursor: tuple[Any, ...] | None = None
+        inclusive = False
+        while True:
+            stmt = select(*columns).prefix_with(_HINT, dialect="mysql")
+            stmt = stmt.where(events.day >= today - spec.ttl_days, events.day < today)
+            if cursor is not None:
+                after = keyset_after(
+                    self._engine.dialect.name, columns, cursor, inclusive=inclusive
+                )
+                stmt = stmt.where(after)
+            with self._session("find_compaction_group") as session:
+                row = session.execute(stmt.order_by(*columns).limit(1)).first()
+            if row is None:
+                return
+            day, workspace, project, code = row
+            # Land on this project's group for the stream, or step past it.
+            inclusive = code < spec.code
+            cursor = (day, workspace, project, spec.code if inclusive else code)
+            yield (day, workspace, project) if code == spec.code else None
+
+    def compact_batch(
+        self, stream: str, kind: str, group: tuple[int, int, str], fold: Fold, merge: Merge
+    ) -> int:
+        """Fold up to :data:`DELETE_BATCH` of a closed day's events into *kind* documents and
+        delete them, in one transaction; returns how many were folded, 0 when gated off.
+
+        *fold* and *merge* must be pure, since a retried transaction runs them again.
+        Events whose payload can't be read are deleted without folding. If a current
+        total is unreadable, the batch is left untouched for retention to purge later.
+        """
+        spec, target = _stream(stream), _doc_kind(kind)
+        day, workspace, project = group
+        if day >= day_of(self._clock()):
+            raise BetaStoreError("only closed days are compacted")
+        with workspace_scope(workspace):
+            if not self._gate(project):
+                return 0
+        events, now = SqlBetaFactoryEvent, int(self._clock())
+        scope = (
+            events.workspace_id == workspace,
+            events.project_id == project,
+            events.stream == spec.code,
+            events.day == day,
+        )
+        batch = (
+            select(events.id, type_coerce(events.payload, LargeBinary))
+            .where(*scope)
+            .order_by(events.id)
+            .limit(DELETE_BATCH)
+            .with_for_update()
+        )
+
+        def write(session: Session) -> int:
+            rows = list(session.execute(batch))
+            if not rows:
+                return 0
+            payloads = [payload for row in rows if (payload := _opened(row[1])) is not None]
+            totals = []
+            for key, increment in sorted(fold(project, day, payloads).items()):
+                raw_key = _key(key)
+                found = session.execute(
+                    select(type_coerce(SqlBetaFactoryDoc.payload, LargeBinary))
+                    .where(*_doc_pk(workspace, project, target.code, raw_key))
+                    .with_for_update()
+                ).first()
+                try:
+                    current = None if found is None else _payload(found[0])
+                except _UNREADABLE as error:
+                    with workspace_scope(workspace):
+                        _log_skipped(
+                            error, project, f"{kind} document with hex key {raw_key.hex()}"
+                        )
+                    # The fold does not map its totals back to individual events.
+                    # Keep the whole batch so no event is lost or counted twice.
+                    return 0
+                totals.append((raw_key, current, increment))
+            for raw_key, current, increment in totals:
+                self._upsert(
+                    session, workspace, project, target, raw_key, now, merge(current, increment)
+                )
+            session.execute(delete(events).where(*scope, events.id.in_([row.id for row in rows])))
+            return len(rows)
+
+        return self._write("compact_events", write)
 
     # ── Internals ───────────────────────────────────────────────────────────
 
