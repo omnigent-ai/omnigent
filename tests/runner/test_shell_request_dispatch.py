@@ -21,6 +21,7 @@ import pytest
 
 from omnigent.inner import os_env as os_env_module
 from omnigent.inner._bwrap_shell_request import BwrapShellRequest
+from omnigent.inner.async_utils import run_sync_cleanup
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.os_env import CallerProcessOSEnvironment, OSEnvironment, _HelperProcessClient
 from omnigent.inner.sandbox import SandboxPolicy, resolve_sandbox
@@ -541,12 +542,28 @@ print(json.dumps({
         await registry.cleanup_session("live-shell")
 
 
-@pytest.mark.skipif(not _LIVE_LINUX, reason="requires Linux and Bubblewrap")
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param(
+            "linux_bwrap",
+            marks=pytest.mark.skipif(not _LIVE_LINUX, reason="requires Linux and Bubblewrap"),
+            id="linux-bwrap",
+        ),
+        "none",
+        pytest.param(
+            "darwin_seatbelt",
+            marks=pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS Seatbelt"),
+            id="darwin-seatbelt",
+        ),
+    ],
+)
 @pytest.mark.parametrize(
     "mode",
     [
         "large-error",
         "timeout-invalid",
+        "invalid",
         "utf8-disabled",
         "utf8-enabled",
         "locale-coercion",
@@ -555,12 +572,12 @@ print(json.dumps({
 @pytest.mark.asyncio
 @pytest.mark.timeout(45)
 async def test_real_runner_shell_bounds_output_and_preserves_invalid_byte_timeouts(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str, backend: str
 ) -> None:
     from omnigent.inner._bounded_output import BoundedPipeCapture, CapturedOutput
 
-    monkeypatch.setenv("LC_ALL", "C.UTF-8")
-    spec = _spec(tmp_path)
+    monkeypatch.setenv("LC_ALL", "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8")
+    spec = _spec(tmp_path, backend=backend)
     if mode.startswith("utf8-"):
         monkeypatch.setenv("LC_ALL", "C")
         monkeypatch.setenv("PYTHONUTF8", "0" if mode == "utf8-disabled" else "1")
@@ -571,21 +588,23 @@ async def test_real_runner_shell_bounds_output_and_preserves_invalid_byte_timeou
         monkeypatch.setenv("LANG", "C")
         monkeypatch.setenv("LC_CTYPE", "C")
         monkeypatch.setenv("PYTHONCOERCECLOCALE", "0")
-    _require_request_launcher(spec, tmp_path)
+    if backend == "linux_bwrap":
+        _require_request_launcher(spec, tmp_path)
     observations: list[tuple[CapturedOutput, CapturedOutput]] = []
-    original_result = BoundedPipeCapture.result
+    original_result = BoundedPipeCapture.partial_result
 
     def observe(capture: BoundedPipeCapture) -> tuple[CapturedOutput, CapturedOutput]:
         output = original_result(capture)
         observations.append(output)
         return output
 
-    monkeypatch.setattr(BoundedPipeCapture, "result", observe)
+    monkeypatch.setattr(BoundedPipeCapture, "partial_result", observe)
     command = """
 import os, sys, time
-if sys.argv[1] == "timeout-invalid":
+if sys.argv[1] in {"timeout-invalid", "invalid"}:
     os.write(1, b"\\xff")
-    time.sleep(30)
+    if sys.argv[1] == "timeout-invalid":
+        time.sleep(30)
 elif sys.argv[1].startswith("utf8-"):
     os.write(1, b"\\xc3\\xa9")
 else:
@@ -600,13 +619,18 @@ else:
         if mode == "locale-coercion"
         else shlex.join([sys.executable, "-I", "-S", "-c", command, mode])
     )
+    timeout = (
+        (3 if backend == "linux_bwrap" else 1)
+        if mode == "timeout-invalid"
+        else (15 if backend == "linux_bwrap" else 10)
+    )
     try:
         result = json.loads(
             await _execute_os_env_tool(
                 "sys_os_shell",
                 {
                     "command": command_text,
-                    "timeout": 3 if mode == "timeout-invalid" else 15,
+                    "timeout": timeout,
                 },
                 agent_spec=spec,
                 conversation_id="live-shell",
@@ -616,17 +640,23 @@ else:
         assert len(observations) == 1
         stdout, stderr = observations[0]
         if mode.startswith("utf8-") or mode == "locale-coercion":
-            disposable = json.loads(
-                await _execute_os_env_tool(
-                    "sys_os_shell",
-                    {
-                        "command": command_text,
-                        "timeout": 15,
-                    },
-                    agent_spec=spec,
-                    conversation_id="disposable-encoding",
+            if backend == "linux_bwrap":
+                disposable = json.loads(
+                    await _execute_os_env_tool(
+                        "sys_os_shell",
+                        {"command": command_text, "timeout": timeout},
+                        agent_spec=spec,
+                        conversation_id="disposable-encoding",
+                    )
                 )
-            )
+            else:
+                assert spec.os_env is not None
+                reference = os_env_module.create_os_environment(spec.os_env)
+                assert reference is not None
+                try:
+                    disposable = await reference.shell(command_text, timeout=timeout)
+                finally:
+                    await run_sync_cleanup(reference.close, component="shell_locale_compatibility")
             if mode == "locale-coercion":
                 assert stdout.decoding_error is None
                 assert result == disposable
@@ -641,6 +671,9 @@ else:
                 assert stdout.decoding_error is None
                 assert result == disposable
                 assert result["stdout"] == "\u00e9" and result["exit_code"] == 0
+        elif mode == "invalid":
+            assert stdout.decoding_error is not None
+            assert result["error"].startswith("os_env helper exception:")
         elif mode == "timeout-invalid":
             assert stdout.decoding_error is not None
             assert result == {
@@ -648,7 +681,7 @@ else:
                 "stderr": "",
                 "exit_code": None,
                 "timed_out": True,
-                "error": "Command timed out after 3 seconds",
+                "error": f"Command timed out after {timeout} seconds",
                 "shell": shutil.which("bash") or shutil.which("sh") or "/bin/sh",
                 "cwd": str(tmp_path),
             }

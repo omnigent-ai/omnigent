@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import shlex
 import signal
 import socket
@@ -32,6 +33,7 @@ from omnigent.runner.tool_dispatch import _execute_os_env_tool
 from omnigent.runtime.filesystem_registry import AgentEditFilesystemRegistry
 from omnigent.spec.types import AgentSpec
 from tests._helpers.polling import poll_until_async
+from tests._helpers.shell_lifecycle import detached_output_command
 
 pytestmark = [pytest.mark.posix_only, pytest.mark.asyncio, pytest.mark.timeout(60)]
 _BACKENDS = [
@@ -175,7 +177,9 @@ async def test_real_standalone_shells_preserve_a_single_file_helper(
 
 
 @pytest.mark.parametrize("backend", _BACKENDS)
-@pytest.mark.parametrize("ending", ["timeout", "cancel", "lost", "owner-lost"])
+@pytest.mark.parametrize(
+    "ending", ["timeout", "cancel", "lost", "owner-lost", "detached-timeout", "detached-cancel"]
+)
 async def test_real_standalone_failures_keep_the_file_helper_and_never_replay(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, backend: str, ending: str
 ) -> None:
@@ -200,6 +204,8 @@ async def test_real_standalone_failures_keep_the_file_helper_and_never_replay(
     task = None
     lease = None
     child_pid = None
+    detached: list[psutil.Process] = []
+    effect = ending.removeprefix("detached-")
     reply_lost = threading.Event()
     cleanup_started = threading.Event()
     allow_cleanup = threading.Event()
@@ -248,7 +254,7 @@ async def test_real_standalone_failures_keep_the_file_helper_and_never_replay(
             json.loads(await execute("sys_os_read", {"path": "note.txt"}))["content"] == "ready\n"
         )
         original = await _helper(registry, spec)
-        if ending == "cancel":
+        if effect == "cancel":
             assert spec.os_env is not None
             lease = await registry.lease_tool_environment("standalone-shell", spec.os_env)
             assert lease is not None
@@ -257,18 +263,26 @@ async def test_real_standalone_failures_keep_the_file_helper_and_never_replay(
             command = "printf once >> once.txt; sleep 30"
         elif ending == "owner-lost":
             command = "printf once >> once.txt; " + command
+        ready = tmp_path / ("once.txt" if ending == "lost" else "child.pid")
+        if ending.startswith("detached-"):
+            ready = tmp_path / "descendant.ready"
+            command = shlex.join(
+                detached_output_command(ready, effect, exit_code=0, ready_timeout=8)
+            )
         task = asyncio.create_task(
             execute(
-                "sys_os_shell", {"command": command, "timeout": 2 if ending == "timeout" else 15}
+                "sys_os_shell", {"command": command, "timeout": 2 if effect == "timeout" else 15}
             )
         )
-        ready = tmp_path / ("once.txt" if ending == "lost" else "child.pid")
         await poll_until_async(
             lambda: (ready.exists() and bool(ready.read_text().strip())) or task.done(),
             timeout_s=10,
         )
         assert ready.exists(), await task
-        if ending != "lost":
+        if ending.startswith("detached-"):
+            detached = psutil.Process(launchers[0].pid).children(recursive=True)
+            assert any(os.getpgid(child.pid) != launchers[0].pid for child in detached)
+        elif ending != "lost":
             child_pid = int(ready.read_text())
         if ending == "owner-lost":
             assert child_pid is not None
@@ -281,7 +295,7 @@ async def test_real_standalone_failures_keep_the_file_helper_and_never_replay(
                 await poll_until_async(lambda: not process_alive(child_pid), timeout_s=5)
             assert not cleanup_ran.is_set()
             allow_cleanup.set()
-        if ending == "cancel":
+        if effect == "cancel":
             assert (
                 json.loads(await execute("sys_os_read", {"path": "note.txt"}))["content"]
                 == "ready\n"
@@ -293,14 +307,19 @@ async def test_real_standalone_failures_keep_the_file_helper_and_never_replay(
             lease = None
         else:
             result = json.loads(await task)
-            if ending == "timeout":
-                assert result.get("timed_out") is True and "started" in result["stdout"], result
+            if effect == "timeout":
+                output = "descendant-ready" if detached else "started"
+                assert result.get("timed_out") is True and output in result["stdout"], result
             else:
                 assert "may already have run" in result["error"], result
                 assert reply_lost.is_set()
                 assert (tmp_path / "once.txt").read_text() == "once"
         if child_pid is not None:
             await poll_until_async(lambda: not process_alive(child_pid), timeout_s=5)
+        if detached:
+            await poll_until_async(
+                lambda: all(not process_alive(child.pid) for child in detached), timeout_s=5
+            )
         assert len(launchers) == 1 and launchers[0].returncode is not None
         assert (
             json.loads(await execute("sys_os_read", {"path": "note.txt"}))["content"] == "ready\n"
@@ -313,6 +332,9 @@ async def test_real_standalone_failures_keep_the_file_helper_and_never_replay(
             await asyncio.gather(task, return_exceptions=True)
         if lease is not None:
             await lease.release(reusable=False)
+        for child in detached:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                child.kill()
         await registry.cleanup_session("standalone-shell")
 
 
@@ -363,7 +385,7 @@ async def test_real_standalone_shells_refresh_cwd_environment_and_masks(
 
 
 @pytest.mark.parametrize("backend", _BACKENDS)
-async def test_real_standalone_shells_bound_decoded_output_and_keep_timeout_results(
+async def test_real_standalone_shells_preserve_group_signal_results(
     tmp_path: Path, backend: str
 ) -> None:
     spec = _spec(tmp_path, backend)
@@ -383,24 +405,3 @@ async def test_real_standalone_shells_bound_decoded_output_and_keep_timeout_resu
     if sys.platform.startswith("linux"):
         assert signaled["exit_code"] == -signal.SIGTERM, signaled
     assert "may already have run" not in signaled.get("error", ""), signaled
-    code = "import os; os.write(1, b'x' * 100100); os.write(2, b'detail'); raise SystemExit(7)"
-    result = json.loads(
-        await execute(
-            "sys_os_shell", {"command": shlex.join([sys.executable, "-c", code]), "timeout": 10}
-        )
-    )
-    assert result.get("exit_code") == 7 and result["stderr"] == "detail", result
-    assert result["stdout"].startswith(
-        "x" * 100000 + "\n[stdout truncated: 100 characters omitted."
-    )
-    for timeout in (False, True):
-        code = "import os,time; os.write(1, b'\\xff'); " + ("time.sleep(30)" if timeout else "")
-        result = json.loads(
-            await execute(
-                "sys_os_shell", {"command": shlex.join([sys.executable, "-c", code]), "timeout": 1}
-            )
-        )
-        if timeout:
-            assert result.get("timed_out") is True and result["stdout"] == "", result
-        else:
-            assert "helper exception" in result["error"], result

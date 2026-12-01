@@ -942,7 +942,12 @@ def test_workflows_connect_selection_to_jobs():
         "test_high_numbered_control_sockets_support_both_startup_directions"
         in seatbelt_test["run"]
     )
-    assert "len(cases) != 24 or skipped" in seatbelt_test["run"]
+    assert "len(cases) != 40 or skipped" in seatbelt_test["run"]
+    assert "-k 'not linux-bwrap'" in seatbelt_test["run"]
+    assert (
+        "test_real_runner_shell_bounds_output_and_preserves_invalid_byte_timeouts"
+        in seatbelt_test["run"]
+    )
     for name in ("pytest", "stores-postgres", "stores-cockroachdb", "stores-mysql"):
         assert jobs[name]["needs"] == "scope"
         output = "backend" if name == "pytest" else "database"

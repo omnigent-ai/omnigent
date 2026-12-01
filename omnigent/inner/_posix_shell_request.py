@@ -179,12 +179,12 @@ class StandaloneShellRequest:
                 self._send(parent, configuration, deadline)
                 pending = bytearray()
                 ready = None
-                with selectors.DefaultSelector() as readiness:
-                    readiness.register(parent, selectors.EVENT_READ)
-                    while ready is None:
-                        self._check(deadline)
-                        if readiness.select(_POLL_S):
-                            ready = self._read_frame(parent, pending)
+                readiness = resources.enter_context(selectors.DefaultSelector())
+                readiness.register(parent, selectors.EVENT_READ)
+                while ready is None:
+                    self._check(deadline)
+                    if readiness.select(_POLL_S):
+                        ready = self._read_frame(parent, pending)
                 prefix = f"ready:{token}:".encode("ascii")
                 if not ready.startswith(prefix):
                     raise OSError("Shell bootstrap did not identify this request")
@@ -226,10 +226,10 @@ class StandaloneShellRequest:
                                 raise OSError(
                                     "Shell bootstrap returned an invalid exit status"
                                 ) from exc
-                    if (
-                        capture.poll(min(_POLL_S, max(0, deadline - time.monotonic())))
-                        and exit_code is not None
-                    ):
+                    if capture.poll(min(_POLL_S, max(0, deadline - time.monotonic()))):
+                        if exit_code is None:
+                            readiness.select(min(_POLL_S, max(0, deadline - time.monotonic())))
+                            continue
                         outputs = capture.result()
                         if all(output.decoding_error is None for output in outputs):
                             self._send(

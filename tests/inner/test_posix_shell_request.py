@@ -377,6 +377,45 @@ def test_verbose_output_does_not_inspect_the_process_tree_for_every_chunk(
     assert shell_request.refresh_process_tree.call_count <= 3
 
 
+def test_output_eof_waits_for_the_exit_frame_without_spinning(
+    monkeypatch: pytest.MonkeyPatch, launch_case: SimpleNamespace, tmp_path: Path
+) -> None:
+    case = launch_case
+    selector_factory = shell_request.selectors.DefaultSelector
+    waits = []
+    reads = 0
+    read_frame = case.request._read_frame
+
+    def observe_selector():
+        selector = selector_factory()
+        select = selector.select
+
+        def wait(timeout=None):
+            if case.request.admitted and any(
+                key.events & shell_request.selectors.EVENT_READ
+                for key in selector.get_map().values()
+            ):
+                waits.append(timeout)
+            return select(timeout)
+
+        monkeypatch.setattr(selector, "select", wait)
+        return selector
+
+    def delay_exit(control: socket.socket, pending: bytearray) -> bytes | None:
+        nonlocal reads
+        if case.request.admitted and not waits:
+            reads += 1
+            assert reads < 3, "Output EOF caused control reads without a readiness wait"
+            return None
+        return read_frame(control, pending)
+
+    monkeypatch.setattr(shell_request.selectors, "DefaultSelector", observe_selector)
+    monkeypatch.setattr(case.request, "_read_frame", delay_exit)
+    assert _launch(case, tmp_path).exit_code == 0
+    assert waits and all(0 < timeout <= shell_request._POLL_S for timeout in waits)
+    assert reads == 1
+
+
 def test_unresponsive_normal_retirement_falls_back_to_teardown_without_replay(
     launch_case: SimpleNamespace, tmp_path: Path
 ) -> None:

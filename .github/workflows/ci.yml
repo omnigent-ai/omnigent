@@ -353,9 +353,10 @@ jobs:
             tests/inner/test_claude_worker_containment.py::test_real_cli_bash_tool_round_trip_and_inline_skill_finish \
             tests/inner/test_claude_worker_containment.py::test_real_cli_hook_cannot_retrieve_login_keychain_canary \
             tests/runner/test_standalone_shell_dispatch.py \
+            tests/runner/test_shell_request_dispatch.py::test_real_runner_shell_bounds_output_and_preserves_invalid_byte_timeouts \
             tests/inner/test_posix_shell_request.py::test_high_numbered_control_sockets_support_both_startup_directions \
             'tests/runner/test_shell_request_dispatch.py::test_real_claude_sdk_requests_have_private_relays_and_parent_owned_credentials[darwin-seatbelt]' \
-            --junitxml=artifacts/seatbelt-containment.xml
+            -k 'not linux-bwrap' --junitxml=artifacts/seatbelt-containment.xml
           python - <<'PYTHON'
           from pathlib import Path
           from xml.etree import ElementTree
@@ -363,9 +364,9 @@ jobs:
           root = ElementTree.parse(Path("artifacts/seatbelt-containment.xml")).getroot()
           cases = root.findall(".//testcase")
           skipped = root.findall(".//skipped")
-          if len(cases) != 24 or skipped:
+          if len(cases) != 40 or skipped:
               raise SystemExit(
-                  f"Expected 24 Seatbelt containment/shell cases with no skips; "
+                  f"Expected 40 Seatbelt containment/shell cases with no skips; "
                   f"got {len(cases)} cases and {len(skipped)} skips"
               )
           PYTHON
