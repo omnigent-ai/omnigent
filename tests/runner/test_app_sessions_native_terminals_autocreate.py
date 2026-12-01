@@ -4111,6 +4111,10 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
     assert "Remember the recovery context." in transcript.read_text(encoding="utf-8")
     assert bool(history_requests) is (source_transcript != "available")
     assert forwarder.call_args.kwargs["start_at_end"] is True
+    # The forwarder starts past the whole synthesized prefix — the clone plus
+    # its boundary record on the clone path — so the boundary is never posted
+    # back as a new item. Measuring before the boundary write makes this fail.
+    assert forwarder.call_args.kwargs["start_at_offset"] == transcript.stat().st_size
     if source_transcript != "missing":
         assert source_path.read_text(encoding="utf-8") == source_text + "\n"
 
@@ -4206,6 +4210,178 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
     assert spec.args[spec.args.index("--resume") + 1] == resume_id
     assert transcript_texts() == [(summary, False), ("Now list the files.", False)]
     assert not notice.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "clone_outcome", ["declined", "raised", "empty-history"], ids=["declined", "raised", "fresh"]
+)
+async def test_auto_create_claude_side_chat_never_resumes_unfenced_history(
+    clone_outcome: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A side chat whose clone cannot carry the boundary falls back, never resumes raw.
+
+    When the boundary placement is declined (the parent transcript holds no
+    conversation to fence off) or raises (a failed write), the clone is
+    discarded — no file is published — and the item-history rebuild inserts
+    the boundary instead. With no history to rebuild either, the session
+    launches fresh rather than resuming inherited history unfenced.
+    """
+    from unittest.mock import AsyncMock
+
+    from omnigent.harnesses.claude_native import main as claude_native
+    from omnigent.runner.native import orchestration
+    from omnigent.runner.session_init_protocol import (
+        SESSION_INIT_PROTOCOL_VERSION,
+        RunnerSessionInitSnapshot,
+    )
+
+    session_id = "5cdbea97a2fb0c659bc09605401e2bb2"
+    source_uuid = "11111111-1111-1111-1111-111111111111"
+    workspace = tmp_path / "chosen-workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "bridges")
+    monkeypatch.setattr(
+        claude_native_bridge, "ensure_claude_workspace_trusted", lambda *a, **k: None
+    )
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(orchestration, "resolve_cli_binary", lambda _: None)
+    monkeypatch.setattr("omnigent.config.load_effective_config", lambda **_: {})
+    forwarder = AsyncMock()
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", forwarder
+    )
+
+    source_path = tmp_path / "projects" / "old-workspace" / f"{source_uuid}.jsonl"
+    source_path.parent.mkdir(parents=True)
+    if clone_outcome in ("declined", "empty-history"):
+        # An attachment-only parent: chained rows, but no conversation to fence.
+        source_path.write_text(
+            json.dumps(
+                {
+                    "type": "attachment",
+                    "uuid": "source-attachment",
+                    "parentUuid": None,
+                    "cwd": "/missing-workspace",
+                    "sessionId": source_uuid,
+                    "attachment": {"type": "queued_command", "prompt": "queue nothing"},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    else:
+        source_path.write_text(
+            json.dumps(
+                {
+                    "type": "user",
+                    "uuid": "source-message",
+                    "parentUuid": None,
+                    "cwd": "/missing-workspace",
+                    "sessionId": source_uuid,
+                    "message": {"role": "user", "content": "Remember the recovery context."},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        if clone_outcome == "raised":
+            import click
+
+            def broken_append(self: object, *args: object, **kwargs: object) -> None:
+                raise click.ClickException("boundary write exploded")
+
+            monkeypatch.setattr(
+                claude_native._SideChatCloneBoundaryScan, "append_to", broken_append
+            )
+
+    history_items: list[dict[str, Any]] = (
+        []
+        if clone_outcome == "empty-history"
+        else [
+            {
+                # A side chat's copied items share its id's leading characters.
+                "id": session_id[:12] + "0" * 20,
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Remember the recovery context."}],
+            }
+        ]
+    )
+    patched_ids: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH":
+            external_id = json.loads(request.content).get("external_session_id")
+            if external_id:
+                patched_ids.append(external_id)
+            return httpx.Response(200, json={})
+        assert request.url.path == f"/v1/sessions/{session_id}/items"
+        return httpx.Response(200, json={"data": history_items, "has_more": False})
+
+    captured: dict[str, Any] = {}
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://127.0.0.1:8000"
+    ) as client:
+        await _auto_create_claude_terminal(
+            session_id,
+            _RecordingClaudeRegistry(captured),
+            lambda _sid, _evt: None,
+            server_client=client,
+            session_init=RunnerSessionInitEnvelope(
+                protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+                server_version="test",
+                session_id=session_id,
+                agent_id="agent",
+                snapshot=RunnerSessionInitSnapshot(
+                    created_at=0,
+                    updated_at=0,
+                    workspace=str(workspace),
+                    external_session_id=None,
+                    labels={
+                        "omnigent.fork.source_external_session_id": source_uuid,
+                        "omnigent.fork.carry_history": "1",
+                        SIDE_CHAT_LABEL_KEY: "1",
+                    },
+                ),
+            ),
+            auth_token_factory=lambda: None,
+            resolve_launch_config=AsyncMock(return_value=None),
+        )
+        await asyncio.sleep(0)
+    spec = captured["spec"]
+
+    if clone_outcome == "empty-history":
+        # Nothing inherited and nothing owned: launch fresh, never --resume.
+        assert "--resume" not in spec.args
+        assert patched_ids == []
+        return
+
+    # The clone was discarded, so the item-history rebuild inserted the boundary.
+    assert "--resume" in spec.args
+    resume_id = spec.args[spec.args.index("--resume") + 1]
+    assert resume_id != source_uuid
+    assert patched_ids == [resume_id]
+    transcript = claude_native._claude_project_dir_for_cwd(workspace) / f"{resume_id}.jsonl"
+    texts = [
+        (record["message"]["content"], record.get("isMeta") is True)
+        for record in map(json.loads, transcript.read_text(encoding="utf-8").splitlines())
+        if "message" in record
+    ]
+    assert texts == [
+        ("Remember the recovery context.", False),
+        (SIDE_REFERENCE_ONLY_INSTRUCTIONS, True),
+    ]
+    # No half-written clone was published alongside the rebuilt transcript.
+    project_dir = claude_native._claude_project_dir_for_cwd(workspace)
+    assert [path.name for path in project_dir.glob("*.jsonl")] == [f"{resume_id}.jsonl"]
+    assert not list(project_dir.glob("*.tmp"))
 
 
 @pytest.mark.asyncio

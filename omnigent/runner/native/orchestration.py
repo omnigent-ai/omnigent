@@ -9916,8 +9916,8 @@ async def _auto_create_claude_terminal(
         # THIS host; otherwise the stored-item fallback below rebuilds it.
         # See designs/FORK_SESSION_UX.md.
         from omnigent.harnesses.claude_native.main import (
-            _append_side_chat_reference_boundary_to_clone,
             _clone_claude_transcript,
+            _SideChatCloneBoundary,
         )
 
         our_uuid = str(uuid.uuid4())
@@ -9927,6 +9927,19 @@ async def _auto_create_claude_terminal(
                 source_external_session_id=fork_source_external_id,
                 target_external_session_id=our_uuid,
                 clone_workspace=_clone_workspace,
+                # The clone carries the boundary record itself, written before
+                # the file is published. When it cannot be placed the clone is
+                # not written, so the item-history rebuild below takes over and
+                # inherited history is never resumed unfenced.
+                side_chat_boundary=(
+                    _SideChatCloneBoundary(
+                        omnigent_session_id=session_id,
+                        text=reference_boundary,
+                        bridge_dir=bridge_dir,
+                    )
+                    if reference_boundary
+                    else None
+                ),
             )
         except Exception:  # best-effort; fall back to stored items
             _cloned = None
@@ -9949,26 +9962,8 @@ async def _auto_create_claude_terminal(
         if _cloned is not None:
             # Resume our OWN clone (plain --resume, no --fork-session).
             resume_external_session_id = our_uuid
-            if reference_boundary:
-                # Place the side-chat boundary inside the cloned transcript, before
-                # the prefix below is measured, so the forwarder never posts it back
-                # as a new item. Best-effort: a failed append keeps the clone as-is.
-                try:
-                    _append_side_chat_reference_boundary_to_clone(
-                        _cloned,
-                        session_id=session_id,
-                        external_session_id=our_uuid,
-                        clone_workspace=_clone_workspace,
-                        bridge_dir=bridge_dir,
-                        text=reference_boundary,
-                    )
-                except Exception:
-                    _logger.warning(
-                        "Could not append the side-chat reference boundary to the "
-                        "cloned transcript for %s; launching without it",
-                        session_id,
-                        exc_info=True,
-                    )
+            # Measured with the boundary already inside the clone, so the
+            # forwarder starts past it and never posts it back as a new item.
             resume_prefix_bytes = _measured_prefix_bytes(_cloned)
             # Record the assigned id now so Omnigent reflects the clone's own
             # Claude session immediately, and a later relaunch resumes it

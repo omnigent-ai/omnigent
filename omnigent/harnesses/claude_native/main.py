@@ -2655,7 +2655,12 @@ def _redirect_claude_transcript_to_current_project(
 
 
 def _copy_transcript_with_cwd(
-    *, source: Path, target: Path, current: Path, new_session_id: str | None = None
+    *,
+    source: Path,
+    target: Path,
+    current: Path,
+    new_session_id: str | None = None,
+    side_chat_boundary: _SideChatCloneBoundary | None = None,
 ) -> None:
     """
     Copy *source* JSONL to *target* while rewriting top-level cwd.
@@ -2675,9 +2680,24 @@ def _copy_transcript_with_cwd(
         :func:`_detach_cloned_background_launch`) and its ``cost-state``
         records, so the fork counts its own spend from zero; the move keeps
         both, since it is still the same session.
+    :param side_chat_boundary: The hidden boundary a side chat's clone must
+        carry; the record is resolved from the records as they are copied
+        (one pass) and written before *target* is published, so the clone and
+        its boundary appear together. ``None`` copies without one. Requires
+        *new_session_id*.
     :returns: None.
-    :raises click.ClickException: If a transcript line is malformed.
+    :raises click.ClickException: If a transcript line is malformed or the
+        boundary cannot be written.
+    :raises _SideChatCloneBoundaryDeclined: If the boundary cannot be placed
+        on the copied history.
     """
+    boundary_scan = None
+    if side_chat_boundary is not None:
+        if not new_session_id:
+            raise click.ClickException(
+                "A cloned side-chat boundary requires the clone's session id."
+            )
+        boundary_scan = _SideChatCloneBoundaryScan(side_chat_boundary, new_session_id)
     current_text = str(current)
     with source.open("r", encoding="utf-8") as src, target.open("w", encoding="utf-8") as dst:
         for line_number, line in enumerate(src, start=1):
@@ -2704,7 +2724,11 @@ def _copy_transcript_with_cwd(
                         payload["sessionId"] = new_session_id
                     _detach_cloned_background_launch(payload)
                 _sanitize_cloned_tool_result_record(payload)
+                if boundary_scan is not None:
+                    boundary_scan.note_record(payload, line_number)
             dst.write(json.dumps(payload, separators=(",", ":")) + "\n")
+        if boundary_scan is not None:
+            boundary_scan.append_to(dst, current)
 
 
 def _is_background_subagent_launch(tool_use_result: object) -> bool:
@@ -2908,6 +2932,7 @@ def _clone_claude_transcript(
     source_external_session_id: str,
     target_external_session_id: str,
     clone_workspace: Path,
+    side_chat_boundary: _SideChatCloneBoundary | None = None,
 ) -> Path | None:
     """
     Clone a source Claude transcript into the clone's project dir.
@@ -2940,9 +2965,16 @@ def _clone_claude_transcript(
         project dir and the rewritten ``cwd`` value. Pass an
         already-resolved path (symlinks collapsed) so the project-dir
         encoding matches what Claude computes.
+    :param side_chat_boundary: The hidden boundary a side chat's clone
+        must carry after its copied history. When it cannot be placed —
+        no chained record to hang it on, or no inherited user or
+        assistant message worth fencing off — the clone is not written
+        and ``None`` is returned, so the caller's item-history rebuild
+        path takes over and inherited history is never resumed unfenced.
     :returns: Path to the written clone transcript, or ``None`` when the
-        target id is unsafe or the source transcript can't be found on
-        this host (caller launches fresh in that case).
+        target id is unsafe, the source transcript can't be found on
+        this host, or the side-chat boundary can't be placed (caller
+        launches fresh / rebuilds in those cases).
     :raises click.ClickException: If the source transcript is malformed
         or the clone can't be written.
     """
@@ -2961,8 +2993,19 @@ def _clone_claude_transcript(
             target=tmp,
             current=clone_workspace,
             new_session_id=target_external_session_id,
+            side_chat_boundary=side_chat_boundary,
         )
         os.replace(tmp, target)
+    except _SideChatCloneBoundaryDeclined as exc:
+        # The tmp file never became the clone, so inherited history can
+        # only resume through a transcript that carries the boundary.
+        _logger.warning(
+            "Not cloning Claude transcript for side chat %s (%s); "
+            "falling back to the item-history rebuild",
+            side_chat_boundary.omnigent_session_id if side_chat_boundary else "?",
+            exc,
+        )
+        return None
     finally:
         with contextlib.suppress(FileNotFoundError):
             tmp.unlink()
@@ -2972,110 +3015,217 @@ def _clone_claude_transcript(
 # Claude Code chains only these transcript record types into the conversation
 # its ``--resume`` rebuilds; every other JSONL row (api-request, last-prompt,
 # file-history-snapshot, cost-state, ...) is bookkeeping outside the chain.
+# ``progress`` rows ride the chain but never become resume points: Claude
+# Code's own checkpoint writer skips them when it tracks the live leaf.
 _CLAUDE_CHAINED_RECORD_TYPES = frozenset({"user", "assistant", "system", "attachment", "progress"})
+_CLAUDE_LEAF_RECORD_TYPES = _CLAUDE_CHAINED_RECORD_TYPES - {"progress"}
 
 
-def _append_side_chat_reference_boundary_to_clone(
-    transcript: Path,
-    *,
-    session_id: str,
-    external_session_id: str,
-    clone_workspace: Path,
-    bridge_dir: Path,
-    text: str,
-) -> bool:
+@dataclass(frozen=True)
+class _SideChatCloneBoundary:
     """
-    Append the side-chat reference boundary to a freshly cloned transcript.
+    Inputs for the hidden boundary a side chat's cloned transcript carries.
 
-    ``--resume`` rebuilds the conversation by walking ``parentUuid`` from the
-    newest chained record, so the boundary must chain onto that record — the
-    last chained row that is not a sidechain — rather than onto the file's
-    last line, which may be api-request or snapshot bookkeeping.
-
-    :param transcript: Cloned transcript to append to, e.g.
-        ``Path("~/.claude/projects/-home-me-repo/<sid>.jsonl")``.
-    :param session_id: The side chat's Omnigent conversation id, used with
-        *external_session_id* in the stable record uuid.
-    :param external_session_id: The clone's Claude session id.
-    :param clone_workspace: Resolved clone cwd recorded in the record.
-    :param bridge_dir: Launch bridge path identifying the attachment cache.
+    :param omnigent_session_id: The side chat's Omnigent conversation id,
+        used with the clone's Claude session id in the boundary record's
+        stable uuid.
     :param text: The boundary text, e.g. the reference-only instruction.
-    :returns: Whether a boundary was appended. ``False`` when the stable uuid
-        is already present (retry) or no chained record exists to hang it on.
-    :raises click.ClickException: When the transcript cannot be read or the
-        boundary cannot be written.
+    :param bridge_dir: Launch bridge path identifying the attachment cache.
     """
-    boundary_item = _side_chat_reference_boundary_item(text)
-    boundary_uuid = _synthetic_claude_transcript_uuid(
-        session_id=session_id,
-        external_session_id=external_session_id,
-        item=boundary_item,
-        index=0,
-    )
-    leaf_uuid: str | None = None
-    newest_timestamp: str | None = None
+
+    omnigent_session_id: str
+    text: str
+    bridge_dir: Path
+
+
+class _SideChatCloneBoundaryDeclined(Exception):
+    """The clone cannot carry the boundary, so it must not be published."""
+
+
+def _parse_claude_timestamp(value: str) -> datetime | None:
+    """
+    Parse a Claude transcript timestamp, tolerating a missing zone.
+
+    :param value: Timestamp string, e.g. ``"2026-11-30T10:00:01.000Z"``.
+    :returns: Aware datetime (naive input is read as UTC), or ``None``.
+    """
     try:
-        with transcript.open("r", encoding="utf-8") as handle:
-            for line in handle:
-                try:
-                    record = json.loads(line)
-                except ValueError:
-                    # Blank passthrough lines carry no chain; unreadable rows
-                    # can never be the stable-uuid boundary this guards for.
-                    continue
-                if not isinstance(record, dict):
-                    continue
-                if record.get("uuid") == boundary_uuid:
-                    return False
-                if record.get("isSidechain") or record.get("type") not in (
-                    _CLAUDE_CHAINED_RECORD_TYPES
-                ):
-                    continue
-                uuid = record.get("uuid")
-                if not isinstance(uuid, str) or not uuid:
-                    continue
-                leaf_uuid = uuid
-                timestamp = record.get("timestamp")
-                if isinstance(timestamp, str) and (
-                    newest_timestamp is None or timestamp > newest_timestamp
-                ):
-                    newest_timestamp = timestamp
-    except OSError as exc:
-        raise click.ClickException(
-            f"Cannot read cloned Claude transcript {transcript}: {exc}"
-        ) from exc
-    if leaf_uuid is None:
-        _logger.warning(
-            "Cloned Claude transcript %s has no chained record to attach the "
-            "side-chat reference boundary to; launching without it",
-            transcript,
-        )
-        return False
-    record = _claude_transcript_record_from_session_item(
-        boundary_item,
-        session_id=external_session_id,
-        record_uuid=boundary_uuid,
-        parent_uuid=leaf_uuid,
-        cwd=clone_workspace,
-        bridge_dir=bridge_dir,
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed
+
+
+def _is_claude_compact_boundary(record: _JsonObject) -> bool:
+    """Whether *record* is a ``compact_boundary`` row."""
+    return record.get("type") == "system" and record.get("subtype") == "compact_boundary"
+
+
+def _is_claude_fork_briefing(record: _JsonObject) -> bool:
+    """Whether *record* is a fork briefing, which the loader keeps off the live leaf."""
+    attachment = record.get("attachment")
+    return (
+        record.get("type") == "attachment"
+        and isinstance(attachment, dict)
+        and (attachment.get("type") == "fork_briefing")
     )
-    if record is None:
-        raise click.ClickException(
-            f"The side-chat boundary text produced no transcript record for {transcript}"
+
+
+class _SideChatCloneBoundaryScan:
+    """
+    Resolve where a cloned transcript's hidden boundary record chains on.
+
+    Watches each record as the clone copies it (a single pass) and mirrors the
+    leaf choice Claude Code's ``--resume`` makes: the newest chained record
+    when it descends from the latest ``last-prompt`` checkpoint, the
+    checkpoint's own record after a rewind cut the tail off (an abandoned
+    branch can sit later in the file), and the newest chained record when no
+    usable checkpoint exists. ``compact_boundary`` rows and checkpoint
+    withdrawals reset the checkpoint, as the loader does. ``progress`` rows
+    and fork briefings never become the leaf.
+
+    :param spec: The boundary the side chat's clone must carry.
+    :param clone_session_id: The clone's Claude session id, for the record
+        fields and the stable uuid.
+    """
+
+    def __init__(self, spec: _SideChatCloneBoundary, clone_session_id: str) -> None:
+        self._spec = spec
+        self._clone_session_id = clone_session_id
+        self._item = _side_chat_reference_boundary_item(spec.text)
+        self._boundary_uuid = _synthetic_claude_transcript_uuid(
+            session_id=spec.omnigent_session_id,
+            external_session_id=clone_session_id,
+            item=self._item,
+            index=0,
         )
-    record["isMeta"] = True
-    if newest_timestamp is not None and str(record["timestamp"]) < newest_timestamp:
-        # Resume picks its starting record by newest timestamp, so a clock
-        # behind the cloned history must not demote the boundary.
-        record["timestamp"] = newest_timestamp
-    try:
-        with transcript.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, separators=(",", ":")) + "\n")
-    except OSError as exc:
-        raise click.ClickException(
-            f"Failed to append the side-chat boundary to {transcript}: {exc}"
-        ) from exc
-    return True
+        self._chain: dict[str, _JsonObject] = {}
+        self._leaf_candidates: set[str] = set()
+        self._last_candidate: str | None = None
+        self._last_candidate_row: int = -1
+        self._checkpoint_leaf: str | None = None
+        self._checkpoint_rewound = False
+        self._checkpoint_row: int = -1
+        self._newest_timestamp: str | None = None
+        self._newest_timestamp_at: datetime | None = None
+
+    def note_record(self, record: _JsonObject, row_index: int) -> None:
+        """Track one record that is about to be written into the clone."""
+        if record.get("type") == "last-prompt":
+            leaf = record.get("leafUuid")
+            if isinstance(leaf, str) and leaf:
+                self._checkpoint_leaf = leaf
+                self._checkpoint_rewound = record.get("rewound") is True
+                self._checkpoint_row = row_index
+            elif leaf is None and record.get("explicit") is True:
+                # A withdrawal clears Claude Code's checkpoint entirely.
+                self._checkpoint_leaf = None
+                self._checkpoint_rewound = False
+                self._checkpoint_row = -1
+            return
+        uuid = record.get("uuid")
+        if not isinstance(uuid, str) or not uuid or record.get("isSidechain"):
+            return
+        if record.get("type") not in _CLAUDE_CHAINED_RECORD_TYPES:
+            return
+        self._chain[uuid] = record
+        if record.get("type") in _CLAUDE_LEAF_RECORD_TYPES and not _is_claude_fork_briefing(
+            record
+        ):
+            self._leaf_candidates.add(uuid)
+            self._last_candidate = uuid
+            self._last_candidate_row = row_index
+        timestamp = record.get("timestamp")
+        if isinstance(timestamp, str):
+            parsed = _parse_claude_timestamp(timestamp)
+            if parsed is not None and (
+                self._newest_timestamp_at is None or parsed > self._newest_timestamp_at
+            ):
+                self._newest_timestamp_at = parsed
+                self._newest_timestamp = timestamp
+        if _is_claude_compact_boundary(record):
+            # The post-compaction segment starts its own chain and checkpoints.
+            self._checkpoint_leaf = None
+            self._checkpoint_rewound = False
+            self._checkpoint_row = -1
+
+    def _ancestry(self, leaf_uuid: str | None) -> list[_JsonObject]:
+        """The leaf record and its parentUuid ancestors, root or cycle last."""
+        ancestry: list[_JsonObject] = []
+        seen: set[str] = set()
+        current = leaf_uuid
+        while current is not None and current in self._chain and current not in seen:
+            seen.add(current)
+            record = self._chain[current]
+            ancestry.append(record)
+            parent = record.get("parentUuid")
+            current = parent if isinstance(parent, str) and parent else None
+        return ancestry
+
+    def _descends_from(self, leaf_uuid: str, ancestor_uuid: str) -> bool:
+        return any(record.get("uuid") == ancestor_uuid for record in self._ancestry(leaf_uuid))
+
+    def resolve_leaf(self) -> str | None:
+        """The record Claude resumes from once the boundary chains onto it."""
+        checkpoint = self._checkpoint_leaf
+        if checkpoint is not None and checkpoint in self._leaf_candidates:
+            if self._checkpoint_rewound and self._last_candidate_row < self._checkpoint_row:
+                # The rewind cut this tail off; the checkpoint names the live leaf.
+                return checkpoint
+            if self._last_candidate is not None and self._descends_from(
+                self._last_candidate, checkpoint
+            ):
+                return self._last_candidate
+            return checkpoint
+        return self._last_candidate
+
+    def append_to(self, handle: TextIO, cwd: Path) -> None:
+        """
+        Write the boundary record after the copied history.
+
+        :param handle: Open clone temp file, positioned after the last record.
+        :param cwd: Resolved clone cwd recorded in the record.
+        :raises _SideChatCloneBoundaryDeclined: When no chained record exists
+            to hang the boundary on, or the inherited history carries no
+            user or assistant message worth fencing off.
+        :raises click.ClickException: When the boundary text produces no record.
+        """
+        leaf = self.resolve_leaf()
+        if leaf is None:
+            raise _SideChatCloneBoundaryDeclined(
+                "the cloned history has no chained record to attach the boundary to"
+            )
+        if not any(
+            record.get("type") in ("user", "assistant") and record.get("isMeta") is not True
+            for record in self._ancestry(leaf)
+        ):
+            # Attachments, progress rows and meta notes have nothing to fence.
+            raise _SideChatCloneBoundaryDeclined(
+                "the cloned history carries no user or assistant message to fence off"
+            )
+        record = _side_chat_reference_boundary_record(
+            self._item,
+            session_id=self._clone_session_id,
+            record_uuid=self._boundary_uuid,
+            parent_uuid=leaf,
+            cwd=cwd,
+            bridge_dir=self._spec.bridge_dir,
+        )
+        if record is None:
+            raise click.ClickException(
+                "The side-chat boundary text produced no transcript record."
+            )
+        record_timestamp = _parse_claude_timestamp(str(record.get("timestamp", "")))
+        if (
+            self._newest_timestamp is not None
+            and record_timestamp is not None
+            and self._newest_timestamp_at is not None
+            and record_timestamp < self._newest_timestamp_at
+        ):
+            # Resume picks its starting record by newest timestamp, so a clock
+            # behind the cloned history must not demote the boundary.
+            record["timestamp"] = self._newest_timestamp
+        handle.write(json.dumps(record, separators=(",", ":")) + "\n")
 
 
 def _find_claude_transcript(
@@ -6240,6 +6390,51 @@ def _side_chat_reference_boundary_item(text: str) -> _JsonObject:
     }
 
 
+def _side_chat_reference_boundary_record(
+    item: _JsonObject,
+    *,
+    session_id: str,
+    record_uuid: str,
+    parent_uuid: str | None,
+    cwd: Path,
+    bridge_dir: Path,
+) -> _JsonObject | None:
+    """
+    One hidden (``isMeta``) user record carrying the side-chat boundary.
+
+    The single place the boundary record is built, so the cloned transcript
+    and the rebuilt transcript emit the exact same shape.
+
+    :param item: The boundary item from :func:`_side_chat_reference_boundary_item`.
+    :param session_id: Claude-native session id for the transcript.
+    :param record_uuid: Stable uuid for the record.
+    :param parent_uuid: The copied-history record the boundary chains onto.
+    :param cwd: Working directory to record, e.g. ``Path("/home/me/repo")``.
+    :param bridge_dir: Session bridge directory for the attachment cache.
+    :returns: Claude transcript record, or ``None`` for unusable boundary text.
+    """
+    record = _claude_transcript_record_from_session_item(
+        item,
+        session_id=session_id,
+        record_uuid=record_uuid,
+        parent_uuid=parent_uuid,
+        cwd=cwd,
+        bridge_dir=bridge_dir,
+    )
+    if record is None:
+        return None
+    # Claude sends meta records to the model but does not display them.
+    record["isMeta"] = True
+    return record
+
+
+# Omnigent item types that become user or assistant records in a rebuilt
+# transcript; copied history without any of them has nothing to fence off.
+_SIDE_CHAT_CONVERSATION_ITEM_TYPES = frozenset(
+    {"message", "function_call", "function_call_output"}
+)
+
+
 def _with_side_chat_reference_boundary(
     items: list[_JsonObject], session_id: str, text: str
 ) -> list[_JsonObject]:
@@ -6250,7 +6445,8 @@ def _with_side_chat_reference_boundary(
     :param session_id: The side chat's id; its copied items' ids start with
         this id's first ``SIDE_CHAT_COPY_ID_PREFIX_LEN`` characters.
     :param text: The note, e.g. the reference-only instruction.
-    :returns: *items* with the note inserted, or unchanged when none were copied.
+    :returns: *items* with the note inserted, or unchanged when none were
+        copied or the copied items carry no conversation to fence off.
     """
     from omnigent.stores.conversation_store import SIDE_CHAT_COPY_ID_PREFIX_LEN
 
@@ -6263,7 +6459,9 @@ def _with_side_chat_reference_boundary(
         ),
         0,
     )
-    if not copied_count:
+    if not copied_count or not any(
+        item.get("type") in _SIDE_CHAT_CONVERSATION_ITEM_TYPES for item in items[:copied_count]
+    ):
         return items
     return [
         *items[:copied_count],
@@ -6399,19 +6597,30 @@ def _claude_transcript_records_from_session_items(
             item=item,
             index=index,
         )
-        record = _claude_transcript_record_from_session_item(
-            item,
-            session_id=external_session_id,
-            record_uuid=record_uuid,
-            parent_uuid=tool_parent_by_call_id.get(str(item.get("call_id"))) or parent_uuid,
-            cwd=cwd,
-            bridge_dir=bridge_dir,
+        boundary_parent_uuid = tool_parent_by_call_id.get(str(item.get("call_id"))) or (
+            parent_uuid
+        )
+        record = (
+            _side_chat_reference_boundary_record(
+                item,
+                session_id=external_session_id,
+                record_uuid=record_uuid,
+                parent_uuid=boundary_parent_uuid,
+                cwd=cwd,
+                bridge_dir=bridge_dir,
+            )
+            if item_id == _SIDE_CHAT_REFERENCE_BOUNDARY_ID
+            else _claude_transcript_record_from_session_item(
+                item,
+                session_id=external_session_id,
+                record_uuid=record_uuid,
+                parent_uuid=boundary_parent_uuid,
+                cwd=cwd,
+                bridge_dir=bridge_dir,
+            )
         )
         if record is None:
             continue
-        if item_id == _SIDE_CHAT_REFERENCE_BOUNDARY_ID:
-            # Claude sends meta records to the model but does not display them.
-            record["isMeta"] = True
         records.append(record)
         message = record.get("message")
         if item.get("type") == "function_call" and isinstance(message, dict):
