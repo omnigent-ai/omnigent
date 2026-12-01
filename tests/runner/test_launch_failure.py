@@ -17,6 +17,8 @@ from omnigent.runner.launch_failure import (
     diagnose_codex_provider_auth_failure,
     diagnose_content_policy_refusal,
     diagnose_model_unavailable,
+    is_codex_usage_limit_error,
+    is_rate_limit_error,
     turn_error_display_message,
 )
 
@@ -336,6 +338,51 @@ def test_preserves_other_native_turn_errors(message: str) -> None:
 @pytest.mark.parametrize("code", ["workspace_missing", "invalid_input"])
 def test_rate_limit_text_does_not_override_specific_failure_codes(code: str) -> None:
     assert classify_native_turn_error(code, "HTTP 429: rate limit exceeded") == code
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        (
+            "exceeded retry limit, last status: 429 Too Many Requests; stderr: WARNING: "
+            "proceeding, even though we could not create PATH aliases"
+        ),
+        "Rate limit exceeded",
+        "HTTP/1.1 429",
+    ],
+)
+def test_is_rate_limit_error_recognizes_rate_limit_text(message: str) -> None:
+    assert is_rate_limit_error(message)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "An unexpected error occurred",
+        (
+            "API Error: Request rejected (403) · PERMISSION_DENIED: "
+            "See rate_limit_error troubleshooting"
+        ),
+        "You've hit your usage limit.",
+        "Request rejected (4290)",
+    ],
+)
+def test_is_rate_limit_error_ignores_other_failures(message: str) -> None:
+    assert not is_rate_limit_error(message)
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("You\u2019ve hit your usage limit. Try again later.", True),
+        ("usage exhausted; codexErrorInfo=usageLimitExceeded; stderr: x", True),
+        ("exceeded retry limit, last status: 429 Too Many Requests", False),
+        ("Rate limit reached for requests", False),
+    ],
+    ids=["plan-text", "codex-error-info", "transient-429", "rate-limit-phrase"],
+)
+def test_is_codex_usage_limit_error(message: str, expected: bool) -> None:
+    assert is_codex_usage_limit_error(message) is expected
 
 
 _CONTENT_LENGTH_REJECTION = (
