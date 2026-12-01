@@ -820,6 +820,8 @@ async def _save_artifact(
         form["demo"] = "true" if body["demo"] else "false"
     if body.get("replace_id"):
         form["replace_id"] = body["replace_id"]
+    if body.get("folder") is not None:
+        form["folder"] = body["folder"]
     headers = {ORCHESTRATION_SOURCE_HEADER: source_id}
     response = await client.post(
         f"/v1/projects/{project_id}/files",

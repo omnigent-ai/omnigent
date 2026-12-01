@@ -254,19 +254,28 @@ class SqlAlchemyFileStore(FileStore):
             )
 
     def list_by_metadata(
-        self, key: str, value: str, limit: int = 200
+        self,
+        key: str,
+        value: str,
+        limit: int = 200,
+        *,
+        containing: builtins.list[str] | None = None,
+        excluding: builtins.list[str] | None = None,
     ) -> builtins.list[StoredFile]:
         """Return unscoped files whose ``source_metadata[key] == value``, newest first."""
         # source_metadata is JSON text; narrow in SQL, then confirm exactly in Python.
         needle = json.dumps(value)
         with self._session("list_files_by_metadata") as session:
+            conditions = [
+                SqlFile.workspace_id == current_workspace_id(),
+                SqlFile.session_id.is_(None),
+                SqlFile.source_metadata.contains(needle),
+                *(SqlFile.source_metadata.contains(text) for text in containing or ()),
+                *(~SqlFile.source_metadata.contains(text) for text in excluding or ()),
+            ]
             stmt = (
                 select(SqlFile)
-                .where(
-                    SqlFile.workspace_id == current_workspace_id(),
-                    SqlFile.session_id.is_(None),
-                    SqlFile.source_metadata.contains(needle),
-                )
+                .where(*conditions)
                 .order_by(desc(SqlFile.created_at), desc(SqlFile.id))
                 .limit(limit * 2)
             )
@@ -309,6 +318,28 @@ class SqlAlchemyFileStore(FileStore):
             return _to_entity(row)
 
         return run_write_transaction(self._session_immediate, "replace_file_content", write)
+
+    def update_metadata(
+        self,
+        file_id: str,
+        *,
+        source_metadata: dict[str, Any],
+        filename: str | None = None,
+    ) -> StoredFile | None:
+        """Replace a file row's metadata (and optionally its filename), keeping its bytes."""
+        encoded_metadata = json.dumps(source_metadata)
+
+        def write(session: Session) -> StoredFile | None:
+            with query_name_scope("omnigent.file_store.select_file_by_id"):
+                row = session.get(SqlFile, (current_workspace_id(), file_id))
+            if not row:
+                return None
+            row.source_metadata = encoded_metadata
+            if filename is not None:
+                row.filename = filename
+            return _to_entity(row)
+
+        return run_write_transaction(self._session_immediate, "update_file_metadata", write)
 
     def delete(
         self,

@@ -455,6 +455,16 @@ class ListProjectArtifacts(BaseModel):
         description="artifact: saved files; demo: demo videos; ticket_attachment: images "
         "pasted into tickets.",
     )
+    scope: Literal["project", "ticket"] | None = Field(
+        default=None,
+        description="project: the project's Files, with its folder list; ticket: files kept "
+        "only on tickets. Omit for both.",
+    )
+    folder: str | None = Field(
+        default=None,
+        max_length=700,
+        description='With scope project, only this folder\'s files ("" is the top level).',
+    )
 
 
 class SysProjectArtifactListTool(_TicketTool):
@@ -463,7 +473,9 @@ class SysProjectArtifactListTool(_TicketTool):
     help_text = (
         "List this project's files, newest first, optionally only those saved since a time, "
         "attached to one ticket, or of one kind (demo for demo videos). Each row has its id, "
-        "title, kind, whether it's a demo, ticket_id, size, created_at and url."
+        "title, kind, whether it's a demo, ticket_id, size, created_at, url, in_project and "
+        "folder. scope=project lists the project's Files and returns its folders; reuse an "
+        "existing folder's name rather than adding a near-duplicate."
     )
     arguments = ListProjectArtifacts
 
@@ -731,6 +743,15 @@ class SaveProjectArtifact(BaseModel):
         description="Whether this is a demo of the ticket's change. Videos count as demos "
         "unless this is false; set true for a demo in another format.",
     )
+    folder: str | None = Field(
+        default=None,
+        max_length=700,
+        description=(
+            "Put it in the project's Files under this folder, e.g. 'design/research', or '' "
+            "for the top level. Use it for lasting shared docs. With ticket_id and no folder, "
+            "the file is ticket evidence and shows only on that ticket."
+        ),
+    )
     replace_id: str | None = Field(
         default=None,
         description=(
@@ -745,9 +766,9 @@ class SysProjectArtifactSaveTool(_TicketTool):
     tool_name = "sys_project_artifact_save"
     help_text = (
         "Save a workspace file (plan, report, document, screenshot, log or other evidence, "
-        "up to 50 MB) to "
-        "this project's Files so the user can open it from the project and its tickets. "
-        "With ticket_id, also posts a ticket comment with the file as an artifact output. "
+        "up to 50 MB) to this project. With ticket_id it's kept on that ticket, and a ticket "
+        "comment carries it as an artifact output. Give folder to put a lasting doc in the "
+        "project's Files; a file saved with no ticket goes there too. "
         "Returns the artifact's id and url; pass {type: artifact, url} in a later "
         "sys_ticket_comment's outputs to attach it elsewhere. To update a file you saved "
         "earlier, pass its id as replace_id rather than saving a copy; a replace posts a "

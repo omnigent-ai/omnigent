@@ -15,7 +15,7 @@ from dataclasses import asdict
 from typing import Any, Literal
 
 from fastapi import APIRouter, Form, Request, Response, UploadFile
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.db.enum_codecs import COMMENT_STATUS
 from omnigent.db.utils import generate_file_id, now_epoch
@@ -79,8 +79,77 @@ def _content_type(upload: UploadFile) -> str:
     return content_type or "application/octet-stream"
 
 
+# Project files ("Files"): a file is in them when flagged, or by default when it's a saved
+# artifact attached to no ticket. Ticket evidence stays on its ticket until added.
+LIBRARY_KEY = "library"
+FOLDER_KEY = "folder"
+FOLDER_KIND = "folder"
+MAX_FOLDER_DEPTH = 8
+MAX_FOLDER_NAME_CHARS = 80
+# Rows read for a project's files and folders, per narrowed query.
+LIBRARY_LIMIT = 1000
+
+
+def in_project_files(metadata: dict[str, Any]) -> bool:
+    """Whether a file shows in the project's Files rather than only on its ticket."""
+    flag = metadata.get(LIBRARY_KEY)
+    if isinstance(flag, bool):
+        return flag
+    return metadata.get("kind", "ticket_attachment") == "artifact" and not metadata.get(
+        "ticket_id"
+    )
+
+
+def folder_path(raw: str) -> str:
+    """A folder path in canonical form: ``"design/research"``; ``""`` is the top level."""
+    parts = [part.strip() for part in raw.replace("\\", "/").split("/")]
+    parts = [part for part in parts if part]
+    if len(parts) > MAX_FOLDER_DEPTH:
+        raise OmnigentError(
+            f"Folders nest at most {MAX_FOLDER_DEPTH} deep", code=ErrorCode.INVALID_INPUT
+        )
+    for part in parts:
+        if part in (".", "..") or len(part) > MAX_FOLDER_NAME_CHARS:
+            raise OmnigentError(
+                f"Not a usable folder name: {part[:40]}", code=ErrorCode.INVALID_INPUT
+            )
+    return "/".join(parts)
+
+
+def _within(path: str, folder: str) -> bool:
+    """Whether *path* is *folder* or inside it, ignoring case."""
+    path, folder = path.casefold(), folder.casefold()
+    return path == folder or path.startswith(folder + "/")
+
+
+def _canonical(path: str, known: set[str]) -> str:
+    """*path* spelled like the folders that already exist, so case never splits a folder."""
+    by_key = {folder.casefold(): folder for folder in known}
+    parts: list[str] = []
+    for part in path.split("/") if path else []:
+        candidate = "/".join([*parts, part])
+        existing = by_key.get(candidate.casefold())
+        parts = existing.split("/") if existing else [*parts, part]
+    return "/".join(parts)
+
+
+def _unique_filename(filename: str, taken: set[str]) -> str:
+    """*filename*, or ``"name (2).ext"`` and so on when its folder already has one."""
+    if filename.casefold() not in taken:
+        return filename
+    stem, dot, suffix = filename.rpartition(".")
+    if not dot or not stem:
+        stem, suffix = filename, ""
+    extension = f".{suffix}" if suffix else ""
+    number = 2
+    while f"{stem} ({number}){extension}".casefold() in taken:
+        number += 1
+    return f"{stem} ({number}){extension}"
+
+
 def _describe(project_id: str, stored: StoredFile) -> dict[str, Any]:
     metadata = stored.source_metadata or {}
+    in_project = in_project_files(metadata)
     return {
         "id": stored.id,
         "filename": stored.filename,
@@ -95,7 +164,35 @@ def _describe(project_id: str, stored: StoredFile) -> dict[str, Any]:
         "url": project_file_content_path(project_id, stored.id),
         "revision": metadata.get("revision", 1),
         "updated_at": metadata.get("updated_at", stored.created_at),
+        "in_project": in_project,
+        "folder": metadata.get(FOLDER_KEY, "") if in_project else None,
     }
+
+
+class FileChange(BaseModel):
+    """A project file's new folder, project-files membership, title or filename."""
+
+    model_config = ConfigDict(extra="forbid")
+    folder: str | None = Field(
+        default=None, max_length=700, description='Folder to file it in; "" is the top level.'
+    )
+    in_project: bool | None = Field(
+        default=None,
+        description="False makes a ticket's file ticket-only again; true adds it to Files.",
+    )
+    title: str | None = Field(default=None, max_length=200)
+    filename: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+class FolderCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str = Field(min_length=1, max_length=700)
+
+
+class FolderRename(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str = Field(min_length=1, max_length=700)
+    new_path: str = Field(min_length=1, max_length=700)
 
 
 def create_project_files_router(
@@ -122,9 +219,58 @@ def create_project_files_router(
         metadata = (stored.source_metadata or {}) if stored is not None else {}
         if stored is None or stored.session_id is not None:
             raise OmnigentError("File not found", code=ErrorCode.NOT_FOUND)
-        if metadata.get(PROJECT_METADATA_KEY) != project:
+        if metadata.get(PROJECT_METADATA_KEY) != project or metadata.get("kind") == FOLDER_KIND:
             raise OmnigentError("File not found", code=ErrorCode.NOT_FOUND)
         return stored
+
+    async def library(project: str) -> list[StoredFile]:
+        """The project's files and folder markers, newest first, narrowed in the query."""
+        flagged, unflagged = await asyncio.gather(
+            asyncio.to_thread(
+                file_store.list_by_metadata,
+                PROJECT_METADATA_KEY,
+                project,
+                LIBRARY_LIMIT,
+                containing=[f'"{LIBRARY_KEY}": true'],
+            ),
+            asyncio.to_thread(
+                file_store.list_by_metadata,
+                PROJECT_METADATA_KEY,
+                project,
+                LIBRARY_LIMIT,
+                containing=['"kind": "artifact"'],
+                excluding=['"ticket_id"', f'"{LIBRARY_KEY}"'],
+            ),
+        )
+        rows = {row.id: row for row in [*flagged, *unflagged]}
+        kept = [row for row in rows.values() if in_project_files(row.source_metadata or {})]
+        return sorted(kept, key=lambda row: (row.created_at, row.id), reverse=True)
+
+    def folders_of(rows: list[StoredFile]) -> set[str]:
+        """Every folder the rows name, with each one's parents."""
+        folders: set[str] = set()
+        for row in rows:
+            path = (row.source_metadata or {}).get(FOLDER_KEY) or ""
+            parts = path.split("/") if path else []
+            folders.update("/".join(parts[: index + 1]) for index in range(len(parts)))
+        return folders
+
+    def taken_names(rows: list[StoredFile], folder: str, skip: str | None = None) -> set[str]:
+        return {
+            row.filename.casefold()
+            for row in rows
+            if row.id != skip
+            and (row.source_metadata or {}).get("kind") != FOLDER_KIND
+            and ((row.source_metadata or {}).get(FOLDER_KEY) or "").casefold() == folder.casefold()
+        }
+
+    def refuse_agent_on_person_file(request: Request, metadata: dict[str, Any]) -> None:
+        if request.headers.get(ORCHESTRATION_SOURCE_HEADER) and not metadata.get(
+            "source_session_id"
+        ):
+            raise OmnigentError(
+                "Agents can't change a file a person uploaded", code=ErrorCode.FORBIDDEN
+            )
 
     @router.post("", status_code=201)
     async def upload_project_file(
@@ -136,8 +282,13 @@ def create_project_files_router(
         ticket_id: str | None = Form(default=None),
         demo: bool | None = Form(default=None),
         replace_id: str | None = Form(default=None),
+        folder: str | None = Form(default=None),
     ) -> dict[str, Any]:
-        """Save a file to the project, or replace an earlier one's content in place."""
+        """Save a file to the project, or replace an earlier one's content in place.
+
+        With ``folder`` (``""`` is the top level) it goes in the project's Files; with a
+        ticket and no folder it stays on the ticket.
+        """
         project = await require_project(request, project_id)
         content = await file.read(MAX_PROJECT_FILE_BYTES + 1)
         if len(content) > MAX_PROJECT_FILE_BYTES:
@@ -159,6 +310,13 @@ def create_project_files_router(
         if source:
             metadata["source_session_id"] = _hex(source, "Session")
         filename = (file.filename or "file").strip()[:200] or "file"
+        if folder is not None:
+            rows = await library(project)
+            path = _canonical(folder_path(folder), folders_of(rows))
+            metadata[LIBRARY_KEY] = True
+            metadata[FOLDER_KEY] = path
+            skip = _hex(replace_id, "File") if replace_id else None
+            filename = _unique_filename(filename, taken_names(rows, path, skip))
         if replace_id:
             replaced = await _replace(
                 project, _hex(replace_id, "File"), metadata, filename, content, _content_type(file)
@@ -227,10 +385,34 @@ def create_project_files_router(
         since: float | None = None,
         ticket_id: str | None = None,
         kind: Literal["artifact", "demo", "ticket_attachment"] | None = None,
+        scope: Literal["project", "ticket"] | None = None,
+        folder: str | None = None,
     ) -> dict[str, Any]:
-        """The project's files, newest first, optionally filtered by time, ticket or kind."""
+        """The project's files, newest first, optionally filtered by time, ticket or kind.
+
+        ``scope=project`` lists the project's Files and returns its ``folders``; ``folder``
+        then keeps one folder's files. ``scope=ticket`` lists files kept only on tickets.
+        """
         project = await require_project(request, project_id)
-        rows = await asyncio.to_thread(file_store.list_by_metadata, PROJECT_METADATA_KEY, project)
+        result: dict[str, Any] = {}
+        if scope == "project":
+            rows = await library(project)
+            known = folders_of(rows)
+            result["folders"] = sorted(known, key=str.casefold)
+            if folder is not None:
+                wanted = folder_path(folder).casefold()
+                rows = [
+                    row
+                    for row in rows
+                    if ((row.source_metadata or {}).get(FOLDER_KEY) or "").casefold() == wanted
+                ]
+        else:
+            rows = await asyncio.to_thread(
+                file_store.list_by_metadata, PROJECT_METADATA_KEY, project
+            )
+            if scope == "ticket":
+                rows = [row for row in rows if not in_project_files(row.source_metadata or {})]
+        rows = [row for row in rows if (row.source_metadata or {}).get("kind") != FOLDER_KIND]
         files = [_describe(project, row) for row in rows]
         wanted_ticket = _hex(ticket_id, "Ticket") if ticket_id else None
         files = [
@@ -240,7 +422,147 @@ def create_project_files_router(
             and (wanted_ticket is None or item["ticket_id"] == wanted_ticket)
             and (kind is None or (item["demo"] if kind == "demo" else item["kind"] == kind))
         ]
-        return {"data": files}
+        return {"data": files, **result}
+
+    @router.post("/folders", status_code=201)
+    async def create_project_folder(
+        request: Request, project_id: str, body: FolderCreate
+    ) -> dict[str, Any]:
+        """Add a folder (and any missing parents) to the project's Files; idempotent."""
+        project = await require_project(request, project_id)
+        rows = await library(project)
+        known = folders_of(rows)
+        path = _canonical(folder_path(body.path), known)
+        if not path:
+            raise OmnigentError("Give the folder a name", code=ErrorCode.INVALID_INPUT)
+        if path not in known:
+            await asyncio.to_thread(
+                file_store.create,
+                filename=path.rsplit("/", 1)[-1],
+                bytes=0,
+                content_type="inode/directory",
+                source_metadata={
+                    PROJECT_METADATA_KEY: project,
+                    "kind": FOLDER_KIND,
+                    LIBRARY_KEY: True,
+                    FOLDER_KEY: path,
+                },
+            )
+        return {"path": path}
+
+    @router.patch("/folders")
+    async def rename_project_folder(
+        request: Request, project_id: str, body: FolderRename
+    ) -> dict[str, Any]:
+        """Rename or move a folder with everything in it."""
+        project = await require_project(request, project_id)
+        if request.headers.get(ORCHESTRATION_SOURCE_HEADER):
+            raise OmnigentError("Only people can rename or move folders", code=ErrorCode.FORBIDDEN)
+        rows = await library(project)
+        known = folders_of(rows)
+        source = _canonical(folder_path(body.path), known)
+        target = folder_path(body.new_path)
+        if not source or source not in known:
+            raise OmnigentError("Folder not found", code=ErrorCode.NOT_FOUND)
+        if not target:
+            raise OmnigentError("Give the folder a name", code=ErrorCode.INVALID_INPUT)
+        if _within(target, source) and target.casefold() != source.casefold():
+            raise OmnigentError("A folder can't move into itself", code=ErrorCode.INVALID_INPUT)
+        if target.casefold() != source.casefold() and any(
+            folder.casefold() == target.casefold() for folder in known
+        ):
+            raise OmnigentError("A folder with that name already exists", code=ErrorCode.CONFLICT)
+        target = _canonical(target, {folder for folder in known if not _within(folder, source)})
+        moved = 0
+        for row in rows:
+            metadata = row.source_metadata or {}
+            path = metadata.get(FOLDER_KEY) or ""
+            if not path or not _within(path, source):
+                continue
+            renamed = target + path[len(source) :]
+            filename = renamed.rsplit("/", 1)[-1] if metadata.get("kind") == FOLDER_KIND else None
+            await asyncio.to_thread(
+                file_store.update_metadata,
+                row.id,
+                source_metadata={**metadata, FOLDER_KEY: renamed},
+                filename=filename,
+            )
+            moved += metadata.get("kind") != FOLDER_KIND
+        return {"path": target, "moved": moved}
+
+    @router.delete("/folders", status_code=204)
+    async def delete_project_folder(request: Request, project_id: str, path: str) -> Response:
+        """Delete an empty folder and any empty folders inside it."""
+        project = await require_project(request, project_id)
+        if request.headers.get(ORCHESTRATION_SOURCE_HEADER):
+            raise OmnigentError("Only people can delete folders", code=ErrorCode.FORBIDDEN)
+        rows = await library(project)
+        folder = _canonical(folder_path(path), folders_of(rows))
+        if not folder or folder not in folders_of(rows):
+            raise OmnigentError("Folder not found", code=ErrorCode.NOT_FOUND)
+
+        def folder_of(row: StoredFile) -> str:
+            return (row.source_metadata or {}).get(FOLDER_KEY) or ""
+
+        inside = [row for row in rows if folder_of(row) and _within(folder_of(row), folder)]
+        if any((row.source_metadata or {}).get("kind") != FOLDER_KIND for row in inside):
+            raise OmnigentError("Move or delete the folder's files first", code=ErrorCode.CONFLICT)
+        for row in inside:
+            await asyncio.to_thread(file_store.delete, row.id)
+        return Response(status_code=204)
+
+    @router.patch("/{file_id}")
+    async def update_project_file(
+        request: Request, project_id: str, file_id: str, body: FileChange
+    ) -> dict[str, Any]:
+        """Move, rename or retitle a file, or add it to or take it out of the project's Files."""
+        project = await require_project(request, project_id)
+        stored = await project_file(project, file_id)
+        metadata = dict(stored.source_metadata or {})
+        refuse_agent_on_person_file(request, metadata)
+        if body.in_project is False:
+            if body.folder is not None:
+                raise OmnigentError(
+                    "A file taken out of Files has no folder", code=ErrorCode.INVALID_INPUT
+                )
+            if not metadata.get("ticket_id"):
+                raise OmnigentError(
+                    "A file not attached to a ticket stays in Files; delete it instead",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            metadata[LIBRARY_KEY] = False
+            metadata.pop(FOLDER_KEY, None)
+        filename = (body.filename or "").strip()[:200] or stored.filename
+        if (
+            body.folder is not None
+            or body.in_project
+            or (body.filename and in_project_files(metadata))
+        ):
+            rows = await library(project)
+            current = metadata.get(FOLDER_KEY) or ""
+            path = (
+                _canonical(folder_path(body.folder), folders_of(rows))
+                if body.folder is not None
+                else current
+            )
+            metadata[LIBRARY_KEY] = True
+            metadata[FOLDER_KEY] = path
+            filename = _unique_filename(filename, taken_names(rows, path, stored.id))
+        if body.title is not None:
+            if body.title.strip():
+                metadata["title"] = body.title.strip()[:200]
+            else:
+                metadata.pop("title", None)
+        metadata["updated_at"] = now_epoch()
+        updated = await asyncio.to_thread(
+            file_store.update_metadata,
+            stored.id,
+            source_metadata=metadata,
+            filename=filename if filename != stored.filename else None,
+        )
+        if updated is None:
+            raise OmnigentError("File not found", code=ErrorCode.NOT_FOUND)
+        return _describe(project, updated)
 
     @router.get("/{file_id}")
     async def get_project_file(request: Request, project_id: str, file_id: str) -> dict[str, Any]:

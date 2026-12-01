@@ -997,6 +997,17 @@
             "title": "File",
             "type": "string"
           },
+          "folder": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Folder"
+          },
           "replace_id": {
             "anyOf": [
               {
@@ -4146,6 +4157,64 @@
         "title": "FailedResponseObject",
         "type": "object"
       },
+      "FileChange": {
+        "additionalProperties": false,
+        "description": "A project file's new folder, project-files membership, title or filename.",
+        "properties": {
+          "filename": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Filename"
+          },
+          "folder": {
+            "anyOf": [
+              {
+                "maxLength": 700,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Folder to file it in; \"\" is the top level.",
+            "title": "Folder"
+          },
+          "in_project": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "False makes a ticket's file ticket-only again; true adds it to Files.",
+            "title": "In Project"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          }
+        },
+        "title": "FileChange",
+        "type": "object"
+      },
       "FileIntakeTicket": {
         "additionalProperties": false,
         "description": "An agent in one project files a ticket on another project's board.",
@@ -4189,6 +4258,45 @@
           "all_types"
         ],
         "title": "FilesystemAttachmentsInfo",
+        "type": "object"
+      },
+      "FolderCreate": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "maxLength": 700,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "FolderCreate",
+        "type": "object"
+      },
+      "FolderRename": {
+        "additionalProperties": false,
+        "properties": {
+          "new_path": {
+            "maxLength": 700,
+            "minLength": 1,
+            "title": "New Path",
+            "type": "string"
+          },
+          "path": {
+            "maxLength": 700,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "new_path"
+        ],
+        "title": "FolderRename",
         "type": "object"
       },
       "FunctionCallData": {
@@ -25482,7 +25590,7 @@
     },
     "/v1/projects/{project_id}/files": {
       "get": {
-        "description": "The project's files, newest first, optionally filtered by time, ticket or kind.",
+        "description": "The project's files, newest first, optionally filtered by time, ticket or kind.\n\n`scope=project` lists the project's Files and returns its `folders`; `folder`\nthen keeps one folder's files. `scope=ticket` lists files kept only on tickets.",
         "operationId": "list_project_files_v1_projects__project_id__files_get",
         "parameters": [
           {
@@ -25546,6 +25654,42 @@
               ],
               "title": "Kind"
             }
+          },
+          {
+            "in": "query",
+            "name": "scope",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "project",
+                    "ticket"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Scope"
+            }
+          },
+          {
+            "in": "query",
+            "name": "folder",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Folder"
+            }
           }
         ],
         "responses": {
@@ -25578,7 +25722,7 @@
         ]
       },
       "post": {
-        "description": "Save a file to the project, or replace an earlier one's content in place.",
+        "description": "Save a file to the project, or replace an earlier one's content in place.\n\nWith `folder` (`\"\"` is the top level) it goes in the project's Files; with a\nticket and no folder it stays on the ticket.",
         "operationId": "upload_project_file_v1_projects__project_id__files_post",
         "parameters": [
           {
@@ -25626,6 +25770,157 @@
           }
         },
         "summary": "Upload Project File",
+        "tags": [
+          "project files"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/files/folders": {
+      "delete": {
+        "description": "Delete an empty folder and any empty folders inside it.",
+        "operationId": "delete_project_folder_v1_projects__project_id__files_folders_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "title": "Path",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Project Folder",
+        "tags": [
+          "project files"
+        ]
+      },
+      "patch": {
+        "description": "Rename or move a folder with everything in it.",
+        "operationId": "rename_project_folder_v1_projects__project_id__files_folders_patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FolderRename"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Rename Project Folder V1 Projects  Project Id  Files Folders Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Rename Project Folder",
+        "tags": [
+          "project files"
+        ]
+      },
+      "post": {
+        "description": "Add a folder (and any missing parents) to the project's Files; idempotent.",
+        "operationId": "create_project_folder_v1_projects__project_id__files_folders_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FolderCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Create Project Folder V1 Projects  Project Id  Files Folders Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Project Folder",
         "tags": [
           "project files"
         ]
@@ -25721,6 +26016,68 @@
           }
         },
         "summary": "Get Project File",
+        "tags": [
+          "project files"
+        ]
+      },
+      "patch": {
+        "description": "Move, rename or retitle a file, or add it to or take it out of the project's Files.",
+        "operationId": "update_project_file_v1_projects__project_id__files__file_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "file_id",
+            "required": true,
+            "schema": {
+              "title": "File Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FileChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Update Project File V1 Projects  Project Id  Files  File Id  Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Project File",
         "tags": [
           "project files"
         ]

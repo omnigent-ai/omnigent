@@ -135,7 +135,13 @@ class FileStore(ABC):
         ...
 
     def list_by_metadata(
-        self, key: str, value: str, limit: int = 200
+        self,
+        key: str,
+        value: str,
+        limit: int = 200,
+        *,
+        containing: builtins.list[str] | None = None,
+        excluding: builtins.list[str] | None = None,
     ) -> builtins.list[StoredFile]:
         """
         Return unscoped files whose ``source_metadata[key] == value``, newest first.
@@ -146,7 +152,28 @@ class FileStore(ABC):
         :param key: Metadata key, e.g. ``"ticket_project_id"``.
         :param value: Exact string value to match.
         :param limit: Maximum number of rows.
+        :param containing: JSON fragments every row's metadata text must contain, e.g.
+            ``['"library": true']``, so the limit applies after narrowing. Callers confirm
+            the exact meaning on the decoded metadata.
+        :param excluding: JSON fragments no row's metadata text may contain.
         :returns: Matching files.
+        """
+        raise NotImplementedError
+
+    def update_metadata(
+        self,
+        file_id: str,
+        *,
+        source_metadata: dict[str, Any],
+        filename: str | None = None,
+    ) -> StoredFile | None:
+        """
+        Replace a file row's metadata, and its filename when given, keeping its bytes.
+
+        :param file_id: The row to update.
+        :param source_metadata: Replacement metadata dict.
+        :param filename: New filename, or ``None`` to keep it.
+        :returns: The updated file, or ``None`` when no such row exists.
         """
         raise NotImplementedError
 
