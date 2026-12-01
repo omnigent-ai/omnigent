@@ -82,6 +82,7 @@ from omnigent.harnesses.claude_native.failure_telemetry import claude_failure_co
 from omnigent.harnesses.claude_native.message_display_hook import MESSAGE_DELTAS_FILE
 from omnigent.harnesses.claude_native.settings_generation import (
     ClaudeSettingsRequestExpired,
+    claude_bridge_credentials_active,
     prepare_claude_settings_lifecycle,
     settings_generation_path,
 )
@@ -1956,6 +1957,7 @@ def prepare_bridge_dir(
     bridge_dir = bridge_dir_for_bridge_id(resolved_bridge_id)
     with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
         _ensure_secure_dir(bridge_dir)
+        reuse_credentials = _bridge_credentials_current(bridge_dir, None)
         prepare_claude_settings_lifecycle(bridge_dir, reactivate=True, session_id=conversation_id)
         # A parked permission hook only touches files in this root, so the runner
         # owns creating and validating it before any hook can fire. Derived from the
@@ -1963,7 +1965,7 @@ def prepare_bridge_dir(
         # lands in the same tree the caller asked for.
         _ensure_secure_dir(bridge_dir.parent / _APPROVAL_WAIT_DIR_NAME)
         config = _read_json_file(bridge_dir / _CONFIG_FILE)
-        token = config.get("token") if isinstance(config, dict) else None
+        token = config.get("token") if reuse_credentials and isinstance(config, dict) else None
         if not isinstance(token, str) or not token:
             token = secrets.token_urlsafe(32)
         previous_session_id = config.get("active_session_id") if isinstance(config, dict) else None
@@ -2269,7 +2271,7 @@ def read_bridge_credential_binding(bridge_dir: Path) -> ClaudeBridgeCredentialBi
     """Return an activation binding that changes after deletion or replacement."""
     try:
         info = bridge_dir.stat(follow_symlinks=False)
-        if not stat.S_ISDIR(info.st_mode):
+        if not stat.S_ISDIR(info.st_mode) or not claude_bridge_credentials_active(bridge_dir):
             return None
         config = json.loads(_read_caller_settings(bridge_dir / _CONFIG_FILE, nofollow=True))
         if not isinstance(config, dict) or config.get("deleted") is True:
@@ -2290,10 +2292,15 @@ def read_bridge_credential_binding(bridge_dir: Path) -> ClaudeBridgeCredentialBi
 def _bridge_credentials_current(
     bridge_dir: Path, binding: ClaudeBridgeCredentialBinding | None
 ) -> bool:
-    config = _read_json_file(bridge_dir / _CONFIG_FILE)
-    return config.get("deleted") is not True and (
-        binding is None or read_bridge_credential_binding(bridge_dir) == binding
-    )
+    try:
+        config = _read_json_file(bridge_dir / _CONFIG_FILE)
+        return (
+            config.get("deleted") is not True
+            and claude_bridge_credentials_active(bridge_dir)
+            and (binding is None or read_bridge_credential_binding(bridge_dir) == binding)
+        )
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        return False
 
 
 def _bridge_endpoint_is_current(
@@ -2494,8 +2501,12 @@ def write_active_session_id(bridge_dir: Path, session_id: str) -> None:
             raise RuntimeError(f"bridge config missing: {bridge_dir / _CONFIG_FILE}")
         if config.get("deleted") is True:
             raise ClaudeSettingsRequestExpired()
-        if (config.get("active_session_id") or config.get("conversation_id")) != session_id:
-            prepare_claude_settings_lifecycle(bridge_dir, reactivate=True, session_id=session_id)
+        prepare_claude_settings_lifecycle(
+            bridge_dir,
+            reactivate=True,
+            session_id=session_id,
+            allow_deleted_reactivation=False,
+        )
         config["active_session_id"] = session_id
         config["conversation_id"] = session_id
         config["updated_at"] = time.time()

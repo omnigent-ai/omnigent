@@ -172,8 +172,20 @@ def _lifecycle_matches_bridge(bridge_dir: Path, lifecycle: _ClaudeSettingsLifecy
     ) and (lifecycle.session_id is None or lifecycle.session_id == _bridge_session_id(bridge_dir))
 
 
+def claude_bridge_credentials_active(bridge_dir: Path) -> bool:
+    """Honor persisted deletion intent even when config retirement could not be written."""
+    lifecycle = _read_lifecycle(bridge_dir)
+    return lifecycle is None or (
+        lifecycle.delete_for_session is None and _lifecycle_matches_bridge(bridge_dir, lifecycle)
+    )
+
+
 def prepare_claude_settings_lifecycle(
-    bridge_dir: Path, *, reactivate: bool = False, session_id: str | None = None
+    bridge_dir: Path,
+    *,
+    reactivate: bool = False,
+    session_id: str | None = None,
+    allow_deleted_reactivation: bool = True,
 ) -> str:
     """Keep verified same-session owners while a new epoch expires old admissions."""
     try:
@@ -183,6 +195,12 @@ def prepare_claude_settings_lifecycle(
             raise
         # Fresh metadata fences admissions without removing any ownership files.
         lifecycle = None
+    if (
+        lifecycle is not None
+        and lifecycle.delete_for_session is not None
+        and not allow_deleted_reactivation
+    ):
+        raise ClaudeSettingsRequestExpired()
     identity = _directory_identity(bridge_dir)
     try:
         same_session = (
@@ -760,9 +778,10 @@ class ClaudeSettingsLease:
             raise
 
     def _publish_terminal(self, instance: TerminalInstance) -> None:
-        with self._close_lock:
+        with bridge_dir_preparation_lock(self.bridge_dir), self._close_lock:
             if self._fd is None:
                 raise ClaudeSettingsRequestExpired()
+            self._require_current()
             self._attach_process_lifetime(instance)
             instance.add_resource_cleanup(self.close)
             self._terminal_published = True

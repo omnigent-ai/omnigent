@@ -267,9 +267,11 @@ def _fail_if_path_reads_before_offset(
     monkeypatch.setattr(Path, "open", _open_with_tracking)
 
 
+@pytest.mark.parametrize("legacy", [False, True])
 def test_prepare_bridge_dir_preserves_token_and_updates_runtime(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    legacy: bool,
 ) -> None:
     """
     Bridge setup is stable across wrapper re-runs for one session.
@@ -287,6 +289,8 @@ def test_prepare_bridge_dir_preserves_token_and_updates_runtime(
         workspace=tmp_path,
     )
     first_config = json.loads((first / "bridge.json").read_text(encoding="utf-8"))
+    if legacy:
+        (first / ".claude-settings-lifecycle.json").unlink()
     second = prepare_bridge_dir(
         "conv_abc",
         workspace=tmp_path / "later",
@@ -6231,7 +6235,11 @@ def _unstarted_settings_terminal(
     )
 
 
-def test_claude_bridge_deletion_fences_pending_launches(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reactivate_during_preparation", [False, True])
+async def test_claude_bridge_deletion_fences_pending_launches(
+    tmp_path: Path, reactivate_during_preparation: bool
+) -> None:
     from omnigent.harnesses.claude_native.settings_generation import (
         ClaudeSettingsRequest,
         acquire_claude_settings_request,
@@ -6254,23 +6262,50 @@ def test_claude_bridge_deletion_fences_pending_launches(tmp_path: Path) -> None:
             callbacks = []
             admitted.attach(_unstarted_settings_terminal(tmp_path, callbacks))
             owners.callback(callbacks[0])
-            request_claude_bridge_deletion(bridge_dir, "conv_deleted")
-            with pytest.raises(ValueError, match="expired"):
-                ClaudeSettingsRequest.create(bridge_dir)
-            with pytest.raises(ValueError, match="expired"):
-                acquire_claude_settings_request(bridge_dir, pending.generation)
-            assert not pending_path.with_suffix(".dispatch.owner").exists()
-            with pytest.raises(ValueError, match="expired"):
-                admitted.attach(_unstarted_settings_terminal(tmp_path, callbacks))
-            assert baseline.read_bytes() == baseline_bytes
-            prepare_bridge_dir("conv_deleted", workspace=tmp_path)
-            with ClaudeSettingsRequest.create(bridge_dir) as current:
-                augment_claude_args((), bridge_dir=bridge_dir, settings_request=current)
-                with acquire_claude_settings_request(bridge_dir, current.generation):
-                    pass
-            with pytest.raises(ValueError, match="expired"):
-                acquire_claude_settings_request(bridge_dir, pending.generation)
-            assert baseline.read_bytes() == baseline_bytes
+            entered, resume = asyncio.Event(), asyncio.Event()
+
+            async def prepare() -> None:
+                entered.set()
+                await resume.wait()
+
+            attaching = asyncio.create_task(
+                admitted.attach_async(
+                    _unstarted_settings_terminal(tmp_path, callbacks), prepare=prepare
+                )
+            )
+
+            async def finish_preparation() -> None:
+                resume.set()
+                with pytest.raises(ValueError, match="expired"):
+                    await asyncio.wait_for(attaching, timeout=5)
+                assert len(callbacks) == 1
+
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=5)
+                request_claude_bridge_deletion(bridge_dir, "conv_deleted")
+                with pytest.raises(ValueError, match="expired"):
+                    ClaudeSettingsRequest.create(bridge_dir)
+                with pytest.raises(ValueError, match="expired"):
+                    acquire_claude_settings_request(bridge_dir, pending.generation)
+                assert not pending_path.with_suffix(".dispatch.owner").exists()
+                with pytest.raises(ValueError, match="expired"):
+                    admitted.attach(_unstarted_settings_terminal(tmp_path, callbacks))
+                assert baseline.read_bytes() == baseline_bytes
+                if not reactivate_during_preparation:
+                    await finish_preparation()
+                prepare_bridge_dir("conv_deleted", workspace=tmp_path)
+                with ClaudeSettingsRequest.create(bridge_dir) as current:
+                    augment_claude_args((), bridge_dir=bridge_dir, settings_request=current)
+                    with acquire_claude_settings_request(bridge_dir, current.generation):
+                        pass
+                if reactivate_during_preparation:
+                    await finish_preparation()
+                with pytest.raises(ValueError, match="expired"):
+                    acquire_claude_settings_request(bridge_dir, pending.generation)
+                assert baseline.read_bytes() == baseline_bytes
+            finally:
+                resume.set()
+                await asyncio.gather(attaching, return_exceptions=True)
 
 
 @pytest.mark.parametrize("owner", ["admission", "terminal"])

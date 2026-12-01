@@ -318,9 +318,16 @@ def test_old_owners_cannot_remove_or_refresh_reactivated_credentials(bridge_dir:
 
 @pytest.mark.parametrize("kind", ["control", "relay"])
 @pytest.mark.parametrize("reactivate", [False, True])
-@pytest.mark.parametrize("binding_fault", [None, "missing", "damaged"])
+@pytest.mark.parametrize(
+    "binding_fault",
+    [None, "missing", "damaged", "tombstone-write", "session-rotation", "authority-read"],
+)
 def test_cached_local_handlers_refuse_a_deleted_bridge_activation(
-    bridge_dir: Path, kind: str, reactivate: bool, binding_fault: str | None
+    bridge_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    reactivate: bool,
+    binding_fault: str | None,
 ) -> None:
     request = ClaudeSettingsRequest.create(bridge_dir)
     _populate(request)
@@ -342,24 +349,81 @@ def test_cached_local_handlers_refuse_a_deleted_bridge_activation(
     handler.rfile = io.BytesIO(b"{}")
     handler.send_error = Mock()
     handler._send_json = Mock()
+    valid_binding = binding_fault not in {"missing", "damaged"}
+    binding = bridge.read_bridge_credential_binding(bridge_dir)
     try:
         handler.do_POST()
-        if binding_fault is None:
+        if valid_binding:
             handler.send_error.assert_not_called()
         else:
             handler.send_error.assert_called_once_with(401)
-        assert handler._send_json.call_count == int(binding_fault is None)
-        request_claude_bridge_deletion(bridge_dir, "conv_fenced")
+        assert handler._send_json.call_count == int(valid_binding)
+        session_id = "conv_fenced"
+        if binding_fault == "session-rotation":
+            session_id = "conv_rotated"
+            bridge.write_active_session_id(bridge_dir, session_id)
+            assert bridge.read_bridge_credential_binding(bridge_dir) == binding
+            handler.do_POST()
+            handler.send_error.assert_not_called()
+        successful_calls = handler._send_json.call_count
+        if binding_fault == "authority-read":
+            read = bridge._read_caller_settings
+
+            def unreadable_authority(path, **kwargs):
+                if path == bridge_dir / ".claude-settings-lifecycle.json":
+                    raise OSError("synthetic authority read failure")
+                return read(path, **kwargs)
+
+            with monkeypatch.context() as fault:
+                fault.setattr(bridge, "_read_caller_settings", unreadable_authority)
+                assert bridge.read_bridge_credential_binding(bridge_dir) is None
+                handler.do_POST()
+                handler.send_error.assert_called_once_with(401)
+                assert handler._send_json.call_count == successful_calls
+                assert not bridge.update_permission_hook_auth_headers(
+                    bridge_dir,
+                    {"Authorization": "Bearer synthetic-late"},
+                    credential_binding=binding,
+                )
+            handler.send_error.reset_mock()
+        if binding_fault == "tombstone-write":
+            config_path = bridge_dir / "bridge.json"
+            original = config_path.read_bytes()
+            write = bridge._write_json_file
+
+            def fail_tombstone(path, payload):
+                if path == config_path and payload.get("deleted") is True:
+                    raise OSError("synthetic tombstone write failure")
+                return write(path, payload)
+
+            with monkeypatch.context() as fault:
+                fault.setattr(bridge, "_write_json_file", fail_tombstone)
+                with pytest.raises(OSError, match="synthetic tombstone"):
+                    request_claude_bridge_deletion(bridge_dir, session_id)
+            assert config_path.read_bytes() == original
+            assert bridge.read_bridge_credential_binding(bridge_dir) is None
+            assert not bridge.update_permission_hook_auth_headers(
+                bridge_dir, {"Authorization": "Bearer synthetic-late"}, credential_binding=binding
+            )
+            with pytest.raises(ValueError, match="expired"):
+                bridge.write_active_session_id(bridge_dir, "conv_late")
+            with pytest.raises(ValueError, match="expired"):
+                bridge.build_hook_settings(bridge_dir, ap_server_url="https://example.test")
+        else:
+            request_claude_bridge_deletion(bridge_dir, session_id)
         handler.send_error.reset_mock()
         handler.do_POST()
         handler.send_error.assert_called_once_with(401)
         if reactivate:
-            bridge.prepare_bridge_dir("conv_fenced", workspace=bridge_dir.parent)
+            bridge.prepare_bridge_dir(
+                session_id, bridge_id="conv_fenced", workspace=bridge_dir.parent
+            )
             assert bridge.read_bridge_credential_binding(bridge_dir) is not None
+            assert bridge.read_bridge_credential_binding(bridge_dir) != binding
             handler.send_error.reset_mock()
             handler.do_POST()
             handler.send_error.assert_called_once_with(401)
-        assert handler._send_json.call_count == int(binding_fault is None)
+        assert handler._send_json.call_count == successful_calls
     finally:
         request.close()
 
