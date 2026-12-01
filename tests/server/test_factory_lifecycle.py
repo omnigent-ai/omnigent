@@ -41,6 +41,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.project_store.access import OwnerOnlyProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests.factory.conftest import TEST_KEY
 
 FACTORY_TABLES = ("project_tickets", "project_ticket", "project_identities", "project_shares")
 TEST_KIND = "lifecycle_test_doc"
@@ -79,7 +80,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
 
 @pytest.fixture
 def beta_doc_kind(monkeypatch: pytest.MonkeyPatch) -> str:
-    monkeypatch.setitem(kinds.DOC_KINDS, TEST_KIND, DocKind(code=250, cap=10))
+    monkeypatch.setitem(kinds.DOC_KINDS, TEST_KIND, DocKind(code=250, cap=10, key=TEST_KEY))
     return TEST_KIND
 
 
