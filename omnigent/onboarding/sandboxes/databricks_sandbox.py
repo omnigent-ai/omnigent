@@ -682,7 +682,7 @@ class DatabricksSandboxLauncher(SandboxLauncher):
             sandbox_id,
             repos=repos,
             on_stage=on_stage,
-            clone_credentials=CloneCredentials(server_url, host_id, token),
+            clone_credentials=CloneCredentials(server_url, host_id, token) if repos else None,
         )
         if on_stage is not None:
             on_stage("starting")

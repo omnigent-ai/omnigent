@@ -28,7 +28,6 @@ from omnigent.onboarding.sandboxes.base import (
     RemoteCommandResult,
     SandboxGoneError,
     SandboxLauncher,
-    render_clone_credentials_command,
     render_host_config_write_command,
     supervise_host_command,
 )
@@ -420,8 +419,7 @@ def test_start_host_wires_github_credentials_before_cloning() -> None:
     """
     The exec model clones before ``omnigent host`` starts, and the host is what
     installs git's per-user GitHub broker. So ``start_host`` wires the broker
-    first, as Kubernetes workspace prep does; otherwise a linked owner's private
-    repo clones with no credentials and fails (#11257).
+    first; otherwise a linked owner's private repo clones with no credentials.
     """
     launcher = _CloneCredentialsLauncher()
 
@@ -430,9 +428,8 @@ def test_start_host_wires_github_credentials_before_cloning() -> None:
     [wire] = [c for c in launcher.commands if "configure_clone_credentials" in c]
     [clone] = [c for c in launcher.commands if c.startswith("git clone")]
     assert launcher.commands.index(wire) < launcher.commands.index(clone)
-    assert wire == "OMNIGENT_HOST_TOKEN=tok-secret-123 " + render_clone_credentials_command(
-        "https://srv.example", "host_abc"
-    )
+    assert wire.startswith("OMNIGENT_HOST_TOKEN=tok-secret-123 python3 -Ic ")
+    assert "'https://srv.example'" in wire and "'host_abc'" in wire
 
 
 def test_start_host_without_repos_skips_github_credentials() -> None:
@@ -464,7 +461,7 @@ def test_start_host_clones_with_image_credentials_when_github_not_linked() -> No
 
 def test_start_host_aborts_before_cloning_when_github_wiring_fails() -> None:
     """
-    Any other failure aborts the launch, like Kubernetes workspace prep:
+    Any other failure aborts the launch, as in Kubernetes workspace prep:
     cloning anyway could clone a linked owner's private repo under the shared
     identity. The error names the cause without echoing the launch token.
     """
@@ -506,6 +503,14 @@ def test_github_wiring_provider_error_redacts_the_token(
 def test_clone_credentials_repr_hides_the_token() -> None:
     """The launch token never lands in logs through a dataclass repr."""
     assert "tok-secret-123" not in repr(CloneCredentials("https://s", "h", "tok-secret-123"))
+
+
+@pytest.mark.parametrize("field", ["server_url", "host_id", "token"])
+def test_clone_credentials_rejects_empty_fields(field: str) -> None:
+    """Each field is needed to fetch the credential, and an empty token breaks redaction."""
+    values = {"server_url": "https://s", "host_id": "h", "token": "t"} | {field: ""}
+    with pytest.raises(ValueError, match=field):
+        CloneCredentials(**values)
 
 
 def test_materialize_workspace_override_resolves_local_checkout_without_cloning() -> None:

@@ -23,7 +23,12 @@ import click
 import pytest
 
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
-from omnigent.onboarding.sandboxes.base import RemoteCommandResult, SandboxLauncher
+from omnigent.onboarding.sandboxes.base import (
+    CloneCredentials,
+    RemoteCommandResult,
+    SandboxLauncher,
+    render_clone_credentials_command,
+)
 from omnigent.onboarding.sandboxes.types import RepoWorkspace
 from tests.e2e._fake_github_https import FakeGitHub, make_bare_repo
 
@@ -83,6 +88,8 @@ class _CredentialEndpoint:
 
     def __init__(self) -> None:
         self.connected = True
+        # A non-200 status makes the probe inconclusive (e.g. a server error).
+        self.status = 200
         self.requests: list[bool] = []
         endpoint = self
 
@@ -106,7 +113,7 @@ class _CredentialEndpoint:
                     if endpoint.connected
                     else {"connected": False}
                 )
-                self.send_response(200 if valid else 401)
+                self.send_response(endpoint.status if valid else 401)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 self.wfile.write(json.dumps(body).encode())
@@ -212,8 +219,8 @@ def test_without_credential_wiring_the_private_clone_fails(
     tmp_path: Path, endpoint: _CredentialEndpoint
 ) -> None:
     """
-    The bug this guards (#11257): cloning before the host wires git leaves a
-    linked owner with no credentials, so the private clone fails.
+    Control case: without the credential step, a linked owner's private clone
+    fails, because the image's helper has no token to offer.
     """
     make_bare_repo(tmp_path / "repos", _ORG_REPO)
     with FakeGitHub(tmp_path / "repos", "x-access-token", _OWNER_TOKEN) as github:
@@ -248,3 +255,74 @@ def test_image_python_without_omnigent_aborts_before_cloning(
         assert not github.saw_authenticated_request
     assert not (tmp_path / "home/workspace/widget").exists()
     assert not launcher.backgrounded
+
+
+def test_inconclusive_probe_fails_closed_without_using_the_shared_token(
+    tmp_path: Path, endpoint: _CredentialEndpoint
+) -> None:
+    """
+    A server error is not "not linked": the broker is still installed, so the
+    clone fails visibly instead of quietly using the image's shared token.
+    """
+    endpoint.status = 500
+    make_bare_repo(tmp_path / "repos", _ORG_REPO)
+    with FakeGitHub(tmp_path / "repos", "x-access-token", _SHARED_TOKEN) as github:
+        env = _sandbox_env(tmp_path, github.proxy_url) | {"GIT_TOKEN": _SHARED_TOKEN}
+        launcher = _LocalShellLauncher(env)
+
+        with pytest.raises(click.ClickException, match="failed to clone repository"):
+            _start_host(launcher, endpoint.url)
+
+        assert not github.saw_authenticated_request
+    assert not launcher.backgrounded
+
+
+def test_missing_launch_token_aborts_instead_of_using_the_shared_token(
+    tmp_path: Path, endpoint: _CredentialEndpoint
+) -> None:
+    """
+    A provider that loses the token's env var must not look like an unlinked
+    owner: the launch aborts before cloning with the image's shared token.
+    """
+
+    class _TokenDroppingLauncher(_LocalShellLauncher):
+        def run_clone_credentials_command(
+            self, sandbox_id: str, credentials: CloneCredentials
+        ) -> RemoteCommandResult:
+            command = render_clone_credentials_command(credentials.server_url, credentials.host_id)
+            return self.run(sandbox_id, command, check=False)
+
+    make_bare_repo(tmp_path / "repos", _ORG_REPO)
+    with FakeGitHub(tmp_path / "repos", "x-access-token", _SHARED_TOKEN) as github:
+        env = _sandbox_env(tmp_path, github.proxy_url) | {"GIT_TOKEN": _SHARED_TOKEN}
+        launcher = _TokenDroppingLauncher(env)
+
+        with pytest.raises(click.ClickException, match="launch token is missing"):
+            _start_host(launcher, endpoint.url)
+
+        assert not github.saw_authenticated_request
+    assert endpoint.requests == []
+
+
+def test_locked_git_config_aborts_before_cloning(
+    tmp_path: Path, endpoint: _CredentialEndpoint
+) -> None:
+    """
+    The library's git writes are best-effort. When git cannot record the helper,
+    the step says so and the launch aborts rather than cloning with the
+    image's shared token.
+    """
+    make_bare_repo(tmp_path / "repos", _ORG_REPO)
+    with FakeGitHub(tmp_path / "repos", "x-access-token", _SHARED_TOKEN) as github:
+        env = _sandbox_env(tmp_path, github.proxy_url) | {"GIT_TOKEN": _SHARED_TOKEN}
+        # A stale lock blocks git config writes but not reads, so without the
+        # check the clone would quietly succeed with the shared token.
+        (tmp_path / "home" / ".gitconfig.lock").write_text("")
+        launcher = _LocalShellLauncher(env)
+
+        with pytest.raises(click.ClickException, match="did not record") as caught:
+            _start_host(launcher, endpoint.url)
+
+        assert _LAUNCH_TOKEN not in caught.value.message
+        assert not github.saw_authenticated_request
+    assert not (tmp_path / "home/workspace/widget").exists()

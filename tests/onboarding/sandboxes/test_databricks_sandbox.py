@@ -407,24 +407,32 @@ def test_start_host_without_proxy_bearer_sets_no_bearer_env() -> None:
     assert not any("proxy-bearer" in " ".join(c["body"]["args"]) for c in api.exec_calls())
 
 
-def test_start_host_wires_github_clone_credentials_with_token_in_envs() -> None:
-    """
-    Repos clone before the host starts, so the owner's GitHub broker is wired
-    first. The launch token rides the exec ``envs``, never argv, like the host
-    launch itself.
-    """
-    api = _FakeApi()
-    api.exec_results = [
-        _stdout(""),  # pkill any previous host
-        _stdout("/home/u"),  # $HOME probe
-        _stdout(""),  # mkdir workspace
-        _stdout(""),  # GitHub clone credentials
-        _stdout(""),  # git clone
-        _stdout(""),  # host config write
-        _stdout("launched\n"),  # detached host launch
-    ]
+class _CloneFakeApi(_FakeApi):
+    """Answers exec calls by command: ``$HOME`` and the clone-credential step."""
 
-    workspace = _launcher(api).start_host(
+    def __init__(self, wire_exit: int = 0, wire_stderr: str = "") -> None:
+        super().__init__()
+        self._wire = {
+            "status": "EXECUTE_COMMAND_STATUS_COMPLETED",
+            "exit_code": wire_exit,
+            "stdout": "",
+            "stderr": wire_stderr,
+        }
+
+    def do(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        if method == "POST" and path.startswith(_EXEC_PREFIX):
+            command = kwargs["body"]["args"][1]
+            if 'printf %s "$HOME"' in command:
+                self.calls.append({"method": method, "path": path, **kwargs})
+                return _stdout("/home/u")
+            if "configure_clone_credentials" in command:
+                self.calls.append({"method": method, "path": path, **kwargs})
+                return self._wire
+        return super().do(method, path, **kwargs)
+
+
+def _start_with_private_repo(api: _FakeApi) -> str:
+    return _launcher(api).start_host(
         "sb-1",
         token="launch-token",
         host_id="host-1",
@@ -433,7 +441,17 @@ def test_start_host_wires_github_clone_credentials_with_token_in_envs() -> None:
         repos=[RepoWorkspace("https://github.com/org/private", None, "private")],
     )
 
-    assert workspace == "/home/u/workspace/private"
+
+def test_start_host_wires_github_clone_credentials_with_token_in_envs() -> None:
+    """
+    Repos clone before the host starts, so the owner's GitHub broker is wired
+    first. The launch token rides the exec ``envs``, never argv, like the host
+    launch itself.
+    """
+    api = _CloneFakeApi()
+
+    assert _start_with_private_repo(api) == "/home/u/workspace/private"
+
     calls = [call["body"] for call in api.exec_calls()]
     commands = [call["args"][1] for call in calls]
     [wire] = [i for i, c in enumerate(commands) if "configure_clone_credentials" in c]
@@ -441,6 +459,25 @@ def test_start_host_wires_github_clone_credentials_with_token_in_envs() -> None:
     assert wire < clone
     assert calls[wire]["envs"] == {HOST_TOKEN_ENV_VAR: "launch-token"}
     assert not any("launch-token" in " ".join(call["args"]) for call in calls)
+
+
+def test_start_host_clones_when_github_not_linked() -> None:
+    """Exit 10 (owner not linked) keeps the image's git credentials and still clones."""
+    api = _CloneFakeApi(wire_exit=10)
+
+    assert _start_with_private_repo(api) == "/home/u/workspace/private"
+    assert any("git clone" in call["body"]["args"][1] for call in api.exec_calls())
+
+
+def test_start_host_aborts_when_github_wiring_fails() -> None:
+    """Any other exit aborts before the clone, with the cause and no token."""
+    api = _CloneFakeApi(wire_exit=1, wire_stderr="git did not record the GitHub credential helper")
+
+    with pytest.raises(click.ClickException, match="git did not record") as caught:
+        _start_with_private_repo(api)
+
+    assert "launch-token" not in caught.value.message
+    assert not any("git clone" in call["body"]["args"][1] for call in api.exec_calls())
 
 
 def test_host_launch_logs_under_home_and_holds_a_lock() -> None:
