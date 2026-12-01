@@ -22,25 +22,27 @@ export interface PullRequestRef {
 // extension (`#4242.md`); Han, kana and Hangul may border one outside a path segment.
 // A captured prefix replaces lookbehind for Safari < 16.4.
 const UNSPACED_SCRIPT = "\\p{scx=Han}\\p{scx=Hiragana}\\p{scx=Katakana}\\p{scx=Hangul}";
-// `PR 12`, `pull requests 12, 34 and 56`. A number after the word must stand alone:
-// `PR 1.5`, `PR 1,234`, `PR 12/7` and `PR 12-3` stay text.
-const WORD_NUMBER_END = `(?!(?![${UNSPACED_SCRIPT}])[\\p{L}\\p{N}\\p{M}_]|#|[.,:/\\\\-][\\p{L}\\p{N}\\p{M}_])`;
-const WORD_LIST_SEPARATOR = "(?:\\s*,\\s*(?:(?:and|&)\\s+)?|\\s+(?:and|&)\\s+)";
-// Spelled out per letter: the `i` flag with `u` also folds `ſ` and the Kelvin sign.
+// `PR 12`, `pull requests 12, 34 and 56`, within one line. A number after the word must
+// stand alone: `PR 1.5`, `PR 1,234`, `PR 12/7` and `PR 12-3` stay text.
+const WORD_NUMBER_END = `(?!(?![${UNSPACED_SCRIPT}])[\\p{L}\\p{N}\\p{M}_]|#|[.,:/\\\\\u2013\u2014-][\\p{L}\\p{N}\\p{M}_])`;
+const WORD_GAP = "[ \\t]+";
+const WORD_LIST_SEPARATOR = `(?:[ \\t]*,[ \\t]*(?:(?:and|&)${WORD_GAP})?|${WORD_GAP}(?:and|&)${WORD_GAP})`;
+// Spelled out per letter: the `i` flag with `u` would also fold `ſ` into `s`.
 const caseless = (word: string) =>
   word.replace(/[a-z]/g, (letter) => `[${letter.toUpperCase()}${letter}]`);
 export const PULL_REQUEST_REF = new RegExp(
   `(^|[^\\p{L}\\p{N}\\p{M}_&/#.-]|[${UNSPACED_SCRIPT}])(?:` +
     "(?:([A-Za-z0-9][A-Za-z0-9-]{0,38})\\/([A-Za-z0-9._-]{1,100}))?#(\\d+)" +
     `(?!(?![${UNSPACED_SCRIPT}])[\\p{L}\\p{N}\\p{M}_]|\\.[\\p{L}\\p{N}])` +
-    `|(?:${caseless("pr")}|${caseless("pull")}\\s+${caseless("request")})(${caseless("s")})?` +
-    `\\s+(\\d+)${WORD_NUMBER_END}((?:${WORD_LIST_SEPARATOR}\\d+${WORD_NUMBER_END})*))`,
+    `|(?:${caseless("pr")}|${caseless("pull")}${WORD_GAP}${caseless("request")})(${caseless("s")})?` +
+    `${WORD_GAP}(\\d+)${WORD_NUMBER_END}((?:${WORD_LIST_SEPARATOR}\\d+${WORD_NUMBER_END})*))`,
   "gu",
 );
-// Text that can hold no reference skips the scan.
+// Skips the scan only for text with no `#`, `pr` or `pull` anywhere in it.
 const MAY_HOLD_REF = /#|pr|pull/i;
 const DIGITS = /\d+/g;
 const WORD_REF_HREF = "pr-";
+const WORD_REF_HREF_NUMBER = /^pr-(\d+)$/;
 const UNSPACED_CHAR = new RegExp(`^[${UNSPACED_SCRIPT}]$`, "u");
 const PATH_SEPARATOR = /[/\\]/;
 const PULL_REQUEST_NUMBER = /^[1-9]\d{0,9}$/;
@@ -219,9 +221,12 @@ export function parsePullRequestRefHref(href: string | undefined): PullRequestRe
   if (!href?.startsWith(PULL_REQUEST_REF_HREF_PREFIX)) return null;
   const rest = href.slice(PULL_REQUEST_REF_HREF_PREFIX.length);
   if (PULL_REQUEST_NUMBER.test(rest)) return { repo: null, number: rest };
-  if (rest.startsWith(WORD_REF_HREF)) {
-    const number = rest.slice(WORD_REF_HREF.length);
-    return PULL_REQUEST_NUMBER.test(number) ? { repo: null, number, afterWord: true } : null;
+  const word = rest.match(WORD_REF_HREF_NUMBER);
+  // `pr-team/app/12` is an explicit reference to the `pr-team` owner.
+  if (word) {
+    return PULL_REQUEST_NUMBER.test(word[1])
+      ? { repo: null, number: word[1], afterWord: true }
+      : null;
   }
   const explicit = rest.match(/^([^/]+\/[^/]+)\/(\d+)$/);
   if (!explicit || !PULL_REQUEST_NUMBER.test(explicit[2]) || !isGitHubRepo(explicit[1])) {
@@ -253,11 +258,13 @@ function isGitHubWorkspace(info: PullRequestInfo | undefined): boolean {
 export function linkedPullRequestUrl(
   info: PullRequestInfo | undefined,
   number: string,
+  anyProvider = false,
 ): string | null {
   if (!PULL_REQUEST_NUMBER.test(number)) return null;
   const urls = new Map<string, string>();
   for (const pr of info?.prs ?? []) {
-    if (pr.number !== Number(number) || !numbersWithHash(pr) || !isWebUrl(pr.url)) continue;
+    if (pr.number !== Number(number) || !isWebUrl(pr.url)) continue;
+    if (!anyProvider && !numbersWithHash(pr)) continue;
     // One PR however its link is stored: case, a trailing slash, a query or a fragment.
     const key = pullRequestKey(pr.url);
     if (!urls.has(key)) urls.set(key, pr.url);
@@ -284,40 +291,41 @@ function isWebUrl(value: string): boolean {
 }
 
 const TRAILING_NUMBER = /\/(\d+)$/;
-const GITHUB_STYLE_PULL_PATH = /^https?:\/\/[^/]+\/[^/]+\/[^/]+\/pull$/;
+const PULL_PATH = /^\/([^/]+)\/([^/]+)\/pull\/(\d+)(?:\/.*)?$/;
 
 /**
  * For a number no linked PR has: the one linked repo whose PR numbers it falls near,
- * within half the lowest to twice the highest, by its PRs' URL pattern. Null when no repo
- * or several do, or when that repo's links aren't `…/owner/repo/pull/<n>`.
+ * from half the lowest to twice the highest. PRs of every provider weigh in, but only a
+ * repo whose provider writes `#N` and whose links are `…/owner/repo/pull/<n>` gets a link.
  */
 function nearbyPullRequestUrl(info: PullRequestInfo | undefined, number: string): string | null {
   if (!PULL_REQUEST_NUMBER.test(number)) return null;
   const repos = new Map<string, { min: number; max: number; base: string | null }>();
   for (const pr of info?.prs ?? []) {
-    if (!numbersWithHash(pr) || !isWebUrl(pr.url)) continue;
-    const url = canonicalPullRequestUrl(pr.url);
-    const trailing = url.match(TRAILING_NUMBER);
-    // A link that doesn't end in a number is its own repo, so it can only add doubt.
-    const base = trailing ? url.slice(0, trailing.index) : url;
-    const key = base.toLowerCase();
-    const pattern =
-      trailing && Number(trailing[1]) === pr.number && GITHUB_STYLE_PULL_PATH.test(base)
-        ? `${base}/`
+    if (!isWebUrl(pr.url)) continue;
+    const url = new URL(pr.url);
+    const pull = url.pathname.match(PULL_PATH);
+    // Other links group by what precedes their number; one ending in none is its own repo,
+    // so it can only add doubt.
+    const canonical = canonicalPullRequestUrl(pr.url).replace(/^[a-z]+:/, "");
+    const key = pull
+      ? `${url.host}/${pull[1]}/${pull[2]}`.toLowerCase()
+      : canonical.replace(TRAILING_NUMBER, "").toLowerCase();
+    const base =
+      pull && Number(pull[3]) === pr.number && numbersWithHash(pr)
+        ? `${url.protocol}//${url.host}/${pull[1]}/${pull[2]}/pull/`
         : null;
     const repo = repos.get(key);
     if (repo) {
       repo.min = Math.min(repo.min, pr.number);
       repo.max = Math.max(repo.max, pr.number);
-      repo.base ??= pattern;
+      repo.base ??= base;
     } else {
-      repos.set(key, { min: pr.number, max: pr.number, base: pattern });
+      repos.set(key, { min: pr.number, max: pr.number, base });
     }
   }
   const wanted = Number(number);
-  const near = [...repos.values()].filter(
-    ({ min, max }) => Math.floor(min / 2) <= wanted && wanted <= max * 2,
-  );
+  const near = [...repos.values()].filter(({ min, max }) => wanted * 2 >= min && wanted <= max * 2);
   return near.length === 1 && near[0]!.base !== null ? `${near[0]!.base}${number}` : null;
 }
 
@@ -327,10 +335,11 @@ export function pullRequestRefUrl(
   info: PullRequestInfo | undefined,
 ): string | null {
   // A bare `#1234` names a PR only through the session's own links; it could be any repo's.
-  if (ref.repo === null) {
-    const linked = linkedPullRequestUrl(info, ref.number);
-    return linked ?? (ref.afterWord ? nearbyPullRequestUrl(info, ref.number) : null);
+  // `PR 1234` says it's a pull request, so it may name one any provider numbers.
+  if (ref.repo === null && ref.afterWord) {
+    return linkedPullRequestUrl(info, ref.number, true) ?? nearbyPullRequestUrl(info, ref.number);
   }
+  if (ref.repo === null) return linkedPullRequestUrl(info, ref.number);
   if (!isGitHubWorkspace(info)) return null;
   return gitHubPullRequestUrl(ref.repo, ref.number);
 }
