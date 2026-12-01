@@ -30,6 +30,7 @@ from omnigent.harnesses.codex_native.shell_input import native_shell_authorizati
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.inner.executor import (
     CompactionComplete,
+    CompactionFailed,
     CompactionStarted,
     Executor,
     ExecutorConfig,
@@ -1422,6 +1423,10 @@ class ExecutorAdapter(HarnessApp):
                     type="response.compaction.in_progress",
                 )
             )
+        elif isinstance(event, CompactionFailed):
+            from omnigent.server.schemas import CompactionFailedEvent
+
+            ctx.emit(CompactionFailedEvent(type="response.compaction.failed"))
         elif isinstance(event, CompactionComplete):
             from omnigent.server.schemas import CompactionCompletedEvent
 

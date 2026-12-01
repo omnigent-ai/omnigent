@@ -265,6 +265,14 @@ class CompactionStarted(ExecutorEvent):
 
 
 @dataclass
+class CompactionFailed(ExecutorEvent):
+    """A compaction announced by :class:`CompactionStarted` produced nothing.
+
+    The history is unchanged; clients dismiss the progress indicator.
+    """
+
+
+@dataclass
 class CompactionComplete(ExecutorEvent):
     """The harness compacted its internal context.
 

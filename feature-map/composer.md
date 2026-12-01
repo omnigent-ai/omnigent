@@ -471,6 +471,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   or openai) and the pick persists on the session. Changing effort after a
   completed turn applies on the next conversational turn and keeps the history.
   Claude SDK `/compact` still operates on the existing client's context.
+  When a `claude-sdk` client is rebuilt (effort change, runner restart, idle
+  shutdown) and the restored history exceeds half the model's window, the
+  first reply waits behind **Compacting conversation…**, which becomes
+  **Conversation compacted**; if summarizing fails the indicator disappears and
+  only the newest messages are replayed. `/compact` on a stopped client
+  summarizes the whole history.
   `/effort default` restores the harness's default. This is the in-session
   dial, distinct from the new-session composer's effort choice.
 - Press Ctrl+Shift+M (Ctrl on every platform) to open the model picker without
