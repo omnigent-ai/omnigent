@@ -1687,13 +1687,83 @@ def test_usage_rows_drop_a_full_row_the_store_no_longer_returns(
     conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A conversation whose full row is gone after the usage read is dropped, as if deleted."""
-    root_id, child_id, _grandchild_id = _usage_tree(conversation_store)
+    root_id, child_id, grandchild_id = _usage_tree(conversation_store)
     monkeypatch.setattr(conversation_store, "spawn_tree_usage_read_suffices", True, raising=False)
     monkeypatch.setattr(conversation_store, "get_conversations", lambda ids: {}, raising=True)
 
     verified = load_verified_session_tree(child_id, conversation_store, root_id, usage_rows=True)
 
-    assert {row.id for row in verified.rows} == {_grandchild_id}
+    assert {row.id for row in verified.rows} == {grandchild_id}
+
+
+@pytest.mark.parametrize("preload", [True, False], ids=["preloaded", "no-preload"])
+@pytest.mark.parametrize(
+    ("boundary", "mutation", "expected"),
+    [
+        ("after-full-rows", "switch", "moved while its spawn tree"),
+        ("after-full-rows", "delete", "moved while its spawn tree"),
+        ("after-usage-read", "delete", "disappeared while building its policy engine"),
+    ],
+)
+def test_usage_rows_refuse_a_tree_assembled_across_a_change(
+    conversation_store: SqlAlchemyConversationStore,
+    preload: bool,
+    boundary: str,
+    mutation: str,
+    expected: str,
+) -> None:
+    """A change between the usage read, the full-row read and the confirm fails closed.
+
+    The usage read and the full rows for the session and its root are separate
+    reads, so the tree is paged and the engine re-confirms the session's identity.
+    A rebind or delete landing after the full rows is caught by that confirm; a
+    delete landing after the usage read leaves no full row, so the session is
+    refused as gone. A rebind before the full rows is just a newer row.
+    """
+    import asyncio
+
+    from omnigent.errors import ErrorCode, OmnigentError
+
+    _root_id, child_id, _grandchild_id = _usage_tree(conversation_store)
+    row = conversation_store.get_conversation(child_id)
+
+    def mutate(inner: SqlAlchemyConversationStore) -> None:
+        if mutation == "switch":
+            _rebind(inner, child_id, uuid.uuid4().hex)
+        else:
+            asyncio.run(inner.delete_conversation(child_id))
+
+    class _MutateBetweenReads:
+        """Opts in to usage rows and changes the session at one read boundary."""
+
+        spawn_tree_usage_read_suffices = True
+
+        def __init__(self, inner: SqlAlchemyConversationStore) -> None:
+            self._inner = inner
+
+        def list_spawn_tree_usage(self, *args: object, **kwargs: object):
+            tree = self._inner.list_spawn_tree_usage(*args, **kwargs)  # type: ignore[arg-type]
+            if boundary == "after-usage-read":
+                mutate(self._inner)
+            return tree
+
+        def get_conversations(self, ids: list[str]):
+            rows = self._inner.get_conversations(ids)
+            if boundary == "after-full-rows" and child_id in ids:
+                mutate(self._inner)
+            return rows
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+    with pytest.raises(OmnigentError, match=expected) as raised:
+        build_policy_engine(
+            spec=AgentSpec(spec_version=1, name="x"),
+            conversation_id=child_id,
+            conversation_store=_MutateBetweenReads(conversation_store),  # type: ignore[arg-type]
+            conversation=row if preload else None,
+        )
+    assert raised.value.code == ErrorCode.CONFLICT
 
 
 def test_usage_rows_list_a_tree_past_the_usage_read_limit_in_full_pages(
