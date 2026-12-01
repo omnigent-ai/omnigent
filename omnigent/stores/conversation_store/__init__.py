@@ -2229,6 +2229,10 @@ class ConversationStore(ABC):
     # tree for every page of a tree listing can raise it to the largest tree it
     # reads at once, so such a tree loads in one listing instead of one per page.
     spawn_tree_usage_page_size: int | None = None
+    # Whether list_spawn_tree_usage applies the same visibility as a spawn-tree
+    # listing and is cheaper than one. Then a tree's usage is summed from that read,
+    # with full rows read only for the conversation and its tree root.
+    spawn_tree_usage_read_suffices: bool = False
 
     def list_spawn_tree(self, root_conversation_id: str, *, limit: int) -> PagedList[Conversation]:
         """Read one spawn tree in a single bounded read, to rebuild its hierarchy.

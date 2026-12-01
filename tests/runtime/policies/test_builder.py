@@ -35,7 +35,12 @@ from omnigent._wrapper_labels import CLAUDE_NATIVE_WRAPPER_VALUE, WRAPPER_LABEL_
 from omnigent.entities import Conversation
 from omnigent.entities.pagination import PagedList, paginate_in_memory
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
-from omnigent.runtime.policies.builder import build_policy_engine, load_verified_session_tree
+from omnigent.runtime.policies import builder as builder_module
+from omnigent.runtime.policies.builder import (
+    build_policy_engine,
+    load_session_usage,
+    load_verified_session_tree,
+)
 from omnigent.spec.parser import parse
 from omnigent.spec.types import (
     AgentSpec,
@@ -1614,6 +1619,109 @@ def test_tree_load_keeps_the_default_page_without_a_valid_store_page_size(
     assert [row.id for row in verified.rows] == [row.id for row in store.rows]
     assert store.listings == 2
     assert verified.paged is True
+
+
+def _usage_tree(conversation_store: SqlAlchemyConversationStore) -> tuple[str, str, str]:
+    """A root with two sub-agents, one nested, each with its own spend."""
+    root = conversation_store.create_conversation()
+    child = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=root.id, title=_sub_agent_title()
+    )
+    grandchild = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=child.id, title=_sub_agent_title()
+    )
+    for conversation_id, cost in ((root.id, 0.10), (child.id, 0.20), (grandchild.id, 0.40)):
+        conversation_store.set_session_usage(conversation_id, {"total_cost_usd": cost})
+    return root.id, child.id, grandchild.id
+
+
+def test_usage_rows_sum_like_full_rows_on_a_store_whose_usage_read_suffices(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A store that opts in sums from its usage read, to the same totals, without a listing."""
+    root_id, child_id, grandchild_id = _usage_tree(conversation_store)
+    full = {cid: load_session_usage(cid, conversation_store) for cid in (root_id, child_id)}
+    listings: list[object] = []
+    list_conversations = conversation_store.list_conversations
+
+    def counting_list_conversations(*args: object, **kwargs: object) -> object:
+        listings.append(kwargs.get("root_conversation_id"))
+        return list_conversations(*args, **kwargs)
+
+    monkeypatch.setattr(conversation_store, "spawn_tree_usage_read_suffices", True, raising=False)
+    monkeypatch.setattr(conversation_store, "list_conversations", counting_list_conversations)
+
+    assert load_session_usage(root_id, conversation_store) == pytest.approx(full[root_id])
+    assert load_session_usage(child_id, conversation_store) == pytest.approx(full[child_id])
+    assert full[root_id]["total_cost_usd"] == pytest.approx(0.70)
+    assert listings == []
+    verified = load_verified_session_tree(
+        grandchild_id, conversation_store, root_id, usage_rows=True
+    )
+    full_rows = {row.id for row in verified.rows if isinstance(row, Conversation)}
+    assert full_rows == {root_id, grandchild_id}
+    assert verified.paged is True
+
+
+def test_usage_rows_seed_the_policy_engine_like_full_rows(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The engine's usage seeds and the session's own row are the same from usage rows."""
+    root_id, child_id, _grandchild_id = _usage_tree(conversation_store)
+    spec = AgentSpec(spec_version=1, name="child")
+    full_engine = build_policy_engine(
+        spec=spec, conversation_id=child_id, conversation_store=conversation_store
+    )
+    monkeypatch.setattr(conversation_store, "spawn_tree_usage_read_suffices", True, raising=False)
+
+    engine = build_policy_engine(
+        spec=spec, conversation_id=child_id, conversation_store=conversation_store
+    )
+
+    assert engine.usage == pytest.approx(full_engine.usage)
+    assert engine.usage["total_cost_usd"] == pytest.approx(0.70)
+    assert engine.session_state == full_engine.session_state
+
+
+def test_usage_rows_drop_a_full_row_the_store_no_longer_returns(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A conversation whose full row is gone after the usage read is dropped, as if deleted."""
+    root_id, child_id, _grandchild_id = _usage_tree(conversation_store)
+    monkeypatch.setattr(conversation_store, "spawn_tree_usage_read_suffices", True, raising=False)
+    monkeypatch.setattr(conversation_store, "get_conversations", lambda ids: {}, raising=True)
+
+    verified = load_verified_session_tree(child_id, conversation_store, root_id, usage_rows=True)
+
+    assert {row.id for row in verified.rows} == {_grandchild_id}
+
+
+def test_usage_rows_list_a_tree_past_the_usage_read_limit_in_full_pages(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tree the usage read can't cover in one go is listed in full pages, totals unchanged."""
+    root_id, _child_id, _grandchild_id = _usage_tree(conversation_store)
+    full = load_session_usage(root_id, conversation_store)
+    monkeypatch.setattr(conversation_store, "spawn_tree_usage_read_suffices", True, raising=False)
+    monkeypatch.setattr(builder_module, "_SPAWN_TREE_USAGE_READ_LIMIT", 2)
+
+    verified = load_verified_session_tree(root_id, conversation_store, root_id, usage_rows=True)
+
+    assert load_session_usage(root_id, conversation_store) == pytest.approx(full)
+    assert all(isinstance(row, Conversation) for row in verified.rows)
+
+
+def test_full_rows_stay_the_default_without_the_store_opt_in(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A store that doesn't opt in keeps full rows even for a usage-rows caller."""
+    root_id, _child_id, _grandchild_id = _usage_tree(conversation_store)
+
+    verified = load_verified_session_tree(root_id, conversation_store, root_id, usage_rows=True)
+
+    assert len(verified.rows) == 3
+    assert all(isinstance(row, Conversation) for row in verified.rows)
+    assert verified.paged is False
 
 
 def test_build_counts_archived_spend_and_inherits_approval(
