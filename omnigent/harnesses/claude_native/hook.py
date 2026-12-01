@@ -20,7 +20,6 @@ from typing import TYPE_CHECKING, NoReturn, TextIO
 from omnigent.harnesses.claude_native.bridge import (
     BRIDGE_ID_LABEL_KEY,
     CLAUDE_FRAMEWORK_CONTEXT_FILE,
-    CLAUDE_SESSION_START_NOTICE_FILE,
     CLAUDE_STARTUP_CONTEXT_FILE,
     approval_wait_marker_path,
     hold_approval_wait_marker,
@@ -1378,12 +1377,11 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 _CONTEXT_HOOKS = {
     "framework-context": ("UserPromptSubmit", CLAUDE_FRAMEWORK_CONTEXT_FILE, True),
     "startup-context": ("SessionStart", CLAUDE_STARTUP_CONTEXT_FILE, False),
-    "session-start-notice": ("SessionStart", CLAUDE_SESSION_START_NOTICE_FILE, True),
 }
 
 
 def _main_framework_context(argv: list[str], *, subcommand: str) -> int:
-    """Return persistent startup context or consume one pending notice."""
+    """Return persistent startup context, or consume a pending framework context file."""
     args = _parse_evaluate_policy_args(argv)
     sys.stdin.read()
     event_name, filename, consume = _CONTEXT_HOOKS[subcommand]

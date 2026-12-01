@@ -100,7 +100,6 @@ from omnigent.harnesses.claude_native.bridge import (
     bridge_dir_for_bridge_id,
     claude_terminal_relay_env,
     clear_resume_cost_baseline,
-    clear_session_start_notice,
     prepare_bridge_dir,
     read_active_session_id,
     record_resume_cost_baseline,
@@ -2968,6 +2967,115 @@ def _clone_claude_transcript(
         with contextlib.suppress(FileNotFoundError):
             tmp.unlink()
     return target
+
+
+# Claude Code chains only these transcript record types into the conversation
+# its ``--resume`` rebuilds; every other JSONL row (api-request, last-prompt,
+# file-history-snapshot, cost-state, ...) is bookkeeping outside the chain.
+_CLAUDE_CHAINED_RECORD_TYPES = frozenset({"user", "assistant", "system", "attachment", "progress"})
+
+
+def _append_side_chat_reference_boundary_to_clone(
+    transcript: Path,
+    *,
+    session_id: str,
+    external_session_id: str,
+    clone_workspace: Path,
+    bridge_dir: Path,
+    text: str,
+) -> bool:
+    """
+    Append the side-chat reference boundary to a freshly cloned transcript.
+
+    ``--resume`` rebuilds the conversation by walking ``parentUuid`` from the
+    newest chained record, so the boundary must chain onto that record — the
+    last chained row that is not a sidechain — rather than onto the file's
+    last line, which may be api-request or snapshot bookkeeping.
+
+    :param transcript: Cloned transcript to append to, e.g.
+        ``Path("~/.claude/projects/-home-me-repo/<sid>.jsonl")``.
+    :param session_id: The side chat's Omnigent conversation id, used with
+        *external_session_id* in the stable record uuid.
+    :param external_session_id: The clone's Claude session id.
+    :param clone_workspace: Resolved clone cwd recorded in the record.
+    :param bridge_dir: Launch bridge path identifying the attachment cache.
+    :param text: The boundary text, e.g. the reference-only instruction.
+    :returns: Whether a boundary was appended. ``False`` when the stable uuid
+        is already present (retry) or no chained record exists to hang it on.
+    :raises click.ClickException: When the transcript cannot be read or the
+        boundary cannot be written.
+    """
+    boundary_item = _side_chat_reference_boundary_item(text)
+    boundary_uuid = _synthetic_claude_transcript_uuid(
+        session_id=session_id,
+        external_session_id=external_session_id,
+        item=boundary_item,
+        index=0,
+    )
+    leaf_uuid: str | None = None
+    newest_timestamp: str | None = None
+    try:
+        with transcript.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    # Blank passthrough lines carry no chain; unreadable rows
+                    # can never be the stable-uuid boundary this guards for.
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                if record.get("uuid") == boundary_uuid:
+                    return False
+                if record.get("isSidechain") or record.get("type") not in (
+                    _CLAUDE_CHAINED_RECORD_TYPES
+                ):
+                    continue
+                uuid = record.get("uuid")
+                if not isinstance(uuid, str) or not uuid:
+                    continue
+                leaf_uuid = uuid
+                timestamp = record.get("timestamp")
+                if isinstance(timestamp, str) and (
+                    newest_timestamp is None or timestamp > newest_timestamp
+                ):
+                    newest_timestamp = timestamp
+    except OSError as exc:
+        raise click.ClickException(
+            f"Cannot read cloned Claude transcript {transcript}: {exc}"
+        ) from exc
+    if leaf_uuid is None:
+        _logger.warning(
+            "Cloned Claude transcript %s has no chained record to attach the "
+            "side-chat reference boundary to; launching without it",
+            transcript,
+        )
+        return False
+    record = _claude_transcript_record_from_session_item(
+        boundary_item,
+        session_id=external_session_id,
+        record_uuid=boundary_uuid,
+        parent_uuid=leaf_uuid,
+        cwd=clone_workspace,
+        bridge_dir=bridge_dir,
+    )
+    if record is None:
+        raise click.ClickException(
+            f"The side-chat boundary text produced no transcript record for {transcript}"
+        )
+    record["isMeta"] = True
+    if newest_timestamp is not None and str(record["timestamp"]) < newest_timestamp:
+        # Resume picks its starting record by newest timestamp, so a clock
+        # behind the cloned history must not demote the boundary.
+        record["timestamp"] = newest_timestamp
+    try:
+        with transcript.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+    except OSError as exc:
+        raise click.ClickException(
+            f"Failed to append the side-chat boundary to {transcript}: {exc}"
+        ) from exc
+    return True
 
 
 def _find_claude_transcript(
@@ -5954,13 +6062,6 @@ async def _ensure_local_claude_resume_transcript(
     finally:
         with contextlib.suppress(FileNotFoundError):
             tmp.unlink()
-    # The rebuilt transcript places a side chat's reference boundary itself.
-    try:
-        clear_session_start_notice(resolved_bridge_dir)
-    except OSError:
-        _logger.warning(
-            "Could not clear the pending SessionStart notice for %r", session_id, exc_info=True
-        )
     if resume_cost_usd is not None:
         try:
             record_resume_cost_baseline(
@@ -6120,6 +6221,25 @@ async def _fetch_all_session_items_for_claude_resume(
 _SIDE_CHAT_REFERENCE_BOUNDARY_ID = "side-chat-reference-boundary"
 
 
+def _side_chat_reference_boundary_item(text: str) -> _JsonObject:
+    """
+    The hidden user item marking where a side chat's copied history ends.
+
+    Shared by the rebuilt transcript (items inserted mid-history) and the
+    cloned transcript (one record appended at the end), so both paths emit
+    the same record shape and the same stable uuid for a session.
+
+    :param text: The note, e.g. the reference-only instruction.
+    :returns: An Omnigent-shaped user item carrying the note.
+    """
+    return {
+        "id": _SIDE_CHAT_REFERENCE_BOUNDARY_ID,
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": text}],
+    }
+
+
 def _with_side_chat_reference_boundary(
     items: list[_JsonObject], session_id: str, text: str
 ) -> list[_JsonObject]:
@@ -6145,13 +6265,11 @@ def _with_side_chat_reference_boundary(
     )
     if not copied_count:
         return items
-    boundary: _JsonObject = {
-        "id": _SIDE_CHAT_REFERENCE_BOUNDARY_ID,
-        "type": "message",
-        "role": "user",
-        "content": [{"type": "input_text", "text": text}],
-    }
-    return [*items[:copied_count], boundary, *items[copied_count:]]
+    return [
+        *items[:copied_count],
+        _side_chat_reference_boundary_item(text),
+        *items[copied_count:],
+    ]
 
 
 def _claude_transcript_records_from_session_items(

@@ -4124,19 +4124,40 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
 
     copied = [("Remember the recovery context.", False)]
     boundary = [(SIDE_REFERENCE_ONLY_INSTRUCTIONS, True)] if side_chat else []
-    notice = (
-        bridge_dir_for_bridge_id(session_id)
-        / claude_native_bridge.CLAUDE_SESSION_START_NOTICE_FILE
-    )
+    # The boundary rides inside the transcript on every path; the notice file
+    # that used to carry it on the clone path no longer exists anywhere.
+    notice = bridge_dir_for_bridge_id(session_id) / "pending_session_start_notice.txt"
+    assert not notice.exists()
+    assert transcript_texts() == copied + boundary
     if source_transcript == "available":
-        # Claude places its first SessionStart context right after its cloned history.
-        assert transcript_texts() == copied
-        assert (notice.read_text(encoding="utf-8") if notice.exists() else None) == (
-            SIDE_REFERENCE_ONLY_INSTRUCTIONS if side_chat else None
+        # The clone is the parent's records plus exactly one appended boundary
+        # record, chained onto the parent's leaf ("source-message") so a
+        # resumed conversation walks parent history, then boundary, then the
+        # side chat's own turns — and the stable uuid makes a retry detect it.
+        expected_boundary_uuid = claude_native._synthetic_claude_transcript_uuid(
+            session_id=session_id,
+            external_session_id=resume_id,
+            item=claude_native._side_chat_reference_boundary_item(
+                SIDE_REFERENCE_ONLY_INSTRUCTIONS
+            ),
+            index=0,
         )
-    else:
-        assert transcript_texts() == copied + boundary
-        assert not notice.exists()
+        boundary_records = [
+            record
+            for record in map(json.loads, transcript.read_text(encoding="utf-8").splitlines())
+            if record.get("uuid") == expected_boundary_uuid
+        ]
+        if side_chat:
+            assert len(boundary_records) == 1
+            assert boundary_records[0]["parentUuid"] == "source-message"
+            assert boundary_records[0]["sessionId"] == resume_id
+            assert boundary_records[0]["cwd"] == str(workspace)
+            assert boundary_records[0]["message"] == {
+                "role": "user",
+                "content": SIDE_REFERENCE_ONLY_INSTRUCTIONS,
+            }
+        else:
+            assert boundary_records == []
 
     # Without server history, the relaunch resumes the local transcript as it is.
     local_texts = transcript_texts()
@@ -4145,11 +4166,7 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
     history_unavailable = False
     assert spec.args[spec.args.index("--resume") + 1] == resume_id
     assert transcript_texts() == local_texts
-    assert (notice.read_text(encoding="utf-8") if notice.exists() else None) == (
-        SIDE_REFERENCE_ONLY_INSTRUCTIONS
-        if side_chat and source_transcript == "available"
-        else None
-    )
+    assert not notice.exists()
 
     history_items.append(
         {

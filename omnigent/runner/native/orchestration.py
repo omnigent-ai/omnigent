@@ -9874,9 +9874,7 @@ async def _auto_create_claude_terminal(
 
     # A side chat's copied parent history is reference context only.
     reference_boundary = SIDE_REFERENCE_ONLY_INSTRUCTIONS if launch_metadata.side_chat else None
-    session_start_notice: str | None = None
     if server_client is not None and session_external_id is not None:
-        from omnigent.harnesses.claude_native.bridge import pending_session_start_notice
         from omnigent.harnesses.claude_native.main import (
             _claude_resume_session_id,
             _ensure_local_claude_resume_transcript,
@@ -9900,9 +9898,6 @@ async def _auto_create_claude_terminal(
             if _transcript is not None:
                 resume_external_session_id = resume_session_id
                 resume_prefix_bytes = _measured_prefix_bytes(_transcript)
-                # A rebuild clears the notice; a reused clone Claude never started keeps it.
-                if reference_boundary:
-                    session_start_notice = pending_session_start_notice(bridge_dir)
         except Exception:  # best-effort; launch fresh on failure
             _logger.warning(
                 "Could not synthesize Claude resume transcript for %s; launching without --resume",
@@ -9920,7 +9915,10 @@ async def _auto_create_claude_terminal(
         # dir/worktree. Only viable when the source transcript exists on
         # THIS host; otherwise the stored-item fallback below rebuilds it.
         # See designs/FORK_SESSION_UX.md.
-        from omnigent.harnesses.claude_native.main import _clone_claude_transcript
+        from omnigent.harnesses.claude_native.main import (
+            _append_side_chat_reference_boundary_to_clone,
+            _clone_claude_transcript,
+        )
 
         our_uuid = str(uuid.uuid4())
         _clone_workspace = Path(workspace).resolve()
@@ -9951,9 +9949,27 @@ async def _auto_create_claude_terminal(
         if _cloned is not None:
             # Resume our OWN clone (plain --resume, no --fork-session).
             resume_external_session_id = our_uuid
+            if reference_boundary:
+                # Place the side-chat boundary inside the cloned transcript, before
+                # the prefix below is measured, so the forwarder never posts it back
+                # as a new item. Best-effort: a failed append keeps the clone as-is.
+                try:
+                    _append_side_chat_reference_boundary_to_clone(
+                        _cloned,
+                        session_id=session_id,
+                        external_session_id=our_uuid,
+                        clone_workspace=_clone_workspace,
+                        bridge_dir=bridge_dir,
+                        text=reference_boundary,
+                    )
+                except Exception:
+                    _logger.warning(
+                        "Could not append the side-chat reference boundary to the "
+                        "cloned transcript for %s; launching without it",
+                        session_id,
+                        exc_info=True,
+                    )
             resume_prefix_bytes = _measured_prefix_bytes(_cloned)
-            # Claude's first SessionStart context lands right after the cloned history.
-            session_start_notice = reference_boundary
             # Record the assigned id now so Omnigent reflects the clone's own
             # Claude session immediately, and a later relaunch resumes it
             # via the normal cold-resume path (this branch is gated on
@@ -10491,7 +10507,6 @@ async def _auto_create_claude_terminal(
             claude_memory_import,
             workspace=workspace,
         ),
-        session_start_notice=session_start_notice,
         allowed_tools=routed_spawn_tools,
         # The route-turn hook is registered only when this session can
         # actually route; otherwise every submit would pay its round trip.

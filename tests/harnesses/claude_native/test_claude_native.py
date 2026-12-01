@@ -46,7 +46,7 @@ from omnigent.native import native_terminal
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from omnigent.runtime import tool_result_replay as trc
 from omnigent.runtime import workflow
-from omnigent.runtime.prompt import WORKSPACE_IMAGE_INSTRUCTION
+from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS, WORKSPACE_IMAGE_INSTRUCTION
 from omnigent.spec import load_omnigent_yaml
 from omnigent.telemetry.request_headers import client_user_agent
 from omnigent.terminals.ws_common import (
@@ -8386,6 +8386,310 @@ def test_clone_claude_transcript_rewrites_session_and_cwd_into_clone_project_dir
     source_after = source_path.read_text(encoding="utf-8")
     assert f'"sessionId":"{source_uuid}"' in source_after.replace(" ", "")
     assert source_path.is_file()
+
+
+# ── _append_side_chat_reference_boundary_to_clone (side-chat clone) ─────────
+
+
+def _clone_side_chat_source_with_tail(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    source_lines: list[str],
+) -> tuple[Path, Path]:
+    """Write *source_lines* as the fork source and clone it; return both paths."""
+    projects_dir = tmp_path / ".claude" / "projects"
+    source_workspace = tmp_path / "source repo"
+    source_workspace.mkdir()
+    clone_workspace = tmp_path / "clone worktree"
+    clone_workspace.mkdir()
+    source_uuid = "11111111-1111-1111-1111-111111111111"
+    target_uuid = "22222222-2222-2222-2222-222222222222"
+    source_project_dir = projects_dir / claude_native._sanitize_claude_project_name(
+        str(source_workspace.resolve())
+    )
+    source_project_dir.mkdir(parents=True)
+    source_path = source_project_dir / f"{source_uuid}.jsonl"
+    source_path.write_text("\n".join(source_lines) + "\n", encoding="utf-8")
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", projects_dir)
+    cloned = claude_native._clone_claude_transcript(
+        source_external_session_id=source_uuid,
+        target_external_session_id=target_uuid,
+        clone_workspace=clone_workspace.resolve(),
+    )
+    assert cloned is not None
+    return cloned, clone_workspace.resolve()
+
+
+def _append_boundary(
+    cloned: Path,
+    clone_workspace: Path,
+    *,
+    session_id: str = "5cdbea97a2fb0c659bc09605401e2bb2",
+    external_session_id: str = "22222222-2222-2222-2222-222222222222",
+    text: str = SIDE_REFERENCE_ONLY_INSTRUCTIONS,
+) -> bool:
+    """Run the clone-path boundary append with test defaults."""
+    return claude_native._append_side_chat_reference_boundary_to_clone(
+        cloned,
+        session_id=session_id,
+        external_session_id=external_session_id,
+        clone_workspace=clone_workspace,
+        bridge_dir=clone_workspace / "bridge",
+        text=text,
+    )
+
+
+def test_append_side_chat_boundary_to_clone_chains_onto_live_leaf(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    The appended boundary chains onto the transcript's live leaf, not its last line.
+
+    A native transcript ends in bookkeeping rows — ``last-prompt``,
+    ``api-request``, ``file-history-snapshot`` — and can carry sidechain
+    sub-agent rows and an abandoned branch mid-file. Claude resumes by walking
+    ``parentUuid`` from the newest live record, so the boundary must hang off
+    that record for the resumed conversation to end parent-history, boundary,
+    new prompt — in that order.
+    """
+    ts = "2026-11-30T10:00:0%d.000Z"
+    cloned, clone_workspace = _clone_side_chat_source_with_tail(
+        monkeypatch,
+        tmp_path,
+        source_lines=[
+            # Summary bookkeeping: not part of the chain.
+            json.dumps({"type": "summary", "leafUuid": "abc"}),
+            # Turn one, later abandoned by a retried prompt (a branch).
+            json.dumps(
+                {
+                    "type": "user",
+                    "cwd": "/src",
+                    "sessionId": "11111111-1111-1111-1111-111111111111",
+                    "uuid": "u1",
+                    "parentUuid": None,
+                    "timestamp": ts % 1,
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "cwd": "/src",
+                    "sessionId": "11111111-1111-1111-1111-111111111111",
+                    "uuid": "u2",
+                    "parentUuid": "u1",
+                    "timestamp": ts % 2,
+                }
+            ),
+            # The retried prompt branches from u1; the active chain runs through it.
+            json.dumps(
+                {
+                    "type": "user",
+                    "cwd": "/src",
+                    "sessionId": "11111111-1111-1111-1111-111111111111",
+                    "uuid": "u3",
+                    "parentUuid": "u1",
+                    "timestamp": ts % 3,
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "cwd": "/src",
+                    "sessionId": "11111111-1111-1111-1111-111111111111",
+                    "uuid": "u4",
+                    "parentUuid": "u3",
+                    "timestamp": ts % 4,
+                }
+            ),
+            # A sub-agent sidechain row after the chain: never the resume leaf.
+            json.dumps(
+                {
+                    "type": "user",
+                    "cwd": "/src",
+                    "sessionId": "11111111-1111-1111-1111-111111111111",
+                    "uuid": "side1",
+                    "parentUuid": "u4",
+                    "isSidechain": True,
+                    "timestamp": ts % 5,
+                }
+            ),
+            # The live chain ends on a system row, as a finished turn does.
+            json.dumps(
+                {
+                    "type": "system",
+                    "subtype": "stop_hook_summary",
+                    "cwd": "/src",
+                    "sessionId": "11111111-1111-1111-1111-111111111111",
+                    "uuid": "u5",
+                    "parentUuid": "u4",
+                    "timestamp": ts % 6,
+                }
+            ),
+            # Trailing bookkeeping rows — the file's last lines, but not its leaf.
+            json.dumps({"type": "last-prompt", "leafUuid": "u5", "sessionId": "1"}),
+            json.dumps({"type": "api-request", "request": {}}),
+            json.dumps({"type": "file-history-snapshot", "messageId": "u5"}),
+        ],
+    )
+
+    assert _append_boundary(cloned, clone_workspace) is True
+
+    boundary = json.loads(cloned.read_text(encoding="utf-8").splitlines()[-1])
+    assert boundary["parentUuid"] == "u5"
+    assert boundary["type"] == "user"
+    assert boundary["isMeta"] is True
+    assert boundary["sessionId"] == "22222222-2222-2222-2222-222222222222"
+    assert boundary["cwd"] == str(clone_workspace)
+    assert boundary["message"] == {"role": "user", "content": SIDE_REFERENCE_ONLY_INSTRUCTIONS}
+    # The stable uuid matches the rebuilt-transcript boundary for this session,
+    # so a retry can detect it.
+    assert boundary["uuid"] == claude_native._synthetic_claude_transcript_uuid(
+        session_id="5cdbea97a2fb0c659bc09605401e2bb2",
+        external_session_id="22222222-2222-2222-2222-222222222222",
+        item=claude_native._side_chat_reference_boundary_item(SIDE_REFERENCE_ONLY_INSTRUCTIONS),
+        index=0,
+    )
+
+
+def test_append_side_chat_boundary_to_clone_skips_duplicate_on_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A second append on the same clone adds nothing."""
+    cloned, clone_workspace = _clone_side_chat_source_with_tail(
+        monkeypatch,
+        tmp_path,
+        source_lines=[
+            json.dumps({"type": "user", "uuid": "u1", "parentUuid": None, "cwd": "/src"}),
+        ],
+    )
+
+    assert _append_boundary(cloned, clone_workspace) is True
+    after_first = cloned.read_text(encoding="utf-8")
+    assert _append_boundary(cloned, clone_workspace) is False
+    assert cloned.read_text(encoding="utf-8") == after_first
+    assert after_first.count(SIDE_REFERENCE_ONLY_INSTRUCTIONS) == 1
+
+
+def test_append_side_chat_boundary_to_clone_after_dangling_tool_use(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    A parent interrupted mid-turn gets the boundary right after its dangling tool_use.
+
+    Claude Code's request builder drops a trailing tool_use that no later
+    tool_result resolves, so a user record after it resumes cleanly — the same
+    tail the rebuilt-transcript path produces for an interrupted parent.
+    """
+    cloned, clone_workspace = _clone_side_chat_source_with_tail(
+        monkeypatch,
+        tmp_path,
+        source_lines=[
+            json.dumps({"type": "user", "uuid": "u1", "parentUuid": None, "cwd": "/src"}),
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "uuid": "u2",
+                    "parentUuid": "u1",
+                    "cwd": "/src",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}
+                        ],
+                    },
+                }
+            ),
+        ],
+    )
+
+    assert _append_boundary(cloned, clone_workspace) is True
+
+    records = [
+        json.loads(line)
+        for line in cloned.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    boundary = records[-1]
+    assert boundary["parentUuid"] == "u2"
+    assert boundary["message"] == {"role": "user", "content": SIDE_REFERENCE_ONLY_INSTRUCTIONS}
+    # The rebuilt path emits the same ordering for an interrupted parent: the
+    # dangling call, then the boundary, then the side chat's own first turn.
+    rebuilt = claude_native._claude_transcript_records_from_session_items(
+        [
+            {
+                "id": "5cdbea97a2fb0000",
+                "type": "function_call",
+                "name": "Bash",
+                "call_id": "toolu_1",
+                "arguments": "{}",
+            },
+            {
+                "id": "fb499e6b60525e56af49eff99a44dedf",
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Hi"}],
+            },
+        ],
+        session_id="5cdbea97a2fb0c659bc09605401e2bb2",
+        external_session_id="22222222-2222-2222-2222-222222222222",
+        cwd=clone_workspace,
+        bridge_dir=clone_workspace / "bridge",
+        reference_boundary=SIDE_REFERENCE_ONLY_INSTRUCTIONS,
+    )
+    assert [(r["type"], r.get("isMeta") is True) for r in rebuilt] == [
+        ("assistant", False),
+        ("user", True),
+        ("user", False),
+    ]
+
+
+def test_append_side_chat_boundary_to_clone_clamps_timestamp_behind_history(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A clock behind the cloned history must not demote the boundary by timestamp."""
+    cloned, clone_workspace = _clone_side_chat_source_with_tail(
+        monkeypatch,
+        tmp_path,
+        source_lines=[
+            json.dumps(
+                {
+                    "type": "user",
+                    "uuid": "u1",
+                    "parentUuid": None,
+                    "cwd": "/src",
+                    "timestamp": "2999-01-01T00:00:00.000Z",
+                }
+            ),
+        ],
+    )
+
+    assert _append_boundary(cloned, clone_workspace) is True
+
+    boundary = json.loads(cloned.read_text(encoding="utf-8").splitlines()[-1])
+    assert boundary["timestamp"] == "2999-01-01T00:00:00.000Z"
+
+
+def test_append_side_chat_boundary_to_clone_without_chain_records_is_skipped(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A clone with no chained record gets no boundary rather than a broken chain."""
+    cloned, clone_workspace = _clone_side_chat_source_with_tail(
+        monkeypatch,
+        tmp_path,
+        source_lines=[
+            json.dumps({"type": "summary", "leafUuid": "abc"}),
+            json.dumps({"type": "api-request", "request": {}}),
+        ],
+    )
+
+    assert _append_boundary(cloned, clone_workspace) is False
+    assert cloned.read_text(encoding="utf-8").count(SIDE_REFERENCE_ONLY_INSTRUCTIONS) == 0
 
 
 def test_clone_claude_transcript_returns_none_when_source_missing(

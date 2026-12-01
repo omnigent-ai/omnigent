@@ -4548,7 +4548,7 @@ def test_generated_claude_subprocesses_pin_runner_tmpdir(
         for hook in entry["hooks"]
         if "/venv/bin/python" in hook["command"]
     ]
-    assert len(python_commands) == 22
+    assert len(python_commands) == 21
     expected_tmpdir = f"env TMPDIR={shlex.quote(str(runner_tmpdir))}"
     assert all(expected_tmpdir in command for command in python_commands)
 
@@ -17039,17 +17039,16 @@ async def test_relay_hook_failures_reach_the_sessions_hook_stderr_file(
     [
         ("UserPromptSubmit", "framework-context", "CLAUDE_FRAMEWORK_CONTEXT_FILE", False),
         ("SessionStart", "startup-context", "CLAUDE_STARTUP_CONTEXT_FILE", True),
-        ("SessionStart", "session-start-notice", "CLAUDE_SESSION_START_NOTICE_FILE", False),
     ],
-    ids=["pending-notice", "startup", "session-start-notice"],
+    ids=["pending-notice", "startup"],
 )
 def test_framework_context_hook_starts_python_only_for_pending_context(
     tmp_path: Path, event_name: str, subcommand: str, filename_constant: str, persistent: bool
 ) -> None:
     """Without framework context the shell answers the hook.
 
-    The terminal-side Python hook consumes one-shot notices and retains startup
-    context for later SessionStart events.
+    The terminal-side Python hook consumes one-shot framework context and
+    retains startup context for later SessionStart events.
     """
     filename = getattr(claude_native_bridge, filename_constant)
     fake_python, runs = _fake_hook_python(tmp_path)
