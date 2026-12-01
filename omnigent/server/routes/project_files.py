@@ -507,6 +507,14 @@ def create_project_files_router(
         if _within(target, source) and not case_only:
             raise OmnigentError("A folder can't move into itself", code=ErrorCode.INVALID_INPUT)
         inside = await folder_rows(project, source)
+        if case_only:
+            # A cut-off case-only rename leaves both spellings; case-sensitive stores need each.
+            seen = {row.id for row in inside}
+            for spelling in {folder_path(body.path), target} - {source}:
+                inside += [
+                    row for row in await folder_rows(project, spelling) if row.id not in seen
+                ]
+                seen.update(row.id for row in inside)
         taken = [] if case_only else await folder_rows(project, target)
         # The target's marker carries the source while the move runs; finding it resumes.
         intent = next(
@@ -563,15 +571,22 @@ def create_project_files_router(
                 filename=renamed.rsplit("/", 1)[-1] if marker else None,
             )
             moved += not marker
-        if intent is not None:
-            finished = {
-                key: value
-                for key, value in (intent.source_metadata or {}).items()
-                if key != RENAMED_FROM_KEY
-            }
-            await asyncio.to_thread(
-                file_store.update_metadata, intent.id, source_metadata=finished
-            )
+        # Finish this rename's intent, and drop any stale one an abandoned rename of the
+        # same source left elsewhere, so a later rename into that name is refused again.
+        intents = await asyncio.to_thread(
+            file_store.list_by_metadata,
+            PROJECT_METADATA_KEY,
+            project,
+            FOLDER_PAGE_SIZE,
+            containing=[f'"{RENAMED_FROM_KEY}": '],
+        )
+        pending = {row.id: row for row in [*([intent] if intent is not None else []), *intents]}
+        for row in pending.values():
+            metadata = row.source_metadata or {}
+            if str(metadata.get(RENAMED_FROM_KEY, "")).casefold() != source.casefold():
+                continue
+            finished = {key: value for key, value in metadata.items() if key != RENAMED_FROM_KEY}
+            await asyncio.to_thread(file_store.update_metadata, row.id, source_metadata=finished)
         return {"path": target, "moved": moved}
 
     @router.delete("/folders", status_code=204)

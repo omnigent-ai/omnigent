@@ -267,3 +267,67 @@ async def test_a_cut_off_folder_rename_resumes_when_rerun(multi_user_client, mon
         f"{base}/folders", json={"path": "other", "new_path": "published"}, headers=_as_user(ALICE)
     )
     assert refused.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_an_abandoned_rename_does_not_let_a_later_one_merge(multi_user_client, monkeypatch):
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+    client = multi_user_client
+    project_id, _ = await _project_with_ticket(client)
+    base = f"/v1/projects/{project_id}/files"
+    await _fill_folder(client, base, "plans", 3)
+    original = SqlAlchemyFileStore.update_metadata
+
+    def failing_after_one(self, *args, **kwargs):
+        if failing_after_one.calls >= 1:
+            raise RuntimeError("store went away")
+        failing_after_one.calls += 1
+        return original(self, *args, **kwargs)
+
+    failing_after_one.calls = 0
+    monkeypatch.setattr(SqlAlchemyFileStore, "update_metadata", failing_after_one)
+    with pytest.raises(RuntimeError):
+        await client.patch(
+            f"{base}/folders", json={"path": "plans", "new_path": "done"}, headers=_as_user(ALICE)
+        )
+    monkeypatch.setattr(SqlAlchemyFileStore, "update_metadata", original)
+    # The person gives up on "done" and moves the rest of "plans" elsewhere.
+    elsewhere = await client.patch(
+        f"{base}/folders", json={"path": "plans", "new_path": "kept"}, headers=_as_user(ALICE)
+    )
+    assert elsewhere.status_code == 200, elsewhere.text
+    await _fill_folder(client, base, "plans", 1)
+    refused = await client.patch(
+        f"{base}/folders", json={"path": "plans", "new_path": "done"}, headers=_as_user(ALICE)
+    )
+    assert refused.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_a_cut_off_case_only_rename_finishes_every_file(multi_user_client, monkeypatch):
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+    client = multi_user_client
+    project_id, _ = await _project_with_ticket(client)
+    base = f"/v1/projects/{project_id}/files"
+    ids = await _fill_folder(client, base, "Notes", 4)
+    original = SqlAlchemyFileStore.update_metadata
+    calls = {"count": 0}
+
+    def failing_after_two(self, *args, **kwargs):
+        calls["count"] += 1
+        if calls["count"] > 2:
+            raise RuntimeError("store went away")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyFileStore, "update_metadata", failing_after_two)
+    rename = {"path": "Notes", "new_path": "notes"}
+    with pytest.raises(RuntimeError):
+        await client.patch(f"{base}/folders", json=rename, headers=_as_user(ALICE))
+    monkeypatch.setattr(SqlAlchemyFileStore, "update_metadata", original)
+    assert (
+        await client.patch(f"{base}/folders", json=rename, headers=_as_user(ALICE))
+    ).status_code == 200
+    folders = await _folders_of_files(client, base)
+    assert set(folders) == set(ids) and set(folders.values()) == {"notes"}
