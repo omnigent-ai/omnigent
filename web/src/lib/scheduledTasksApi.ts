@@ -22,6 +22,9 @@ export const RANDOM_WORKTREE_BASE_REF = "HEAD";
 export const MAX_SCHEDULED_TASK_RETRIES = 5;
 export const DEFAULT_SCHEDULED_TASK_RETRIES = 2;
 
+/** What a due run does while the previous run is still going. */
+export type ScheduledTaskOverlapMode = "allow" | "skip";
+
 /** Lifecycle state of a scheduled task. `paused` tasks don't fire. */
 export type ScheduledTaskState = "active" | "paused";
 
@@ -77,6 +80,8 @@ export interface ScheduledTask {
   notifications?: boolean;
   /** Retries of a run whose startup failed before its prompt reached the agent; 0 never retries. */
   maxRetries?: number;
+  /** What a due run does while the previous run is still going; absent means `"allow"`. */
+  overlapMode?: ScheduledTaskOverlapMode;
   /** MCP services every session the automation creates starts with. */
   mcpServices: string[];
   /** `"continue"` sends every run's prompt into `sessionId` instead of a new session. */
@@ -221,6 +226,8 @@ export interface CreateScheduledTaskInput {
    * rejects the field; one with them then picks its own default.
    */
   maxRetries?: number;
+  /** Omit to start every run (`"allow"`). */
+  overlapMode?: ScheduledTaskOverlapMode;
   /** MCP services every run starts with; omit for none. */
   mcpServices?: string[];
   /** `"continue"` keeps one session across runs; omit for a new session per run. */
@@ -272,6 +279,7 @@ export interface UpdateScheduledTaskInput {
   /** Applies to sessions started afterward; existing sessions keep their mute preference. */
   notifications?: boolean;
   maxRetries?: number;
+  overlapMode?: ScheduledTaskOverlapMode;
   /** Replaces the MCP services; `[]` clears them. */
   mcpServices?: string[];
   sessionMode?: ScheduledTaskSessionMode;
@@ -315,6 +323,7 @@ interface ScheduledTaskWire {
   notifications?: boolean;
   // Absent on servers that predate retries.
   max_retries?: number;
+  overlap_mode?: ScheduledTaskOverlapMode;
   mcp_services?: string[];
   session_mode?: ScheduledTaskSessionMode;
   session_id?: string | null;
@@ -418,6 +427,7 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
     maxCostUsd: wire.max_cost_usd ?? null,
     notifications: wire.notifications !== false,
     maxRetries: wire.max_retries ?? 0,
+    overlapMode: wire.overlap_mode ?? "allow",
     mcpServices: wire.mcp_services ?? [],
     sessionMode: wire.session_mode ?? "new",
     sessionId: wire.session_id ?? null,
@@ -648,6 +658,10 @@ export async function createScheduledTask(input: CreateScheduledTaskInput): Prom
   if (input.notifications === false) body.notifications = false;
   // Sent whenever it is given, 0 included, so the server doesn't pick its own default.
   if (input.maxRetries !== undefined) body.max_retries = input.maxRetries;
+  // Only sent when not the default, so a server without the field still accepts the create.
+  if (input.overlapMode !== undefined && input.overlapMode !== "allow") {
+    body.overlap_mode = input.overlapMode;
+  }
   if (input.mcpServices?.length) body.mcp_services = input.mcpServices;
   if (input.sessionMode !== undefined) body.session_mode = input.sessionMode;
   if (input.baseBranch !== undefined) body.base_branch = input.baseBranch;
@@ -719,6 +733,7 @@ export async function updateScheduledTask(
   if (input.maxCostUsd !== undefined) body.max_cost_usd = input.maxCostUsd;
   if (input.notifications !== undefined) body.notifications = input.notifications;
   if (input.maxRetries !== undefined) body.max_retries = input.maxRetries;
+  if (input.overlapMode !== undefined) body.overlap_mode = input.overlapMode;
   if (input.mcpServices !== undefined) body.mcp_services = input.mcpServices;
   if (input.sessionMode !== undefined) body.session_mode = input.sessionMode;
   if (input.baseBranch !== undefined) body.base_branch = input.baseBranch;

@@ -417,6 +417,7 @@ _SCHEDULED_TASK_SETTINGS = (
     "permission_mode",
     "max_cost_usd",
     "max_retries",
+    "overlap_mode",
     "model_override",
     "reasoning_effort",
     "workflow_id",
