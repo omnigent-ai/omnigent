@@ -46,6 +46,9 @@ def launch_case(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Sim
         mode="complete",
         config=None,
         admission=None,
+        completion=None,
+        completion_received=threading.Event(),
+        result_sent=threading.Event(),
         events=[],
         peer=None,
         thread=None,
@@ -61,6 +64,7 @@ def launch_case(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Sim
         case.stopped.wait(timeout) if case.mode == "timeout" else True
     )
     capture.partial_result.return_value = (CapturedOutput("result\n", 4), CapturedOutput("detail"))
+    capture.result.return_value = capture.partial_result.return_value
     case.capture = capture
     case.capture_factory = Mock(return_value=capture)
     monkeypatch.setattr(shell_request, "BoundedPipeCapture", case.capture_factory)
@@ -79,6 +83,12 @@ def launch_case(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Sim
 
     def retire(*, timeout: float) -> int:
         case.events.append(("wait", process.pid))
+        if (
+            case.mode in {"complete", "nonzero"}
+            and case.request.admitted
+            and not case.stopped.is_set()
+        ):
+            case.completion_received.wait(0.5)
         case.stopped.set()
         if case.peer is not None:
             with contextlib.suppress(OSError):
@@ -124,6 +134,10 @@ def launch_case(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Sim
                             else "0"
                         )
                         peer.sendall(f"exit:{token}:{code}\n".encode())
+                        case.result_sent.set()
+                    if case.mode in {"complete", "nonzero"}:
+                        case.completion = bootstrap._read_frame(peer, 128)
+                        case.completion_received.set()
                     case.stopped.wait(3)
             except (ConnectionError, OSError, ValueError):
                 pass
@@ -170,7 +184,13 @@ def test_standalone_results_keep_configuration_private_and_retire_before_reaping
     assert argv[:3] == [sys.executable, "-P", "-c"]
     assert "private-command" not in argv and "private-token" not in str(argv)
     assert env == {"PATH": "/trusted"} and len(descriptors) == 1
-    assert case.events == [("tree", 713260), ("group", 713260), ("wait", 713260)]
+    assert case.events == (
+        [("tree", 713260), ("group", 713260), ("wait", 713260)]
+        if mode == "timeout"
+        else [("wait", 713260)]
+    )
+    if mode != "timeout":
+        assert case.completion == f"complete:{case.config['token']}".encode()
     case.process.poll.assert_not_called()
     case.capture_factory.assert_called_once_with(
         case.process.stdout,
@@ -216,6 +236,7 @@ def test_group_signal_races_cannot_skip_reaping_the_pinned_launcher(
     monkeypatch: pytest.MonkeyPatch, launch_case: SimpleNamespace, tmp_path: Path, failure: str
 ) -> None:
     case = launch_case
+    case.mode = "cancel-admitted"
     error = {
         "gone": ProcessLookupError(3, "group exited"),
         "permission": PermissionError(1, "group contains only exited processes"),
@@ -231,11 +252,103 @@ def test_group_signal_races_cannot_skip_reaping_the_pinned_launcher(
         with pytest.raises(OSError, match="unexpected group failure"):
             _launch(case, tmp_path)
     else:
-        assert _launch(case, tmp_path).exit_code == 0
+        with pytest.raises(RequestCancelled):
+            _launch(case, tmp_path)
     case.process.wait.assert_called_once()
     assert case.events == [("tree", 713260), ("group", 713260), ("wait", 713260)]
     if failure == "permission":
         case.process.kill.assert_called_once_with()
+
+
+def test_high_numbered_control_sockets_support_both_startup_directions(
+    monkeypatch: pytest.MonkeyPatch, launch_case: SimpleNamespace, tmp_path: Path
+) -> None:
+    import fcntl
+    import os
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if hard != resource.RLIM_INFINITY and hard <= 2048:
+        pytest.skip("requires a file descriptor limit above 2048")
+    if soft <= 2048:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (2049, hard))
+    pair = socket.socketpair
+    descriptors: list[int] = []
+
+    def high_pair() -> tuple[socket.socket, socket.socket]:
+        parent, child = pair()
+        try:
+            descriptor = fcntl.fcntl(parent.fileno(), fcntl.F_DUPFD, 2048)
+            os.set_inheritable(descriptor, False)
+            descriptors.append(descriptor)
+            return socket.socket(fileno=descriptor), child
+        finally:
+            parent.close()
+
+    monkeypatch.setattr(shell_request.socket, "socketpair", high_pair)
+    try:
+        assert _launch(launch_case, tmp_path).exit_code == 0
+        assert launch_case.request.admitted and launch_case.completion_received.is_set()
+        assert descriptors[0] >= 2048
+        with pytest.raises(OSError):
+            os.fstat(descriptors[0])
+    finally:
+        if soft <= 2048:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+def test_verbose_output_does_not_inspect_the_process_tree_for_every_chunk(
+    monkeypatch: pytest.MonkeyPatch, launch_case: SimpleNamespace, tmp_path: Path
+) -> None:
+    case = launch_case
+    clock = [0.0]
+    monkeypatch.setattr(shell_request, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    read = case.request._read_frame
+
+    def pending_result(control: socket.socket, pending: bytearray) -> bytes | None:
+        if case.request.admitted:
+            if case.capture.poll.call_count < 100:
+                return None
+            assert case.result_sent.wait(1)
+        return read(control, pending)
+
+    def drain(_timeout: float) -> bool:
+        clock[0] += 0.001
+        return True
+
+    monkeypatch.setattr(case.request, "_read_frame", pending_result)
+    case.capture.poll.side_effect = drain
+    assert _launch(case, tmp_path).exit_code == 0
+    assert case.capture.poll.call_count >= 100
+    assert shell_request.refresh_process_tree.call_count <= 3
+
+
+def test_unresponsive_normal_retirement_falls_back_to_teardown_without_replay(
+    launch_case: SimpleNamespace, tmp_path: Path
+) -> None:
+    case = launch_case
+    wait = case.process.wait.side_effect
+    attempts = 0
+
+    def blocked_wait(*, timeout: float) -> int:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            assert case.completion_received.wait(1)
+            case.events.append(("wait-timeout", case.process.pid))
+            raise subprocess.TimeoutExpired("bootstrap", timeout)
+        return wait(timeout=timeout)
+
+    case.process.wait.side_effect = blocked_wait
+    with pytest.raises(subprocess.TimeoutExpired):
+        _launch(case, tmp_path)
+    assert case.request.admitted and case.spawn.call_count == 1
+    assert case.events == [
+        ("wait-timeout", 713260),
+        ("tree", 713260),
+        ("group", 713260),
+        ("wait", 713260),
+    ]
 
 
 @pytest.mark.parametrize("ending", ["complete", "not-admitted", "uncertain"])

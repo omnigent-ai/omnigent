@@ -4139,6 +4139,24 @@ async def test_runner_os_env_cold_shell_preserves_file_helper(
             1 if start_in_scratch else 3 if outcome == "cancelled" else 2
         )
         environments[1 if start_in_scratch else 0].close.assert_not_called()
+        if not start_in_scratch and outcome == "success":
+            standalone = Mock(spec=OSEnvironment)
+            standalone.shell = AsyncMock(return_value={"stdout": "standalone", "exit_code": 0})
+            create.side_effect = None
+            create.return_value = standalone
+            result = await _execute_os_env_tool(
+                "sys_os_shell",
+                {"command": "example-command", "timeout": 7},
+                agent_spec=spec,
+            )
+            assert json.loads(result) == {"stdout": "standalone", "exit_code": 0}
+            assert create.call_args == call(
+                spec.os_env,
+                additional_read_roots=[],
+                model_access=None,
+                disposable_shell=True,
+            )
+            standalone.close.assert_called_once_with()
     finally:
         if task is not None:
             task.cancel()

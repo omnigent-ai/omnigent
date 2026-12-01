@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import shlex
+import socket
 import subprocess
 import sys
+import threading
 from functools import partial
 from pathlib import Path
 
+import psutil
 import pytest
 
+from omnigent.inner._posix_shell_request import StandaloneShellRequest
 from omnigent.inner._proc import process_alive
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.os_env import CallerProcessOSEnvironment, _HelperProcessClient
@@ -90,6 +95,7 @@ async def test_real_standalone_shells_preserve_a_single_file_helper(
     helpers: list[subprocess.Popen[str]] = []
     launchers: list[subprocess.Popen[bytes]] = []
     scratch: list[Path] = []
+    backgrounds: list[psutil.Process] = []
     start, spawn = _HelperProcessClient._start_locked, _HelperProcessClient._spawn_standalone_shell
 
     def record_start(owner: _HelperProcessClient) -> None:
@@ -134,11 +140,28 @@ async def test_real_standalone_shells_preserve_a_single_file_helper(
             await execute("sys_os_shell", {"command": "printf detail >&2; exit 7"})
         )
         assert nonzero["exit_code"] == 7 and "detail" in nonzero["error"], nonzero
+        for status in (0, 7):
+            marker = tmp_path / f"redirected-{status}.pid"
+            result = json.loads(
+                await execute(
+                    "sys_os_shell",
+                    {
+                        "command": (
+                            "sleep 30 >/dev/null 2>&1 & "
+                            f"echo $! > {shlex.quote(str(marker))}; exit {status}"
+                        )
+                    },
+                )
+            )
+            assert result.get("exit_code") == status, result
+            child = psutil.Process(int(marker.read_text()))
+            backgrounds.append(child)
+            assert process_alive(child.pid)
         assert (
             json.loads(await execute("sys_os_read", {"path": "note.txt"}))["content"] == "after\n"
         )
         assert await _helper(registry, spec) is original and original.poll() is None
-        assert helpers == [original] and len(launchers) == 3
+        assert helpers == [original] and len(launchers) == 5
         assert all(process.returncode is not None for process in launchers)
         assert all(not directory.exists() for directory in scratch)
         assert changes.get_baseline("note.txt") == "before\n"
@@ -146,8 +169,14 @@ async def test_real_standalone_shells_preserve_a_single_file_helper(
             item["status"] for item in changes.list_changed_files("standalone-shell", limit=10)
         } == {"created", "modified"}
     finally:
-        await registry.cleanup_session("standalone-shell")
-        changes.stop()
+        try:
+            for child in backgrounds:
+                with contextlib.suppress(psutil.NoSuchProcess):
+                    child.kill()
+                await poll_until_async(lambda pid=child.pid: not process_alive(pid), timeout_s=5)
+        finally:
+            await registry.cleanup_session("standalone-shell")
+            changes.stop()
     assert all(process.poll() is not None for process in helpers)
 
 
@@ -177,6 +206,25 @@ async def test_real_standalone_failures_keep_the_file_helper_and_never_replay(
     task = None
     lease = None
     child_pid = None
+    reply_lost = threading.Event()
+    if ending == "lost":
+        read_frame = StandaloneShellRequest._read_frame
+
+        def lose_reply(
+            request: StandaloneShellRequest, control: socket.socket, pending: bytearray
+        ) -> bytes | None:
+            marker = tmp_path / "once.txt"
+            if (
+                request.admitted
+                and marker.exists()
+                and marker.read_text() == "once"
+                and not reply_lost.is_set()
+            ):
+                reply_lost.set()
+                control.shutdown(socket.SHUT_RDWR)
+            return read_frame(request, control, pending)
+
+        monkeypatch.setattr(StandaloneShellRequest, "_read_frame", lose_reply)
     try:
         assert (
             json.loads(await execute("sys_os_read", {"path": "note.txt"}))["content"] == "ready\n"
@@ -187,7 +235,7 @@ async def test_real_standalone_failures_keep_the_file_helper_and_never_replay(
             lease = await registry.lease_tool_environment("standalone-shell", spec.os_env)
             assert lease is not None
         command = (
-            "printf once >> once.txt; kill -9 $PPID; sleep 30"
+            "printf once >> once.txt; sleep 30"
             if ending == "lost"
             else "sleep 30 & echo $! > child.pid; printf started; wait"
         )
@@ -220,6 +268,7 @@ async def test_real_standalone_failures_keep_the_file_helper_and_never_replay(
                 assert result.get("timed_out") is True and "started" in result["stdout"], result
             else:
                 assert "may already have run" in result["error"], result
+                assert reply_lost.is_set()
                 assert ready.read_text() == "once"
         if child_pid is not None:
             await poll_until_async(lambda: not process_alive(child_pid), timeout_s=5)

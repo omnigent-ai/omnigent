@@ -214,24 +214,6 @@ async def test_claude_sdk_shell_applies_credential_isolation_before_the_reusable
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool", ["sys_os_read", "sys_os_shell"])
-async def test_only_disposable_shell_dispatch_requests_the_lightweight_launcher(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, tool: str
-) -> None:
-    environments = _fake_environments(monkeypatch, tmp_path)
-    create = Mock(wraps=os_env_module.create_os_environment)
-    monkeypatch.setattr(os_env_module, "create_os_environment", create)
-    result = await _execute_os_env_tool(
-        tool,
-        {"path": "note.txt", "command": "true"},
-        agent_spec=_spec(tmp_path),
-    )
-    assert "error" not in json.loads(result)
-    assert create.call_args.kwargs["disposable_shell"] is (tool == "sys_os_shell")
-    environments[0].close.assert_called_once_with()
-
-
-@pytest.mark.asyncio
 async def test_copy_on_write_shells_still_borrow_the_existing_primary_environment(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

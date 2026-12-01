@@ -1,7 +1,7 @@
 """Run a disposable shell without importing the application dependency tree.
 
 The owner passes this stdlib-only source to Python inside the request sandbox.
-The bootstrap retains the group leader until its owner closes the private socket.
+The bootstrap retains the group leader until its owner acknowledges completion.
 """
 
 from __future__ import annotations
@@ -81,24 +81,25 @@ def _run(control: socket.socket) -> None:
     if _read_frame(control, 128) != f"admit:{token}".encode("ascii"):
         raise ConnectionError("Shell request was not admitted")
     control.settimeout(None)
+    command_exited = threading.Event()
 
     def watch_owner() -> None:
         try:
-            control.recv(1)
-        except OSError:
+            completion = _read_frame(control, 128)
+            if completion == f"complete:{token}".encode("ascii") and command_exited.is_set():
+                return
+        except (OSError, ValueError):
             pass
-        finally:
-            os.killpg(os.getpid(), signal.SIGKILL)
+        os.killpg(os.getpid(), signal.SIGKILL)
 
     watcher = threading.Thread(target=watch_owner, name="shell-owner", daemon=True)
     watcher.start()
     process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, close_fds=True)
     exit_code = process.wait()
+    command_exited.set()
     # Only command descendants can retain output after its direct child exits.
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os.close(1)
-    os.close(2)
+    sys.stdout.close()
+    sys.stderr.close()
     control.sendall(f"exit:{token}:{exit_code}\n".encode("ascii"))
     watcher.join()
 

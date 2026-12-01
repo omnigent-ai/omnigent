@@ -8,7 +8,7 @@ import functools
 import json
 import os
 import secrets
-import select
+import selectors
 import signal
 import socket
 import subprocess
@@ -47,6 +47,24 @@ def _bootstrap_source() -> str:
     return Path(_posix_shell_bootstrap.__file__).read_text(encoding="utf-8")
 
 
+def _stop_launcher(process: subprocess.Popen[bytes]) -> None:
+    """Signal the owned group before reaping its pinned leader."""
+    try:
+        kill_tree(process)
+    finally:
+        try:
+            if process.pid > 1 and process.pid != os.getpgrp():
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    # Darwin may reject signaling a group of zombies.
+                    process.kill()
+        finally:
+            process.wait(timeout=_DRAIN_TIMEOUT_S)
+
+
 class StandaloneShellRequest:
     """Dispose of every shell's brokers and scratch state instead of sharing them."""
 
@@ -69,17 +87,19 @@ class StandaloneShellRequest:
 
     def _send(self, control: socket.socket, frame: bytes, deadline: float) -> None:
         pending = memoryview(frame)
-        while pending:
-            self._check(deadline)
-            if not select.select([], [control], [], _POLL_S)[1]:
-                continue
-            try:
-                sent = control.send(pending)
-            except BlockingIOError:
-                continue
-            if sent <= 0:
-                raise ConnectionError("Shell owner channel ended")
-            pending = pending[sent:]
+        with selectors.DefaultSelector() as readiness:
+            readiness.register(control, selectors.EVENT_WRITE)
+            while pending:
+                self._check(deadline)
+                if not readiness.select(_POLL_S):
+                    continue
+                try:
+                    sent = control.send(pending)
+                except BlockingIOError:
+                    continue
+                if sent <= 0:
+                    raise ConnectionError("Shell owner channel ended")
+                pending = pending[sent:]
 
     def _read_frame(self, control: socket.socket, pending: bytearray) -> bytes | None:
         try:
@@ -140,6 +160,8 @@ class StandaloneShellRequest:
         encoding = None
         exit_code = None
         timed_out = False
+        completed = False
+        outputs = None
         with contextlib.ExitStack() as resources:
             parent, child = socket.socketpair()
             resources.enter_context(parent)
@@ -157,10 +179,12 @@ class StandaloneShellRequest:
                 self._send(parent, configuration, deadline)
                 pending = bytearray()
                 ready = None
-                while ready is None:
-                    self._check(deadline)
-                    if select.select([parent], [], [], _POLL_S)[0]:
-                        ready = self._read_frame(parent, pending)
+                with selectors.DefaultSelector() as readiness:
+                    readiness.register(parent, selectors.EVENT_READ)
+                    while ready is None:
+                        self._check(deadline)
+                        if readiness.select(_POLL_S):
+                            ready = self._read_frame(parent, pending)
                 prefix = f"ready:{token}:".encode("ascii")
                 if not ready.startswith(prefix):
                     raise OSError("Shell bootstrap did not identify this request")
@@ -180,13 +204,16 @@ class StandaloneShellRequest:
                 self._admitted = True
                 self._send(parent, f"admit:{token}\n".encode("ascii"), deadline)
                 deadline = time.monotonic() + timeout
+                next_refresh = time.monotonic()
                 while True:
                     if self.cancelled.is_set():
                         raise RequestCancelled("Shell request was cancelled")
                     if time.monotonic() >= deadline:
                         timed_out = True
                         break
-                    refresh_process_tree(process)
+                    if time.monotonic() >= next_refresh:
+                        refresh_process_tree(process)
+                        next_refresh = time.monotonic() + _POLL_S
                     if exit_code is None:
                         frame = self._read_frame(parent, pending)
                         if frame is not None:
@@ -203,25 +230,26 @@ class StandaloneShellRequest:
                         capture.poll(min(_POLL_S, max(0, deadline - time.monotonic())))
                         and exit_code is not None
                     ):
+                        outputs = capture.result()
+                        if all(output.decoding_error is None for output in outputs):
+                            self._send(
+                                parent,
+                                f"complete:{token}\n".encode("ascii"),
+                                time.monotonic() + _DRAIN_TIMEOUT_S,
+                            )
+                            completed = True
                         break
             finally:
                 if process is not None:
                     try:
-                        # Keep the unreaped group leader pinned until the final signal.
-                        try:
-                            kill_tree(process)
-                        finally:
+                        if completed:
                             try:
-                                if process.pid > 1 and process.pid != os.getpgrp():
-                                    try:
-                                        os.killpg(process.pid, signal.SIGKILL)
-                                    except ProcessLookupError:
-                                        pass
-                                    except PermissionError:
-                                        # Darwin may reject signaling a group of zombies.
-                                        process.kill()
-                            finally:
                                 process.wait(timeout=_DRAIN_TIMEOUT_S)
+                            except BaseException:
+                                _stop_launcher(process)
+                                raise
+                        else:
+                            _stop_launcher(process)
                         if capture is not None:
                             drain_deadline = time.monotonic() + _DRAIN_TIMEOUT_S
                             while time.monotonic() < drain_deadline and not capture.poll(_POLL_S):
@@ -231,7 +259,7 @@ class StandaloneShellRequest:
                             if stream is not None:
                                 stream.close()
         assert capture is not None and encoding is not None
-        stdout, stderr = capture.partial_result()
+        stdout, stderr = capture.partial_result() if outputs is None else outputs
         return ShellRequestResult(
             stdout, stderr, None if timed_out else exit_code, timed_out, encoding
         )

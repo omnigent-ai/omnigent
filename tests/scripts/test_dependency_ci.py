@@ -938,7 +938,11 @@ def test_workflows_connect_selection_to_jobs():
         "test_real_claude_sdk_requests_have_private_relays_and_parent_owned_credentials[darwin-seatbelt]"
         in seatbelt_test["run"]
     )
-    assert "len(cases) != 21 or skipped" in seatbelt_test["run"]
+    assert (
+        "test_high_numbered_control_sockets_support_both_startup_directions"
+        in seatbelt_test["run"]
+    )
+    assert "len(cases) != 22 or skipped" in seatbelt_test["run"]
     for name in ("pytest", "stores-postgres", "stores-cockroachdb", "stores-mysql"):
         assert jobs[name]["needs"] == "scope"
         output = "backend" if name == "pytest" else "database"
