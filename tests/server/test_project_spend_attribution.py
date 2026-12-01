@@ -234,6 +234,59 @@ def test_side_chats_count_for_the_session_they_were_opened_from() -> None:
     ]
 
 
+def test_slack_responders_count_for_the_lead_as_a_slack_part() -> None:
+    from omnigent.server.project_spend_attribution import SessionParents, credit_roles
+
+    owner = "user:owner@example.com"
+    parents = {
+        # Started by the server for one Slack thread: no role, no creator.
+        "thread": SessionParents(slack_responder=True),
+        # A side chat someone opened beside it, and a helper it started.
+        "thread-side": SessionParents(side_chat_source="thread"),
+        "thread-helper": SessionParents(creator="thread"),
+        # A responder that already runs as a role keeps that role.
+        "pm-thread": SessionParents(slack_responder=True),
+        "lead-side": SessionParents(side_chat_source="lead"),
+    }
+    members = {"thread": owner, "lead": LEAD_MEMBER_KEY, "pm-thread": "identity:pm"}
+    rows = [
+        ("thread", DAY, 1, owner),
+        ("thread-side", DAY, 2, owner),
+        ("thread-helper", DAY, 3, WORKERS_MEMBER_KEY),
+        ("pm-thread", DAY, 4, "identity:pm"),
+        ("lead-side", DAY, 5, owner),
+        ("lead", DAY, 6, LEAD_MEMBER_KEY),
+        ("ann", DAY, 7, "user:ann@example.com"),
+    ]
+
+    def credit(**kwargs: str) -> list[tuple[str, str, str]]:
+        resolved, parts = credit_roles(
+            rows,
+            lambda ids: {i: parents[i] for i in ids if i in parents},
+            lambda ids: {i: members[i] for i in ids if i in members},
+            **kwargs,
+        )
+        assert sum(micros for _, _, micros, _ in resolved) == 28
+        return [(root, member, parts[root]) for root, _, _, member in resolved]
+
+    assert credit() == [
+        ("thread", LEAD_MEMBER_KEY, "slack"),
+        ("thread-side", LEAD_MEMBER_KEY, "slack"),
+        ("thread-helper", LEAD_MEMBER_KEY, "slack"),
+        ("pm-thread", "identity:pm", "slack"),
+        ("lead-side", LEAD_MEMBER_KEY, "side_chats"),
+        ("lead", LEAD_MEMBER_KEY, "own"),
+        ("ann", "user:ann@example.com", "own"),
+    ]
+    # Once a project picks another role to answer Slack, its threads count for that role.
+    assert [member for _, member, _ in credit(slack_member="identity:comms")][:4] == [
+        "identity:comms",
+        "identity:comms",
+        "identity:comms",
+        "identity:pm",
+    ]
+
+
 def test_a_roles_parts_sum_to_its_total_to_the_cent() -> None:
     rows = [
         ("lead", DAY, 1_234_567, LEAD_MEMBER_KEY),
@@ -241,25 +294,34 @@ def test_a_roles_parts_sum_to_its_total_to_the_cent() -> None:
         ("helper", DAY, 2_005_000, LEAD_MEMBER_KEY),
         ("helper", "2026-06-09", 5_000, LEAD_MEMBER_KEY),
         ("side", DAY, 1_004_999, LEAD_MEMBER_KEY),
+        ("slack-thread", DAY, 990_000, LEAD_MEMBER_KEY),
         ("pm", DAY, 2_500_000, "identity:pm"),
     ]
-    part_of = {"lead": "own", "old-lead": "own", "helper": "helpers", "side": "side_chats"}
+    part_of = {
+        "lead": "own",
+        "old-lead": "own",
+        "helper": "helpers",
+        "side": "side_chats",
+        "slack-thread": "slack",
+    }
     by_role = {row["name"]: row for row in spend_by_role(rows, {"identity:pm": "PM"}, part_of)}
     lead = by_role["Lead"]
     parts = {part["key"]: round(part["spend_usd"] * 100) for part in lead["parts"]}
-    # 456.9567 + 201 + 100.4999 cents total 758.4566: the floors sum to 757, and the
-    # missing cent goes to the largest remainder, so the parts add up to the role's 758.
-    assert sum(parts.values()) == round(lead["spend_usd"] * 100) == micros_to_cents(7_584_566)
-    assert parts == {"own": 457, "helpers": 201, "side_chats": 100}
+    # 456.9567 + 201 + 100.4999 + 99 cents total 857.4566: the floors sum to 856, and the
+    # missing cent goes to the largest remainder, so the parts add up to the role's 857.
+    assert sum(parts.values()) == round(lead["spend_usd"] * 100) == micros_to_cents(8_574_566)
+    assert parts == {"own": 457, "helpers": 201, "side_chats": 100, "slack": 99}
     assert [part["name"] for part in lead["parts"]] == [
         "Coordination",
         "Helper sessions",
         "Side chats",
+        "Slack",
     ]
     assert by_role["PM"]["parts"] == [
         {"key": "own", "name": "Own sessions", "spend_usd": 2.5},
         {"key": "helpers", "name": "Helper sessions", "spend_usd": 0.0},
         {"key": "side_chats", "name": "Side chats", "spend_usd": 0.0},
+        {"key": "slack", "name": "Slack", "spend_usd": 0.0},
     ]
 
 
@@ -395,16 +457,64 @@ async def test_telemetry_splits_the_leads_spend_into_coordination_helpers_and_si
     }
     lead_parts = {part["name"]: part["spend_usd"] for part in by_role["Lead"]["parts"]}
     # Both Lead sessions' own turns; both Lead sessions' helpers, with the sub-agent.
-    assert lead_parts == {"Coordination": 3.0, "Helper sessions": 12.5, "Side chats": 16.0}
+    assert lead_parts == {
+        "Coordination": 3.0,
+        "Helper sessions": 12.5,
+        "Side chats": 16.0,
+        "Slack": 0.0,
+    }
     assert sum(lead_parts.values()) == by_role["Lead"]["spend_usd"]
     assert [(part["key"], part["spend_usd"]) for part in by_role["PM"]["parts"]] == [
         ("own", 32.0),
         ("helpers", 0.0),
         ("side_chats", 0.25),
+        ("slack", 0.0),
     ]
     assert spend["total_usd"] == sum(row["spend_usd"] for row in spend["by_role"]) == 127.75
     role = (await project_client.get(f"{path}/telemetry", params={"identity_id": pm["id"]})).json()
     assert role["throughput"]["spend_usd"] == 32.25
+
+
+async def test_telemetry_credits_a_slack_responder_and_its_sub_agent_to_the_lead(
+    project_client: httpx.AsyncClient,  # noqa: F811 - imported fixture
+    db_uri: str,
+) -> None:
+    from omnigent.server.slack_responder import responder_label, responder_title
+    from omnigent.stores.conversation_store import SLACK_RESPONDER_LABEL_KEY
+
+    created = (await project_client.post("/v1/projects", json={"name": "zz-slack-split"})).json()
+    path = f"/v1/projects/{created['id']}"
+    conversations = SqlAlchemyConversationStore(db_uri)
+    # As ensure_responder starts one: a plain project session, labeled by the server.
+    responder = conversations.create_conversation(
+        project_id=created["id"], title=responder_title("1700000000.000100")
+    ).id
+    conversations.set_labels(
+        responder, {SLACK_RESPONDER_LABEL_KEY: responder_label(uuid4().hex, "1700000000.000100")}
+    )
+    sub_agent = conversations.create_conversation(
+        kind="sub_agent", parent_conversation_id=responder
+    ).id
+    own_chat = conversations.create_conversation(project_id=created["id"]).id
+    today = datetime.now(UTC).date().isoformat()
+    for session_id, usd in (
+        (created["main_session_id"], 2.0),
+        (responder, 4.0),
+        (sub_agent, 0.5),
+        (own_chat, 8.0),
+    ):
+        conversations.add_session_daily_cost(session_id, today, usd)
+
+    spend = (await project_client.get(f"{path}/telemetry")).json()["spend"]
+    by_role = {row["name"]: row for row in spend["by_role"]}
+    assert {name: row["spend_usd"] for name, row in by_role.items()} == {
+        "People's own chats": 8.0,
+        "Lead": 6.5,
+    }
+    lead_parts = {part["key"]: part["spend_usd"] for part in by_role["Lead"]["parts"]}
+    assert lead_parts == {"own": 2.0, "helpers": 0.0, "side_chats": 0.0, "slack": 4.5}
+    assert sum(lead_parts.values()) == by_role["Lead"]["spend_usd"]
+    assert spend["total_usd"] == 14.5
 
 
 def test_a_turn_keeps_its_ticket_when_the_session_later_works_on_another() -> None:

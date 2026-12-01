@@ -66,6 +66,7 @@ from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    SLACK_RESPONDER_LABEL_KEY,
 )
 
 if TYPE_CHECKING:
@@ -194,17 +195,18 @@ class Throughput(BaseModel):
 class RoleSpendPart(BaseModel):
     """One part of a role's spend."""
 
-    key: Literal["own", "helpers", "side_chats"] = Field(
+    key: Literal["own", "helpers", "side_chats", "slack"] = Field(
         description=(
             "`own`: the role's own sessions' turns (the Lead's coordination, across its "
             "rollovers). `helpers`: sessions they started that aren't a role, with their "
             "sub-agents. `side_chats`: side chats opened from any of those, including the "
-            "role's scheduled runs."
+            "role's scheduled runs. `slack`: the sessions that answered the project's Slack "
+            "threads, with their sub-agents, side chats and helpers (the Lead's)."
         )
     )
     name: str = Field(
-        description="Coordination (the Lead's own turns), Own sessions, Helper sessions or "
-        "Side chats."
+        description="Coordination (the Lead's own turns), Own sessions, Helper sessions, "
+        "Side chats or Slack."
     )
     spend_usd: float
 
@@ -217,7 +219,8 @@ class RoleSpend(BaseModel):
     identity_id: str | None
     spend_usd: float
     parts: list[RoleSpendPart] = Field(
-        description="Own, helpers and side chats, always in that order; they sum to spend_usd."
+        description="Own, helpers, side chats and Slack, always in that order; they sum to "
+        "spend_usd."
     )
 
 
@@ -242,8 +245,9 @@ class TicketSpendSplit(BaseModel):
 class SpendSplit(BaseModel):
     """How the window's spend splits by role and by ticket.
 
-    A helper session without a role counts for the role whose session started it, and a
-    side chat for the session it was opened from; ``by_role`` parts say which.
+    A helper session without a role counts for the role whose session started it, a side
+    chat for the session it was opened from, and a Slack thread's responder for the Lead;
+    ``by_role`` parts say which.
 
     A session-day's spend goes to the tickets that session (or its sub-agents) acted on
     that day, weighted by its events on each. Without any, it's split evenly over the
@@ -480,10 +484,19 @@ def create_project_telemetry_router(
         return daily_trends(inputs, filed, role.ticket_ids, role.session_ids)
 
     def parents(session_ids: list[str]) -> dict[str, SessionParents]:
-        """Each session's creator and side-chat source, from its labels."""
+        """Each session's creator, side-chat source and Slack thread, from its labels.
+
+        All three are server-owned: clients can't set them, and forks drop the side-chat
+        and responder labels.
+        """
         labels = conversation_store.get_labels(
             session_ids,
-            (CREATED_BY_SESSION_LABEL_KEY, SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY),
+            (
+                CREATED_BY_SESSION_LABEL_KEY,
+                SIDE_CHAT_LABEL_KEY,
+                SIDE_CHAT_SOURCE_LABEL_KEY,
+                SLACK_RESPONDER_LABEL_KEY,
+            ),
         )
         found = {
             session_id: SessionParents(
@@ -493,6 +506,7 @@ def create_project_telemetry_router(
                     if values.get(SIDE_CHAT_LABEL_KEY) == "1"
                     else None
                 ),
+                slack_responder=bool(values.get(SLACK_RESPONDER_LABEL_KEY)),
             )
             for session_id, values in labels.items()
         }

@@ -8,12 +8,15 @@ as "People's own chats". A helper session with no role of its own counts for who
 created it, walking ``created_by_session_id`` up to the first session that has one; only
 helpers whose chain ends without one stay "Other agents". A side chat counts for the
 session it was opened from (``omnigent.side_chat.source_id``), so a role's scheduled runs
-and the side chats people open beside the Lead count for that role or the Lead. The rows
-sum to the window's spend.
+and the side chats people open beside the Lead count for that role or the Lead. A Slack
+thread's responder session (the server-owned ``omnigent.slack_responder`` label), with
+its sub-agents, side chats and helpers, counts for the Lead. The rows sum to the
+window's spend.
 
 Each role's spend is split into its own sessions' turns (for the Lead, coordination,
 across every Lead session since rollovers), helper sessions they started (sub-agents
-count for their root), and side chats; the parts sum to the role's total to the cent.
+count for their root), side chats, and Slack threads it answered; the parts sum to the
+role's total to the cent.
 
 **By ticket:** each turn's cost recorded in the usage log (``cost.recorded``) goes, as of
 that moment, to:
@@ -55,12 +58,13 @@ FINISHED_GRACE_S = 30 * 60
 PEOPLE_ROLE = "people"
 SpendRow = tuple[str, str, int, MemberKey]
 #: Where a role's spend came from: its own sessions, the helpers they started, side chats.
-OWN_PART, HELPERS_PART, SIDE_CHATS_PART = "own", "helpers", "side_chats"
-SPEND_PARTS = (OWN_PART, HELPERS_PART, SIDE_CHATS_PART)
+OWN_PART, HELPERS_PART, SIDE_CHATS_PART, SLACK_PART = "own", "helpers", "side_chats", "slack"
+SPEND_PARTS = (OWN_PART, HELPERS_PART, SIDE_CHATS_PART, SLACK_PART)
 _PART_NAMES = {
     OWN_PART: "Own sessions",
     HELPERS_PART: "Helper sessions",
     SIDE_CHATS_PART: "Side chats",
+    SLACK_PART: "Slack",
 }
 _MICROS_PER_CENT = 10_000
 
@@ -144,37 +148,54 @@ MAX_CREATOR_DEPTH = 10
 
 
 class SessionParents(NamedTuple):
-    """The sessions a session's spend can count for: who created it, where it was opened."""
+    """What a session's spend can count for: who created it, where it was opened, and
+    whether it answers a Slack thread (from the server-owned responder label)."""
 
     creator: str | None = None
     side_chat_source: str | None = None
+    slack_responder: bool = False
+
+
+def _slack_role(member: MemberKey | None, slack_member: MemberKey) -> MemberKey:
+    """A Slack responder counts for its own role when it has one, else *slack_member*."""
+    return member if member is not None and member.startswith("identity:") else slack_member
 
 
 def credit_roles(
     rows: list[SpendRow],
     parents_of: Callable[[list[str]], dict[str, SessionParents]],
     member_of: Callable[[list[str]], dict[str, MemberKey]],
+    slack_member: MemberKey = LEAD_MEMBER_KEY,
 ) -> tuple[list[SpendRow], dict[str, str]]:
-    """Re-credit helpers and side chats to their role, and say which part each root is.
+    """Re-credit helpers, side chats and Slack responders to their role, and say which
+    part each root is.
 
     A side chat counts for the session it was opened from; an "Other agents" helper for
     its creator. Either way the walk goes on through further side chats and helpers up to
     the first session with a role of its own (``MAX_CREATOR_DEPTH`` hops); a chain that
-    ends without one keeps the row's own member.
+    ends without one keeps the row's own member. A Slack thread's responder, or a chain
+    reaching one first, counts for the responder's own role if it has one, else
+    *slack_member*, as the ``slack`` part.
 
     :param parents_of: Session IDs to their :class:`SessionParents`, for those with any.
     :param member_of: Session IDs to their member keys.
-    :returns: The re-credited rows, and each root's part: ``side_chats`` for a side chat,
-        ``helpers`` for an "Other agents" session, ``own`` otherwise.
+    :param slack_member: The role that answers the project's Slack threads.
+    :returns: The re-credited rows, and each root's part: ``slack`` under a Slack
+        responder, ``side_chats`` for a side chat, ``helpers`` for an "Other agents"
+        session, ``own`` otherwise.
     """
     roots = sorted({root for root, _, _, _ in rows})
     own = {root: member for root, _, _, member in rows}
     parents = parents_of(roots) if roots else {}
     part_of: dict[str, str] = {}
     current: dict[str, str] = {}
+    resolved: dict[str, MemberKey] = {}
     for root in roots:
         found = parents.get(root, SessionParents())
-        if found.side_chat_source and own[root] != LEAD_MEMBER_KEY:
+        if found.slack_responder:
+            part_of[root] = SLACK_PART
+            resolved[root] = _slack_role(own[root], slack_member)
+        elif found.side_chat_source and own[root] != LEAD_MEMBER_KEY:
             part_of[root] = SIDE_CHATS_PART
             current[root] = found.side_chat_source
         elif own[root] == WORKERS_MEMBER_KEY:
@@ -183,7 +204,6 @@ def credit_roles(
                 current[root] = found.creator
         else:
             part_of[root] = OWN_PART
-    resolved: dict[str, MemberKey] = {}
     seen: dict[str, set[str]] = {root: {root} for root in current}
     for _ in range(MAX_CREATOR_DEPTH):
         current = {root: at for root, at in current.items() if at not in seen[root]}
@@ -197,6 +217,10 @@ def credit_roles(
             seen[root].add(at)
             found = links.get(at, SessionParents())
             member = members.get(at)
+            if found.slack_responder:
+                part_of[root] = SLACK_PART
+                resolved[root] = _slack_role(member, slack_member)
+                continue
             if member is None:
                 continue
             if found.side_chat_source:
