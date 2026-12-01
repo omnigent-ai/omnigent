@@ -86,11 +86,15 @@ def responder_launch_args() -> list[str]:
     """Claude Code args that leave a responder only its allowed Omnigent tools.
 
     No built-in tools (shell, files, web), no MCP server but Omnigent's, and every
-    other tool denied without asking, since nobody is there to approve one.
+    other tool denied without asking, since nobody is there to approve one. The
+    owner's user, project and local settings aren't loaded, so none of their allow
+    rules can widen the list; Omnigent's own settings file still applies.
     """
     return [
         "--permission-mode",
         "dontAsk",
+        "--setting-sources",
+        "",
         "--tools",
         "",
         "--strict-mcp-config",
@@ -319,42 +323,45 @@ async def archive_idle_responders(
     cutoff = now - RESPONDER_IDLE_SECONDS
     archived: list[str] = []
     after: str | None = None
-    for _ in range(20):
-        page = await asyncio.to_thread(
-            conversations.list_conversations,
-            limit=100,
-            after=after,
-            project=project.name,
-            project_owner=project.user_id,
-            owned_by=project.user_id,
-        )
-        for conversation in page.data:
-            label = (conversation.labels or {}).get(SLACK_RESPONDER_LABEL_KEY) or ""
-            if (
-                conversation.project_id != project.id
-                or not label.startswith(prefix)
-                or conversation.archived
-                or conversation.live_status == "running"
-                or conversation.updated_at > cutoff
-            ):
-                continue
-            await asyncio.to_thread(
-                conversations.update_conversation, conversation.id, archived=True
+    # Held while archiving, so a message can't pick a responder this sweep is archiving.
+    lock = _creation_locks.setdefault(binding_id, asyncio.Lock())
+    async with lock:
+        for _ in range(20):
+            page = await asyncio.to_thread(
+                conversations.list_conversations,
+                limit=100,
+                after=after,
+                project=project.name,
+                project_owner=project.user_id,
+                owned_by=project.user_id,
             )
-            state = getattr(app, "state", None)
-            _spawn_archive_stop(
-                conversation.id,
-                conversations,
-                getattr(state, "runner_router", None),
-                getattr(state, "host_registry", None),
-                host_store=getattr(state, "host_store", None),
-                sandbox_config=getattr(state, "sandbox_config", None),
-                host_session_recoverer=getattr(state, "host_session_recoverer", None),
-            )
-            archived.append(normalize_uuid(conversation.id))
-        if not page.has_more or not page.data:
-            break
-        after = page.data[-1].id
+            for conversation in page.data:
+                label = (conversation.labels or {}).get(SLACK_RESPONDER_LABEL_KEY) or ""
+                if (
+                    conversation.project_id != project.id
+                    or not label.startswith(prefix)
+                    or conversation.archived
+                    or conversation.live_status == "running"
+                    or conversation.updated_at > cutoff
+                ):
+                    continue
+                await asyncio.to_thread(
+                    conversations.update_conversation, conversation.id, archived=True
+                )
+                state = getattr(app, "state", None)
+                _spawn_archive_stop(
+                    conversation.id,
+                    conversations,
+                    getattr(state, "runner_router", None),
+                    getattr(state, "host_registry", None),
+                    host_store=getattr(state, "host_store", None),
+                    sandbox_config=getattr(state, "sandbox_config", None),
+                    host_session_recoverer=getattr(state, "host_session_recoverer", None),
+                )
+                archived.append(normalize_uuid(conversation.id))
+            if not page.has_more or not page.data:
+                break
+            after = page.data[-1].id
     return archived
 
 

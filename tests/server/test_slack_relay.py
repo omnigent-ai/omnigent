@@ -315,6 +315,8 @@ def test_a_responder_launches_with_no_built_in_tools_and_only_its_allowed_omnige
     flags = dict(zip(args[::2], args[1::2], strict=False))
     assert flags["--permission-mode"] == "dontAsk"
     assert flags["--tools"] == ""
+    # The owner's own settings never load, so none of their allow rules widen the list.
+    assert flags["--setting-sources"] == ""
     assert "--strict-mcp-config" in args
     allowed = set(args[args.index("--allowedTools") + 1].split(","))
     denied = set(args[args.index("--disallowedTools") + 1].split(","))
