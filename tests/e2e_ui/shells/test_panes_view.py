@@ -245,6 +245,39 @@ def test_a_lone_chat_splits_with_cmd_d(
     )
 
 
+_CHAT_SURFACE_JS = """(selector) => {
+  const style = getComputedStyle(document.querySelector(selector));
+  return {
+    color: style.backgroundColor,
+    image: style.backgroundImage,
+    background: style.getPropertyValue("--background").trim(),
+    foreground: style.getPropertyValue("--foreground").trim(),
+  };
+}"""
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_a_chat_in_a_split_paints_the_lone_chat_cards_colors(
+    page: Page, panes_session: tuple[str, str], scheme: str
+) -> None:
+    """Floating, a split's chat pane shows the lone chat card's surface and theme, not the
+    terminal's."""
+    page.emulate_media(color_scheme=scheme)
+    base_url, session_id = panes_session
+    _open(page, base_url, session_id, floating=True)
+    _select_view(page, "chat")
+    expect(page.get_by_placeholder("Send a message…")).to_be_visible(timeout=30_000)
+    lone = page.evaluate(_CHAT_SURFACE_JS, "[data-main-view] > main[data-session-id]")
+
+    _select_view(page, "terminal")
+    panes = _main_panes(page)
+    agent = _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+    _split_from(page, panes, agent)
+    _select_view(page, "chat")
+    expect(panes.locator("[data-chat-pane-body]")).to_be_visible(timeout=30_000)
+    assert page.evaluate(_CHAT_SURFACE_JS, "[data-chat-pane-body-host]") == lone
+
+
 def test_a_tabs_sidebar_shell_splits_keeps_both_shells_through_a_reload_and_closes_whole(
     page: Page, panes_session: tuple[str, str]
 ) -> None:
