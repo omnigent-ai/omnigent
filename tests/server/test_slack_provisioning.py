@@ -563,7 +563,26 @@ def test_every_page_of_grants_is_read() -> None:
         return httpx.Response(200, json=pages[request.url.params.get("after", "")])
 
     client = AutomationClient(API, transport=httpx.MockTransport(handler))
-    assert _run(client.grants("owner-token", "t1")) == {"a@example.com", "b@example.com"}
+    assert _run(client.grants("owner-token", "t1")) == ({"a@example.com", "b@example.com"}, True)
+
+
+def test_a_partial_grant_read_only_revokes_and_never_loops(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, service, provisioner, project, binding = _setup(db_uri, members=["bo@example.com"])
+    active = _run(provisioner.provision(project, binding, actor_user_id=None))
+    service.grants[active.automation_id] = {"gone@example.com"}
+
+    async def first_page_only(self, token, task_id):
+        return set(service.grants[task_id]), False
+
+    monkeypatch.setattr(slack_provisioning.AutomationClient, "grants", first_page_only)
+    monkeypatch.setattr(slack_provisioning, "_SHARING_RETRY_S", ())
+    _run(_sync(provisioner, project))
+    # Bo's grant may sit on an unread page, so only the person seen to have left changes.
+    assert service.grants[active.automation_id] == set()
+    failed = [e for e in store.audit(project.id) if e.action == "watcher_sharing_failed"]
+    assert "more grants than a sync reads" in failed[0].detail["reason"]
 
 
 def test_a_large_project_is_shared_in_bounded_passes(db_uri: str) -> None:

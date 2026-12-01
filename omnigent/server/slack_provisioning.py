@@ -362,10 +362,11 @@ class AutomationClient:
             raise AutomationError(f"Refusing to unshare the automation from {user_id!r}")
         await self._call("DELETE", f"/{task_id}/permissions/{quote(user_id, safe='@')}", token)
 
-    async def grants(self, token: str | ViaHost, task_id: str) -> set[str]:
-        """Everyone the task is shared with, from at most ``_GRANT_PAGES_MAX`` pages.
+    async def grants(self, token: str | ViaHost, task_id: str) -> tuple[set[str], bool]:
+        """Who the task is shared with, from at most ``_GRANT_PAGES_MAX`` pages.
 
-        Its owner holds no grant and isn't listed.
+        :returns: The grantees read, and whether that's all of them. Its owner holds
+            no grant and isn't listed.
         """
         people: set[str] = set()
         after = ""
@@ -375,8 +376,8 @@ class AutomationClient:
             people.update(str(grant["user_id"]) for grant in page.get("permissions") or [])
             after = str(page.get("next_cursor") or "")
             if not after:
-                break
-        return people
+                return people, True
+        return people, False
 
 
 # How long to wait before retrying a sharing sync that failed, per attempt.
@@ -731,7 +732,7 @@ class SlackProvisioner:
         } - {binding.owner_user_id}
         client, task_id = self._client(binding), _task_id(binding.automation_id)
         token = await self._credential(project, binding)
-        granted = await client.grants(token, task_id)
+        granted, complete = await client.grants(token, task_id)
         # The managed server may store an ID in another case, so IDs compare casefolded.
         # Revokes go first, so a slow grant never delays removing someone who left.
         wanted = {member.casefold() for member in members}
@@ -739,10 +740,17 @@ class SlackProvisioner:
         changes = [
             (user_id, False) for user_id in sorted(granted) if user_id.casefold() not in wanted
         ]
-        changes += [
-            (user_id, True) for user_id in sorted(members) if user_id.casefold() not in has
-        ]
         outcome = _SharingOutcome()
+        if complete:
+            changes += [
+                (user_id, True) for user_id in sorted(members) if user_id.casefold() not in has
+            ]
+        else:
+            # An unread page may already hold a member's grant, so only people seen to
+            # have left are changed, and the pass fails rather than looping on a partial read.
+            outcome.reason = (
+                "the watcher has more grants than a sync reads; only those read were checked"
+            )
         for user_id, grant in changes[:_SHARING_CHANGES_PER_PASS]:
             try:
                 if grant:
@@ -754,7 +762,7 @@ class SlackProvisioner:
                 outcome.reason = str(exc)[:300]
         outcome.more = len(changes) > _SHARING_CHANGES_PER_PASS and outcome.ok
         failed = outcome.revokes_failed + outcome.grants_failed
-        if failed:
+        if not outcome.ok:
             await asyncio.to_thread(
                 self._store.record,
                 project.id,
