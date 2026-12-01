@@ -12,6 +12,7 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { formatKpiValue } from "@/lib/projectKpisApi";
 import {
+  averagedWeekdaysText,
   getProjectStatusItems,
   projectStatusItemsKey,
   type ProjectStatusItem,
@@ -127,7 +128,7 @@ function StatusItemsBody({
         </span>
         {items.sample_size
           ? items.metric === "daily_active_humans"
-            ? ` over ${items.sample_size} weekdays`
+            ? averagedWeekdaysText(items)
             : ` from ${items.sample_size} tickets`
           : ""}
       </p>

@@ -29,6 +29,7 @@ from omnigent.server.project_kpis import (
     series_value,
 )
 from omnigent.server.project_status import MemberTotals, StatusSources, status_period
+from omnigent.server.project_status_items import drilldown
 from tests.server.routes.test_projects_crud import (  # noqa: F401 - pytest fixtures
     _as_user,
     _bind_runner,
@@ -82,6 +83,80 @@ def test_rolling_24h_spend_takes_both_days_it_touches() -> None:
         ).value
         == 4.0
     )
+
+
+def _active(*people_days: tuple[str, str]) -> list[SeriesItem]:
+    return [SeriesItem(_epoch(at), who, "person") for who, at in people_days]
+
+
+# NOW is Tuesday 2026-03-10 12:00 UTC; 03-04 is a Wednesday, 03-07 and 03-08 the weekend.
+_YOUNG_ACTIVITY = _active(
+    ("bea", "2026-03-04T15:00:00"),
+    ("ann", "2026-03-05T09:00:00"),
+    ("ann", "2026-03-09T10:00:00"),
+    ("bea", "2026-03-09T11:00:00"),
+    ("ann", "2026-03-10T09:00:00"),  # today: waits until the day ends
+)
+
+
+def test_daily_active_people_start_at_the_projects_first_day_and_skip_today() -> None:
+    young = MetricSeries("weekday_mean", items=_YOUNG_ACTIVITY, first_day="2026-03-04")
+    month = status_period("30d", NOW)
+    # Weekdays 03-04, 03-05, 03-06 and 03-09 hold 1, 1, 0 and 2 people.
+    assert series_value(young, month.since_epoch, month.until_epoch + 1) == MetricValue(
+        1.0, sample_size=4
+    )
+    # Before: all 22 weekdays from 02-09 through today, mostly before the project existed.
+    before = MetricSeries("weekday_mean", items=_YOUNG_ACTIVITY)
+    assert _window(before, month) != 1.0
+    items = drilldown(young, month, "30d")
+    assert (items["total"], items["sample_size"]) == (1.0, 4)
+    assert (items["averaged_from_day_utc"], items["averaged_to_day_utc"]) == (
+        "2026-03-04",
+        "2026-03-09",
+    )
+    assert [row["reason"] for row in items["excluded"]] == ["Today: counted once the day ends"]
+    assert len(items["items"]) == 4
+    # All time starts at the first day too; a project started today has no finished day yet.
+    assert series_value(young, None, NOW + 1).value == 1.0
+    new = MetricSeries("weekday_mean", items=_YOUNG_ACTIVITY[-1:], first_day="2026-03-10")
+    assert _window(new, month) is None
+
+
+def test_daily_active_people_leave_out_the_unfinished_day_only() -> None:
+    old = MetricSeries("weekday_mean", items=_YOUNG_ACTIVITY, first_day="2025-01-01")
+    week = status_period("7d", NOW)
+    # Weekdays 03-04..03-09 (today left out): 1, 1, 0, 2 people.
+    assert series_value(old, week.since_epoch, week.until_epoch + 1) == MetricValue(
+        1.0, sample_size=4
+    )
+    # A one-day bucket for today keeps its so-far value; finished days are unchanged.
+    today = _epoch("2026-03-10T00:00:00")
+    assert series_value(old, today, NOW + 1) == MetricValue(1.0, sample_size=1)
+    assert series_value(old, today - DAY, today) == MetricValue(2.0, sample_size=1)
+    # 24h counts yesterday in full, including activity before the rolling start.
+    day = status_period("24h", NOW)
+    assert day.since_epoch > _epoch("2026-03-09T10:00:00")
+    assert _window(old, day) == 2.0
+
+
+def test_daily_active_people_of_an_older_project_only_lose_today() -> None:
+    created_long_ago = MetricSeries("weekday_mean", items=_YOUNG_ACTIVITY, first_day="2025-01-01")
+    no_first_day = MetricSeries("weekday_mean", items=_YOUNG_ACTIVITY)
+    month = status_period("30d", NOW)
+    # The window starts after the project did, so only today is left out: 4 people over
+    # the 21 weekdays from 02-09 through 03-09 (before, today's 1 person over 22).
+    assert _window(created_long_ago, month) == round(4 / 21, 1)
+    assert _window(created_long_ago, month) == _window(no_first_day, month)
+    # The trend's full 7 days ending yesterday are unchanged.
+    start = _day_start_epoch("2026-03-03")
+    assert series_value(created_long_ago, start, start + 7 * DAY) == MetricValue(
+        round(4 / 5, 1), sample_size=5
+    )
+
+
+def _day_start_epoch(day: str) -> int:
+    return _epoch(f"{day}T00:00:00")
 
 
 def test_rework_counts_backward_moves_and_reopens_in_the_window() -> None:

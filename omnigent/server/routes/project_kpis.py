@@ -195,6 +195,16 @@ class ProjectStatusItems(BaseModel):
     available: bool = Field(description="False when this server has no source for the metric.")
     total: float | None
     sample_size: int | None
+    averaged_from_day_utc: str | None = Field(
+        default=None,
+        description="Daily active people: the first UTC day averaged (the window's start, "
+        "or the project's first day if later).",
+    )
+    averaged_to_day_utc: str | None = Field(
+        default=None,
+        description="Daily active people: the last UTC day averaged; today is left out "
+        "until it ends.",
+    )
     days: list[ProjectStatusItemDay]
     items: list[ProjectStatusItem]
     excluded: list[ProjectStatusItem] = Field(

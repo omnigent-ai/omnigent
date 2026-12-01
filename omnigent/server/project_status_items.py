@@ -23,7 +23,7 @@ from omnigent.server.project_kpis import (
     item_epoch,
     item_in_range,
     trend_since_day,
-    weekday_mean,
+    weekday_mean_over,
 )
 from omnigent.server.project_status import MemberKey, StatusPeriod, status_period
 from omnigent.server.project_status_spend import micros_to_cents
@@ -120,9 +120,11 @@ def drilldown(
             }
         )
         day += timedelta(days=1)
+    averaged: list[str] = []
     if series.kind == "weekday_mean":
-        # Days with nobody active count as 0, as on the tile.
-        total = weekday_mean(in_range, [str(entry["day_utc"]) for entry in days])
+        # The tile's days: from the project's first day, without an unfinished today; days
+        # with nobody active count as 0.
+        total, averaged = weekday_mean_over(series, in_range, since, until)
     rows: list[dict[str, Any]] = []
     weekend: list[dict[str, Any]] = []
     if series.kind == "distinct":
@@ -137,11 +139,19 @@ def drilldown(
         latest: dict[tuple[str | None, str], SeriesItem] = {}
         for item in sorted(in_range, key=lambda entry: item_epoch(entry) or 0):
             latest[(item_day(item), item.key)] = item
+        counted = set(averaged)
         for (day_utc, _), item in latest.items():
             if day_utc is not None and date.fromisoformat(day_utc).weekday() >= 5:
                 weekend.append({**_row(item, series.kind), "reason": "Weekend: not counted"})
-            else:
+            elif day_utc in counted:
                 rows.append({**_row(item, series.kind), "counted_in_total": True})
+            else:
+                reason = (
+                    "Today: counted once the day ends"
+                    if day_utc == period.today_utc
+                    else "Before the project started: not counted"
+                )
+                weekend.append({**_row(item, series.kind), "reason": reason})
     else:
         rows = [{**_row(item, series.kind), "counted_in_total": True} for item in in_range]
     rows.sort(key=lambda row: (row["day_utc"] or "", row["at"] or 0), reverse=True)
@@ -159,6 +169,9 @@ def drilldown(
         "today_utc": period.today_utc,
         "total": total.value,
         "sample_size": total.sample_size,
+        # The days a weekday mean averaged over, so the drill-down can name them.
+        "averaged_from_day_utc": averaged[0] if averaged else None,
+        "averaged_to_day_utc": averaged[-1] if averaged else None,
         "days": days,
         "items": rows[:ITEMS_MAX],
         "excluded": excluded[:ITEMS_MAX],

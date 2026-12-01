@@ -18,6 +18,7 @@ from omnigent.server.project_kpis import (
     KpiInputs,
     changes_landed_total,
     compute_metrics,
+    day_start,
     has_landed_commits,
     items_in_range,
     load_series,
@@ -355,8 +356,15 @@ def create_project_telemetry_router(
             stage_histories=histories,
             stages=stages,
             history_since=period.since_epoch,
+            # From the window's first day start: daily active people counts each day in full.
             human_activity=functools.cache(
-                lambda: human_activity(request, ticket_store, project, user_id, period.since_epoch)
+                lambda: human_activity(
+                    request,
+                    ticket_store,
+                    project,
+                    user_id,
+                    None if period.since_day_utc is None else day_start(period.since_day_utc),
+                )
             ),
             ticket_labels=functools.cache(
                 lambda: project_status_cache.get_or_compute(

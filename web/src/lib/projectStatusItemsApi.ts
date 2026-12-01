@@ -43,6 +43,18 @@ export interface ProjectStatusItem {
   reason?: string | null;
 }
 
+/** "over 5 weekdays, 11-24 to 11-28": the days a daily-active-people total averaged. */
+export function averagedWeekdaysText(items: ProjectStatusItems): string {
+  const count = items.sample_size ?? 0;
+  const span =
+    items.averaged_from_day_utc && items.averaged_to_day_utc
+      ? items.averaged_from_day_utc === items.averaged_to_day_utc
+        ? `, ${items.averaged_from_day_utc.slice(5)}`
+        : `, ${items.averaged_from_day_utc.slice(5)} to ${items.averaged_to_day_utc.slice(5)}`
+      : "";
+  return ` over ${count} ${count === 1 ? "weekday" : "weekdays"}${span}`;
+}
+
 export interface ProjectStatusItems {
   object: "project.status_items";
   project_id: string;
@@ -55,6 +67,9 @@ export interface ProjectStatusItems {
   available: boolean;
   total: number | null;
   sample_size: number | null;
+  /** Daily active people: the first and last UTC day averaged (today waits until it ends). */
+  averaged_from_day_utc?: string | null;
+  averaged_to_day_utc?: string | null;
   days: { day_utc: string; value: number | null; items: number }[];
   items: ProjectStatusItem[];
   excluded: ProjectStatusItem[];

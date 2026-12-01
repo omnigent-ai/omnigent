@@ -127,13 +127,17 @@ async def test_kpis_and_insights_count_people_not_agents(
             f"{path}/status/items", params={"metric": "daily_active_humans", "range": "7d"}
         )
     ).json()
-    # Today may be a weekend day, which is listed as left out rather than counted.
+    # Today's activity is listed as left out until the day ends (or as a weekend day).
     people = [*items["items"], *items["excluded"]]
     assert {row["id"] for row in people} == {"local"}
     assert all(row["kind"] == "person" for row in people)
-    assert rows["daily_active_humans"]["value"] == items["total"]
-    # One person active today, averaged over the window's weekdays.
-    assert items["total"] == (round(1 / 5, 1) if weekday_today else 0)
+    assert items["items"] == []
+    reason = "Today: counted once the day ends" if weekday_today else "Weekend: not counted"
+    assert {row["reason"] for row in items["excluded"]} == {reason}
+    # The project started today, so no finished day has been averaged yet.
+    assert items["total"] is None
+    assert rows["daily_active_humans"]["value"] is None
+    assert rows["daily_active_humans"]["status"] == "no_data"
     # No spend recorded yet: $0 over the one finished ticket.
     assert rows["spend_per_finished_ticket_usd"]["value"] == 0
     throughput = (await project_client.get(f"{path}/telemetry")).json()["throughput"]

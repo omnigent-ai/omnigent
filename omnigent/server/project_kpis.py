@@ -17,6 +17,8 @@ the on-target check uses (today is still in progress, so it's left out).
   days with nobody active counting as 0), of distinct people active that day: anyone who
   filed, commented on, moved or labeled a ticket by hand, or sent a message in a project
   session. Agents' actions don't count. Over 7 days it's the weekday 7-day rolling average.
+  Only days from the project's creation day count, each day in full, and a range ending
+  partway through a day leaves that unfinished day out (unless it's the only day).
 - ``spend_per_finished_ticket_usd`` is the range's spend divided by distinct tickets
   moved into a completed stage in it; no spend is counted twice (see the spend source).
   Spend is per UTC day, so a rolling 24h range takes the spend of both days it touches.
@@ -130,6 +132,8 @@ class MetricSeries:
         (reported in dollars, rounded to cents once), ``median``/``p90`` aggregate values.
     :param window_value: Overrides the window's value when a source has only a total.
     :param dated: ``False`` when the items aren't known, so per-day values can't be given.
+    :param first_day: For ``weekday_mean``, the first UTC day that counts (the project's
+        creation day); earlier days aren't averaged.
     """
 
     kind: SeriesKind
@@ -138,6 +142,7 @@ class MetricSeries:
     available: bool = True
     dated: bool = True
     window_value: MetricValue | None = None
+    first_day: str | None = None
 
 
 UNAVAILABLE_SERIES = MetricSeries("distinct", available=False, dated=False)
@@ -163,6 +168,11 @@ class KpiInputs:
 def _day_start(day_utc: str) -> int:
     parsed = date.fromisoformat(day_utc)
     return int(datetime(parsed.year, parsed.month, parsed.day, tzinfo=UTC).timestamp())
+
+
+def day_start(day_utc: str) -> int:
+    """Epoch seconds at the start of the UTC day ``YYYY-MM-DD``."""
+    return _day_start(day_utc)
 
 
 def _in_range(epoch: int | None, since: int | None, until: int) -> bool:
@@ -261,14 +271,36 @@ def _range_days(series: MetricSeries, since: int | None, until: int) -> list[str
     ]
 
 
+def averaged_days(series: MetricSeries, since: int | None, until: int) -> list[str]:
+    """The UTC days a ``weekday_mean`` averages over ``[since, until)``.
+
+    Every day the range touches, from the series' first day, leaving out a last day the
+    range ends partway through (today, for a window), unless it's the range's only day.
+    """
+    days = _range_days(series, since, until)
+    if len(days) > 1 and until % DAY:
+        days = days[:-1]
+    if series.first_day is not None:
+        days = [day for day in days if day >= series.first_day]
+    return days
+
+
+def weekday_mean_over(
+    series: MetricSeries, items: Iterable[SeriesItem], since: int | None, until: int
+) -> tuple[MetricValue, list[str]]:
+    """*items*' weekday mean over the averaged days, each day counted in full, and those days."""
+    days = averaged_days(series, since, until)
+    counted = set(days)
+    return weekday_mean([item for item in items if item_day(item) in counted], days), days
+
+
 def series_value(series: MetricSeries, since: int | None, until: int) -> MetricValue:
     """The series' value over ``[since, until)``; ``since=None`` has no lower bound."""
     if not series.available:
         return UNAVAILABLE_VALUE
-    items = items_in_range(series, since, until)
     if series.kind == "weekday_mean":
-        return weekday_mean(items, _range_days(series, since, until))
-    return aggregate(series.kind, items)
+        return weekday_mean_over(series, series.items, since, until)[0]
+    return aggregate(series.kind, items_in_range(series, since, until))
 
 
 MemberOfMove = Callable[[dict[str, Any]], "MemberKey | None"]
@@ -675,12 +707,19 @@ def load_series(
         if inputs.human_activity is None:
             series["daily_active_humans"] = UNAVAILABLE_SERIES
         else:
+            created = getattr(project, "created_at", None)
             series["daily_active_humans"] = MetricSeries(
                 "weekday_mean",
                 items=[
                     SeriesItem(at, user_id, "person", member=user_member_key(user_id))
                     for user_id, at in inputs.human_activity()
                 ],
+                # Days before the project existed would only add zeros.
+                first_day=(
+                    None
+                    if created is None
+                    else datetime.fromtimestamp(created, tz=UTC).date().isoformat()
+                ),
             )
     if "spend_per_finished_ticket_usd" in wanted:
         parts = load_series(["spend_usd", "tickets_shipped"], inputs, member_of)
