@@ -35,13 +35,15 @@ _LIVE_LINUX = (
 )
 
 
-def _spec(cwd: Path, *, write_paths: list[str] | None = None) -> AgentSpec:
+def _spec(
+    cwd: Path, *, write_paths: list[str] | None = None, backend: str = "linux_bwrap"
+) -> AgentSpec:
     return AgentSpec(
         spec_version=1,
         os_env=OSEnvSpec(
             type="caller_process",
             cwd=str(cwd),
-            sandbox=OSEnvSandboxSpec(type="linux_bwrap", write_paths=write_paths),
+            sandbox=OSEnvSandboxSpec(type=backend, write_paths=write_paths),
         ),
     )
 
@@ -211,6 +213,59 @@ async def test_claude_sdk_shell_applies_credential_isolation_before_the_reusable
         await registry.cleanup_session("sdk-shell")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["sys_os_read", "sys_os_shell"])
+async def test_only_disposable_shell_dispatch_requests_the_lightweight_launcher(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, tool: str
+) -> None:
+    environments = _fake_environments(monkeypatch, tmp_path)
+    create = Mock(wraps=os_env_module.create_os_environment)
+    monkeypatch.setattr(os_env_module, "create_os_environment", create)
+    result = await _execute_os_env_tool(
+        tool,
+        {"path": "note.txt", "command": "true"},
+        agent_spec=_spec(tmp_path),
+    )
+    assert "error" not in json.loads(result)
+    assert create.call_args.kwargs["disposable_shell"] is (tool == "sys_os_shell")
+    environments[0].close.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_copy_on_write_shells_still_borrow_the_existing_primary_environment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.entities import DEFAULT_ENVIRONMENT_ID
+    from omnigent.inner.datamodel import WritePathSpec
+
+    spec = _spec(tmp_path)
+    assert spec.os_env is not None and spec.os_env.sandbox is not None
+    spec.os_env.sandbox.write_paths = [WritePathSpec(".", copy_on_write=True)]
+    primary = Mock(spec=OSEnvironment)
+    primary.shell = AsyncMock(return_value={"stdout": "primary", "exit_code": 0})
+    registry = Mock(spec=SessionResourceRegistry)
+    registry.resolve_environment.return_value = primary
+    registry.lease_tool_environment = AsyncMock(side_effect=AssertionError("unexpected lease"))
+    create = Mock(side_effect=AssertionError("unexpected disposable environment"))
+    monkeypatch.setattr(os_env_module, "create_os_environment", create)
+    for _ in range(2):
+        assert json.loads(
+            await _execute_os_env_tool(
+                "sys_os_shell",
+                {"command": "true"},
+                agent_spec=spec,
+                conversation_id="cow-shell",
+                resource_registry=registry,
+            )
+        ) == {"stdout": "primary", "exit_code": 0}
+    assert primary.shell.await_count == 2
+    assert registry.resolve_environment.call_count == 2
+    registry.resolve_environment.assert_called_with("cow-shell", DEFAULT_ENVIRONMENT_ID, spec)
+    registry.lease_tool_environment.assert_not_awaited()
+    primary.close.assert_not_called()
+    create.assert_not_called()
+
+
 async def _helper_process(
     registry: SessionResourceRegistry, spec: AgentSpec
 ) -> subprocess.Popen[str]:
@@ -374,21 +429,39 @@ async def test_real_runner_shell_requests_retire_descendants_and_keep_only_clean
             os.close(descriptor)
 
 
-@pytest.mark.skipif(not _LIVE_LINUX, reason="requires Linux and Bubblewrap")
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param(
+            "linux_bwrap",
+            marks=pytest.mark.skipif(not _LIVE_LINUX, reason="requires Linux and Bubblewrap"),
+            id="linux-bwrap",
+        ),
+        pytest.param(
+            "darwin_seatbelt",
+            marks=pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS Seatbelt"),
+            id="darwin-seatbelt",
+        ),
+    ],
+)
 @pytest.mark.asyncio
 @pytest.mark.timeout(60)
 async def test_real_claude_sdk_requests_have_private_relays_and_parent_owned_credentials(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, backend: str
 ) -> None:
-    from omnigent.inner import _bwrap_shell_request as shell_request
     from omnigent.inner.claude_model_access import ClaudeModelAccess
+
+    if backend == "linux_bwrap":
+        from omnigent.inner import _bwrap_shell_request as shell_request
+    else:
+        from omnigent.inner import _posix_shell_request as shell_request
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     source = tmp_path / "synthetic-credential.json"
     source.write_text("synthetic-parent-only-secret")
     (workspace / "note.txt").write_text("ready\n")
-    spec = _spec(workspace)
+    spec = _spec(workspace, backend=backend)
     canonical_module = Path(shell_request.__file__).resolve()
     alias = tmp_path / "runtime-link"
     alias.symlink_to(canonical_module.parent, target_is_directory=True)
@@ -396,7 +469,8 @@ async def test_real_claude_sdk_requests_have_private_relays_and_parent_owned_cre
     monkeypatch.setattr(shell_request, "__file__", str(alias_module))
     assert spec.os_env is not None and spec.os_env.sandbox is not None
     spec.os_env.sandbox.read_paths = [str(workspace), str(canonical_module.parents[2])]
-    _require_request_launcher(spec, workspace)
+    if backend == "linux_bwrap":
+        _require_request_launcher(spec, workspace)
     access = ClaudeModelAccess(
         "https://api.anthropic.com",
         "x-api-key",
@@ -420,6 +494,16 @@ async def test_real_claude_sdk_requests_have_private_relays_and_parent_owned_cre
         start(helper)
 
     monkeypatch.setattr(_HelperProcessClient, "_start_locked", record_start)
+    request_owners: list[_HelperProcessClient] = []
+    request_tokens: list[str | None] = []
+    spawn = _HelperProcessClient._spawn_standalone_shell
+
+    def observe_request(owner: _HelperProcessClient, *args: object) -> subprocess.Popen[bytes]:
+        request_owners.append(owner)
+        request_tokens.append(owner._egress_auth_token)
+        return spawn(owner, *args)
+
+    monkeypatch.setattr(_HelperProcessClient, "_spawn_standalone_shell", observe_request)
     registry = SessionResourceRegistry()
     execute = partial(
         _execute_os_env_tool,
@@ -484,6 +568,14 @@ print(json.dumps({
         assert len(starts) == 1
         assert await _helper_process(registry, spec) is original
         assert original.poll() is None
+        if backend == "darwin_seatbelt":
+            assert len(request_owners) == len(set(request_tokens)) == 2
+            assert (
+                None not in request_tokens and starts[0]._egress_auth_token not in request_tokens
+            )
+            assert all(
+                owner._tmpdir is None and owner._egress_handle is None for owner in request_owners
+            )
         upstream.assert_not_awaited()
     finally:
         await registry.cleanup_session("live-shell")

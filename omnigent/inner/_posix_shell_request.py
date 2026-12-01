@@ -1,0 +1,230 @@
+"""Own one disposable POSIX shell independently of the reusable file helper."""
+
+from __future__ import annotations
+
+import codecs
+import contextlib
+import functools
+import json
+import os
+import secrets
+import select
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+from . import _posix_shell_bootstrap
+from ._bounded_output import BoundedPipeCapture
+from ._proc import kill_tree, refresh_process_tree, remember_process_group
+from ._shell_request import RequestCancelled, ShellRequestResult
+from .sandbox import SandboxPolicy, get_backend
+
+_POLL_S = 0.05
+_STARTUP_TIMEOUT_S = 10.0
+_DRAIN_TIMEOUT_S = 2.0
+
+
+def supports_standalone_shell(policy: SandboxPolicy) -> bool:
+    """Leave namespace, copy-on-write and other backend lifecycles unchanged."""
+    return (
+        os.name == "posix"
+        and (
+            not policy.active
+            or (sys.platform == "darwin" and policy.backend_type == "darwin_seatbelt")
+        )
+        and not policy.copy_on_write_roots
+        and policy.copy_on_write_namespace is None
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _bootstrap_source() -> str:
+    return Path(_posix_shell_bootstrap.__file__).read_text(encoding="utf-8")
+
+
+class StandaloneShellRequest:
+    """Dispose of every shell's brokers and scratch state instead of sharing them."""
+
+    def __init__(self) -> None:
+        self.cancelled = threading.Event()
+        self._admitted = False
+
+    @property
+    def admitted(self) -> bool:
+        return self._admitted
+
+    def cancel(self) -> None:
+        self.cancelled.set()
+
+    def _check(self, deadline: float) -> None:
+        if self.cancelled.is_set():
+            raise RequestCancelled("Shell request was cancelled")
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Shell request startup timed out")
+
+    def _send(self, control: socket.socket, frame: bytes, deadline: float) -> None:
+        pending = memoryview(frame)
+        while pending:
+            self._check(deadline)
+            if not select.select([], [control], [], _POLL_S)[1]:
+                continue
+            try:
+                sent = control.send(pending)
+            except BlockingIOError:
+                continue
+            if sent <= 0:
+                raise ConnectionError("Shell owner channel ended")
+            pending = pending[sent:]
+
+    def _read_frame(self, control: socket.socket, pending: bytearray) -> bytes | None:
+        try:
+            chunk = control.recv(1025 - len(pending))
+        except BlockingIOError:
+            return None
+        if not chunk:
+            raise ConnectionError("Shell bootstrap channel ended")
+        pending.extend(chunk)
+        if len(pending) > 1024:
+            raise OSError("Shell bootstrap returned an oversized frame")
+        if b"\n" not in pending:
+            return None
+        if not pending.endswith(b"\n") or b"\n" in pending[:-1]:
+            raise OSError("Shell bootstrap returned an invalid frame")
+        frame = bytes(pending[:-1])
+        pending.clear()
+        return frame
+
+    def run(
+        self,
+        *,
+        argv: list[str],
+        cwd: Path,
+        policy: SandboxPolicy,
+        launcher_env: dict[str, str],
+        command_env: dict[str, str],
+        timeout: int,
+        max_output: int,
+        spawn: Callable[[list[str], dict[str, str], tuple[int, ...]], subprocess.Popen[bytes]],
+    ) -> ShellRequestResult:
+        if not supports_standalone_shell(policy):
+            raise OSError("Standalone shell support changed before launch")
+        if self._admitted:
+            raise RuntimeError("A shell request can only run once")
+        deadline = time.monotonic() + _STARTUP_TIMEOUT_S
+        self._check(deadline)
+        token = secrets.token_hex(32)
+        config: dict[str, object] = {
+            "token": token,
+            "argv": argv,
+            "cwd": str(cwd),
+            "env": command_env,
+        }
+        if policy.egress_relay_port is not None or policy.egress_socket_path is not None:
+            if policy.egress_relay_port is None or policy.egress_socket_path is None:
+                raise ValueError("Shell request needs complete egress relay configuration")
+            config["relay"] = {
+                "source": str(Path(__file__).resolve().with_name("egress") / "relay.py"),
+                "port": policy.egress_relay_port,
+                "socket_path": policy.egress_socket_path,
+            }
+        configuration = json.dumps(config).encode("utf-8") + b"\n"
+        if len(configuration) > _posix_shell_bootstrap._MAX_CONFIG_BYTES:
+            raise ValueError("Shell request configuration is too large")
+        process = None
+        capture = None
+        encoding = None
+        exit_code = None
+        timed_out = False
+        with contextlib.ExitStack() as resources:
+            parent, child = socket.socketpair()
+            resources.enter_context(parent)
+            resources.enter_context(child)
+            parent.setblocking(False)
+            wrapped = [sys.executable, "-P", "-c", _bootstrap_source(), str(child.fileno())]
+            if policy.active:
+                backend = get_backend(policy.backend_type)
+                backend.prepare_launcher_filesystem(policy, cwd)
+                wrapped = backend.wrap_launcher_argv(wrapped, policy, cwd)
+            try:
+                process = spawn(wrapped, launcher_env, (child.fileno(),))
+                child.close()
+                remember_process_group(process)
+                self._send(parent, configuration, deadline)
+                pending = bytearray()
+                ready = None
+                while ready is None:
+                    self._check(deadline)
+                    if select.select([parent], [], [], _POLL_S)[0]:
+                        ready = self._read_frame(parent, pending)
+                prefix = f"ready:{token}:".encode("ascii")
+                if not ready.startswith(prefix):
+                    raise OSError("Shell bootstrap did not identify this request")
+                try:
+                    encoding = ready[len(prefix) :].decode("ascii")
+                    if not 1 <= len(encoding) <= 128:
+                        raise ValueError("Invalid encoding length")
+                    codecs.lookup(encoding)
+                except (LookupError, UnicodeError, ValueError) as exc:
+                    raise OSError("Shell bootstrap returned an invalid encoding") from exc
+                capture = BoundedPipeCapture(
+                    process.stdout, process.stderr, encoding=encoding, max_chars=max_output
+                )
+                resources.callback(capture.close)
+                # A partial admission may already have run; it is never replayable.
+                self._check(deadline)
+                self._admitted = True
+                self._send(parent, f"admit:{token}\n".encode("ascii"), deadline)
+                deadline = time.monotonic() + timeout
+                while True:
+                    if self.cancelled.is_set():
+                        raise RequestCancelled("Shell request was cancelled")
+                    if time.monotonic() >= deadline:
+                        timed_out = True
+                        break
+                    refresh_process_tree(process)
+                    if exit_code is None:
+                        frame = self._read_frame(parent, pending)
+                        if frame is not None:
+                            prefix = f"exit:{token}:".encode("ascii")
+                            if not frame.startswith(prefix):
+                                raise OSError("Shell bootstrap returned an invalid result")
+                            try:
+                                exit_code = int(frame[len(prefix) :])
+                            except ValueError as exc:
+                                raise OSError(
+                                    "Shell bootstrap returned an invalid exit status"
+                                ) from exc
+                    if (
+                        capture.poll(min(_POLL_S, max(0, deadline - time.monotonic())))
+                        and exit_code is not None
+                    ):
+                        break
+            finally:
+                if process is not None:
+                    try:
+                        # Keep the unreaped group leader pinned until the final signal.
+                        try:
+                            kill_tree(process)
+                        finally:
+                            if process.pid > 1 and process.pid != os.getpgrp():
+                                with contextlib.suppress(ProcessLookupError):
+                                    os.killpg(process.pid, signal.SIGKILL)
+                            process.wait(timeout=_DRAIN_TIMEOUT_S)
+                        if capture is not None:
+                            drain_deadline = time.monotonic() + _DRAIN_TIMEOUT_S
+                            while time.monotonic() < drain_deadline and not capture.poll(_POLL_S):
+                                pass
+                    finally:
+                        for stream in (process.stdin, process.stdout, process.stderr):
+                            if stream is not None:
+                                stream.close()
+        assert capture is not None and encoding is not None
+        stdout, stderr = capture.partial_result()
+        return ShellRequestResult(
+            stdout, stderr, None if timed_out else exit_code, timed_out, encoding
+        )
