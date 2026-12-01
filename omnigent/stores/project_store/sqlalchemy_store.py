@@ -79,7 +79,7 @@ from omnigent.stores.project_store.access import (
     SHARE_ROLES,
     ProjectRole,
     accessible_project_ids,
-    find_share,
+    matching_shares,
     project_role,
     same_user_id,
 )
@@ -1155,7 +1155,8 @@ class SqlAlchemyProjectStore(ProjectStore):
                 raise OmnigentError(
                     "The owner already has access to this project", code=ErrorCode.INVALID_INPUT
                 )
-            existing = find_share(session, current_workspace_id(), project_id, member_id)
+            variants = matching_shares(session, current_workspace_id(), project_id, member_id)
+            existing = variants[0] if variants else None
             if existing is None:
                 existing = SqlProjectShare(
                     workspace_id=current_workspace_id(),
@@ -1167,9 +1168,10 @@ class SqlAlchemyProjectStore(ProjectStore):
                 )
                 session.add(existing)
                 session.flush()
-            elif caller_role == "owner" and existing.role != role:
+            elif caller_role == "owner" and any(share.role != role for share in variants):
                 # A Manager re-inviting someone never changes their role.
-                existing.role = role
+                for share in variants:
+                    share.role = role
                 session.flush()
             invalidate_after_commit(session, project_id)
             return self._share_entity(existing)
@@ -1184,13 +1186,15 @@ class SqlAlchemyProjectStore(ProjectStore):
         def write(session: Session) -> ProjectShare:
             require_active_account(session, user_id)
             self._require_owner(session, project_id, user_id, action="change a member's role")
-            existing = find_share(session, current_workspace_id(), project_id, member_id)
-            if existing is None:
+            variants = matching_shares(session, current_workspace_id(), project_id, member_id)
+            if not variants:
                 raise OmnigentError("Share not found", code=ErrorCode.NOT_FOUND)
-            if existing.role != role:
-                existing.role = role
+            # Older shares may name one person in several letter cases; they move together.
+            if any(share.role != role for share in variants):
+                for share in variants:
+                    share.role = role
                 session.flush()
-            return self._share_entity(existing)
+            return self._share_entity(variants[0])
 
         return run_write_transaction(self._session_immediate, "set_project_share_role", write)
 
@@ -1198,14 +1202,16 @@ class SqlAlchemyProjectStore(ProjectStore):
         def write(session: Session) -> bool:
             require_active_account(session, user_id)
             _, caller_role = self._require_share_manager(session, project_id, user_id)
-            existing = find_share(session, current_workspace_id(), project_id, member_id)
-            if existing is None:
+            variants = matching_shares(session, current_workspace_id(), project_id, member_id)
+            if not variants:
                 return False
-            if caller_role != "owner" and existing.role != "member":
+            if caller_role != "owner" and any(share.role != "member" for share in variants):
                 raise OmnigentError(
                     "Only the project owner can remove a Manager", code=ErrorCode.FORBIDDEN
                 )
-            session.delete(existing)
+            # Removing someone revokes every letter-case spelling of their share.
+            for share in variants:
+                session.delete(share)
             session.flush()
             invalidate_after_commit(session, project_id)
             return True

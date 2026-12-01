@@ -796,6 +796,45 @@ def test_a_share_matches_its_member_in_any_letter_case(store: SqlAlchemyProjectS
     assert store.get(pid, user_id=signed_in) is None
 
 
+def test_older_shares_in_two_letter_cases_change_and_go_together(
+    store: SqlAlchemyProjectStore,
+) -> None:
+    """Shares saved before case-insensitive matching may name one person twice; both move."""
+    from omnigent.db.db_models import SqlProjectShare, current_workspace_id
+
+    pid = _uid("twice")
+    store.create(pid, "Twice", "alice@example.com")
+    store.add_share(pid, "bob@example.com", user_id="alice@example.com")
+    with store._session("seed_case_variant_share") as session:
+        session.add(
+            SqlProjectShare(
+                workspace_id=current_workspace_id(),
+                project_id=pid,
+                user_id="Bob@example.com",
+                created_at=1,
+                created_by="alice@example.com",
+                role="member",
+            )
+        )
+        session.commit()
+
+    store.add_share(pid, "BOB@example.com", user_id="alice@example.com", role="manager")
+    roles = {
+        share.user_id: share.role for share in store.list_shares(pid, user_id="alice@example.com")
+    }
+    assert roles == {"bob@example.com": "manager", "Bob@example.com": "manager"}
+    store.set_share_role(pid, "bob@example.com", "member", user_id="alice@example.com")
+    roles = {
+        share.user_id: share.role for share in store.list_shares(pid, user_id="alice@example.com")
+    }
+    assert roles == {"bob@example.com": "member", "Bob@example.com": "member"}
+
+    assert store.remove_share(pid, "bob@example.com", user_id="alice@example.com")
+    assert store.list_shares(pid, user_id="alice@example.com") == []
+    for signed_in in ("bob@example.com", "Bob@example.com"):
+        assert store.get(pid, user_id=signed_in) is None
+
+
 def test_manager_invites_and_removes_members_but_not_managers(
     store: SqlAlchemyProjectStore,
 ) -> None:

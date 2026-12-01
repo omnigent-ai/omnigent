@@ -62,6 +62,22 @@ def find_share(
     )
 
 
+def matching_shares(
+    session: Session, workspace_id: int, project_id: str, user_id: str
+) -> list[SqlProjectShare]:
+    """Every share of a project naming *user_id* in any letter case, an exact match first."""
+    rows = session.scalars(
+        select(SqlProjectShare)
+        .where(
+            SqlProjectShare.workspace_id == workspace_id,
+            SqlProjectShare.project_id == project_id,
+            same_member(SqlProjectShare.user_id, user_id),
+        )
+        .order_by(asc(SqlProjectShare.created_at), asc(SqlProjectShare.user_id))
+    ).all()
+    return sorted(rows, key=lambda share: share.user_id != user_id)
+
+
 def project_role(
     session: Session, row: SqlProject | None, user_id: str | None
 ) -> ProjectRole | None:
