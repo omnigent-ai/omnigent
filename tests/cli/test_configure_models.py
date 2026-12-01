@@ -2240,7 +2240,7 @@ def test_overview_dispatches_to_correct_manager(
 
 
 @pytest.mark.parametrize(
-    ("onboarded", "status"), [(False, "✗ Not signed in"), (True, "✓ Signed in")]
+    ("onboarded", "status"), [(False, "✗ Not signed in"), (True, "✓ Signed in (work)")]
 )
 def test_overview_genie_row_reports_genie_sign_in(
     isolated_config, monkeypatch, onboarded: bool, status: str
@@ -2256,6 +2256,10 @@ def test_overview_genie_row_reports_genie_sign_in(
         lambda key, **_kwargs: key == "genie",
     )
     monkeypatch.setattr("omnigent.onboarding.harness_install.genie_onboarded", lambda: onboarded)
+    monkeypatch.setattr(
+        "omnigent.onboarding.harness_install.genie_workspace",
+        lambda: ("https://workspace.example.com", "work"),
+    )
     options, selectable, _descriptions, _compact, _max_visible = _capture_setup_overview(
         monkeypatch
     )
