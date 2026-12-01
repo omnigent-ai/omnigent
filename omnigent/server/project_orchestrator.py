@@ -133,7 +133,23 @@ def _snippet(text: Any) -> str:
     return flat if len(flat) <= _SNIPPET_CHARS else flat[: _SNIPPET_CHARS - 1] + "…"
 
 
+def _person_who_acted(event: dict[str, Any]) -> str | None:
+    """Who made a person's event, as the digest names them; ``None`` for an agent's."""
+    if event.get("session_id") is not None or event.get("agent_id") is not None:
+        return None
+    user_id = event.get("user_id")
+    owner = event.get("project_owner")
+    return "the owner" if not user_id or user_id == owner else str(user_id)
+
+
 def _digest_part(event: dict[str, Any]) -> str:
+    part = _digest_action(event)
+    who = _person_who_acted(event)
+    # A person's edit can need a follow-up, so it never reads as agent chatter.
+    return f"{part} by {who}" if who and event["kind"] != "comment" else part
+
+
+def _digest_action(event: dict[str, Any]) -> str:
     kind, payload = event["kind"], event["payload"]
     if kind == "comment" and event.get("session_id") is None and event.get("agent_id") is None:
         return "person's comment, answered by its worker"
@@ -212,10 +228,19 @@ def ticket_batch_message(
             "Use the orchestrator skill to handle it.\n\n" + sections[0]
         )
     if batched:
+        plural = "" if len(batched) == 1 else "s"
+        by_people = any(
+            _person_who_acted(event) and event["kind"] != "comment" for event in batched
+        )
         sections.append(
-            f"Digest of {len(batched)} background update"
-            f"{'' if len(batched) == 1 else 's'} (agent notes, outputs and edits). "
-            "Read a ticket only if a line needs action:\n"
+            (
+                f"Digest of {len(batched)} update{plural}, including edits people made "
+                '(marked "by …"; check whether any needs you to act). Unmarked lines are '
+                "agent notes, outputs and edits. Read a ticket only if a line needs action:\n"
+                if by_people
+                else f"Digest of {len(batched)} background update{plural} (agent notes, "
+                "outputs and edits). Read a ticket only if a line needs action:\n"
+            )
             + "\n".join(ticket_digest_lines(batched))
         )
     header = (

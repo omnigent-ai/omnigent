@@ -271,6 +271,46 @@ def test_worker_turn_on_a_completed_ticket_says_how_to_reopen_or_follow_up():
     assert "thank-you" in text
 
 
+def test_a_digest_names_the_people_whose_edits_it_carries():
+    from omnigent.server.project_orchestrator import ticket_batch_message
+
+    def event(ticket: str, kind: str, payload: dict, **actor: str) -> dict:
+        return {
+            "ticket_id": ticket,
+            "ticket_title": ticket.title(),
+            "kind": kind,
+            "payload": payload,
+            "urgent": False,
+            "user_id": actor.get("user_id", "owner@example.com"),
+            "session_id": actor.get("session_id"),
+            "agent_id": actor.get("agent_id"),
+            "project_owner": "owner@example.com",
+        }
+
+    moved = {"changes": {"stage_id": "in_progress"}}
+    text = ticket_batch_message(
+        "p1",
+        [
+            event("export", "created", {"title": "Export"}),
+            event("export", "updated", moved),
+            event("theme", "updated", moved, user_id="member@example.com"),
+            event("docs", "comment", {"text": "Drafted the outline"}, session_id="s1"),
+        ],
+    )
+    assert 'including edits people made (marked "by …"' in text
+    assert '- export "Export": created by the owner, edited stage_id by the owner' in text
+    assert '- theme "Theme": edited stage_id by member@example.com' in text
+    # An agent's note stays unmarked.
+    assert '- docs "Docs": agent note — latest: Drafted the outline' in text
+
+    # A digest of agents' work alone reads as before.
+    agents_only = ticket_batch_message(
+        "p1", [event("docs", "updated", moved, session_id="s1", agent_id="a1")]
+    )
+    assert "Digest of 1 background update (agent notes, outputs and edits)." in agents_only
+    assert " by " not in agents_only.split("Read a ticket only if a line needs action:")[1]
+
+
 def test_sign_off_turns_name_the_label_and_the_approved_commit():
     from omnigent.server.project_orchestrator import (
         ticket_gate_label_for_merger_message,
