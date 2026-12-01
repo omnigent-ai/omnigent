@@ -12,23 +12,30 @@ has turned it on (``projects.config.factory.enabled``).
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import os
 import socket
 import threading
 import uuid
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
-from omnigent.entities import Project
+from omnigent.db.db_models import SqlProject, current_workspace_id
+from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker
+from omnigent.entities import Conversation, Project
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import factory_turned_on
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
+from omnigent.server.session_hooks import register_session_hooks
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY
 from omnigent.stores.project_store.access import ProjectAccessProvider
+from omnigent.stores.project_store.sqlalchemy_store import project_entity
 
 if TYPE_CHECKING:
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
+    from omnigent.stores.conversation_store import ConversationStore
 
 _logger = logging.getLogger(__name__)
 
@@ -36,6 +43,48 @@ _logger = logging.getLogger(__name__)
 PROJECT_DELETE_MAX_BATCHES = 50
 #: Seconds between beta retention runs (the expiry purge, then the deleted-project sweep).
 BETA_RETENTION_INTERVAL_SECONDS = 600.0
+
+
+_EventT = TypeVar("_EventT")
+
+
+@dataclass(frozen=True)
+class SessionCostDelta:
+    """A priced turn's cost in a Factory session."""
+
+    conversation: Conversation
+    owner_id: str | None
+    delta_usd: float
+
+
+@dataclass(frozen=True)
+class SessionTurnEnd:
+    """A turn's end in a Factory session; ``status`` is ``completed``, ``failed``, ..."""
+
+    conversation: Conversation
+    owner_id: str | None
+    status: str
+
+
+class FactoryToolProvider(Protocol):
+    """Factory tools, served to Factory sessions as the ``omnigent_factory`` MCP service."""
+
+    def tools(self) -> list[dict[str, Any]]:
+        """Its tools in MCP ``tools/list`` shape (``name``, ``description``, ``inputSchema``)."""
+        ...
+
+    async def call(
+        self,
+        conversation: Conversation,
+        name: str,
+        arguments: dict[str, Any],
+        actor: dict[str, str] | None,
+    ) -> dict[str, Any]:
+        """Run one of its tools for *actor*, the caller policies see (``{"run_as": ...}``).
+
+        Returns ``{"result": {"output": str}, "isError": bool}``.
+        """
+        ...
 
 
 def _beta_closed(_project_id: str) -> bool:
@@ -50,6 +99,8 @@ class FactoryRuntime:
     :param enabled_for: Whether the ``factory`` flag is on for an owner; call it as
         that user (in their request, or in their identity scope for background work).
     :param access_provider: The server's project access provider.
+    :param conversation_store: Reads a session for its turn-end hooks.
+    :param session_owner: The user a session's gates are checked for.
     """
 
     def __init__(
@@ -58,12 +109,20 @@ class FactoryRuntime:
         *,
         enabled_for: Callable[[str | None], bool],
         access_provider: ProjectAccessProvider,
+        conversation_store: ConversationStore | None = None,
+        session_owner: Callable[[Conversation], str | None] | None = None,
     ) -> None:
         self._storage_location = storage_location
         self._enabled_for = enabled_for
         self._access_provider = access_provider
+        self._sessions = conversation_store
+        self._session_owner = session_owner
         self._lock = threading.Lock()
         self._stores: dict[str, Any] = {}
+        self._tool_providers: list[FactoryToolProvider] = []
+        self._cost_callbacks: list[Callable[[SessionCostDelta], None]] = []
+        self._turn_callbacks: list[Callable[[SessionTurnEnd], None]] = []
+        self._unregister_hooks: Callable[[], None] | None = None
 
     def enabled_for(self, owner_id: str | None) -> bool:
         """Whether the ``factory`` flag is on for *owner_id*. Runs no query."""
@@ -72,6 +131,136 @@ class FactoryRuntime:
     def project_active(self, project: Project) -> bool:
         """Whether *project* is a Factory project right now. Runs no query."""
         return factory_turned_on(project.config) and self._enabled_for(project.user_id)
+
+    def session_active(self, conversation: Conversation, owner_id: str | None) -> bool:
+        """Whether *conversation* is a Factory session: Factory is on for its owner
+        *owner_id* (``None`` on a single-user server), and its project is a Factory project.
+
+        Runs no query unless the session is in a project and the flag is on for its
+        owner; then it reads the project by primary key.
+        """
+        if conversation.project_id is None or not self._enabled_for(owner_id):
+            return False
+        project = self.project(conversation.project_id)
+        return project is not None and self.project_active(project)
+
+    def project(self, project_id: str) -> Project | None:
+        """The project *project_id* in this workspace, whoever owns it, or ``None``."""
+        session_maker = self._store(
+            "projects",
+            lambda: make_named_managed_session_maker(
+                get_or_create_engine(self._storage_location),
+                query_name_prefix="omnigent.factory.runtime",
+            ),
+        )
+        with session_maker("select_project") as session:
+            row = session.get(SqlProject, (current_workspace_id(), project_id))
+            return project_entity(row) if row is not None else None
+
+    # ── Tools ───────────────────────────────────────────────────────────────
+
+    def register_tool_provider(self, provider: FactoryToolProvider) -> Callable[[], None]:
+        """Serve *provider*'s tools to Factory sessions; returns a function that stops it."""
+        self._tool_providers.append(provider)
+
+        def unregister() -> None:
+            if provider in self._tool_providers:
+                self._tool_providers.remove(provider)
+
+        return unregister
+
+    def has_tool_providers(self) -> bool:
+        """Whether any tools are registered; when not, sessions are offered none. No query."""
+        return bool(self._tool_providers)
+
+    def tool_schemas(self) -> list[dict[str, Any]]:
+        return [tool for provider in tuple(self._tool_providers) for tool in provider.tools()]
+
+    async def call_tool(
+        self,
+        conversation: Conversation,
+        name: str,
+        arguments: dict[str, Any],
+        actor: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        for provider in tuple(self._tool_providers):
+            if any(tool.get("name") == name for tool in provider.tools()):
+                return await provider.call(conversation, name, arguments, actor)
+        return {"result": {"output": f"Unknown Factory tool {name!r}"}, "isError": True}
+
+    # ── Session hooks ───────────────────────────────────────────────────────
+
+    def on_cost_delta(
+        self, callback: Callable[[SessionCostDelta], None], *, enabled: Callable[[], bool]
+    ) -> Callable[[], None]:
+        """Call *callback*, off the request path, for each priced turn in a Factory session.
+
+        Registers nothing unless *enabled*, Factory's deployment-wide flag, is on; it's
+        read without a user scope, as beta retention's is. Events can be dropped, and
+        turn ends can repeat, so callbacks must be idempotent.
+        """
+        return self._add_hook(self._cost_callbacks, callback, enabled)
+
+    def on_turn_end(
+        self, callback: Callable[[SessionTurnEnd], None], *, enabled: Callable[[], bool]
+    ) -> Callable[[], None]:
+        """Call *callback*, off the request path, when a turn in a Factory session ends.
+
+        Registers nothing unless *enabled*, Factory's deployment-wide flag, is on; it's
+        read without a user scope, as beta retention's is, since each turn end reads the
+        session and its owner before the gate. Turn ends can repeat, so callbacks must
+        be idempotent.
+        """
+        return self._add_hook(self._turn_callbacks, callback, enabled)
+
+    def _add_hook(
+        self,
+        callbacks: list[Callable[[_EventT], None]],
+        callback: Callable[[_EventT], None],
+        enabled: Callable[[], bool],
+    ) -> Callable[[], None]:
+        if not contextvars.Context().run(enabled):
+            return lambda: None
+        # The first callback joins the server's session hooks; until then they stay idle.
+        with self._lock:
+            callbacks.append(callback)
+            if self._unregister_hooks is None:
+                self._unregister_hooks = register_session_hooks(self)
+
+        def remove() -> None:
+            with self._lock:
+                if callback in callbacks:
+                    callbacks.remove(callback)
+
+        return remove
+
+    def cost_delta(
+        self, conversation: Conversation, owner_id: str | None, delta_usd: float
+    ) -> None:
+        """:class:`~omnigent.server.session_hooks.SessionHooks`: runs on the hook worker."""
+        if self._cost_callbacks and self.session_active(conversation, owner_id):
+            self._run_hooks(
+                self._cost_callbacks, SessionCostDelta(conversation, owner_id, delta_usd)
+            )
+
+    def turn_end(self, session_id: str, status: str) -> None:
+        """:class:`~omnigent.server.session_hooks.SessionHooks`: runs on the hook worker."""
+        if not self._turn_callbacks or self._sessions is None or self._session_owner is None:
+            return
+        conversation = self._sessions.get_conversation(session_id)
+        if conversation is None:
+            return
+        owner_id = self._session_owner(conversation)
+        if self.session_active(conversation, owner_id):
+            self._run_hooks(self._turn_callbacks, SessionTurnEnd(conversation, owner_id, status))
+
+    @staticmethod
+    def _run_hooks(callbacks: list[Callable[[_EventT], None]], event: _EventT) -> None:
+        for callback in tuple(callbacks):
+            try:
+                callback(event)
+            except Exception:
+                _logger.exception("A Factory session hook failed")
 
     def _store(self, name: str, build: Callable[[], Any]) -> Any:
         store = self._stores.get(name)
@@ -174,7 +363,11 @@ class FactoryRuntime:
             _logger.exception("Factory beta retention run failed")
 
     def close(self) -> None:
-        """Release the beta store's pool, if it was opened."""
+        """Leave the server's session hooks and release the beta store's pool, if opened."""
+        with self._lock:
+            unregister, self._unregister_hooks = self._unregister_hooks, None
+        if unregister is not None:
+            unregister()
         beta = self._stores.get("beta")
         if beta is not None:
             beta.close()
