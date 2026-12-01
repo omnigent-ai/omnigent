@@ -103,11 +103,13 @@ to customize.
   creates that project; canceling creates nothing. The project picker can choose
   another project or remove the default. Editing preserves the saved project.
 - `notifications`: Advanced settings has a Notifications switch, on by default and
-  hidden from older servers. When off, every session a run starts, and every session
-  a run launches, starts muted for the owner; viewers it is shared with keep their
-  own choice. Saving a changed switch in the dialog also mutes or unmutes the session
-  the automation continues, such as a trigger's polling session, as that session's menu
-  does; other existing sessions keep their own mute.
+  hidden from older servers. When off, the session each run starts, and each session
+  a run launches on its own (such as a Slack trigger's per-match session), starts muted
+  for the owner; child sessions shown inside their parent don't notify separately.
+  Viewers it is shared with keep their own choice. A run that continues a session
+  leaves that session's mute as it is. Saving a changed switch in the dialog also
+  mutes or unmutes the session the automation continues, such as a trigger's polling
+  session, as that session's menu does; other existing sessions keep their own mute.
 - `workspace`: connected-host setup disables workspace browsing while the
   selected host is offline and asks the user to connect it. Reconnecting enables
   browsing again; saved paths and sandbox setup are preserved. When the default

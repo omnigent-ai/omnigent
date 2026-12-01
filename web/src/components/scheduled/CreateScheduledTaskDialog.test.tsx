@@ -725,6 +725,67 @@ describe("notifications", () => {
       });
     });
 
+    it.each([
+      ["fails", "before"],
+      ["fails", "during"],
+      ["succeeds", "before"],
+      ["succeeds", "during"],
+    ])(
+      "that %s after Cancel, %s the next automation's Save, leaves that automation alone",
+      async (outcome, when) => {
+        let settleMute: () => void = () => {};
+        setConversationMuted.mockReturnValueOnce(
+          new Promise<void>((resolve, reject) => {
+            settleMute = () =>
+              outcome === "fails"
+                ? reject(new Error("Still saving. Try again in a moment."))
+                : resolve();
+          }),
+        );
+        updateMutateAsync.mockResolvedValueOnce(keptTask(false));
+        const onOpenChange = vi.fn();
+        const view = editing(true, onOpenChange);
+        fireEvent.click(switchControl());
+        save();
+        await waitFor(() => expect(setConversationMuted).toHaveBeenCalledTimes(1));
+        fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+        const other = scheduledTask({
+          id: "st_2",
+          sessionMode: "continue",
+          sessionId: "conv_other",
+          notifications: true,
+        });
+        const dialog = (open: boolean, task: typeof other) => (
+          <CreateScheduledTaskDialog open={open} onOpenChange={onOpenChange} editingTask={task} />
+        );
+        view.rerender(dialog(false, keptTask(true)));
+        view.rerender(dialog(true, other));
+        onOpenChange.mockClear();
+        const settleUnseen = async () => {
+          await act(async () => settleMute());
+          expect(screen.queryByTestId("create-error")).toBeNull();
+          expect(onOpenChange).not.toHaveBeenCalled();
+        };
+
+        if (when === "before") await settleUnseen();
+        let finishUpdate: () => void = () => {};
+        updateMutateAsync.mockReturnValueOnce(
+          new Promise((resolve) => {
+            finishUpdate = () => resolve({ ...other, name: "Renamed" });
+          }),
+        );
+        fireEvent.change(screen.getByTestId("task-name-input"), { target: { value: "Renamed" } });
+        save();
+        await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(2));
+        if (when === "during") await settleUnseen();
+        expect(screen.getByTestId("create-scheduled-task-submit")).toBeDisabled();
+        finishUpdate();
+        await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+        expect(updateMutateAsync.mock.calls[1][0].id).toBe("st_2");
+        expect(setConversationMuted).toHaveBeenCalledTimes(1);
+      },
+    );
+
     it("is never started by an update that fails", async () => {
       updateMutateAsync.mockRejectedValue(new Error("The update failed."));
       const onOpenChange = vi.fn();

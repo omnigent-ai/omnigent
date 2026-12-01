@@ -783,10 +783,6 @@ export function CreateScheduledTaskDialog({
   useEffect(() => {
     if (open) targetChosenRef.current = false;
   }, [open]);
-  // A closed dialog drops its saved task, whatever closed it.
-  useEffect(() => {
-    if (!open) setSavedTask(null);
-  }, [open]);
   const defaultHostId = hosts?.find((h) => h.status === "online")?.host_id;
   const targetInputsLoaded = !curationPending && !hostsPending;
   // From a session: a sandbox when the offered provider lists repositories (with the
@@ -1492,6 +1488,14 @@ export function CreateScheduledTaskDialog({
         permissionSelectValue);
   // Set across the whole submit, which may first find or create a project.
   const [submitting, setSubmitting] = useState(false);
+  // Changes on every open and close. A Save from an earlier opening, such as one still in
+  // flight when Cancel was clicked, finishes its requests but leaves this opening's state alone.
+  const openingRef = useRef(0);
+  useEffect(() => {
+    openingRef.current += 1;
+    setSavedTask(null);
+    setSubmitting(false);
+  }, [open]);
   const mutationPending = submitting || createMutation.isPending || updateMutation.isPending;
   // A trigger's saved worker settings hide the session controls, so its services stay as saved.
   const mcpPickerShown = mcpRegistryEnabled && !editingWorkerSettings;
@@ -1758,6 +1762,8 @@ export function CreateScheduledTaskDialog({
     if (!editingTask && effectiveAgentId === null) return;
     setError(null);
     setSubmitting(true);
+    const opening = openingRef.current;
+    const isCurrentOpening = () => openingRef.current === opening;
     try {
       // Create sends non-default target/repository; edit sends them only when changed.
       const executionTargetChanged = editingTask
@@ -1849,7 +1855,7 @@ export function CreateScheduledTaskDialog({
               muted: updated.notifications === false,
             });
           } catch {
-            setSavedTask(updated);
+            if (isCurrentOpening()) setSavedTask(updated);
             throw new Error(KEPT_SESSION_MUTE_FAILED);
           }
         }
@@ -1875,8 +1881,9 @@ export function CreateScheduledTaskDialog({
         });
         onCreated?.(created);
       }
-      handleOpenChange(false);
+      if (isCurrentOpening()) handleOpenChange(false);
     } catch (err) {
+      if (!isCurrentOpening()) return;
       setError(
         err instanceof ScheduledTaskApiError
           ? err.message
@@ -1887,7 +1894,7 @@ export function CreateScheduledTaskDialog({
               : "Couldn't create the automation.",
       );
     } finally {
-      setSubmitting(false);
+      if (isCurrentOpening()) setSubmitting(false);
     }
   }
 

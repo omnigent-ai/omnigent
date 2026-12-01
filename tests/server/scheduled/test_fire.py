@@ -3046,8 +3046,11 @@ async def _fire_once(deps: FireDeps) -> list[Any]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("notifications", [True, False])
 @pytest.mark.parametrize("worktree", [False, True])
-async def test_continue_sends_the_prompt_into_the_session(worktree: bool) -> None:
+async def test_continue_sends_the_prompt_into_the_session(
+    worktree: bool, notifications: bool
+) -> None:
     from omnigent.server.routes._host_worktree import (
         WORKTREE_ROOT_LABEL_KEY,
         worktree_root_fingerprint,
@@ -3062,10 +3065,17 @@ async def test_continue_sends_the_prompt_into_the_session(worktree: bool) -> Non
             WORKTREE_ROOT_LABEL_KEY: worktree_root_fingerprint(session.workspace),
             fire_mod.SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY: worktree_root_fingerprint("/repo"),
         }
+    # The session's own mute disagrees with the task's switch, and the run keeps it.
+    if notifications:
+        session.labels = {**session.labels, muted_label_key(None): "1"}
     conv_store = _ExistingConversationStore(session)
     perm = FakePermissionStore()
     store = FakeScheduledTaskStore(
-        rows={"task_1": _continuing_task(base_branch="HEAD" if worktree else None)}
+        rows={
+            "task_1": _continuing_task(
+                base_branch="HEAD" if worktree else None, notifications=notifications
+            )
+        }
     )
 
     launched = await _fire_once(_deps(store, conversation_store=conv_store, permission_store=perm))
@@ -3077,6 +3087,11 @@ async def test_continue_sends_the_prompt_into_the_session(worktree: bool) -> Non
     assert [(run["status"], run["conversation_id"]) for run in store.runs] == [
         ("succeeded", "conv_prev")
     ]
+    written = [
+        *conv_store.label_writes.values(),
+        *(u.get("labels") or {} for u in conv_store.updated),
+    ]
+    assert not any(key.startswith(MUTED_LABEL_KEY) for labels in written for key in labels)
 
 
 @pytest.mark.asyncio
