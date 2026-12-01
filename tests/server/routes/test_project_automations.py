@@ -165,6 +165,35 @@ async def test_an_automation_bound_to_a_role_lists_it_and_can_be_unbound(
     assert store.get(task.id).project_identity_id is None
 
 
+async def test_two_capped_automations_for_one_role_both_keep_their_caps(
+    automations_app: FastAPI, client: httpx.AsyncClient, db_uri: str
+) -> None:
+    store = automations_app.state.scheduled_task_store
+    project = await _project(client, ALICE, "zz-automations-caps (throwaway)")
+    identity = SqlAlchemyProjectStore(db_uri).create_identity(
+        project["id"], uuid.uuid4().hex, name="Monitor", instructions="Watch.", user_id=ALICE
+    )
+    role_session = uuid.uuid4().hex
+    first, second = (
+        _task(
+            store,
+            project["id"],
+            ALICE,
+            name,
+            project_identity_id=identity.id,
+            session_mode="continue",
+            session_id=role_session,
+        )
+        for name in ("Check A", "Check B")
+    )
+    # Each run is its own side chat, so the role's session never carries either cap.
+    capped = await client.patch(
+        f"/v1/scheduled-tasks/{second.id}", json={"max_cost_usd": 2.0}, headers=_as_user(ALICE)
+    )
+    assert capped.status_code == 200, capped.text
+    assert (store.get(first.id).max_cost_usd, store.get(second.id).max_cost_usd) == (3.0, 2.0)
+
+
 async def test_a_single_user_server_finds_the_project_of_a_role_binding(
     runtime_init: None, db_uri: str, tmp_path: Path, project_agents: SqlAlchemyAgentStore
 ) -> None:

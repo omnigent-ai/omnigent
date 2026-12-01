@@ -836,6 +836,8 @@ def create_scheduled_tasks_router(
 
         A session holds one automation's cap, and a fire never replaces another's, so a
         second capped automation would fail every run without reaching the session.
+        A role's automations run in fresh side chats, so pass no session for one, and
+        they never count against another.
         """
         if session_id is None or max_cost_usd is None:
             return
@@ -847,6 +849,7 @@ def create_scheduled_tasks_router(
                 and task.session_mode == "continue"
                 and task.session_id == session_id
                 and task.max_cost_usd is not None
+                and task.project_identity_id is None
             ),
             None,
         )
@@ -1244,7 +1247,7 @@ def create_scheduled_tasks_router(
                 )
                 _require_mcp_services_fit_session(request, picked, mcp_services)
                 _require_one_budget_per_session(
-                    task_id, body.session_id, body.max_cost_usd, owner_id
+                    task_id, None if role_id else body.session_id, body.max_cost_usd, owner_id
                 )
                 # The session cannot move, so the task routes every run to its host.
                 if host_id is None and body.execution_target != "managed_sandbox":
@@ -2181,9 +2184,12 @@ def create_scheduled_tasks_router(
             },
         )
         if {"session_id", "session_mode", "max_cost_usd"}.intersection(fields):
+            runs_as_role = fields.get("project_identity_id", existing.project_identity_id)
             _require_one_budget_per_session(
                 existing.id,
-                continuing.session_id if continuing.session_mode == "continue" else None,
+                continuing.session_id
+                if continuing.session_mode == "continue" and runs_as_role is None
+                else None,
                 fields.get("max_cost_usd", existing.max_cost_usd),
                 owner_id,
             )
