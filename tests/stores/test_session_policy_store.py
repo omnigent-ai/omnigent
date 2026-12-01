@@ -7,8 +7,12 @@ and ``delete`` methods against a real SQLite database.
 from __future__ import annotations
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
+from omnigent.db.db_models import SqlPolicy, current_workspace_id, workspace_scope
+from omnigent.db.utils import get_or_create_engine
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -464,6 +468,52 @@ def test_delete_wrong_session(
     )
     assert store.delete("280d6902ae146405886c3f44b6218ed8", other_session_id) is False
     assert store.get("280d6902ae146405886c3f44b6218ed8", session_id) is not None
+
+
+async def test_session_delete_removes_only_its_tree_policies(
+    db_uri: str,
+    store: SqlAlchemyPolicyStore,
+) -> None:
+    """Deleting a session removes its own and its sub-agents' policies, and nothing else.
+
+    Default policies, another session's policies, and a policy in another
+    workspace that carries the same session id all survive, even when they
+    share the deleted policies' name.
+    """
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    root = conv_store.create_conversation()
+    child = conv_store.create_conversation(kind="sub_agent", parent_conversation_id=root.id)
+    other = conv_store.create_conversation()
+    for policy_id, owner in (
+        ("1d6c5a0e2f3b4c8d9e0f1a2b3c4d5e6f", root.id),
+        ("2d6c5a0e2f3b4c8d9e0f1a2b3c4d5e6f", child.id),
+        ("3d6c5a0e2f3b4c8d9e0f1a2b3c4d5e6f", other.id),
+    ):
+        store.create(
+            policy_id=policy_id, session_id=owner, name="guard", type="python", handler="mod.f"
+        )
+    store.create_default(
+        policy_id="4d6c5a0e2f3b4c8d9e0f1a2b3c4d5e6f", name="guard", type="python", handler="mod.f"
+    )
+    other_workspace = current_workspace_id() + 1
+    with workspace_scope(other_workspace):
+        store.create(
+            policy_id="5d6c5a0e2f3b4c8d9e0f1a2b3c4d5e6f",
+            session_id=root.id,
+            name="guard",
+            type="python",
+            handler="mod.f",
+        )
+
+    assert await conv_store.delete_conversation(root.id) is True
+
+    with Session(get_or_create_engine(db_uri)) as session:
+        remaining = set(session.execute(select(SqlPolicy.workspace_id, SqlPolicy.id)).tuples())
+    assert remaining == {
+        (current_workspace_id(), "3d6c5a0e2f3b4c8d9e0f1a2b3c4d5e6f"),
+        (current_workspace_id(), "4d6c5a0e2f3b4c8d9e0f1a2b3c4d5e6f"),
+        (other_workspace, "5d6c5a0e2f3b4c8d9e0f1a2b3c4d5e6f"),
+    }
 
 
 # ── Default (server-wide) policy methods ──────────────────────────────────────

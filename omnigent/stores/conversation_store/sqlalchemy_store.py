@@ -66,6 +66,7 @@ from omnigent.db.enum_codecs import (
     encode_conversation_kind,
     encode_item_status,
     encode_item_type,
+    encode_policy_scope,
     encode_session_live_status,
 )
 from omnigent.db.query_context import query_name_scope
@@ -7790,6 +7791,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             session.execute(
                 delete(SqlPolicy).where(
                     SqlPolicy.workspace_id == current_workspace_id(),
+                    # Only session-scoped policies carry a session_id. Naming the scope
+                    # lets MySQL seek ix_policies_scope_session instead of scanning and
+                    # locking every policy row in the workspace.
+                    SqlPolicy.scope == encode_policy_scope("session"),
                     SqlPolicy.session_id.in_(batch_ids),
                 )
             )
