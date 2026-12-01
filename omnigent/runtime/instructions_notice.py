@@ -24,9 +24,11 @@ Because that block can replace a session's instructions:
 
 from __future__ import annotations
 
+import functools
 import html
 import re
 import unicodedata
+from collections.abc import Iterable
 from typing import Any
 
 #: Runner hello capability: the runner delivers changed instructions to running sessions.
@@ -35,6 +37,11 @@ CAP_INSTRUCTIONS_REFRESH = "instructions_refresh"
 #: Forwarded-message field the server attaches while a session's channel is active:
 #: ``{"nonce": "<32 hex>", "update": "<text>" | None}``.
 INSTRUCTIONS_FIELD = "omnigent_instructions"
+#: Runner-only route that answers a launching native session's instructions with its
+#: update note. Its answer carries the session's nonce, so it never goes to a client.
+STARTUP_INSTRUCTIONS_PATH = "/v1/session-instructions/startup"
+#: Where the runner confirms that a launch included that text, so it isn't sent again.
+STARTUP_INSTRUCTIONS_CONFIRM_PATH = f"{STARTUP_INSTRUCTIONS_PATH}/confirm"
 
 #: Leads every delivered update, so the agent knows what the text is.
 UPDATED_NOTICE = (
@@ -52,14 +59,17 @@ def _letters(word: str) -> str:
     return _INVISIBLE.join(re.escape(char) for char in word)
 
 
-# "<", an optional "/", then omnigent / project / instructions with any spacing,
-# punctuation or invisible characters between and inside the words, in any case.
-_LOOKALIKE_TAG = re.compile(
-    r"<(?=[\s\W_]*"
-    + r"[\s\W_]*".join(_letters(word) for word in ("omnigent", "project", "instructions"))
-    + ")",
-    re.IGNORECASE,
-)
+@functools.cache
+def _lookalike_tag(words: tuple[str, ...]) -> re.Pattern[str]:
+    """A ``<``, an optional ``/``, then *words* with any spacing, punctuation or invisible
+    characters between and inside them, in any case."""
+    return re.compile(
+        r"<(?=[\s\W_]*" + r"[\s\W_]*".join(_letters(word) for word in words) + ")",
+        re.IGNORECASE,
+    )
+
+
+_LOOKALIKE_TAG = _lookalike_tag(("omnigent", "project", "instructions"))
 _NONCE = re.compile(r"[0-9a-f]{32}")
 # Letters that look like the tag's ASCII letters, folded onto them before matching:
 # Cyrillic, Greek and Armenian homoglyphs. NFKC already folds fullwidth and small forms.
@@ -120,6 +130,21 @@ def _skeleton(text: str) -> str:
 
 def _looks_like_tag(text: str) -> bool:
     return bool(_LOOKALIKE_TAG.search(text) or _LOOKALIKE_TAG.search(_skeleton(text)))
+
+
+def defuse_tags(text: str, tags: Iterable[str]) -> str:
+    """*text* with every opening defused if it spells any of *tags*, e.g. ``project_mandate``.
+
+    Matches as :func:`neutralize_person_text` does: any case, spacing, punctuation,
+    invisible or lookalike characters, or an HTML entity. Each tag's words are its
+    letter runs, so ``project_mandate`` and ``project-mandate`` are the same tag.
+    """
+    skeleton = _skeleton(text)
+    for tag in tags:
+        pattern = _lookalike_tag(tuple(re.findall(r"[a-z]+", tag.lower())))
+        if pattern.search(text) or pattern.search(skeleton):
+            return _OPENING.sub(_DEFUSED_OPENING, text)
+    return text
 
 
 def neutralize_person_text(content: Any) -> Any:

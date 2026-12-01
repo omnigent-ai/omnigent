@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, fields, replace
 from itertools import batched
@@ -1887,6 +1887,21 @@ class SqlAlchemyConversationStore(ConversationStore):
             _upsert_labels(session, conversation_id, stable_updates, stamp)
 
         run_write_transaction(self._conv_session_immediate, "set_labels", write)
+
+    def set_label_if_absent(
+        self, conversation_id: str, key: str, value: str, *, keep: Callable[[str], bool]
+    ) -> str:
+        """Store *value* under *key* unless a kept value is there, under the row lock."""
+
+        def write(session: Session) -> str:
+            self._lock_conversation(session, conversation_id)
+            stored = _fetch_labels(session, conversation_id, keys=(key,)).get(key)
+            if stored is not None and keep(stored):
+                return stored
+            _upsert_labels(session, conversation_id, {key: value}, now_epoch())
+            return value
+
+        return run_write_transaction(self._conv_session_immediate, "set_label_if_absent", write)
 
     def set_session_state(
         self,

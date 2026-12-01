@@ -4,7 +4,7 @@ import hashlib
 import math
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
@@ -1416,6 +1416,24 @@ class ConversationStore(ABC):
             ``"Investigate auth token refresh"``.
         :returns: The updated conversation, or ``None`` when the row
             does not exist.
+        """
+        ...
+
+    @abstractmethod
+    def set_label_if_absent(
+        self, conversation_id: str, key: str, value: str, *, keep: Callable[[str], bool]
+    ) -> str:
+        """
+        Store *value* under *key* unless a value *keep* accepts is already there.
+
+        Reads the stored value under the conversation's row lock, so of two writers
+        racing on a missing key, the second gets the first's value.
+
+        :param conversation_id: The conversation to label.
+        :param key: The label key, e.g. ``"omnigent.instructions.nonce"``.
+        :param value: The value to store when none is kept.
+        :param keep: Whether an existing value stays, e.g. a well-formed nonce.
+        :returns: The value stored under *key* afterwards.
         """
         ...
 

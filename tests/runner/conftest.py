@@ -108,6 +108,20 @@ def _isolated_model_catalog_store(
 
 
 @pytest.fixture(autouse=True)
+def _no_startup_instructions_fetch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep native launches off the server's startup-instructions route.
+
+    Launch tests serve only the requests they expect; a test that exercises the
+    fetch re-patches ``session_startup_instructions`` itself.
+    """
+
+    async def _none(*_args: object) -> None:
+        return None
+
+    monkeypatch.setattr("omnigent.runner.native.orchestration.session_startup_instructions", _none)
+
+
+@pytest.fixture(autouse=True)
 def _no_claude_prompt_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the claude-native model-change prompt wait off a real tmux pane.
 

@@ -120,6 +120,10 @@ from omnigent.runner.resource_registry import (
 from omnigent.runner.session_init_protocol import (
     RunnerSessionInitEnvelope,
 )
+from omnigent.runner.session_instructions import (
+    confirm_session_startup_instructions,
+    session_startup_instructions,
+)
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.spec.types import AgentSpec
 
@@ -4395,9 +4399,14 @@ async def _auto_create_devin_terminal(
     spec = agent_spec.spec if isinstance(agent_spec, ResolvedSpec) else agent_spec
     authored = raw_author_instructions(spec) if spec is not None else None
     rule_is_live = write_devin_agent_rule(workspace_path, authored, session_id=session_id)
-    write_agent_instructions_preamble(
-        bridge_dir, build_native_startup_instructions(None if rule_is_live else spec)
+    startup = await session_startup_instructions(server_client, session_id)
+    preamble = (
+        build_native_startup_instructions(None if rule_is_live else spec),
+        startup.text if startup is not None else None,
     )
+    write_agent_instructions_preamble(bridge_dir, "\n\n".join(part for part in preamble if part))
+    if startup is not None:
+        await confirm_session_startup_instructions(server_client, session_id, startup.digest)
     if rule_is_live:
         # Record the workspace so the SessionEnd hook can remove this rule when
         # the session ends, rather than leaving it to load into a later Devin run.
@@ -7425,17 +7434,20 @@ async def _auto_create_antigravity_terminal(
             trusted_workspace=workspace,
         ),
     }
-    startup_instructions = await _native_startup_instructions(
+    startup = await _native_startup_launch(
         agent_spec, server_client, session_id, workspace=workspace
     )
     try:
-        await asyncio.to_thread(write_agent_instructions, bridge_dir, startup_instructions)
+        await asyncio.to_thread(write_agent_instructions, bridge_dir, startup.text)
     except (OSError, ValueError) as error:
         _logger.warning(
             "Could not write Antigravity startup instructions (%s); terminal launch will continue",
             type(error).__name__,
             extra={"session_id": session_id},
         )
+    else:
+        # Only a written rule has the text; on the previous rule, the next message carries it.
+        await startup.confirm()
     # agy's periodic feedback survey shares its "esc to cancel" footer with the
     # running-turn marker, so a web turn injected while it is up is misread as an
     # active turn and lost (#1494). Disable it before launch. agy now runs under
@@ -8157,6 +8169,56 @@ async def _antigravity_startup_agent_spec(
         return None
 
 
+@dataclasses.dataclass(frozen=True)
+class _NativeStartup:
+    """A native launch's composed instructions, and how to confirm they were delivered.
+
+    :param text: The composed startup instructions.
+    :param confirm: Tells the server the launch includes the providers' text, so its
+        next message doesn't repeat it. Call it only once the launch has the text.
+    """
+
+    text: str
+    confirm: Callable[[], Awaitable[None]]
+
+
+async def _native_startup_launch(
+    agent_spec: AgentSpec | ResolvedSpec | None,
+    server_client: httpx.AsyncClient | None,
+    session_id: str,
+    *launch_notes: str | None,
+    workspace: str | Path | None = None,
+) -> _NativeStartup:
+    """
+    Compose a native harness's startup instructions, including long-term memory.
+
+    Joins :func:`_native_startup_instructions_from_spec`, any launch notes (e.g.
+    the routed spawn note), the memory guidance, and the session's instructions from
+    the server's providers, skipping empty parts.
+
+    :param agent_spec: The session's agent spec, or ``None``.
+    :param server_client: The runner's client for the Omnigent server, used to
+        fetch the memory index and the providers' instructions.
+    :param session_id: The session being launched.
+    :param launch_notes: Additional framework notes, in order; ``None`` skipped.
+    :param workspace: The session's working directory, which names its project
+        in the memory guidance.
+    """
+    startup = await session_startup_instructions(server_client, session_id)
+    parts = [
+        _native_startup_instructions_from_spec(agent_spec),
+        *launch_notes,
+        await memory_startup_guidance(server_client, session_id, agent_spec, workspace=workspace),
+        startup.text if startup is not None else None,
+    ]
+
+    async def confirm() -> None:
+        if startup is not None:
+            await confirm_session_startup_instructions(server_client, session_id, startup.digest)
+
+    return _NativeStartup("\n\n".join(part for part in parts if part), confirm)
+
+
 async def _native_startup_instructions(
     agent_spec: AgentSpec | ResolvedSpec | None,
     server_client: httpx.AsyncClient | None,
@@ -8164,27 +8226,17 @@ async def _native_startup_instructions(
     *launch_notes: str | None,
     workspace: str | Path | None = None,
 ) -> str:
-    """
-    Compose a native harness's startup instructions, including long-term memory.
+    """:func:`_native_startup_launch`'s text, confirmed at once.
 
-    Joins :func:`_native_startup_instructions_from_spec`, any launch notes (e.g.
-    the routed spawn note), and the memory guidance, skipping empty parts.
-
-    :param agent_spec: The session's agent spec, or ``None``.
-    :param server_client: The runner's client for the Omnigent server, used to
-        fetch the memory index.
-    :param session_id: The session being launched.
-    :param launch_notes: Additional framework notes, in order; ``None`` skipped.
-    :param workspace: The session's working directory, which names its project
-        in the memory guidance.
-    :returns: The joined text.
+    For launches that can't go ahead without the text they're given. A launch that
+    may continue without it composes with :func:`_native_startup_launch` and confirms
+    only once the text is in place.
     """
-    parts = [
-        _native_startup_instructions_from_spec(agent_spec),
-        *launch_notes,
-        await memory_startup_guidance(server_client, session_id, agent_spec, workspace=workspace),
-    ]
-    return "\n\n".join(part for part in parts if part)
+    startup = await _native_startup_launch(
+        agent_spec, server_client, session_id, *launch_notes, workspace=workspace
+    )
+    await startup.confirm()
+    return startup.text
 
 
 # Claude Code's own setting for its machine-local auto memory.

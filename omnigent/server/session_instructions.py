@@ -6,7 +6,9 @@ instructions can change while a session runs registers a
 message to a native session on a runner that supports it, it asks the providers
 for the session's current text and attaches the session's nonce, plus the text if
 it changed since it was last delivered. The runner delivers it (see
-:mod:`omnigent.runtime.instructions_notice`).
+:mod:`omnigent.runtime.instructions_notice`). A launching or resuming session gets
+the same text, with its update note, from :func:`startup_session_instructions`; its
+runner confirms the launch included it with :func:`confirm_session_instructions`.
 
 With no provider registered, nothing here runs: no store reads or writes, and the
 forwarded message is unchanged.
@@ -30,7 +32,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
-from omnigent.runtime.instructions_notice import UPDATED_NOTICE
+from omnigent.runtime.instructions_notice import UPDATED_NOTICE, update_channel_note
 from omnigent.stores.conversation_store import INSTRUCTIONS_LABEL_PREFIX
 
 if TYPE_CHECKING:
@@ -96,13 +98,20 @@ def current_session_instructions(conversation: Conversation) -> str | None:
 def session_instructions_nonce(
     conversation_store: ConversationStore, conversation: Conversation
 ) -> str:
-    """The session's update nonce, created and stored on first use."""
+    """The session's update nonce, created and stored on first use.
+
+    Created only if absent, under the conversation's row lock, so a concurrent launch
+    or forward gets the same nonce rather than overwriting it.
+    """
     nonce = (conversation.labels or {}).get(NONCE_LABEL)
     if nonce is not None and _NONCE.fullmatch(nonce):
         return nonce
-    nonce = secrets.token_hex(16)
-    conversation_store.set_labels(conversation.id, {NONCE_LABEL: nonce})
-    return nonce
+    return conversation_store.set_label_if_absent(
+        conversation.id,
+        NONCE_LABEL,
+        secrets.token_hex(16),
+        keep=lambda stored: _NONCE.fullmatch(stored) is not None,
+    )
 
 
 def record_session_instructions_delivered(
@@ -110,6 +119,52 @@ def record_session_instructions_delivered(
 ) -> None:
     """Record that the session was given *text*, so it isn't sent again until it changes."""
     conversation_store.set_labels(session_id, {DELIVERED_LABEL: _digest(text)})
+
+
+@dataclass(frozen=True)
+class LaunchInstructions:
+    """What a launching session adds to its instructions.
+
+    :param text: The providers' text, then the session's update note.
+    :param digest: What the runner confirms once its launch includes *text*.
+    """
+
+    text: str
+    digest: str
+
+
+def startup_session_instructions(
+    conversation_store: ConversationStore, conversation: Conversation
+) -> LaunchInstructions | None:
+    """The providers' text for a launching native session, then its update note.
+
+    Records nothing as delivered: the runner confirms that with
+    :func:`confirm_session_instructions` once the launch includes the text, so a lost
+    answer costs a repeat with the next message, never the text. ``None``, writing
+    nothing, when no provider has text, so the launch instructions stay unchanged.
+    """
+    text = current_session_instructions(conversation)
+    if text is None:
+        return None
+    nonce = session_instructions_nonce(conversation_store, conversation)
+    return LaunchInstructions(f"{text}\n\n{update_channel_note(nonce)}", _digest(text))
+
+
+def confirm_session_instructions(
+    conversation_store: ConversationStore, conversation: Conversation, digest: str
+) -> bool:
+    """Record that the session's launch included the current text, if *digest* is its.
+
+    A text that changed since the launch fetched it isn't recorded, so the next message
+    carries the new one.
+
+    :returns: Whether it was recorded.
+    """
+    text = current_session_instructions(conversation)
+    if text is None or _digest(text) != digest:
+        return False
+    record_session_instructions_delivered(conversation_store, conversation.id, text)
+    return True
 
 
 @dataclass(frozen=True)
