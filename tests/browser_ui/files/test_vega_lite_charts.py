@@ -61,6 +61,8 @@ def test_chat_fence_draws_interactive_chart_and_exports_png(
 ) -> None:
     """A vega-lite fence draws bars with tooltips, loads nothing remote and saves a PNG."""
     seeded_session.features["vega_lite_charts"] = True
+    # The browser's desktop handoff probes loopback ports independently of the chart.
+    page.add_init_script("localStorage.setItem('omnigent:open-in-desktop-app', 'false')")
     remote = _record_remote_requests(page, seeded_session)
     _post_message(seeded_session, f"Sales:\n\n```vega-lite\n{json.dumps(_SPEC)}\n```")
     page.set_viewport_size({"width": 1400, "height": 1000})
