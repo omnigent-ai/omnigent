@@ -2583,10 +2583,24 @@ describe("Chat-mode terminal panel layout", () => {
   });
 
   it("shows the rail again when a shell closed while launching is still running", async () => {
-    writeSessionWorkspaceState("conv_abc", {
-      open: false,
-      selectedTerminalKey: "terminal:terminal_main",
+    let sendCommand: (event: {
+      command: string;
+      browserViewId: string | null;
+      closingQuits: boolean;
+    }) => void = () => {};
+    vi.stubGlobal("omnigentDesktop", {
+      kind: "electron",
+      onDesktopCommand: (callback: typeof sendCommand) => {
+        sendCommand = callback;
+        return () => {};
+      },
+      setDesktopCommandState: () => {},
     });
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+      resetDesktopCommandsForTests();
+    });
+    writeSessionWorkspaceState("conv_abc", { open: false });
     useEnvironmentMock.mockReturnValue({
       data: { available: true, root: null },
       isLoading: false,
@@ -2595,7 +2609,7 @@ describe("Chat-mode terminal panel layout", () => {
     const shell = { id: "terminal_main", name: "main", session: "u-1", running: true };
     const listShells = (terminals: (typeof shell)[]) =>
       useTerminalsMock.mockReturnValue({ terminals, isLoading: false, error: null });
-    listShells([]);
+    listShells([shell]);
     // A shell still launching has nothing to kill yet: the close resolves at once and the
     // shell leaves the list, with its kill deferred until the launch returns.
     deleteTerminalMutate.mockImplementation(() => {
@@ -2603,21 +2617,25 @@ describe("Chat-mode terminal panel layout", () => {
       return Promise.resolve();
     });
     renderShell("/c/conv_abc", undefined, { rerenderable: true });
-    // The rail shows and the launching shell's tab arrives just after.
-    fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
-    listShells([shell]);
-    fireEvent.click(screen.getByTestId("rerender-shell"));
+    // Previous Tab wraps from Files to the shell, the last tab, and shows the hidden rail for it.
+    act(() => sendCommand({ command: "previous-tab", browserViewId: null, closingQuits: false }));
+    expect(await screen.findByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Close main · u-1" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Close shell" }));
-    // Its tab was the last open one, so the rail hides.
-    expect(await screen.findByRole("button", { name: "Expand right panel" })).toBeInTheDocument();
+    const closeShell = async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Close main · u-1" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Close shell" }));
+      // The rail opened for this shell, its last open tab, so the rail hides.
+      expect(await screen.findByRole("button", { name: "Expand right panel" })).toBeInTheDocument();
+    };
+    await closeShell();
 
-    // The deferred kill failed: the shell is listed again, still running.
+    // The deferred kill failed: the shell is listed again, still running, and shown.
     listShells([shell]);
     fireEvent.click(screen.getByTestId("rerender-shell"));
     expect(await screen.findByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
     expect(screen.getByTitle("main · u-1")).toBeInTheDocument();
+    // The rail came back for it, so closing it again hides the rail again.
+    await closeShell();
   });
 
   it("greys out and freezes a shell tab while its close (kill) is in flight", () => {
@@ -6011,6 +6029,20 @@ describe("Right-rail tab switching — file viewer close", () => {
     // Failure: closeFileViewer did not clear selectedFilePath.
     expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
     expect(screen.getByTestId("files-panel")).toBeInTheDocument();
+  });
+
+  it("keeps the rail on Files when the user closes a file tab they reopened the rail on", () => {
+    setupFilesAvailable();
+    renderShell("/c/conv_abc");
+    fireEvent.click(screen.getByRole("button", { name: /files: select README\.md/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+
+    // The user opened the rail, not the file, so closing its last tab goes back to Files.
+    fireEvent.click(screen.getByRole("button", { name: "Close README.md" }));
+    expect(screen.getByTestId("files-panel")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Expand right panel" })).toBeNull();
   });
 });
 

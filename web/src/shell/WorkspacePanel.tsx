@@ -985,6 +985,8 @@ interface WorkspacePanelProps {
   onReveal?: () => void;
   /** Hide the rail; desktop Close uses it when no tab on screen can close. */
   onHide?: () => void;
+  /** The user opened the rail with its toggle, so it didn't open to show a tab. */
+  openedByUser?: boolean;
   /** Count of changed files, shown as the Changes tab badge. */
   changedCount: number;
   /** How many child agents are actively working (Agents tab badge). */
@@ -1171,6 +1173,7 @@ function WorkspacePanelImpl({
   showBrowserTab,
   onReveal,
   onHide,
+  openedByUser = false,
   changedCount,
   subagentsWorking,
   agentCount,
@@ -1702,26 +1705,11 @@ function WorkspacePanelImpl({
   ];
   const openTabCount = openTabKeys.length;
   const openTabsSignature = JSON.stringify(openTabKeys);
-  // Closing the last open tab hides the rail rather than falling back to a fixed page, but
-  // only when every tab that just left was closed by the user with hiding allowed, and one
-  // of them brought the rail on screen. Tabs leaving any other way (a session switch, an
-  // agent closing its shell) keep the rail.
+  // The user closing the tab the rail opened to show, as the last open tab, hides the rail;
+  // any other last close leaves it on a fixed page.
   const previousTabsRef = useRef({ conversationId, signature: openTabsSignature, open });
-  // The first tabs to arrive once the rail shows, before the user's next click or key; a
-  // shell's tab lands a moment after the shortcut that shows the rail for it.
-  const railOpenersRef = useRef(new Set<string>());
-  const awaitingRailOpenerRef = useRef(false);
-  useEffect(() => {
-    const endWait = () => {
-      awaitingRailOpenerRef.current = false;
-    };
-    window.addEventListener("pointerdown", endWait, true);
-    window.addEventListener("keydown", endWait, true);
-    return () => {
-      window.removeEventListener("pointerdown", endWait, true);
-      window.removeEventListener("keydown", endWait, true);
-    };
-  }, []);
+  // Keyed like the strip; a shell counts by its selection before the shell list has it.
+  const railOpenedForRef = useRef<string | null>(null);
   // Shells whose close hid the rail. A shell closed while still launching leaves the strip
   // before its kill is sent; if that kill fails the shell is listed again, still running,
   // and the rail comes back to show it. Any other tab opening ends the wait.
@@ -1732,7 +1720,7 @@ function WorkspacePanelImpl({
     const intents = closeIntentsRef.current;
     if (previous.conversationId !== conversationId) {
       intents.clear();
-      railOpenersRef.current.clear();
+      railOpenedForRef.current = null;
       hiddenForShellsRef.current = [];
       return;
     }
@@ -1740,34 +1728,39 @@ function WorkspacePanelImpl({
     const before: string[] = JSON.parse(previous.signature);
     const added = current.filter((key) => !before.includes(key));
     if (open && !previous.open) {
-      railOpenersRef.current.clear();
-      awaitingRailOpenerRef.current = true;
-    }
-    if (!open) awaitingRailOpenerRef.current = false;
-    if (awaitingRailOpenerRef.current && added.length > 0) {
-      for (const key of added) railOpenersRef.current.add(key);
-      awaitingRailOpenerRef.current = false;
+      railOpenedForRef.current = openedByUser
+        ? null
+        : (selectedTerminalKey ??
+          panelOptionsRef.current.find((option) => option.active)?.key ??
+          null);
     }
     if (added.length > 0) {
-      const shellReturned = added.some((key) => hiddenForShellsRef.current.includes(key));
+      const returned = added.find((key) => hiddenForShellsRef.current.includes(key));
       hiddenForShellsRef.current = [];
-      if (shellReturned) onReveal?.();
+      // Showing the shell again opens the rail for it, so closing it hides the rail again.
+      if (returned !== undefined) openTerminalTab(returned, { focus: false });
     }
     const removed = before.filter((key) => !current.includes(key));
     if (removed.length === 0) return;
+    const closesOpenedFor =
+      railOpenedForRef.current !== null && removed.includes(railOpenedForRef.current);
     const hide =
-      current.length === 0 &&
-      removed.every((key) => intents.get(key) === true) &&
-      removed.some((key) => railOpenersRef.current.has(key));
-    for (const key of removed) {
-      intents.delete(key);
-      railOpenersRef.current.delete(key);
-    }
+      closesOpenedFor && current.length === 0 && removed.every((key) => intents.get(key) === true);
+    for (const key of removed) intents.delete(key);
+    if (closesOpenedFor) railOpenedForRef.current = null;
     if (hide && onHide) {
       hiddenForShellsRef.current = removed.filter((key) => key.startsWith("terminal:"));
       onHide();
     }
-  }, [conversationId, openTabsSignature, open, onHide, onReveal]);
+  }, [
+    conversationId,
+    openTabsSignature,
+    open,
+    openedByUser,
+    selectedTerminalKey,
+    onHide,
+    openTerminalTab,
+  ]);
   const showOpenTabs =
     !pending &&
     (visibleOpenPanels.length > 0 ||

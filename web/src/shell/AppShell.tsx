@@ -910,6 +910,8 @@ function AppShellImpl() {
         (canvasMode ? false : readDefaultWorkspacePanelOpen()))
       : false,
   );
+  // The user opened the rail with its toggle, rather than it opening to show a tab.
+  const [rightPanelOpenedByUser, setRightPanelOpenedByUser] = useState(false);
   const workspaceTabListRef = useRef<HTMLDivElement>(null);
   const focusWorkspaceTabsOnOpenRef = useRef(false);
   const rightPanelOpenRef = useRef(rightPanelOpen);
@@ -950,6 +952,7 @@ function AppShellImpl() {
   const setRightPanelOpenImmediately = useCallback(
     (open: boolean) => {
       cancelRightPanelVisibilityMotion();
+      if (open) setRightPanelOpenedByUser(false);
       rightPanelOpenRef.current = open;
       setRightPanelOpen(open);
     },
@@ -961,6 +964,7 @@ function AppShellImpl() {
     resetRightSidebarWindowTracking();
   }, [conversationId]);
   const setRightPanelOpenAnimated = useCallback((open: boolean) => {
+    if (open) setRightPanelOpenedByUser(false);
     if (rightPanelOpenRef.current === open) return;
     rightPanelOpenRef.current = open;
     // Only in-session opens and closes resize the window; a session switch restores its rail.
@@ -2149,6 +2153,7 @@ function AppShellImpl() {
       }
     }
     setRightPanelOpenAnimated(next);
+    if (next) setRightPanelOpenedByUser(true);
   }, [
     rightPanelOpen,
     conversationId,
@@ -2176,6 +2181,7 @@ function AppShellImpl() {
     if (!terminalFirst) setPanelInitialKey(null);
     setExecutionLogsKey(null);
     setFilesPanelOpen(false);
+    setRightPanelOpenedByUser(false);
     if (rightPanelOpen) return;
     writeSessionWorkspaceState(headerConversationId, { open: true });
     writeDefaultWorkspacePanelOpen(true);
@@ -2196,6 +2202,7 @@ function AppShellImpl() {
       focusWorkspaceTabsOnOpenRef.current = !!conversationId && hasRailContent;
       restoreSelectedFileUrl();
       revealRightPanel();
+      setRightPanelOpenedByUser(true);
       return;
     }
     focusWorkspaceTabsOnOpenRef.current = !rightPanelOpen && !!conversationId && hasRailContent;
@@ -3965,6 +3972,7 @@ function AppShellImpl() {
                     showBrowserTab={railTabsAvailable.browser}
                     onReveal={revealRightPanel}
                     onHide={rightPanelOpen ? toggleRightPanel : undefined}
+                    openedByUser={rightPanelOpenedByUser}
                     changedCount={changedCount}
                     subagentsWorking={subagentsWorking}
                     agentCount={agentCount}
