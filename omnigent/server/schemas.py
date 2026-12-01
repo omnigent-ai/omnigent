@@ -6656,12 +6656,15 @@ class SessionProjectSummary(BaseModel):
     :param owner_user_id: The owner of a first-class project, which tells
         same-named projects apart; ``None`` for a label-only folder or a
         single-user server.
+    :param home_page: The ID of the HTML project file the project opens on in
+        place of its board, read from its ``config``; ``None`` when unset.
     """
 
     id: str | None = None
     name: str
     icon: str | None = None
     owner_user_id: str | None = None
+    home_page: str | None = None
 
 
 class CreateProjectRequest(BaseModel):

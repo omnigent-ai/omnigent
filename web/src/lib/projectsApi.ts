@@ -40,6 +40,8 @@ export interface ProjectConfig {
   harness?: string;
   /** Chosen emoji icon (a unicode grapheme, e.g. "🔥"). Unset → default folder. */
   icon?: string;
+  /** ID of the HTML project file the project opens on, in place of its board. Owner or Lead. */
+  home_page?: string;
   /**
    * Per-project worktree default. When `true`, a new session in a git workspace
    * starts in a fresh randomly-named worktree; when `false`, it starts directly

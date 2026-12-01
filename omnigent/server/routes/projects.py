@@ -387,6 +387,52 @@ def _refuse_description_write(
     )
 
 
+# The project file, an HTML page, that the project opens on in place of its board.
+HOME_PAGE_CONFIG_KEY = "home_page"
+
+
+def _refuse_home_page_write(
+    request: Request,
+    project: Project | None,
+    requested: dict[str, Any] | None,
+    current: dict[str, Any] | None,
+    *,
+    user_id: str | None,
+    conversation_store: ConversationStore | None,
+) -> None:
+    """Only the owner or the project's Lead picks the page the project opens on.
+
+    :param project: The stored project, or ``None`` on create (agents may not set it then).
+    :raises OmnigentError: 400 for a value that isn't a file ID, 403 for a shared member
+        or an agent outside the Lead's session.
+    """
+    if requested is None:
+        return
+    value = requested.get(HOME_PAGE_CONFIG_KEY)
+    if value == (current or {}).get(HOME_PAGE_CONFIG_KEY):
+        return
+    if value is not None:
+        try:
+            valid = isinstance(value, str) and uuid_to_bytes(value).hex() == value
+        except InvalidUuidError:
+            valid = False
+        if not valid:
+            raise OmnigentError(
+                f"`{HOME_PAGE_CONFIG_KEY}` must be a project file's ID",
+                code=ErrorCode.INVALID_INPUT,
+            )
+    refuse_unless_owner_or_lead(
+        request,
+        project,
+        OmnigentError(
+            "Only the project owner or its Lead can choose the project's Home page",
+            code=ErrorCode.FORBIDDEN,
+        ),
+        user_id=user_id,
+        conversation_store=conversation_store,
+    )
+
+
 async def _record_role_event(
     request: Request,
     project: Project,
@@ -535,6 +581,9 @@ def create_projects_router(
         )
         _refuse_owner_config_write(request, body.config, None, is_owner=True)
         _refuse_agent_memory_setting_write(request, body.config, None)
+        _refuse_home_page_write(
+            request, None, body.config, None, user_id=user_id, conversation_store=None
+        )
         validate_board_readers(body.config, None)
         key = creation_key(request) if "Idempotency-Key" in request.headers else None
         project_id = creation_id("project", user_id, key) if key else uuid.uuid4().hex
@@ -712,6 +761,14 @@ def create_projects_router(
             )
             _refuse_agent_memory_setting_write(
                 request, body.config, stored.config if stored else None
+            )
+            _refuse_home_page_write(
+                request,
+                stored,
+                body.config,
+                stored.config if stored else None,
+                user_id=user_id,
+                conversation_store=conversation_store,
             )
             _refuse_answering_role_write(body.config, stored.config if stored else None)
             validate_board_readers(body.config, project_id)

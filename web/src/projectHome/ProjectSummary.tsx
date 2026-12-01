@@ -5,6 +5,7 @@ import {
   FolderOpenIcon,
   ArrowDownIcon,
   ArrowUpIcon,
+  HouseIcon,
   PencilIcon,
   ScrollTextIcon,
   SquareKanbanIcon,
@@ -653,6 +654,7 @@ export function ProjectHomeTabs({
   trailing,
   end,
   rulesBadge = 0,
+  showHome = false,
 }: {
   view: ProjectHomeView;
   onChange: (view: ProjectHomeView) => void;
@@ -661,6 +663,8 @@ export function ProjectHomeTabs({
   end?: ReactNode;
   /** Mandate proposals waiting on the viewer, flagged on the Rules tab. */
   rulesBadge?: number;
+  /** The project has a Home page, which comes first. */
+  showHome?: boolean;
 }) {
   return (
     <div
@@ -679,6 +683,7 @@ export function ProjectHomeTabs({
       >
         {(
           [
+            ...(showHome ? [{ id: "home", label: "Home", Icon: HouseIcon } as const] : []),
             { id: "board", label: "Board", Icon: SquareKanbanIcon },
             { id: "summary", label: "Summary", Icon: AlignLeftIcon },
             { id: "files", label: "Files", Icon: FolderOpenIcon },

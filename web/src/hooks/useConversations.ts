@@ -2327,6 +2327,8 @@ export interface ProjectSummary {
   icon?: string | null;
   /** Owner of a first-class project, telling same-named projects apart. */
   owner_user_id?: string | null;
+  /** The HTML project file the project opens on, from `config.home_page`. */
+  home_page?: string | null;
 }
 
 /**

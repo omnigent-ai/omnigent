@@ -5,7 +5,19 @@ import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "@/lib/projectTicketsApi";
 import type { ProjectFile } from "@/lib/projectTicketsApi";
+import * as conversations from "@/hooks/useConversations";
+import * as projectsApi from "@/lib/projectsApi";
 import { childFolders, parentFolder, ProjectFilesView } from "./ProjectFilesView";
+
+vi.mock("@/hooks/useConversations", async (importOriginal) => ({
+  ...(await importOriginal<typeof conversations>()),
+  useProjects: vi.fn(() => ({ data: [] })),
+}));
+vi.mock("@/lib/projectsApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof projectsApi>()),
+  getProject: vi.fn(async () => ({ id: "p", config: { model: "m", home_page: "old" } })),
+  updateProjectConfig: vi.fn(async () => ({})),
+}));
 
 vi.mock("@/lib/projectTicketsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof api>()),
@@ -62,6 +74,52 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+});
+
+describe("Home page", () => {
+  it("lets the owner make an HTML file the project's Home page", async () => {
+    vi.mocked(conversations.useProjects).mockReturnValue({
+      data: [{ id: "p", name: "Launch", owner_user_id: null, home_page: "notes" }],
+    } as unknown as ReturnType<typeof conversations.useProjects>);
+    vi.mocked(api.listProjectLibrary).mockResolvedValue({
+      files: [
+        file("notes", "", { filename: "notes.html", content_type: "text/html" }),
+        file("status", "", { filename: "status.html", content_type: "text/html" }),
+        file("plan", ""),
+      ],
+      folders: [],
+    });
+    renderView();
+    const rows = await screen.findAllByTestId("project-file-row");
+    // The current Home page is marked, and only HTML files can become it.
+    expect(within(rows[0]).getByText("Home page")).toBeInTheDocument();
+    await userEvent.click(within(rows[2]).getByRole("button", { name: "Actions for plan" }));
+    expect(screen.queryByRole("menuitem", { name: /Home page/ })).toBeNull();
+    await userEvent.keyboard("{Escape}");
+    await userEvent.click(within(rows[1]).getByRole("button", { name: "Actions for status" }));
+    await userEvent.click(await screen.findByRole("menuitem", { name: "Use as Home page" }));
+    await waitFor(() =>
+      expect(projectsApi.updateProjectConfig).toHaveBeenCalledWith("p", {
+        model: "m",
+        home_page: "status",
+      }),
+    );
+  });
+
+  it("offers no Home page choice to a member", async () => {
+    vi.mocked(conversations.useProjects).mockReturnValue({
+      data: [{ id: "p", name: "Launch", owner_user_id: "owner@example.com" }],
+    } as unknown as ReturnType<typeof conversations.useProjects>);
+    vi.mocked(api.listProjectLibrary).mockResolvedValue({
+      files: [file("status", "", { filename: "status.html", content_type: "text/html" })],
+      folders: [],
+    });
+    renderView();
+    const [row] = await screen.findAllByTestId("project-file-row");
+    await userEvent.click(within(row).getByRole("button", { name: "Actions for status" }));
+    expect(await screen.findByRole("menuitem", { name: "Rename…" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: /Home page/ })).toBeNull();
+  });
 });
 
 describe("folder paths", () => {

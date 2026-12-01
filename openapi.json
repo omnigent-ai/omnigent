@@ -15293,6 +15293,18 @@
       "SessionProjectSummary": {
         "description": "One entry of `GET /v1/sessions/projects` \u2014 a sidebar project folder.\n\nEvery first-class project the caller can open, plus legacy\n`omni_project` label-projects whose name no first-class project has.\nNames need not be unique: links and lookups go by `id`.",
         "properties": {
+          "home_page": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The ID of the HTML project file the project opens on in place of its board, read from its `config`; `None` when unset.",
+            "title": "Home Page"
+          },
           "icon": {
             "anyOf": [
               {

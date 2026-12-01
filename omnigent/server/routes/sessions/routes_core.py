@@ -2634,12 +2634,14 @@ def register_core_routes(
             if project_store is not None:
                 for proj in project_store.list(user_id=user_id):
                     icon = proj.config.get("icon")
+                    home_page = proj.config.get("home_page")
                     summaries.append(
                         SessionProjectSummary(
                             id=proj.id,
                             name=proj.name,
                             icon=icon if isinstance(icon, str) else None,
                             owner_user_id=proj.user_id,
+                            home_page=home_page if isinstance(home_page, str) else None,
                         )
                     )
             first_class_names = {summary.name for summary in summaries}

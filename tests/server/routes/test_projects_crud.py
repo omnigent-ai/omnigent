@@ -1514,6 +1514,69 @@ async def test_the_description_is_written_by_the_owner_or_the_lead_only(
     assert cleared.json()["description"] is None
 
 
+async def test_the_home_page_is_chosen_by_the_owner_or_the_lead_only(
+    project_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """The page a project opens on is a file ID; among agents only the Lead's runner sets it."""
+    created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
+    path = f"/v1/projects/{created['id']}"
+    page, other = uuid.uuid4().hex, uuid.uuid4().hex
+    lead = _bind_runner(db_uri, created["main_session_id"], "lead-secret")
+    written = await project_client.patch(
+        path, json={"config": {"model": "m", "home_page": page}}, headers=lead
+    )
+    assert written.status_code == 200, written.text
+    assert written.json()["config"]["home_page"] == page
+    # The sidebar's project list carries it, so the project page knows where to open.
+    listed = (await project_client.get("/v1/sessions/projects")).json()
+    assert [entry.get("home_page") for entry in listed if entry["id"] == created["id"]] == [page]
+    persona = (
+        await project_client.post(f"{path}/identities", json={"name": "PM", "instructions": "y"})
+    ).json()
+    worker = _bind_runner(db_uri, persona["active_session_id"], "worker-secret")
+    for change in ({"home_page": other}, {}):
+        refused = await project_client.patch(
+            path, json={"config": {"model": "m", **change}}, headers=worker
+        )
+        assert refused.status_code == 403, change
+    # Another agent may still replace the config when it carries the page unchanged.
+    kept = await project_client.patch(
+        path, json={"config": {"model": "m2", "home_page": page}}, headers=worker
+    )
+    assert kept.status_code == 200, kept.text
+    refused = await project_client.post(
+        "/v1/projects", json={"name": "Q", "config": {"home_page": page}}, headers=lead
+    )
+    assert refused.status_code == 403
+    for bad in ("status.html", 7, f"{page}x"):
+        invalid = await project_client.patch(path, json={"config": {"home_page": bad}})
+        assert invalid.status_code == 400, bad
+    cleared = await project_client.patch(path, json={"config": {"model": "m2"}})
+    assert cleared.status_code == 200
+    assert "home_page" not in cleared.json()["config"]
+
+
+async def test_a_shared_member_cannot_choose_the_home_page(
+    multi_user_client: httpx.AsyncClient,
+) -> None:
+    client = multi_user_client
+    owner, member = _as_user(ALICE), _as_user(BOB)
+    page = uuid.uuid4().hex
+    project = (
+        await client.post(
+            "/v1/projects", json={"name": "Shared", "config": {"home_page": page}}, headers=owner
+        )
+    ).json()
+    await client.post(f"/v1/projects/{project['id']}/shares", json={"user_id": BOB}, headers=owner)
+    path = f"/v1/projects/{project['id']}"
+    refused = await client.patch(path, json={"config": {}}, headers=member)
+    assert refused.status_code == 403, refused.text
+    kept = await client.patch(
+        path, json={"config": {"home_page": page, "model": "m"}}, headers=member
+    )
+    assert kept.status_code == 200, kept.text
+
+
 async def test_the_description_follows_the_lead_across_a_rollover(
     project_client: httpx.AsyncClient, db_uri: str
 ) -> None:

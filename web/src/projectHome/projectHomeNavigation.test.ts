@@ -4,6 +4,7 @@ import {
   PROJECT_PANEL_SESSION_PARAM,
   TICKET_ASK_PARAM,
   projectHomePath,
+  projectHomeView,
   personaPanelPath,
   projectOrchestratorPath,
   projectRefFromHomePath,
@@ -102,5 +103,25 @@ describe("ticket ask links", () => {
     expect(parseAskPosition("-1")).toBeNull();
     expect(parseAskPosition("3.5")).toBeNull();
     expect(parseAskPosition("abc")).toBeNull();
+  });
+});
+
+describe("projectHomeView", () => {
+  const view = (search: string, hasHome: boolean) =>
+    projectHomeView(new URLSearchParams(search), { hasHome });
+
+  it("opens a project with a Home page on it, and only from a bare link", () => {
+    expect(view("", true)).toBe("home");
+    // A file open in the viewer rides over the Home page.
+    expect(view("artifact=f1&full=1", true)).toBe("home");
+    for (const search of ["tab=board", "ticket=t1", "session=s1", "needs_you=1", "group=kind"])
+      expect(view(search, true)).toBe("board");
+    expect(view("tab=files", true)).toBe("files");
+  });
+
+  it("keeps the board as the front page without one", () => {
+    expect(view("", false)).toBe("board");
+    expect(view("tab=board", false)).toBe("board");
+    expect(view("tab=summary", false)).toBe("summary");
   });
 });

@@ -19,6 +19,7 @@ from omnigent.tools.builtins.session_projects import (
     MAX_PROJECT_NAME_LENGTH,
     MAX_SEARCH_LENGTH,
 )
+from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 _DEFAULT_LISTED_SESSIONS = 50
 _SNAPSHOT_PARAMS = {"include_items": "false", "include_liveness": "false"}
@@ -672,6 +673,45 @@ async def _promote_label_folder(
 _NO_SUCH_PROJECT = "no project named {name!r}; sys_project_list shows the user's projects"
 
 
+HOME_PAGE_CONFIG_KEY = "home_page"
+_HTML_FILE_SUFFIXES = (".html", ".htm")
+
+
+def _home_page_arg(value: Any) -> str | None:
+    """A file ID in its canonical 32-hex form, ``""`` to remove the page, else ``None``."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value:
+        return ""
+    try:
+        return uuid_to_bytes(value).hex()
+    except InvalidUuidError:
+        return None
+
+
+async def _home_page_refusal(
+    client: httpx.AsyncClient, project_id: str, file_id: str, headers: dict[str, str]
+) -> str | None:
+    """Why ``file_id`` can't be the project's Home page, or ``None`` when it's an HTML file."""
+    try:
+        response = await client.get(
+            f"/v1/projects/{project_id}/files/{file_id}", headers=headers, timeout=30.0
+        )
+    except httpx.HTTPError as exc:
+        return f"the Home page file could not be checked: {exc}"
+    if response.status_code == 404:
+        return "home_page names no file in this project"
+    if response.is_error:
+        return f"the Home page file could not be checked: HTTP {response.status_code}"
+    described = response.json()
+    content_type = str(described.get("content_type") or "").split(";", 1)[0].strip().lower()
+    filename = str(described.get("filename") or "").lower()
+    if content_type != "text/html" and not filename.endswith(_HTML_FILE_SUFFIXES):
+        return "home_page must be an HTML file"
+    return None
+
+
 async def execute_project_update(
     args: dict[str, Any], client: httpx.AsyncClient | None, source_id: str | None
 ) -> str:
@@ -683,8 +723,9 @@ async def execute_project_update(
     defaults are carried over.
 
     :param args: Tool arguments: ``project`` (current name), optional ``name``,
-        ``icon`` (``""`` removes it) and ``description`` (``""`` clears it; the
-        server accepts it only from the project's Lead).
+        ``icon`` (``""`` removes it), ``description`` (``""`` clears it) and
+        ``home_page`` (an HTML project file's ID; ``""`` removes it). The server
+        accepts the last two only from the project's Lead.
     :param client: HTTP client pointed at the Omnigent server.
     :param source_id: The calling session, sent as the orchestration source.
     :returns: JSON with ``project``, ``status`` and each requested field, or ``error``.
@@ -692,10 +733,23 @@ async def execute_project_update(
     current_name = _project_name_arg(args.get("project"))
     if current_name is None:
         return json.dumps({"error": "project must be a project name of at most 100 characters"})
-    if "name" not in args and "icon" not in args and "description" not in args:
+    if not any(key in args for key in ("name", "icon", "description", "home_page")):
         return json.dumps(
-            {"project": current_name, "error": "nothing to update: pass name, icon or description"}
+            {
+                "project": current_name,
+                "error": "nothing to update: pass name, icon, description or home_page",
+            }
         )
+    home_page = args.get("home_page")
+    if "home_page" in args:
+        home_page = _home_page_arg(home_page)
+        if home_page is None:
+            return json.dumps(
+                {
+                    "project": current_name,
+                    "error": 'home_page must be a project file\'s ID, or "" to remove it',
+                }
+            )
     description = args.get("description")
     if "description" in args and (
         not isinstance(description, str)
@@ -765,13 +819,21 @@ async def execute_project_update(
     payload: dict[str, Any] = {}
     if new_name is not None and new_name != project.get("name"):
         payload["name"] = new_name
+    stored = project.get("config") if isinstance(project.get("config"), dict) else {}
+    config = dict(stored)
     if "icon" in args:
-        stored = project.get("config") if isinstance(project.get("config"), dict) else {}
-        config = {key: value for key, value in stored.items() if key != "icon"}
+        config.pop("icon", None)
         if icon:
             config["icon"] = icon
-        if config != stored:
-            payload["config"] = config
+    if isinstance(home_page, str):
+        config.pop(HOME_PAGE_CONFIG_KEY, None)
+        if home_page:
+            refusal = await _home_page_refusal(client, str(project["id"]), home_page, headers)
+            if refusal:
+                return json.dumps({"project": current_name, "error": refusal})
+            config[HOME_PAGE_CONFIG_KEY] = home_page
+    if config != stored:
+        payload["config"] = config
     if isinstance(description, str) and description.strip() != (project.get("description") or ""):
         payload["description"] = description
     status = "updated" if promoted else "unchanged"
@@ -800,6 +862,8 @@ async def execute_project_update(
             result["icon"] = icon or None
         if "description" in args:
             result["description_updated"] = "description" in payload
+        if isinstance(home_page, str):
+            result["home_page"] = home_page or None
         return json.dumps(result)
     # Sessions that still belong through the legacy label would stay behind in a
     # folder under the old name, so file them into this project's row.

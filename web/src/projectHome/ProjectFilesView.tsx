@@ -6,6 +6,7 @@ import {
   FolderIcon,
   FolderOpenIcon,
   FolderPlusIcon,
+  HouseIcon,
   MoreHorizontalIcon,
   TicketIcon,
   UploadIcon,
@@ -46,6 +47,7 @@ import { cn } from "@/lib/utils";
 import { formatBytes } from "@/shell/fileStatusUtils";
 import { WorkspaceFileIcon } from "@/shell/WorkspaceFileIcon";
 import { FileUploadTime } from "./ProjectFiles";
+import { isHtmlProjectFile, useProjectHomeSetting } from "./projectHomeFile";
 import { PROJECT_FOLDER_PARAM, ticketPanelSearch } from "./projectHomeNavigation";
 import { TicketLoadError } from "./TicketControls";
 
@@ -86,6 +88,7 @@ export function ProjectFilesView({
   const [search, setSearch] = useSearchParams();
   const isPhone = useIsPhoneViewport();
   const queryClient = useQueryClient();
+  const homeSetting = useProjectHomeSetting(projectId);
   const library = useQuery({
     queryKey: projectLibraryQueryKey(projectId),
     queryFn: () => listProjectLibrary(projectId!),
@@ -213,6 +216,12 @@ export function ProjectFilesView({
                 key={file.id}
                 file={file}
                 compact={isPhone}
+                isHome={file.id === homeSetting.homePageId}
+                onSetHome={
+                  homeSetting.canChoose && isHtmlProjectFile(file)
+                    ? (on) => homeSetting.setHomePage(on ? file.id : null)
+                    : undefined
+                }
                 onRename={() => setDialog({ kind: "rename-file", file })}
                 onMove={() => setDialog({ kind: "move-file", file })}
                 onRemove={() => setDialog({ kind: "remove-file", file })}
@@ -384,6 +393,8 @@ function FolderRow({
 function FileRow({
   file,
   compact,
+  isHome = false,
+  onSetHome,
   onRename,
   onMove,
   onRemove,
@@ -391,6 +402,10 @@ function FileRow({
 }: {
   file: ProjectFile;
   compact: boolean;
+  /** The project opens on this file. */
+  isHome?: boolean;
+  /** Makes it, or stops it being, the Home page; absent when the viewer can't choose. */
+  onSetHome?: (on: boolean) => void;
   onRename: () => void;
   onMove: () => void;
   onRemove: () => void;
@@ -413,7 +428,15 @@ function FileRow({
       >
         <WorkspaceFileIcon path={file.filename} mimeType={file.content_type} className="size-4" />
         <span className="min-w-0 flex-1">
-          <span className="block truncate text-sm font-medium hover:underline">{name}</span>
+          <span className="flex min-w-0 items-center gap-2">
+            <span className="truncate text-sm font-medium hover:underline">{name}</span>
+            {isHome && (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                <HouseIcon aria-hidden className="size-3" />
+                Home page
+              </span>
+            )}
+          </span>
           {compact && (
             <span className="block text-xs text-muted-foreground">
               {formatBytes(file.bytes)} · <FileUploadTime createdAt={updated} />
@@ -449,6 +472,11 @@ function FileRow({
         <DropdownMenuItem onSelect={onMove}>Move to…</DropdownMenuItem>
         {file.ticket_id && (
           <DropdownMenuItem onSelect={onRemove}>Keep on its ticket only</DropdownMenuItem>
+        )}
+        {onSetHome && (
+          <DropdownMenuItem onSelect={() => onSetHome(!isHome)}>
+            {isHome ? "Stop using as Home page" : "Use as Home page"}
+          </DropdownMenuItem>
         )}
         <DropdownMenuSeparator />
         <DropdownMenuItem variant="destructive" onSelect={onDelete}>

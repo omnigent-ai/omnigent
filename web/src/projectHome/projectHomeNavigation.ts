@@ -35,19 +35,32 @@ export const PROJECT_TAB_PARAM = "tab";
 export const PROJECT_SUMMARY_TAB = "summary";
 export const PROJECT_FILES_TAB = "files";
 export const PROJECT_RULES_TAB = "rules";
+/** Names the board when the project has a Home page, which a bare project link opens. */
+export const PROJECT_BOARD_TAB = "board";
 
 /** The Files view's query parameter naming the open folder; absent is the top level. */
 export const PROJECT_FOLDER_PARAM = "folder";
 
-/** The project home's views: the board, its Summary, its Files and the project's Rules. */
-export type ProjectHomeView = "board" | "summary" | "files" | "rules";
+/** The project home's views: its Home page, the board, Summary, Files and the Rules. */
+export type ProjectHomeView = "home" | "board" | "summary" | "files" | "rules";
 
-/** The view a project home's search selects; anything unknown is the board. */
-export function projectHomeView(search: URLSearchParams): ProjectHomeView {
+// A file open in the viewer rides over any view, so it doesn't say which one.
+const VIEWER_PARAMS = new Set(["artifact", "attachment", "full", "comment"]);
+
+/**
+ * The view a project home's search selects; anything unknown is the board. A project
+ * with a Home page opens on it, but a link naming a ticket, session or filter keeps the board.
+ */
+export function projectHomeView(
+  search: URLSearchParams,
+  { hasHome = false }: { hasHome?: boolean } = {},
+): ProjectHomeView {
   const tab = search.get(PROJECT_TAB_PARAM);
   if (tab === PROJECT_SUMMARY_TAB) return "summary";
   if (tab === PROJECT_FILES_TAB) return "files";
-  return tab === PROJECT_RULES_TAB ? "rules" : "board";
+  if (tab === PROJECT_RULES_TAB) return "rules";
+  if (tab !== null || !hasHome) return "board";
+  return [...search.keys()].every((key) => VIEWER_PARAMS.has(key)) ? "home" : "board";
 }
 
 /** The project's "How this project works" page. */

@@ -30,6 +30,7 @@ import {
   PROJECT_SUMMARY_TAB,
   type ProjectHomeView,
   projectHomeView,
+  PROJECT_BOARD_TAB,
   PROJECT_TAB_PARAM,
   isLegacyOrchestratorLink,
   projectHomePath,
@@ -48,6 +49,11 @@ import {
 } from "@/projectHome/ProjectOrchestrator";
 import { useProjectIdentities } from "@/projectHome/useProjectIdentities";
 import { ProjectFileViewerHost } from "@/projectHome/ProjectFileViewer";
+import {
+  ProjectHomePageView,
+  useProjectHomeFile,
+  useProjectHomeSetting,
+} from "@/projectHome/projectHomeFile";
 import { ProjectFilesView } from "@/projectHome/ProjectFilesView";
 import { ProjectBoardActions, ProjectViewTools } from "@/projectHome/ProjectBoardActions";
 import { ProjectRules } from "@/projectHome/ProjectRules";
@@ -228,6 +234,10 @@ function ProjectHomeContent({
   useEffect(() => setTicketExpanded(false), [projectName, panelTicketId]);
   const replaceSearchParams = useReplaceSearchParams();
   const { projectId } = useTicketProject(projectName);
+  // A Home page that's been removed, or isn't HTML, leaves the board as the front page.
+  const homeSetting = useProjectHomeSetting(projectId);
+  const homeFile = useProjectHomeFile(projectId, homeSetting.homePageId);
+  const hasHome = homeFile.status === "loading" || homeFile.status === "ready";
   const persona = useProjectIdentities(personaSessionId ? projectId : null).data?.find(
     (identity) => identity.active_session_id === personaSessionId,
   );
@@ -303,13 +313,16 @@ function ProjectHomeContent({
     if (filter === "stalled") next.set(STALLED_PARAM, STALLED_VALUE);
     replaceSearchParams(next);
   };
-  const view: ProjectHomeView = tickets && !orchestrator ? projectHomeView(searchParams) : "board";
+  const view: ProjectHomeView =
+    tickets && !orchestrator ? projectHomeView(searchParams, { hasHome }) : "board";
   // Summary and Rules replace the board, so they drop its ticket and panel selection.
   const showTab = (nextView: ProjectHomeView) => {
     const next = nextView === "board" ? new URLSearchParams(searchParams) : new URLSearchParams();
     if (nextView === "summary") next.set(PROJECT_TAB_PARAM, PROJECT_SUMMARY_TAB);
     else if (nextView === "files") next.set(PROJECT_TAB_PARAM, PROJECT_FILES_TAB);
     else if (nextView === "rules") next.set(PROJECT_TAB_PARAM, PROJECT_RULES_TAB);
+    // A bare link opens the Home page, so the board names itself.
+    else if (nextView === "board" && hasHome) next.set(PROJECT_TAB_PARAM, PROJECT_BOARD_TAB);
     else next.delete(PROJECT_TAB_PARAM);
     navigate(`${projectHomePath(linkRef)}${next.size ? `?${next}` : ""}`);
   };
@@ -340,13 +353,48 @@ function ProjectHomeContent({
       </PageScroll>
     );
 
+  if (view === "home" && projectId)
+    return (
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        <ProjectFileViewerHost projectId={projectId} />
+        <PageScroll
+          className="overflow-hidden"
+          maxWidthClassName="max-w-none"
+          contentClassName="flex h-full flex-col"
+          extraTop={isMobile ? "0.25rem" : "0.5rem"}
+          extraBottom="0px"
+        >
+          {phoneActions}
+          <ProjectHomeTabs
+            view="home"
+            onChange={showTab}
+            end={viewTools}
+            rulesBadge={rulesBadge}
+            showHome
+          />
+          <ProjectHomePageView
+            projectId={projectId}
+            file={homeFile.file}
+            canChoose={homeSetting.canChoose}
+            onStopUsing={() => homeSetting.setHomePage(null)}
+          />
+        </PageScroll>
+      </div>
+    );
+
   if (view !== "board")
     return (
       <div className="relative flex min-h-0 flex-1 flex-col">
         <ProjectFileViewerHost projectId={projectId} />
         <PageScroll maxWidthClassName="max-w-none" extraTop={isMobile ? "0.25rem" : "0.5rem"}>
           {phoneActions}
-          <ProjectHomeTabs view={view} onChange={showTab} end={viewTools} rulesBadge={rulesBadge} />
+          <ProjectHomeTabs
+            view={view}
+            onChange={showTab}
+            end={viewTools}
+            rulesBadge={rulesBadge}
+            showHome={hasHome}
+          />
           {view === "summary" ? (
             <ProjectSummary key={projectName} projectName={projectName} />
           ) : view === "files" ? (
@@ -381,6 +429,7 @@ function ProjectHomeContent({
             onChange={showTab}
             end={viewTools}
             rulesBadge={rulesBadge}
+            showHome={hasHome}
             trailing={
               <div className="flex items-center gap-2 max-sm:w-full max-sm:flex-col max-sm:items-stretch">
                 {ticketSearch && <TicketSearchBox value={searchQuery} onChange={setSearchQuery} />}
