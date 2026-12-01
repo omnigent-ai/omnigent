@@ -185,13 +185,15 @@ function makeViewer(
   content: string = INITIAL,
   conversationId = "conv_int",
   onDirtyChange?: (dirty: boolean) => void,
+  path = PATH,
+  isSettled = true,
 ) {
   return (
     <MarkdownRichTextViewer
       content={content}
       conversationId={conversationId}
-      path={PATH}
-      isSettled={true}
+      path={path}
+      isSettled={isSettled}
       onDirtyChange={onDirtyChange}
       comments={[]}
       activeSelection={null}
@@ -225,6 +227,73 @@ afterEach(() => {
 });
 
 describe("MarkdownRichTextViewer auto-save wiring (integration)", () => {
+  it("saves unchanged trailing-blank Markdown to its owner after the conflict check resolves", async () => {
+    const original = "# Heading\n\n";
+    const edited = "# Updated heading\n\n";
+    const saveA = vi.fn().mockResolvedValue(undefined);
+    const saveB = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(writeHook.useWriteFileContent).mockImplementation(
+      (conversationId) =>
+        ({
+          isPending: false,
+          isError: false,
+          reset: vi.fn(),
+          mutateAsync: conversationId === "session-a" ? saveA : saveB,
+        }) as unknown as ReturnType<typeof writeHook.useWriteFileContent>,
+    );
+    let resolveConflictCheck!: (file: Awaited<ReturnType<typeof fetchFileContent>>) => void;
+    vi.mocked(fetchFileContent).mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveConflictCheck = resolve;
+      }),
+    );
+    fakeEditor = makeFakeEditor(original);
+    const sourceEditor = fakeEditor;
+    const { rerender } = render(makeViewer(original, "session-a"));
+
+    await act(async () => {
+      sourceEditor.setMarkdown(edited);
+      sourceEditor.emit("update");
+    });
+    await act(async () => vi.advanceTimersByTime(1000));
+
+    fakeEditor = makeFakeEditor(original);
+    await act(async () => rerender(makeViewer(original, "session-b")));
+    await act(async () => {
+      resolveConflictCheck({
+        object: "session.environment.filesystem.file_content",
+        path: PATH,
+        content_type: "text/markdown",
+        encoding: "utf-8",
+        content: original,
+        bytes: original.length,
+      });
+    });
+
+    expect(saveA).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: "# Updated heading\n" });
+    expect(saveB).not.toHaveBeenCalled();
+  });
+
+  it("saves edits during a path load to the old path without dirtying the new path", async () => {
+    const onDirtyChange = vi.fn();
+    const sourceEditor = makeFakeEditor(INITIAL);
+    fakeEditor = sourceEditor;
+    const { rerender } = render(makeViewer(INITIAL, "session-a", onDirtyChange));
+    await act(async () => rerender(makeViewer("", "session-a", onDirtyChange, "/next.md", false)));
+    const dirtyCalls = onDirtyChange.mock.calls.length;
+
+    await act(async () => {
+      sourceEditor.setMarkdown(EDITED);
+      sourceEditor.emit("update");
+    });
+    expect(onDirtyChange).toHaveBeenCalledTimes(dirtyCalls);
+    await act(async () => vi.advanceTimersByTime(1000));
+
+    expect(fetchFileContent).toHaveBeenCalledWith("session-a", PATH, expect.any(AbortSignal));
+    expect(mutateAsync).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: EDITED });
+    expect(onDirtyChange).not.toHaveBeenCalledWith(true);
+  });
+
   it("clears the previous session's dirty and conflict state", async () => {
     const onDirtyChange = vi.fn();
     vi.mocked(fetchFileContent).mockResolvedValue({

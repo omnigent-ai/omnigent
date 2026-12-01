@@ -274,6 +274,7 @@ function MarkdownRichTextViewerInner({
 
   // Baseline used to detect actual edits vs TipTap normalisation.
   const baselineRef = useRef<string | null>(null);
+  const serverBaselineRef = useRef(content);
   const endsWithNewlineRef = useRef(content.endsWith("\n"));
   // Immutable snapshots share unchanged subtrees, so dirty checks need no
   // Markdown serialization and undo can still restore a clean document.
@@ -329,7 +330,7 @@ function MarkdownRichTextViewerInner({
   // All save orchestration — write mutation, pre-write conflict check, teardown
   // guard, and debounce/flush wiring — lives in the shared hook, identical to
   // the Monaco editor. This surface only supplies its own content access.
-  const { autoSave, saveDisabled, writeFile } = useEditorAutoSave({
+  const { autoSave, ownsSyncRef, saveDisabled, writeFile } = useEditorAutoSave({
     conversationId,
     path,
     canEdit,
@@ -340,6 +341,7 @@ function MarkdownRichTextViewerInner({
     beginServerCheck,
     dismissExternalUpdate,
     baselineRef,
+    serverBaselineRef,
     getContent,
     isEditorDirty,
   });
@@ -381,12 +383,12 @@ function MarkdownRichTextViewerInner({
       if (baselineDocRef.current === null || !isUserEditUpdate(ed.isFocused, transaction)) {
         baselineRef.current = savedMarkdown(ed, endsWithNewlineRef.current);
         baselineDocRef.current = ed.state.doc;
-        setDirty(false);
+        if (ownsSyncRef.current) setDirty(false);
         return;
       }
       // A focused update is a real user edit — from here a save may write.
       hasUserEditedRef.current = true;
-      setDirty(!ed.state.doc.eq(baselineDocRef.current));
+      if (ownsSyncRef.current) setDirty(!ed.state.doc.eq(baselineDocRef.current));
     },
     onCreate: ({ editor: ed }) => {
       rememberSourceBlocks(ed, content);
@@ -427,8 +429,9 @@ function MarkdownRichTextViewerInner({
   useEffect(() => {
     if (!editor) return;
     setContentRef.current = (newContent: string) => {
-      if (editor.isDestroyed) return;
+      if (editor.isDestroyed || !ownsSyncRef.current) return;
       const savedScroll = scrollContainerRef.current?.scrollTop ?? 0;
+      serverBaselineRef.current = newContent;
       applyExternalMarkdown(editor, newContent);
       rememberSourceBlocks(editor, newContent);
       endsWithNewlineRef.current = newContent.endsWith("\n");
@@ -446,7 +449,7 @@ function MarkdownRichTextViewerInner({
     return () => {
       setContentRef.current = null;
     };
-  }, [editor, setContentRef, setDirty, path]);
+  }, [editor, ownsSyncRef, serverBaselineRef, setContentRef, setDirty, path]);
 
   // Keep editor editable flag in sync with canEdit changes. Pass emitUpdate:
   // false so toggling editability doesn't fire a doc-less "update" (which the

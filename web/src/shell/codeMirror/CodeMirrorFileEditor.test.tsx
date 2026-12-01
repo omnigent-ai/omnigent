@@ -153,6 +153,25 @@ describe("CodeMirrorFileEditor saving", () => {
     expect(onDirtyChange).toHaveBeenLastCalledWith(false);
   });
 
+  it("saves edits during a path load to the old path with its original line breaks", async () => {
+    const onDirtyChange = vi.fn();
+    vi.mocked(fetchFileContent).mockImplementation(async () => serverFile(CRLF_SOURCE));
+    const { view, rerender } = renderEditor({ content: CRLF_SOURCE, onDirtyChange });
+    rerender({ path: "src/next.ts", content: "", isSettled: false });
+    const dirtyCalls = onDirtyChange.mock.calls.length;
+
+    type(view(), 0, "// note\n");
+    expect(onDirtyChange).toHaveBeenCalledTimes(dirtyCalls);
+    await advance(1000);
+
+    expect(fetchFileContent).toHaveBeenCalledWith("conv_editor", PATH, expect.any(AbortSignal));
+    expect(mutateAsync).toHaveBeenCalledExactlyOnceWith({
+      path: PATH,
+      content: `// note\r\n${CRLF_SOURCE}`,
+    });
+    expect(onDirtyChange).not.toHaveBeenCalledWith(true);
+  });
+
   it("saves an edit after a pause", async () => {
     const { view } = renderEditor();
     expect(view().contentDOM).not.toHaveAttribute("aria-readonly", "true");

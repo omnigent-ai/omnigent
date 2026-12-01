@@ -44,6 +44,8 @@ interface UseEditorAutoSaveOptions {
    * its own mount / external-update paths; null means "not yet baselined".
    */
   baselineRef: RefObject<string | null>;
+  /** Raw content the editor was last based on, before editor normalization. */
+  serverBaselineRef: RefObject<string>;
   /** Live buffer content, read lazily at save time. */
   getContent: () => string;
   /** Live dirty check (buffer vs baseline) without re-reading React state. */
@@ -51,6 +53,8 @@ interface UseEditorAutoSaveOptions {
 }
 
 interface UseEditorAutoSaveResult {
+  /** True while this editor still owns the sync state. */
+  ownsSyncRef: RefObject<boolean>;
   /** Stable schedule / flush / cancel — safe as an effect dependency. */
   autoSave: ReturnType<typeof useAutoSave>;
   /** True when the workspace is unreachable — surfaced in the editor's status UI. */
@@ -78,6 +82,7 @@ export function useEditorAutoSave({
   beginServerCheck,
   dismissExternalUpdate,
   baselineRef,
+  serverBaselineRef,
   getContent,
   isEditorDirty,
 }: UseEditorAutoSaveOptions): UseEditorAutoSaveResult {
@@ -139,7 +144,7 @@ export function useEditorAutoSave({
         // After a file switch the outer sync state is no longer ours; compare
         // against this editor's baseline before writing without that state.
         if (!mountedRef.current || !ownsSyncRef.current) {
-          if (serverContent !== null && serverContent !== baselineRef.current) return;
+          if (serverContent !== null && serverContent !== serverBaselineRef.current) return;
         } else {
           const outcome = finishCheck(serverContent);
           if (outcome === "conflict") return;
@@ -154,7 +159,8 @@ export function useEditorAutoSave({
           }
         }
         await writeFileRef.current.mutateAsync({ path: owner.path, content: value });
-        baselineRef.current = value; // A trailing save can run after teardown.
+        baselineRef.current = value;
+        serverBaselineRef.current = value; // Trailing post-teardown saves compare the server against this baseline.
         // The write lands regardless, but if this editor was torn down mid-write
         // the outer sync hook now tracks another file — skip the mutations below.
         if (!mountedRef.current || !ownsSyncRef.current) return;
@@ -179,6 +185,7 @@ export function useEditorAutoSave({
       markSaved,
       beginServerCheck,
       baselineRef,
+      serverBaselineRef,
       getContent,
       isEditorDirty,
     ],
@@ -217,5 +224,5 @@ export function useEditorAutoSave({
     if (!wasEnabled && autoSaveEnabled && isDirty) autoSave.flush();
   }, [autoSaveEnabled, isDirty, autoSave]);
 
-  return { autoSave, saveDisabled, writeFile };
+  return { autoSave, ownsSyncRef, saveDisabled, writeFile };
 }

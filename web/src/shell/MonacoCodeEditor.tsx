@@ -298,6 +298,7 @@ function MonacoCodeEditorInner({
   });
   // The last-saved content; edits are dirty when the buffer differs from it.
   const baselineRef = useRef<string | null>(content);
+  const serverBaselineRef = useRef(content);
   // The live buffer content, tracked via onChange. Auto-save reads this rather
   // than editor.getValue() so a flush-on-unmount can run after Monaco has
   // already disposed the editor instance (the child <Editor> unmounts first).
@@ -313,7 +314,7 @@ function MonacoCodeEditorInner({
   // All save orchestration — write mutation, pre-write conflict check, teardown
   // guard, and debounce/flush wiring — lives in the shared hook, identical to
   // the markdown editor. This surface only supplies its own content access.
-  const { autoSave, saveDisabled, writeFile } = useEditorAutoSave({
+  const { autoSave, ownsSyncRef, saveDisabled, writeFile } = useEditorAutoSave({
     conversationId,
     path,
     canEdit,
@@ -324,6 +325,7 @@ function MonacoCodeEditorInner({
     beginServerCheck,
     dismissExternalUpdate,
     baselineRef,
+    serverBaselineRef,
     getContent: () => latestContentRef.current,
     isEditorDirty,
   });
@@ -343,15 +345,18 @@ function MonacoCodeEditorInner({
   const handleMount: OnMount = useCallback(
     (editor, monaco) => {
       editorInstanceRef.current = editor;
-      baselineRef.current = editor.getValue();
-      latestContentRef.current = editor.getValue();
+      const editorValue = editor.getValue();
+      if (latestContentRef.current === baselineRef.current) {
+        baselineRef.current = editorValue;
+        latestContentRef.current = editorValue;
+      }
       // Keep Monaco's offsets aligned with the raw file's char offsets (which the
       // comment anchors use): enforce the file's existing EOL so a CRLF file isn't
       // silently counted as LF. Never converts — only re-asserts what's there.
       editor
         .getModel()
         ?.setEOL(
-          content.includes("\r\n")
+          serverBaselineRef.current.includes("\r\n")
             ? monaco.editor.EndOfLineSequence.CRLF
             : monaco.editor.EndOfLineSequence.LF,
         );
@@ -370,8 +375,9 @@ function MonacoCodeEditorInner({
       // Push same-file external updates in place (preserves scroll/cursor).
       setContentRef.current = (newContent: string) => {
         const ed = editorInstanceRef.current;
-        if (!ed) return;
+        if (!ed || !ownsSyncRef.current) return;
         const viewState = ed.saveViewState();
+        serverBaselineRef.current = newContent;
         // Set the baseline before setValue so the onChange it triggers sees a
         // clean buffer and doesn't briefly flag the editor dirty.
         baselineRef.current = newContent;
@@ -390,7 +396,7 @@ function MonacoCodeEditorInner({
       );
       setMounted(true);
     },
-    [setContentRef, setDirty, content],
+    [ownsSyncRef, serverBaselineRef, setContentRef, setDirty],
   );
 
   useEffect(
@@ -434,12 +440,12 @@ function MonacoCodeEditorInner({
       const next = value ?? "";
       latestContentRef.current = next;
       const dirty = next !== baselineRef.current;
-      setDirty(dirty);
+      if (ownsSyncRef.current) setDirty(dirty);
       // Debounce an auto-save only on a real edit. A programmatic setValue (external
       // sync) re-baselines first, so this sees a clean buffer and won't schedule.
       if (dirty) autoSave.schedule();
     },
-    [setDirty, autoSave],
+    [ownsSyncRef, setDirty, autoSave],
   );
 
   // Surface the auto-save lifecycle to the FileViewer toolbar chip (this editor
@@ -584,7 +590,7 @@ function MonacoCodeEditorInner({
             height="100%"
             theme={monacoTheme}
             language={monacoLanguageId(lang)}
-            defaultValue={content}
+            defaultValue={latestContentRef.current}
             options={options}
             onMount={handleMount}
             onChange={handleChange}

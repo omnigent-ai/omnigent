@@ -36,6 +36,7 @@ function renderAutoSave() {
       beginServerCheck: () => () => "write",
       dismissExternalUpdate: () => {},
       baselineRef,
+      serverBaselineRef: { current: "base" },
       getContent: () => EDITED,
       isEditorDirty: () => true,
     }),

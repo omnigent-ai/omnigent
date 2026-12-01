@@ -21,6 +21,7 @@ const h = vi.hoisted(() => ({
   cmdS: null as (() => void) | null,
   blur: null as (() => void) | null,
   mounts: 0,
+  defaultValues: [] as string[],
   scrollTops: [] as number[],
   scroll: null as ((e: { scrollTop: number }) => void) | null,
   domNode: document.createElement("div"),
@@ -97,9 +98,11 @@ vi.mock("@monaco-editor/react", async () => {
   const { useEffect } = await import("react");
   return {
     Editor: (props: {
+      defaultValue?: string;
       onMount?: (editor: unknown, monaco: unknown) => void;
       onChange?: (value: string | undefined, ev: unknown) => void;
     }) => {
+      h.defaultValues.push(props.defaultValue ?? "");
       h.onChange = props.onChange ?? null;
       useEffect(() => {
         h.mounts++;
@@ -213,6 +216,7 @@ beforeEach(() => {
   h.cmdS = null;
   h.blur = null;
   h.mounts = 0;
+  h.defaultValues = [];
   h.scrollTops = [];
   h.scroll = null;
   h.domNode = document.createElement("div");
@@ -335,6 +339,32 @@ describe("MonacoCodeEditor auto-save wiring (integration)", () => {
       expect.any(AbortSignal),
     );
     expect(mutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("saves edits typed during a path load to the old path without dirtying the new path", async () => {
+    const onDirtyChange = vi.fn();
+    const { rerender } = await renderMounted(
+      makeEditor(INITIAL, "conv_monaco_autosave", PATH, onDirtyChange),
+    );
+    await act(async () =>
+      rerender(makeEditor("", "conv_monaco_autosave", "src/b.py", onDirtyChange, false)),
+    );
+    await act(async () => {});
+    const dirtyCalls = onDirtyChange.mock.calls.length;
+
+    expect(h.mounts).toBe(2);
+    expect(h.defaultValues.at(-1)).toBe(INITIAL);
+    await fireEdit(EDITED);
+    expect(onDirtyChange).toHaveBeenCalledTimes(dirtyCalls);
+    await act(async () => vi.advanceTimersByTime(1000));
+
+    expect(fetchFileContent).toHaveBeenCalledWith(
+      "conv_monaco_autosave",
+      PATH,
+      expect.any(AbortSignal),
+    );
+    expect(mutateAsync).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: EDITED });
+    expect(onDirtyChange).not.toHaveBeenCalledWith(true);
   });
 
   it("mounts a clean same-path session with its own content", async () => {

@@ -81,6 +81,7 @@ function CodeMirrorFileEditorSession({
   commentOptions,
   ...props
 }: SessionProps) {
+  const ownerPathRef = useRef(path);
   const { isDirty, setDirty, hasExternalUpdate, markSaved, beginServerCheck } = sync;
   // A truncated buffer is never editable: saving it would cut off the rest of the file.
   const hasEditAccess = useCanEdit(conversationId);
@@ -91,15 +92,16 @@ function CodeMirrorFileEditorSession({
       ? undefined
       : NO_EDIT_ACCESS_REASON;
   const editorRef = useRef<CodeMirrorEditorHandle | null>(null);
-  // Saves keep the file's usual line break, so an unedited CRLF file writes back unchanged.
-  const lineBreak = useMemo(() => preferredLineBreak(content), [content]);
+  // Saves keep the owner's line break while a new path is loading.
+  const lineBreakRef = useRef(preferredLineBreak(content));
   // The saved text, and its lines: edits are dirty when the document differs from them.
   const baselineRef = useRef<string | null>(content);
+  const serverBaselineRef = useRef(content);
   const baselineDocumentRef = useRef<Text>(documentOf(content));
   const documentRef = useRef<Text>(baselineDocumentRef.current);
 
   const isEditorDirty = useCallback(() => !documentRef.current.eq(baselineDocumentRef.current), []);
-  const getContent = useCallback(() => savedTextOf(documentRef.current, lineBreak), [lineBreak]);
+  const getContent = useCallback(() => savedTextOf(documentRef.current, lineBreakRef.current), []);
   const markSavedText = useCallback(
     (saved: string) => {
       baselineDocumentRef.current = documentOf(saved);
@@ -108,7 +110,7 @@ function CodeMirrorFileEditorSession({
     },
     [markSaved],
   );
-  const { autoSave, saveDisabled, writeFile } = useEditorAutoSave({
+  const { autoSave, ownsSyncRef, saveDisabled, writeFile } = useEditorAutoSave({
     conversationId,
     path,
     canEdit,
@@ -119,6 +121,7 @@ function CodeMirrorFileEditorSession({
     beginServerCheck,
     dismissExternalUpdate: sync.dismissExternalUpdate,
     baselineRef,
+    serverBaselineRef,
     getContent,
     isEditorDirty,
   });
@@ -128,6 +131,9 @@ function CodeMirrorFileEditorSession({
   // A newer copy of the file, from a refresh or "Load latest", replaces a clean buffer in place.
   useEffect(() => {
     setContentRef.current = (next: string) => {
+      if (!ownsSyncRef.current) return;
+      serverBaselineRef.current = next;
+      lineBreakRef.current = preferredLineBreak(next);
       baselineRef.current = next;
       baselineDocumentRef.current = documentOf(next);
       documentRef.current = baselineDocumentRef.current;
@@ -137,7 +143,7 @@ function CodeMirrorFileEditorSession({
     return () => {
       setContentRef.current = null;
     };
-  }, [setContentRef, setDirty]);
+  }, [ownsSyncRef, setContentRef, setDirty]);
 
   const { isPending: writePending, isError: writeError, isSuccess: writeSuccess } = writeFile;
   useSaveStatusReport(
@@ -153,21 +159,21 @@ function CodeMirrorFileEditorSession({
       onChange: (doc: Text) => {
         documentRef.current = doc;
         const dirty = isEditorDirty();
-        setDirty(dirty);
+        if (ownsSyncRef.current) setDirty(dirty);
         if (dirty) autoSaveRef.current.schedule();
       },
       onSave: () => autoSaveRef.current.flush(),
       onBlur: () => autoSaveRef.current.flush(),
     }),
-    [canEdit, readOnlyReason, isEditorDirty, setDirty],
+    [canEdit, readOnlyReason, isEditorDirty, ownsSyncRef, setDirty],
   );
 
   return (
     <CodeMirrorFileViewer
       {...props}
-      content={content}
+      content={serverBaselineRef.current}
       conversationId={conversationId}
-      path={path}
+      path={ownerPathRef.current}
       truncated={truncated}
       editing={editing}
       // Offsets only match the saved file while the buffer is clean.
