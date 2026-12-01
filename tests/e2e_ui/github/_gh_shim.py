@@ -23,26 +23,36 @@ from dev.repro_env.runtime import isolated_env
 from tests._helpers.session import bind_session_runner, bundle_files, post_session_bundle
 from tests.e2e_ui.conftest import open_right_rail
 
-# Serves the PR from ``config.json`` beside it and logs every call to ``gh-calls.log``.
-GH_SHIM = """import json, re, sys
+# The start of every ``gh`` stand-in: its ``config.json``, its arguments, and ``finish``, which
+# logs the call and its exit code to ``gh-calls.log`` and answers with ``out`` (a line),
+# ``text`` (as is) and ``err``.
+GH_STAND_IN_PRELUDE = """import json, re, sys
 from pathlib import Path
 
 root = Path(__file__).parent
 args = sys.argv[1:]
 config = json.loads((root / "config.json").read_text())
-pr = config["pr"]
-repo = config["repo"]
 
 
-def finish(rc, out="", err=""):
+def finish(rc, out="", err="", text=None):
     with (root / "gh-calls.log").open("a") as log:
         print(json.dumps({"args": args, "rc": rc}), file=log)
     if out:
         print(out)
+    if text is not None:
+        sys.stdout.write(text)
     if err:
         print(err, file=sys.stderr)
     sys.exit(rc)
 
+"""
+
+# Serves the PR from ``config.json`` beside it and logs every call to ``gh-calls.log``.
+GH_SHIM = (
+    GH_STAND_IN_PRELUDE
+    + """
+pr = config["pr"]
+repo = config["repo"]
 
 if args[:2] == ["auth", "status"]:
     account = {"login": "contributor", "active": True, "state": "success"}
@@ -73,6 +83,29 @@ if args[:1] == ["api"] and args[-1].startswith(f"repos/{repo}/pulls/{pr['number'
     finish(0, "[[]]" if "--slurp" in args else "[]")
 finish(1, err="gh shim: unexpected command " + json.dumps(args))
 """
+)
+
+
+def install_gh_stand_in(binary: Path, script: str, config: dict[str, Any]) -> Path:
+    """Install ``script`` as ``gh`` in ``binary``, answering from ``config``; return its path.
+
+    ``script`` starts with :data:`GH_STAND_IN_PRELUDE`. The call log starts empty.
+    """
+    binary.mkdir(parents=True, exist_ok=True)
+    (binary / "config.json").write_text(json.dumps(config))
+    (binary / "gh-calls.log").write_text("")
+    impl = binary / "gh_impl.py"
+    impl.write_text(script)
+    gh = binary / "gh"
+    gh.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, str(impl)]) + ' "$@"\n')
+    gh.chmod(0o755)
+    return gh
+
+
+def gh_calls(binary: Path) -> list[dict[str, Any]]:
+    """Every call the stand-in in ``binary`` answered, in order, with its exit code."""
+    lines = (binary / "gh-calls.log").read_text().splitlines()
+    return [json.loads(line) for line in lines if line]
 
 
 def write_gh_shim(
@@ -84,16 +117,9 @@ def write_gh_shim(
     ``checks_error`` makes a ``pr view`` that asks for ``statusCheckRollup`` fail
     with that stderr, as gh does for a token without the Checks permission.
     """
-    binary.mkdir(parents=True, exist_ok=True)
-    config = {"repo": repo, "pr": pr, "checks_error": checks_error}
-    (binary / "config.json").write_text(json.dumps(config))
-    (binary / "gh-calls.log").write_text("")
-    impl = binary / "gh_impl.py"
-    impl.write_text(GH_SHIM)
-    gh = binary / "gh"
-    gh.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, str(impl)]) + ' "$@"\n')
-    gh.chmod(0o755)
-    return gh
+    return install_gh_stand_in(
+        binary, GH_SHIM, {"repo": repo, "pr": pr, "checks_error": checks_error}
+    )
 
 
 def make_checkout(workspace: Path, *, branch: str, remote: str) -> None:
