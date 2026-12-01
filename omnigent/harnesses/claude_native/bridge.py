@@ -115,6 +115,7 @@ if TYPE_CHECKING:
     from omnigent.harnesses.claude_native.settings_generation import ClaudeSettingsRequest
     from omnigent.inner.terminal import TerminalInstance
     from omnigent.llms.context_window import ModelPricing
+    from omnigent.mcp_disabled_servers import ClaudeMcpDiscovery
 
 from omnigent.inner.hook_scripts.subagent_router import (
     AGENT_TOOL_MATCHER as CLAUDE_SUBAGENT_TOOL_MATCHER,
@@ -3493,6 +3494,7 @@ def _apply_native_mcp_settings(
     discover_inherited: bool,
     setting_sources: Collection[str] | None = None,
     claude_args: Sequence[str] = (),
+    inherited_discovery: ClaudeMcpDiscovery | None = None,
 ) -> dict[str, object]:
     """The single claude-native MCP launch hook, shared by both settings passes."""
     from omnigent.mcp_disabled_servers import apply_claude_settings
@@ -3506,6 +3508,7 @@ def _apply_native_mcp_settings(
         discover_inherited=discover_inherited,
         setting_sources=setting_sources,
         claude_args=claude_args,
+        inherited_discovery=inherited_discovery,
     )
 
 
@@ -4040,7 +4043,7 @@ async def finalize_claude_caller_settings(
             raise ValueError("settings file is unavailable under the terminal policy")
         return contents[path]
 
-    def merge_settings() -> tuple[list[str], dict[str, Any] | None, bool]:
+    def merge_settings() -> tuple[list[str], dict[str, Any], dict[str, Any], bool]:
         kept, callers = _pop_caller_settings(
             args, workspace=workspace, read_file=read_file, warn_unapplied=True
         )
@@ -4053,20 +4056,38 @@ async def finalize_claude_caller_settings(
         if not isinstance(baseline, dict):
             raise ValueError("required bridge settings are unavailable under the terminal policy")
         settings = _merge_caller_settings(baseline, callers, bridge_dir) if callers else baseline
-        actual_args = wrapper.args if wrapper is not None else instance.args
-        settings = _apply_native_mcp_settings(
-            settings,
+        return kept, baseline, settings, bool(callers)
+
+    kept, baseline, candidate, needs_validation = await _run_claude_settings_step(merge_settings)
+    actual_args = wrapper.args if wrapper is not None else instance.args
+    mcp_args = [*actual_args[: len(actual_args) - len(args)], *kept]
+    setting_sources = _claude_setting_sources(actual_args)
+    inherited_discovery = None
+    if workspace is not None:
+        from omnigent.harnesses.claude_native.mcp_discovery import discover_terminal_mcp
+
+        inherited_discovery = await discover_terminal_mcp(
+            instance,
+            cwd=workspace,
+            env=launch_env,
+            setting_sources=setting_sources,
+            claude_args=mcp_args,
+        )
+
+    def apply_mcp_settings() -> dict[str, object]:
+        return _apply_native_mcp_settings(
+            candidate,
             active_harnesses=active_harnesses,
             cwd=workspace,
             env=launch_env,
             discover_inherited=workspace is not None,
-            setting_sources=_claude_setting_sources(actual_args),
-            claude_args=[*actual_args[: len(actual_args) - len(args)], *kept],
+            setting_sources=setting_sources,
+            claude_args=mcp_args,
+            inherited_discovery=inherited_discovery,
         )
-        return kept, settings if callers or settings != baseline else None, bool(callers)
 
-    kept, settings, needs_validation = await _run_claude_settings_step(merge_settings)
-    if settings is not None:
+    settings = await _run_claude_settings_step(apply_mcp_settings)
+    if needs_validation or settings != baseline:
         from omnigent.harnesses.claude_native.settings_validation import validate_caller_settings
 
         if needs_validation:

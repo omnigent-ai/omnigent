@@ -7243,6 +7243,89 @@ async def test_caller_settings_follow_terminal_filesystem_policy(
     assert ".private.json" in args
 
 
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    sys.platform != "linux" or shutil.which("bwrap") is None, reason="requires Linux and bwrap"
+)
+@pytest.mark.parametrize("masked", [False, True], ids=["visible", "masked"])
+async def test_inherited_mcp_settings_use_the_terminal_sandbox_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, masked: bool
+) -> None:
+    from omnigent.inner.datamodel import OSEnvSpec
+    from omnigent.inner.os_env import create_os_environment
+    from omnigent.inner.sandbox import SandboxPolicy
+    from omnigent.inner.terminal import TerminalInstance
+    from omnigent.mcp_disabled_servers import apply_claude_settings
+    from tests._helpers.mcp_disabled_servers import write_mcp_inheritance
+
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "omnigent-config"))
+    write_mcp_inheritance({"inherit": False})
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    config = workspace / "claude-config"
+    config.mkdir()
+    source = config / "settings.json"
+    original = json.dumps({"allowedMcpServers": [{"serverName": "view-specific"}]}).encode()
+    source.write_bytes(original)
+    private = tmp_path / "terminal"
+    private.mkdir()
+    env = {"CLAUDE_CONFIG_DIR": "claude-config", "CLAUDE_CODE_CUSTOM_OAUTH_URL": ""}
+    host_settings = apply_claude_settings(
+        {},
+        executor="claude-native",
+        active_harnesses=None,
+        cwd=workspace,
+        env=env,
+        setting_sources=["user"],
+    )
+    assert host_settings["deniedMcpServers"] == [{"serverName": "view-specific"}]
+    policy = SandboxPolicy(
+        backend_type="linux_bwrap",
+        active=True,
+        read_roots=[tmp_path, Path(__file__).resolve().parents[3], Path(sys.prefix).resolve()],
+        write_roots=[private],
+        write_files=[],
+        allow_network=False,
+        mask_paths=[config] if masked else [],
+    )
+    environment = create_os_environment(
+        OSEnvSpec(type="caller_process", cwd=str(workspace)), sandbox_policy=policy
+    )
+    args = augment_claude_args(
+        ("--setting-sources", "user"),
+        bridge_dir=tmp_path,
+        workspace=workspace,
+        defer_inherited_mcp_discovery=True,
+    )
+    instance = TerminalInstance(
+        name="claude",
+        session_key="mcp-view",
+        socket_path=private / "socket",
+        private_dir=private,
+        command="claude",
+        args=args,
+        env=env,
+        os_env=environment,
+        sandbox_policy=policy,
+    )
+    generation = claude_native_bridge.record_claude_settings_boundary(
+        tmp_path, instance.args, claude_args_start=0
+    )
+    try:
+        await claude_native_bridge.finalize_claude_caller_settings(
+            instance, bridge_dir=tmp_path, generation=generation
+        )
+        settings = _load_invocation_settings(instance.args)
+        assert settings.get("deniedMcpServers", []) == (
+            [] if masked else [{"serverName": "view-specific"}]
+        )
+        assert settings["allowedMcpServers"] == [{"serverName": "omnigent"}]
+        assert source.read_bytes() == original
+        assert not list(private.glob("claude-mcp-discovery-*.json"))
+    finally:
+        environment.close()
+
+
 def test_augment_claude_args_injects_plugin_dir_for_bundle_with_skills(
     tmp_path: Path,
 ) -> None:
@@ -20669,6 +20752,7 @@ async def test_disabled_mcp_settings_launch_hook(
         "discover_inherited": not deferred,
         "setting_sources": [] if skills_filter == "none" else None,
         "claude_args": caller_args,
+        "inherited_discovery": None,
     }
     final_context = hook.call_args_list[1].kwargs
     assert final_context["executor"] == "claude-native"
