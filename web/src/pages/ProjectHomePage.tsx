@@ -386,7 +386,15 @@ function ProjectHomeContent({
     return (
       <div className="relative flex min-h-0 flex-1 flex-col">
         <ProjectFileViewerHost projectId={projectId} />
-        <PageScroll maxWidthClassName="max-w-none" extraTop={isMobile ? "0.25rem" : "0.5rem"}>
+        {/* The tabs bar stays put; only the view below its divider scrolls, as on the board. */}
+        <PageScroll
+          className="overflow-hidden"
+          maxWidthClassName="max-w-none"
+          contentClassName="flex h-full flex-col"
+          extraTop={isMobile ? "0.25rem" : "0.5rem"}
+          extraBottom="0px"
+          insetBottom={false}
+        >
           {phoneActions}
           <ProjectHomeTabs
             view={view}
@@ -395,17 +403,23 @@ function ProjectHomeContent({
             rulesBadge={rulesBadge}
             showHome={hasHome}
           />
-          {view === "summary" ? (
-            <ProjectSummary key={projectName} projectName={projectName} />
-          ) : view === "files" ? (
-            <ProjectFilesView
-              key={projectName}
-              projectId={projectId ?? null}
-              projectName={projectName}
-            />
-          ) : (
-            <ProjectRules key={projectName} projectName={projectName} />
-          )}
+          <div
+            className="min-h-0 flex-1 overflow-y-auto"
+            style={{ paddingBottom: "calc(2rem + var(--omnigent-inset-bottom))" }}
+            data-testid="project-view-scroll"
+          >
+            {view === "summary" ? (
+              <ProjectSummary key={projectName} projectName={projectName} />
+            ) : view === "files" ? (
+              <ProjectFilesView
+                key={projectName}
+                projectId={projectId ?? null}
+                projectName={projectName}
+              />
+            ) : (
+              <ProjectRules key={projectName} projectName={projectName} />
+            )}
+          </div>
         </PageScroll>
       </div>
     );

@@ -7,6 +7,7 @@ import { resetSharedWidthStoreForTesting } from "@/hooks/useResizablePanel";
 import { writePanelSizePreference } from "@/lib/panelSizePreferences";
 import { useProjectComposerStore } from "@/projectHome/ProjectHomeHeader";
 import type { ProjectSummary } from "@/hooks/useConversations";
+import type * as ProjectSummaryModule from "@/projectHome/ProjectSummary";
 
 const mocks = vi.hoisted(() => ({ isMobile: false, ticketsEnabled: false }));
 const originalInnerWidth = window.innerWidth;
@@ -86,6 +87,15 @@ vi.mock("@/projectHome/ProjectTicketPanel", () => ({
   ),
 }));
 
+// Tab bodies stand in for the real views; the tab bar itself stays real.
+vi.mock("@/projectHome/ProjectSummary", async (importOriginal) => ({
+  ...(await importOriginal<typeof ProjectSummaryModule>()),
+  ProjectSummary: () => <p>Summary body</p>,
+}));
+vi.mock("@/projectHome/ProjectRules", () => ({ ProjectRules: () => <p>Rules body</p> }));
+vi.mock("@/projectHome/ProjectFilesView", () => ({
+  ProjectFilesView: () => <p>Files body</p>,
+}));
 vi.mock("@/projectHome/ProjectKanbanBoard", async () => {
   const { Link: ProjectLink } = await import("@/lib/routing");
   return {
@@ -156,6 +166,21 @@ function expectBoardTabs() {
   );
   expect(screen.queryByRole("tab", { name: "Chat" })).toBeNull();
 }
+
+describe("ProjectHomePage views", () => {
+  it.each(["summary", "files", "rules"])(
+    "keeps the tab bar fixed and scrolls only the %s view below it",
+    (tab) => {
+      mocks.ticketsEnabled = true;
+      renderPage(`/projects/Payments?tab=${tab}`);
+      const scroller = screen.getByTestId("project-view-scroll");
+      const body = screen.getByText(new RegExp(`^${tab} body$`, "i"));
+      expect(scroller).toContainElement(body);
+      expect(scroller).toHaveClass("overflow-y-auto");
+      expect(scroller).not.toContainElement(screen.getByRole("tablist", { name: "Project views" }));
+    },
+  );
+});
 
 describe("ProjectHomePage tickets", () => {
   it.each(["", "?view=board"])("opens the board by default for %s", (search) => {
