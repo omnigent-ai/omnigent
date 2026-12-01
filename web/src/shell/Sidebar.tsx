@@ -18,6 +18,8 @@ import { GridSidebar } from "@/grid/GridWorkspace";
 import { GridDropTargets, SPLIT_EDGES, type GridDropTarget } from "@/grid/GridDropTargets";
 import { gridSessionIds, splitGrid } from "@/grid/gridLayout";
 import { getCurrentUserId } from "@/lib/identity";
+import { withBasePath } from "@/lib/basePath";
+import { sessionIdAtPath } from "@/lib/sessionRoutes";
 import { switchSessionBeforeNavigate } from "@/lib/warmSessionSwitch";
 import { PinCapacityContext, SidebarConfigContext } from "@/lib/sidebarConfig";
 import {
@@ -1054,11 +1056,14 @@ function SidebarImpl({
     setHasScrolled((node?.scrollTop ?? 0) > 0);
   }, []);
 
+  const rebasePath = useRebasePath();
   const pendingNavigation = useRef<{ element: HTMLElement; restore: () => void } | null>(null);
   useEffect(
     () => () => {
-      pendingNavigation.current?.element.removeAttribute("data-browser-pending");
+      const request = pendingNavigation.current;
       pendingNavigation.current = null;
+      request?.element.removeAttribute("data-browser-pending");
+      request?.restore();
     },
     [],
   );
@@ -1072,7 +1077,8 @@ function SidebarImpl({
     const clicked = event.target;
     if (clicked.closest("[data-section-toggle]")) return;
     const element = clicked.closest<HTMLElement>("a[href], [data-sidebar-href]");
-    const href = element?.getAttribute("href") ?? element?.dataset.sidebarHref;
+    const anchorHref = element?.getAttribute("href");
+    const href = anchorHref ?? element?.dataset.sidebarHref;
     if (
       !element ||
       !href ||
@@ -1080,7 +1086,7 @@ function SidebarImpl({
       element.matches('a[download], a[target]:not([target="_self"])')
     )
       return;
-    const url = new URL(href, window.location.href);
+    const url = new URL(anchorHref ? href : withBasePath(rebasePath(href)), window.location.href);
     if (url.origin !== window.location.origin) return;
     const previous = pendingNavigation.current;
     previous?.element.removeAttribute("data-browser-pending");
@@ -1100,17 +1106,33 @@ function SidebarImpl({
     const replay = new window.MouseEvent("click", event.nativeEvent);
     event.preventDefault();
     event.stopPropagation();
+    const source = window.location.pathname;
+    const sourceSessionId = sessionIdAtPath(source, rebasePath);
     const request = {
       element,
       restore: () => {
         void Promise.resolve()
-          .then(() => setActive(viewId))
-          .catch(() => {});
+          .then(() => {
+            const pathname = window.location.pathname;
+            const sameOwner =
+              pathname === source ||
+              (sourceSessionId !== null &&
+                sessionIdAtPath(pathname, rebasePath) === sourceSessionId);
+            if (
+              sameOwner &&
+              !pendingNavigation.current &&
+              document
+                .querySelector("[data-native-browser-view]")
+                ?.getAttribute("data-native-browser-view") === viewId
+            )
+              return setActive(viewId);
+            return undefined;
+          })
+          .catch((error) => console.warn("[Sidebar] native browser restore failed:", error));
       },
     };
     pendingNavigation.current = request;
     element.dataset.browserPending = "";
-    const source = window.location.pathname;
     await new Promise<void>((resolve) => {
       const timer = window.setTimeout(resolve, BROWSER_DETACH_WAIT_MS);
       const finish = () => {
@@ -1119,18 +1141,19 @@ function SidebarImpl({
       };
       void Promise.resolve()
         .then(() => setActive(null))
-        .then(finish, finish);
+        .then(finish, (error) => {
+          console.warn("[Sidebar] native browser detach failed:", error);
+          finish();
+        });
     });
     if (pendingNavigation.current !== request) return;
     pendingNavigation.current = null;
     element.removeAttribute("data-browser-pending");
-    if (window.location.pathname !== source) return;
-    if (!clicked.isConnected) {
-      request.restore();
-      return;
+    if (window.location.pathname === source && clicked.isConnected) {
+      replayedSidebarClicks.add(replay);
+      clicked.dispatchEvent(replay);
     }
-    replayedSidebarClicks.add(replay);
-    clicked.dispatchEvent(replay);
+    request.restore();
   });
 
   // Row-Link click handler. The Link navigates natively (so modifier/middle

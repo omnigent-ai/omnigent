@@ -1326,6 +1326,9 @@ describe("warm switch panel mask", () => {
     });
     renderHeaderPage(false, []);
     await waitFor(() => expect(browserSetActive).toHaveBeenCalledWith("browser-tab:conv_a:docs"));
+    expect(
+      document.querySelector('[data-native-browser-view="browser-tab:conv_a:docs"]'),
+    ).not.toBeNull();
     browserSetActive.mockClear();
     fireEvent.click(screen.getByRole("link", { name: "open beta" }));
     expect(browserSetActive).toHaveBeenCalledWith(null);

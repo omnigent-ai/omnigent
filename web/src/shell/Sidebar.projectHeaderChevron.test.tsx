@@ -2,6 +2,7 @@ import { renderSidebar as renderSidebarAt } from "@/test/sidebarTestHelpers";
 import { useLocation } from "react-router-dom";
 import { conversation, conversationPage } from "@/test/sidebarMockHelpers";
 import { PROJECT_KANBAN_BOARD_STORAGE_KEY } from "@/lib/projectKanbanPreferences";
+import { basenamedRouting } from "@/lib/routing";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
@@ -61,9 +62,11 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  document.querySelector("[data-native-browser-view]")?.remove();
   vi.unstubAllGlobals();
   vi.clearAllTimers();
   vi.useRealTimers();
+  delete window.__OMNIGENT_BASE_PATH__;
   window.history.replaceState({}, "", "/");
 });
 
@@ -272,9 +275,10 @@ function NavigationPath() {
   return <span data-testid="navigation-path">{useLocation().pathname}</span>;
 }
 
-function renderBrowserSidebar() {
+function renderBrowserSidebar(path = "/c/conv_a", basePath = "", embedPath = "") {
   localStorage.clear();
-  window.history.replaceState({}, "", "/c/conv_a");
+  window.__OMNIGENT_BASE_PATH__ = basePath;
+  window.history.replaceState({}, "", `${basePath}${embedPath}${path}`);
   mockConversations([conversation("conv_a"), conversation("conv_b")]);
   const acknowledgements: (() => void)[] = [];
   const browserSetActive = vi.fn((id: string | null) =>
@@ -285,29 +289,28 @@ function renderBrowserSidebar() {
       : Promise.resolve({ ok: true }),
   );
   vi.stubGlobal("omnigentDesktop", { browserSetActive });
-  renderSidebarAt({
-    route: "/c/conv_a",
+  const browserView = document.createElement("div");
+  browserView.dataset.nativeBrowserView = "conv_a";
+  document.body.append(browserView);
+  const sidebar = renderSidebarAt({
+    browserHistory: true,
+    routing: embedPath ? basenamedRouting(embedPath) : undefined,
     features: { project_kanban: true },
-    children: (
-      <>
-        <NavigationPath />
-        <div data-native-browser-view="conv_a" />
-      </>
-    ),
+    children: <NavigationPath />,
   });
-  return { browserSetActive, acknowledgements };
+  return { browserSetActive, acknowledgements, browserView, sidebar };
 }
 
-it.each(["session", "project", "nav", "removed"])(
+it.each([
+  ["session", () => screen.getByText("conv_b"), "/c/conv_b"],
+  ["project", () => headerButton("My Project"), "/projects/My%20Project"],
+  ["nav", () => screen.getByRole("link", { name: "Inbox" }), "/inbox"],
+  ["removed", () => screen.getByText("conv_b"), null],
+] as const)(
   "defers the sidebar %s click until native detach acknowledges",
-  async (kind) => {
+  async (kind, getTarget, expectedPath) => {
     const { browserSetActive, acknowledgements } = renderBrowserSidebar();
-    const target =
-      kind === "session" || kind === "removed"
-        ? screen.getByText("conv_b")
-        : kind === "project"
-          ? headerButton("My Project")
-          : screen.getByRole("link", { name: "Inbox" });
+    const target = getTarget();
     const clicked = vi.fn();
     target.addEventListener("click", clicked);
     await act(async () => fireEvent.click(target, { detail: 1 }));
@@ -326,9 +329,7 @@ it.each(["session", "project", "nav", "removed"])(
     expect(clicked.mock.calls[0][0].target).toBe(target);
     expect(clicked.mock.calls[0][0].detail).toBe(1);
     expect(browserSetActive).toHaveBeenCalledTimes(1);
-    expect(screen.getByTestId("navigation-path")).toHaveTextContent(
-      kind === "session" ? "/c/conv_b" : kind === "project" ? "/projects/My%20Project" : "/inbox",
-    );
+    expect(screen.getByTestId("navigation-path")).toHaveTextContent(expectedPath!);
   },
 );
 
@@ -348,6 +349,70 @@ it("restores a canceled source click, ignores superseded clicks, and caps the la
   expect(screen.getByTestId("navigation-path")).toHaveTextContent("/c/conv_a");
   await act(async () => vi.advanceTimersByTimeAsync(1));
   expect(screen.getByTestId("navigation-path")).toHaveTextContent("/inbox");
+});
+
+it("restores the browser when a replayed project header does not navigate", async () => {
+  const { browserSetActive, acknowledgements } = renderBrowserSidebar("/projects/My%20Project/");
+  await act(async () => fireEvent.click(headerButton("My Project")));
+  expect(browserSetActive).toHaveBeenCalledWith(null);
+  await act(async () => acknowledgements[0]());
+  expect(screen.getByTestId("navigation-path")).toHaveTextContent("/projects/My%20Project/");
+  expect(browserSetActive).toHaveBeenLastCalledWith("conv_a");
+});
+
+it("restores the browser when a replayed session click is prevented", async () => {
+  const { browserSetActive, acknowledgements } = renderBrowserSidebar();
+  const target = screen.getByText("conv_b");
+  target.addEventListener("click", (event) => event.preventDefault());
+  await act(async () => fireEvent.click(target));
+  await act(async () => acknowledgements[0]());
+  expect(screen.getByTestId("navigation-path")).toHaveTextContent("/c/conv_a");
+  expect(browserSetActive).toHaveBeenLastCalledWith("conv_a");
+});
+
+it.each([
+  ["/canvas/c/conv_a", true],
+  ["/c/conv_b", false],
+])("restores only the owning browser when the path changes to %s", async (path, restores) => {
+  const { browserSetActive, acknowledgements } = renderBrowserSidebar();
+  const target = screen.getByText("conv_b");
+  const clicked = vi.fn();
+  target.addEventListener("click", clicked);
+  await act(async () => fireEvent.click(target));
+  window.history.replaceState({}, "", path);
+  await act(async () => acknowledgements[0]());
+  expect(clicked).not.toHaveBeenCalled();
+  expect(browserSetActive).toHaveBeenCalledTimes(restores ? 2 : 1);
+  if (restores) expect(browserSetActive).toHaveBeenLastCalledWith("conv_a");
+});
+
+it("restores the still-mounted browser when the sidebar unmounts during a pending click", async () => {
+  const { browserSetActive, acknowledgements, sidebar } = renderBrowserSidebar();
+  await act(async () => fireEvent.click(screen.getByText("conv_b")));
+  sidebar.unmount();
+  await act(async () => acknowledgements[0]());
+  expect(browserSetActive).toHaveBeenLastCalledWith("conv_a");
+});
+
+it("does not restore a browser that unmounted during a pending click", async () => {
+  const { browserSetActive, acknowledgements, browserView } = renderBrowserSidebar();
+  await act(async () => fireEvent.click(screen.getByText("conv_b")));
+  browserView.remove();
+  await act(async () => acknowledgements[0]());
+  expect(browserSetActive).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ["/proxy", ""],
+  ["", "/mount"],
+  ["/proxy", "/mount"],
+])("recognizes same-path project headers and anchors under %s%s", async (basePath, embedPath) => {
+  const { browserSetActive } = renderBrowserSidebar("/projects/My%20Project", basePath, embedPath);
+  await act(async () => fireEvent.click(headerButton("My Project")));
+  expect(browserSetActive).not.toHaveBeenCalled();
+  window.history.replaceState({}, "", `${basePath}${embedPath}/c/conv_a`);
+  await act(async () => fireEvent.click(screen.getByText("conv_a")));
+  expect(browserSetActive).not.toHaveBeenCalled();
 });
 
 it("leaves web navigation synchronous without the native bridge", () => {

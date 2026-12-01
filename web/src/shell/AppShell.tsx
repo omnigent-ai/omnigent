@@ -1,5 +1,6 @@
 import { withBasePath } from "@/lib/basePath";
-import { conversationIdFromPath, useWarmSwitchConversationId } from "@/lib/warmSessionSwitch";
+import { sessionIdAtPath } from "@/lib/sessionRoutes";
+import { useWarmSwitchConversationId } from "@/lib/warmSessionSwitch";
 import {
   useLoadedConversation,
   useLoadedConversations,
@@ -1048,7 +1049,7 @@ function AppShellImpl() {
   const workspacePanelMasked = headerConversationId !== conversationId;
   const browserActive =
     !workspacePanelMasked &&
-    conversationIdFromPath(withBasePath(location.pathname), rebasePath) === conversationId;
+    sessionIdAtPath(withBasePath(location.pathname), rebasePath) === conversationId;
   useEffect(() => {
     if (
       !forkSourceSessionId ||
