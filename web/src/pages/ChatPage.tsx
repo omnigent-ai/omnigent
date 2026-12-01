@@ -286,7 +286,8 @@ import { useRememberSandboxSessionCatalog } from "@/hooks/useSandboxSessionCatal
 import { ComposerWorkspaceStatus } from "@/components/composer/ComposerWorkspaceStatus";
 import { ComposerPrLink } from "@/components/composer/ComposerPrLink";
 import { ComposerContextRing } from "@/components/composer/ComposerContextRing";
-import { useComposerGitStatus } from "@/hooks/useComposerGitStatus";
+import { ComposerGitStatusSource } from "@/components/composer/ComposerGitStatusSource";
+import type { ComposerGitStatus } from "@/hooks/useComposerGitStatus";
 import { composerContextFromLabels } from "@/lib/composerContextAdapters";
 import { formatStatusModelLabel, formatModelEffortStatusLabel } from "@/lib/composerModelLabel";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -2829,12 +2830,12 @@ function ComposerImpl(
       : undefined;
   // Live workspace/branch/PR status for the workspace bar (lane-3 shared hook):
   // the branch comes from the host's `git worktree list`, never a PR head.
-  const composerGit = useComposerGitStatus({
+  const composerGitArgs = {
     sessionId: composerSessionId,
     hostId: composerSession?.hostId ?? null,
     workspace: composerWorkspace ?? null,
     creationBranch: composerSession?.gitBranch ?? composerBranch ?? null,
-  });
+  };
   const composerQueuedMessages = queuedMessages.filter(
     (message) => message.conversationId === conversationId,
   );
@@ -2843,18 +2844,19 @@ function ComposerImpl(
   const composerTokensUsed = useChatStore((s) => s.tokensUsed);
   const openGithubTab = useOpenGithubTab();
   const tabsSidebar = useTabsSidebar();
-  const lonePrUrl =
-    composerGit.prCount === 1 && composerGit.prs.length === 1 ? composerGit.prs[0]!.url : null;
   // The tabs sidebar shows a lone PR in its own tab; the classic panel shows it by itself
   // and keeps the section it was on, so it gets the plain open.
-  const openComposerGithubTab = useMemo(() => {
-    if (!openGithubTab) return null;
-    return (prUrl?: string) => {
+  const openComposerGithubTab = useCallback(
+    (composerGit: ComposerGitStatus, prUrl?: string) => {
+      if (!openGithubTab) return;
+      const lonePrUrl =
+        composerGit.prCount === 1 && composerGit.prs.length === 1 ? composerGit.prs[0]!.url : null;
       const url = prUrl ?? (tabsSidebar ? lonePrUrl : null);
       if (url) openGithubTab(url);
       else openGithubTab();
-    };
-  }, [openGithubTab, tabsSidebar, lonePrUrl]);
+    },
+    [openGithubTab, tabsSidebar],
+  );
   // Devin shares this control but not Claude's vocabulary: its rungs are
   // normal / accept-edits / smart / dangerous, cycled in the TUI.
   let permissionKind: PermissionChipKind = "codex";
@@ -4633,49 +4635,56 @@ function ComposerImpl(
             SubagentComposerTray). Truthy (not just non-null) so an empty
             label never peeks a nameless tray. */}
         {subAgentLabel ? <SubagentComposerTray label={subAgentLabel} /> : null}
-        {!isMobile && (
-          <ComposerWorkspaceBar
-            data-testid="composer-workspace-controls"
-            className={cn(
-              hasQueuedComposerMessages &&
-                "rounded-t-none border-t-0 border-border/50 before:pointer-events-none before:absolute before:inset-x-4 before:top-0 before:h-px before:bg-border/50 before:content-['']",
-            )}
-          >
-            <ComposerWorkspaceStatus
-              workspacePath={composerWorkspace ?? null}
-              worktreePath={composerGit.worktreePath}
-              isWorktree={composerGit.isWorktree}
-              branch={composerGit.branch}
-              branchState={composerGit.branchState}
-              creationBranch={composerGit.creationBranch}
-              showWorktree={composerGit.isWorktree === true}
-            />
-            <ComposerPrLink
-              state={composerGit.githubState}
-              prCount={composerGit.prCount}
-              prNumber={composerGit.prNumber}
-              prNumberPrefix={composerGit.prNumberPrefix}
-              prs={composerGit.prs}
-              prStatus={composerGit.prStatus}
-              onOpen={openComposerGithubTab}
-              conversationId={composerSessionId ?? undefined}
-            />
-            <div className="ml-auto flex min-w-0 shrink-0 items-center gap-1">
-              <div
-                data-testid="composer-task-indicators"
-                className="flex items-center gap-0 empty:hidden"
+        {/* Mounted on mobile too, where the bar is hidden, so the session's PR reads don't depend on layout. */}
+        <ComposerGitStatusSource {...composerGitArgs}>
+          {(composerGit) =>
+            !isMobile && (
+              <ComposerWorkspaceBar
+                data-testid="composer-workspace-controls"
+                className={cn(
+                  hasQueuedComposerMessages &&
+                    "rounded-t-none border-t-0 border-border/50 before:pointer-events-none before:absolute before:inset-x-4 before:top-0 before:h-px before:bg-border/50 before:content-['']",
+                )}
               >
-                <BackgroundTaskIndicator />
-                <SubagentTaskIndicator conversationId={conversationId} />
-                {goal && <GoalStatusPill goal={goal} onOpen={() => setGoalDialogOpen(true)} />}
-              </div>
-              <ComposerContextRing
-                contextWindow={composerContextWindow}
-                tokensUsed={composerTokensUsed}
-              />
-            </div>
-          </ComposerWorkspaceBar>
-        )}
+                <ComposerWorkspaceStatus
+                  workspacePath={composerWorkspace ?? null}
+                  worktreePath={composerGit.worktreePath}
+                  isWorktree={composerGit.isWorktree}
+                  branch={composerGit.branch}
+                  branchState={composerGit.branchState}
+                  creationBranch={composerGit.creationBranch}
+                  showWorktree={composerGit.isWorktree === true}
+                />
+                <ComposerPrLink
+                  state={composerGit.githubState}
+                  prCount={composerGit.prCount}
+                  prNumber={composerGit.prNumber}
+                  prNumberPrefix={composerGit.prNumberPrefix}
+                  prs={composerGit.prs}
+                  prStatus={composerGit.prStatus}
+                  onOpen={
+                    openGithubTab ? (prUrl) => openComposerGithubTab(composerGit, prUrl) : null
+                  }
+                  conversationId={composerSessionId ?? undefined}
+                />
+                <div className="ml-auto flex min-w-0 shrink-0 items-center gap-1">
+                  <div
+                    data-testid="composer-task-indicators"
+                    className="flex items-center gap-0 empty:hidden"
+                  >
+                    <BackgroundTaskIndicator />
+                    <SubagentTaskIndicator conversationId={conversationId} />
+                    {goal && <GoalStatusPill goal={goal} onOpen={() => setGoalDialogOpen(true)} />}
+                  </div>
+                  <ComposerContextRing
+                    contextWindow={composerContextWindow}
+                    tokensUsed={composerTokensUsed}
+                  />
+                </div>
+              </ComposerWorkspaceBar>
+            )
+          }
+        </ComposerGitStatusSource>
       </div>
       <ChatComposer
         appearance={isMobile ? "glass" : "default"}
