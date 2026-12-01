@@ -290,6 +290,25 @@ class OpenChannelScope:
     ticket_ids: frozenset[str]
 
 
+def responder_link_project(
+    request: Request, responder: SlackResponder, projects: ProjectStore | None
+) -> Project | None:
+    """The project of *responder*'s Slack link, read now, or ``None`` when it can't be found."""
+    links = getattr(getattr(request.app, "state", None), "project_slack_store", None)
+    binding = links.get_by_id(responder.binding_id) if links and responder.binding_id else None
+    if binding is None or projects is None:
+        return None
+    return projects.get(binding.project_id, user_id=binding.owner_user_id)
+
+
+def responder_channel_is_open(
+    request: Request, responder: SlackResponder, projects: ProjectStore | None
+) -> bool:
+    """Whether *responder*'s channel may include people outside the project; unknown counts."""
+    project = responder_link_project(request, responder, projects)
+    return project is None or not channel_is_members_only(project)
+
+
 def open_channel_scope(
     request: Request, conversations: ConversationStore, projects: ProjectStore | None
 ) -> OpenChannelScope | None:
@@ -303,19 +322,12 @@ def open_channel_scope(
     responder = calling_responder_lineage(request, conversations)
     if responder is None:
         return None
-    state = getattr(request.app, "state", None)
-    links = getattr(state, "project_slack_store", None)
-    binding = links.get_by_id(responder.binding_id) if links and responder.binding_id else None
-    project = (
-        projects.get(binding.project_id, user_id=binding.owner_user_id)
-        if binding is not None and projects is not None
-        else None
-    )
+    project = responder_link_project(request, responder, projects)
     if project is None:
         return OpenChannelScope(frozenset())
     if channel_is_members_only(project):
         return None
-    relay = getattr(state, "project_slack_relay_store", None)
+    relay = getattr(getattr(request.app, "state", None), "project_slack_relay_store", None)
     thread = (
         relay.thread(responder.binding_id, responder.thread_ts)
         if relay is not None and responder.binding_id
