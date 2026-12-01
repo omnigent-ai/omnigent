@@ -1200,14 +1200,15 @@ function FileViewerBody({
           ? "source"
           : fileViewMode;
   const diffViewActive = viewMode === "diff";
-  // A citation opens large Markdown in editable source; keep source for the visit
-  // so clearing the citation cannot drop unsaved edits by returning to Preview.
-  const citedLargeMarkdownSource = viewMode === "source" && fileViewMode === "preview";
+  // Keep cited chart and large Markdown source for the visit so clearing the
+  // citation cannot drop unsaved edits by returning to Preview.
+  const citedPreviewSource = viewMode === "source" && fileViewMode === "preview";
   useEffect(() => {
-    if (citedLargeMarkdownSource && markdownSourceFallback) {
-      setLargeMarkdownMode({ conversationId, path, mode: "source" });
+    if (citedPreviewSource) {
+      if (markdownSourceFallback) setLargeMarkdownMode({ conversationId, path, mode: "source" });
+      else if (isChartFile) setDeepLinkBiasPath(path);
     }
-  }, [citedLargeMarkdownSource, markdownSourceFallback, conversationId, path]);
+  }, [citedPreviewSource, markdownSourceFallback, isChartFile, conversationId, path]);
 
   const registerNavigationGuard = useContext(FileViewerContext)?.registerNavigationGuard;
   useLayoutEffect(() => {

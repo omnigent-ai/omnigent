@@ -2332,6 +2332,35 @@ describe("FileViewer markdown preview/edit/source modes", () => {
       {tree}
     </CapabilitiesProvider>
   );
+
+  it("keeps unsaved chart source when an offline file reopens without its citation", () => {
+    const path = "charts/sales.vl.json";
+    vi.mocked(useFileContent).withImplementation(
+      () =>
+        ({
+          data: { path, content: '{"data":{"values":[]},"mark":"bar"}', encoding: "utf-8" },
+          isRefetchError: true,
+          error: new Error("Runner offline"),
+        }) as ReturnType<typeof useFileContent>,
+      () => {
+        const view = render(withCharts(viewerTree({ open: true, path, position: { line: 2 } })));
+        expect(viewModeOf()).toBe("source");
+        expect(screen.getByRole("status")).toHaveTextContent("Runner offline");
+        fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+
+        view.rerender(withCharts(viewerTree({ open: true, path })));
+        expect(viewModeOf()).toBe("source");
+        fireEvent.click(screen.getByRole("button", { name: "View preview" }));
+        expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+        fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+        expect(viewModeOf()).toBe("source");
+        fireEvent.click(screen.getByRole("button", { name: "View preview" }));
+        fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
+        expect(viewModeOf()).toBe("preview");
+      },
+    );
+  });
+
   const commentPreviews = [
     {
       label: "CSV",
