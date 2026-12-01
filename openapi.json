@@ -29267,6 +29267,25 @@
               "title": "Include Times",
               "type": "boolean"
             }
+          },
+          {
+            "description": "Only tickets that changed (a comment, label, stage move or edit) at or after this Unix time, in every stage, completed ones included.",
+            "in": "query",
+            "name": "updated_since",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only tickets that changed (a comment, label, stage move or edit) at or after this Unix time, in every stage, completed ones included.",
+              "title": "Updated Since"
+            }
           }
         ],
         "responses": {

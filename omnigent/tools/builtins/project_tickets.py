@@ -40,7 +40,8 @@ class ListTickets(BaseModel):
         max_length=200,
         description="Keywords: lists only tickets holding every word in their title, "
         "description, labels, ID prefix or recent comments, most recently updated first, "
-        "each with a match snippet. Searches every stage, so omit stage_id and completed_since.",
+        "each with a match snippet. Searches every stage, so omit stage_id, completed_since "
+        "and updated_since.",
     )
     after: str | None = Field(default=None, description="Previous page's last_id.")
     limit: int = Field(default=50, ge=1, le=100)
@@ -49,6 +50,13 @@ class ListTickets(BaseModel):
         ge=0,
         description="Only tickets that finished (entered a completed stage) at or after this "
         "Unix time and are still finished, e.g. now minus 86400 for the last 24 hours.",
+    )
+    updated_since: int | None = Field(
+        default=None,
+        ge=0,
+        description="Only tickets that changed (a comment, label, stage move or edit) at or "
+        "after this Unix time, in every stage, finished ones included: what a board check "
+        "needs since its last read. Combines with stage_id.",
     )
     compact: bool = Field(
         default=True,

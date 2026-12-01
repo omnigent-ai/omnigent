@@ -824,7 +824,12 @@ async def test_ticket_list_passes_completed_since_and_keeps_finish_times_compact
         page = json.loads(
             await execute_ticket_tool("sys_ticket_list", {"completed_since": 100}, client, SOURCE)
         )
-    assert b"completed_since=100" in seen[-1] and b"include_times=true" in seen[-1]
+        await execute_ticket_tool(
+            "sys_ticket_list", {"updated_since": 200, "stage_id": "merged"}, client, SOURCE
+        )
+    finished, changed = [query for query in seen if b"include_times=true" in query]
+    assert b"completed_since=100" in finished
+    assert b"updated_since=200" in changed and b"stage_id=merged" in changed
     assert page["data"] == [{"id": TICKET, "title": "T", "completed_at": 5, "landed_at": 4}]
 
 
@@ -965,6 +970,11 @@ async def test_ticket_list_query_searches_and_keeps_the_match():
                 "sys_ticket_list", {"query": "login", "completed_since": 1}, client, SOURCE
             )
         )
+        refused_updated = json.loads(
+            await execute_ticket_tool(
+                "sys_ticket_list", {"query": "login", "updated_since": 1}, client, SOURCE
+            )
+        )
     assert len(seen) == 1
     assert seen[0].url.path == f"/v1/projects/{PROJECT}/tickets/search"
     assert dict(seen[0].url.params) == {"q": "login", "limit": "5", "after": SOURCE}
@@ -979,6 +989,7 @@ async def test_ticket_list_query_searches_and_keeps_the_match():
     assert found["has_more"] is True and found["last_id"] == TICKET
     assert "stage_id" in refused["error"]
     assert "completed_since" in refused_since["error"]
+    assert "updated_since" in refused_updated["error"]
 
 
 async def test_line_stats_tool_counts_missing_commits_here_and_posts_them(monkeypatch):

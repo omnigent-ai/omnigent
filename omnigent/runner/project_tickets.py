@@ -262,11 +262,14 @@ async def execute_ticket_tool(
             compact = body.pop("compact", True)
             query = body.pop("query", None)
             if query is not None:
-                if body.get("stage_id") is not None or body.get("completed_since") is not None:
+                if any(
+                    body.get(key) is not None
+                    for key in ("stage_id", "completed_since", "updated_since")
+                ):
                     return json.dumps(
                         {
-                            "error": "query searches every stage; omit stage_id and "
-                            "completed_since with it"
+                            "error": "query searches every stage; omit stage_id, "
+                            "completed_since and updated_since with it"
                         }
                     )
                 params = {"q": query, "limit": min(body.get("limit", 20), 100)}

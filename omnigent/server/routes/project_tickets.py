@@ -912,6 +912,14 @@ def create_project_tickets_router(
             False,
             description="Add each row's completed_at and landed_at; implied by completed_since.",
         ),
+        updated_since: int | None = Query(
+            None,
+            ge=0,
+            description=(
+                "Only tickets that changed (a comment, label, stage move or edit) at or after "
+                "this Unix time, in every stage, completed ones included."
+            ),
+        ),
     ) -> dict[str, Any]:
         """List a page of tickets.
 
@@ -940,6 +948,7 @@ def create_project_tickets_router(
             limit=limit,
             requested_by=who.user_id if mine else None,
             ticket_ids=finished,
+            updated_since=updated_since,
         )
         if include_times or completed_since is not None:
             await asyncio.to_thread(add_ticket_times, project_id, page, who.user_id)

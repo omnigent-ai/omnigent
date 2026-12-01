@@ -1560,8 +1560,13 @@ class ProjectTicketStore:
         limit: int = 50,
         requested_by: str | None = None,
         ticket_ids: Collection[str] | None = None,
+        updated_since: int | None = None,
     ) -> dict[str, Any]:
-        """List a page of tickets, optionally only one stage, one requester's or some IDs."""
+        """List a page of tickets, optionally only one stage, one requester's or some IDs.
+
+        With *updated_since*, only tickets whose last change (a comment, label, stage move
+        or edit) was at or after that Unix time, in any stage, completed ones included.
+        """
         limit = max(1, min(limit, TICKET_PAGE_MAX))
         with self._session("list_tickets") as session:
             project = self._project(session, project_id, user_id)
@@ -1576,6 +1581,7 @@ class ProjectTicketStore:
                 limit=limit + 1,
                 requested_by=requested_by,
                 ticket_ids=ticket_ids,
+                updated_since=updated_since,
             )
             latest_comments = self._latest_comments(session, project, rows[:limit])
             page: dict[str, Any] = {
@@ -1601,6 +1607,7 @@ class ProjectTicketStore:
                         stage_id,
                         requested_by=requested_by,
                         ticket_ids=ticket_ids,
+                        updated_since=updated_since,
                     )
                     if page["has_more"]
                     else len(page["data"])
@@ -2480,6 +2487,7 @@ class ProjectTicketStore:
         *,
         requested_by: str | None = None,
         ticket_ids: Collection[str] | None = None,
+        updated_since: int | None = None,
     ) -> int:
         """Count the tickets ``_stage_rows`` would list, on the same index."""
         stmt = (
@@ -2498,6 +2506,8 @@ class ProjectTicketStore:
             )
         if stage_id is not None:
             stmt = stmt.where(SqlProjectTicket.stage_id == stage_id)
+        if updated_since is not None:
+            stmt = stmt.where(SqlProjectTicket.updated_at >= updated_since)
         return int(session.scalar(stmt) or 0)
 
     def _stage_rows(
@@ -2511,6 +2521,7 @@ class ProjectTicketStore:
         write: bool = False,
         requested_by: str | None = None,
         ticket_ids: Collection[str] | None = None,
+        updated_since: int | None = None,
     ) -> builtins.list[SqlProjectTicket]:
         # The completed stage only grows, so it lists the most recently created first.
         descending = stage_id is not None and _stages(project).stages[-1].id == stage_id
@@ -2542,6 +2553,9 @@ class ProjectTicketStore:
         if stage_id is not None:
             stmt = stmt.where(SqlProjectTicket.stage_id == stage_id)
             index = "ix_project_tickets_stage"
+        if updated_since is not None:
+            # Read within the project's own index range; a board's tickets are few enough.
+            stmt = stmt.where(SqlProjectTicket.updated_at >= updated_since)
         return builtins.list(
             session.scalars(stmt.with_hint(SqlProjectTicket, f"FORCE INDEX ({index})", "mysql"))
         )

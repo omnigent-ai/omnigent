@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import httpx
+import pytest
 
 from omnigent.db.utils import now_epoch
 from omnigent.server.project_kpis import ticket_times
 from omnigent.server.project_status import status_period
 from omnigent.server.project_status_cache import period_key
+from omnigent.stores import project_ticket_store as ticket_store_module
 from tests.server.routes.test_projects_crud import (  # noqa: F401 - pytest fixtures
     project_agents,
     project_app,
@@ -115,3 +117,47 @@ async def test_list_rows_carry_finish_times_and_filter_what_finished_since(
     assert plain["daily"] is None
     kpis = await project_client.get(f"{path}/kpis", params={"window": "24h"})
     assert kpis.status_code == 200, kpis.text
+
+
+async def test_updated_since_lists_what_changed_in_any_stage(
+    project_client: httpx.AsyncClient,  # noqa: F811 - imported fixture
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A board check sees a comment on a finished ticket, and nothing that sat unchanged."""
+    clock = {"now": NOW}
+    monkeypatch.setattr(ticket_store_module, "now_epoch", lambda: clock["now"])
+    created = (await project_client.post("/v1/projects", json={"name": "zz-changes"})).json()
+    path = f"/v1/projects/{created['id']}/tickets"
+    stages = (await project_client.get(path)).json()["stages"]
+    done = next(stage["id"] for stage in stages if stage["is_complete"])
+    ids = {}
+    for title in ("Merged", "Idle", "Open one", "Open two"):
+        ids[title] = (await project_client.post(path, json={"title": title})).json()["id"]
+    await project_client.patch(f"{path}/{ids['Merged']}", json={"stage_id": done})
+
+    clock["now"] = since = NOW + 600
+    await project_client.post(f"{path}/{ids['Merged']}/comments", json={"text": "Late note."})
+    for title in ("Open one", "Open two"):
+        await project_client.patch(
+            f"{path}/{ids[title]}", json={"labels": [{"key": "checked", "value": "yes"}]}
+        )
+
+    changed = (await project_client.get(path, params={"updated_since": since})).json()
+    assert {row["title"] for row in changed["data"]} == {"Merged", "Open one", "Open two"}
+    assert changed["total"] == 3
+    in_done = (
+        await project_client.get(path, params={"updated_since": since, "stage_id": done})
+    ).json()
+    assert [row["title"] for row in in_done["data"]] == ["Merged"]
+    # Paging walks the same changed set, one ticket at a time.
+    seen, after = [], None
+    while True:
+        params = {"updated_since": since, "limit": 1, **({"after": after} if after else {})}
+        page = (await project_client.get(path, params=params)).json()
+        seen += [row["title"] for row in page["data"]]
+        if not page["has_more"]:
+            break
+        after = page["last_id"]
+    assert sorted(seen) == ["Merged", "Open one", "Open two"]
+    later = (await project_client.get(path, params={"updated_since": since + 1})).json()
+    assert later["data"] == []
