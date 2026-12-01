@@ -1,0 +1,697 @@
+"""Factory's ticket rules over the ticket store: who may do what, and what it records.
+
+Routes and tools both call these functions with a :class:`FactoryCaller` and get
+plain data back. Reading needs Viewer; filing a ticket, commenting, editing, moving,
+labeling, linking sessions and posting a final update need Editor. Levels compare as
+ints: READ, EDIT and MANAGE, which the owner holds. Access is
+checked before anything else, so a call that would change nothing still answers
+only those allowed to make it.
+
+A write that sets a stage, or posts a final update, locks the project row before
+the ticket, the order a stage edit locks in, and checks the stage against the
+project's stages under that lock, so a ticket never lands in a stage the edit
+removes.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from typing import Any
+
+from omnigent.entities import Project
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.access import LEVEL_NAMES, FactoryCaller
+from omnigent.factory.assignees import (
+    ASSIGNEE_LABEL,
+    names_a_role,
+    project_roles,
+    shown_labels,
+    stored_assignee,
+)
+from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.stages import Stage, Stages, project_stages
+from omnigent.factory.ticket_store import (
+    RELATED_IDS_MAX,
+    TICKET_PAGE_MAX,
+    Ticket,
+    TicketChange,
+    TicketEvent,
+    TicketEventCapError,
+    TicketSession,
+    TicketStoreError,
+    parse_id,
+    ticket_cursor,
+)
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+
+TITLE_MAX_CHARS = 160
+DESCRIPTION_MAX_CHARS = 3_000
+COMMENT_MAX_CHARS = 2_000
+LABELS_MAX = 20
+LABEL_KEY_MAX_CHARS = 64
+LABEL_VALUE_MAX_CHARS = 256
+INVOLVEMENT_MAX_CHARS = 500
+#: Longest ticket summary a comment for the human leaves on the card.
+LATEST_UPDATE_MAX_CHARS = 300
+AUDIENCES = ("human", "agents")
+#: A final update must read as plain sentences for a person.
+FINAL_UPDATE_MIN_CHARS = 160
+FINAL_UPDATE_MIN_PROSE_WORDS = 25
+#: Most tickets one search call reads, newest first; its cursor resumes the scan.
+SEARCH_SCAN_MAX = 500
+SEARCH_PAGE_DEFAULT = 20
+SEARCH_TERMS_MAX = 8
+SEARCH_SNIPPET_CHARS = 160
+
+_CODE_OR_LINK = re.compile(r"`[^`]*`|https?://\S+|\S*/\S+")
+_IDENTIFIER = re.compile(r"\b(?=[0-9a-f]*\d)[0-9a-f]{7,}\b", re.IGNORECASE)
+_PROSE_WORD = re.compile(r"[A-Za-z][A-Za-z'’-]+")
+
+
+def _invalid(message: str) -> OmnigentError:
+    return OmnigentError(message, code=ErrorCode.INVALID_INPUT)
+
+
+def _ticket_not_found() -> OmnigentError:
+    return OmnigentError("Ticket not found", code=ErrorCode.NOT_FOUND)
+
+
+def require_level(caller: FactoryCaller, min_level: int) -> None:
+    """Refuse *caller* unless they hold *min_level*; nobody is anonymous but a
+    single-user server's owner.
+
+    :raises OmnigentError: ``FORBIDDEN``.
+    """
+    if caller.user_id is None and caller.project.user_id is not None:
+        raise OmnigentError("Sign in to work on this board", code=ErrorCode.FORBIDDEN)
+    if caller.level < min_level:
+        raise OmnigentError(
+            f"This needs {LEVEL_NAMES[min_level]} access to the project",
+            code=ErrorCode.FORBIDDEN,
+        )
+
+
+@contextmanager
+def _store_errors(cap_hint: str = "") -> Iterator[None]:
+    try:
+        yield
+    except TicketEventCapError as exc:
+        raise OmnigentError(f"{exc}{cap_hint}", code=ErrorCode.CONFLICT) from exc
+    except TicketStoreError as exc:
+        raise _invalid(str(exc)) from exc
+
+
+# ── Checks ──────────────────────────────────────────────────────────────────
+
+
+def _text(value: str, name: str, max_chars: int) -> str:
+    trimmed = value.strip()
+    if not trimmed:
+        raise _invalid(f"The {name} must not be empty")
+    if len(trimmed) > max_chars:
+        raise _invalid(f"The {name} can be at most {max_chars} characters")
+    return trimmed
+
+
+def _description(value: str) -> str:
+    if len(value) > DESCRIPTION_MAX_CHARS:
+        raise _invalid(f"The description can be at most {DESCRIPTION_MAX_CHARS} characters")
+    return value
+
+
+def _label(label: Mapping[str, Any]) -> dict[str, str]:
+    key, value = label.get("key"), label.get("value") or ""
+    if not isinstance(key, str) or not key.strip() or len(key.strip()) > LABEL_KEY_MAX_CHARS:
+        raise _invalid(f"A label key must be 1-{LABEL_KEY_MAX_CHARS} characters")
+    if not isinstance(value, str) or len(value) > LABEL_VALUE_MAX_CHARS:
+        raise _invalid(f"A label value must be text of at most {LABEL_VALUE_MAX_CHARS} characters")
+    return {"key": key.strip(), "value": value}
+
+
+def _labels(
+    factory: FactoryRuntime, project_id: str, labels: Sequence[Mapping[str, Any]]
+) -> list[dict[str, str]]:
+    """*labels* checked, with an assignee in its stored form."""
+    checked = [_label(label) for label in labels]
+    if len({label["key"] for label in checked}) != len(checked):
+        raise _invalid("Label keys must be unique")
+    if len(checked) > LABELS_MAX:
+        raise _invalid(f"A ticket can have at most {LABELS_MAX} labels")
+    if any(label["key"] == ASSIGNEE_LABEL for label in checked):
+        roles = project_roles(factory.identities, project_id)
+        checked = [
+            {**label, "value": stored_assignee(label["value"], roles)}
+            if label["key"] == ASSIGNEE_LABEL
+            else label
+            for label in checked
+        ]
+    return checked
+
+
+def labels_after(
+    current: Sequence[Mapping[str, str]],
+    add: Sequence[Mapping[str, str]],
+    remove: Sequence[str],
+) -> list[dict[str, str]]:
+    """The labels left after adding *add* (replacing same-key labels in place) and
+    removing the keys *remove* from *current*."""
+    added = {label["key"]: dict(label) for label in add}
+    result = [
+        added.pop(label["key"], dict(label)) for label in current if label["key"] not in remove
+    ]
+    result += added.values()
+    if len(result) > LABELS_MAX:
+        raise _invalid(f"A ticket can have at most {LABELS_MAX} labels")
+    return result
+
+
+def _related(ticket_id: str | None, related_ids: Sequence[str]) -> list[str]:
+    if len(related_ids) > RELATED_IDS_MAX:
+        raise _invalid(f"A ticket can list at most {RELATED_IDS_MAX} related tickets")
+    parsed = [parse_id(value) for value in related_ids]
+    if any(value is None for value in parsed):
+        raise _invalid("A related ticket must be a ticket id")
+    if ticket_id is not None and ticket_id in parsed:
+        raise _invalid("A ticket can't be related to itself")
+    return list(dict.fromkeys(value for value in parsed if value is not None))
+
+
+def _audience(caller: FactoryCaller, requested: str | None, *, final: bool) -> str:
+    """People write for the human by default and agent sessions for agents; a final
+    update is always for the human."""
+    if requested is not None and requested not in AUDIENCES:
+        raise _invalid(f"audience must be one of {', '.join(AUDIENCES)}")
+    if final:
+        if requested == "agents":
+            raise _invalid("A final update is for the human; omit audience or set it to human")
+        return "human"
+    if requested is not None:
+        return requested
+    return "agents" if caller.source_session_id is not None else "human"
+
+
+def final_update_problem(text: str) -> str | None:
+    """Why *text* doesn't read as a final update written for a person, or ``None``."""
+    if len(text.strip()) < FINAL_UPDATE_MIN_CHARS:
+        return "too short to cover what was delivered, what it means, caveats and evidence"
+    prose = _IDENTIFIER.sub(" ", _CODE_OR_LINK.sub(" ", text))
+    if len(_PROSE_WORD.findall(prose)) < FINAL_UPDATE_MIN_PROSE_WORDS:
+        return "mostly ids, hashes, paths or code rather than plain-language sentences"
+    return None
+
+
+def _require_final_prose(text: str) -> None:
+    problem = final_update_problem(text)
+    if problem is not None:
+        raise _invalid(
+            f"A final update is for the human, so it wasn't posted: it reads as {problem}. "
+            "Say in a few plain sentences what was delivered or decided, what it means "
+            "for them, any caveats or follow-ups, and where the evidence is."
+        )
+
+
+def _stages(project: Project | None) -> Stages:
+    """The stages of *project*, as locked by the write; it's gone when ``None``."""
+    if project is None:
+        raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+    return project_stages(factory_settings(project.config))
+
+
+def _stage(stages: Stages, stage_id: str) -> Stage:
+    stage = stages.get(stage_id)
+    if stage is None:
+        raise _invalid(f"{stage_id!r} isn't one of this project's stages")
+    return stage
+
+
+def _require_complete(stage: Stage | None) -> None:
+    if stage is None or not stage.is_complete:
+        raise _invalid(
+            "A final update is only for a ticket in its completed stage; "
+            "move it there in the same edit, or post an ordinary comment"
+        )
+
+
+def _comment(
+    caller: FactoryCaller, text: str, audience: str | None, final: bool
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "text": text,
+        "audience": _audience(caller, audience, final=final),
+    }
+    if final:
+        _require_final_prose(text)
+        payload["final"] = True
+    return payload
+
+
+def _summary(comment: dict[str, Any] | None) -> str | None:
+    if comment is None or comment["audience"] != "human":
+        return None
+    return comment["text"][:LATEST_UPDATE_MAX_CHARS]
+
+
+# ── Views ───────────────────────────────────────────────────────────────────
+
+
+def _roles_for(
+    factory: FactoryRuntime, project_id: str, label_lists: Sequence[Sequence[Mapping[str, Any]]]
+) -> dict[str, str]:
+    """The project's roles, read only when some label assigns one."""
+    if any(names_a_role(labels) for labels in label_lists):
+        return project_roles(factory.identities, project_id)
+    return {}
+
+
+def ticket_view(ticket: Ticket, roles: Mapping[str, str]) -> dict[str, Any]:
+    """A ticket as plain data, its assignee shown by the role's current name."""
+    return {
+        "id": ticket.id,
+        "project_id": ticket.project_id,
+        "title": ticket.title,
+        "description": ticket.description,
+        "stage_id": ticket.stage_id,
+        "labels": shown_labels(ticket.labels, roles),
+        "related_ids": list(ticket.related_ids),
+        "latest_update": ticket.latest_update,
+        "requested_by": ticket.requested_by,
+        "comment_count": ticket.comment_count,
+        "last_position": ticket.next_event_position - 1,
+        "created_at": ticket.created_at,
+        "updated_at": ticket.updated_at,
+    }
+
+
+def _event_labels(event: TicketEvent) -> list[Mapping[str, Any]]:
+    changes = event.payload.get("changes")
+    labels = changes.get("labels") if isinstance(changes, dict) else event.payload.get("labels")
+    return labels if isinstance(labels, list) else []
+
+
+def event_view(event: TicketEvent, roles: Mapping[str, str]) -> dict[str, Any]:
+    """An activity entry as plain data; labels it records show roles by current name."""
+    payload = dict(event.payload)
+    changes = payload.get("changes")
+    if isinstance(changes, dict) and isinstance(changes.get("labels"), list):
+        payload["changes"] = {**changes, "labels": shown_labels(changes["labels"], roles)}
+    elif isinstance(payload.get("labels"), list):
+        payload["labels"] = shown_labels(payload["labels"], roles)
+    return {
+        "id": event.id,
+        "ticket_id": event.ticket_id,
+        "position": event.position,
+        "kind": event.kind,
+        "user_id": event.actor.user_id,
+        "session_id": event.actor.session_id,
+        "payload": payload,
+        "created_at": event.created_at,
+    }
+
+
+def _session_view(link: TicketSession) -> dict[str, Any]:
+    return {
+        "ticket_id": link.ticket_id,
+        "session_id": link.session_id,
+        "involvement": link.involvement,
+        "created_at": link.created_at,
+    }
+
+
+def _shown(factory: FactoryRuntime, ticket: Ticket) -> dict[str, Any]:
+    return ticket_view(ticket, _roles_for(factory, ticket.project_id, [ticket.labels]))
+
+
+# ── Writes ──────────────────────────────────────────────────────────────────
+
+
+def create_ticket(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    *,
+    title: str,
+    description: str = "",
+    stage_id: str | None = None,
+    labels: Sequence[Mapping[str, Any]] = (),
+    related_ids: Sequence[str] = (),
+) -> dict[str, Any]:
+    """File a ticket, in the project's initial stage unless *stage_id* names another.
+
+    Filing needs Editor, as do its labels, related tickets and another stage.
+    """
+    require_level(caller, LEVEL_EDIT)
+    title = _text(title, "title", TITLE_MAX_CHARS)
+    description = _description(description)
+    stored = _labels(factory, caller.project.id, labels)
+    related = _related(None, related_ids)
+
+    def choose(project: Project | None) -> tuple[str, dict[str, Any]]:
+        stages = _stages(project)
+        stage = stages.initial if stage_id is None else _stage(stages, stage_id)
+        if stage.id != stages.initial.id:
+            require_level(caller, LEVEL_EDIT)
+        return stage.id, {"stage": stage.snapshot()}
+
+    with _store_errors():
+        ticket = factory.tickets.create_ticket(
+            caller.project.id,
+            title=title,
+            description=description,
+            choose_stage=choose,
+            actor=caller.actor,
+            labels=stored,
+            related_ids=related,
+            requested_by=caller.user_id,
+            payload={"title": title, "description": description, "labels": stored},
+        )
+    return _shown(factory, ticket)
+
+
+def update_ticket(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    ticket_id: str,
+    *,
+    title: str | None = None,
+    description: str | None = None,
+    stage_id: str | None = None,
+    add_labels: Sequence[Mapping[str, Any]] = (),
+    remove_labels: Sequence[str] = (),
+    related_ids: Sequence[str] | None = None,
+    comment: str | None = None,
+    audience: str | None = None,
+    final: bool = False,
+) -> dict[str, Any]:
+    """Edit a ticket's fields, move it, change its labels and post a comment, at once.
+
+    Label adds and removes apply to the labels as they are when the write commits,
+    so concurrent label edits all survive. A final update is valid only when the
+    ticket is in, or this edit moves it into, the completed stage. A stage move on
+    its own may use the activity entries kept for moves; one batched with other
+    edits can't, except a final update posted with a lone move into the completed
+    stage, which counts as part of the move.
+    """
+    require_level(caller, LEVEL_EDIT)
+    ticket_key = parse_id(ticket_id)
+    if ticket_key is None:
+        raise _ticket_not_found()
+    if final and comment is None:
+        raise _invalid("A final update needs its comment")
+    new_title = _text(title, "title", TITLE_MAX_CHARS) if title is not None else None
+    new_description = _description(description) if description is not None else None
+    added = _labels(factory, caller.project.id, add_labels)
+    removed = {key.strip() for key in remove_labels}
+    if removed & {label["key"] for label in added}:
+        raise _invalid("A label key can't be both added and removed")
+    related = _related(ticket_key, related_ids) if related_ids is not None else None
+    posted = (
+        _comment(caller, _text(comment, "comment", COMMENT_MAX_CHARS), audience, final)
+        if comment is not None
+        else None
+    )
+    requested = (new_title, new_description, stage_id, related, posted)
+    if all(value is None for value in requested) and not added and not removed:
+        return get_ticket(factory, caller, ticket_key)
+
+    def edit(project: Project | None, ticket: Ticket) -> TicketChange:
+        stages = _stages(project) if project is not None else None
+        previous = stages.get(ticket.stage_id) if stages is not None else None
+        target = _stage(stages, stage_id) if stages is not None and stage_id is not None else None
+        if final:
+            _require_complete(target or previous)
+        moved_to = target if target is not None and target.id != ticket.stage_id else None
+        labels = labels_after(ticket.labels, added, sorted(removed)) if added or removed else None
+        changes: dict[str, Any] = {
+            name: value
+            for name, value, current in (
+                ("title", new_title, ticket.title),
+                ("description", new_description, ticket.description),
+                ("labels", labels, ticket.labels),
+                ("related_ids", related, ticket.related_ids),
+            )
+            if value is not None and value != current
+        }
+        payload: dict[str, Any] = {"changes": changes}
+        if moved_to is not None:
+            changes["stage_id"] = moved_to.id
+            payload["stage"] = moved_to.snapshot()
+            if previous is not None:
+                payload["previous_stage"] = previous.snapshot()
+        summary = _summary(posted) or (
+            f"Moved to {moved_to.name}" if moved_to is not None else "Updated the ticket"
+        )
+        return TicketChange(
+            title=new_title,
+            description=new_description,
+            stage_id=changes.get("stage_id"),
+            labels=labels,
+            related_ids=related,
+            latest_update=summary,
+            payload=payload,
+            comment=posted,
+            comment_with_move=final and moved_to is not None,
+        )
+
+    with _store_errors():
+        written = factory.tickets.edit_ticket(
+            caller.project.id,
+            ticket_key,
+            actor=caller.actor,
+            edit=edit,
+            lock_project=stage_id is not None or final,
+        )
+    if written is None:
+        raise _ticket_not_found()
+    return _shown(factory, written[0])
+
+
+def comment_on_ticket(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    ticket_id: str,
+    *,
+    text: str,
+    audience: str | None = None,
+    final: bool = False,
+) -> dict[str, Any]:
+    """Comment on a ticket (Editor); *final* posts its final update for the human.
+
+    :returns: The ticket and the comment.
+    """
+    require_level(caller, LEVEL_EDIT)
+    posted = _comment(caller, _text(text, "comment", COMMENT_MAX_CHARS), audience, final)
+
+    def edit(project: Project | None, ticket: Ticket) -> TicketChange:
+        if final:
+            _require_complete(_stages(project).get(ticket.stage_id))
+        return TicketChange(latest_update=_summary(posted), comment=posted)
+
+    hint = "; post the final update with the move into the completed stage" if final else ""
+    with _store_errors(hint):
+        written = factory.tickets.edit_ticket(
+            caller.project.id, ticket_id, actor=caller.actor, edit=edit, lock_project=final
+        )
+    if written is None:
+        raise _ticket_not_found()
+    ticket, [event] = written
+    roles = _roles_for(factory, ticket.project_id, [ticket.labels])
+    return {"ticket": ticket_view(ticket, roles), "comment": event_view(event, roles)}
+
+
+def link_session(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    ticket_id: str,
+    session_id: str,
+    *,
+    involvement: str | None = None,
+) -> dict[str, Any]:
+    """Link a session to a ticket, or change what it did there."""
+    require_level(caller, LEVEL_EDIT)
+    if involvement is not None and len(involvement) > INVOLVEMENT_MAX_CHARS:
+        raise _invalid(f"involvement can be at most {INVOLVEMENT_MAX_CHARS} characters")
+    with _store_errors():
+        link = factory.tickets.link_session(
+            caller.project.id, ticket_id, session_id, involvement=involvement
+        )
+    if link is None:
+        raise _ticket_not_found()
+    return _session_view(link)
+
+
+def unlink_session(
+    factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str, session_id: str
+) -> bool:
+    """Remove a session's link; returns whether there was one."""
+    require_level(caller, LEVEL_EDIT)
+    return factory.tickets.unlink_session(caller.project.id, ticket_id, session_id)
+
+
+# ── Reads ───────────────────────────────────────────────────────────────────
+
+
+def _page(limit: int) -> int:
+    if limit < 1:
+        raise _invalid("limit must be positive")
+    return min(limit, TICKET_PAGE_MAX)
+
+
+def _found(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -> Ticket:
+    ticket = factory.tickets.get_ticket(caller.project.id, ticket_id)
+    if ticket is None:
+        raise _ticket_not_found()
+    return ticket
+
+
+def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -> dict[str, Any]:
+    require_level(caller, LEVEL_READ)
+    return _shown(factory, _found(factory, caller, ticket_id))
+
+
+def list_tickets(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    *,
+    stage_id: str | None = None,
+    after: str | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """One page of the project's tickets, newest first, optionally in one stage."""
+    require_level(caller, LEVEL_READ)
+    with _store_errors():
+        page = factory.tickets.list_tickets(
+            caller.project.id, stage_id=stage_id, after=after, limit=_page(limit)
+        )
+    roles = _roles_for(factory, caller.project.id, [ticket.labels for ticket in page.items])
+    return {
+        "data": [ticket_view(ticket, roles) for ticket in page.items],
+        "next_cursor": page.next_cursor,
+    }
+
+
+def list_events(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    ticket_id: str,
+    *,
+    after: str | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """One page of a ticket's activity, oldest first."""
+    require_level(caller, LEVEL_READ)
+    ticket = _found(factory, caller, ticket_id)
+    with _store_errors():
+        page = factory.tickets.list_events(
+            caller.project.id, ticket.id, after=after, limit=_page(limit)
+        )
+    roles = _roles_for(factory, caller.project.id, [_event_labels(event) for event in page.items])
+    return {
+        "data": [event_view(event, roles) for event in page.items],
+        "next_cursor": page.next_cursor,
+    }
+
+
+def list_sessions(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    ticket_id: str,
+    *,
+    after: str | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """One page of a ticket's linked sessions."""
+    require_level(caller, LEVEL_READ)
+    ticket = _found(factory, caller, ticket_id)
+    with _store_errors():
+        page = factory.tickets.ticket_sessions(
+            caller.project.id, ticket.id, after=after, limit=_page(limit)
+        )
+    return {"data": [_session_view(link) for link in page.items], "next_cursor": page.next_cursor}
+
+
+def related_tickets(
+    factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str
+) -> list[dict[str, Any]]:
+    """The tickets *ticket_id* lists as related that still exist, by primary key."""
+    require_level(caller, LEVEL_READ)
+    ticket = _found(factory, caller, ticket_id)
+    related = [
+        found
+        for related_id in ticket.related_ids
+        if (found := factory.tickets.get_ticket(caller.project.id, related_id)) is not None
+    ]
+    roles = _roles_for(factory, caller.project.id, [item.labels for item in related])
+    return [ticket_view(item, roles) for item in related]
+
+
+def search_terms(query: str) -> list[str]:
+    """The distinct case-folded words of *query*, at most :data:`SEARCH_TERMS_MAX`."""
+    return list(dict.fromkeys(word.casefold() for word in query.split()))[:SEARCH_TERMS_MAX]
+
+
+def search_snippet(text: str, term: str) -> str:
+    """A one-line excerpt of *text* around the first *term*, clipped with ellipses."""
+    flat = " ".join(text.split())
+    at = flat.casefold().find(term)
+    if at < 0 or len(flat) <= SEARCH_SNIPPET_CHARS:
+        return flat[:SEARCH_SNIPPET_CHARS]
+    end = min(len(flat), max(0, at - SEARCH_SNIPPET_CHARS // 3) + SEARCH_SNIPPET_CHARS)
+    start = max(0, end - SEARCH_SNIPPET_CHARS)
+    return ("…" if start else "") + flat[start:end] + ("…" if end < len(flat) else "")
+
+
+def _match(ticket: Ticket, terms: list[str]) -> dict[str, str] | None:
+    """Where the first term hits the title or description, when every term does."""
+    title, description = ticket.title.casefold(), ticket.description.casefold()
+    if not all(term in title or term in description for term in terms):
+        return None
+    if terms[0] in title:
+        return {"field": "title", "snippet": ""}
+    return {"field": "description", "snippet": search_snippet(ticket.description, terms[0])}
+
+
+def search_tickets(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    query: str,
+    *,
+    stage_id: str | None = None,
+    after: str | None = None,
+    limit: int = SEARCH_PAGE_DEFAULT,
+) -> dict[str, Any]:
+    """Tickets whose title or description holds every word of *query*, newest first.
+
+    One call reads at most :data:`SEARCH_SCAN_MAX` tickets; ``next_cursor`` resumes
+    from the last one it read, so a long board is searched page by page.
+    """
+    require_level(caller, LEVEL_READ)
+    terms = search_terms(query)
+    if not terms:
+        raise _invalid("Search for at least one word")
+    limit = _page(limit)
+    found: list[tuple[Ticket, dict[str, str]]] = []
+    cursor, scanned, more = after, 0, True
+    while more and scanned < SEARCH_SCAN_MAX and len(found) < limit:
+        with _store_errors():
+            page = factory.tickets.list_tickets(
+                caller.project.id,
+                stage_id=stage_id,
+                after=cursor,
+                limit=min(TICKET_PAGE_MAX, SEARCH_SCAN_MAX - scanned),
+            )
+        more = page.next_cursor is not None
+        for index, ticket in enumerate(page.items):
+            scanned += 1
+            cursor = ticket_cursor(ticket)
+            if (hit := _match(ticket, terms)) is not None:
+                found.append((ticket, hit))
+                if len(found) == limit:
+                    more = more or index < len(page.items) - 1
+                    break
+    roles = _roles_for(factory, caller.project.id, [ticket.labels for ticket, _ in found])
+    return {
+        "data": [{**ticket_view(ticket, roles), "match": hit} for ticket, hit in found],
+        "next_cursor": cursor if more else None,
+    }
