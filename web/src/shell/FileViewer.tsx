@@ -291,6 +291,7 @@ function useToolbarOverflow(actionsKey: string): {
   navRef: React.RefObject<HTMLDivElement | null>;
   pathMeasureRef: React.RefObject<HTMLSpanElement | null>;
   chipRef: React.RefObject<HTMLSpanElement | null>;
+  endRef: React.RefObject<HTMLDivElement | null>;
   measureRef: React.RefObject<HTMLDivElement | null>;
   collapsed: boolean;
 } {
@@ -299,6 +300,7 @@ function useToolbarOverflow(actionsKey: string): {
   const navRef = useRef<HTMLDivElement | null>(null);
   const pathMeasureRef = useRef<HTMLSpanElement | null>(null);
   const chipRef = useRef<HTMLSpanElement | null>(null);
+  const endRef = useRef<HTMLDivElement | null>(null);
   const measureRef = useRef<HTMLDivElement | null>(null);
   const [collapsed, setCollapsed] = useState(false);
 
@@ -315,6 +317,7 @@ function useToolbarOverflow(actionsKey: string): {
       const backWidth = backRef.current?.offsetWidth ?? 0;
       const navWidth = navRef.current?.offsetWidth ?? 0;
       const chipWidth = chipRef.current?.offsetWidth ?? 0;
+      const endWidth = endRef.current?.offsetWidth ?? 0;
       const buttonsWidth = measure.scrollWidth;
       // Path-aware reserve: the label's intrinsic text width, clamped. Measured
       // from an OFFSCREEN, unconstrained clone of the label — NOT the live
@@ -326,7 +329,8 @@ function useToolbarOverflow(actionsKey: string): {
         TOOLBAR_MAX_TITLE_PX,
       );
       // ~12px covers the inter-group flex gaps.
-      const required = backWidth + navWidth + titleReserve + chipWidth + buttonsWidth + 12;
+      const required =
+        backWidth + navWidth + titleReserve + chipWidth + endWidth + buttonsWidth + 12;
       setCollapsed(available < required);
     };
     evaluate();
@@ -338,7 +342,7 @@ function useToolbarOverflow(actionsKey: string): {
     return () => ro.disconnect();
   }, [actionsKey]);
 
-  return { headerRef, backRef, navRef, pathMeasureRef, chipRef, measureRef, collapsed };
+  return { headerRef, backRef, navRef, pathMeasureRef, chipRef, endRef, measureRef, collapsed };
 }
 
 // ---------------------------------------------------------------------------
@@ -392,8 +396,14 @@ interface FileViewerProps {
    * workspace path, for files that live outside a workspace (project files).
    */
   title?: string;
-  /** Name the main actions in the header (Comments, Download) instead of bare icons. */
+  /** Name the main actions in the header (Comments, Download, Copy link) instead of bare icons. */
   labelledActions?: boolean;
+  /** The file's stable app address; Copy link and comment links copy it instead of this page's. */
+  fileLink?: string;
+  /** Replaces the HTML pop-out: Open in new tab, for any file type, runs this instead. */
+  onOpenInNewTab?: () => void;
+  /** Controls kept at the header's end, outside the overflow menu (a dialog's size and close). */
+  headerEnd?: ReactNode;
 }
 
 /**
@@ -438,6 +448,9 @@ function FileViewerBody({
   sort = "recent",
   title,
   labelledActions = false,
+  fileLink,
+  onOpenInNewTab,
+  headerEnd,
 }: FileViewerProps) {
   // null = single-user mode (no enforcement); undefined = prop not provided (treat as unrestricted).
   // LEVEL_EDIT = 2; levels below 2 are read-only.
@@ -650,8 +663,8 @@ function FileViewerBody({
 
   const copyFileLink = useCallback(() => {
     if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) return;
-    const url = new URL(window.location.href);
-    if (!syncUrl) {
+    const url = new URL(fileLink ?? window.location.href);
+    if (!syncUrl && !fileLink) {
       url.pathname = rebasePath(`/c/${conversationId}`);
       url.search = "";
       url.searchParams.set("file", path);
@@ -662,18 +675,18 @@ function FileViewerBody({
         setLinkCopied(true);
         window.clearTimeout(linkCopiedTimerRef.current);
         linkCopiedTimerRef.current = window.setTimeout(() => setLinkCopied(false), 2000);
-        // From the More menu the button's checkmark isn't visible, so confirm here.
+        // The named button may sit in the overflow menu, so confirm here too.
         if (labelledActions) toast.success("Link copied");
       },
       (err) => console.warn("Failed to copy file link", err),
     );
-  }, [activeSelection, syncUrl, rebasePath, conversationId, path, labelledActions]);
+  }, [activeSelection, fileLink, syncUrl, rebasePath, conversationId, path, labelledActions]);
 
   const copyCommentLink = useCallback(
     (commentId: string) => {
       if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) return;
-      const url = new URL(window.location.href);
-      if (!syncUrl) {
+      const url = new URL(fileLink ?? window.location.href);
+      if (!syncUrl && !fileLink) {
         url.pathname = rebasePath(`/c/${conversationId}`);
         url.search = "";
         url.searchParams.set("file", path);
@@ -683,7 +696,7 @@ function FileViewerBody({
         .writeText(url.toString())
         .then(undefined, (err) => console.warn("Failed to copy comment link", err));
     },
-    [syncUrl, rebasePath, conversationId, path],
+    [fileLink, syncUrl, rebasePath, conversationId, path],
   );
 
   const sender = useOptionalCommentSender();
@@ -1375,7 +1388,14 @@ function FileViewerBody({
   // HTML artifacts can be popped out into their own browser tab for full-window
   // viewing. The artifact still runs in the same sandboxed, opaque-origin iframe
   // as the in-app preview (isolated from the host app) — just full-screen.
-  if (lang === "html" && fileQuery.data && viewMode !== "diff") {
+  if (onOpenInNewTab) {
+    toolbarActions.push({
+      key: "open-new-tab",
+      label: "Open in new tab",
+      icon: <SquareArrowOutUpRightIcon className="size-4" />,
+      onSelect: onOpenInNewTab,
+    });
+  } else if (lang === "html" && fileQuery.data && viewMode !== "diff") {
     toolbarActions.push({
       key: "open-new-tab",
       label: "Open in new tab",
@@ -1499,11 +1519,15 @@ function FileViewerBody({
     });
   }
   if (labelledActions) {
-    settingsMenu.push({
+    toolbarActions.push({
       key: "copy-link",
       label: "Copy link",
-      icon: <Link2Icon className="size-4" />,
-      active: false,
+      textLabel: linkCopied ? "Copied" : "Copy link",
+      icon: linkCopied ? (
+        <CheckIcon className="size-4 text-green-500" />
+      ) : (
+        <Link2Icon className="size-4" />
+      ),
       onSelect: copyFileLink,
     });
   }
@@ -1557,18 +1581,20 @@ function FileViewerBody({
     navRef: toolbarNavRef,
     pathMeasureRef: toolbarPathMeasureRef,
     chipRef: toolbarChipRef,
+    endRef: toolbarEndRef,
     measureRef: toolbarMeasureRef,
     collapsed: toolbarCollapsed,
   } = useToolbarOverflow(
     // Re-measure when anything that contributes to the required width changes:
     // the action set (per view mode), the save chip's presence, the prev/next
-    // nav cluster's presence, or the file path (its intrinsic width feeds the
+    // nav cluster's and header-end controls' presence, or the file path (its intrinsic width feeds the
     // path-aware title reserve). Each shifts the constants the effect reads.
     [
       toolbarActions.map((a) => a.key).join(","),
       `back:${!frameless || mobileOverlay}`,
       `chip:${saveStatus !== "idle"}`,
       `nav:${showNavButtons}`,
+      `end:${headerEnd ? 1 : 0}`,
       `path:${path}`,
     ].join("|"),
   );
@@ -1975,6 +2001,11 @@ function FileViewerBody({
             {title ?? path}
           </span>
         </div>
+        {headerEnd ? (
+          <div ref={toolbarEndRef} className="flex shrink-0 items-center gap-1">
+            {headerEnd}
+          </div>
+        ) : null}
       </div>
 
       {fileQuery.isRefetchError && !isDeletedFile && (

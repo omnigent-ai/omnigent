@@ -14,7 +14,7 @@
 //  12. Comments are marked seen (inbox-clearing registry) only while the
 //      comments panel is open — never from merely opening the file.
 
-import { useMemo } from "react";
+import { useMemo, type ReactNode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useSearchParams } from "react-router-dom";
@@ -279,6 +279,9 @@ interface RenderProps {
   shareDisabledReason?: string;
   title?: string;
   labelledActions?: boolean;
+  fileLink?: string;
+  onOpenInNewTab?: () => void;
+  headerEnd?: ReactNode;
 }
 
 /**
@@ -308,6 +311,9 @@ function viewerTree({
   shareDisabledReason,
   title,
   labelledActions,
+  fileLink,
+  onOpenInNewTab,
+  headerEnd,
 }: RenderProps = {}) {
   const url = initialSearch ? `/?${initialSearch}` : "/";
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -333,6 +339,9 @@ function viewerTree({
           shareDisabledReason={shareDisabledReason}
           title={title}
           labelledActions={labelledActions}
+          fileLink={fileLink}
+          onOpenInNewTab={onOpenInNewTab}
+          headerEnd={headerEnd}
         />
       </MemoryRouter>
     </QueryClientProvider>
@@ -2120,16 +2129,43 @@ describe("FileViewer view-settings menu", () => {
     expect(screen.queryByRole("menuitem", { name: "Hide whitespace changes" })).toBeNull();
   });
 
-  it("a titled viewer shows its title as the heading and names Comments and Download", () => {
+  it("a titled viewer shows its title as the heading and names Comments, Download and Copy link", () => {
     render(viewerTree({ open: true, title: "Weekly report", labelledActions: true }));
     expect(screen.getByTestId("file-viewer-title")).toHaveTextContent("Weekly report");
     expect(screen.queryByRole("button", { name: /^Copy file path/ })).toBeNull();
     expect(screen.getByRole("button", { name: "Show comments" })).toHaveTextContent("Comments");
     expect(screen.getByRole("button", { name: "Download file" })).toHaveTextContent("Download");
+    expect(screen.getByRole("button", { name: "Copy link" })).toHaveTextContent("Copy link");
     expect(screen.queryByRole("button", { name: "Copy link to file" })).toBeNull();
     openSettingsMenu();
-    expect(screen.getByRole("menuitem", { name: "Copy link" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Copy link" })).toBeNull();
     expect(screen.queryByRole("menuitem", { name: "Download file" })).toBeNull();
+  });
+
+  it("a file with its own link copies that link and opens it in a new tab", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const onOpenInNewTab = vi.fn();
+    const fileLink = "https://omnigent.example.com/projects/p1?artifact=f1";
+    render(
+      viewerTree({
+        open: true,
+        path: "notes.md",
+        title: "Notes",
+        labelledActions: true,
+        fileLink,
+        onOpenInNewTab,
+        headerEnd: <button type="button">Dialog close</button>,
+        initialSearch: "tab=files&comment=c9",
+      }),
+    );
+    expect(screen.getByRole("button", { name: "Dialog close" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Copy link" }));
+    expect(writeText).toHaveBeenCalledWith(fileLink);
+    expect(await screen.findByRole("button", { name: "Copy link" })).toHaveTextContent("Copied");
+    // Any file type, not only HTML, opens in a new tab through the given handler.
+    fireEvent.click(screen.getByRole("button", { name: "Open in new tab" }));
+    expect(onOpenInNewTab).toHaveBeenCalledOnce();
   });
 
   it("toggling Wrap lines in a code file flips the code viewer's wrapLines prop", () => {

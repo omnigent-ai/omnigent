@@ -1,21 +1,57 @@
-import { useCallback, useEffect } from "react";
-import { ArrowLeftIcon } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { ArrowLeftIcon, Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
+import { ESC_KEY, KeyboardShortcutTooltip } from "@/components/KeyboardShortcut";
+import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
+import { cn } from "@/lib/utils";
 import { getProjectFile, OPEN_PROJECT_FILE_EVENT } from "@/lib/projectTicketsApi";
 import {
   parseProjectFileContentPath,
   projectFileApiPath,
   projectFileScopeId,
 } from "@/lib/projectFileScope";
-import { useLocation, useNavigate, useSearchParams } from "@/lib/routing";
+import { useLocation, useNavigate, useRebasePath, useSearchParams } from "@/lib/routing";
 import { FileViewer } from "@/shell/FileViewer";
 import { TicketLoadError } from "./TicketControls";
 import { ApiError } from "@/lib/sessionsApi";
+import { projectHomePath } from "./projectHomeNavigation";
 
 /** The project home's query parameter naming the project file open in the viewer. */
 export const PROJECT_FILE_PARAM = "artifact";
+/** Opens the viewer full screen, as Open in new tab does; a copied link leaves it out. */
+export const PROJECT_FILE_FULL_SCREEN_PARAM = "full";
+const FULL_SCREEN_STORAGE_KEY = "omnigent:project-file-full-screen";
+
+/** The app address that opens a project file in its project; it grants no access by itself. */
+export function projectFileLink(
+  projectId: string,
+  fileId: string,
+  rebasePath: (path: string) => string,
+  { fullScreen = false }: { fullScreen?: boolean } = {},
+): string {
+  const search = new URLSearchParams({ [PROJECT_FILE_PARAM]: fileId });
+  if (fullScreen) search.set(PROJECT_FILE_FULL_SCREEN_PARAM, "1");
+  const path = rebasePath(`${projectHomePath(projectId)}?${search}`);
+  return new URL(path, window.location.origin).toString();
+}
+
+function readFullScreenPreference(): boolean {
+  try {
+    return window.localStorage.getItem(FULL_SCREEN_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+function writeFullScreenPreference(on: boolean): void {
+  try {
+    window.localStorage.setItem(FULL_SCREEN_STORAGE_KEY, on ? "true" : "false");
+  } catch {
+    // Without storage the choice lasts until the viewer closes.
+  }
+}
 
 /**
  * Opens project files in the session FileViewer, with review comments.
@@ -26,13 +62,17 @@ export function ProjectFileViewerHost({ projectId }: { projectId: string | null 
   const navigate = useNavigate();
   const location = useLocation();
   const fileId = searchParams.get(PROJECT_FILE_PARAM);
+  const openFullScreen = searchParams.get(PROJECT_FILE_FULL_SCREEN_PARAM) === "1";
   const backToFileId = projectFileBackTarget(location.state);
 
   const setFile = useCallback(
     (id: string | null, options: { push: boolean; backTo?: string }) => {
       const next = new URLSearchParams(location.search);
       if (id) next.set(PROJECT_FILE_PARAM, id);
-      else next.delete(PROJECT_FILE_PARAM);
+      else {
+        next.delete(PROJECT_FILE_PARAM);
+        next.delete(PROJECT_FILE_FULL_SCREEN_PARAM);
+      }
       next.delete("comment");
       const state = options.backTo ? { [PROJECT_FILE_BACK_STATE]: options.backTo } : null;
       navigate({ search: next.toString(), hash: location.hash }, { replace: !options.push, state });
@@ -91,6 +131,7 @@ export function ProjectFileViewerHost({ projectId }: { projectId: string | null 
       onClose={close}
       backToFileId={backToFileId}
       onBack={back}
+      initialFullScreen={openFullScreen}
     />
   );
 }
@@ -138,24 +179,67 @@ export function ProjectFileDialog({
   onClose,
   backToFileId = null,
   onBack,
+  initialFullScreen = false,
 }: {
   projectId: string;
   fileId: string;
   onClose: () => void;
   backToFileId?: string | null;
   onBack?: () => void;
+  /** Open full screen whatever the viewer last used, as a new tab does. */
+  initialFullScreen?: boolean;
 }) {
   const file = useQuery({
     queryKey: ["project-file", projectId, fileId],
     queryFn: () => getProjectFile(projectFileApiPath({ projectId, fileId })),
     retry: false,
   });
+  const rebasePath = useRebasePath();
+  // The last choice sticks, so someone who likes files big gets them big.
+  const [fullScreen, setFullScreen] = useState(
+    () => initialFullScreen || readFullScreenPreference(),
+  );
+  const toggleFullScreen = () => {
+    writeFullScreenPreference(!fullScreen);
+    setFullScreen(!fullScreen);
+  };
+  const openInNewTab = () => {
+    const link = projectFileLink(projectId, fileId, rebasePath, { fullScreen: true });
+    window.open(link, "_blank", "noopener");
+  };
+  const fullScreenLabel = fullScreen ? "Exit full screen" : "Full screen";
+  const headerEnd = (
+    <>
+      <KeyboardShortcutTooltip label={fullScreenLabel}>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          aria-label={fullScreenLabel}
+          onClick={toggleFullScreen}
+        >
+          {fullScreen ? <Minimize2Icon className="size-4" /> : <Maximize2Icon className="size-4" />}
+        </Button>
+      </KeyboardShortcutTooltip>
+      <KeyboardShortcutTooltip label="Close" keys={[ESC_KEY]}>
+        <Button type="button" variant="ghost" size="icon-sm" aria-label="Close" onClick={onClose}>
+          <XIcon className="size-4" />
+        </Button>
+      </KeyboardShortcutTooltip>
+    </>
+  );
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent
         showCloseButton={false}
         aria-describedby={undefined}
-        className="flex h-[85vh] max-h-[85vh] w-[min(72rem,95vw)] max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none"
+        data-full-screen={fullScreen || undefined}
+        className={cn(
+          "flex max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none",
+          fullScreen
+            ? "h-dvh max-h-dvh w-screen rounded-none"
+            : "h-[85vh] max-h-[85vh] w-[min(72rem,95vw)]",
+        )}
       >
         <DialogTitle className="sr-only">{file.data?.title ?? "Project file"}</DialogTitle>
         {backToFileId && onBack ? (
@@ -171,6 +255,9 @@ export function ProjectFileDialog({
             path={file.data.filename}
             title={file.data.title || file.data.filename}
             labelledActions
+            fileLink={projectFileLink(projectId, fileId, rebasePath)}
+            onOpenInNewTab={openInNewTab}
+            headerEnd={headerEnd}
             onClose={onClose}
             onCloseTab={onClose}
           />
