@@ -1,17 +1,20 @@
 //! `omnidev ui` — run only this checkout's Vite UI in the foreground, proxied
 //! to a remote Omnigent server given by `--server` or picked from recent ones.
 //! `--prod` builds the production bundle and serves it with `vite preview`.
+//! `--https` serves it over TLS, which Vite pairs with HTTP/2.
 //!
 //! Vite's dev proxy (`web/vite.config.ts`) does the server-specific work: it
 //! fills in the workspace API mount, turns a `?o=<org-id>` selector into the
 //! org routing header, and mints tokens from the Databricks CLI profile.
 
+use std::fs::OpenOptions;
 use std::io::{IsTerminal, Write};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use crossterm::cursor::MoveUp;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::queue;
@@ -35,6 +38,7 @@ pub fn run(
     server_url: Option<String>,
     databricks_profile: Option<String>,
     prod: bool,
+    https: bool,
 ) -> Result<()> {
     let repo_root = paths::find_repo_root(&std::env::current_dir()?, false)?;
     let recent_path = paths::recent_servers_path()?;
@@ -82,6 +86,15 @@ pub fn run(
     if std::env::var_os("OMNIGENT_AUTH_TOKEN").is_some() {
         eprintln!("omnidev: ignoring OMNIGENT_AUTH_TOKEN; use --databricks-profile instead");
     }
+    // Before any build, so a missing or too-old openssl fails fast.
+    let tls = if https {
+        Some(dev_tls_files(
+            &paths::cache_home()?.join("omnidev").join("dev-tls"),
+            "openssl",
+        )?)
+    } else {
+        None
+    };
     let mut vite = if prod {
         // Outside omnigent/server/static; per server, since the bundle inlines the workspace flag
         // and a build empties its dir under any preview still serving it.
@@ -109,24 +122,124 @@ pub fn run(
     } else {
         pnpm(&web, &server, &["run", "dev", "--open"])
     };
+    if let Some((cert, key)) = tls {
+        vite.env("OMNIGENT_DEV_TLS_CERT", cert)
+            .env("OMNIGENT_DEV_TLS_KEY", key);
+    }
     eprintln!("Starting this checkout's UI against {}", label(&server));
     // exec so Ctrl-C and Vite's own keyboard shortcuts reach Vite directly.
     Err(vite.exec()).context("starting Vite with pnpm")
 }
 
-/// `pnpm <args>` in `web/` with the proxy env for `server`.
+/// `pnpm <args>` in `web/` with the proxy env for `server`; TLS is off unless the caller adds it.
 fn pnpm(web: &Path, server: &Server, args: &[&str]) -> Command {
     let mut command = Command::new("pnpm");
     command
         .args(args)
         .current_dir(web)
         .env("OMNIGENT_URL", &server.url)
-        .env_remove("OMNIGENT_AUTH_TOKEN");
+        .env_remove("OMNIGENT_AUTH_TOKEN")
+        .env_remove("OMNIGENT_DEV_TLS_CERT")
+        .env_remove("OMNIGENT_DEV_TLS_KEY");
     match &server.databricks_profile {
         Some(profile) => command.env("OMNIGENT_DATABRICKS_PROFILE", profile),
         None => command.env_remove("OMNIGENT_DATABRICKS_PROFILE"),
     };
     command
+}
+
+/// Self-signed localhost certificate and key in `dir`, created with `openssl` on first use.
+fn dev_tls_files(dir: &Path, openssl: &str) -> Result<(PathBuf, PathBuf)> {
+    let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+    let parent = dir.parent().context("certificate dir has no parent")?;
+    let name = dir.file_name().context("certificate dir has no name")?;
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    // Runs queue here, so only one at a time generates or publishes; released on drop.
+    let lock_path = dir.with_extension("lock");
+    let lock = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("opening {}", lock_path.display()))?;
+    lock.lock()
+        .with_context(|| format!("locking {}", lock_path.display()))?;
+    // cert.pem is always published last, so it only ever sits next to its own finished key.
+    if cert.exists() && key.exists() {
+        return Ok((cert, key));
+    }
+
+    // Each attempt gets its own dir, so an openssl orphaned by a killed omnidev writes only
+    // there and never into a pair a later run publishes. Under the lock, leftovers are stale.
+    let staging_prefix = format!("{}.staging-", name.to_string_lossy());
+    for entry in std::fs::read_dir(parent)
+        .with_context(|| format!("reading {}", parent.display()))?
+        .flatten()
+    {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(&staging_prefix)
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let staging = parent.join(format!("{staging_prefix}{}-{nanos}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&staging)
+        .with_context(|| format!("creating {}", staging.display()))?;
+    let output = Command::new(openssl)
+        .args([
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650",
+        ])
+        .args(["-subj", "/CN=localhost"])
+        .args(["-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"])
+        .arg("-keyout")
+        .arg(staging.join("key.pem"))
+        .arg("-out")
+        .arg(staging.join("cert.pem"))
+        .output();
+    if !matches!(&output, Ok(output) if output.status.success()) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(match output {
+            Ok(output) => anyhow!(
+                "openssl could not create a localhost certificate:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            ),
+            Err(error) => anyhow::Error::new(error)
+                .context("running openssl to create a localhost certificate"),
+        });
+    }
+
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
+    // Drop any old cert first, so an interruption below leaves no cert rather than a stale one.
+    match std::fs::remove_file(&cert) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(error).with_context(|| format!("removing {}", cert.display()));
+        }
+        _ => {}
+    }
+    for (from, to) in [
+        (staging.join("key.pem"), &key),
+        (staging.join("cert.pem"), &cert),
+    ] {
+        std::fs::rename(&from, to).with_context(|| format!("saving {}", to.display()))?;
+    }
+    let _ = std::fs::remove_dir(&staging);
+    eprintln!(
+        "Created a self-signed localhost certificate in {}",
+        dir.display()
+    );
+    Ok((cert, key))
 }
 
 /// Accept only what the dev proxy uses, so no credentials or typos land in the
@@ -281,6 +394,7 @@ fn draw(out: &mut impl Write, rows: &[String], selected: usize, width: usize) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn server(url: &str, profile: Option<&str>) -> Server {
         Server {
@@ -351,6 +465,158 @@ mod tests {
         )));
         assert!(envs.contains(&("OMNIGENT_AUTH_TOKEN".as_ref(), None)));
         assert!(envs.contains(&("OMNIGENT_DATABRICKS_PROFILE".as_ref(), None)));
+        assert!(envs.contains(&("OMNIGENT_DEV_TLS_CERT".as_ref(), None)));
+        assert!(envs.contains(&("OMNIGENT_DEV_TLS_KEY".as_ref(), None)));
+    }
+
+    /// A fresh dir under the system temp dir, unique to this test run.
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "omnidev-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn openssl(args: &[&str]) -> String {
+        String::from_utf8(Command::new("openssl").args(args).output().unwrap().stdout).unwrap()
+    }
+
+    /// Fails unless `key` is a private key and `cert` is a certificate for it.
+    fn assert_matching_pair(cert: &Path, key: &Path) {
+        let public_key = openssl(&["pkey", "-pubout", "-in", key.to_str().unwrap()]);
+        assert!(public_key.contains("BEGIN PUBLIC KEY"));
+        assert_eq!(
+            openssl(&["x509", "-noout", "-pubkey", "-in", cert.to_str().unwrap()]),
+            public_key
+        );
+    }
+
+    /// Entries in `root` other than the cert dir and its lock file.
+    fn leftovers(root: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name != "dev-tls" && name != "dev-tls.lock")
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn dev_tls_files_creates_reuses_and_repairs_a_localhost_certificate() {
+        let root = unique_temp_dir("dev-tls-test");
+        let dir = root.join("dev-tls");
+        let (cert, key) = dev_tls_files(&dir, "openssl").unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(openssl(&[
+            "x509",
+            "-noout",
+            "-ext",
+            "subjectAltName",
+            "-in",
+            cert.to_str().unwrap()
+        ])
+        .contains("DNS:localhost, IP Address:127.0.0.1"));
+        assert_matching_pair(&cert, &key);
+        assert!(leftovers(&root).is_empty());
+
+        // A second run reuses the files, so the browser's certificate exception survives restarts.
+        let created = std::fs::read(&cert).unwrap();
+        dev_tls_files(&dir, "openssl").unwrap();
+        assert_eq!(std::fs::read(&cert).unwrap(), created);
+
+        // An incomplete pair is replaced instead of blocking every later run.
+        std::fs::remove_file(&key).unwrap();
+        dev_tls_files(&dir, "openssl").unwrap();
+        assert_ne!(std::fs::read(&cert).unwrap(), created);
+        assert_matching_pair(&cert, &key);
+        assert!(leftovers(&root).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dev_tls_files_waits_for_the_lock_and_keeps_the_winners_pair() {
+        let root = unique_temp_dir("dev-tls-lock-test");
+        let dir = root.join("dev-tls");
+        let (cert, key) = dev_tls_files(&dir, "openssl").unwrap();
+        let (winner_cert, winner_key) =
+            (std::fs::read(&cert).unwrap(), std::fs::read(&key).unwrap());
+        // Play the run that holds the lock: the cache is incomplete when the waiter arrives,
+        // and complete again by the time the lock is released.
+        std::fs::remove_file(&key).unwrap();
+        let lock = std::fs::File::create(dir.with_extension("lock")).unwrap();
+        lock.lock().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn({
+            let dir = dir.clone();
+            move || {
+                done_tx
+                    .send(dev_tls_files(&dir, "openssl").map(|_| ()))
+                    .unwrap()
+            }
+        });
+        // Without the lock the waiter would see the incomplete cache now and regenerate.
+        assert!(matches!(
+            done_rx.recv_timeout(std::time::Duration::from_millis(300)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        std::fs::write(&key, &winner_key).unwrap();
+        drop(lock);
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the waiter never finished after the lock was released")
+            .unwrap();
+        // The waiter checked completeness under the lock, so it reused the pair untouched.
+        assert_eq!(std::fs::read(&cert).unwrap(), winner_cert);
+        assert_eq!(std::fs::read(&key).unwrap(), winner_key);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_orphaned_openssl_cannot_corrupt_a_later_published_pair() {
+        let root = unique_temp_dir("dev-tls-orphan-test");
+        let dir = root.join("dev-tls");
+        std::fs::create_dir_all(&root).unwrap();
+        let (go, done) = (root.join("go"), root.join("done"));
+        // Stands in for an openssl whose omnidev was killed: it fails the run, but a detached
+        // child keeps going and writes to its -keyout path later.
+        let fake = root.join("fake-openssl");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\n\
+                 while [ $# -gt 0 ]; do [ \"$1\" = -keyout ] && key=$2; shift; done\n\
+                 (while [ ! -e '{go}' ]; do sleep 0.05; done; printf orphan > \"$key\" 2>/dev/null; \
+                 touch '{done}') >/dev/null 2>&1 &\n\
+                 exit 1\n",
+                go = go.display(),
+                done = done.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(dev_tls_files(&dir, fake.to_str().unwrap()).is_err());
+        let (cert, key) = dev_tls_files(&dir, "openssl").unwrap();
+        std::fs::write(&go, "").unwrap();
+        for _ in 0..200 {
+            if done.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(done.exists(), "the orphan never ran");
+
+        assert_matching_pair(&cert, &key);
+        assert_eq!(leftovers(&root), ["done", "fake-openssl", "go"]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
