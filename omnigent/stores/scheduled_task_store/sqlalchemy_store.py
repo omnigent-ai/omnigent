@@ -210,10 +210,12 @@ def _to_entity(row: SqlScheduledTask) -> ScheduledTask:
         permission_mode=row.permission_mode,
         mcp_services=decode_mcp_services(row.mcp_services),
         max_cost_usd=row.max_cost_usd,
+        notifications=row.notifications,
         session_mode=decode_scheduled_task_session_mode(row.session_mode),
         kind=decode_scheduled_task_kind(row.kind),
         session_id=row.session_id,
         source_session_id=row.source_session_id,
+        workflow_id=row.workflow_id,
         workspace=row.workspace,
         base_branch=row.base_branch,
         execution_target=decode_scheduled_task_execution_target(row.execution_target),
@@ -241,6 +243,7 @@ _SESSION_CREATION_FIELDS = (
     "reasoning_effort",
     "permission_mode",
     "mcp_services",
+    "notifications",
     "project_id",
     "updated_at",
 )
@@ -324,9 +327,11 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         permission_mode: str | None = None,
         mcp_services: tuple[str, ...] = (),
         max_cost_usd: float | None = None,
+        notifications: bool = True,
         session_mode: str = "new",
         session_id: str | None = None,
         source_session_id: str | None = None,
+        workflow_id: str | None = None,
         workspace: str | None = None,
         base_branch: str | None = None,
         host_id: str | None = None,
@@ -378,10 +383,12 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 permission_mode=permission_mode,
                 mcp_services=encode_mcp_services(mcp_services),
                 max_cost_usd=max_cost_usd,
+                notifications=notifications,
                 session_mode=encode_scheduled_task_session_mode(session_mode),
                 kind=encoded_kind,
                 session_id=session_id,
                 source_session_id=source_session_id,
+                workflow_id=workflow_id,
                 workspace=workspace,
                 base_branch=base_branch,
                 execution_target=encode_scheduled_task_execution_target(execution_target),
@@ -554,8 +561,10 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         permission_mode: str | None = _UNSET,
         mcp_services: tuple[str, ...] | None = None,
         max_cost_usd: float | None = _UNSET,
+        notifications: bool | None = None,
         session_mode: str | None = None,
         session_id: str | None = _UNSET,
+        workflow_id: str | None = _UNSET,
         workspace: str | None = _UNSET,
         base_branch: str | None = _UNSET,
         host_id: str | None = _UNSET,
@@ -572,8 +581,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         ``None`` leaves most fields unchanged. For the per-task overrides
         (``model_override``, ``reasoning_effort``, ``permission_mode``),
         ``workspace``, ``base_branch``, ``host_id``, ``project_id``, ``max_cost_usd``,
-        ``session_id``, and ``last_run_conversation_id``, the sentinel default means
-        "not provided / leave unchanged"; passing ``None`` explicitly sets the column to NULL —
+        ``session_id``, ``workflow_id``, and ``last_run_conversation_id``, the
+        sentinel default means "not provided / leave unchanged"; passing ``None``
+        explicitly sets the column to NULL —
         so resetting an override to the agent default actually clears it (a set
         ``bypassPermissions`` can be turned back off), and clearing both
         ``host_id`` and ``workspace`` unpins a task (e.g. switching it to
@@ -667,6 +677,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             if max_cost_usd is not _UNSET and row.max_cost_usd != max_cost_usd:
                 row.max_cost_usd = max_cost_usd
                 changed = True
+            if notifications is not None and row.notifications != notifications:
+                row.notifications = notifications
+                changed = True
             if session_mode is not None:
                 encoded_mode = encode_scheduled_task_session_mode(session_mode)
                 if row.session_mode != encoded_mode:
@@ -674,6 +687,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     changed = True
             if session_id is not _UNSET and row.session_id != session_id:
                 row.session_id = session_id
+                changed = True
+            if workflow_id is not _UNSET and row.workflow_id != workflow_id:
+                row.workflow_id = workflow_id
                 changed = True
             if workspace is not _UNSET and row.workspace != workspace:
                 row.workspace = workspace

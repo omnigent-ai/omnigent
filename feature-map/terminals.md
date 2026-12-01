@@ -51,7 +51,9 @@ Native subagents that share a parent's terminal show their work in chat and have
 no Chat/Terminal switcher. Open the parent session to use its terminal. Children
 with their own terminal retain the switcher.
 
-- Use the Chat/Terminal switcher in the session header.
+- Use the Chat/Terminal switcher in the session header. With `floating_panes` on, a
+  terminal-first session's chat card shows it in the card's top row instead. While a
+  split floats beside the chat as separate cards, it sits in the agent pane's row.
 - Press ⌘/Ctrl+Alt+\ to toggle between Chat and Terminal view. The chord is
   off while a rail-opened shell owns the main view.
 - On a phone, use the view mode choice in the header menu.
@@ -61,18 +63,23 @@ with their own terminal retain the switcher.
 - On desktop with `splittable_terminal_view_ui` enabled, use the header's "Split
   right" / "Split down" buttons in Terminal view and pick a shell type. Drag a
   divider (or focus it and use the arrow keys along its axis) to resize. "Close
-  pane" asks for confirmation, then kills the focused shell; the agent pane
+  pane" kills the focused shell at once when it's idle, and asks first otherwise; the agent pane
   cannot be closed. Panes are saved per session in this browser and show only
   for desktop owners outside grid cells. ⌘/Ctrl+Alt+Shift+\ splits right and
   ⌘/Ctrl+Alt+- splits down with the default shell, skipping the picker; the
   chords work only while those buttons show. ⌘/Ctrl+Alt+Shift+] / [ focus the
   next / previous pane. All of them work with focus inside a terminal.
-- On desktop with `workspace_sidebar_v2` on, a session owner's Terminal view is
+- On desktop with `workspace_sidebar_v2` on (and the `gadgets` feature off: with it
+  on, sessions keep the classic sidebar), a session owner's Terminal view is
   the panes view: the agent's terminal is one pane, ⌘D splits it with a shell,
   ⌘⌥ plus an arrow key moves between panes, ⌘K lists the pane commands, and each
   pane's title strip has a menu with Close Pane. While a split shows, Chat keeps
   the panes on screen with the web chat as the agent's pane, and ⌘D from its
   composer splits again. With the flag off, the classic Terminal view above stays.
+- With `floating_panes` on as well (off by default), a split's panes float as cards. Drag a
+  pane by the band around its title strip's handle; a double-click elsewhere on the strip
+  maximizes it, and a strip too narrow for both zones moves and maximizes from anywhere. A
+  pane whose shell exits closes at once, and the pane beside it takes the keyboard.
 
 **User shells:**
 
@@ -91,14 +98,19 @@ with their own terminal retain the switcher.
   In the Electron desktop app, Cmd/Ctrl+W also closes the selected visible
   workspace tab, using the same terminal confirmation. A read-only viewer's
   terminal stays open. Cmd/Ctrl+Shift+W closes the window.
+- Closing a shell, from any of these places, first asks its runner what it runs. A shell
+  idle at its prompt closes without asking; a busy one asks and names its job, such as "vim is
+  running in zsh". When the runner can't answer within half a second, the server is too old to
+  serve the check, or the shell was typed into meanwhile, it asks as before. In the rail, a grid
+  cell or the split controls, closing another shell while the first is still being checked
+  joins the two: both close, or one question asks about both. The tabs sidebar keeps the first
+  shell open instead.
 - Right-click any open workspace tab, or open the rail's panel picker (⌄), and
   choose Close other tabs or Close all tabs. Shells in the batch close together
   after one confirmation ("Close N shells?"). The batch's other tabs close
   right away, so cancelling keeps only the shells open.
-  Closing the last open tab yourself hides the rail; tabs the agent closes
-  leave it open. In a grid, a cell's workspace stays open when its last tab
-  closes, since the workspace is shared across the grid's panes.
-- Tabs sidebar: with `workspace_sidebar_v2` on, in a desktop app or desktop browser (not a
+  Closing the last open tab leaves the rail open on its page, such as Files.
+- Tabs sidebar: with `workspace_sidebar_v2` on and the `gadgets` feature off, in a desktop app or desktop browser (not a
   touch client), shells open as tabs in the workspace sidebar. The
   session-actions menu's **Shells** shows the session's selected or last shell tab,
   or a New tab to start one. A shell tab that can't show its terminal yet says why:
@@ -115,7 +127,11 @@ with their own terminal retain the switcher.
   focusing a pane selects its shell's tab. Closing the entry, from its ×, its menu's **Close
   split** or Close tab's chord (⌥⌘W), asks once ("Close 2 shells?") and ends every shell in it;
   a pane's own **Close Pane** ends just that pane's shell. Move Tab Left and Right move the
-  entry whole.
+  entry whole. Its panes take the panes view's keys and ⌘K commands: ⌘⌥ plus an arrow key
+  moves between them, and ⌘K lists Maximize Pane (Restore Panes while one fills the split),
+  Equalize Panes, Move Pane…, the Swap and Focus commands, and Close Pane. A close that
+  can't end its shells keeps their tabs and says so once, naming each, such as "Couldn't
+  close zsh and bash. They're still running."
 
 **After the session moves:** open the host badge, choose "Switch host…", pick
 another host or a new sandbox, then look at both the terminal strip and the

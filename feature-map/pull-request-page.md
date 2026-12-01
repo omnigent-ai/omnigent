@@ -1,0 +1,108 @@
+# Pull request page
+
+The new pull request page shows one pull request in a tab of the tabs sidebar,
+with Overview, Commits and Changes tabs. Overview shows the description, checks,
+reviewers, labels and the merge area, then Activity, which holds the
+conversation and its comment box. Commits shows only where the commits can be
+read. It reads and changes the pull request through the session's host. It is behind `pull_requests_v2`, which is
+off by default. This file maps how the page recovers from a host that doesn't
+answer, how a pending review is finished or discarded, and the commit history.
+
+## Sub-features
+
+- `host-recovery`: Before the pull request has loaded, a session's machine
+  that reconnects shows **Reconnecting to this session’s machine…**. One that
+  doesn't answer shows **Can’t reach this session’s machine** and a **Check
+  again** button. After the machine comes back online, the page shows
+  **Checking this repository** until the machine can reach GitHub. After the
+  pull request has loaded, the page keeps showing it, with the notice **Can’t
+  reach this session’s machine right now. Showing what was loaded before.**
+- `comment-recovery`: A comment box, in Overview's Activity or on a line in
+  Changes, whose review was started but whose comment wasn't added, says
+  **Your review was started, but this comment wasn’t added.** Its **Add to review** button sends the comment again. If the review
+  is no longer pending, the box says so and offers **Use for a new comment**,
+  which keeps the text.
+- `finish-review`: With a pending review, the **Review** button reads **Finish
+  review · N**, where N is the number of pending comments. It opens the menu
+  that submits the review. ⌘K lists **Finish Review…**. While a change to the
+  review isn't confirmed, the button reads **Review unconfirmed**, and the
+  review can't be submitted.
+- `discard-review`: The Review menu offers **Discard Review…**, and ⌘K offers
+  **Discard Pending Review…**. Both ask **Discard your pending review?**, with
+  the number of comments to delete, before **Discard Review** deletes them. The
+  Review button reads **Discarding review…** until GitHub answers. Where the
+  number of comments is unknown, both are off. Only ⌘K gives the reason
+  **Discard it on GitHub.**
+- `commit-history`: The Commits tab shows a History header with the number of
+  commits, and names the limit when the read reached it. **Find commits**
+  filters by title, author or commit SHA. Each commit shows as a card on a
+  timeline. A card opens the commit's changes; ⌘-click opens them in a new tab.
+  A pull request with no commits shows **No commits**. The tab is not shown
+  where no read path for commits is available.
+
+## How to get to it (user POV)
+
+- `tabs-sidebar`: Start the server with
+  `OMNIGENT_FEATURES=workspace_sidebar_v2,pull_requests_v2`, in a desktop app
+  or a desktop browser. Open a session whose host serves the pull request
+  methods. Choose **New tab → Pull Requests** in the workspace sidebar, then
+  select a pull request. It opens in a tab of its own.
+- `composer-desktop`: With the same flags, click the desktop composer's pull
+  request link. The session's only pull request opens in its own tab.
+- `command-palette`: With the same flags, ⌘K → **Show all pull requests**
+  selects the session's Pull Requests tab, or opens one. Select a pull request
+  from that list.
+
+Without both flags, or on a host that doesn't serve the pull request methods,
+the same entry points show the classic panel. See
+[Pull request conversations](./pull-request-conversations.md).
+
+## Driving it with the repro environment
+
+Preconditions: Build this checkout and launch the isolated instance with
+[Verify Omnigent](skills/verify-omnigent/SKILL.md), with
+`OMNIGENT_FEATURES=workspace_sidebar_v2,pull_requests_v2`. Finish, Discard and
+comment recovery need a disposable GitHub pull request and a signed-in host
+account.
+
+No E2E test drives the page yet. For each sub-feature, the tests named first
+cover its logic, but not every label in this file or the Discard dialog. The
+manual steps after them check the labels.
+
+- `host-recovery`: `web/src/newPullRequestPage/shell/PullRequestPanel.test.tsx`.
+  Manually, stop the session's host, then open or reload the page. Confirm the
+  reconnecting and **Can’t reach this session’s machine** states. Start the
+  host again and choose **Check again**. The pull request shows. Then stop the
+  host while the pull request shows: it stays, with the **Showing what was
+  loaded before** notice.
+- `comment-recovery`: `web/src/pullRequestReviews/pendingComposer.test.ts` and
+  `web/src/pullRequestReviews/usePendingReview.host.test.tsx`.
+- `finish-review`: `web/src/pullRequestReviews/usePendingFinish.hosts.test.tsx`
+  and `web/src/pullRequestReviews/useReviewSubmit.host.test.tsx`. Manually,
+  choose **Start a review** on a line comment, then add a second comment.
+  Confirm **Finish review · 2**. Submit it and confirm one review on GitHub.
+- `discard-review`: `web/src/pullRequestReviews/pendingReviewChanges.host.test.tsx`
+  (“lets the owner delete a draft and discard the review”) and
+  `web/src/pullRequestReviews/usePendingFinish.hosts.test.tsx`. Manually, start
+  a review with one comment, open the **Review** menu and choose **Discard
+  Review…**. Confirm the dialog names one comment. Choose **Discard Review** and
+  confirm that GitHub shows no pending review.
+- `commit-history`:
+  `web/src/pullRequestCommitHistory/PullRequestCommitHistory.test.tsx`.
+  Manually, open Commits, type part of a commit SHA in **Find commits**, and
+  open the matching card. Its changes show.
+
+The flag's default is covered by
+`tests/server/test_feature_flags.py::test_pull_requests_v2_is_opt_in_and_does_not_follow_workspace_sidebar_v2`.
+
+## Gotchas
+
+- `pull_requests_v2` shows the page only in the tabs sidebar, so it also needs
+  `workspace_sidebar_v2`. The flag doesn't turn on the sidebar.
+- While the page asks whether the session's host serves the pull request
+  methods, it shows nothing. A host that doesn't serve them shows the classic
+  panel, which is a different surface.
+- Each control shows only where the host serves its method. A missing control
+  can be a host without that method, not a bug.
+- Discard deletes the review's comments on GitHub. They can't be recovered.
+  Use a disposable pull request.
