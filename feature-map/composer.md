@@ -360,11 +360,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   message: with it on, the draft waits in the queue until the turn ends; with it
   off, the draft and the whole queue are steered. Side-chat composers queue and
   steer the same way, with their own queue strip.
-  A message sent mid-turn to a native session says the agent will read it
-  after its current step in the timestamp row. The note stays visible, with
-  truncation, on desktop and touch until the agent reads the message, and the
-  row's timestamp and actions stay visible beside it; once the note clears they
-  return to their hover reveal on desktop.
+  A message sent mid-turn to a native session stays at 70% opacity until the
+  agent reads it. On desktop, hovering or focusing the message reveals its
+  timestamp, actions, and a right-aligned note above them explaining that the
+  agent will read it after its current step. The note wraps on narrow chats
+  without shifting the bubble on hover. On touch, these details stay visible
+  until read. Reading the message restores full opacity and removes the note.
 - `host-offline-hold`: a message sent to a native session whose host is offline
   waits in the queue as "Waiting for host", ahead of other queued messages, and
   sends once the host reconnects; no failed turn is recorded.
@@ -1149,8 +1150,9 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   `web/src/pages/ChatPage.userBubble.test.tsx`.
   `tests/browser_ui/chat/test_status_indicators.py::test_mobile_layout_reveals_timestamps_and_pending_steering`
   verifies their visibility without hover in the mobile layout, and
-  `test_steering_explanation_stays_visible_on_desktop` keeps the notice visible
-  without hover on desktop.
+  `test_steering_explanation_reveals_on_hover_and_restores_opacity_when_read`
+  verifies opacity, hover/focus reveal, wrapping and right-edge alignment in
+  light/dark narrow/wide chats, then full opacity when the message is read.
 - **`host-offline-hold`:** no browser-level coverage.
   `tests/server/integration/test_session_host_launch.py::test_offline_host_send_held_by_client_records_nothing`
   (plain `uv run pytest`) checks that a held send is refused with nothing
