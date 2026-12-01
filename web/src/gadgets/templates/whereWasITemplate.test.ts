@@ -1305,6 +1305,9 @@ describe("where was I revision", () => {
       prompt: expect.stringContaining("under Scan"),
       schedule: "FREQ=DAILY;BYHOUR=8;BYMINUTE=0",
     });
+    // A rescan keeps the window the viewer last scanned with, not a fixed one.
+    expect(WHERE_WAS_I_REVISION.automation?.prompt).toContain("window_days");
+    expect(WHERE_WAS_I_REVISION.automation?.prompt).not.toMatch(/last \d+ days/);
     expect(WHERE_WAS_I_REVISION.guide).toContain("## Scan");
   });
 

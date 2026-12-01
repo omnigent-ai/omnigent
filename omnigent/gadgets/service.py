@@ -327,7 +327,7 @@ def _schema_mismatch(collection: str, error: jsonschema.ValidationError) -> Inva
 
 def _frontend_input(
     body: dict,
-) -> tuple[str, list[str], dict, str | None, list[dict], list[dict]]:
+) -> tuple[str, list[str], dict, str | None, list[dict], list[dict], dict | None]:
     html = body.get("html")
     if not isinstance(html, str) or not html.strip() or len(html.encode()) > MAX_HTML_BYTES:
         raise InvalidInput("Frontend HTML must be non-empty and at most 1 MiB")
@@ -352,8 +352,8 @@ def _frontend_input(
     guide = validate_guide(body.get("guide"))
     constraints = validate_constraints(body.get("constraints"), collections)
     actions = validate_actions(body.get("actions"), _validate_schema)
-    validate_automation(body.get("automation"))
-    return html, sorted(set(capabilities)), collections, guide, constraints, actions
+    automation = validate_automation(body.get("automation"))
+    return html, sorted(set(capabilities)), collections, guide, constraints, actions, automation
 
 
 COLLECTION_SCOPES = ("shared", "viewer")
@@ -1851,7 +1851,9 @@ class GadgetService:
             body = derived
         elif "edits" in body:
             raise InvalidInput("edits need base_revision_id, the revision they change")
-        html, capabilities, collections, guide, constraints, actions = _frontend_input(body)
+        html, capabilities, collections, guide, constraints, actions, automation = _frontend_input(
+            body
+        )
         revision_id = uuid.uuid4().hex
         value: dict[str, Any] = {
             "id": revision_id,
@@ -1867,7 +1869,6 @@ class GadgetService:
             value["constraints"] = constraints
         if actions:
             value["actions"] = actions
-        automation = validate_automation(body.get("automation"))
         if automation is not None:
             value["automation"] = automation
         scopes = _collection_scopes(body.get("collection_scopes"), collections, constraints)

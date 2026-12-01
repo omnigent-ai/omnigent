@@ -11,6 +11,9 @@ import {
 import type { Gadget, GadgetContent } from "../api/gadgetApi";
 import { GADGET_CONNECT_MESSAGE_TYPE, GADGET_HELLO_MESSAGE_TYPE } from "../sdk/gadgetProtocol";
 import { setOmnigentHostConfig, type GadgetFrameHostProps } from "@/lib/host";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import type { ServerInfo } from "@/lib/capabilities";
+import { GADGETS_INFO } from "../ui/testUtils";
 import { resetGadgetRailRequests, useGadgetRailRequest } from "@/lib/gadgetRailTabs";
 import { forgetGadgetSessionStarts, setGadgetSessionStarting } from "./gadgetSession";
 
@@ -63,11 +66,13 @@ const CONTENT: GadgetContent = {
   capabilities: ["data.read", "unknown.capability"],
 };
 
-function renderFrame() {
+function renderFrame(info: ServerInfo | "loading" = "loading") {
   const view = render(
-    <MemoryRouter>
-      <GadgetFrame app={APP} content={CONTENT} onRevisionChanged={() => {}} />
-    </MemoryRouter>,
+    <CapabilitiesProvider info={info}>
+      <MemoryRouter>
+        <GadgetFrame app={APP} content={CONTENT} onRevisionChanged={() => {}} />
+      </MemoryRouter>
+    </CapabilitiesProvider>,
   );
   const frame = () => view.container.querySelector("iframe") as HTMLIFrameElement;
   return { ...view, frame };
@@ -335,8 +340,8 @@ describe("GadgetFrame", () => {
       delete window.__OMNIGENT_BASE_PATH__;
     });
 
-    function connectAndClick() {
-      const view = renderFrame();
+    function connectAndClick(info?: ServerInfo) {
+      const view = renderFrame(info);
       const frameWindow = view.frame().contentWindow as Window;
       vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
       greet(frameWindow, { type: GADGET_HELLO_MESSAGE_TYPE, ...mountOf(view.frame()) });
@@ -352,7 +357,7 @@ describe("GadgetFrame", () => {
             }),
           );
         });
-      return { ...view, call };
+      return { ...view, call, port };
     }
 
     it("shows the gadget beside a session it opens in the panel, without sending it actions", async () => {
@@ -410,7 +415,7 @@ describe("GadgetFrame", () => {
 
     it("opens New automation over the gadget, even when asked for a new tab", () => {
       const opened = vi.spyOn(window, "open").mockImplementation(() => null);
-      const { call } = connectAndClick();
+      const { call } = connectAndClick(GADGETS_INFO);
 
       call("navigation.v1.newAutomation", {
         name: "Next step from Team board",
@@ -429,6 +434,24 @@ describe("GadgetFrame", () => {
       expect(screen.getByTestId("automation-schedule")).toHaveTextContent(
         "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
       );
+    });
+
+    it("refuses New automation where automations are off, opening nothing", async () => {
+      const { call, port } = connectAndClick({ ...GADGETS_INFO, automations_enabled: false });
+
+      call("navigation.v1.newAutomation", { name: "Next step", prompt: "Check it." });
+
+      await waitFor(() =>
+        expect(port.postMessage).toHaveBeenCalledWith(
+          expect.objectContaining({
+            kind: "response",
+            id: "n1",
+            ok: false,
+            error: expect.objectContaining({ code: "UNAVAILABLE" }),
+          }),
+        ),
+      );
+      expect(screen.queryByRole("dialog", { name: "New automation" })).toBeNull();
     });
 
     it("opens a page in a new tab under the deployment's base path", () => {

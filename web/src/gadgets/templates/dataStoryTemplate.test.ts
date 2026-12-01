@@ -545,20 +545,13 @@ describe("data story designs", () => {
     expect(byId("view").querySelector(".split svg.chart")).not.toBeNull();
     expect(byId("look").textContent).toContain("Look: Before and after");
     expect(byId("look").textContent).toContain("Marked the launch on every chart");
+    // No way back on the page: the gadget session restores an earlier look when asked.
+    expect(byId("look").querySelector("button")).toBeNull();
     await waitFor(() =>
       expect(reports()).toEqual([
         expect.objectContaining({ id: REVISION, value: expect.objectContaining({ state: "ok" }) }),
       ]),
     );
-  });
-
-  it("names the look without offering a way back: the gadget session restores looks", async () => {
-    const { load, ready } = startStory({ html: BEFORE_AFTER });
-    await waitFor(() => expect(ready()).toBe(true));
-    load({ story: STORY, series: { weekly: WEEKLY }, layout: LAYOUT });
-
-    await waitFor(() => expect(byId("look").textContent).toContain("Look: "));
-    expect(byId("look").querySelector("button")).toBeNull();
   });
 
   it("falls back to the plain story when a design throws while drawing", async () => {

@@ -12,6 +12,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { useAutomationsEnabled } from "@/hooks/useConversations";
 import { withBasePath } from "@/lib/basePath";
 import { getOmnigentGadgetFrame } from "@/lib/host";
 import { randomUUID } from "@/lib/randomUUID";
@@ -250,12 +251,17 @@ export function GadgetFrame({
 
   const navigate = useNavigate();
   const rebasePath = useRebasePath();
-  const navigationRef = useRef({ navigate, rebasePath });
-  navigationRef.current = { navigate, rebasePath };
+  const automationsEnabled = useAutomationsEnabled();
+  const navigationRef = useRef({ navigate, rebasePath, automationsEnabled });
+  navigationRef.current = { navigate, rebasePath, automationsEnabled };
   const goTo = useCallback((path: string) => navigationRef.current.navigate(path), []);
 
   const openPage = useCallback(
     (request: GadgetPageRequest) => {
+      // Where automations are off, New automation could never save.
+      if (request.kind === "newAutomation" && !navigationRef.current.automationsEnabled) {
+        throw new BridgeError("UNAVAILABLE", "Automations aren't available here.");
+      }
       // Without a click inside the gadget, the frame cannot open or replace pages.
       if (!claimGesture()) {
         return false;

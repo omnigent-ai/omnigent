@@ -2209,7 +2209,9 @@ export const WHERE_WAS_I_REVISION: CreateGadgetRevisionRequest = {
   ],
   automation: {
     name: "Rescan my changes",
-    prompt: "Scan my sessions from the last 3 days as the guide describes under Scan.",
+    prompt:
+      "Scan my sessions as the guide describes under Scan, over the radar record's window_days " +
+      "(3 days when it has none).",
     schedule: "FREQ=DAILY;BYHOUR=8;BYMINUTE=0",
   },
 };
