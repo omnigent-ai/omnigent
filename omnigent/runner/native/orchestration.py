@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 from omnigent.util.claude_launch_args import (
     claude_legacy_launch_prompt,
+    interactive_claude_launch_args,
     without_claude_session_id_arg,
 )
 from omnigent.util.http_retry import jittered_retry_delay
@@ -8656,7 +8657,8 @@ def _build_claude_native_base_args(
         ``None`` adds nothing.
     :param terminal_launch_args: The user's pass-through CLI args,
         e.g. ``["--dangerously-skip-permissions"]``. ``None`` or an
-        empty list contributes nothing. A legacy leading positional
+        empty list contributes nothing. A launch without a prompt drops stored
+        print-mode options so the terminal remains interactive. A legacy leading positional
         prompt is omitted when ``skip_initial_prompt`` is set.
     :param resume_external_session_id: Claude-native session id to
         resume, e.g. ``"02857840-6362-408f-b41f-309e396ed7c6"``.
@@ -8686,7 +8688,9 @@ def _build_claude_native_base_args(
         skip_leading_prompt = (
             skip_initial_prompt and _claude_legacy_launch_prompt(terminal_launch_args) is not None
         )
-        passthrough = terminal_launch_args[1:] if skip_leading_prompt else terminal_launch_args
+        passthrough = interactive_claude_launch_args(
+            terminal_launch_args[1:] if skip_leading_prompt else terminal_launch_args
+        )
         if resume_external_session_id:
             passthrough = _without_claude_session_id_arg(passthrough)
         args.extend(passthrough)

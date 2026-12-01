@@ -37,6 +37,97 @@ from omnigent.runner.native.orchestration import (
     _routed_spawn_launch_args,
 )
 from omnigent.runner.subagent_routing import AUTO_HARNESS_LABEL_KEY
+from omnigent.util.claude_launch_args import interactive_claude_launch_args
+
+
+@pytest.mark.parametrize(
+    ("stored", "expected"),
+    [
+        pytest.param(
+            [
+                "--print",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--permission-mode",
+                "dontAsk",
+            ],
+            ["--verbose", "--permission-mode", "dontAsk"],
+            id="stored-headless-resume",
+        ),
+        pytest.param(
+            ["-p", "hello", "--input-format=stream-json", "--output-format=json"],
+            ["-p", "hello", "--input-format=stream-json", "--output-format=json"],
+            id="keep-explicit-one-shot-prompt",
+        ),
+        pytest.param(
+            [
+                "--print",
+                "--include-partial-messages",
+                "--include-hook-events",
+                "--forward-subagent-text",
+                "--replay-user-messages",
+                "--no-session-persistence",
+                "--prompt-suggestions",
+                "true",
+                "--verbose",
+            ],
+            ["--verbose"],
+            id="remove-print-only-companion-options",
+        ),
+        pytest.param(
+            ["--system-prompt", "--print", "--model", "opus"],
+            ["--system-prompt", "--print", "--model", "opus"],
+            id="required-value-looks-like-print",
+        ),
+        pytest.param(
+            ["--settings", "--input-format", "--print"],
+            ["--settings", "--input-format"],
+            id="required-value-looks-like-format",
+        ),
+        pytest.param(
+            ["--mcp-config", '{"mcpServers":{}}', "--print", "hello"],
+            ["--mcp-config", '{"mcpServers":{}}', "--print", "hello"],
+            id="keep-mcp-prompt-boundary",
+        ),
+        pytest.param(
+            ["--mcp-config=config.json", "--output-format=json", "hello"],
+            ["--mcp-config=config.json", "--output-format=json", "hello"],
+            id="keep-joined-mcp-boundary",
+        ),
+        pytest.param(
+            ["--add-dir", "one", "two", "--print", "hello"],
+            ["--add-dir", "one", "two", "--print", "hello"],
+            id="keep-variadic-directory-boundary",
+        ),
+        pytest.param(
+            ["--debug", "--print", "--verbose"],
+            ["--debug", "--verbose"],
+            id="optional-value-does-not-consume-print",
+        ),
+        pytest.param(
+            ["--print", "--", "--print", "--output-format=json"],
+            ["--print", "--", "--print", "--output-format=json"],
+            id="keep-literal-text-after-terminator",
+        ),
+        pytest.param(
+            ["--new-vendor-option", "--print", "--output-format=json"],
+            ["--new-vendor-option", "--print", "--output-format=json"],
+            id="unknown-option-values-stay-opaque",
+        ),
+        pytest.param(
+            ["--print", "--new-vendor-option", "prompt"],
+            ["--print", "--new-vendor-option", "prompt"],
+            id="unknown-later-option-preserves-whole-invocation",
+        ),
+    ],
+)
+def test_interactive_claude_launch_args_preserve_option_ownership(
+    stored: list[str], expected: list[str]
+) -> None:
+    original = stored.copy()
+    assert interactive_claude_launch_args(stored) == expected
+    assert stored == original
 
 
 @pytest.mark.parametrize(
@@ -75,6 +166,19 @@ from omnigent.runner.subagent_routing import AUTO_HARNESS_LABEL_KEY
         # defaults). A non-empty result here would mean we injected a
         # phantom flag.
         (None, None, None, ()),
+        (
+            None,
+            None,
+            [
+                "--print",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+            ],
+            ("--verbose",),
+        ),
         # An empty pass-through list behaves like None — contributes
         # nothing, but the model default still applies.
         (None, "claude-opus-4-7", [], ("--model", "claude-opus-4-7")),
@@ -99,6 +203,7 @@ from omnigent.runner.subagent_routing import AUTO_HARNESS_LABEL_KEY
         "explicit-effort-joined-wins",
         "full-ordering",
         "all-none",
+        "headless-flags-cannot-terminate-the-terminal",
         "empty-passthrough-still-adds-model",
         "unknown-effort-dropped",
         "leading-prompt-stays-first",
@@ -141,6 +246,14 @@ def test_build_claude_native_base_args(
     [
         # Resume alone → just the --resume prefix.
         (None, None, None, "sid-123", False, ("--resume", "sid-123")),
+        (
+            None,
+            None,
+            ["--print", "--output-format=stream-json", "--verbose"],
+            "sid-123",
+            False,
+            ("--resume", "sid-123", "--verbose"),
+        ),
         # --resume comes FIRST, before effort / pass-through / model —
         # mirroring the CLI's (*cold_resume_args, *claude_args) order.
         (
@@ -246,6 +359,7 @@ def test_build_claude_native_base_args(
     ],
     ids=[
         "resume-only",
+        "resume-cannot-reenter-print-mode",
         "resume-first-ordering",
         "no-resume",
         "legacy-prompt-omitted",
