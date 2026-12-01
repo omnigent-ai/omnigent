@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.entities.project_ticket import CreateTicket, TicketActor, UpdateTicket
+from omnigent.server.persona_mentions import mention_message
 from omnigent.server.project_orchestrator_rollover import _HANDOFF_MAX_CHARS, build_handoff
 from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -84,6 +85,10 @@ async def test_the_handoff_carries_every_unfinished_ticket_worker_and_open_chat(
                 is_meta=True,
             ),
             _message("user", "[System: Reliability check]\nThe board looks quiet."),
+            _message(
+                "user",
+                mention_message(project, reviewing, "@Lead see this", author_session_id=None),
+            ),
             _message("user", "[Message from session s1]\nBranch ptb/login is ready."),
             _message("user", "Also, can you track the flaky login test?"),
         ],
@@ -117,5 +122,11 @@ async def test_the_handoff_carries_every_unfinished_ticket_worker_and_open_chat(
     assert "**Not answered yet:** Also, can you track the flaky login test?" in owner_section
     assert "- Please add a dark mode toggle" in owner_section
     assert "task-notification" not in owner_section and "board looks quiet" not in owner_section
+    assert "addressed you" not in owner_section
     assert "Branch ptb/login is ready." in text.split("## Recent worker handoffs")[1]
     assert "get back to you on dark mode" in text.split("last replies")[1]
+
+    # The previous Lead's own notes take room from the board, and the closing note survives.
+    noted, _ = await build_handoff(app, project, lead, notes="x" * 9_000, reason="requested")
+    assert len(noted) <= _HANDOFF_MAX_CHARS
+    assert noted.rstrip().endswith("re-arm any you still need.")

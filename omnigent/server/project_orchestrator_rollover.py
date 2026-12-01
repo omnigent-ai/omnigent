@@ -55,6 +55,8 @@ _HANDOFF_MAX_CHARS = 24_000
 _NOTES_MAX_CHARS = 8_000
 # Each handoff section's share of the cap, so a long board can't crowd out the chat.
 _BOARD_MAX_CHARS = 8_000
+# The board gives up room to the previous Lead's notes, down to this floor.
+_BOARD_MIN_CHARS = 1_500
 _WORKERS_MAX_CHARS = 3_000
 _ASKS_MAX_CHARS = 2_000
 _HANDOFFS_MAX_CHARS = 2_500
@@ -65,8 +67,15 @@ _TICKET_PAGE = 100
 _HELPER_SCAN_PAGES = 3
 _OWNER_MESSAGES = 6
 _LEAD_REPLIES = 3
-# Wake-ups the Lead's harness records as user turns, such as background-task results.
-_HARNESS_PREFIXES = ("<task-notification>", "<system-reminder>")
+# Wake-ups the Lead's harness records as user turns, such as background-task results,
+# and ticket mention deliveries (see persona_mentions.mention_message); the board
+# already carries the tickets those name.
+_HARNESS_PREFIXES = (
+    "<task-notification>",
+    "<system-reminder>",
+    "A person addressed you on ticket ",
+    "You were cc'd by ",
+)
 _PEER_PREFIX = "[Message from session "
 _TICKET_UPDATE_PREFIX = (
     "Automatic ticket update for project ",
@@ -457,8 +466,9 @@ async def build_handoff(
         "still address the old session ID, or the alias `orchestrator`, reach you.",
         "",
     ]
-    if notes and notes.strip():
-        lines += ["## Notes from the previous orchestrator", _clip(notes, _NOTES_MAX_CHARS), ""]
+    notes_text = _clip(notes, _NOTES_MAX_CHARS) if notes and notes.strip() else ""
+    if notes_text:
+        lines += ["## Notes from the previous orchestrator", notes_text, ""]
 
     open_rows, names, counts = await _unfinished_tickets(tickets, project)
     lines.append("## Board")
@@ -491,7 +501,7 @@ async def build_handoff(
         lines.append(f"Unfinished tickets ({len(open_rows)}):")
         lines += _fit(
             ticket_lines,
-            _BOARD_MAX_CHARS,
+            max(_BOARD_MIN_CHARS, _BOARD_MAX_CHARS - len(notes_text)),
             lambda rest: f"…and {rest} more unfinished; read them with sys_ticket_list.",
         )
     workers = await _live_workers(conversations, projects, tickets, project, old, open_rows)
@@ -545,16 +555,18 @@ async def build_handoff(
             "(carry on with anything it promised)",
         ]
         lines += [f"- {_clip(reply, budget)}" for reply in replies]
-    lines += [
-        "",
+    # Kept outside the size cut, so a truncated handoff still says how to start.
+    closing = (
         "Start by re-reading the board with sys_ticket_list and confirming which branches "
         "are still waiting to land. Don't redo work that the handoffs say is done. "
         "Background timers and monitors the previous orchestrator started don't carry "
-        "over: re-arm any you still need.",
-    ]
+        "over: re-arm any you still need."
+    )
     text = "\n".join(lines)
-    if len(text) > _HANDOFF_MAX_CHARS:
-        text = text[: _HANDOFF_MAX_CHARS - 80] + "\n\n…(handoff truncated; see the old session)"
+    limit = _HANDOFF_MAX_CHARS - len(closing) - 2
+    if len(text) > limit:
+        text = text[: limit - 60] + "\n\n…(handoff truncated; see the old session)"
+    text = f"{text}\n\n{closing}"
     from omnigent.server.system_turns import system_turn
 
     return system_turn(text, "Lead handoff"), last_item_id
