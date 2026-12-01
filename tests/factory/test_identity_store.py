@@ -1,0 +1,330 @@
+"""The Factory identity store: a project's roles, its Lead, and their session overrides."""
+
+from __future__ import annotations
+
+import os
+import uuid
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+import sqlalchemy as sa
+
+from omnigent.db.db_models import workspace_scope
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory import identity_store
+from omnigent.factory.identity_store import (
+    LEAD_IDENTITY_UUID,
+    LEAD_NAME,
+    SqlAlchemyProjectIdentityStore,
+)
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+OWNER = "owner@example.com"
+MANAGER = "manager@example.com"
+
+
+@pytest.fixture
+def store(db_uri: str) -> SqlAlchemyProjectIdentityStore:
+    return SqlAlchemyProjectIdentityStore(db_uri)
+
+
+@pytest.fixture
+def project(db_uri: str) -> str:
+    project_id = uuid.uuid4().hex
+    SqlAlchemyProjectStore(db_uri).create(project_id, "Board", OWNER)
+    return project_id
+
+
+def _refused(code: str, call: Any, *args: Any, **kwargs: Any) -> None:
+    with pytest.raises(OmnigentError) as caught:
+        call(*args, **kwargs)
+    assert caught.value.code == code
+
+
+def test_the_lead_is_one_reserved_row_that_inherits_every_default(
+    store: SqlAlchemyProjectIdentityStore, project: str
+) -> None:
+    lead = store.ensure_lead(project, actor_user_id=OWNER)
+    assert (lead.id, lead.name, lead.is_lead) == (LEAD_IDENTITY_UUID, LEAD_NAME, True)
+    assert lead.session_overrides == {} and lead.instructions == ""
+    assert store.ensure_lead(project, actor_user_id=OWNER) == lead
+    assert [identity.id for identity in store.list_identities(project).items] == [lead.id]
+    _refused(
+        ErrorCode.INVALID_INPUT,
+        store.update_identity,
+        project,
+        lead.id,
+        actor_user_id=OWNER,
+        name="Boss",
+    )
+    charter = store.update_identity(
+        project, lead.id, actor_user_id=OWNER, instructions="Ship the beta."
+    )
+    assert charter is not None and charter.instructions == "Ship the beta."
+    # The Lead runs as the owner: only the owner sets its charter, retires it or adds it
+    # back, and agents can't edit it.
+    for actor, by_agent in ((MANAGER, False), (OWNER, True)):
+        _refused(
+            ErrorCode.FORBIDDEN,
+            store.update_identity,
+            project,
+            lead.id,
+            actor_user_id=actor,
+            by_agent=by_agent,
+            instructions="Take over.",
+        )
+    _refused(ErrorCode.FORBIDDEN, store.delete_identity, project, lead.id, actor_user_id=MANAGER)
+    assert store.delete_identity(project, lead.id, actor_user_id=OWNER) is True
+    _refused(ErrorCode.FORBIDDEN, store.ensure_lead, project, actor_user_id=MANAGER)
+    assert store.ensure_lead(project, actor_user_id=OWNER).instructions == ""
+    _refused(ErrorCode.NOT_FOUND, store.ensure_lead, uuid.uuid4().hex, actor_user_id=OWNER)
+
+
+def test_identities_have_unique_names_and_a_bounded_count(
+    store: SqlAlchemyProjectIdentityStore, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(identity_store, "IDENTITY_MAX_COUNT", 2)
+    store.ensure_lead(project, actor_user_id=OWNER)
+    reviewer = store.create_identity(
+        project, actor_user_id=OWNER, name="  Code   Reviewer ", instructions=" Review PRs. "
+    )
+    assert (reviewer.name, reviewer.instructions) == ("Code Reviewer", "Review PRs.")
+    _refused(
+        ErrorCode.ALREADY_EXISTS,
+        store.create_identity,
+        project,
+        actor_user_id=OWNER,
+        name="code reviewer",
+    )
+    for reserved in ("lead", "Orchestrator", "", "x" * 61):
+        _refused(
+            ErrorCode.INVALID_INPUT,
+            store.create_identity,
+            project,
+            actor_user_id=OWNER,
+            name=reserved,
+        )
+    _refused(
+        ErrorCode.INVALID_INPUT,
+        store.create_identity,
+        project,
+        actor_user_id=OWNER,
+        name="Writer",
+        instructions=os.urandom(5_000).hex(),
+    )
+    store.create_identity(project, actor_user_id=OWNER, name="Writer")
+    # The Lead doesn't count toward the cap.
+    _refused(
+        ErrorCode.INVALID_INPUT, store.create_identity, project, actor_user_id=OWNER, name="Third"
+    )
+    renamed = store.update_identity(project, reviewer.id, actor_user_id=OWNER, name="Reviewer")
+    assert renamed is not None and renamed.name == "Reviewer"
+    _refused(
+        ErrorCode.ALREADY_EXISTS,
+        store.update_identity,
+        project,
+        reviewer.id,
+        actor_user_id=OWNER,
+        name="WRITER",
+    )
+    _refused(
+        ErrorCode.NOT_FOUND,
+        store.create_identity,
+        uuid.uuid4().hex,
+        actor_user_id=OWNER,
+        name="Lost",
+    )
+
+
+def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_owner(
+    store: SqlAlchemyProjectIdentityStore, project: str
+) -> None:
+    for overrides in (
+        {"icon": "x"},
+        {"factory": {}},
+        {"model": ""},
+        {"use_worktree": "yes"},
+        {"terminal_launch_args": "--verbose"},
+        {"cost_control": None},
+        {"permission_mode": "bypassPermissions"},
+        {"mcp_services": os.urandom(5_000).hex()},
+    ):
+        _refused(
+            ErrorCode.INVALID_INPUT,
+            store.create_identity,
+            project,
+            actor_user_id=OWNER,
+            name="Bad",
+            session_overrides=overrides,
+        )
+    # A manager may set placement and model keys, never what runs as the owner.
+    _refused(
+        ErrorCode.FORBIDDEN,
+        store.create_identity,
+        project,
+        actor_user_id=MANAGER,
+        name="Runner",
+        session_overrides={"agent_id": uuid.uuid4().hex},
+    )
+    identity = store.create_identity(
+        project,
+        actor_user_id=OWNER,
+        name="Runner",
+        session_overrides={"agent_id": "agent-1", "permission_mode": "plan", "model": "m1"},
+    )
+    kept = {"agent_id": "agent-1", "permission_mode": "plan"}
+    moved = store.update_identity(
+        project,
+        identity.id,
+        actor_user_id=MANAGER,
+        session_overrides={**kept, "model": "m2", "use_worktree": True},
+    )
+    assert moved is not None and moved.session_overrides == {
+        **kept,
+        "model": "m2",
+        "use_worktree": True,
+    }
+    _refused(
+        ErrorCode.FORBIDDEN,
+        store.update_identity,
+        project,
+        identity.id,
+        actor_user_id=MANAGER,
+        session_overrides={"model": "m2"},
+    )
+    cleared = store.update_identity(
+        project, identity.id, actor_user_id=OWNER, session_overrides={}
+    )
+    assert cleared is not None and cleared.session_overrides == {}
+
+
+def test_agents_edit_only_identities_an_agent_created(
+    store: SqlAlchemyProjectIdentityStore, project: str
+) -> None:
+    agent_session = uuid.uuid4().hex
+    made_by_agent = store.create_identity(
+        project, actor_user_id=OWNER, name="Helper", created_by_session_id=agent_session
+    )
+    made_by_owner = store.create_identity(project, actor_user_id=OWNER, name="Owner's")
+    assert made_by_agent.created_by_session_id == agent_session
+    edited = store.update_identity(
+        project, made_by_agent.id, actor_user_id=OWNER, by_agent=True, instructions="Help."
+    )
+    assert edited is not None and edited.instructions == "Help."
+    _refused(
+        ErrorCode.FORBIDDEN,
+        store.update_identity,
+        project,
+        made_by_owner.id,
+        actor_user_id=OWNER,
+        by_agent=True,
+        instructions="x",
+    )
+    # Retiring follows the same rule, and only the owner retires.
+    _refused(
+        ErrorCode.FORBIDDEN,
+        store.delete_identity,
+        project,
+        made_by_owner.id,
+        actor_user_id=OWNER,
+        by_agent=True,
+    )
+    _refused(
+        ErrorCode.FORBIDDEN,
+        store.delete_identity,
+        project,
+        made_by_agent.id,
+        actor_user_id=MANAGER,
+    )
+    assert store.delete_identity(project, made_by_agent.id, actor_user_id=OWNER, by_agent=True)
+    assert not store.delete_identity(project, made_by_agent.id, actor_user_id=OWNER)
+    _refused(
+        ErrorCode.INVALID_INPUT,
+        store.create_identity,
+        project,
+        actor_user_id=OWNER,
+        name="Bad",
+        created_by_session_id="not-a-session",
+    )
+
+
+def test_listing_pages_by_creation_and_deletes_run_in_batches(
+    store: SqlAlchemyProjectIdentityStore,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+) -> None:
+    monkeypatch.setattr(identity_store, "DELETE_BATCH", 2)
+    made = [store.ensure_lead(project, actor_user_id=OWNER)] + [
+        store.create_identity(project, actor_user_id=OWNER, name=f"Role {index}")
+        for index in range(4)
+    ]
+    expected = sorted(made, key=lambda identity: (identity.created_at, identity.id))
+    pages, cursor = [], None
+    while True:
+        page = store.list_identities(project, after=cursor, limit=2)
+        pages.append([identity.id for identity in page.items])
+        if page.next_cursor is None:
+            break
+        cursor = page.next_cursor
+    assert [identity_id for page in pages for identity_id in page] == [i.id for i in expected]
+
+    worker = made[1]
+    session_id = uuid.uuid4().hex
+    assert store.set_active_session(project, worker.id, session_id) is True
+    current = store.get_identity(project, worker.id)
+    assert current is not None and current.active_session_id == session_id
+    assert store.set_active_session(project, worker.id, None) is True
+    assert store.set_active_session(project, uuid.uuid4().hex, session_id) is False
+    assert store.get_identity(project, "not-an-id") is None
+
+    other = uuid.uuid4().hex
+    SqlAlchemyProjectStore(db_uri).create(other, "Other", OWNER)
+    store.ensure_lead(other, actor_user_id=OWNER)
+    assert store.delete_project_identities(project) == 5
+    assert store.list_identities(project).items == []
+    assert len(store.list_identities(other).items) == 1
+
+
+def test_identities_are_scoped_to_their_workspace(db_uri: str) -> None:
+    store = SqlAlchemyProjectIdentityStore(db_uri)
+    with workspace_scope(1):
+        project = uuid.uuid4().hex
+        SqlAlchemyProjectStore(db_uri).create(project, "W1", OWNER)
+        lead = store.ensure_lead(project, actor_user_id=OWNER)
+    with workspace_scope(2):
+        assert store.get_identity(project, lead.id) is None
+        assert store.list_identities(project).items == []
+        _refused(ErrorCode.NOT_FOUND, store.ensure_lead, project, actor_user_id=OWNER)
+
+
+def test_every_read_names_a_key_or_carries_a_limit(
+    store: SqlAlchemyProjectIdentityStore, project: str
+) -> None:
+    store.ensure_lead(project, actor_user_id=OWNER)
+    statements: list[str] = []
+
+    def record(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    sa.event.listen(store._engine, "before_cursor_execute", record)
+    try:
+        identity = store.create_identity(project, actor_user_id=OWNER, name="Bounded")
+        store.update_identity(project, identity.id, actor_user_id=OWNER, name="Still bounded")
+        store.list_identities(project)
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", record)
+    unbounded = [
+        statement
+        for statement in statements
+        if "LIMIT" not in statement.upper() and "WHERE" not in statement.upper()
+    ]
+    assert statements and not unbounded
+
+
+@pytest.fixture(autouse=True)
+def _default_workspace() -> Iterator[None]:
+    with workspace_scope(0):
+        yield

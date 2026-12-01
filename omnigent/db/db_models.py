@@ -1194,6 +1194,8 @@ class SqlProjectIdentity(OmnigentBase):
     The project's Lead is the row with a reserved ``id``, so the primary key allows
     at most one Lead per project.
 
+    :param instructions: What this role does in this project. Guidance for the
+        agent in every project belongs with the agent, not here.
     :param session_overrides: Sparse JSON overlay on ``projects.config`` for this
         role's sessions, using that column's key vocabulary, or NULL to inherit
         every project default. Read and written whole, never filtered in SQL.
