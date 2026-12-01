@@ -32,7 +32,7 @@ from omnigent.db.utils import (
     now_epoch,
     run_write_transaction,
 )
-from omnigent.util.uuid import normalize_uuid
+from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 #: Stored event kind codes. Codes are stable; add new kinds at the end.
 EVENT_KINDS: dict[str, int] = {
@@ -59,6 +59,8 @@ SESSION_PAGE_MAX = 100
 OUTBOX_PAGE_MAX = 32
 #: Most activity events one ticket keeps; appends past it are refused.
 TICKET_EVENT_CAP = 2000
+#: The last events under the cap, kept for stage moves so a busy ticket can still move.
+STAGE_MOVE_RESERVE = 100
 #: Most related ticket ids one ticket records.
 RELATED_IDS_MAX = 32
 #: Rows each delete transaction removes.
@@ -73,7 +75,11 @@ class TicketStoreError(ValueError):
 
 
 class TicketEventCapError(TicketStoreError):
-    """The ticket already holds :data:`TICKET_EVENT_CAP` events."""
+    """The ticket has no room for another event of this kind.
+
+    Other events stop :data:`STAGE_MOVE_RESERVE` short of :data:`TICKET_EVENT_CAP`;
+    stage moves may use the rest.
+    """
 
 
 class TicketValueTooLargeError(TicketStoreError):
@@ -143,11 +149,21 @@ class TicketSession:
     created_at: int
 
 
+def parse_id(value: str | None) -> str | None:
+    """The bare hex form of a uuid in any accepted spelling, or ``None`` if *value* isn't one."""
+    if not value:
+        return None
+    try:
+        return uuid_to_bytes(value).hex()
+    except InvalidUuidError:
+        return None
+
+
 def _require_id(value: str, name: str) -> str:
-    normalized = normalize_uuid(value)
-    if normalized is None:
+    parsed = parse_id(value)
+    if parsed is None:
         raise TicketStoreError(f"{name} is not an id")
-    return normalized
+    return parsed
 
 
 def _page_limit(limit: int, maximum: int) -> int:
@@ -276,27 +292,30 @@ class SqlAlchemyProjectTicketStore:
         """Create a ticket with its ``created`` event at position 0, in one transaction."""
         project_id = _require_id(project_id, "project")
         ticket_id = uuid.uuid4().hex
-        now = now_epoch()
-        row = SqlProjectTicket(
-            project_id=project_id,
-            id=ticket_id,
-            title=title,
-            description=description,
-            stage_id=stage_id,
-            labels=_labels(labels),
-            related_ids=_pack_related(related_ids),
-            latest_update="",
-            requested_by=requested_by,
-            comment_count=0,
-            next_event_position=1,
-            created_at=now,
-            updated_at=now,
-        )
-        created = self._event_row(row, 0, "created", payload or {}, actor, now)
+        checked_labels = _labels(labels)
+        packed_related = _pack_related(related_ids)
+        _check_actor(actor)
 
+        # Rows are built per attempt: a retried transaction must add fresh objects.
         def write(session: Session) -> Ticket:
+            now = now_epoch()
+            row = SqlProjectTicket(
+                project_id=project_id,
+                id=ticket_id,
+                title=title,
+                description=description,
+                stage_id=stage_id,
+                labels=checked_labels,
+                related_ids=packed_related,
+                latest_update="",
+                requested_by=requested_by,
+                comment_count=0,
+                next_event_position=1,
+                created_at=now,
+                updated_at=now,
+            )
             session.add(row)
-            session.add(created)
+            session.add(_event_row(row, 0, "created", payload or {}, actor, now))
             session.flush()
             return _ticket(row)
 
@@ -367,10 +386,14 @@ class SqlAlchemyProjectTicketStore:
         related_ids: Sequence[str] | None = None,
         payload: dict[str, Any] | None = None,
     ) -> Ticket | None:
-        """Change the given fields and record an ``updated`` event; ``None`` when missing."""
+        """Change the given fields and record an ``updated`` event; ``None`` when missing.
+
+        A stage move on its own may use the events :data:`STAGE_MOVE_RESERVE` keeps.
+        """
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
             return None
+        _check_actor(actor)
         changes: dict[str, Any] = {}
         if title is not None:
             changes["title"] = title
@@ -387,9 +410,10 @@ class SqlAlchemyProjectTicketStore:
             row = session.get(SqlProjectTicket, key, with_for_update=True)
             if row is None:
                 return None
+            moves = set(changes) == {"stage_id"} and stage_id != row.stage_id
             for field, value in changes.items():
                 setattr(row, field, value)
-            self._append(session, row, "updated", payload or {}, actor)
+            _append(session, row, "updated", payload or {}, actor, stage_move=moves)
             session.flush()
             return _ticket(row)
 
@@ -415,13 +439,14 @@ class SqlAlchemyProjectTicketStore:
         A ``comment`` also counts toward the ticket's comment count. The ticket row
         is locked for the append, so positions stay unique and gap-free.
 
-        :raises TicketEventCapError: When the ticket holds :data:`TICKET_EVENT_CAP` events.
+        :raises TicketEventCapError: When the ticket has no room left for it.
         """
         if kind not in EVENT_KINDS:
             raise TicketStoreError(f"unknown event kind {kind!r}")
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
             return None
+        _check_actor(actor)
 
         def write(session: Session) -> TicketEvent | None:
             row = session.get(SqlProjectTicket, key, with_for_update=True)
@@ -429,7 +454,7 @@ class SqlAlchemyProjectTicketStore:
                 return None
             if latest_update is not None:
                 row.latest_update = latest_update
-            event = self._append(session, row, kind, payload, actor, notification_state)
+            event = _append(session, row, kind, payload, actor, notification_state)
             session.flush()
             return _event(event)
 
@@ -602,7 +627,8 @@ class SqlAlchemyProjectTicketStore:
         session_id = _require_id(session_id, "session")
 
         def write(session: Session) -> TicketSession | None:
-            if session.get(SqlProjectTicket, key) is None:
+            # The ticket's lock orders this after a delete's final pass, which then wins.
+            if session.get(SqlProjectTicket, key, with_for_update=True) is None:
                 return None
             row = session.get(SqlProjectTicketSession, (*key, session_id), with_for_update=True)
             if row is None:
@@ -626,7 +652,7 @@ class SqlAlchemyProjectTicketStore:
     def unlink_session(self, project_id: str, ticket_id: str, session_id: str) -> bool:
         """Remove a session link; returns whether one was removed."""
         key = self._ticket_key(project_id, ticket_id)
-        normalized = normalize_uuid(session_id)
+        normalized = parse_id(session_id)
         if key is None or normalized is None:
             return False
 
@@ -673,23 +699,24 @@ class SqlAlchemyProjectTicketStore:
         """Delete a ticket, its events and its links, in bounded batches.
 
         The ticket row goes last, so an interrupted delete leaves a ticket that a
-        retry finishes rather than orphaned children.
+        retry finishes rather than orphaned children. The last transaction holds the
+        ticket's lock and removes whatever was added meanwhile, so an append or link
+        racing the delete either lands before it and is removed, or finds no ticket.
 
         :returns: Whether the ticket existed.
         """
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
             return False
-        for model, order in (
-            (SqlProjectTicketEvent, SqlProjectTicketEvent.id),
-            (SqlProjectTicketSession, SqlProjectTicketSession.session_id),
-        ):
+        for model, order in _CHILDREN:
             self._delete_children(model, order, key)
 
         def write(session: Session) -> bool:
-            row = session.get(SqlProjectTicket, key)
+            row = session.get(SqlProjectTicket, key, with_for_update=True)
             if row is None:
                 return False
+            for model, _order in _CHILDREN:
+                session.execute(delete(model).where(*_child_filter(model, key)))
             session.delete(row)
             return True
 
@@ -711,84 +738,24 @@ class SqlAlchemyProjectTicketStore:
     # ── Internals ───────────────────────────────────────────────────────────
 
     def _ticket_key(self, project_id: str, ticket_id: str) -> tuple[int, str, str] | None:
-        project = normalize_uuid(project_id)
-        ticket = normalize_uuid(ticket_id)
+        project = parse_id(project_id)
+        ticket = parse_id(ticket_id)
         if project is None or ticket is None:
             return None
         return (current_workspace_id(), project, ticket)
 
-    def _event_row(
-        self,
-        ticket: SqlProjectTicket,
-        position: int,
-        kind: str,
-        payload: dict[str, Any],
-        actor: EventActor,
-        now: int,
-        notification_state: int = NOTIFICATION_PENDING,
-    ) -> SqlProjectTicketEvent:
-        return SqlProjectTicketEvent(
-            project_id=ticket.project_id,
-            ticket_id=ticket.id,
-            id=uuid.uuid4().hex,
-            position=position,
-            kind=EVENT_KINDS[kind],
-            user_id=actor.user_id,
-            session_id=normalize_uuid(actor.session_id) if actor.session_id else None,
-            agent_id=normalize_uuid(actor.agent_id) if actor.agent_id else None,
-            payload=payload,
-            created_at=now,
-            notification_state=notification_state,
-        )
-
-    def _append(
-        self,
-        session: Session,
-        ticket: SqlProjectTicket,
-        kind: str,
-        payload: dict[str, Any],
-        actor: EventActor,
-        notification_state: int = NOTIFICATION_PENDING,
-    ) -> SqlProjectTicketEvent:
-        """Add an event at the locked ticket's next position and advance its counters."""
-        if ticket.next_event_position >= TICKET_EVENT_CAP:
-            raise TicketEventCapError(f"a ticket keeps at most {TICKET_EVENT_CAP} events")
-        now = now_epoch()
-        event = self._event_row(
-            ticket, ticket.next_event_position, kind, payload, actor, now, notification_state
-        )
-        session.add(event)
-        ticket.next_event_position += 1
-        if kind == "comment":
-            ticket.comment_count += 1
-        ticket.updated_at = now
-        return event
-
     def _delete_children(self, model: Any, order: Any, key: tuple[int, str, str]) -> None:
         """Delete a ticket's rows of *model* in :data:`DELETE_BATCH`-sized transactions."""
-        workspace_id, project, ticket = key
         while True:
             batch = (
-                select(order)
-                .where(
-                    model.workspace_id == workspace_id,
-                    model.project_id == project,
-                    model.ticket_id == ticket,
-                )
-                .order_by(order)
-                .limit(DELETE_BATCH)
+                select(order).where(*_child_filter(model, key)).order_by(order).limit(DELETE_BATCH)
             )
 
             def write(session: Session, batch: Any = batch) -> int:
                 ids = list(session.execute(batch).scalars())
                 if ids:
                     session.execute(
-                        delete(model).where(
-                            model.workspace_id == workspace_id,
-                            model.project_id == project,
-                            model.ticket_id == ticket,
-                            order.in_(ids),
-                        )
+                        delete(model).where(*_child_filter(model, key), order.in_(ids))
                     )
                 return len(ids)
 
@@ -796,3 +763,134 @@ class SqlAlchemyProjectTicketStore:
                 DELETE_BATCH
             ):
                 return
+
+
+_CHILDREN = (
+    (SqlProjectTicketEvent, SqlProjectTicketEvent.id),
+    (SqlProjectTicketSession, SqlProjectTicketSession.session_id),
+)
+
+
+def _child_filter(model: Any, key: tuple[int, str, str]) -> tuple[Any, ...]:
+    workspace_id, project, ticket = key
+    return (
+        model.workspace_id == workspace_id,
+        model.project_id == project,
+        model.ticket_id == ticket,
+    )
+
+
+def _check_actor(actor: EventActor) -> None:
+    for name, value in (("session", actor.session_id), ("agent", actor.agent_id)):
+        if value is not None:
+            _require_id(value, f"actor {name}")
+
+
+def _event_row(
+    ticket: SqlProjectTicket,
+    position: int,
+    kind: str,
+    payload: dict[str, Any],
+    actor: EventActor,
+    now: int,
+    notification_state: int = NOTIFICATION_PENDING,
+) -> SqlProjectTicketEvent:
+    return SqlProjectTicketEvent(
+        project_id=ticket.project_id,
+        ticket_id=ticket.id,
+        id=uuid.uuid4().hex,
+        position=position,
+        kind=EVENT_KINDS[kind],
+        user_id=actor.user_id,
+        session_id=parse_id(actor.session_id),
+        agent_id=parse_id(actor.agent_id),
+        payload=payload,
+        created_at=now,
+        notification_state=notification_state,
+    )
+
+
+def _has_room(ticket: SqlProjectTicket, *, stage_move: bool) -> bool:
+    limit = TICKET_EVENT_CAP if stage_move else TICKET_EVENT_CAP - STAGE_MOVE_RESERVE
+    return ticket.next_event_position < limit
+
+
+def _append(
+    session: Session,
+    ticket: SqlProjectTicket,
+    kind: str,
+    payload: dict[str, Any],
+    actor: EventActor,
+    notification_state: int = NOTIFICATION_PENDING,
+    *,
+    stage_move: bool = False,
+) -> SqlProjectTicketEvent:
+    """Add an event at the locked ticket's next position and advance its counters."""
+    if not _has_room(ticket, stage_move=stage_move):
+        raise TicketEventCapError(
+            f"This ticket has reached its limit of {TICKET_EVENT_CAP} activity entries"
+            if stage_move
+            else f"This ticket has reached its activity limit; only stage moves can still be "
+            f"recorded, up to {TICKET_EVENT_CAP} entries"
+        )
+    now = now_epoch()
+    event = _event_row(
+        ticket, ticket.next_event_position, kind, payload, actor, now, notification_state
+    )
+    session.add(event)
+    ticket.next_event_position += 1
+    if kind == "comment":
+        ticket.comment_count += 1
+    ticket.updated_at = now
+    return event
+
+
+# ── Stage edits, run inside the caller's transaction ─────────────────────────
+
+
+def lock_stage_tickets(
+    session: Session, project_id: str, stage_id: str, *, limit: int
+) -> list[SqlProjectTicket]:
+    """Lock and return up to *limit* of a project's tickets in *stage_id*.
+
+    For a stage edit, which holds the project row's lock. Served by
+    ``ix_project_tickets_stage``.
+    """
+    stmt = (
+        select(SqlProjectTicket)
+        .where(
+            SqlProjectTicket.workspace_id == current_workspace_id(),
+            SqlProjectTicket.project_id == project_id,
+            SqlProjectTicket.stage_id == stage_id,
+        )
+        .order_by(SqlProjectTicket.created_at.desc(), SqlProjectTicket.id.desc())
+        .limit(limit)
+        .with_for_update()
+    )
+    return list(session.execute(stmt).scalars())
+
+
+def move_locked_ticket(
+    session: Session,
+    ticket: SqlProjectTicket,
+    stage_id: str,
+    *,
+    latest_update: str,
+    payload: dict[str, Any],
+    actor: EventActor,
+) -> bool:
+    """Move a ticket that *session* has locked to *stage_id*, recording an ``updated`` event.
+
+    It may use the events :data:`STAGE_MOVE_RESERVE` keeps. A ticket with no room
+    left still moves, without the event, so a stage edit is never blocked by one
+    ticket's history.
+
+    :returns: Whether the event was recorded.
+    """
+    ticket.stage_id = stage_id
+    ticket.latest_update = latest_update
+    if not _has_room(ticket, stage_move=True):
+        ticket.updated_at = now_epoch()
+        return False
+    _append(session, ticket, "updated", payload, actor, stage_move=True)
+    return True
