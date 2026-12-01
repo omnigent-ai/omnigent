@@ -161,10 +161,13 @@ def _run_request(source: str, scheduled_tasks: _ScheduledTasks | None) -> Reques
     return Request({"type": "http", "headers": [header], "app": app})
 
 
+RUN_SIDE_CHAT = "d" * 32
 RUN_SESSIONS = _Conversations(
     *SESSIONS.rows.values(),
     _session(RUN, labels={SIDE_CHAT_SOURCE_LABEL_KEY: PM, SCHEDULED_TASK_RUN_LABEL_KEY: "run-1"}),
     _session("a" * 31 + "b", parent_conversation_id=RUN),  # sub-agent of the run
+    _side_chat(RUN_SIDE_CHAT, RUN),  # side chat opened from the run's chat
+    _session("e" * 32, parent_conversation_id=RUN_SIDE_CHAT),  # its sub-agent
 )
 
 
@@ -206,10 +209,11 @@ def test_anything_else_in_a_role_side_chat_is_still_refused(
         refuse_role_side_chat_message(request, OTHER, **stores)
 
 
-def test_a_persons_side_chat_of_the_role_is_refused_even_while_a_run_is_going() -> None:
-    """An ad-hoc side chat carries no run label, so a running automation lends it nothing."""
+@pytest.mark.parametrize("caller", ["5" * 32, RUN_SIDE_CHAT, "e" * 32])
+def test_a_persons_side_chat_is_refused_even_while_a_run_is_going(caller: str) -> None:
+    """A side chat of the role, or one opened from the run's chat, gets nothing from the run."""
     stores = {"user_id": None, "conversations": RUN_SESSIONS, "projects": _Projects()}
     with pytest.raises(OmnigentError, match="side chat of the project's PM"):
         refuse_role_side_chat(
-            _run_request("5" * 32, _ScheduledTasks()), action="Creating tickets", **stores
+            _run_request(caller, _ScheduledTasks()), action="Creating tickets", **stores
         )

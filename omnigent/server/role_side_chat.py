@@ -133,11 +133,14 @@ def role_side_chat_of(
     sub-agent parents and side-chat sources, so a sub-agent of a role's side chat,
     or a side chat of one, is held to the same limit. Lineages deeper than the
     bound are refused, as for archive. A scheduled run of the role's own automation,
-    and its sub-agents, hold the role while it runs.
+    and its sub-agents, hold the role while it runs; a side chat opened from the run
+    does not.
     """
     raw_source = (request.headers.get(ORCHESTRATION_SOURCE_HEADER) or "").strip()
     current_id = normalize_uuid(raw_source) if raw_source else None
     seen: set[str] = set()
+    # Only the run itself and its sub-agents act for it; a side chat opened from it doesn't.
+    via_side_chat = False
     while current_id is not None:
         if current_id in seen or len(seen) >= _MAX_LINEAGE_DEPTH:
             return RoleSideChat(current_id, "role", None)
@@ -159,11 +162,14 @@ def role_side_chat_of(
                 else None
             )
             if role is not None and project is not None:
-                if role_run_holds_role(current, role["id"], scheduled_task_store_of(request)):
+                if not via_side_chat and role_run_holds_role(
+                    current, role["id"], scheduled_task_store_of(request)
+                ):
                     return None
                 lead = normalize_uuid(project.main_session_id) if project.main_session_id else None
                 return RoleSideChat(source_id, role["name"], lead)
             current_id = source_id
+            via_side_chat = True
             continue
         parent = current.parent_conversation_id
         current_id = normalize_uuid(parent) if parent else None
