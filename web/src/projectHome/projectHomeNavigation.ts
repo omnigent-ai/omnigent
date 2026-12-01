@@ -32,15 +32,21 @@ export const TICKET_ASK_PARAM = "ask";
 /** The project home's query parameter selecting a view other than the board. */
 export const PROJECT_TAB_PARAM = "tab";
 export const PROJECT_SUMMARY_TAB = "summary";
+export const PROJECT_FILES_TAB = "files";
 export const PROJECT_RULES_TAB = "rules";
 
-/** The project home's views: the board, its Summary, and the project's Rules. */
-export type ProjectHomeView = "board" | "summary" | "rules";
+/** The Files view's query parameter naming the open folder; absent is the top level. */
+export const PROJECT_FOLDER_PARAM = "folder";
+
+/** The project home's views: the board, its Summary, its Files and the project's Rules. */
+export type ProjectHomeView = "board" | "summary" | "files" | "rules";
 
 /** The view a project home's search selects; anything unknown is the board. */
 export function projectHomeView(search: URLSearchParams): ProjectHomeView {
   const tab = search.get(PROJECT_TAB_PARAM);
-  return tab === PROJECT_SUMMARY_TAB ? "summary" : tab === PROJECT_RULES_TAB ? "rules" : "board";
+  if (tab === PROJECT_SUMMARY_TAB) return "summary";
+  if (tab === PROJECT_FILES_TAB) return "files";
+  return tab === PROJECT_RULES_TAB ? "rules" : "board";
 }
 
 /** The project's "How this project works" page. */

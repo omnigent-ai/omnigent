@@ -616,12 +616,117 @@ export interface ProjectFile {
   kind: "artifact" | "ticket_attachment";
   ticket_id: string | null;
   url: string;
+  /** Unix seconds of the last change; absent on older servers. */
+  updated_at?: number;
+  /** In the project's Files rather than only on its ticket; absent on older servers. */
+  in_project?: boolean;
+  /** Its folder in the project's Files ("" is the top level), or null when ticket-only. */
+  folder?: string | null;
+}
+
+function projectFilesPath(projectId: string, rest = ""): string {
+  return `/v1/projects/${encodeURIComponent(projectId)}/files${rest}`;
 }
 
 export async function listProjectFiles(projectId: string): Promise<ProjectFile[]> {
-  const response = await authenticatedFetch(`/v1/projects/${encodeURIComponent(projectId)}/files`);
+  const response = await authenticatedFetch(projectFilesPath(projectId));
   if (!response.ok) throw await apiErrorFromResponse(response);
   return ((await response.json()) as { data: ProjectFile[] }).data;
+}
+
+/** The project's Files: every file in it, and every folder, including empty ones. */
+export interface ProjectFileLibrary {
+  files: ProjectFile[];
+  folders: string[];
+}
+
+export async function listProjectLibrary(projectId: string): Promise<ProjectFileLibrary> {
+  const response = await authenticatedFetch(projectFilesPath(projectId, "?scope=project"));
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  const body = (await response.json()) as { data: ProjectFile[]; folders?: string[] };
+  return { files: body.data, folders: body.folders ?? [] };
+}
+
+/** Upload a file into a folder of the project's Files ("" is the top level). */
+export async function uploadProjectFile(
+  projectId: string,
+  file: File,
+  folder: string,
+): Promise<ProjectFile> {
+  const form = new FormData();
+  form.append("file", file);
+  form.append("folder", folder);
+  const response = await authenticatedFetch(projectFilesPath(projectId), {
+    method: "POST",
+    body: form,
+  });
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  return (await response.json()) as ProjectFile;
+}
+
+/** Move, rename or retitle a file; `in_project: false` returns a ticket's file to its ticket. */
+export interface ProjectFileChange {
+  folder?: string;
+  in_project?: boolean;
+  title?: string;
+  filename?: string;
+}
+
+async function sendJson<T>(url: string, method: string, body: unknown): Promise<T> {
+  const response = await authenticatedFetch(url, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  return (await response.json()) as T;
+}
+
+export function updateProjectFile(
+  projectId: string,
+  fileId: string,
+  change: ProjectFileChange,
+): Promise<ProjectFile> {
+  return sendJson(projectFilesPath(projectId, `/${encodeURIComponent(fileId)}`), "PATCH", change);
+}
+
+export async function deleteProjectFile(projectId: string, fileId: string): Promise<void> {
+  const response = await authenticatedFetch(
+    projectFilesPath(projectId, `/${encodeURIComponent(fileId)}`),
+    { method: "DELETE" },
+  );
+  if (!response.ok) throw await apiErrorFromResponse(response);
+}
+
+/** Add a folder (and its parents); returns the path as stored, matching existing case. */
+export async function createProjectFolder(projectId: string, folder: string): Promise<string> {
+  const result = await sendJson<{ path: string }>(projectFilesPath(projectId, "/folders"), "POST", {
+    path: folder,
+  });
+  return result.path;
+}
+
+/** Rename or move a folder with everything in it. */
+export async function renameProjectFolder(
+  projectId: string,
+  folder: string,
+  newPath: string,
+): Promise<string> {
+  const result = await sendJson<{ path: string }>(
+    projectFilesPath(projectId, "/folders"),
+    "PATCH",
+    { path: folder, new_path: newPath },
+  );
+  return result.path;
+}
+
+/** Delete an empty folder; the server refuses one that still holds files. */
+export async function deleteProjectFolder(projectId: string, folder: string): Promise<void> {
+  const response = await authenticatedFetch(
+    projectFilesPath(projectId, `/folders?path=${encodeURIComponent(folder)}`),
+    { method: "DELETE" },
+  );
+  if (!response.ok) throw await apiErrorFromResponse(response);
 }
 
 export async function getProjectFile(contentPath: string): Promise<ProjectFile> {

@@ -14,7 +14,6 @@ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { Link, useNavigate, useSearchParams } from "@/lib/routing";
 import { ProjectAutomations } from "./ProjectAutomations";
 import { ProjectCostBadge } from "./ProjectCost";
-import { ProjectFiles } from "./ProjectFiles";
 import { PROJECT_FILE_PARAM } from "./ProjectFileViewer";
 import { ProjectIdentityRoster } from "./ProjectIdentityRoster";
 import { ProjectTicketSources } from "./ProjectTicketSources";
@@ -90,7 +89,6 @@ export function ProjectBoardActions({
             <>
               <ProjectTicketSources projectId={projectId} projectName={projectName} />
               <ProjectAutomations projectId={projectId} />
-              <ProjectFiles projectId={projectId} />
             </>
           )}
           <NewTicketButtons newTicket={newTicket} newSessionPath={newSessionPath} touch />
@@ -125,7 +123,6 @@ export function ProjectBoardActions({
             <>
               <ProjectTicketSources projectId={projectId} projectName={projectName} />
               <ProjectAutomations projectId={projectId} />
-              <ProjectFiles projectId={projectId} />
             </>
           )}
           {children}
@@ -235,7 +232,6 @@ export function ProjectViewTools({
       <span aria-hidden className="mx-1 h-4 w-px bg-border @max-[84rem]/topbar:hidden" />
       <ProjectTicketSources projectId={projectId} projectName={projectName} />
       <ProjectAutomations projectId={projectId} />
-      <ProjectFiles projectId={projectId} />
     </>
   );
 }

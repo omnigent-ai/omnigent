@@ -46,6 +46,7 @@ import { Link, useSearchParams, useReplaceSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { WorkspaceFileIcon } from "@/shell/WorkspaceFileIcon";
 import { FileUploadTime } from "./ProjectFiles";
+import { TicketFileFilesControl } from "./ProjectFilesView";
 import { ProjectOrchestrator } from "./ProjectOrchestrator";
 import {
   createTicket,
@@ -1185,10 +1186,17 @@ function TicketOutputs({ projectId, ticketId }: { projectId: string; ticketId: s
             <ul className="divide-y divide-border/60 overflow-hidden rounded-lg border border-border/60">
               {group.map((output) => (
                 <li key={output.url}>
-                  <TicketOutputLink
-                    output={output}
-                    pullRequestStatus={pullRequestStatuses.get(output.url)}
-                  />
+                  <div className="flex items-center pr-1">
+                    <div className="min-w-0 flex-1">
+                      <TicketOutputLink
+                        output={output}
+                        pullRequestStatus={pullRequestStatuses.get(output.url)}
+                      />
+                    </div>
+                    {output.type === "artifact" && (
+                      <TicketArtifactFilesControl projectId={projectId} output={output} />
+                    )}
+                  </div>
                   <TicketArtifactImage output={output} className="px-3 pb-3" />
                 </li>
               ))}
@@ -1217,6 +1225,26 @@ function useProjectFileInfo(url: string) {
     queryFn: () => getProjectFile(url),
     staleTime: Infinity,
   });
+}
+
+/** Whether a ticket's file is also in the project's Files, with a way to add it. */
+function TicketArtifactFilesControl({
+  projectId,
+  output,
+}: {
+  projectId: string;
+  output: TicketOutput;
+}) {
+  const queryClient = useQueryClient();
+  const file = useProjectFileInfo(output.url);
+  if (!file.data) return null;
+  return (
+    <TicketFileFilesControl
+      projectId={projectId}
+      file={file.data}
+      onChanged={(updated) => queryClient.setQueryData(["project-file", output.url], updated)}
+    />
+  );
 }
 
 // Raster types the content route serves inline; SVG stays a download.
@@ -1285,7 +1313,7 @@ function TicketArtifactLink({ output, inline }: { output: TicketOutput; inline: 
             {error ??
               (file.data ? (
                 <>
-                  {`Project file · ${formatBytes(file.data.bytes)} · `}
+                  {`${formatBytes(file.data.bytes)} · `}
                   <FileUploadTime createdAt={file.data.created_at} />
                 </>
               ) : (

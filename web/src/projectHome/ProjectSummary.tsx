@@ -2,6 +2,7 @@ import { useMemo, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   AlignLeftIcon,
+  FolderOpenIcon,
   ArrowDownIcon,
   ArrowUpIcon,
   PencilIcon,
@@ -680,6 +681,7 @@ export function ProjectHomeTabs({
           [
             { id: "board", label: "Board", Icon: SquareKanbanIcon },
             { id: "summary", label: "Summary", Icon: AlignLeftIcon },
+            { id: "files", label: "Files", Icon: FolderOpenIcon },
             { id: "rules", label: "Rules", Icon: ScrollTextIcon },
           ] as const
         ).map(({ id, label, Icon }) => {

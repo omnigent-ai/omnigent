@@ -14,6 +14,7 @@ import {
 import {
   PROJECT_PANEL_PERSONA_PARAM,
   PROJECT_PANEL_SESSION_PARAM,
+  PROJECT_FILES_TAB,
   PROJECT_RULES_TAB,
   PROJECT_SUMMARY_TAB,
   type ProjectHomeView,
@@ -36,6 +37,7 @@ import {
 } from "@/projectHome/ProjectOrchestrator";
 import { useProjectIdentities } from "@/projectHome/useProjectIdentities";
 import { ProjectFileViewerHost } from "@/projectHome/ProjectFileViewer";
+import { ProjectFilesView } from "@/projectHome/ProjectFilesView";
 import { ProjectBoardActions, ProjectViewTools } from "@/projectHome/ProjectBoardActions";
 import { ProjectRules } from "@/projectHome/ProjectRules";
 import { usePendingMandateProposals } from "@/projectHome/ProjectMandateDialog";
@@ -184,6 +186,7 @@ export function ProjectHomePage({ orchestrator = false }: { orchestrator?: boole
   const showTab = (nextView: ProjectHomeView) => {
     const next = nextView === "board" ? new URLSearchParams(searchParams) : new URLSearchParams();
     if (nextView === "summary") next.set(PROJECT_TAB_PARAM, PROJECT_SUMMARY_TAB);
+    else if (nextView === "files") next.set(PROJECT_TAB_PARAM, PROJECT_FILES_TAB);
     else if (nextView === "rules") next.set(PROJECT_TAB_PARAM, PROJECT_RULES_TAB);
     else next.delete(PROJECT_TAB_PARAM);
     navigate(`${projectHomePath(projectName)}${next.size ? `?${next}` : ""}`);
@@ -224,6 +227,12 @@ export function ProjectHomePage({ orchestrator = false }: { orchestrator?: boole
           <ProjectHomeTabs view={view} onChange={showTab} end={viewTools} rulesBadge={rulesBadge} />
           {view === "summary" ? (
             <ProjectSummary key={projectName} projectName={projectName} />
+          ) : view === "files" ? (
+            <ProjectFilesView
+              key={projectName}
+              projectId={projectId ?? null}
+              projectName={projectName}
+            />
           ) : (
             <ProjectRules key={projectName} projectName={projectName} />
           )}
