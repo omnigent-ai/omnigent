@@ -647,7 +647,7 @@ def create_scheduled_tasks_router(
         return None if auth_provider is None else owner
 
     async def _role_binding(
-        project_id: str | None, role: str, owner_id: str | None
+        project_id: str | None, role: str, project_owner: str | None
     ) -> tuple[str, str, str]:
         """``(role id, role session, its agent)`` for an automation that runs as *role*.
 
@@ -659,7 +659,7 @@ def create_scheduled_tasks_router(
                 "An automation that runs as a project role needs its project",
                 code=ErrorCode.INVALID_INPUT,
             )
-        project = await asyncio.to_thread(project_store.get, project_id, user_id=owner_id)
+        project = await asyncio.to_thread(project_store.get, project_id, user_id=project_owner)
         if project is None:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
         wanted = role.strip()
@@ -1171,7 +1171,7 @@ def create_scheduled_tasks_router(
         role_id: str | None = None
         if body.run_as_role is not None:
             role_id, role_session, role_agent = await _role_binding(
-                body.project_id, body.run_as_role, None if owner == RESERVED_USER_LOCAL else owner
+                body.project_id, body.run_as_role, _project_owner(owner)
             )
             body = body.model_copy(
                 update={
@@ -1983,7 +1983,7 @@ def create_scheduled_tasks_router(
                 fields["project_identity_id"] = None
             else:
                 role_id, role_session, role_agent = await _role_binding(
-                    fields.get("project_id", existing.project_id), role, owner_id
+                    fields.get("project_id", existing.project_id), role, _project_owner(owner)
                 )
                 fields.update(
                     project_identity_id=role_id,

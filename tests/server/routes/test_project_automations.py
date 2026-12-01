@@ -15,7 +15,7 @@ from fastapi import FastAPI
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.server.auth import RESERVED_USER_LOCAL, UnifiedAuthProvider
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -31,22 +31,28 @@ CAROL = "carol@example.com"
 DAILY = "FREQ=DAILY;BYHOUR=9;BYMINUTE=0"
 
 
-@pytest.fixture()
-def automations_app(
-    runtime_init: None, db_uri: str, tmp_path: Path, project_agents: SqlAlchemyAgentStore
+def _automations_app(
+    db_uri: str, tmp_path: Path, agents: SqlAlchemyAgentStore, *, local_single_user: bool = False
 ) -> FastAPI:
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
-        agent_store=project_agents,
+        agent_store=agents,
         file_store=SqlAlchemyFileStore(db_uri),
         conversation_store=SqlAlchemyConversationStore(db_uri),
         artifact_store=artifact_store,
         agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
         project_store=SqlAlchemyProjectStore(db_uri),
         scheduled_task_store=SqlAlchemyScheduledTaskStore(db_uri),
-        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=local_single_user),
         permission_store=SqlAlchemyPermissionStore(db_uri),
     )
+
+
+@pytest.fixture()
+def automations_app(
+    runtime_init: None, db_uri: str, tmp_path: Path, project_agents: SqlAlchemyAgentStore
+) -> FastAPI:
+    return _automations_app(db_uri, tmp_path, project_agents)
 
 
 @pytest_asyncio.fixture()
@@ -157,3 +163,30 @@ async def test_an_automation_bound_to_a_role_lists_it_and_can_be_unbound(
     assert unbound.status_code == 200, unbound.text
     assert unbound.json()["project_identity_id"] is None
     assert store.get(task.id).project_identity_id is None
+
+
+async def test_a_single_user_server_finds_the_project_of_a_role_binding(
+    runtime_init: None, db_uri: str, tmp_path: Path, project_agents: SqlAlchemyAgentStore
+) -> None:
+    app = _automations_app(db_uri, tmp_path, project_agents, local_single_user=True)
+    store = app.state.scheduled_task_store
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        created = await client.post("/v1/projects", json={"name": "zz-local-role (throwaway)"})
+        assert created.status_code in (200, 201), created.text
+        project = created.json()
+        SqlAlchemyProjectStore(db_uri).create_identity(
+            project["id"],
+            uuid.uuid4().hex,
+            name="Monitor",
+            instructions="Watch.",
+            user_id=RESERVED_USER_LOCAL,
+        )
+        task = _task(store, project["id"], None, "Daily summary")
+        url = f"/v1/scheduled-tasks/{task.id}"
+        unknown = await client.patch(url, json={"run_as_role": "Nobody"})
+        idle = await client.patch(url, json={"run_as_role": "Monitor"})
+    # The local user's project is found, so the role is what's checked.
+    assert unknown.status_code == 404
+    assert "no role named" in unknown.json()["error"]["message"]
+    assert idle.status_code == 409, idle.text
