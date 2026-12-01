@@ -49,6 +49,8 @@ function renderMenu(
                   sharingOff={false}
                   isSingleUser={false}
                   canStop
+                  restartPending={false}
+                  setRestartOpen={noop}
                   canMarkUnread={!unread}
                   currentProject="Payments"
                   onTogglePinned={noop}
@@ -117,6 +119,7 @@ describe("ConversationMenuItems on a kanban card", () => {
       "Mark as unread",
       "Move session",
       "Stop session",
+      "Restart session",
       "Archive",
       "Delete",
     ]);

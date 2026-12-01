@@ -48,6 +48,7 @@ import {
   useMoveToProject,
   useProjectSessions,
   useProjects,
+  useRestartPending,
   type Conversation,
 } from "@/hooks/useConversations";
 import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
@@ -572,6 +573,7 @@ function KanbanCardMenu({
   const serverInfo = useServerInfo();
   const moveToProject = useMoveToProject();
   const runnerOnline = useSessionRunnerOnline(conversation.id);
+  const restartPending = useRestartPending(conversation.id);
   const [menuOpen, setMenuOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
   const label = conversationDisplayLabel(conversation);
@@ -618,6 +620,7 @@ function KanbanCardMenu({
             sharingOff={serverInfo !== "loading" && serverInfo.sharing_mode === "off"}
             isSingleUser={isSingleUserMode(serverInfo)}
             canStop={canStop}
+            restartPending={restartPending}
             canMarkUnread={!card.members.some(isUnseen)}
             currentProject={projectName}
             onMarkUnread={() => markCardUnread(card)}
@@ -629,6 +632,7 @@ function KanbanCardMenu({
             setAutomationOpen={actions.setAutomationOpen}
             setIsEditing={setRenameOpen}
             setStopOpen={actions.setStopOpen}
+            setRestartOpen={actions.setRestartOpen}
             setDeleteOpen={actions.setDeleteOpen}
             setLeaveOpen={actions.setLeaveOpen}
             setMenuOpen={setMenuOpen}

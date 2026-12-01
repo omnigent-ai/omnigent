@@ -11,6 +11,7 @@ import { ApiError } from "@/lib/sessionsApi";
 import { ProjectMembersNotMovedError } from "@/lib/projectsApi";
 import * as identity from "@/lib/identity";
 import { useSessionUpdatesConnected } from "./useSessionUpdatesConnected";
+import { refreshRunnerHealth } from "./useRunnerHealth";
 import {
   deleteConversation,
   fetchConversationsPage,
@@ -39,6 +40,8 @@ import {
   useMoveToNest,
   withMoveTombstone,
   useRenameConversation,
+  useRestartPending,
+  useRestartSession,
   useStopAndDeleteConversation,
   useStopSession,
   useTogglePinnedConversation,
@@ -66,6 +69,7 @@ import { PINNED_CONVERSATION_IDS_STORAGE_KEY } from "@/shell/sidebarNav";
 import { useScopeCache } from "./useScopeCache";
 
 vi.mock("./useSessionUpdatesConnected", () => ({ useSessionUpdatesConnected: vi.fn() }));
+vi.mock("./useRunnerHealth", () => ({ refreshRunnerHealth: vi.fn() }));
 
 function mockResponse(body: unknown, init?: { ok?: boolean; status?: number }): Response {
   return {
@@ -883,6 +887,106 @@ describe("useStopAndDeleteConversation stops the running session first", () => {
     const [delUrl, delInit] = fetchMock.mock.calls[1] as [string, RequestInit];
     expect(delUrl).toBe("/v1/sessions/conv_x?delete_branch=true");
     expect(delInit.method).toBe("DELETE");
+  });
+});
+
+describe("useRestartSession", () => {
+  function renderRestartHook() {
+    const queryClient = new QueryClient({
+      defaultOptions: { mutations: { retry: false } },
+    });
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    return { ...renderHook(() => useRestartSession(), { wrapper }), invalidate, queryClient };
+  }
+
+  it("POSTs stop_session, THEN retry_session", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse({ queued: false }));
+    fetchMock.mockResolvedValueOnce(mockResponse({ queued: false, recovered: true }));
+
+    const { result } = renderRestartHook();
+    result.current.mutate("conv_x");
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const [stopUrl, stopInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(stopUrl).toBe("/v1/sessions/conv_x/events");
+    expect(stopInit.method).toBe("POST");
+    expect(JSON.parse(stopInit.body as string)).toEqual({ type: "stop_session", data: {} });
+    const [retryUrl, retryInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(retryUrl).toBe("/v1/sessions/conv_x/events");
+    expect(JSON.parse(retryInit.body as string)).toEqual({ type: "retry_session", data: {} });
+  });
+
+  it("does not retry when the stop fails", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse({}, { ok: false, status: 503 }));
+
+    const { result } = renderRestartHook();
+    result.current.mutate("conv_x");
+    await waitFor(() => expect(result.current.isError).toBe(true));
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("invalidates the session queries and refreshes liveness when the retry fails", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse({ queued: false }));
+    fetchMock.mockResolvedValueOnce(mockResponse({}, { ok: false, status: 503 }));
+
+    const { result, invalidate } = renderRestartHook();
+    result.current.mutate("conv_x");
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    await waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: ["conversations"] }));
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["session", "conv_x"] });
+    expect(refreshRunnerHealth).toHaveBeenCalled();
+  });
+
+  it("flips useRestartPending subscribers while the restart runs", async () => {
+    // A retry held in flight, so "pending" is observable between start and settle.
+    let releaseRetry: (body: unknown) => void = () => {};
+    fetchMock.mockResolvedValueOnce(mockResponse({ queued: false }));
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseRetry = resolve;
+        }),
+    );
+
+    const seen: string[] = [];
+    function PendingProbe({ sessionId }: { sessionId: string }) {
+      seen.push(String(useRestartPending(sessionId)));
+      return null;
+    }
+    const queryClient = new QueryClient({
+      defaultOptions: { mutations: { retry: false } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useRestartSession(), { wrapper });
+    render(createElement(PendingProbe, { sessionId: "conv_x" }), { wrapper });
+
+    await act(async () => {
+      result.current.mutate("conv_x");
+    });
+    await act(async () => releaseRetry(mockResponse({ queued: false, recovered: true })));
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    // The subscriber saw the restart start and saw it settle.
+    expect(seen, `renders=${JSON.stringify(seen)}`).toContain("true");
+    expect(seen.at(-1), `renders=${JSON.stringify(seen)}`).toBe("false");
+  });
+
+  it("fails when the server reports nothing was recovered", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse({ queued: false }));
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ queued: false, recovered: false, recovery: "already_connected" }),
+    );
+
+    const { result } = renderRestartHook();
+    result.current.mutate("conv_x");
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.error).toMatchObject({
+      message: "The session is already connected; no recovery was performed",
+    });
   });
 });
 

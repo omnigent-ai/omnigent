@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useRef } from "react";
+import { useCallback, useContext, useEffect, useRef, useSyncExternalStore } from "react";
 import { useViewerId } from "./useViewerId";
 import { SidebarConfigContext, sidebarConfig } from "@/lib/sidebarConfig";
 import { revokePermission } from "@/lib/permissionsApi";
@@ -73,7 +73,13 @@ import {
   readPinnedConversationIds,
   setLegacyPinnedConversationId,
 } from "@/shell/sidebarNav";
-import { apiErrorFromResponse, stopSession } from "@/lib/sessionsApi";
+import {
+  apiErrorFromResponse,
+  type PostEventResponse,
+  retrySession,
+  stopSession,
+} from "@/lib/sessionsApi";
+import { refreshRunnerHealth } from "@/hooks/useRunnerHealth";
 import { isStaleCursorError, useRestartOnStaleCursor } from "@/lib/staleCursor";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import { sessionRoutingHostId, setSessionHost, setSessionParent } from "@/lib/sessionHost";
@@ -1487,6 +1493,61 @@ export function useStopSession() {
   return useMutation({
     mutationFn: (id: string) => stopSession(id),
     onSuccess: (_data, id) => {
+      void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+      void queryClient.invalidateQueries({ queryKey: ["session", id] });
+    },
+  });
+}
+
+// One Restart per session, wherever it was asked for: a second call joins the
+// in-flight attempt instead of racing it against a Stop.
+const pendingRestarts = new Map<string, Promise<PostEventResponse>>();
+const restartPendingListeners = new Set<() => void>();
+
+/** Whether a Restart is in flight for *sessionId*; surfaces hold Stop/Restart while it runs. */
+export function useRestartPending(sessionId: string | undefined): boolean {
+  const read = useCallback(() => (sessionId ? pendingRestarts.has(sessionId) : false), [sessionId]);
+  return useSyncExternalStore((listener) => {
+    restartPendingListeners.add(listener);
+    return () => restartPendingListeners.delete(listener);
+  }, read);
+}
+
+/**
+ * Restart a live session: a `stop_session` event, then a `retry_session` one —
+ * the same recovery the chat page's Resume uses. `recovered: false` fails the
+ * restart: nothing was relaunched (e.g. a side chat riding its parent's runner).
+ */
+export function useRestartSession() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => {
+      const pending = pendingRestarts.get(id);
+      if (pending) return pending;
+      const attempt = (async () => {
+        try {
+          await stopSession(id);
+          const result = await retrySession(id);
+          if (!result.recovered) {
+            throw new Error("The session is already connected; no recovery was performed");
+          }
+          return result;
+        } finally {
+          refreshRunnerHealth();
+        }
+      })();
+      const settled = () => {
+        if (pendingRestarts.get(id) === attempt) pendingRestarts.delete(id);
+        for (const listener of restartPendingListeners) listener();
+      };
+      pendingRestarts.set(id, attempt);
+      for (const listener of restartPendingListeners) listener();
+      // Settled via then(settled, settled): finally would chain a second
+      // promise whose rejection nothing handles.
+      attempt.then(settled, settled);
+      return attempt;
+    },
+    onSettled: (_data, _error, id) => {
       void queryClient.invalidateQueries({ queryKey: ["conversations"] });
       void queryClient.invalidateQueries({ queryKey: ["session", id] });
     },

@@ -86,6 +86,7 @@ describe("sessionCommands", () => {
       "Create automation",
       "Add to project",
       "Stop session",
+      "Restart session",
       "Archive",
       "Delete",
     ]);
@@ -101,12 +102,14 @@ describe("sessionCommands", () => {
       "Mute",
       "Mark as unread",
       "Stop session",
+      "Restart session",
       "Archive",
       "Leave session",
     ]);
     expect(reasonOf(shared, "share")).toBe(OWNER_ONLY_REASONS.share);
     expect(reasonOf(shared, "rename")).toBe(OWNER_ONLY_REASONS.rename);
     expect(reasonOf(shared, "stop")).toBe(OWNER_ONLY_REASONS.stop);
+    expect(reasonOf(shared, "restart")).toBe(OWNER_ONLY_REASONS.restart);
     expect(reasonOf(shared, "archive")).toBe(OWNER_ONLY_REASONS.archive);
   });
 
@@ -120,11 +123,20 @@ describe("sessionCommands", () => {
       "Mute",
       "Mark as unread",
       "Stop session",
+      "Restart session",
       "Archive",
       "Delete",
       "Leave session",
     ]);
-    for (const id of ["share", "rename", "stop", "archive", "delete", "leave"] as const) {
+    for (const id of [
+      "share",
+      "rename",
+      "stop",
+      "restart",
+      "archive",
+      "delete",
+      "leave",
+    ] as const) {
       expect(reasonOf(unknown, id)).toBe(UNKNOWN_OWNER_REASON);
     }
   });
@@ -194,10 +206,11 @@ describe("sessionCommands", () => {
     expect(listed(FACTS)).not.toContain("Move to nest");
   });
 
-  it("marks only Stop, Delete and Leave as destructive, and the dialogs as moving focus", () => {
+  it("marks only Stop, Restart, Delete and Leave as destructive, and the dialogs as moving focus", () => {
     const commands = sessionCommands(FACTS);
     expect(commands.filter((command) => command.destructive).map((command) => command.id)).toEqual([
       "stop",
+      "restart",
       "delete",
       "leave",
     ]);
@@ -253,6 +266,7 @@ function rowMenu(facts: SessionCommandFacts) {
                     sharingOff={facts.server.sharingOff}
                     isSingleUser={facts.server.singleUser}
                     canStop={facts.stoppable}
+                    restartPending={false}
                     canMarkUnread={!facts.unread}
                     currentProject={facts.currentProject}
                     onTogglePinned={noop}
@@ -265,6 +279,7 @@ function rowMenu(facts: SessionCommandFacts) {
                     setAutomationOpen={noop}
                     setIsEditing={noop}
                     setStopOpen={noop}
+                    setRestartOpen={noop}
                     setDeleteOpen={noop}
                     setLeaveOpen={noop}
                     setMenuOpen={noop}

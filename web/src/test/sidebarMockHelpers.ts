@@ -44,6 +44,8 @@ export function conversationHooksMock() {
     useBulkMoveToProject: () => ({ mutate: vi.fn(), isPending: false, isError: false }),
     useBulkStopSessions: () => ({ mutate: vi.fn(), isPending: false, isError: false }),
     useStopSession: () => ({ mutate: vi.fn() }),
+    useRestartPending: () => false,
+    useRestartSession: () => ({ mutate: vi.fn(), mutateAsync: vi.fn(() => Promise.resolve({})) }),
     useProjects: () => ({ data: [] }),
     useProjectSessions: () => ({
       data: undefined,
