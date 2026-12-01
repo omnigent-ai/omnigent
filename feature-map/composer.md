@@ -444,19 +444,18 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   comment on it in the gadget's Comments. New session opened from a full screen
   gadget keeps the gadget full screen; its **Create session** menu holds the
   host, permission and harness pickers in one row and starts the session there.
-  While a gadget fills the screen, **Reply** stays there: the first one opens a
-  reply dock at the bottom of the gadget, the session composer without host,
-  permission or harness pickers, and each later Reply adds a quote card to it.
-  Over a session the dock edits that session's own draft, so leaving full screen
-  (the dock's exit button, or **Ask in side chat**) shows the same draft in its
-  composer. With no gadget session yet, the dock says it starts one, and **Send**
-  hands the message to New session's **Create session** menu; that draft is text
-  only (no attachments), and leaving full screen any way, or **Ask in side chat**,
-  moves it into New session. Escape, or going
-  back into the gadget, folds the dock into a `Draft · N quotes` pill; after
-  **Send** it shows Sent, Working… and Replied with an **Open session** link.
-  Viewers who can't write in the session, or can't start the gadget's session,
-  get the composer or New session as before.
+  While a gadget fills the screen over a session, **Reply** stays there: the
+  first one opens a reply dock at the bottom of the gadget, the session composer
+  without host, permission or harness pickers, and each later Reply adds a quote
+  card to it. The dock edits that session's own draft, so leaving full screen any
+  way (the dock's exit button, the gadget toolbar, or **Ask in side chat**) shows
+  the same draft in its composer. Escape, or going back into the gadget, folds the
+  dock into a `Draft · N quotes` pill; after **Send** it shows Sent, Working… and
+  Replied with an **Open session** link. A session the viewer can't write in (no
+  edit access, or one the session page shows read-only) gets the composer as
+  before. Beside New session, with no gadget session yet, Reply also keeps full
+  screen: each quote adds to the message that will start the gadget session, which
+  the **Create session** menu shows.
 
 ## How to get to it (user POV)
 
@@ -1268,9 +1267,10 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   ("starts the session from a full screen gadget's Create session menu as Start does")
   the Create session menu. `web/src/gadgets/host/GadgetReplyDock.test.tsx` covers the
   full-screen reply dock (where Reply goes, quotes in the session's draft, the pill,
-  leaving full screen with the draft, Send and its status), and
+  leaving full screen with the draft, Send and its status),
   `web/src/pages/ChatPage.composer.test.tsx` the session composer taking in the
-  dock's edits.
+  dock's edits, and `web/src/gadgets/host/gadgetSession.test.ts` Replies adding up
+  beside New session.
 
 ## Gotchas
 

@@ -38,7 +38,7 @@ import {
   gadgetSessionUrl,
 } from "./gadgetPages";
 import { createPreviewRpc } from "./previewRpc";
-import { GadgetReplyDock, ReportCanEditSession, takeGadgetStartDraft } from "./GadgetReplyDock";
+import { GadgetReplyDock, ReportCanEditSession } from "./GadgetReplyDock";
 import { addGadgetReplyQuote, gadgetReplyDockTarget } from "./gadgetReplyDock";
 import type { GadgetGestureGate } from "./gadgetGestureGate";
 import { createGadgetGestureGate } from "./gadgetGestureGate";
@@ -379,10 +379,9 @@ export function GadgetFrame({
         addGadgetReplyQuote(current.id, dock, quote);
         return;
       }
-      // Beside New session, an unsent dock draft goes into New session with the quote.
-      void quoteInGadgetSession(current, kind, quote, goTo, latestRef.current.sessionId, () =>
-        takeGadgetStartDraft(current.id),
-      ).catch(() => undefined);
+      void quoteInGadgetSession(current, kind, quote, goTo, latestRef.current.sessionId).catch(
+        () => undefined,
+      );
     },
     [goTo, selection],
   );
@@ -593,7 +592,7 @@ export function GadgetFrame({
       {sessionId !== undefined && !preview && (
         <ReportCanEditSession sessionId={sessionId} onChange={noteRailSessionEditable} />
       )}
-      {!preview && <GadgetReplyDock app={app} railSessionId={sessionId} navigate={goTo} />}
+      {!preview && <GadgetReplyDock app={app} railSessionId={sessionId} />}
       {popupPosition && (
         <SelectionPopupActions
           position={popupPosition}

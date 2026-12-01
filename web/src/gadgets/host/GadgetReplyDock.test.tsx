@@ -3,9 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { serializeReplyDraft } from "@/lib/replyDraft";
 import { useGadgetRailRequest } from "@/lib/gadgetRailTabs";
 import { clearSessionDrafts, getSessionDraft, setSessionDraft } from "@/lib/sessionDrafts";
-import { EMPTY_SIDE_CHAT_COMPOSER, useChatStore } from "@/store/chatStore";
-import { GadgetReplyDock } from "./GadgetReplyDock";
-import type * as GadgetSessionModuleNamespace from "./gadgetSession";
+import { useChatStore } from "@/store/chatStore";
+import { GadgetReplyDock, ReportCanEditSession } from "./GadgetReplyDock";
 import {
   addGadgetReplyQuote,
   closeGadgetReplyDock,
@@ -16,13 +15,12 @@ import {
 const entry = vi.hoisted(() => ({
   state: { sessionStatus: "idle", status: "idle" } as { sessionStatus: string; status: string },
 }));
-const openGadgetSession = vi.hoisted(() => vi.fn());
+const sessionLabels = vi.hoisted(() => ({ value: {} as Record<string, string> }));
 
 // The session composer is a dependency: these stand-ins edit and send its entry the way it does.
 vi.mock("@/components/chat/SideChatPane", async () => {
   const { useChatStore: store, EMPTY_SIDE_CHAT_COMPOSER: empty } =
     await import("@/store/chatStore");
-  const { serializeReplyDraft: serialize } = await import("@/lib/replyDraft");
   function StubComposer({ composerKey, onSubmit }: { composerKey: string; onSubmit: () => void }) {
     const composer = store((state) => state.sideChatComposers[composerKey]) ?? empty;
     return (
@@ -65,39 +63,22 @@ vi.mock("@/components/chat/SideChatPane", async () => {
         }}
       />
     ),
-    StartSessionComposer: ({
-      composerKey,
-      onStart,
-    }: {
-      composerKey: string;
-      onStart: (text: string) => Promise<void>;
-    }) => (
-      <StubComposer
-        composerKey={composerKey}
-        onSubmit={() => {
-          const composer = store.getState().sideChatComposers[composerKey] ?? empty;
-          void onStart(serialize({ quotes: composer.quotes ?? [], text: composer.text }));
-        }}
-      />
-    ),
   };
 });
 vi.mock("@/hooks/useSession", () => ({
-  useSession: () => ({ session: { title: "Data story" }, isLoading: false, error: null }),
+  useSession: () => ({
+    session: { title: "Data story", labels: sessionLabels.value },
+    isLoading: false,
+    error: null,
+  }),
 }));
+vi.mock("@/hooks/usePermissions", () => ({ useCanEdit: () => true }));
 vi.mock("@/hooks/useConversationEntryState", () => ({
   useConversationEntryState: () => entry.state,
 }));
-vi.mock("./gadgetSession", async (importOriginal) => ({
-  ...(await importOriginal<GadgetSessionModule>()),
-  openGadgetSession,
-}));
 
-type GadgetSessionModule = typeof GadgetSessionModuleNamespace;
-
-const app = { id: "g1", name: "Data story", permissions: { publish: true } } as never;
+const app = { id: "g1", name: "Data story" };
 const sessionId = "conv_story";
-const navigate = vi.fn();
 const initialRail = useGadgetRailRequest.getState();
 
 function fillScreenOverSession(): void {
@@ -105,7 +86,7 @@ function fillScreenOverSession(): void {
 }
 
 function replyInSession(quote: string): void {
-  act(() => addGadgetReplyQuote("g1", { kind: "session", sessionId }, quote));
+  act(() => addGadgetReplyQuote("g1", { sessionId }, quote));
 }
 
 function quotes(): string[] {
@@ -118,8 +99,7 @@ beforeEach(() => {
   useChatStore.setState({ sideChatComposers: {} });
   useGadgetRailRequest.setState(initialRail, true);
   entry.state = { sessionStatus: "idle", status: "idle" };
-  openGadgetSession.mockReset().mockResolvedValue("starting");
-  navigate.mockReset();
+  sessionLabels.value = {};
 });
 
 afterEach(() => {
@@ -130,32 +110,38 @@ afterEach(() => {
 });
 
 describe("where Reply goes while a gadget fills the screen", () => {
-  const editor = { id: "g1", permissions: { publish: true } };
-  const viewer = { id: "g1", permissions: { publish: false } };
-
   it("goes to the dock of the session behind it, when the viewer can write there", () => {
     fillScreenOverSession();
-    expect(gadgetReplyDockTarget(editor, sessionId, true)).toEqual({ kind: "session", sessionId });
-    expect(gadgetReplyDockTarget(viewer, sessionId, true)).toEqual({ kind: "session", sessionId });
-    expect(gadgetReplyDockTarget(editor, sessionId, false)).toBeNull();
+    expect(gadgetReplyDockTarget({ id: "g1" }, sessionId, true)).toEqual({ sessionId });
+    expect(gadgetReplyDockTarget({ id: "g1" }, sessionId, false)).toBeNull();
   });
 
-  it("starts the gadget session from the dock beside New session, for an editor only", () => {
+  it("doesn't apply while the gadget is docked, or beside New session", () => {
+    expect(gadgetReplyDockTarget({ id: "g1" }, sessionId, true)).toBeNull();
     useGadgetRailRequest.setState({ newSessionMaximized: true });
-    expect(gadgetReplyDockTarget(editor, undefined, false)).toEqual({ kind: "start" });
-    expect(gadgetReplyDockTarget(viewer, undefined, false)).toBeNull();
+    expect(gadgetReplyDockTarget({ id: "g1" }, undefined, true)).toBeNull();
+  });
+});
+
+describe("whether the viewer can write in the session behind the gadget", () => {
+  it("is false for a session the session page shows read-only", () => {
+    const onChange = vi.fn();
+    sessionLabels.value = { "omnigent.closed": "true" };
+    render(<ReportCanEditSession sessionId={sessionId} onChange={onChange} />);
+    expect(onChange).toHaveBeenLastCalledWith(false);
   });
 
-  it("doesn't apply while the gadget is docked", () => {
-    expect(gadgetReplyDockTarget(editor, sessionId, true)).toBeNull();
-    expect(gadgetReplyDockTarget(editor, undefined, false)).toBeNull();
+  it("is true for a session the viewer can edit", () => {
+    const onChange = vi.fn();
+    render(<ReportCanEditSession sessionId={sessionId} onChange={onChange} />);
+    expect(onChange).toHaveBeenLastCalledWith(true);
   });
 });
 
 describe("the reply dock over a session", () => {
   it("shows only after the first Reply", () => {
     fillScreenOverSession();
-    render(<GadgetReplyDock app={app} railSessionId={sessionId} navigate={navigate} />);
+    render(<GadgetReplyDock app={app} railSessionId={sessionId} />);
     expect(screen.queryByTestId("gadget-reply-dock")).toBeNull();
 
     replyInSession("Signups climbed");
@@ -166,7 +152,7 @@ describe("the reply dock over a session", () => {
   it("adds each Reply to the session's own draft, after what it already holds", () => {
     fillScreenOverSession();
     setSessionDraft(sessionId, { text: "Earlier thought", files: [] });
-    render(<GadgetReplyDock app={app} railSessionId={sessionId} navigate={navigate} />);
+    render(<GadgetReplyDock app={app} railSessionId={sessionId} />);
 
     replyInSession("Signups climbed");
     replyInSession("702 weekly signups");
@@ -189,7 +175,7 @@ describe("the reply dock over a session", () => {
 
   it("takes in the session draft when the session's composer changes it", () => {
     fillScreenOverSession();
-    render(<GadgetReplyDock app={app} railSessionId={sessionId} navigate={navigate} />);
+    render(<GadgetReplyDock app={app} railSessionId={sessionId} />);
     replyInSession("Signups climbed");
 
     act(() => setSessionDraft(sessionId, { text: "Rewritten elsewhere", files: [] }));
@@ -198,7 +184,7 @@ describe("the reply dock over a session", () => {
 
   it("folds into a pill on Escape and comes back from it", () => {
     fillScreenOverSession();
-    render(<GadgetReplyDock app={app} railSessionId={sessionId} navigate={navigate} />);
+    render(<GadgetReplyDock app={app} railSessionId={sessionId} />);
     replyInSession("Signups climbed");
     replyInSession("702 weekly signups");
 
@@ -210,7 +196,7 @@ describe("the reply dock over a session", () => {
 
   it("folds when the viewer goes back to the page outside it", () => {
     fillScreenOverSession();
-    render(<GadgetReplyDock app={app} railSessionId={sessionId} navigate={navigate} />);
+    render(<GadgetReplyDock app={app} railSessionId={sessionId} />);
     replyInSession("Signups climbed");
 
     fireEvent.pointerDown(document.body);
@@ -219,7 +205,7 @@ describe("the reply dock over a session", () => {
 
   it("leaves full screen keeping the draft in the session", () => {
     fillScreenOverSession();
-    render(<GadgetReplyDock app={app} railSessionId={sessionId} navigate={navigate} />);
+    render(<GadgetReplyDock app={app} railSessionId={sessionId} />);
     replyInSession("Signups climbed");
 
     fireEvent.click(screen.getByRole("button", { name: "Exit full screen, keeping the draft" }));
@@ -233,9 +219,7 @@ describe("the reply dock over a session", () => {
 
   it("sends, then follows the session's turn while staying in full screen", () => {
     fillScreenOverSession();
-    const view = render(
-      <GadgetReplyDock app={app} railSessionId={sessionId} navigate={navigate} />,
-    );
+    const view = render(<GadgetReplyDock app={app} railSessionId={sessionId} />);
     replyInSession("Signups climbed");
 
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
@@ -243,11 +227,11 @@ describe("the reply dock over a session", () => {
     expect(quotes()).toEqual([]);
 
     entry.state = { sessionStatus: "running", status: "streaming" };
-    view.rerender(<GadgetReplyDock app={app} railSessionId={sessionId} navigate={navigate} />);
+    view.rerender(<GadgetReplyDock app={app} railSessionId={sessionId} />);
     expect(screen.getByRole("status")).toHaveTextContent("Working…");
 
     entry.state = { sessionStatus: "idle", status: "idle" };
-    view.rerender(<GadgetReplyDock app={app} railSessionId={sessionId} navigate={navigate} />);
+    view.rerender(<GadgetReplyDock app={app} railSessionId={sessionId} />);
     expect(screen.getByRole("status")).toHaveTextContent("Replied");
     fireEvent.click(screen.getByRole("button", { name: "Open session" }));
     expect(useGadgetRailRequest.getState().exitFullScreen).toEqual({ conversationId: sessionId });
@@ -256,107 +240,32 @@ describe("the reply dock over a session", () => {
   it("follows the turn of a session that was already working when it sent", () => {
     fillScreenOverSession();
     entry.state = { sessionStatus: "running", status: "streaming" };
-    const view = render(
-      <GadgetReplyDock app={app} railSessionId={sessionId} navigate={navigate} />,
-    );
+    const view = render(<GadgetReplyDock app={app} railSessionId={sessionId} />);
     replyInSession("Signups climbed");
 
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(screen.getByRole("status")).toHaveTextContent("Working…");
     entry.state = { sessionStatus: "idle", status: "idle" };
-    view.rerender(<GadgetReplyDock app={app} railSessionId={sessionId} navigate={navigate} />);
+    view.rerender(<GadgetReplyDock app={app} railSessionId={sessionId} />);
     expect(screen.getByRole("status")).toHaveTextContent("Replied");
+  });
+
+  it("stops taking replies when the session turns read-only, keeping the draft", () => {
+    fillScreenOverSession();
+    const view = render(<GadgetReplyDock app={app} railSessionId={sessionId} />);
+    replyInSession("Signups climbed");
+
+    sessionLabels.value = { "omnigent.closed": "true" };
+    view.rerender(<GadgetReplyDock app={app} railSessionId={sessionId} />);
+    expect(screen.queryByLabelText("Reply text")).toBeNull();
+    expect(screen.getByText(/can’t take replies now/)).toBeTruthy();
+    expect(getSessionDraft(sessionId)?.text).toContain("Signups climbed");
   });
 
   it("stays out of another session's frame of the same gadget", () => {
     fillScreenOverSession();
-    render(<GadgetReplyDock app={app} railSessionId="conv_other" navigate={navigate} />);
+    render(<GadgetReplyDock app={app} railSessionId="conv_other" />);
     replyInSession("Signups climbed");
     expect(screen.queryByTestId("gadget-reply-dock")).toBeNull();
-  });
-});
-
-describe("the reply dock with no gadget session yet", () => {
-  function replyBesideNewSession(quote: string): void {
-    act(() => addGadgetReplyQuote("g1", { kind: "start" }, quote));
-  }
-
-  it("says the message starts the gadget session, and starts it on Send", () => {
-    useGadgetRailRequest.setState({ newSessionMaximized: true });
-    render(<GadgetReplyDock app={app} railSessionId={undefined} navigate={navigate} />);
-    replyBesideNewSession("Signups climbed");
-    expect(screen.getByText(/Starts your gadget session/)).toBeTruthy();
-
-    fireEvent.change(screen.getByLabelText("Reply text"), { target: { value: "Make it bars" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
-
-    expect(openGadgetSession).toHaveBeenCalledWith(
-      app,
-      expect.stringContaining("Signups climbed"),
-      navigate,
-      { deliver: true },
-    );
-    expect(openGadgetSession.mock.calls[0][1]).toContain("Make it bars");
-  });
-
-  it("moves the draft into New session when something else ends full screen", () => {
-    useGadgetRailRequest.setState({ newSessionMaximized: true });
-    render(<GadgetReplyDock app={app} railSessionId={undefined} navigate={navigate} />);
-    replyBesideNewSession("Signups climbed");
-
-    // For example the gadget toolbar's Open session.
-    act(() => useGadgetRailRequest.setState({ newSessionMaximized: false }));
-    expect(navigate).toHaveBeenCalledOnce();
-    expect(navigate).toHaveBeenCalledWith(expect.stringContaining("%3E+Signups+climbed"));
-    expect(screen.queryByTestId("gadget-reply-dock")).toBeNull();
-  });
-
-  it("keeps a Reply made while the session starts for the next Send", async () => {
-    let finish: (value: string) => void = () => undefined;
-    openGadgetSession.mockReturnValue(
-      new Promise((resolve) => {
-        finish = resolve;
-      }),
-    );
-    useGadgetRailRequest.setState({ newSessionMaximized: true });
-    render(<GadgetReplyDock app={app} railSessionId={undefined} navigate={navigate} />);
-    replyBesideNewSession("Signups climbed");
-
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    replyBesideNewSession("702 weekly signups");
-    await act(async () => finish("starting"));
-
-    expect(openGadgetSession).toHaveBeenCalledOnce();
-    expect(openGadgetSession.mock.calls[0][1]).toContain("Signups climbed");
-    expect(openGadgetSession.mock.calls[0][1]).not.toContain("702 weekly signups");
-    expect(quotes()).toEqual(["702 weekly signups"]);
-    expect(useGadgetReplyDock.getState().gadgetId).toBe("g1");
-  });
-
-  it("puts the draft back when the session can't start", async () => {
-    openGadgetSession.mockRejectedValue(new Error("offline"));
-    useGadgetRailRequest.setState({ newSessionMaximized: true });
-    render(<GadgetReplyDock app={app} railSessionId={undefined} navigate={navigate} />);
-    replyBesideNewSession("Signups climbed");
-
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    });
-    expect(quotes()).toEqual(["Signups climbed"]);
-  });
-
-  it("moves the draft into New session when leaving full screen", () => {
-    useGadgetRailRequest.setState({ newSessionMaximized: true });
-    render(<GadgetReplyDock app={app} railSessionId={undefined} navigate={navigate} />);
-    replyBesideNewSession("Signups climbed");
-
-    fireEvent.click(screen.getByRole("button", { name: "Exit full screen, keeping the draft" }));
-    expect(useGadgetRailRequest.getState().newSessionMaximized).toBe(false);
-    expect(navigate).toHaveBeenCalledOnce();
-    expect(navigate).toHaveBeenCalledWith(expect.stringContaining("%3E+Signups+climbed"));
-    expect(
-      useChatStore.getState().sideChatComposers["pending:gadget-dock:g1"] ??
-        EMPTY_SIDE_CHAT_COMPOSER,
-    ).toEqual(EMPTY_SIDE_CHAT_COMPOSER);
   });
 });

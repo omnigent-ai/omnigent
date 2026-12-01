@@ -1800,38 +1800,3 @@ export function SessionDraftComposer({
 }
 
 const NO_GRID_SLOTS: GridComposerSlots = {};
-
-/**
- * A composer for a message whose session doesn't exist yet: `onStart` gets the text, quotes
- * included, and starts it. It edits the entry `composerKey`, a `pending:` id.
- */
-export function StartSessionComposer({
-  composerKey,
-  placeholder,
-  starting,
-  onStart,
-}: {
-  composerKey: string;
-  placeholder?: string;
-  starting: boolean;
-  onStart: (text: string) => Promise<void>;
-}) {
-  return (
-    <SideChatComposer
-      fullSession={false}
-      childId={composerKey}
-      harness={null}
-      session={null}
-      settingsSession={null}
-      agentId={null}
-      responseId={undefined}
-      interruptReady={false}
-      busy={false}
-      pending
-      starting={starting}
-      onStart={onStart}
-      onSend={() => undefined}
-      placeholder={placeholder}
-    />
-  );
-}

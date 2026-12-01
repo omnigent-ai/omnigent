@@ -1,17 +1,17 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { ChevronDownIcon, Minimize2Icon, PencilLineIcon } from "lucide-react";
-import { toast } from "sonner";
 import { computeIsTurnActive } from "@/components/chat/chatBubbleParts";
-import { SessionDraftComposer, StartSessionComposer } from "@/components/chat/SideChatPane";
+import { SessionDraftComposer } from "@/components/chat/SideChatPane";
 import { Button } from "@/components/ui/button";
 import { useCanEdit } from "@/hooks/usePermissions";
 import { useConversationEntryState } from "@/hooks/useConversationEntryState";
 import { useSession } from "@/hooks/useSession";
 import { useSharedSessionDraft } from "@/grid/sharedSessionDraft";
 import { exitGadgetRailFullScreen, useGadgetRailRequest } from "@/lib/gadgetRailTabs";
-import { appendReplyQuote, serializeReplyDraft } from "@/lib/replyDraft";
+import { appendReplyQuote } from "@/lib/replyDraft";
+import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
 import { cn } from "@/lib/utils";
-import { EMPTY_SIDE_CHAT_COMPOSER, useChatStore } from "@/store/chatStore";
+import { useChatStore } from "@/store/chatStore";
 import type { Gadget } from "../api/gadgetApi";
 import {
   closeGadgetReplyDock,
@@ -21,15 +21,18 @@ import {
   useGadgetReplyDock,
   type GadgetReplyTarget,
 } from "./gadgetReplyDock";
-import { gadgetBoardNewSessionUrl } from "./gadgetPages";
-import {
-  composeGadgetSessionPrompt,
-  markGadgetSessionPending,
-  openGadgetSession,
-  type GadgetNavigate,
-} from "./gadgetSession";
 
-type GadgetInfo = Pick<Gadget, "id" | "name" | "permissions">;
+type GadgetInfo = Pick<Gadget, "id" | "name">;
+
+/**
+ * Whether the viewer can write in `sessionId`: they may edit it, and it isn't one the session
+ * page shows read-only (a closed sub-agent, a Claude Code sub-agent).
+ */
+function useCanWriteSession(sessionId: string): boolean {
+  const canEdit = useCanEdit(sessionId);
+  const { session } = useSession(sessionId);
+  return canEdit && readOnlyReasonForSessionLabels(session, null) === null;
+}
 
 /**
  * Reports whether the viewer can write in `sessionId`, the session a gadget fills the screen over,
@@ -40,10 +43,10 @@ export function ReportCanEditSession({
   onChange,
 }: {
   sessionId: string;
-  onChange: (canEdit: boolean) => void;
+  onChange: (canWrite: boolean) => void;
 }) {
-  const canEdit = useCanEdit(sessionId);
-  useEffect(() => onChange(canEdit), [canEdit, onChange]);
+  const canWrite = useCanWriteSession(sessionId);
+  useEffect(() => onChange(canWrite), [canWrite, onChange]);
   return null;
 }
 
@@ -63,54 +66,40 @@ function useQueuedQuotes(key: string): void {
 }
 
 /**
- * The dock over a gadget filling the screen, for Reply from a selection in it: the composer of the
- * session behind the gadget (or one that starts the viewer's gadget session), with no pickers. It
- * shows after the first Reply and folds into a pill while the viewer is back in the gadget.
- * `railSessionId` is the session this frame sits beside, if any.
+ * The dock over a gadget filling the screen over a session, for Reply from a selection in it: that
+ * session's composer, with no pickers, editing its own draft. It shows after the first Reply and
+ * folds into a pill while the viewer is back in the gadget. `railSessionId` is the session this
+ * frame sits beside, if any.
  */
 export function GadgetReplyDock({
   app,
   railSessionId,
-  navigate,
 }: {
   app: GadgetInfo;
   railSessionId: string | undefined;
-  navigate: GadgetNavigate;
 }) {
   const dockGadgetId = useGadgetReplyDock((state) => state.gadgetId);
   const target = useGadgetReplyDock((state) => state.target);
-  const fullScreen = useGadgetRailRequest((state) =>
-    railSessionId !== undefined ? state.fullScreenGadgetId === app.id : state.newSessionMaximized,
-  );
+  const fullScreen = useGadgetRailRequest((state) => state.fullScreenGadgetId === app.id);
   const ours =
+    railSessionId !== undefined &&
     dockGadgetId === app.id &&
     target !== null &&
-    (target.kind === "session" ? target.sessionId === railSessionId : railSessionId === undefined);
-  // Leaving full screen any way closes the dock. Its draft stays with its session, or, with no
-  // session yet, moves into New session, which shows once the gadget leaves full screen.
+    target.sessionId === railSessionId;
+  // Leaving full screen any way closes the dock; its draft is the session's, so nothing moves.
   useEffect(() => {
-    if (!ours || fullScreen) return;
-    if (target?.kind === "start") moveStartDraftToNewSession(app, navigate);
-    closeGadgetReplyDock();
-  }, [ours, fullScreen, target, app, navigate]);
+    if (ours && !fullScreen) closeGadgetReplyDock();
+  }, [ours, fullScreen]);
   if (!ours || !fullScreen || target === null) return null;
-  return <DockFrame app={app} target={target} navigate={navigate} />;
+  return <DockFrame target={target} />;
 }
 
 const COMPOSER_LAYERS =
   '[data-radix-popper-content-wrapper], [role="menu"], [role="listbox"], [role="dialog"]';
 
-function DockFrame({
-  app,
-  target,
-  navigate,
-}: {
-  app: GadgetInfo;
-  target: GadgetReplyTarget;
-  navigate: GadgetNavigate;
-}) {
+function DockFrame({ target }: { target: GadgetReplyTarget }) {
   const expanded = useGadgetReplyDock((state) => state.expanded);
-  const key = gadgetReplyComposerKey(app.id, target);
+  const key = gadgetReplyComposerKey(target);
   const quoteCount = useChatStore((state) => state.sideChatComposers[key]?.quotes?.length ?? 0);
   const dockRef = useRef<HTMLDivElement>(null);
 
@@ -146,8 +135,7 @@ function DockFrame({
     setGadgetReplyDockExpanded(false);
   };
 
-  const exitFullScreen = () =>
-    exitGadgetRailFullScreen(target.kind === "session" ? target.sessionId : null);
+  const exitFullScreen = () => exitGadgetRailFullScreen(target.sessionId);
 
   return (
     <div
@@ -173,12 +161,8 @@ function DockFrame({
             !expanded && "hidden",
           )}
         >
-          <DockHeader app={app} target={target} onExitFullScreen={exitFullScreen} />
-          {target.kind === "session" ? (
-            <SessionDock sessionId={target.sessionId} composerKey={key} />
-          ) : (
-            <StartDock app={app} composerKey={key} navigate={navigate} />
-          )}
+          <DockHeader sessionId={target.sessionId} onExitFullScreen={exitFullScreen} />
+          <SessionDock sessionId={target.sessionId} composerKey={key} />
         </div>
         {!expanded && (
           <div className="flex justify-center max-md:pb-3">
@@ -204,42 +188,18 @@ function draftLabel(quoteCount: number): string {
   return `Draft · ${quoteCount} ${quoteCount === 1 ? "quote" : "quotes"}`;
 }
 
-/**
- * The text, quotes included, of the dock draft that would start `gadgetId`'s gadget session,
- * cleared from the dock; empty when there is none.
- */
-export function takeGadgetStartDraft(gadgetId: string): string {
-  const key = gadgetReplyComposerKey(gadgetId, { kind: "start" });
-  const composer = useChatStore.getState().sideChatComposers[key] ?? EMPTY_SIDE_CHAT_COMPOSER;
-  useChatStore.getState().clearSideChatComposer(key);
-  return serializeReplyDraft({ quotes: composer.quotes ?? [], text: composer.text }).trim();
-}
-
-/** Puts the dock's start draft in New session beside the gadget, after the coordinator note. */
-function moveStartDraftToNewSession(app: GadgetInfo, navigate: GadgetNavigate): void {
-  const draft = takeGadgetStartDraft(app.id);
-  if (draft === "") return;
-  markGadgetSessionPending(app.id);
-  navigate(gadgetBoardNewSessionUrl(app.id, `${composeGadgetSessionPrompt(app)}\n\n${draft}`));
-}
-
 function DockHeader({
-  app,
-  target,
+  sessionId,
   onExitFullScreen,
 }: {
-  app: GadgetInfo;
-  target: GadgetReplyTarget;
+  sessionId: string;
   onExitFullScreen: () => void;
 }) {
+  const { session } = useSession(sessionId);
   return (
     <div className="flex items-center gap-2 px-3 pt-2 text-sm text-muted-foreground">
       <span className="min-w-0 flex-1 truncate">
-        {target.kind === "session" ? (
-          <SessionTitle sessionId={target.sessionId} />
-        ) : (
-          <>Starts your gadget session for {app.name}</>
-        )}
+        Reply to <span className="text-foreground">{session?.title || "this session"}</span>
       </span>
       <Button
         type="button"
@@ -266,25 +226,13 @@ function DockHeader({
   );
 }
 
-function SessionTitle({ sessionId }: { sessionId: string }): ReactNode {
-  const { session } = useSession(sessionId);
-  return (
-    <>
-      Reply to <span className="text-foreground">{session?.title || "this session"}</span>
-    </>
-  );
-}
-
 type SendStatus = "sent" | "working" | "replied";
-
-function joinDraftText(first: string, second: string): string {
-  return [first, second].filter((part) => part !== "").join("\n\n");
-}
 
 /** The dock for the session behind the gadget: that session's own draft, sent there. */
 function SessionDock({ sessionId, composerKey }: { sessionId: string; composerKey: string }) {
   useSharedSessionDraft(sessionId, composerKey);
   useQueuedQuotes(composerKey);
+  const canWrite = useCanWriteSession(sessionId);
   const state = useConversationEntryState(sessionId);
   const active = computeIsTurnActive(state.sessionStatus, state.status === "streaming");
   const [status, setStatus] = useState<SendStatus | null>(null);
@@ -295,12 +243,18 @@ function SessionDock({ sessionId, composerKey }: { sessionId: string; composerKe
   return (
     <>
       <div className="px-1 pb-1">
-        <SessionDraftComposer
-          sessionId={sessionId}
-          composerKey={composerKey}
-          placeholder="Reply about this gadget..."
-          onSend={() => setStatus("sent")}
-        />
+        {canWrite ? (
+          <SessionDraftComposer
+            sessionId={sessionId}
+            composerKey={composerKey}
+            placeholder="Reply about this gadget..."
+            onSend={() => setStatus("sent")}
+          />
+        ) : (
+          <p className="px-2 py-2 text-sm text-muted-foreground">
+            This session can’t take replies now. Your draft stays with it.
+          </p>
+        )}
       </div>
       {status !== null && (
         <div
@@ -321,64 +275,5 @@ function SessionDock({ sessionId, composerKey }: { sessionId: string; composerKe
         </div>
       )}
     </>
-  );
-}
-
-/** The dock with no session yet: sending starts the viewer's gadget session with the message. */
-function StartDock({
-  app,
-  composerKey,
-  navigate,
-}: {
-  app: GadgetInfo;
-  composerKey: string;
-  navigate: GadgetNavigate;
-}) {
-  useQueuedQuotes(composerKey);
-  const [starting, setStarting] = useState(false);
-  const start = async (text: string) => {
-    // The sent draft leaves the dock first, so a Reply while the session starts begins a new
-    // one, and leaving full screen meanwhile has nothing to move twice.
-    const store = useChatStore.getState();
-    const sent = store.sideChatComposers[composerKey];
-    store.clearSideChatComposer(composerKey);
-    setStarting(true);
-    try {
-      // New session beside the gadget takes the message, and its Create session menu starts it.
-      await openGadgetSession(app, text, navigate, { deliver: true });
-      if (!useChatStore.getState().sideChatComposers[composerKey]) closeGadgetReplyDock();
-    } catch (error) {
-      // Put the unsent draft back, before anything added since.
-      if (sent) {
-        useChatStore.getState().updateSideChatComposer(composerKey, (later) => {
-          const [next, ...rest] = later.quotes ?? [];
-          if (!next) return { ...sent, text: joinDraftText(sent.text, later.text) };
-          return {
-            ...sent,
-            quotes: [
-              ...(sent.quotes ?? []),
-              { ...next, before: joinDraftText(sent.text, next.before) },
-              ...rest,
-            ],
-            text: later.text,
-          };
-        });
-      }
-      toast.error(
-        `Couldn't start your gadget session: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    } finally {
-      setStarting(false);
-    }
-  };
-  return (
-    <div className="px-1 pb-1">
-      <StartSessionComposer
-        composerKey={composerKey}
-        placeholder="Reply about this gadget..."
-        starting={starting}
-        onStart={start}
-      />
-    </div>
   );
 }

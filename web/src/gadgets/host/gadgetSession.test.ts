@@ -37,7 +37,7 @@ const exitGadgetRailFullScreen = vi.fn((_sessionId: string | null) => {});
 const setGadgetNewSessionTabMaximized = vi.fn((_maximized: boolean) => {});
 // Whether the gadget fills the screen; a test sets it.
 let fillsScreen = false;
-const requestGadgetCreateSessionMenu = vi.fn(() => {});
+const requestGadgetCreateSessionMenu = vi.fn((_review?: unknown) => {});
 vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SessionsApiModule>()),
   sendUserMessage: (sessionId: string, text: string) => sendUserMessage(sessionId, text),
@@ -55,7 +55,7 @@ vi.mock("@/lib/gadgetRailTabs", () => ({
   setGadgetNewSessionTabMaximized: (maximized: boolean) =>
     setGadgetNewSessionTabMaximized(maximized),
   gadgetFillsScreen: () => fillsScreen,
-  requestGadgetCreateSessionMenu: () => requestGadgetCreateSessionMenu(),
+  requestGadgetCreateSessionMenu: (review?: unknown) => requestGadgetCreateSessionMenu(review),
 }));
 vi.mock("@/lib/identity", async (importOriginal) => ({
   ...(await importOriginal<typeof IdentityModule>()),
@@ -1026,20 +1026,49 @@ describe("gadget session", () => {
     );
   });
 
-  it("puts an unsent dock draft before the quote in New session", async () => {
-    server.use(
-      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
-        res(ctx.json({ session_id: null, version: null })),
-      ),
-    );
-    const takeDraft = vi.fn(() => "> Card A\n\nMake it bigger");
+  describe("with no gadget session, while the gadget fills the screen", () => {
+    beforeEach(() => {
+      fillsScreen = true;
+      server.use(
+        rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+          res(ctx.json({ session_id: null, version: null })),
+        ),
+      );
+    });
 
-    await quoteInGadgetSession(EDITOR, "side_chat", "Card B", navigate, undefined, takeDraft);
+    it("keeps full screen and shows each Reply in the Create session menu's message", async () => {
+      await quoteInGadgetSession(EDITOR, "reply", "Card A", navigate);
+      await quoteInGadgetSession(EDITOR, "reply", "Card B", navigate);
 
-    expect(takeDraft).toHaveBeenCalledOnce();
-    expect(parse(navigate.mock.calls[0][0]).searchParams.get("prompt")).toContain(
-      "> Card A\n\nMake it bigger\n\n> Card B",
-    );
+      const opened = parse(navigate.mock.calls[1][0]);
+      expect(opened.searchParams.get("gadget")).toBe("app-1");
+      const prompt = opened.searchParams.get("prompt") ?? "";
+      expect(prompt).toContain("> Card A\n\n> Card B");
+      expect(requestGadgetCreateSessionMenu).toHaveBeenLastCalledWith({
+        prompt,
+        gadgetId: "app-1",
+        gadgetName: EDITOR.name,
+      });
+      expect(exitGadgetRailFullScreen).not.toHaveBeenCalled();
+    });
+
+    it("keeps earlier Replies when Ask in side chat leaves full screen", async () => {
+      await quoteInGadgetSession(EDITOR, "reply", "Card A", navigate);
+      await quoteInGadgetSession(EDITOR, "side_chat", "Card B", navigate);
+
+      const opened = parse(navigate.mock.calls[1][0]);
+      expect(opened.searchParams.get("gadget")).toBeNull();
+      expect(opened.searchParams.get("prompt")).toContain("> Card A\n\n> Card B");
+      expect(requestGadgetCreateSessionMenu).toHaveBeenCalledOnce();
+    });
+
+    it("keeps a quote with an action requested before it", async () => {
+      await openGadgetSession(EDITOR, "Gadget action\n{}", navigate, { deliver: true });
+      await quoteInGadgetSession(EDITOR, "reply", "Card A", navigate);
+
+      const prompt = parse(navigate.mock.calls[1][0]).searchParams.get("prompt") ?? "";
+      expect(prompt).toContain("Gadget action\n{}\n\n> Card A");
+    });
   });
 
   it("links the gadget to the session it opens, so its side panel shows the gadget", async () => {

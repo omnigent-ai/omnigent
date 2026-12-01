@@ -621,8 +621,6 @@ export async function quoteInGadgetSession(
   quote: string,
   navigate: GadgetNavigate,
   railSessionId?: string,
-  /** Text to put before the quote when it opens New session, such as an unsent dock draft. */
-  takeNewSessionDraft: () => string = () => "",
 ): Promise<void> {
   if (railSessionId !== undefined) {
     queueGadgetComposerQuote(railSessionId, kind, quote);
@@ -636,15 +634,22 @@ export async function quoteInGadgetSession(
     await openGadgetInSession(app.id, sessionId, navigate);
     return;
   }
-  const draft = takeNewSessionDraft();
-  const quoted = `${draft === "" ? "" : `${draft}\n\n`}${quote
+  const quoted = quote
     .split("\n")
     .map((line) => `> ${line}`)
-    .join("\n")}\n\n`;
+    .join("\n");
   if (app.permissions.publish) {
-    markPending(app.id);
-    navigate(gadgetBoardNewSessionUrl(app.id, `${composeGadgetSessionPrompt(app)}\n\n${quoted}`));
+    // Quotes add up in the message that starts the gadget session, like requested actions.
+    const requests = addPendingRequest(app.id, quoted);
+    const prompt = `${[composeGadgetSessionPrompt(app), ...requests].join("\n\n")}\n\n`;
+    if (kind === "reply" && gadgetFillsScreen(app.id)) {
+      // The gadget stays full screen; the Create session menu beside it shows the message.
+      navigate(gadgetBoardNewSessionUrl(app.id, prompt, { fullScreen: true }));
+      requestGadgetCreateSessionMenu({ prompt, gadgetId: app.id, gadgetName: app.name });
+      return;
+    }
+    navigate(gadgetBoardNewSessionUrl(app.id, prompt));
     return;
   }
-  navigate(gadgetBoardNewSessionUrl(app.id, composeGadgetContextPrompt(quoted, app)));
+  navigate(gadgetBoardNewSessionUrl(app.id, composeGadgetContextPrompt(`${quoted}\n\n`, app)));
 }

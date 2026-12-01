@@ -1,15 +1,12 @@
-// The reply dock of a gadget filling the screen: Reply adds the selection to a composer over the
-// gadget instead of leaving full screen. It edits the draft of the session behind the gadget, or,
-// with no session yet, a draft that starts the viewer's gadget session.
+// The reply dock of a gadget filling the screen over a session: Reply adds the selection to a
+// composer over the gadget instead of leaving full screen, editing that session's own draft.
 import { create } from "zustand";
 import { useGadgetRailRequest } from "@/lib/gadgetRailTabs";
 
-/** Where the dock's message goes. */
-export type GadgetReplyTarget =
-  /** The session the gadget fills the screen over, whose own draft the dock edits. */
-  | { kind: "session"; sessionId: string }
-  /** No session yet: sending starts the viewer's gadget session beside the gadget. */
-  | { kind: "start" };
+/** The session the gadget fills the screen over, whose draft the dock edits. */
+export interface GadgetReplyTarget {
+  sessionId: string;
+}
 
 interface GadgetReplyDockState {
   gadgetId: string | null;
@@ -26,38 +23,25 @@ export const useGadgetReplyDock = create<GadgetReplyDockState>(() => ({
   queued: [],
 }));
 
-/** The composer entry the dock edits for `target`. */
-export function gadgetReplyComposerKey(gadgetId: string, target: GadgetReplyTarget): string {
-  // A `pending:` entry belongs to no session; its send starts one.
-  return target.kind === "session"
-    ? `gadget-dock:${target.sessionId}`
-    : `pending:gadget-dock:${gadgetId}`;
+/** The composer entry the dock edits for `target`, kept one with the session's draft. */
+export function gadgetReplyComposerKey(target: GadgetReplyTarget): string {
+  return `gadget-dock:${target.sessionId}`;
 }
 
 /**
- * Where Reply from the gadget `app` goes while it fills the screen, or null when the dock doesn't
- * apply: the gadget isn't full screen, the viewer can't write in the session behind it, or there
- * is no session and they can't start the gadget's session (they get New session, as before).
+ * Where Reply from the gadget `app` goes while it fills the screen over `railSessionId`, or null
+ * when the dock doesn't apply: the gadget isn't full screen there, or the viewer can't write in
+ * that session. Beside New session, Reply adds to the message that starts the gadget session.
  */
 export function gadgetReplyDockTarget(
-  app: { id: string; permissions: { publish: boolean } },
+  app: { id: string },
   railSessionId: string | undefined,
-  canEditRailSession: boolean,
+  canWriteRailSession: boolean,
 ): GadgetReplyTarget | null {
-  const rail = useGadgetRailRequest.getState();
-  if (railSessionId !== undefined) {
-    return rail.fullScreenGadgetId === app.id && canEditRailSession
-      ? { kind: "session", sessionId: railSessionId }
-      : null;
-  }
-  return rail.newSessionMaximized && app.permissions.publish ? { kind: "start" } : null;
-}
-
-function sameTarget(first: GadgetReplyTarget | null, second: GadgetReplyTarget): boolean {
-  if (first === null || first.kind !== second.kind) return false;
-  return (
-    first.kind === "start" || (second.kind === "session" && first.sessionId === second.sessionId)
-  );
+  if (railSessionId === undefined || !canWriteRailSession) return null;
+  return useGadgetRailRequest.getState().fullScreenGadgetId === app.id
+    ? { sessionId: railSessionId }
+    : null;
 }
 
 /** Opens the dock for `gadgetId` with `quote` added to its draft. */
@@ -67,7 +51,7 @@ export function addGadgetReplyQuote(
   quote: string,
 ): void {
   useGadgetReplyDock.setState((state) => {
-    const same = state.gadgetId === gadgetId && sameTarget(state.target, target);
+    const same = state.gadgetId === gadgetId && state.target?.sessionId === target.sessionId;
     return {
       gadgetId,
       target,
@@ -90,7 +74,7 @@ export function setGadgetReplyDockExpanded(expanded: boolean): void {
     useGadgetReplyDock.setState({ expanded });
 }
 
-/** Closes the dock; its draft stays with its session (or its pending entry). */
+/** Closes the dock; its draft stays the session's. */
 export function closeGadgetReplyDock(): void {
   useGadgetReplyDock.setState({ gadgetId: null, target: null, expanded: false, queued: [] });
 }
