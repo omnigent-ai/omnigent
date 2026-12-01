@@ -341,6 +341,11 @@ def test_a_floating_pane_shows_its_handle_on_hover_and_lifts_when_pressed(
     _select_view(page, "terminal")
     panes = _main_panes(page)
     agent = _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+    # Alone, the agent's pane row is the card's one toolbar: its split buttons and the switch.
+    lone_row = panes.locator("[data-pane-strip]")
+    expect(lone_row.get_by_role("button", name=re.compile("^Split Right"))).to_be_visible()
+    expect(lone_row.get_by_role("group", name="Switch between chat and terminal")).to_be_visible()
+    expect(page.get_by_role("group", name="Chat pane")).to_be_hidden()
     _split_from(page, panes, agent)
     # The panes are the cards: the session's column draws no card of its own around them.
     expect(page.locator('[data-main-view="terminal"]')).to_have_count(1)
@@ -380,6 +385,31 @@ def test_a_floating_pane_shows_its_handle_on_hover_and_lifts_when_pressed(
     page.wait_for_function(
         "el => parseFloat(el.style.left) === 0", arg=shell_pane.element_handle(), timeout=15_000
     )
+
+
+def test_a_lone_floating_pane_keeps_one_toolbar_row_once_its_split_closes(
+    page: Page, panes_session: tuple[str, str]
+) -> None:
+    """Split in Terminal and close the shell: the agent's pane row keeps the split buttons and
+    the Chat/Terminal switch, and the chat card's own row stays hidden."""
+    base_url, session_id = panes_session
+    _open(page, base_url, session_id, floating=True)
+    _select_view(page, "terminal")
+    panes = _main_panes(page)
+    agent = _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+    _split_from(page, panes, agent)
+    shell_strip = panes.get_by_role("toolbar", name=re.compile(r"^zsh · .* pane$"))
+    shell_strip.click(button="right")
+    # Once the runner reads the shell idle at its prompt, Close Pane ends it without asking.
+    wait_until_shells_read(base_url, session_id, ["idle"])
+    page.get_by_role("menuitem", name="Close Pane").click()
+    expect(panes.get_by_test_id("terminal-view")).to_have_count(1, timeout=30_000)
+
+    lone_row = panes.locator("[data-pane-strip]")
+    expect(lone_row).to_have_count(1)
+    expect(lone_row.get_by_role("button", name=re.compile("^Split Right"))).to_be_visible()
+    expect(lone_row.get_by_role("group", name="Switch between chat and terminal")).to_be_visible()
+    expect(page.get_by_role("group", name="Chat pane")).to_be_hidden()
 
 
 # Records the page's pointer releases and each pointer capture it loses, in order.
