@@ -1490,7 +1490,9 @@ def _harness_credential_rows(config: dict[str, Any], family: str) -> list[_Harne
     return rows
 
 
-def _prompt_install_harness(family: str) -> bool:
+def _prompt_install_harness(
+    family: str, *, label: str | None = None, next_step: str = "credential setup"
+) -> bool:
     """Offer to install an uninstalled harness CLI; return whether to proceed.
 
     Shown when the user drills into a harness whose CLI isn't on PATH. Offers
@@ -1498,7 +1500,11 @@ def _prompt_install_harness(family: str) -> bool:
     command to run manually.
 
     :param family: The harness surface being configured (``"anthropic"`` /
-        ``"openai"`` / ``"pi"``).
+        ``"openai"`` / ``"pi"``), or another install key such as ``"genie"``.
+    :param label: Display name for a key outside the provider families, e.g.
+        ``"Genie"``. ``None`` uses the family's brand label.
+    :param next_step: What the drill-in does after a successful install, e.g.
+        ``"sign-in"``.
     :returns: ``True`` only when the CLI is installed afterward (user chose
         install and it succeeded), so the caller continues to credential
         configuration; ``False`` when the user declines, asks to run it
@@ -1513,7 +1519,7 @@ def _prompt_install_harness(family: str) -> bool:
     )
     from omnigent.onboarding.interactive import console, select
 
-    label = family_label(family)
+    label = label or family_label(family)
     cmd = harness_install_display(family)
     detected_version, range_str = harness_cli_version(family)
     if detected_version is None:
@@ -1532,7 +1538,7 @@ def _prompt_install_harness(family: str) -> bool:
             "I'll run it myself (show the command)",
         ],
         descriptions=[
-            f"Runs `{cmd}`, then continues to credential setup.",
+            f"Runs `{cmd}`, then continues to {next_step}.",
             "Return to the harness picker without installing.",
             "Print the command so you can install it yourself, then return.",
         ],
@@ -2718,31 +2724,27 @@ def _manage_kiro_harness() -> None:
 
 
 def _manage_genie_harness() -> None:
-    """Install hint, sign-in, and workspace status for Genie Code CLI.
+    """Install, sign-in, and workspace status for Genie Code CLI.
 
     Genie signs in through its own onboarding (bare ``genie``), which writes the
     chosen Databricks profile to ``$GENIE_HOME/config.toml``; Omnigent stores no
     Genie credential.
 
-    :returns: None. Side effects: may run ``genie`` in the foreground.
+    :returns: None. Side effects: may run Genie's installer and ``genie`` in the
+        foreground.
     """
     from omnigent.onboarding.harness_install import (
         GENIE_KEY,
         genie_onboarded,
         genie_workspace,
         harness_cli_installed,
-        harness_install_spec,
         harness_login,
     )
     from omnigent.onboarding.interactive import console, select
 
-    if not harness_cli_installed(GENIE_KEY):
-        spec = harness_install_spec(GENIE_KEY)
-        hint = (spec.install_hint if spec else None) or "see the Genie Code CLI docs"
-        console.print(
-            "\n  [bold]Genie CLI not found.[/bold] Install it, then re-open this menu:\n"
-            f"    {hint}\n"
-        )
+    if not harness_cli_installed(GENIE_KEY) and not _prompt_install_harness(
+        GENIE_KEY, label="Genie", next_step="sign-in"
+    ):
         return
 
     status = ""
@@ -3989,7 +3991,7 @@ def _run_configure_harnesses_interactive() -> None:
     the level-1 harness overview. Every harness is shown on a single compact
     row — the harness name on the left, then an aligned ``✓``/``✗`` status
     column (the configured credential, or "Not installed" / "Not configured")
-    — in 0.3 priority order: Claude, Codex, Cursor, OpenCode,
+    — in priority order: Genie, Claude, Codex, Cursor, OpenCode,
     Hermes, Pi, then Antigravity, Qwen Code, Goose, Copilot, Kiro, Kimi Code.
     The actionable hint (install command / next step) renders only for the
     highlighted row, as the selector's description line, so the overview stays
@@ -4033,6 +4035,7 @@ def _run_configure_harnesses_interactive() -> None:
         QWEN_KEY,
         genie_onboarded,
         genie_workspace,
+        harness_cli_binary,
         harness_cli_installed,
         harness_cli_logged_in,
         harness_install_command,
@@ -4132,12 +4135,11 @@ def _run_configure_harnesses_interactive() -> None:
 
         When the binary is on PATH but ``harness_cli_installed`` is False, the
         CLI is installed but on an unsupported version; saying "Not installed"
-        in that case is confusing for a user who knows they have the CLI.
+        in that case is confusing for a user who knows they have the CLI. The
+        binary resolves like the harness does, honouring Pi's and Genie's path
+        overrides.
         """
-        from omnigent._platform import resolve_cli_binary
-
-        spec = harness_install_spec(key)
-        if spec is not None and resolve_cli_binary(spec.binary) is not None:
+        if harness_cli_binary(key) is not None:
             return "Needs upgrade"
         return "Not installed"
 
@@ -4191,6 +4193,24 @@ def _run_configure_harnesses_interactive() -> None:
         from omnigent.onboarding.opencode_auth import opencode_auth_summary
 
         rows: list[tuple[str, str, str, str, str]] = []
+        # Genie Code CLI leads the list. It signs in through its own onboarding,
+        # so the row reports the binary and whether that onboarding has run.
+        if not harness_cli_installed(GENIE_KEY):
+            rows.append(
+                (
+                    _GENIE,
+                    "Genie",
+                    _cli_absence_label(GENIE_KEY),
+                    "missing",
+                    _install_hint(harness_install_display(GENIE_KEY)),
+                )
+            )
+        elif genie_onboarded():
+            _, genie_profile = genie_workspace()
+            genie_label = f"Signed in ({genie_profile})" if genie_profile else "Signed in"
+            rows.append((_GENIE, "Genie", genie_label, "ready", ""))
+        else:
+            rows.append((_GENIE, "Genie", "Not signed in", "warn", _GENIE_SIGN_IN_HINT))
         rows.append(_family_row(ANTHROPIC_FAMILY))
         rows.append(_family_row(OPENAI_FAMILY))
 
@@ -4564,25 +4584,6 @@ def _run_configure_harnesses_interactive() -> None:
                     _install_hint(kimi_hint),
                 )
             )
-
-        # Genie Code CLI signs in through its own onboarding, so the row reports
-        # the binary and whether that onboarding has run.
-        if not harness_cli_installed(GENIE_KEY):
-            rows.append(
-                (
-                    _GENIE,
-                    "Genie",
-                    "CLI not installed",
-                    "missing",
-                    _install_hint(harness_install_display(GENIE_KEY)),
-                )
-            )
-        elif genie_onboarded():
-            _, genie_profile = genie_workspace()
-            genie_label = f"Signed in ({genie_profile})" if genie_profile else "Signed in"
-            rows.append((_GENIE, "Genie", genie_label, "ready", ""))
-        else:
-            rows.append((_GENIE, "Genie", "Not signed in", "warn", _GENIE_SIGN_IN_HINT))
 
         # Custom ACP agents — the generic `acp` harness driving any user-configured
         # ACP-agent command. Each configured agent gets its own overview row
