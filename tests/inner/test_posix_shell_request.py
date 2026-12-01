@@ -187,6 +187,26 @@ def launch_case(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Sim
         retire(timeout=2)
 
 
+def test_owner_loss_retires_bootstrap_even_when_group_signals_are_denied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import signal
+
+    terminate = Mock()
+    monkeypatch.setattr(
+        bootstrap,
+        "os",
+        SimpleNamespace(
+            getpid=lambda: 713260,
+            killpg=Mock(side_effect=PermissionError("group signaling denied")),
+            kill=terminate,
+        ),
+    )
+    with pytest.raises(PermissionError, match="group signaling denied"):
+        bootstrap._abort_group()
+    terminate.assert_called_once_with(713260, signal.SIGKILL)
+
+
 def _launch(case: SimpleNamespace, cwd: Path) -> ShellRequestResult:
     return case.request.run(
         argv=["/bin/sh", "-c", "private-command"],

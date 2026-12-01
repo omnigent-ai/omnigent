@@ -50,6 +50,13 @@ def _handle_command_signal(_signum: int, _frame: object) -> None:
     pass
 
 
+def _abort_group() -> None:
+    try:
+        os.killpg(os.getpid(), signal.SIGKILL)
+    finally:
+        os.kill(os.getpid(), signal.SIGKILL)
+
+
 def _run(control: socket.socket) -> None:
     if os.getpid() <= 1 or os.getpgrp() != os.getpid():
         raise ValueError("Shell bootstrap must own its process group")
@@ -113,7 +120,7 @@ def _run(control: socket.socket) -> None:
                 return
         except (OSError, ValueError):
             pass
-        os.killpg(os.getpid(), signal.SIGKILL)
+        _abort_group()
 
     watcher = threading.Thread(target=watch_owner, name="shell-owner", daemon=True)
     watcher.start()

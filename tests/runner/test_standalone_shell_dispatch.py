@@ -20,8 +20,13 @@ import pytest
 from omnigent.inner import _posix_shell_request as shell_request
 from omnigent.inner._posix_shell_request import StandaloneShellRequest
 from omnigent.inner._proc import process_alive
+from omnigent.inner.async_utils import run_sync_cleanup
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
-from omnigent.inner.os_env import CallerProcessOSEnvironment, _HelperProcessClient
+from omnigent.inner.os_env import (
+    CallerProcessOSEnvironment,
+    _HelperProcessClient,
+    create_os_environment,
+)
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.runner.tool_dispatch import _execute_os_env_tool
 from omnigent.runtime.filesystem_registry import AgentEditFilesystemRegistry
@@ -268,10 +273,12 @@ async def test_real_standalone_failures_keep_the_file_helper_and_never_replay(
         if ending == "owner-lost":
             assert child_pid is not None
             await poll_until_async(cleanup_started.is_set, timeout_s=5)
-            await poll_until_async(
-                lambda: not process_alive(launchers[0].pid) and not process_alive(child_pid),
-                timeout_s=5,
-            )
+            await poll_until_async(lambda: not process_alive(launchers[0].pid), timeout_s=5)
+            if backend == "darwin_seatbelt":
+                # Seatbelt permits self-signaling; the parent owns descendant cleanup.
+                assert process_alive(child_pid)
+            else:
+                await poll_until_async(lambda: not process_alive(child_pid), timeout_s=5)
             assert not cleanup_ran.is_set()
             allow_cleanup.set()
         if ending == "cancel":
@@ -361,11 +368,20 @@ async def test_real_standalone_shells_bound_decoded_output_and_keep_timeout_resu
 ) -> None:
     spec = _spec(tmp_path, backend)
     execute = partial(_execute_os_env_tool, agent_spec=spec)
-    signaled = json.loads(
-        await execute("sys_os_shell", {"command": "trap 'kill 0' EXIT; echo hi", "timeout": 10})
-    )
-    assert signaled["stdout"] == "hi\n", signaled
-    assert signaled["exit_code"] == -signal.SIGTERM and signaled["timed_out"] is False, signaled
+    assert spec.os_env is not None
+    legacy = create_os_environment(spec.os_env)
+    assert legacy is not None
+    command = "trap 'kill 0' EXIT; echo hi"
+    try:
+        expected = await legacy.shell(command, timeout=10)
+    finally:
+        await run_sync_cleanup(legacy.close, component="standalone_shell_compatibility")
+    signaled = json.loads(await execute("sys_os_shell", {"command": command, "timeout": 10}))
+    assert signaled["stdout"] == expected["stdout"] == "hi\n", (signaled, expected)
+    assert signaled["exit_code"] == expected["exit_code"], (signaled, expected)
+    assert signaled["timed_out"] is expected["timed_out"] is False, (signaled, expected)
+    if sys.platform.startswith("linux"):
+        assert signaled["exit_code"] == -signal.SIGTERM, signaled
     assert "may already have run" not in signaled.get("error", ""), signaled
     code = "import os; os.write(1, b'x' * 100100); os.write(2, b'detail'); raise SystemExit(7)"
     result = json.loads(
