@@ -1807,9 +1807,21 @@ describe("grid cell composer shares its session's draft", () => {
     expect(send).toHaveBeenCalledExactlyOnceWith("From the dock, edited", "agent_side", undefined, {
       pinnedConversationId: childId,
     });
-    expect(onSend).toHaveBeenCalledOnce();
+    expect(onSend).toHaveBeenCalledExactlyOnceWith("sent");
     expect(useChatStore.getState().sideChatComposers[dockKey]).toBeUndefined();
     expect(getSessionDraft(childId)).toBeUndefined();
+
+    // The send fails: the session hands the draft back, under the dock's key and to the session.
+    act(() =>
+      conversationRegistry.acquire(childId).setState({
+        sessionStatus: "idle",
+        abortController: new AbortController(),
+        failedSendDraft: { conversationId: childId, text: "From the dock, edited", files: [] },
+      }),
+    );
+    expect(useChatStore.getState().sideChatComposers[dockKey]?.text).toBe("From the dock, edited");
+    expect(input).toHaveValue("From the dock, edited");
+    expect(getSessionDraft(childId)?.text).toBe("From the dock, edited");
   });
 
   it("sends a pasted chip's file with the cell's message, directly", () => {

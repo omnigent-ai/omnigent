@@ -451,8 +451,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   way (the dock's exit button, the gadget toolbar, or **Ask in side chat**) shows
   the same draft in its composer. Escape, or going back into the gadget, folds the
   dock into a `Draft · N quotes` pill; after **Send** it shows Sending…, Working… and
-  Replied with an **Open session** link (nothing for a send that fails, whose
-  draft comes back). A session the viewer can't write in (no
+  Replied with an **Open session** link (Queued first for a reply that waits for
+  the current turn, and nothing for a send that fails, whose draft comes back). A session the viewer can't write in (no
   edit access, or one the session page shows read-only) gets the composer as
   before. Beside New session, with no gadget session yet, Reply also keeps full
   screen: each quote adds to the message that will start the gadget session, which
@@ -722,6 +722,13 @@ inert while the session is unreachable or structurally read-only, such as a Clau
 Code sub-agent. A cell whose managed sandbox is still launching lists no models until
 its host is bound, unlike the full-screen composer, which previews the sandbox's
 catalog.
+- Open a gadget full screen over a session you can write in (its side panel's
+  **Full screen**, or a gadget from the sidebar when you have a gadget session),
+  select text in the gadget, and choose **Reply**: the reply dock opens at the
+  bottom of the gadget with the quote, and later Replies add to it. On a phone the
+  dock is a sheet along the bottom edge. Beside New session (no gadget session
+  yet) there is no dock: **Reply** keeps full screen and adds the quote to the
+  message the **Create session** menu shows.
 
 ## Driving it with the repro environment
 

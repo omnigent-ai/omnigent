@@ -1052,6 +1052,14 @@ describe("gadget session", () => {
       expect(exitGadgetRailFullScreen).not.toHaveBeenCalled();
     });
 
+    it("adds the same quote once, as it does a repeated action request", async () => {
+      await quoteInGadgetSession(EDITOR, "reply", "Card A", navigate);
+      await quoteInGadgetSession(EDITOR, "reply", "Card A", navigate);
+
+      const prompt = parse(navigate.mock.calls[1][0]).searchParams.get("prompt") ?? "";
+      expect(prompt.split("> Card A")).toHaveLength(2);
+    });
+
     it("keeps earlier Replies when Ask in side chat leaves full screen", async () => {
       await quoteInGadgetSession(EDITOR, "reply", "Card A", navigate);
       await quoteInGadgetSession(EDITOR, "side_chat", "Card B", navigate);

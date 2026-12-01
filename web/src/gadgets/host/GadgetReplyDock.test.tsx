@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { serializeReplyDraft } from "@/lib/replyDraft";
 import { useGadgetRailRequest } from "@/lib/gadgetRailTabs";
@@ -26,7 +26,13 @@ const sessionLabels = vi.hoisted(() => ({ value: {} as Record<string, string> })
 vi.mock("@/components/chat/SideChatPane", async () => {
   const { useChatStore: store, EMPTY_SIDE_CHAT_COMPOSER: empty } =
     await import("@/store/chatStore");
-  function StubComposer({ composerKey, onSubmit }: { composerKey: string; onSubmit: () => void }) {
+  function StubComposer({
+    composerKey,
+    onSubmit,
+  }: {
+    composerKey: string;
+    onSubmit: (delivery: "sent" | "queued") => void;
+  }) {
     const composer = store((state) => state.sideChatComposers[composerKey]) ?? empty;
     return (
       <div>
@@ -46,25 +52,40 @@ vi.mock("@/components/chat/SideChatPane", async () => {
             }));
           }}
         />
-        <button type="button" onClick={onSubmit}>
+        <button type="button" onClick={() => onSubmit("sent")}>
           Send
+        </button>
+        <button type="button" onClick={() => onSubmit("queued")}>
+          Queue
         </button>
       </div>
     );
   }
   return {
     SessionDraftComposer: ({
+      sessionId,
       composerKey,
       onSend,
     }: {
+      sessionId: string;
       composerKey: string;
-      onSend: () => void;
+      onSend: (delivery: "sent" | "queued") => void;
     }) => (
       <StubComposer
         composerKey={composerKey}
-        onSubmit={() => {
+        onSubmit={(delivery) => {
+          // As the composer does: it reports the delivery, then sends or queues the message.
+          const text = store.getState().sideChatComposers[composerKey]?.text ?? "";
           store.getState().clearSideChatComposer(composerKey);
-          onSend();
+          onSend(delivery);
+          if (delivery === "queued") {
+            store.setState((current) => ({
+              queuedMessages: [
+                ...current.queuedMessages,
+                { queueId: "q_dock", text, conversationId: sessionId },
+              ],
+            }));
+          }
         }}
       />
     ),
@@ -101,7 +122,7 @@ function quotes(): string[] {
 beforeEach(() => {
   clearSessionDrafts();
   closeGadgetReplyDock();
-  useChatStore.setState({ sideChatComposers: {} });
+  useChatStore.setState({ sideChatComposers: {}, queuedMessages: [] });
   useGadgetRailRequest.setState(initialRail, true);
   entry.state = IDLE;
   sessionLabels.value = {};
@@ -281,6 +302,50 @@ describe("the reply dock over a session", () => {
     entry.state = IDLE;
     view.rerender(<GadgetReplyDock app={app} railSessionId={sessionId} />);
     expect(screen.getByRole("status")).toHaveTextContent("Replied");
+  });
+
+  it("waits for a queued reply's own turn, not the one before it", () => {
+    fillScreenOverSession();
+    entry.state = { ...IDLE, sessionStatus: "running", status: "streaming" };
+    const view = render(<GadgetReplyDock app={app} railSessionId={sessionId} />);
+    const update = (state: Partial<EntryState>) => {
+      entry.state = { ...entry.state, ...state };
+      view.rerender(<GadgetReplyDock app={app} railSessionId={sessionId} />);
+    };
+    replyInSession("Signups climbed");
+
+    fireEvent.click(screen.getByRole("button", { name: "Queue" }));
+    expect(screen.getByRole("status")).toHaveTextContent("Queued");
+    // The turn before it finishes while the reply still waits.
+    update({ sessionStatus: "idle", status: "idle" });
+    expect(screen.getByRole("status")).toHaveTextContent("Queued");
+
+    // The queue sends it, and its own turn runs.
+    act(() => useChatStore.setState({ queuedMessages: [] }));
+    expect(screen.getByRole("status")).toHaveTextContent("Sending…");
+    update({ sessionStatus: "running" });
+    expect(screen.getByRole("status")).toHaveTextContent("Working…");
+    update({ sessionStatus: "idle" });
+    expect(screen.getByRole("status")).toHaveTextContent("Replied");
+  });
+
+  it("folds when focus goes back into the gadget's frame", async () => {
+    fillScreenOverSession();
+    render(<GadgetReplyDock app={app} railSessionId={sessionId} />);
+    replyInSession("Signups climbed");
+    const frame = document.createElement("iframe");
+    document.body.append(frame);
+    try {
+      frame.focus();
+      act(() => {
+        window.dispatchEvent(new Event("blur"));
+      });
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Draft · 1 quote" })).toBeTruthy(),
+      );
+    } finally {
+      frame.remove();
+    }
   });
 
   it("follows edit access while open: revoked, it stops taking replies; granted again, it resumes", () => {

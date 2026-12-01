@@ -282,6 +282,9 @@ interface GridComposerSlots {
   cyclePermissionMode?: () => boolean;
 }
 
+/** Whether a composer's message went out now or waits in the session's queue for its turn. */
+export type ComposerDelivery = "sent" | "queued";
+
 const NO_TAGGED_MENTIONS: TaggedMentions = { files: [], sessions: [] };
 
 // Accurate for every harness: a side chat is a fork that stays out of the main
@@ -908,8 +911,8 @@ function SideChatComposer({
   pending: boolean;
   starting: boolean;
   onStart?: (text: string) => Promise<void>;
-  /** Called when a live tab sends or queues a follow-up. */
-  onSend: () => void;
+  /** Called when a live tab sends (`"sent"`) or queues (`"queued"`) a follow-up. */
+  onSend: (delivery: ComposerDelivery) => void;
   gridComposer?: GridComposerSlots;
   /** The composer entry it edits, for one outside a side chat or grid cell. */
   composerKey?: string;
@@ -1391,7 +1394,7 @@ function SideChatComposer({
       : null;
     const runSkill = (match: { command: string; args: string }) => {
       clearComposer(composerKey);
-      onSend();
+      onSend("sent");
       void sendSlashCommand(match.command.slice(1), match.args, agentId, {
         pinnedConversationId: childId,
       }).finally(refreshLabels);
@@ -1435,7 +1438,7 @@ function SideChatComposer({
     ) {
       clearComposer(composerKey);
       if (gridCell) clearLocalReviewContexts(childId);
-      onSend();
+      onSend("queued");
       enqueueMessage(
         message,
         outgoing,
@@ -1449,7 +1452,7 @@ function SideChatComposer({
     if (isCompactControl(harness, message, outgoing) && rejectBusyCompact(childId)) return;
     clearComposer(composerKey);
     if (gridCell) clearLocalReviewContexts(childId);
-    onSend();
+    onSend("sent");
     void send(message, agentId, outgoing, {
       pinnedConversationId: childId,
       ...(composed.replyDraft ? { replyDraft: composed.replyDraft } : {}),
@@ -1768,7 +1771,7 @@ export function SessionDraftComposer({
   sessionId: string;
   composerKey: string;
   placeholder?: string;
-  onSend: () => void;
+  onSend: (delivery: ComposerDelivery) => void;
 }) {
   useEffect(() => {
     void ensureConversationStreamed(sessionId);

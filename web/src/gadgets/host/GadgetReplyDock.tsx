@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { ChevronDownIcon, Minimize2Icon, PencilLineIcon } from "lucide-react";
 import { computeIsWorking } from "@/components/chat/chatBubbleParts";
-import { SessionDraftComposer } from "@/components/chat/SideChatPane";
+import { SessionDraftComposer, type ComposerDelivery } from "@/components/chat/SideChatPane";
 import { Button } from "@/components/ui/button";
 import { useCanEdit } from "@/hooks/usePermissions";
 import { useConversationEntryState } from "@/hooks/useConversationEntryState";
@@ -226,33 +226,75 @@ function DockHeader({
   );
 }
 
-type SendStatus = "sending" | "working" | "replied";
+type SendStatus = "queued" | "sending" | "working" | "replied";
 
 const SEND_STATUS_TEXT: Record<SendStatus, string> = {
+  queued: "Queued",
   sending: "Sending…",
   working: "Working…",
   replied: "Replied",
 };
 
+interface SentReply {
+  status: SendStatus;
+  /** The session's failed draft when the reply was sent, so only a newer one is this reply's. */
+  failedBefore: unknown;
+  /** For a queued reply: the session's queue then, and once found, the reply's own entry. */
+  queuedBefore?: readonly string[];
+  queueId?: string;
+}
+
 /**
- * How the reply sent from the dock is doing: Sending… until the session's turn runs (the server
- * reports it working), Working… while it runs, then Replied. A send that fails (the session hands
- * its draft back) shows nothing, since the composer has the draft again.
+ * How the reply sent from the dock is doing. A queued reply shows Queued until it leaves the
+ * session's queue, so the turn before it finishing doesn't count as its reply. Then it shows
+ * Sending… until the server reports a turn, Working… while it runs, and Replied after. A send that
+ * fails (the session hands its draft back) shows nothing, since the composer has the draft again.
  */
-function useSendStatus(sessionId: string): { status: SendStatus | null; noteSent: () => void } {
+function useSendStatus(sessionId: string): {
+  status: SendStatus | null;
+  noteSent: (delivery: ComposerDelivery) => void;
+} {
   const state = useConversationEntryState(sessionId);
   const working = computeIsWorking(state.sessionStatus);
   const failed = state.failedSendDraft;
-  const [sent, setSent] = useState<{ status: SendStatus; failedBefore: unknown } | null>(null);
+  const queueKey = useChatStore((store) =>
+    store.queuedMessages
+      .filter((message) => message.conversationId === sessionId)
+      .map((message) => message.queueId)
+      .join(" "),
+  );
+  const [sent, setSent] = useState<SentReply | null>(null);
   useEffect(() => {
     if (sent === null) return;
-    if (failed !== null && failed !== sent.failedBefore) setSent(null);
-    else if (sent.status === "sending" && working) setSent({ ...sent, status: "working" });
-    else if (sent.status === "working" && !working) setSent({ ...sent, status: "replied" });
-  }, [sent, working, failed]);
+    const queued = queueKey === "" ? [] : queueKey.split(" ");
+    if (failed !== null && failed !== sent.failedBefore) {
+      setSent(null);
+    } else if (sent.status === "queued") {
+      // The composer queues the reply right after reporting it, in the same update.
+      const queueId = sent.queueId ?? queued.find((id) => !sent.queuedBefore?.includes(id));
+      if (queueId === undefined || !queued.includes(queueId)) {
+        setSent({ ...sent, status: "sending", queueId: undefined });
+      } else if (queueId !== sent.queueId) {
+        setSent({ ...sent, queueId });
+      }
+    } else if (sent.status === "sending" && working) {
+      setSent({ ...sent, status: "working" });
+    } else if (sent.status === "working" && !working) {
+      setSent({ ...sent, status: "replied" });
+    }
+  }, [sent, working, failed, queueKey]);
   return {
     status: sent?.status ?? null,
-    noteSent: () => setSent({ status: working ? "working" : "sending", failedBefore: failed }),
+    noteSent: (delivery) =>
+      setSent(
+        delivery === "queued"
+          ? {
+              status: "queued",
+              failedBefore: failed,
+              queuedBefore: queueKey === "" ? [] : queueKey.split(" "),
+            }
+          : { status: working ? "working" : "sending", failedBefore: failed },
+      ),
   };
 }
 
