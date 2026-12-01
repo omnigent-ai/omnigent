@@ -119,7 +119,7 @@ const setConversationMuted = vi.hoisted(() => vi.fn());
 vi.mock("@/hooks/useConversations", () => ({
   useProjects: () => projectsQuery.current,
   useResolveOrCreateProjectId: () => resolveOrCreateProjectId,
-  useSetConversationMuted: () => ({ mutate: setConversationMuted }),
+  useSetConversationMuted: () => ({ mutateAsync: setConversationMuted }),
 }));
 vi.mock("@/shell/WorkspacePicker", () => ({
   isNavigablePath: (path: string) => path.startsWith("/"),
@@ -346,7 +346,7 @@ beforeEach(() => {
   mutateAsync.mockReset().mockResolvedValue({ id: "st_new" });
   updateMutateAsync.mockReset().mockResolvedValue({ id: "st_1" });
   resolveOrCreateProjectId.mockReset();
-  setConversationMuted.mockReset();
+  setConversationMuted.mockReset().mockResolvedValue(undefined);
   vi.mocked(agentsHook.useAvailableAgents).mockReturnValue({
     data: AGENTS,
   } as unknown as ReturnType<typeof agentsHook.useAvailableAgents>);
@@ -603,70 +603,128 @@ describe("notifications", () => {
     },
   );
 
-  it.each([false, true])("sends a saved choice only when it changes (%s)", async (change) => {
-    render(
-      <CreateScheduledTaskDialog
-        open
-        onOpenChange={vi.fn()}
-        editingTask={scheduledTask({ notifications: false })}
-      />,
-      supportsNotifications,
-    );
-    const toggle = screen.getByRole("switch", { name: "Notifications" });
-    expect(toggle).not.toBeChecked();
-    if (change) fireEvent.click(toggle);
-    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
-    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
-    const input = updateMutateAsync.mock.calls[0][0].input;
-    if (change) expect(input.notifications).toBe(true);
-    else expect(input).not.toHaveProperty("notifications");
-  });
-
   describe("the session the automation keeps", () => {
-    async function saveWith(
-      before: boolean,
-      { change, kept }: { change: boolean; kept: string | null },
-    ) {
-      const after = change ? !before : before;
-      updateMutateAsync.mockResolvedValue({ id: "st_1", sessionId: kept, notifications: after });
+    const keptTask = (notifications: boolean) =>
+      scheduledTask({ sessionMode: "continue", sessionId: "conv_kept", notifications });
+    const editing = (notifications: boolean, onOpenChange = vi.fn()) =>
       render(
         <CreateScheduledTaskDialog
           open
-          onOpenChange={vi.fn()}
-          editingTask={scheduledTask({
-            sessionMode: "continue",
-            sessionId: "conv_kept",
-            notifications: before,
-          })}
+          onOpenChange={onOpenChange}
+          editingTask={keptTask(notifications)}
         />,
         supportsNotifications,
       );
-      if (change) fireEvent.click(screen.getByRole("switch", { name: "Notifications" }));
-      fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
-      await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
-    }
+    const switchControl = () => screen.getByRole("switch", { name: "Notifications" });
+    const save = () => fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    const sentInput = (call = 0) => updateMutateAsync.mock.calls[call][0].input;
 
     it.each([
-      ["off", true, true],
-      ["on", false, false],
-    ])(
-      "is muted or unmuted like its menu does when notifications go %s",
-      async (_, before, muted) => {
-        await saveWith(before, { change: true, kept: "conv_kept" });
-        await waitFor(() =>
-          expect(setConversationMuted).toHaveBeenCalledWith({ id: "conv_kept", muted }),
-        );
-      },
-    );
+      ["off", true],
+      ["on", false],
+    ])("is muted or unmuted like its menu does when notifications go %s", async (_, before) => {
+      updateMutateAsync.mockResolvedValue({
+        id: "st_1",
+        sessionId: "conv_kept",
+        notifications: !before,
+      });
+      editing(before);
+      expect(switchControl()).toHaveAttribute("aria-checked", String(before));
+      fireEvent.click(switchControl());
+      save();
+      await waitFor(() =>
+        expect(setConversationMuted).toHaveBeenCalledWith({ id: "conv_kept", muted: before }),
+      );
+      expect(sentInput().notifications).toBe(!before);
+    });
 
     it("is left alone when the switch is unchanged", async () => {
-      await saveWith(false, { change: false, kept: "conv_kept" });
+      updateMutateAsync.mockResolvedValue({
+        id: "st_1",
+        sessionId: "conv_kept",
+        notifications: false,
+      });
+      const onOpenChange = vi.fn();
+      editing(false, onOpenChange);
+      expect(switchControl()).toHaveAttribute("aria-checked", "false");
+      save();
+      await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+      expect(sentInput()).not.toHaveProperty("notifications");
       expect(setConversationMuted).not.toHaveBeenCalled();
     });
 
     it("is left alone when the update no longer keeps one", async () => {
-      await saveWith(true, { change: true, kept: null });
+      updateMutateAsync.mockResolvedValue({ id: "st_1", sessionId: null, notifications: false });
+      const onOpenChange = vi.fn();
+      editing(true, onOpenChange);
+      fireEvent.click(switchControl());
+      save();
+      await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
       expect(setConversationMuted).not.toHaveBeenCalled();
+    });
+
+    it("is waited for before the dialog closes", async () => {
+      let finishMute: () => void = () => {};
+      setConversationMuted.mockReturnValueOnce(
+        new Promise<void>((resolve) => {
+          finishMute = resolve;
+        }),
+      );
+      updateMutateAsync.mockResolvedValue({
+        id: "st_1",
+        sessionId: "conv_kept",
+        notifications: false,
+      });
+      const onOpenChange = vi.fn();
+      editing(true, onOpenChange);
+      fireEvent.click(switchControl());
+      save();
+      await waitFor(() => expect(setConversationMuted).toHaveBeenCalledTimes(1));
+      expect(onOpenChange).not.toHaveBeenCalled();
+      finishMute();
+      await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+    });
+
+    it("keeps the dialog open when its mute fails, and Save retries just that step", async () => {
+      setConversationMuted.mockRejectedValueOnce(new Error("Still saving. Try again in a moment."));
+      updateMutateAsync.mockResolvedValue({
+        id: "st_1",
+        sessionId: "conv_kept",
+        notifications: false,
+      });
+      const onOpenChange = vi.fn();
+      const view = editing(true, onOpenChange);
+      fireEvent.click(switchControl());
+      save();
+      expect(await screen.findByTestId("create-error")).toHaveTextContent(
+        "Saved, but couldn't update the notifications of the session this automation keeps",
+      );
+      expect(onOpenChange).not.toHaveBeenCalled();
+
+      // The parent now holds the saved task, so the switch no longer counts as changed.
+      view.rerender(
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={onOpenChange}
+          editingTask={keptTask(false)}
+        />,
+      );
+      save();
+      await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+      expect(sentInput(1)).not.toHaveProperty("notifications");
+      expect(setConversationMuted).toHaveBeenCalledTimes(2);
+      expect(setConversationMuted).toHaveBeenLastCalledWith({ id: "conv_kept", muted: true });
+    });
+
+    it("is never started by an update that fails", async () => {
+      updateMutateAsync.mockRejectedValue(new Error("The update failed."));
+      const onOpenChange = vi.fn();
+      editing(true, onOpenChange);
+      fireEvent.click(switchControl());
+      save();
+      expect(await screen.findByTestId("create-error")).toHaveTextContent("The update failed.");
+      expect(setConversationMuted).not.toHaveBeenCalled();
+      expect(onOpenChange).not.toHaveBeenCalled();
     });
   });
 

@@ -173,6 +173,8 @@ const AUTOMATION_COST_LIMIT_HELP =
   "Each run gets a fresh budget, including when continuing an existing session: its recorded spend at the start of the run plus this amount. Reaching that threshold blocks further model requests and tool calls, but an in-progress response can overshoot it. Leave blank for no automation cost limit. Changes apply to future runs.";
 const AUTOMATION_NOTIFICATIONS_HELP =
   "Turn off to mute the sessions this automation starts: no notifications or unread badges for you. Approval requests still show. A change applies to new sessions and to the session the automation continues; other existing sessions keep their setting.";
+const KEPT_SESSION_MUTE_FAILED =
+  "Saved, but couldn't update the notifications of the session this automation keeps. Save again to retry.";
 const AUTOMATION_CONTROL_TRIGGER_CLASS_NAME =
   "h-9! min-h-9! max-w-full justify-start gap-1.5 rounded-lg border border-input bg-transparent py-2 pr-2 pl-2.5 text-ui leading-5 font-normal md:min-h-9! [&_svg]:p-0! [&>svg:last-child]:ml-auto [&>svg:last-child]:text-muted-foreground [&>svg:last-child]:opacity-100 [&_[data-testid$='-agent-model-value']]:font-normal";
 const AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME = `${AUTOMATION_CONTROL_TRIGGER_CLASS_NAME} border-transparent`;
@@ -544,6 +546,8 @@ export function CreateScheduledTaskDialog({
   const [workspace, setWorkspace] = useState<string>("");
   const [baseBranch, setBaseBranch] = useState<string | null>(null);
   const [notifications, setNotifications] = useState(true);
+  // The task saved but its kept session's mute didn't, so the next Save retries that step.
+  const [keptSessionMuteOwed, setKeptSessionMuteOwed] = useState(false);
   // When on, each fire runs in a FRESH managed sandbox (execution_target =
   // "managed_sandbox") instead of a connected host. Catalog-backed providers
   // offer repository selection instead of browsing a connected host.
@@ -630,6 +634,7 @@ export function CreateScheduledTaskDialog({
       typedSinceOpenRef.current = false;
       typeDrafts.current = {};
       setSourceSwitch(null);
+      setKeptSessionMuteOwed(false);
       editSourceDrafts.current = {};
       setSwitchedWorkerSettings(null);
       setSwitchedWorkerPlacement(null);
@@ -1718,6 +1723,7 @@ export function CreateScheduledTaskDialog({
     setHostId("");
     setWorkspace("");
     setNotifications(true);
+    setKeptSessionMuteOwed(false);
     resetMenus();
     setSandboxMode(false);
     setProjectChoice(null);
@@ -1818,14 +1824,21 @@ export function CreateScheduledTaskDialog({
             ...(agentChanged && effectiveAgentId !== null ? { agentId: effectiveAgentId } : {}),
           },
         });
-        // The session it keeps isn't started again, so the new setting reaches it here,
-        // the same way as Mute or Unmute in that session's menu.
-        if (input.notifications !== undefined && updated.sessionId) {
-          setConversationMuted.mutate({
-            id: updated.sessionId,
-            muted: updated.notifications === false,
-          });
+        // The session it keeps isn't started again, so the new setting reaches it here, as
+        // Mute and Unmute in its menu do. Awaited, and owed until it lands, so a failure
+        // keeps the dialog open and Save retries it even once the switch counts as unchanged.
+        if (updated.sessionId && (input.notifications !== undefined || keptSessionMuteOwed)) {
+          setKeptSessionMuteOwed(true);
+          try {
+            await setConversationMuted.mutateAsync({
+              id: updated.sessionId,
+              muted: updated.notifications === false,
+            });
+          } catch {
+            throw new Error(KEPT_SESSION_MUTE_FAILED);
+          }
         }
+        setKeptSessionMuteOwed(false);
       } else {
         if (effectiveAgentId === null) return;
         const scheduleTemplateId = initialTrigger ? undefined : initialTemplateId;

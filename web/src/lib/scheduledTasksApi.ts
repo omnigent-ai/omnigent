@@ -256,7 +256,7 @@ export interface UpdateScheduledTaskInput {
   permissionMode?: string | null;
   /** Omit to preserve the cost limit; null removes it for future runs. */
   maxCostUsd?: number | null;
-  /** Applies to new sessions and the continued session; other sessions keep their mute. */
+  /** Applies to sessions started afterward; existing sessions keep their mute preference. */
   notifications?: boolean;
   /** Replaces the MCP services; `[]` clears them. */
   mcpServices?: string[];
