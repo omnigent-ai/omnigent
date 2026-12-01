@@ -14,6 +14,21 @@ import { setOmnigentHostConfig, type GadgetFrameHostProps } from "@/lib/host";
 import { resetGadgetRailRequests, useGadgetRailRequest } from "@/lib/gadgetRailTabs";
 import { forgetGadgetSessionStarts, setGadgetSessionStarting } from "./gadgetSession";
 
+// The New automation form needs the server's agents and hosts; here it only shows its draft.
+vi.mock("../ui/CreateGadgetAutomationDialog", () => ({
+  CreateGadgetAutomationDialog: ({
+    draft,
+  }: {
+    draft: { name: string; prompt: string; schedule?: string };
+  }) => (
+    <div role="dialog" aria-label="New automation">
+      <span data-testid="automation-name">{draft.name}</span>
+      <span data-testid="automation-prompt">{draft.prompt}</span>
+      <span data-testid="automation-schedule">{draft.schedule ?? ""}</span>
+    </div>
+  ),
+}));
+
 class FakePort {
   postMessage = vi.fn();
   addEventListener = vi.fn();
@@ -391,6 +406,29 @@ describe("GadgetFrame", () => {
 
       expect(useGadgetRailRequest.getState().createSessionMenuRequested).toBe(true);
       expect(useGadgetRailRequest.getState().createSessionReview).toBeNull();
+    });
+
+    it("opens New automation over the gadget, even when asked for a new tab", () => {
+      const opened = vi.spyOn(window, "open").mockImplementation(() => null);
+      const { call } = connectAndClick();
+
+      call("navigation.v1.newAutomation", {
+        name: "Next step from Team board",
+        prompt: "Check the error rate.",
+        schedule: "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+        display: "tab",
+      });
+
+      expect(opened).not.toHaveBeenCalled();
+      expect(screen.getByRole("dialog", { name: "New automation" })).toBeInTheDocument();
+      expect(screen.getByTestId("automation-name")).toHaveTextContent("Next step from Team board");
+      // The prompt names the gadget it came from, so the run can reach it.
+      expect(screen.getByTestId("automation-prompt")).toHaveTextContent(
+        /Check the error rate\..*"Team board" \(gadget_id app-1\)/,
+      );
+      expect(screen.getByTestId("automation-schedule")).toHaveTextContent(
+        "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+      );
     });
 
     it("opens a page in a new tab under the deployment's base path", () => {
