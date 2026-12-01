@@ -214,6 +214,10 @@ the header menu), and each place is a separate entry point.
   on each run that started a session: a run that succeeds while the page is open
   is marked unread, and opening its session from the run row clears it there and
   in the sidebar.
+- `background-work-notifications`: Settings → General → **Wait for background
+  work before notifying** holds a finished turn's notification and unread dot
+  while the session's background work outlives the turn, then delivers them
+  once it ends. Approvals, questions, failures and Mark as unread are not held.
 - `project`: **Move session → Projects** in the sidebar (Add to project in the header) puts a session in a
   project folder from the row menu, the header menu, or the header's folder tag.
   Agents file sessions the same way with `sys_session_update` (see
@@ -595,6 +599,19 @@ behaves as muted above, and the folder header shows a muted bell. A member
 session's own menu reads Muted with project; choose Unmute project to undo.
 Sessions outside the project, such as one coordinating it, still notify.
 The item appears only on servers that advertise `project_mute` in `/v1/info`.
+
+**Wait for background work:** Settings → General → Notifications →
+**Wait for background work before notifying** (off by default, saved per
+browser). While it is on, a turn that ends with background work still running
+(the row's grey terminal icon: a background shell, agent or MCP task, or a Codex
+goal) raises no notification, adds nothing to the app badge, and shows that icon
+instead of the unread dot. Once the work ends, the dot appears and, after the
+usual 10-second settle, one notification. Resuming the session, its runner going
+offline, muting or archiving it, or reading it drops the held notification.
+Mark all as read skips a held session, as it skips a running one.
+Sub-agents and async waits already show the session as running, so their parent
+never notifies early. Approvals, questions, failed turns and Mark as unread
+notify or show as before. Turning the setting off releases held notifications.
 
 **Project folder:** right-click its header or open its three-dot menu, then
 choose Rename project. Start typing as soon as the dialog opens. Or double-click
@@ -1157,6 +1174,11 @@ plain `uv run pytest`, which starts a private server for the test.
   in `web/src/shell/Sidebar.readStateActions.test.tsx`. Right-click read-state
   actions need a manual check: mark an idle row unread, expect its dot, then
   choose Mark as read and expect it cleared.
+- **`background-work-notifications`:**
+  `tests/e2e_ui/sessions/test_background_work_notifications.py::test_turn_end_waits_for_background_work`
+  posts `external_background_work` reports for the session, the way a native
+  runner does. The setting's persistence is in `web/src/pages/SettingsPage.test.tsx`;
+  release, drop and prompt cases are in `web/src/hooks/useIdleNotifications.test.tsx`.
 - **`unread`, bulk selection:** coverage in
   `web/src/shell/Sidebar.readStateActions.test.tsx`, without a browser test. Select
   idle sessions with at least one unread row, choose Mark as read, and expect
