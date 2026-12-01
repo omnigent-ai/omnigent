@@ -18,13 +18,18 @@ import os
 import socket
 import threading
 import uuid
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
 from itertools import batched
 from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, TypeVar
 
 from omnigent.db.db_models import SqlProject, current_workspace_id
-from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker
+from omnigent.db.utils import (
+    get_or_create_engine,
+    make_named_managed_session_maker,
+    thread_handoff_context,
+)
 from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore, parse_id
@@ -52,6 +57,9 @@ _logger = logging.getLogger(__name__)
 
 #: Most ticket batches one project delete removes, so a delete request stays bounded.
 PROJECT_DELETE_MAX_BATCHES = 50
+#: Longest a project delete waits for its beta rows; the deleted-project sweep removes
+#: whatever it leaves.
+PROJECT_DELETE_BETA_SECONDS = 5.0
 #: Seconds between beta retention runs (the expiry purge, then the deleted-project sweep).
 BETA_RETENTION_INTERVAL_SECONDS = 600.0
 #: Most project ids one ``shared_with_me`` call asks for.
@@ -160,6 +168,10 @@ class FactoryRuntime:
         self._cost_callbacks: list[Callable[[SessionCostDelta], None]] = []
         self._turn_callbacks: list[Callable[[SessionTurnEnd], None]] = []
         self._unregister_hooks: Callable[[], None] | None = None
+        self._beta_cleanup: threading.Thread | None = None
+        #: How often a project delete left its beta rows to the sweep, by reason:
+        #: ``failed``, ``timed_out`` or ``skipped`` (an earlier cleanup still running).
+        self.beta_cleanup_left: Counter[str] = Counter()
 
     def enabled_for(self, owner_id: str | None) -> bool:
         """Whether the ``factory`` flag is on for *owner_id*. Runs no query."""
@@ -508,6 +520,9 @@ class FactoryRuntime:
         leaves no rows behind. Each store is cleared in bounded batches; beta rows a
         call doesn't reach are left to the deleted-project sweep.
 
+        The beta rows go last and never fail or hold up the delete; see
+        :meth:`_delete_beta_rows`.
+
         :returns: ``False`` when tickets remain after this call's batches, so the
             caller must keep the project row and try again; otherwise ``True``.
         """
@@ -521,10 +536,66 @@ class FactoryRuntime:
                 return False
         self.identities.delete_project_identities(project.id)
         self._access_provider.on_project_deleted(project)
-        for _ in range(PROJECT_DELETE_MAX_BATCHES):
-            if not self.beta.delete_project(project.id):
-                break
+        self._delete_beta_rows(project.id)
         return True
+
+    def _delete_beta_rows(self, project_id: str) -> None:
+        """Remove a deleted project's beta rows, best effort and time-bounded.
+
+        The beta tier never blocks a core path, so the project's delete goes on whatever
+        happens here. An error, a store slower than :data:`PROJECT_DELETE_BETA_SECONDS`,
+        or a cleanup still running from an earlier delete each leave the rows to the
+        deleted-project sweep, and each is logged and counted in
+        :attr:`beta_cleanup_left`.
+        """
+
+        def clean() -> None:
+            try:
+                for _ in range(PROJECT_DELETE_MAX_BATCHES):
+                    if not self.beta.delete_project(project_id):
+                        break
+            except Exception:
+                with self._lock:
+                    self.beta_cleanup_left["failed"] += 1
+                _logger.exception(
+                    "Factory beta cleanup failed for deleted project %s;"
+                    " the deleted-project sweep removes its rows",
+                    project_id,
+                )
+
+        # The worker keeps this request's workspace and identity scope.
+        worker = threading.Thread(
+            target=thread_handoff_context().run,
+            args=(clean,),
+            name="factory-beta-delete",
+            daemon=True,
+        )
+        with self._lock:
+            running = self._beta_cleanup
+            busy = running is not None and running.is_alive()
+            if busy:
+                self.beta_cleanup_left["skipped"] += 1
+            else:
+                self._beta_cleanup = worker
+                # Started under the lock, so a concurrent delete sees it running.
+                worker.start()
+        if busy:
+            _logger.warning(
+                "Factory beta cleanup for deleted project %s skipped while an earlier one"
+                " runs; the deleted-project sweep removes its rows",
+                project_id,
+            )
+            return
+        worker.join(PROJECT_DELETE_BETA_SECONDS)
+        if worker.is_alive():
+            with self._lock:
+                self.beta_cleanup_left["timed_out"] += 1
+            _logger.warning(
+                "Factory beta cleanup for deleted project %s took over %.0fs; the delete"
+                " goes on, and the deleted-project sweep removes what's left",
+                project_id,
+                PROJECT_DELETE_BETA_SECONDS,
+            )
 
     def start_beta_retention(self, *, enabled: Callable[[], bool]) -> asyncio.Task[None] | None:
         """Start beta retention when Factory is on deployment-wide, else return ``None``.

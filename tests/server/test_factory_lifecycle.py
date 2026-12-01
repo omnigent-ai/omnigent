@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import threading
+import time
 import uuid
+from collections import Counter
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, cast
@@ -15,12 +18,14 @@ import pytest_asyncio
 import sqlalchemy as sa
 from fastapi import FastAPI
 
+from omnigent.db.db_models import workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Project
 from omnigent.factory import runtime as runtime_module
 from omnigent.factory.beta import kinds
 from omnigent.factory.beta.kinds import DocKind
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
+from omnigent.factory.beta.workers import run_sweep
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import FactoryRuntime
@@ -194,6 +199,89 @@ async def test_deleting_a_factory_project_removes_its_data_first(
     # A project that was turned off still leaves nothing behind; other projects keep theirs.
     assert set(_factory_rows(db_uri, project_id).values()) == {0}
     assert all(_factory_rows(db_uri, other_id).values())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trouble", ["failing", "slow"])
+async def test_a_beta_store_in_trouble_never_holds_up_a_project_delete(
+    client_for: Any,
+    db_uri: str,
+    beta_doc_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+    trouble: str,
+) -> None:
+    """The beta step is best effort: the project and its core data go regardless, and
+    the deleted-project sweep removes the beta rows later."""
+    monkeypatch.setattr(runtime_module, "PROJECT_DELETE_BETA_SECONDS", 0.2)
+    app, client = client_for("factory")
+    factory = app.state.factory
+    project_id, other_id = await _create_project(client), await _create_project(client)
+    for target in (project_id, other_id):
+        _seed(db_uri, target, namespace="on")
+    beta_rows = _factory_rows(db_uri, project_id)["beta_factory_docs"]
+    assert beta_rows
+    original = SqlAlchemyBetaFactoryStore.delete_project
+    release = threading.Event()
+
+    def in_trouble(self: SqlAlchemyBetaFactoryStore, _project_id: str) -> int:
+        if trouble == "failing":
+            raise sa.exc.OperationalError("DELETE", {}, Exception("beta tables missing"))
+        release.wait(5)
+        return 0
+
+    monkeypatch.setattr(SqlAlchemyBetaFactoryStore, "delete_project", in_trouble)
+    started = time.monotonic()
+    response = await client.delete(f"/v1/projects/{project_id}")
+    assert response.status_code == 200, response.text
+    assert time.monotonic() - started < 3
+    assert (await client.get(f"/v1/projects/{project_id}")).status_code == 404
+    left = _factory_rows(db_uri, project_id)
+    assert left.pop("beta_factory_docs") == beta_rows
+    assert set(left.values()) == {0}
+    if trouble == "failing":
+        assert factory.beta_cleanup_left == Counter(failed=1)
+    else:
+        # A second delete while the first cleanup still runs skips it rather than queueing.
+        assert (await client.delete(f"/v1/projects/{other_id}")).status_code == 200
+        assert factory.beta_cleanup_left == Counter(timed_out=1, skipped=1)
+        release.set()
+        factory._beta_cleanup.join(5)
+
+    monkeypatch.setattr(SqlAlchemyBetaFactoryStore, "delete_project", original)
+    sweeper = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _project: True)
+    try:
+        run_sweep(sweeper, holder="test-sweep")
+    finally:
+        sweeper.close()
+    assert _factory_rows(db_uri, project_id)["beta_factory_docs"] == 0
+
+
+def test_the_beta_cleanup_runs_in_the_deleting_workspace(db_uri: str, beta_doc_kind: str) -> None:
+    project_id = uuid.uuid4().hex
+    beta = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _project: True)
+    runtime = FactoryRuntime(
+        db_uri, enabled_for=lambda _owner: True, access_provider=OwnerOnlyProjectAccessProvider()
+    )
+    try:
+        for workspace in (0, 7):
+            with workspace_scope(workspace):
+                assert beta.put_doc(project_id, beta_doc_kind, "k", {"v": workspace})
+        with workspace_scope(7):
+            runtime._delete_beta_rows(project_id)
+        assert runtime.beta_cleanup_left == Counter()
+        with get_or_create_engine(db_uri).connect() as conn:
+            left = conn.execute(
+                sa.text(
+                    "SELECT workspace_id, COUNT(*) FROM beta_factory_docs"
+                    " WHERE project_id = :project GROUP BY workspace_id"
+                ),
+                {"project": bytes.fromhex(project_id)},
+            ).all()
+        # Only workspace 7's rows went; the worker kept the caller's scope.
+        assert [workspace for workspace, _count in left] == [0]
+    finally:
+        beta.close()
+        runtime.close()
 
 
 def test_a_factory_project_needs_the_flag_and_the_opt_in() -> None:
