@@ -44,9 +44,11 @@ LEAD_IDENTITY_UUID = "00000000000000000000000000000001"
 #: The Lead's id in the API, kept from earlier releases so stored links stay valid.
 LEAD_IDENTITY_ID = "orchestrator"
 LEAD_NAME = "Lead"
-#: Factory settings naming identities: the one that receives routed events, and the
-#: retired ones (``{identity_id: {"retired_at": ..., "reason": ...}}``).
+#: Factory settings naming identities: the one that receives routed events, the one
+#: that reviews the project's work, and the retired ones
+#: (``{identity_id: {"retired_at": ..., "reason": ...}}``).
 ROUTER_SETTING = "router_identity"
+REVIEWER_SETTING = "reviewer_identity"
 RETIRED_SETTING = "retired_roles"
 RETIRE_REASON_MAX_CHARS = 200
 #: Most identities a project may define besides its Lead, retired ones included.
@@ -211,6 +213,25 @@ def _require_attributable(project: SqlProject, actor_user_id: str | None) -> Non
         raise OmnigentError(
             "Only a signed-in person can change identities", code=ErrorCode.FORBIDDEN
         )
+
+
+def protected_identities(settings: Mapping[str, Any]) -> dict[str, str]:
+    """The identities only the owner, in person, edits, by stored id, each with what
+    it is: the Lead, and the router and Reviewer the owner chose in *settings*."""
+    protected = {LEAD_IDENTITY_UUID: "the Lead"}
+    for key, role in (
+        (ROUTER_SETTING, "the identity that receives the project's routed events"),
+        (REVIEWER_SETTING, "the project's Reviewer"),
+    ):
+        chosen = settings.get(key)
+        if isinstance(chosen, str):
+            protected.setdefault(chosen, role)
+    return protected
+
+
+def _settings(project: SqlProject) -> dict[str, Any]:
+    settings = decode_config(project.config).get(FACTORY_CONFIG_KEY)
+    return settings if isinstance(settings, dict) else {}
 
 
 def identity_key(identity_id: str | None) -> str | None:
@@ -499,9 +520,10 @@ class SqlAlchemyProjectIdentityStore:
     ) -> ProjectIdentity | None:
         """Change the given fields; *session_overrides* replaces the whole overlay.
 
-        An agent (*by_agent*) may edit only identities an agent created, and never
-        their owner-only overrides. The Lead keeps its name, and only the owner
-        changes its charter.
+        Only the owner, in person, edits a protected identity: the Lead, or the router
+        or Reviewer the project's settings name, read under the project's lock. An
+        agent (*by_agent*) may edit only identities an agent created, and never their
+        owner-only overrides. The Lead keeps its name.
 
         :returns: The identity, or ``None`` when it doesn't exist.
         """
@@ -519,6 +541,8 @@ class SqlAlchemyProjectIdentityStore:
             row = session.get(SqlProjectIdentity, key)
             if row is None:
                 return None
+            if (role := protected_identities(_settings(project)).get(row.id)) is not None:
+                _require_owner_in_person(project, actor_user_id, by_agent, [role], "edit")
             if by_agent and row.created_by_session_id is None:
                 raise OmnigentError(
                     "Agents can't edit an identity a person created", code=ErrorCode.FORBIDDEN
@@ -533,12 +557,6 @@ class SqlAlchemyProjectIdentityStore:
                     )
                 row.name = stored_name
             if stored_instructions is not None and stored_instructions != row.instructions:
-                if row.id == LEAD_IDENTITY_UUID:
-                    _require_owner(
-                        project,
-                        actor_user_id,
-                        "change the Lead's charter, its project-specific instructions",
-                    )
                 row.instructions = stored_instructions
             if session_overrides is not None:
                 _require_owner_in_person(
@@ -601,7 +619,8 @@ class SqlAlchemyProjectIdentityStore:
         by_agent: bool = False,
     ) -> bool:
         """Delete one identity, the Lead included, and the settings that name it.
-        Only the owner may, and an agent (*by_agent*) only one an agent created.
+        Only the owner may, in person: never an agent (*by_agent*), even for one an
+        agent created.
 
         :returns: ``False`` when it was already gone.
         """
@@ -612,14 +631,14 @@ class SqlAlchemyProjectIdentityStore:
         def write(session: Session) -> bool:
             require_active_account(session, actor_user_id)
             project = _locked_project(session, key[1])
-            _require_owner(project, actor_user_id, "delete an identity")
+            if by_agent or project.user_id != actor_user_id:
+                raise OmnigentError(
+                    "Only the project owner, in person, can delete an identity",
+                    code=ErrorCode.FORBIDDEN,
+                )
             row = session.get(SqlProjectIdentity, key)
             if row is None:
                 return False
-            if by_agent and row.created_by_session_id is None:
-                raise OmnigentError(
-                    "Agents can't delete an identity a person created", code=ErrorCode.FORBIDDEN
-                )
             session.delete(row)
             _forget_identity(project, row.id)
             return True

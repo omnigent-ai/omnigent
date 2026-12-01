@@ -89,9 +89,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
     router = APIRouter(include_in_schema=False)
     reader = Annotated[FactoryCaller, Depends(gate(access))]
     manager = Annotated[FactoryCaller, Depends(gate(access, min_level=LEVEL_MANAGE))]
-    # Owner-only actions check projects.user_id in the service, which refuses a Manager
-    # with 403 like any caller who can see the project; no level stands for the owner.
-    owner = Annotated[FactoryCaller, Depends(gate(access))]
+    # Each action checks the project's owner itself, by id rather than by level.
     owner_in_person = Annotated[FactoryCaller, Depends(gate(access, human_only=True))]
     identities_path = "/projects/{project_id}/identities"
     identity_path = identities_path + "/{identity_id}"
@@ -136,7 +134,8 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
     ) -> dict[str, Any]:
         """Rename an identity, or change its project-specific instructions or overrides.
 
-        Manager or more; the Lead's charter and owner-only overrides need the owner.
+        Manager or more. Owner-only overrides need the owner, and the Lead, router and
+        Reviewer need the owner in person.
         """
         return await run(
             request,
@@ -148,9 +147,9 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
 
     @router.delete(identity_path)
     async def delete_identity(
-        request: Request, identity_id: IdentityId, caller: owner
+        request: Request, identity_id: IdentityId, caller: owner_in_person
     ) -> dict[str, Any]:
-        """Delete an identity, the Lead included; the owner only."""
+        """Delete an identity, the Lead included; the owner only, in person."""
         return await run(request, caller, identities.delete_identity, identity_id)
 
     @router.post(identity_path + "/retire")
