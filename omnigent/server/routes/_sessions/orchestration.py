@@ -13150,6 +13150,9 @@ async def _create_session_from_existing_agent(
     created_by: Conversation | None = None,
     launched_by_scheduled_task_id: str | None = None,
     mute_launched_session: bool = False,
+    on_persisted: (
+        Callable[[str, Conversation | None, Callable[[], Awaitable[None]] | None], None] | None
+    ) = None,
 ) -> tuple[SessionResponse, Conversation, SessionCreateInput]:
     """
     Create a session bound to an already-registered agent.
@@ -13190,6 +13193,9 @@ async def _create_session_from_existing_agent(
         is in, if any, stamped as the worker's ``SCHEDULED_TASK_LAUNCH_LABEL_KEY``.
     :param mute_launched_session: Whether that automation's notifications are off, so
         the worker starts muted for ``user_id``.
+    :param on_persisted: Told the persisted session's id, its conversation and a
+        coroutine function removing a worktree made for it, so the caller can undo
+        a create that fails after persistence.
     :returns: The newly created session snapshot, its conversation row, and
         the request body after project defaults were applied.
     :raises OmnigentError: 404 if no agent matches ``body.agent_id``;
@@ -13965,6 +13971,7 @@ async def _create_session_from_existing_agent(
             agent_for_user, agent_store, artifact_store, agent, user_id
         )
 
+    persisted: Conversation | None = None
     try:
         # Include spec-seeded defaults before create; overflow must not leave a session.
         encode_session_overrides(
@@ -13997,14 +14004,9 @@ async def _create_session_from_existing_agent(
                 harness_override=harness_override,
                 **snapshot_kwargs,
             )
+            persisted = conv
             if workflow is not None:
-                try:
-                    await initialize_workflow_plan(
-                        conversation_store, conv, workflow, user_id=user_id
-                    )
-                except Exception:
-                    await conversation_store.delete_conversation(conv.id)
-                    raise
+                await initialize_workflow_plan(conversation_store, conv, workflow, user_id=user_id)
             if body.sibling_source_id is not None:
                 from omnigent.server.session_families import complete_sibling_creation
 
@@ -14037,6 +14039,17 @@ async def _create_session_from_existing_agent(
             )
         raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
     except Exception:
+        # A step after the insert failed, so leave no session behind for a retry to
+        # duplicate.
+        if persisted is not None:
+            try:
+                await conversation_store.delete_conversation(persisted.id)
+            except Exception:  # noqa: BLE001 — best effort; the create's own error propagates
+                _logger.warning(
+                    "Failed to delete conversation during failed create: session=%s",
+                    persisted.id,
+                    exc_info=True,
+                )
         # Broad catch is intentional: ANY create_conversation failure
         # (integrity error, name clash, ...) must trigger orphan-worktree
         # cleanup before the error propagates. We re-raise unchanged
@@ -14075,6 +14088,26 @@ async def _create_session_from_existing_agent(
         created_by_session_id=created_by_session_id,
     )
     telemetry.set_session_id(conv.id)
+    if on_persisted is not None:
+        # The caller undoes a create that fails from here on, including the
+        # worktree made for it.
+
+        async def remove_created_worktree() -> None:
+            if (
+                created_worktree_path is not None
+                and body.host_id is not None
+                and git_branch is not None
+            ):
+                await _remove_session_worktree_best_effort(
+                    host_id=body.host_id,
+                    worktree_path=created_worktree_path,
+                    branch=git_branch,
+                    delete_branch=body.git is None or not body.git.existing_branch,
+                    host_registry=getattr(request.app.state, "host_registry", None),
+                    reason="create-rollback",
+                )
+
+        on_persisted(conv.id, conv, remove_created_worktree)
 
     if _native_smart_routing:
         # Surface the create-time pick as a transcript card, so the user sees

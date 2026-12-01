@@ -494,39 +494,56 @@ async def test_create_failure_never_removes_existing_worktree(
 
 
 @pytest.mark.parametrize(
-    "bundled,failure_stage", [(False, "persistence"), (True, "persistence"), (True, "profile")]
+    "bundled,failure_stage",
+    [
+        (False, "persistence"),
+        (True, "persistence"),
+        (False, "profile"),
+        (True, "profile"),
+        (False, "snapshot"),
+    ],
 )
 async def test_create_failure_rolls_back_omnigent_created_worktree(
     register_worktree_host: RegisterHost,
     client: httpx.AsyncClient,
+    db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     bundled: bool,
     failure_stage: str,
 ) -> None:
-    """A create_conversation failure DOES clean up an Omnigent-made worktree.
+    """A create that fails DOES clean up an Omnigent-made worktree.
 
     The counterpart to the data-loss guard: when Omnigent creates the
     worktree (the ``git`` path) and persistence then fails, the orphan
     worktree it just made must be force-removed. Proves the narrowed
     rollback guard (gated on Omnigent having created a worktree) still
-    fires for the case it is meant to clean up.
+    fires for the case it is meant to clean up. A failure after the
+    session was stored (its profile record, or the response snapshot)
+    removes the session too, so no half-made session stays listed.
     """
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes.sessions import routes_core
     from omnigent.stores.conversation_store.sqlalchemy_store import (
         SqlAlchemyConversationStore,
     )
 
     cap = register_worktree_host()
     agent = await create_test_agent(client, name="wt-rollback-agent")
+    stored: list[str] = []
 
     def _boom(*args: Any, **kwargs: Any) -> Any:
         raise RuntimeError("simulated create_conversation failure")
 
+    async def _boom_after_storing(_first: Any, session_id: str, *args: Any, **kwargs: Any) -> Any:
+        stored.append(session_id)
+        _boom()
+
     if failure_stage == "profile":
-        from unittest.mock import AsyncMock
-
-        from omnigent.server.routes.sessions import routes_core
-
-        monkeypatch.setattr(routes_core, "record_profile", AsyncMock(side_effect=_boom))
+        monkeypatch.setattr(
+            routes_core if bundled else orchestration, "record_profile", _boom_after_storing
+        )
+    elif failure_stage == "snapshot":
+        monkeypatch.setattr(orchestration, "_get_session_snapshot", _boom_after_storing)
     else:
         monkeypatch.setattr(SqlAlchemyConversationStore, "create_conversation", _boom)
 
@@ -541,6 +558,9 @@ async def test_create_failure_rolls_back_omnigent_created_worktree(
     assert len(cap.remove) == 1, f"expected a create-rollback remove frame, got {cap.remove}"
     assert cap.remove[0].branch == "feature/orphan"
     assert cap.remove[0].delete_branch is True
+    assert len(stored) == (0 if failure_stage == "persistence" else 1)
+    store = SqlAlchemyConversationStore(db_uri)
+    assert [store.get_conversation(session_id) for session_id in stored] == [None] * len(stored)
 
 
 @pytest.mark.parametrize("bundled", [False, True])

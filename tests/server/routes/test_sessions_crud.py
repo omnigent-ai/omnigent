@@ -94,6 +94,55 @@ async def test_creating_client_surface_survives_create_child_and_fork(
     assert fork_row.labels[CLIENT_SURFACE_LABEL_KEY] == "web"
 
 
+async def test_failed_child_create_is_released_from_its_runner(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A child create that fails after storing its session drops it from its runner too."""
+    from omnigent.server.routes._sessions import orchestration
+
+    store = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(client, name="released-child")
+    parent = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert parent.status_code == 201, parent.text
+    parent_id = parent.json()["id"]
+    store.set_runner_id(parent_id, "parent-runner")
+    runner_requests: list[tuple[str, str]] = []
+
+    def _capture(request: httpx.Request) -> httpx.Response:
+        runner_requests.append((request.method, request.url.path))
+        return httpx.Response(200, json={})
+
+    fake_runner = httpx.AsyncClient(
+        transport=httpx.MockTransport(_capture),
+        base_url="http://runner",
+    )
+
+    async def _get_runner(*_: Any, **__: Any) -> httpx.AsyncClient:
+        return fake_runner
+
+    stored: list[str] = []
+
+    async def _failing_snapshot(_store: Any, session_id: str, *_: Any, **__: Any) -> Any:
+        stored.append(session_id)
+        raise RuntimeError("simulated snapshot failure")
+
+    monkeypatch.setattr(sessions_module, "_get_runner_client", _get_runner)
+    monkeypatch.setattr(orchestration, "_get_session_snapshot", _failing_snapshot)
+    try:
+        with pytest.raises(RuntimeError, match="simulated snapshot failure"):
+            await client.post(
+                "/v1/sessions", json={"agent_id": agent["id"], "parent_session_id": parent_id}
+            )
+    finally:
+        await fake_runner.aclose()
+
+    [child_id] = stored
+    assert store.get_conversation(child_id) is None
+    assert runner_requests == [("DELETE", f"/v1/sessions/{child_id}")]
+
+
 async def test_native_clear_replacement_keeps_creating_surface(
     client: httpx.AsyncClient,
     db_uri: str,

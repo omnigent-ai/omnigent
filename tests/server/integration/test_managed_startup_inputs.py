@@ -375,6 +375,7 @@ async def test_cancelled_bundled_create_finishes_only_without_parent(
     observer = SqlAlchemyConversationStore(db_uri)
     metadata = {"host_type": "managed", "initial_input": _INPUT}
     runner = None
+    runner_requests: list[tuple[str, str]] = []
     if child:
         agent = await create_test_agent(env.client)
         parent = await env.client.post("/v1/sessions", json={"agent_id": agent["id"]})
@@ -382,7 +383,21 @@ async def test_cancelled_bundled_create_finishes_only_without_parent(
         parent_id = parent.json()["id"]
         observer.set_runner_id(parent_id, "parent-runner")
         metadata["parent_session_id"] = parent_id
-        runner = _stub_runner(monkeypatch, [])
+
+        def answer_runner(runner_request: httpx.Request) -> httpx.Response:
+            runner_requests.append((runner_request.method, runner_request.url.path))
+            return httpx.Response(202, json={"queued": True})
+
+        runner = httpx.AsyncClient(
+            transport=httpx.MockTransport(answer_runner), base_url="http://runner"
+        )
+
+        async def get_runner_client(*_: Any, **__: Any) -> httpx.AsyncClient:
+            return runner
+
+        monkeypatch.setattr(
+            "omnigent.server.routes.sessions._get_runner_client", get_runner_client
+        )
 
     launched = asyncio.Event()
     launch = routes_core._run_managed_launch
@@ -426,8 +441,9 @@ async def test_cancelled_bundled_create_finishes_only_without_parent(
         release_save.set()
         if child:
             assert interrupted == [session_id]
-            conv = observer.get_conversation(session_id)
-            assert conv.parent_conversation_id == parent_id and conv.runner_id == "parent-runner"
+            # The stopped child is undone: removed, and dropped from its parent's runner.
+            assert observer.get_conversation(session_id) is None
+            assert ("DELETE", f"/v1/sessions/{session_id}") in runner_requests
             assert observer.list_pending_inputs(session_id) == []
             assert not launched.is_set()
             assert env.app.state.managed_launches.get(session_id) is None
