@@ -268,6 +268,8 @@ describe("the focused file in ⌘K", () => {
       "file.copy-path",
       "file.copy-relative-path",
       "file.copy-link",
+      // Greyed while the session's snapshot, which says who may share, isn't loaded.
+      "file.share",
       "file.reveal",
       "file.open-in-vscode",
       "file.open-in-cursor",

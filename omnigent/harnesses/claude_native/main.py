@@ -3094,8 +3094,6 @@ def _strip_resume_from_claude_args(args: tuple[str, ...]) -> tuple[str, ...]:
             if not arg.startswith("-"):
                 _logger.warning("Stripped stray --resume value %r from claude args.", arg)
                 continue
-            out.append(arg)
-            continue
         if arg in ("--resume", "-r"):
             _logger.warning(
                 "Stripped stray %s from claude args; use `omnigent claude --resume`.", arg
@@ -5330,7 +5328,9 @@ def _run_with_remote_server(
             daemon-spawned runner died, the server relaunches it on the
             next message (host-bound auto-relaunch).
             """
-            new_headers = _remote_headers(server_url=base_url, host_id=host_id)
+            new_headers = await asyncio.to_thread(
+                _remote_headers, server_url=base_url, host_id=host_id
+            )
             headers.clear()
             headers.update(new_headers)
 

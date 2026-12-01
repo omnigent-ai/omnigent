@@ -66,18 +66,29 @@ export function placedLayout(layout: TerminalLayout, placement: PanePlacement): 
   return splitTerminalLayout(layout, targetKey, key, axis, where);
 }
 
+/** The half of `rect` on `side`. */
+function halfOnSide(rect: TerminalRect, side: TerminalPaneSide): TerminalRect {
+  const { left, top, width, height } = rect;
+  if (side === "left") return { left, top, width: width / 2, height };
+  if (side === "right") return { left: left + width / 2, top, width: width / 2, height };
+  if (side === "top") return { left, top, width, height: height / 2 };
+  return { left, top: top + height / 2, width, height: height / 2 };
+}
+
 /**
- * Where `placement`'s pane would sit, in percent of the view, read from the layout it makes, so
- * a preview always shows where the pane lands. Null when nothing would change.
+ * What a drop preview covers for `placement`, in percent of the view: the half of the target
+ * pane on its side, the split a drop there makes, even where the placed pane ends up wider.
+ * Null when nothing would change.
  */
-export function placedPaneArea(
+export function paneDropPreviewArea(
   layout: TerminalLayout,
   placement: PanePlacement,
 ): TerminalRect | null {
-  const placed = placedLayout(layout, placement);
-  if (placed === layout) return null;
-  const pane = terminalLayoutGeometry(placed).panes.find(({ key }) => key === placement.key);
-  return pane ? { left: pane.left, top: pane.top, width: pane.width, height: pane.height } : null;
+  if (placedLayout(layout, placement) === layout) return null;
+  const target = terminalLayoutGeometry(layout).panes.find(
+    ({ key }) => key === placement.targetKey,
+  );
+  return target ? halfOnSide(target, placement.side) : null;
 }
 
 /**

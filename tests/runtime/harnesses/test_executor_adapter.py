@@ -914,7 +914,7 @@ async def test_claude_disk_hold_keeps_only_the_idle_watchdog_alive(
             loop.call_soon_threadsafe(ctx.cancelled.set)
         return outcome != "recovered" or elapsed < 0.8
 
-    monkeypatch.setattr(claude_native_executor, "_transcript_disk_full", disk_full)
+    monkeypatch.setattr(claude_native_executor, "_delivery_disk_full", disk_full)
     injected = Mock()
     reaped = Mock()
     monkeypatch.setattr(claude_native_executor, "inject_user_message", injected)

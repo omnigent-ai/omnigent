@@ -273,6 +273,12 @@ the composer is hidden) the Create session menu shows the whole message and the 
 from, with focus on the menu rather than on Create session, so creating the session is never
 the first sight of what it sends.
 
+`newAutomation` likewise only opens the New automation dialog over the gadget, filled in, for
+the viewer to review and save. A revision can also declare an `automation` (`name`, `prompt`,
+optional RRULE `schedule`); the gadget's ⋯ menu offers it as **Create automation**, so a gadget
+needs no button of its own to schedule its routine work. Both prompts get the gadget's name and
+ID appended by Omnigent.
+
 ## Shared and per-viewer data
 
 Some gadgets are for collaborating on one set of data; others are apps each person runs on

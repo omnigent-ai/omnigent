@@ -189,9 +189,6 @@ function startStory({
 }
 
 const byId = (elementId: string) => document.getElementById(elementId) as HTMLElement;
-const button = (name: string) =>
-  [...document.querySelectorAll("button")].find((node) => node.textContent?.includes(name)) as
-    HTMLButtonElement | undefined;
 
 afterEach(() => {
   document.body.replaceChildren();
@@ -207,7 +204,6 @@ describe("data story template", () => {
     expect(byId("content").hidden).toBe(true);
     expect(byId("ideas").hidden).toBe(true);
     expect(byId("guide").hidden).toBe(false);
-    expect(byId("weekly").hidden).toBe(true);
     expect(writes).toHaveLength(0);
 
     byId("find-empty").click();
@@ -365,7 +361,6 @@ describe("data story template", () => {
     expect(byId("ideas").hidden).toBe(true);
     expect(byId("guide").hidden).toBe(true);
     expect(byId("refresh").hidden).toBe(false);
-    expect(byId("weekly").hidden).toBe(false);
   });
 
   it("draws a chart named like a built-in as missing until its series arrives", async () => {
@@ -537,7 +532,6 @@ describe("data story template", () => {
     await waitFor(() => expect(byId("notice").textContent).toContain("owner’s gadget session"));
     await waitFor(() => expect(byId("content").hidden).toBe(false));
     expect(byId("refresh").hidden).toBe(true);
-    expect(byId("weekly").hidden).toBe(true);
   });
 });
 
@@ -551,21 +545,13 @@ describe("data story designs", () => {
     expect(byId("view").querySelector(".split svg.chart")).not.toBeNull();
     expect(byId("look").textContent).toContain("Look: Before and after");
     expect(byId("look").textContent).toContain("Marked the launch on every chart");
+    // No way back on the page: the gadget session restores an earlier look when asked.
+    expect(byId("look").querySelector("button")).toBeNull();
     await waitFor(() =>
       expect(reports()).toEqual([
         expect.objectContaining({ id: REVISION, value: expect.objectContaining({ state: "ok" }) }),
       ]),
     );
-  });
-
-  it("asks for the previous look by its revision", async () => {
-    const { load, requests, ready } = startStory({ html: BEFORE_AFTER });
-    await waitFor(() => expect(ready()).toBe(true));
-    load({ story: STORY, series: { weekly: WEEKLY }, layout: LAYOUT });
-
-    await waitFor(() => expect(button("Back to the previous look")).toBeDefined());
-    button("Back to the previous look")!.click();
-    expect(requests).toEqual([{ action: "restore_look", params: { revision_id: PREVIOUS } }]);
   });
 
   it("falls back to the plain story when a design throws while drawing", async () => {
@@ -580,7 +566,6 @@ describe("data story designs", () => {
     await waitFor(() => expect(byId("view").querySelector(".headline-card")).not.toBeNull());
     expect(byId("look").getAttribute("data-kind")).toBe("failed");
     expect(byId("look").textContent).toContain("This look could not be drawn");
-    expect(button("Back to the previous look")).toBeDefined();
     await waitFor(() =>
       expect(reports()).toEqual([
         expect.objectContaining({ value: expect.objectContaining({ state: "failed" }) }),
@@ -700,7 +685,17 @@ describe("data story revision", () => {
       "find_stories",
       "build_story",
       "refresh_data",
-      "restore_look",
     ]);
+  });
+
+  it("suggests a weekly refresh for the gadget's Create automation, without naming the gadget", () => {
+    expect(DATA_STORY_REVISION.automation).toEqual({
+      name: "Refresh the story",
+      prompt: expect.stringContaining("under Refreshing"),
+      schedule: "FREQ=WEEKLY;BYDAY=MO;BYHOUR=8;BYMINUTE=0",
+    });
+    expect(DATA_STORY_REVISION.guide).toContain("## Refreshing");
+    // The page has no automation button of its own; the gadget's menu offers it.
+    expect(DATA_STORY_HTML).not.toContain("newAutomation");
   });
 });

@@ -14,6 +14,7 @@ from omnigent.server.feature_flags import (
     FeatureDefinition,
     FeatureFlags,
     FeatureIntent,
+    factory_enabled,
     harness_install_enabled,
     resolve_effective_features,
     resolve_feature_flags,
@@ -72,6 +73,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "floating_panes": False,
         "shared_session_updates_socket": False,
         "pull_requests_v2": False,
+        "factory": False,
     }
 
 
@@ -445,3 +447,33 @@ def test_memory_is_opt_in_and_backend_only() -> None:
     assert not resolve_feature_flags({}).enabled(Feature.MEMORY)
     assert resolve_feature_flags({FEATURES_ENV_VAR: "memory"}).enabled(Feature.MEMORY)
     assert "memory" not in resolve_feature_flags({FEATURES_ENV_VAR: "memory"}).frontend_dict()
+
+
+def test_factory_is_off_by_default_and_frontend_visible() -> None:
+    flags = resolve_feature_flags({})
+
+    assert not flags.enabled(Feature.FACTORY)
+    assert not factory_enabled(flags)
+    assert flags.frontend_dict()["factory"] is False
+
+
+@pytest.mark.parametrize(
+    ("override", "enabled"),
+    [("factory", True), ("factory,-factory", False), ("-factory", False)],
+)
+def test_factory_resolves_from_the_environment(override: str, enabled: bool) -> None:
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
+
+    assert flags.enabled(Feature.FACTORY) is enabled
+    assert factory_enabled(flags) is enabled
+    assert flags.frontend_dict()["factory"] is enabled
+
+
+def test_factory_gate_fails_closed(caplog: pytest.LogCaptureFixture) -> None:
+    class Failing(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            raise RuntimeError("rollout service unavailable")
+
+    with caplog.at_level(logging.WARNING):
+        assert not factory_enabled(Failing())
+    assert "factory gate failed" in caplog.text

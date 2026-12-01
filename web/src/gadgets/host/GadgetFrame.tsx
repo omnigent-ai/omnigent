@@ -12,6 +12,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { useAutomationsEnabled } from "@/hooks/useConversations";
 import { withBasePath } from "@/lib/basePath";
 import { getOmnigentGadgetFrame } from "@/lib/host";
 import { randomUUID } from "@/lib/randomUUID";
@@ -33,13 +34,16 @@ import { BridgeError, startGadgetBridge } from "./gadgetBridge";
 import {
   composeGadgetContextPrompt,
   gadgetBoardNewSessionUrl,
-  gadgetNewAutomationUrl,
   gadgetNewSessionUrl,
   gadgetSessionUrl,
 } from "./gadgetPages";
 import { createPreviewRpc } from "./previewRpc";
 import { GadgetReplyDock, ReportCanEditSession } from "./GadgetReplyDock";
 import { addGadgetReplyQuote, gadgetReplyDockTarget } from "./gadgetReplyDock";
+import {
+  CreateGadgetAutomationDialog,
+  type GadgetAutomationDraft,
+} from "../ui/CreateGadgetAutomationDialog";
 import type { GadgetGestureGate } from "./gadgetGestureGate";
 import { createGadgetGestureGate } from "./gadgetGestureGate";
 import {
@@ -215,6 +219,8 @@ export function GadgetFrame({
   // The viewer's answer to letting this mount read their sessions, asked once per page load.
   const [sessionsAccess, setSessionsAccess] = useState<PendingConfirmation | null>(null);
   const sessionsAccessRef = useRef<Promise<boolean> | null>(null);
+  // New automation the gadget opened, for the viewer to review and save.
+  const [automationDraft, setAutomationDraft] = useState<GadgetAutomationDraft | null>(null);
   const [closedReason, setClosedReason] = useState<"protocol_violations" | "navigated" | null>(
     null,
   );
@@ -247,12 +253,17 @@ export function GadgetFrame({
 
   const navigate = useNavigate();
   const rebasePath = useRebasePath();
-  const navigationRef = useRef({ navigate, rebasePath });
-  navigationRef.current = { navigate, rebasePath };
+  const automationsEnabled = useAutomationsEnabled();
+  const navigationRef = useRef({ navigate, rebasePath, automationsEnabled });
+  navigationRef.current = { navigate, rebasePath, automationsEnabled };
   const goTo = useCallback((path: string) => navigationRef.current.navigate(path), []);
 
   const openPage = useCallback(
     (request: GadgetPageRequest) => {
+      // Where automations are off, New automation could never save.
+      if (request.kind === "newAutomation" && !navigationRef.current.automationsEnabled) {
+        throw new BridgeError("UNAVAILABLE", "Automations aren't available here.");
+      }
       // Without a click inside the gadget, the frame cannot open or replace pages.
       if (!claimGesture()) {
         return false;
@@ -279,12 +290,14 @@ export function GadgetFrame({
           break;
         }
         case "newAutomation":
-          path = gadgetNewAutomationUrl({
+          // Over the gadget, whatever the display: a link to Automations in a new tab or another
+          // page can lose the dialog on the way (an embedding console's redirect drops it).
+          setAutomationDraft({
             name: request.name,
             prompt: composeGadgetContextPrompt(request.prompt, current),
-            schedule: request.schedule,
+            ...(request.schedule ? { schedule: request.schedule } : {}),
           });
-          break;
+          return true;
         case "openSession":
           if (request.display === "panel") {
             // The session opens with this gadget in its side panel, linked there first (the
@@ -665,6 +678,12 @@ export function GadgetFrame({
             />
           ))}
       </div>
+      {automationDraft && (
+        <CreateGadgetAutomationDialog
+          draft={automationDraft}
+          onClose={() => setAutomationDraft(null)}
+        />
+      )}
       <Dialog
         open={sessionsAccess !== null}
         onOpenChange={(open) => !open && settleSessionsAccess(false)}

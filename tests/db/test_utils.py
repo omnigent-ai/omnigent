@@ -834,9 +834,11 @@ def test_initialize_or_verify_schema_reports_database_from_newer_build(
     assert "db-upgrade" not in msg
 
 
+@pytest.mark.parametrize("with_known_branch", [False, True])
 def test_initialize_or_verify_schema_does_not_migrate_database_from_newer_build(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    with_known_branch: bool,
 ) -> None:
     """Startup must leave a database from a newer build untouched."""
     uri = _make_db_at_unknown_revision(tmp_path / "newer.db", "deadbeef1234")
@@ -845,24 +847,42 @@ def test_initialize_or_verify_schema_does_not_migrate_database_from_newer_build(
 
     engine = create_engine(uri)
     try:
+        if with_known_branch:
+            with engine.begin() as connection:
+                connection.execute(
+                    text("INSERT INTO alembic_version (version_num) VALUES (:revision)"),
+                    {"revision": _get_head_db_revision(uri)},
+                )
+        before = _get_current_db_revision(engine)
         with pytest.raises(RuntimeError, match="newer"):
             _initialize_or_verify_schema(engine, uri)
+        assert _get_current_db_revision(engine) == before
     finally:
         engine.dispose()
 
     run_migrations.assert_not_called()
 
 
-def test_run_migrations_reports_database_from_newer_build(tmp_path: Path) -> None:
+@pytest.mark.parametrize("with_known_branch", [False, True])
+def test_run_migrations_reports_database_from_newer_build(
+    tmp_path: Path, with_known_branch: bool
+) -> None:
     """The manual db-upgrade path must replace Alembic's CommandError."""
     future_revision = "deadbeef1234"
     uri = _make_db_at_unknown_revision(tmp_path / "newer.db", future_revision)
 
     engine = create_engine(uri)
     try:
+        if with_known_branch:
+            with engine.begin() as connection:
+                connection.execute(
+                    text("INSERT INTO alembic_version (version_num) VALUES (:revision)"),
+                    {"revision": _get_head_db_revision(uri)},
+                )
+        before = _get_current_db_revision(engine)
         with pytest.raises(RuntimeError, match="newer") as exc_info:
             _run_migrations(engine, uri)
-        assert _get_current_db_revision(engine) == future_revision
+        assert _get_current_db_revision(engine) == before
     finally:
         engine.dispose()
 

@@ -55,6 +55,16 @@ export interface GadgetContent {
   viewer?: { id: string; display_name: string | null };
   /** Collections where each viewer keeps their own records; older servers omit it. */
   collection_scopes?: Record<string, "viewer">;
+  /** The automation the gadget suggests, which its menu's Create automation starts from. */
+  automation?: GadgetAutomation;
+}
+
+/** An automation a revision suggests: its prompt doesn't name the gadget; Omnigent adds that. */
+export interface GadgetAutomation {
+  name: string;
+  prompt: string;
+  /** An RRULE such as `FREQ=WEEKLY;BYDAY=MO;BYHOUR=8;BYMINUTE=0`. */
+  schedule?: string;
 }
 
 /** A rule across records that the server checks on every write (see `gadgets_constraints.py`). */
@@ -93,6 +103,7 @@ export interface CreateGadgetRevisionRequest {
     description: string;
     params?: Record<string, unknown>;
   }[];
+  automation?: GadgetAutomation;
 }
 
 export interface GadgetRpcRequest {
@@ -280,6 +291,19 @@ function parseContent(value: unknown): GadgetContent {
               .filter(([, scope]) => scope === "viewer")
               .map(([name]) => [name, "viewer" as const]),
           ),
+        }
+      : {}),
+    ...(isRecord(value.automation) &&
+    typeof value.automation.name === "string" &&
+    typeof value.automation.prompt === "string"
+      ? {
+          automation: {
+            name: value.automation.name,
+            prompt: value.automation.prompt,
+            ...(typeof value.automation.schedule === "string"
+              ? { schedule: value.automation.schedule }
+              : {}),
+          },
         }
       : {}),
   };
