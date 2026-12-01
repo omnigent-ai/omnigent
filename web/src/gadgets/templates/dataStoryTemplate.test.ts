@@ -206,6 +206,8 @@ describe("data story template", () => {
     await waitFor(() => expect(byId("empty").hidden).toBe(false));
     expect(byId("content").hidden).toBe(true);
     expect(byId("ideas").hidden).toBe(true);
+    expect(byId("guide").hidden).toBe(false);
+    expect(byId("weekly").hidden).toBe(true);
     expect(writes).toHaveLength(0);
 
     byId("find-empty").click();
@@ -359,9 +361,11 @@ describe("data story template", () => {
     expect(view.querySelector("#section-trend .note-text")?.textContent).toBe("Launch");
     expect(byId("about").textContent).toContain("one row per signup");
     expect(byId("about").textContent).toContain("Caveats: October is incomplete.");
-    // A built story is the whole page: its ideas are gone.
+    // A built story is the whole page: its ideas and the guide are gone.
     expect(byId("ideas").hidden).toBe(true);
+    expect(byId("guide").hidden).toBe(true);
     expect(byId("refresh").hidden).toBe(false);
+    expect(byId("weekly").hidden).toBe(false);
   });
 
   it("draws a chart named like a built-in as missing until its series arrives", async () => {
@@ -521,6 +525,8 @@ describe("data story template", () => {
     expect(byId("look").textContent).toContain("An example");
     expect(byId("refresh").hidden).toBe(true);
     expect(byId("empty").hidden).toBe(true);
+    // An example isn't the viewer's story yet, so the guide stays.
+    expect(byId("guide").hidden).toBe(false);
   });
 
   it("tells a viewer without edit access that building stories is the owner's", async () => {
@@ -530,6 +536,7 @@ describe("data story template", () => {
 
     await waitFor(() => expect(byId("notice").textContent).toContain("owner’s gadget session"));
     expect(byId("refresh").hidden).toBe(true);
+    expect(byId("weekly").hidden).toBe(true);
   });
 });
 
@@ -640,6 +647,20 @@ describe("data story revision", () => {
     expect(DATA_STORY_GUIDE).toContain("`base_revision_id` the published revision and one edit");
     expect(DATA_STORY_GUIDE).toContain(`start: "${DATA_STORY_VIEW_START}"`);
     expect(DATA_STORY_GUIDE).toContain("Never read whole transcripts");
+  });
+
+  it("asks for one clear visual style and scroll-driven motion that degrades to readable", () => {
+    expect(DATA_STORY_GUIDE).toContain("one clear visual style");
+    for (const style of ["Pixel art", "Japandi", "Bauhaus", "Utilitarian", "Neo-brutalism"]) {
+      expect(DATA_STORY_GUIDE).toContain(style);
+    }
+    expect(DATA_STORY_GUIDE).toContain("animation-timeline: view()");
+    expect(DATA_STORY_GUIDE).toContain("prefers-reduced-motion: no-preference");
+    expect(DATA_STORY_GUIDE).toContain("never `opacity: 0`");
+    // The plain view's own scroll reveal is guarded the same way.
+    expect(DATA_STORY_HTML).toMatch(
+      /@supports \(animation-timeline: view\(\)\) \{\s*@media \(prefers-reduced-motion: no-preference\)/,
+    );
   });
 
   it("fits the server's limits", () => {
