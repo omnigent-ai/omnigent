@@ -85,7 +85,7 @@ def _actions(factory: FactoryRuntime, project: Project) -> list[tuple[int, Any]]
         (
             LEVEL_EDIT,
             lambda c: tickets.create_ticket(
-                factory, c, title="Labeled", labels=[{"key": "kind", "value": "bug"}]
+                factory, c, title="Labeled", labels=[{"key": "area", "value": "login"}]
             ),
         ),
         (LEVEL_EDIT, lambda c: tickets.create_ticket(factory, c, title="Late", stage_id="review")),
@@ -505,3 +505,36 @@ def test_search_reads_titles_and_descriptions_in_bounded_pages(
     assert [item["id"] for item in one["data"]] == [described]
     rest = tickets.search_tickets(factory, owner, "login", after=one["next_cursor"])
     assert [item["id"] for item in rest["data"]] == [title_hit]
+
+
+def test_a_retired_role_keeps_its_tickets_but_takes_no_new_ones(
+    factory: FactoryRuntime, project: Project
+) -> None:
+    builder = factory.identities.create_identity(project.id, actor_user_id=OWNER, name="Builder")
+    assigned = [{"key": "assignee", "value": "Builder"}]
+    ticket = tickets.create_ticket(factory, _as(project), title="t", labels=assigned)["id"]
+    retired = factory.settings.set_retired(
+        project.id,
+        builder.id,
+        actor_user_id=OWNER,
+        retirement={"retired_at": 1, "reason": "Done"},
+    )
+    assert retired is not None
+    shown = {"key": "assignee", "value": "Builder", "identity_id": builder.id}
+    assert tickets.get_ticket(factory, _as(retired), ticket)["labels"] == [
+        {**shown, "retired": True}
+    ]
+    for value in ("builder", f"identity:{builder.id}"):
+        message = _refused(
+            lambda value=value: tickets.create_ticket(
+                factory, _as(retired), title="x", labels=[{"key": "assignee", "value": value}]
+            ),
+            ErrorCode.INVALID_INPUT,
+        ).message
+        assert "retired" in message
+    restored = factory.settings.set_retired(
+        project.id, builder.id, actor_user_id=OWNER, retirement=None
+    )
+    assert restored is not None
+    again = tickets.create_ticket(factory, _as(restored), title="y", labels=assigned)
+    assert again["labels"] == [shown]
