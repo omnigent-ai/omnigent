@@ -7245,7 +7245,11 @@ async def test_caller_settings_follow_terminal_filesystem_policy(
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(
-    sys.platform != "linux" or shutil.which("bwrap") is None, reason="requires Linux and bwrap"
+    not (
+        (sys.platform == "linux" and shutil.which("bwrap") is not None)
+        or (sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file())
+    ),
+    reason="requires Linux bwrap or macOS Seatbelt",
 )
 @pytest.mark.parametrize("masked", [False, True], ids=["visible", "masked"])
 async def test_inherited_mcp_settings_use_the_terminal_sandbox_view(
@@ -7255,7 +7259,7 @@ async def test_inherited_mcp_settings_use_the_terminal_sandbox_view(
     from omnigent.inner.os_env import create_os_environment
     from omnigent.inner.sandbox import resolve_sandbox
     from omnigent.inner.terminal import TerminalInstance
-    from omnigent.mcp_disabled_servers import apply_claude_settings
+    from omnigent.mcp_disabled_servers import McpStrictModeError, apply_claude_settings
     from tests._helpers.mcp_disabled_servers import write_mcp_inheritance
 
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "omnigent-config"))
@@ -7283,7 +7287,7 @@ async def test_inherited_mcp_settings_use_the_terminal_sandbox_view(
         type="caller_process",
         cwd=str(workspace),
         sandbox=OSEnvSandboxSpec(
-            type="linux_bwrap",
+            type="darwin_seatbelt" if sys.platform == "darwin" else "linux_bwrap",
             read_paths=[
                 str(tmp_path),
                 str(Path(__file__).resolve().parents[3]),
@@ -7316,15 +7320,25 @@ async def test_inherited_mcp_settings_use_the_terminal_sandbox_view(
     generation = claude_native_bridge.record_claude_settings_boundary(
         tmp_path, instance.args, claude_args_start=0
     )
+    baseline = claude_native_bridge.settings_generation_path(tmp_path, generation)
+    original_args, original_baseline = list(instance.args), baseline.read_bytes()
     try:
-        await claude_native_bridge.finalize_claude_caller_settings(
-            instance, bridge_dir=tmp_path, generation=generation
-        )
-        settings = _load_invocation_settings(instance.args)
-        assert settings.get("deniedMcpServers", []) == (
-            [] if masked else [{"serverName": "view-specific"}]
-        )
-        assert settings["allowedMcpServers"] == [{"serverName": "omnigent"}]
+        if masked and sys.platform == "darwin":
+            with pytest.raises(McpStrictModeError, match="terminal discovery failed"):
+                await claude_native_bridge.finalize_claude_caller_settings(
+                    instance, bridge_dir=tmp_path, generation=generation
+                )
+            assert instance.args == original_args
+            assert baseline.read_bytes() == original_baseline
+        else:
+            await claude_native_bridge.finalize_claude_caller_settings(
+                instance, bridge_dir=tmp_path, generation=generation
+            )
+            settings = _load_invocation_settings(instance.args)
+            assert settings.get("deniedMcpServers", []) == (
+                [] if masked else [{"serverName": "view-specific"}]
+            )
+            assert settings["allowedMcpServers"] == [{"serverName": "omnigent"}]
         assert source.read_bytes() == original
         assert not list(private.glob("claude-mcp-discovery-*.json"))
     finally:
