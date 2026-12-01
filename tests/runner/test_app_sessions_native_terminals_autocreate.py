@@ -1948,7 +1948,8 @@ async def test_first_launch_and_relaunch_read_the_latest_session_instructions(
 ) -> None:
     """The first launch and a re-created terminal add the text the latest init carried.
 
-    A later envelope without the field clears it, and deleting the session drops it.
+    A later envelope without the field, as after a failed provider read, keeps it; an
+    explicit "" clears it, and deleting the session drops it.
     """
     from omnigent.runner.native import orchestration
 
@@ -2010,6 +2011,8 @@ async def test_first_launch_and_relaunch_read_the_latest_session_instructions(
         assert await relaunch() == composed[0]
         if registered:
             await init(None)
+            assert await relaunch() == composed[0]
+            await init("")
             assert latest_instructions == {}
             assert await relaunch() == plain
             await init(text)

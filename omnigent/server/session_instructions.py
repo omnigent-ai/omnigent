@@ -63,21 +63,29 @@ def current_session_instructions(conversation: Conversation) -> str | None:
 
     A provider that fails is logged and skipped, so it can't stop the launch.
     """
+    return _read_providers(conversation)[0]
+
+
+def _read_providers(conversation: Conversation) -> tuple[str | None, bool]:
+    """The providers' joined text, or ``None``, and whether any provider failed."""
     texts: list[str] = []
+    failed = False
     for provider in tuple(_providers):
         try:
             text = provider.current_instructions(conversation)
         except Exception:
             _logger.warning(
-                "Session instructions provider %s failed; launching without its text",
+                "Session instructions provider %s failed; "
+                "the session keeps its previous instructions, if any",
                 type(provider).__name__,
                 exc_info=True,
                 extra={"session_id": conversation.id},
             )
+            failed = True
             continue
         if text and text.strip():
             texts.append(text.strip())
-    return "\n\n".join(texts) or None
+    return "\n\n".join(texts) or None, failed
 
 
 async def with_session_instructions(
@@ -88,8 +96,12 @@ async def with_session_instructions(
 ) -> dict[str, object]:
     """Add the providers' text for *conversation* to a session-init *payload*.
 
-    The providers are read on a worker thread, never on the event loop. With no
-    provider registered, or none with text, *payload* itself comes back unread.
+    The providers are read on a worker thread, never on the event loop. The runner
+    keeps the text until an init changes it: ``""`` clears it, and an envelope
+    without the field leaves it. So the field carries the text, or ``""`` when no
+    provider has any, but it's left out when any provider failed, so the runner
+    keeps its last complete text rather than a part of it. With no provider
+    registered, *payload* itself comes back unread.
 
     :param payload: A body from
         :func:`~omnigent.runner.session_init_protocol.build_runner_session_init_payload`.
@@ -101,7 +113,11 @@ async def with_session_instructions(
     if not _providers or not isinstance(envelope, dict):
         return payload
     async with store_slots or nullcontext():
-        text = await asyncio.to_thread(current_session_instructions, conversation)
-    if text is None:
+        text, failed = await asyncio.to_thread(_read_providers, conversation)
+    if failed:
         return payload
-    return {**payload, SESSION_INIT_PAYLOAD_KEY: {**envelope, "session_instructions": text}}
+    instructions = text or ""
+    return {
+        **payload,
+        SESSION_INIT_PAYLOAD_KEY: {**envelope, "session_instructions": instructions},
+    }
