@@ -161,6 +161,12 @@ class SlackAutomationConfig:
         if not relay_url:
             domain = os.environ.get("OMNIGENT_DOMAIN", "").strip()
             relay_url = f"https://{domain}" if domain else ""
+        if not relay_url:
+            # A Databricks App's own public URL, set by the platform.
+            app_url = os.environ.get("DATABRICKS_APP_URL", "").strip().rstrip("/")
+            if app_url and "://" not in app_url:
+                app_url = f"https://{app_url}"
+            relay_url = app_url
         services = os.environ.get("OMNIGENT_SLACK_AUTOMATION_MCP_SERVICES")
         return cls(
             api_url=os.environ.get("OMNIGENT_SLACK_AUTOMATION_API_URL", "").strip().rstrip("/")

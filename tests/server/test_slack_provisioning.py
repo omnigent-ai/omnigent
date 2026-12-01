@@ -940,6 +940,18 @@ def test_the_watcher_link_opens_its_page_on_the_managed_server(db_uri: str) -> N
     )
 
 
+def test_a_databricks_app_calls_back_on_its_own_url(monkeypatch) -> None:
+    for name in ("OMNIGENT_SLACK_RELAY_URL", "OMNIGENT_DOMAIN"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("DATABRICKS_APP_URL", "https://factory.example.com/")
+    assert SlackAutomationConfig.from_env().relay_url == "https://factory.example.com"
+    monkeypatch.setenv("DATABRICKS_APP_URL", "factory.example.com")
+    assert SlackAutomationConfig.from_env().relay_url == "https://factory.example.com"
+    # An explicit setting still wins.
+    monkeypatch.setenv("OMNIGENT_SLACK_RELAY_URL", "https://relay.example.com")
+    assert SlackAutomationConfig.from_env().relay_url == "https://relay.example.com"
+
+
 def test_the_app_falls_back_to_the_hack_automation_url_unless_one_is_set(monkeypatch) -> None:
     from omnigent.server.slack_provisioning import HACK_DEFAULT_AUTOMATION_API_URL
 
