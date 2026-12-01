@@ -18,9 +18,10 @@ import os
 import socket
 import threading
 import uuid
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol, TypeVar
+from itertools import batched
+from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, TypeVar
 
 from omnigent.db.db_models import SqlProject, current_workspace_id
 from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker
@@ -30,9 +31,18 @@ from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore, pars
 from omnigent.factory.project_settings import factory_turned_on
 from omnigent.factory.session_overlay import identity_create_fields
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
+from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.session_hooks import register_session_hooks
-from omnigent.stores.project_store import FACTORY_CONFIG_KEY
-from omnigent.stores.project_store.access import ProjectAccessProvider
+from omnigent.stores.project_store import FACTORY_CONFIG_KEY, ProjectStore
+from omnigent.stores.project_store.access import (
+    GRANTABLE_LEVELS,
+    LEVEL_EDIT,
+    LEVEL_MANAGE,
+    LEVEL_READ,
+    MAX_LEVELS_BATCH,
+    ProjectAccessProvider,
+    level_satisfies,
+)
 from omnigent.stores.project_store.sqlalchemy_store import project_entity
 
 if TYPE_CHECKING:
@@ -45,6 +55,9 @@ _logger = logging.getLogger(__name__)
 PROJECT_DELETE_MAX_BATCHES = 50
 #: Seconds between beta retention runs (the expiry purge, then the deleted-project sweep).
 BETA_RETENTION_INTERVAL_SECONDS = 600.0
+#: Most ``shared_with_me`` pages one project list reads.
+SHARED_PROJECT_PAGES = 2
+_SESSION_LEVELS = frozenset({LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE})
 
 
 _EventT = TypeVar("_EventT")
@@ -120,6 +133,8 @@ class FactoryRuntime:
     :param access_provider: The server's project access provider.
     :param conversation_store: Reads a session for its turn-end hooks.
     :param session_owner: The user a session's gates are checked for.
+    :param project_store: Reads the projects a caller's access depends on; without
+        one, nothing is shared.
     """
 
     def __init__(
@@ -130,12 +145,14 @@ class FactoryRuntime:
         access_provider: ProjectAccessProvider,
         conversation_store: ConversationStore | None = None,
         session_owner: Callable[[Conversation], str | None] | None = None,
+        project_store: ProjectStore | None = None,
     ) -> None:
         self._storage_location = storage_location
         self._enabled_for = enabled_for
         self._access_provider = access_provider
         self._sessions = conversation_store
         self._session_owner = session_owner
+        self._project_store = project_store
         self._lock = threading.Lock()
         self._stores: dict[str, Any] = {}
         self._tool_providers: list[FactoryToolProvider] = []
@@ -286,6 +303,114 @@ class FactoryRuntime:
         if identity is None:
             raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
         return identity.id, identity_create_fields(identity.session_overrides, explicit=explicit)
+
+    def _sharing_on_for(self, user_id: str | None) -> TypeGuard[str]:
+        """Whether *user_id* may get access through others' projects. Runs no query."""
+        if not user_id or user_id in (RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC):
+            return False
+        return self._project_store is not None and self._enabled_for(user_id)
+
+    def _active_projects(self, project_ids: Iterable[str | None]) -> dict[str, Project]:
+        """The Factory projects among *project_ids*, read in bounded batches."""
+        assert self._project_store is not None
+        projects: dict[str, Project] = {}
+        wanted = dict.fromkeys(parsed for value in project_ids if (parsed := parse_id(value)))
+        for chunk in batched(wanted, MAX_LEVELS_BATCH):
+            projects.update(self._project_store.get_for_access(chunk))
+        return {key: project for key, project in projects.items() if self.project_active(project)}
+
+    def _session_projects(
+        self, user_id: str | None, sessions: Sequence[Conversation]
+    ) -> dict[str, Project]:
+        """The active Factory project each top-level session in *sessions* is filed in."""
+        if not self._sharing_on_for(user_id):
+            return {}
+        filed = {
+            session.id: session.project_id or ""
+            for session in sessions
+            if session.parent_conversation_id is None
+        }
+        projects = self._active_projects(filed.values()) if any(filed.values()) else {}
+        return {
+            session_id: projects[project_id]
+            for session_id, project_id in filed.items()
+            if project_id in projects
+        }
+
+    def session_levels(
+        self, user_id: str | None, sessions: Sequence[Conversation]
+    ) -> dict[str, int]:
+        """The session level *user_id* holds on each of *sessions* through its Factory project.
+
+        Only top-level sessions in active projects are asked about, at most
+        ``MAX_LEVELS_BATCH`` per provider call. Levels other than READ, EDIT and
+        MANAGE are dropped.
+        """
+        asked = list(self._session_projects(user_id, sessions))
+        if not asked or user_id is None:
+            return {}
+        levels: dict[str, int] = {}
+        for chunk in batched(asked, MAX_LEVELS_BATCH):
+            answer = self._access_provider.session_levels(user_id, chunk)
+            levels.update(
+                (session_id, answer[session_id])
+                for session_id in chunk
+                if answer.get(session_id) in _SESSION_LEVELS
+            )
+        return levels
+
+    def shares_input(self, user_id: str, session: Conversation) -> bool:
+        """Whether *session*'s Factory project lets anyone but *user_id* add input to it."""
+        project = self._session_projects(user_id, [session]).get(session.id)
+        if project is None:
+            return False
+        if project.user_id != user_id:
+            return True
+        after: str | None = None
+        while True:
+            page = self._access_provider.grants(project, after=after, limit=MAX_LEVELS_BATCH)
+            if any(
+                grant.user_id != user_id and level_satisfies(grant.level, LEVEL_EDIT)
+                for grant in page.items
+            ):
+                return True
+            if page.next_cursor is None:
+                return False
+            after = page.next_cursor
+
+    def shared_projects(
+        self, user_id: str | None, project_ids: Sequence[str] | None = None
+    ) -> list[tuple[Project, int]]:
+        """Others' Factory projects shared with *user_id*, with its level on each.
+
+        Looks among *project_ids*, or else among up to ``MAX_LEVELS_BATCH`` the
+        provider lists. A named project is read, and must be active, before the
+        provider is asked about it.
+        """
+        if not self._sharing_on_for(user_id):
+            return []
+        if project_ids is None:
+            listed: list[str] = []
+            after: str | None = None
+            for _ in range(SHARED_PROJECT_PAGES):
+                page = self._access_provider.shared_with_me(user_id, after=after, limit=100)
+                listed += page.items
+                if (after := page.next_cursor) is None:
+                    break
+            project_ids = listed[:MAX_LEVELS_BATCH]
+        projects = [
+            project
+            for project in self._active_projects(project_ids).values()
+            if project.user_id != user_id
+        ]
+        if not projects:
+            return []
+        levels = self._access_provider.levels([project.id for project in projects], user_id)
+        return [
+            (project, levels[project.id])
+            for project in projects
+            if levels.get(project.id) in GRANTABLE_LEVELS
+        ]
 
     def _store(self, name: str, build: Callable[[], Any]) -> Any:
         store = self._stores.get(name)
