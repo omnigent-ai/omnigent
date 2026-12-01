@@ -2,12 +2,11 @@
 
 Anyone who can read the board lists identities. A Manager creates them and edits
 their names, project-specific instructions and the run and placement overrides.
-Only the owner changes the Lead's charter and the overrides that choose what runs
-with their credentials, and deletes identities; retiring, restoring and choosing
-the identity that receives routed events, or the one that reviews changes, take the
-owner in person. An agent acts
-at its user's level, may edit only identities an agent created, and never sets
-owner-only overrides.
+Only the owner changes the overrides that choose what runs with their credentials.
+The owner in person edits the protected identities (the Lead, and the chosen router
+and Reviewer), deletes, retires and restores identities, and chooses the ones that
+receive routed events and review changes. An agent acts at its user's level, may edit
+only identities an agent created, and never sets owner-only overrides.
 
 Each function takes a caller that has passed the Factory gate, and re-checks the
 level it needs, so routes and tools share one set of rules.
@@ -36,7 +35,7 @@ from omnigent.factory.identity_store import (
 )
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER, level_satisfies
+from omnigent.server.auth import LEVEL_MANAGE, level_satisfies
 
 
 def _identity_not_found() -> OmnigentError:
@@ -52,7 +51,8 @@ def _require_level(caller: FactoryCaller, level: int, action: str) -> None:
 
 
 def _require_owner_in_person(caller: FactoryCaller, action: str) -> None:
-    if not caller.is_owner or caller.source_session_id is not None:
+    # The owner is the project's user, whatever level sharing gives anyone else.
+    if caller.project.user_id != caller.user_id or caller.source_session_id is not None:
         raise OmnigentError(
             f"Only the project owner, in person, can {action}", code=ErrorCode.FORBIDDEN
         )
@@ -162,7 +162,8 @@ def update_identity(
     instructions: str | None = None,
     session_overrides: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Rename an identity or change its instructions or overrides (Manager or more).
+    """Rename an identity or change its instructions or overrides (Manager or more;
+    the owner in person for a protected one).
 
     A rename keeps the identity's id, so whatever refers to it by id follows.
     """
@@ -184,8 +185,9 @@ def update_identity(
 def delete_identity(
     factory: FactoryRuntime, caller: FactoryCaller, identity_id: str
 ) -> dict[str, Any]:
-    """Delete an identity, the Lead included (owner); its sessions stay in the project."""
-    _require_level(caller, LEVEL_OWNER, "Deleting an identity")
+    """Delete an identity, the Lead included (the owner, in person); its sessions stay
+    in the project."""
+    _require_owner_in_person(caller, "delete an identity")
     key = identity_key(identity_id)
     if key is None or not factory.identities.delete_identity(
         caller.project.id,

@@ -221,15 +221,16 @@ def test_agents_edit_only_identities_an_agent_created(
         by_agent=True,
         instructions="x",
     )
-    # Retiring follows the same rule, and only the owner retires.
-    _refused(
-        ErrorCode.FORBIDDEN,
-        store.delete_identity,
-        project,
-        made_by_owner.id,
-        actor_user_id=OWNER,
-        by_agent=True,
-    )
+    # Only the owner deletes, in person: never an agent, even one an agent made.
+    for identity_id in (made_by_owner.id, made_by_agent.id):
+        _refused(
+            ErrorCode.FORBIDDEN,
+            store.delete_identity,
+            project,
+            identity_id,
+            actor_user_id=OWNER,
+            by_agent=True,
+        )
     _refused(
         ErrorCode.FORBIDDEN,
         store.delete_identity,
@@ -237,7 +238,7 @@ def test_agents_edit_only_identities_an_agent_created(
         made_by_agent.id,
         actor_user_id=MANAGER,
     )
-    assert store.delete_identity(project, made_by_agent.id, actor_user_id=OWNER, by_agent=True)
+    assert store.delete_identity(project, made_by_agent.id, actor_user_id=OWNER)
     assert not store.delete_identity(project, made_by_agent.id, actor_user_id=OWNER)
     _refused(
         ErrorCode.INVALID_INPUT,

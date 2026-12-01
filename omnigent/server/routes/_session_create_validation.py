@@ -92,8 +92,9 @@ async def resolve_project_session_create(
     With *factory* given and Factory on for the caller, a requested
     ``project_identity_id`` layers that identity's overrides between the request
     and the project's defaults. Elsewhere the field is ignored, as before.
-    *source_session_id* (the verified agent session the request came from) and
-    *from_agent* (whether a runner sent it) decide which identities it may start.
+    *source_session_id* (the verified agent session a server route starts an
+    identity's session for) and *from_agent* (whether a runner sent the request)
+    decide which identities it may start.
     """
     fields_set = set(body.model_fields_set)
     project_id = getattr(body, "project_id", None)

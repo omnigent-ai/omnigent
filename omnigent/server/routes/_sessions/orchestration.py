@@ -13296,7 +13296,8 @@ async def _create_session_from_existing_agent(
         project_store=project_store,
         launchable_sandbox_providers=server_sandbox_providers(request),
         factory=factory,
-        source_session_id=created_by_session_id or identity_source_session_id,
+        # Only the start route's caller: an agent creating sessions itself is refused.
+        source_session_id=identity_source_session_id,
         from_agent=request_from_agent(request),
     )
     body = project_resolution.body

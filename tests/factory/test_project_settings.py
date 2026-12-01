@@ -472,3 +472,47 @@ def test_a_retired_identity_keeps_its_name_and_slot_and_needs_room_to_be_recorde
     assert caught.value.code == ErrorCode.INVALID_INPUT
     assert caught.value.message.startswith("Not enough room to record this retirement")
     assert "shorten the reason or delete an old retired identity" in caught.value.message
+
+
+def test_a_full_config_refuses_a_mandate_or_stage_edit_and_names_what_to_shorten(
+    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
+) -> None:
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Board", OWNER)
+    settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
+    # The project's own config leaves only a little room.
+    filler = 1_000
+    projects.update(project_id, user_id=OWNER, config={"notes": "x" * filler})
+    stored = projects.get(project_id, user_id=OWNER)
+    assert stored is not None
+    filler += 64 * 1024 - 100 - len(json.dumps(stored.config, separators=(",", ":")))
+    projects.update(project_id, user_id=OWNER, config={"notes": "x" * filler})
+
+    for edit, saving, shorten in (
+        (
+            lambda: settings.update(
+                project_id, actor_user_id=OWNER, changes={"mandate": "Ship it. " * 40}
+            ),
+            "the mandate",
+            "it or the stages",
+        ),
+        (
+            lambda: settings.update_stages(
+                project_id,
+                actor=OWNER_ACTOR,
+                document=_stages("open", "in_progress", "review", "done"),
+                moves={},
+            ),
+            "these stages",
+            "them or the mandate",
+        ),
+    ):
+        with pytest.raises(OmnigentError) as caught:
+            edit()
+        assert caught.value.code == ErrorCode.INVALID_INPUT
+        assert caught.value.message == (
+            f"Not enough room to save {saving}: shorten {shorten}, "
+            "or delete an old retired identity"
+        )
+    # Smaller settings still fit.
+    assert settings.update(project_id, actor_user_id=OWNER, changes={"mandate": "Ship it."})

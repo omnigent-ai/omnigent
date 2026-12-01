@@ -25,7 +25,6 @@ from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
 from omnigent.factory.identity_store import ProjectIdentity, api_identity_id
 from omnigent.factory.module import gate
 from omnigent.factory.runtime import FactoryRuntime, IdentitySessionLive
-from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.schemas import ProjectSessionCreateRequest
 
 _ID_MAX_CHARS = 64
@@ -66,7 +65,8 @@ async def start_identity_session(
         ``NOT_FOUND`` without the identity; ``INVALID_INPUT`` for a retired identity
         or settings the session can't start with.
     """
-    if not caller.is_owner:
+    # Only the project's user and their own agents: a Manager's agents act as that Manager.
+    if caller.project.user_id != caller.user_id:
         raise OmnigentError(
             "Only the project owner can start an identity's session", code=ErrorCode.FORBIDDEN
         )
@@ -110,7 +110,8 @@ async def start_identity_session(
 
 def create_identity_session_router(access: FactoryAccess) -> APIRouter:
     router = APIRouter(include_in_schema=False)
-    owner = Annotated[FactoryCaller, Depends(gate(access, min_level=LEVEL_OWNER))]
+    # The start checks the project's owner itself, by id rather than by level.
+    owner = Annotated[FactoryCaller, Depends(gate(access))]
 
     @router.post("/projects/{project_id}/identities/{identity_id}/session")
     async def start_session(

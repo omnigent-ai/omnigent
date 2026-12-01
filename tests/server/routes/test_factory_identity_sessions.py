@@ -44,7 +44,7 @@ from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.session import bundle_files
-from tests.server.routes.test_factory_routes import AS_BOB, _from_agent, _share, _token_only
+from tests.server.routes.test_factory_routes import AS_BOB, BOB, _from_agent, _share, _token_only
 
 pytestmark = pytest.mark.asyncio
 
@@ -532,6 +532,11 @@ async def test_the_owners_agents_in_the_project_start_identities_but_never_the_l
     for headers in (_from_agent(db_uri, ALICE), _token_only(ALICE), spoofed):
         refused = await _start(client, project_id, identity_id, headers)
         assert refused.status_code == 403, refused.text
+    # A Manager's agents act as that Manager, so they aren't the owner's.
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    for headers in (AS_BOB, _from_agent(db_uri, BOB)):
+        refused = await _start(client, project_id, identity_id, headers)
+        assert refused.status_code == 403 and "owner" in refused.text, refused.text
     retire = f"/v1/projects/{project_id}/identities/{identity_id}/retire"
     assert (await client.post(retire, json={"reason": "Done"}, headers=HEADERS)).status_code == 200
     assert (await _start(client, project_id, identity_id, agent)).status_code == 400
@@ -550,26 +555,34 @@ async def test_session_create_holds_identity_starts_to_the_same_rules(
     placed = _agent_in(db_uri, project_id, placed=True)
     elsewhere = _agent_in(db_uri, uuid.uuid4().hex, placed=True)
     spoofed = {**HEADERS, ORCHESTRATION_SOURCE_HEADER: placed[ORCHESTRATION_SOURCE_HEADER]}
-    for identity, headers, extra in (
-        ("orchestrator", placed, {}),
-        (identity_id, elsewhere, {}),
-        (identity_id, _token_only(ALICE), {}),
-        (identity_id, spoofed, {}),
-        (identity_id, placed, {"agent_id": NATIVE_AGENT_ID}),
-        (identity_id, placed, {"permission_mode": "plan"}),
+    route = f"POST /v1/projects/{project_id}/identities/{identity_id}/session"
+    # An agent starts an identity only through its start route, with or without placement.
+    for headers, extra in (
+        (placed, {}),
+        (placed, {"workspace": "/work/agent"}),
+        (placed, {"host_id": uuid.uuid4().hex, "workspace": "/work/agent"}),
+        (placed, {"title": "Review", "model_override": "m1"}),
+        (placed, {"agent_id": NATIVE_AGENT_ID}),
+        (elsewhere, {}),
+        (_token_only(ALICE), {}),
     ):
-        refused = await start_as(identity, headers, **extra)
-        assert refused.status_code == 403, (identity, extra, refused.text)
-
-    # With the identity working, an agent is pointed at its session.
+        refused = await start_as(identity_id, headers, **extra)
+        assert refused.status_code == 403, (extra, refused.text)
+        assert route in refused.text, refused.text
+    for identity, headers in (("orchestrator", placed), (identity_id, spoofed)):
+        assert (await start_as(identity, headers)).status_code == 403
+    # Even while the identity works, so the agent never learns its session this way.
     live = (await _start(client, project_id, identity_id)).json()["session_id"]
     busy = await start_as(identity_id, placed)
-    assert busy.status_code == 409 and live in busy.text
-    # Without one, the start passes the identity's rules and goes on to place the session.
+    assert busy.status_code == 403 and live not in busy.text, busy.text
+
+    # The owner's create sees only the projects the owner owns, so a Manager's is refused.
     SqlAlchemyConversationStore(db_uri).update_conversation(live, archived=True)
-    placing = await start_as(identity_id, placed)
-    assert placing.status_code not in (403, 409), placing.text
-    assert "host" in placing.text.lower(), placing.text
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    as_bob = await start_as(identity_id, AS_BOB)
+    assert as_bob.status_code == 404, as_bob.text
+    owned = await start_as(identity_id, HEADERS)
+    assert owned.status_code == 201, owned.text
 
 
 async def test_a_closed_session_is_replaced_like_an_archived_one(
@@ -660,10 +673,10 @@ async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
             assert (
                 f"sub-agent {sub_agent!r}" in refused.text and "skipping approval" in refused.text
             )
-    # An agent can't choose which sub-agent runs as the identity at all.
+    # An agent can't start one through session create at all.
     for sub_agent in SUB_AGENTS:
         chosen = await start_as(sub_agent, agent)
-        assert chosen.status_code == 403 and "sub_agent_name" in chosen.text, chosen.text
+        assert chosen.status_code == 403 and "/session" in chosen.text, chosen.text
     identity = identities.get_identity(project_id, identity_id)
     assert identity is not None and identity.active_session_id is None
     # The owner in person may run one that keeps approval.
@@ -875,22 +888,20 @@ async def test_an_identity_session_takes_no_mode_from_whoever_starts_it(
     conversations = SqlAlchemyConversationStore(db_uri)
     as_identity = {"project_id": project_id, "project_identity_id": identity_id}
 
-    async def start_both_ways() -> list[Any]:
-        """Start the identity through session create and then the route."""
-        created = await client.post("/v1/sessions", json=as_identity, headers=agent)
-        assert created.status_code == 201, created.text
-        first = conversations.get_conversation(created.json()["id"])
-        assert first is not None
-        conversations.update_conversation(first.id, archived=True)
+    async def start() -> tuple[list[str] | None, str | None]:
+        """Start the identity through its route; session create refuses the agent."""
+        refused = await client.post("/v1/sessions", json=as_identity, headers=agent)
+        assert refused.status_code == 403, refused.text
         started = await _start(client, project_id, identity_id, agent)
         assert started.status_code == 200, started.text
-        second = conversations.get_conversation(started.json()["session_id"])
-        assert second is not None
-        conversations.update_conversation(second.id, archived=True)
-        return [first.terminal_launch_args, second.terminal_launch_args]
+        session = conversations.get_conversation(started.json()["session_id"])
+        assert session is not None
+        conversations.update_conversation(session.id, archived=True)
+        return session.terminal_launch_args, session.workspace
 
-    # It starts in its harness's default, whatever mode its starter runs in.
-    assert await start_both_ways() == [None, None]
+    # It starts in its harness's default, whatever mode its starter runs in, and where
+    # the identity works, not on the agent's own workspace.
+    assert await start() == (None, "/work/reviewer")
     # With a mode of its own, it runs in that one.
     identities.update_identity(
         project_id,
@@ -898,7 +909,7 @@ async def test_an_identity_session_takes_no_mode_from_whoever_starts_it(
         actor_user_id=ALICE,
         session_overrides={**placement, "permission_mode": "acceptEdits"},
     )
-    assert await start_both_ways() == [["--permission-mode", "acceptEdits"]] * 2
+    assert await start() == (["--permission-mode", "acceptEdits"], "/work/reviewer")
 
 
 async def test_an_identity_session_skips_approval_only_when_its_owner_chooses_so(
