@@ -4325,10 +4325,12 @@ async def test_a_continue_waits_for_the_first_sandbox_still_provisioning(
         tracker.begin("conv_prev")
     conv_store = _ExistingConversationStore(_continued_session(host_id=None, workspace=None))
     reached: list[str | None] = []
+    unattended_flags: list[bool] = []
 
-    async def _connected(*, conv: Any, **_: Any) -> tuple[object, Any]:
+    async def _connected(*, conv: Any, unattended: bool = False, **_: Any) -> tuple[object, Any]:
         # Stands in for the runner wake path, which this test does not exercise.
         reached.append(conv.host_id)
+        unattended_flags.append(unattended)
         return object(), conv
 
     monkeypatch.setattr(sessions, "ensure_runner_connected", _connected)
@@ -4349,6 +4351,8 @@ async def test_a_continue_waits_for_the_first_sandbox_still_provisioning(
     await sending
 
     assert reached == [own]
+    # No user waits on an automation's wake, so a failing sandbox backs off.
+    assert unattended_flags == [True]
     fire_mod._send_prompt.assert_awaited_once()
 
 
