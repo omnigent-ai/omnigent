@@ -219,3 +219,19 @@ async def test_a_single_user_server_finds_the_project_of_a_role_binding(
     assert unknown.status_code == 404
     assert "no role named" in unknown.json()["error"]["message"]
     assert idle.status_code == 409, idle.text
+
+
+async def test_a_single_user_server_lists_its_project_automations(
+    runtime_init: None, db_uri: str, tmp_path: Path, project_agents: SqlAlchemyAgentStore
+) -> None:
+    app = _automations_app(db_uri, tmp_path, project_agents, local_single_user=True)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        created = await client.post("/v1/projects", json={"name": "zz-local-list (throwaway)"})
+        assert created.status_code in (200, 201), created.text
+        project = created.json()
+        _task(app.state.scheduled_task_store, project["id"], None, "Daily summary")
+        listed = await client.get(f"/v1/projects/{project['id']}/automations")
+    assert listed.status_code == 200, listed.text
+    [row] = listed.json()["data"]
+    assert (row["name"], row["can_manage"]) == ("Daily summary", True)

@@ -1424,7 +1424,7 @@ def create_scheduled_tasks_router(
         except InvalidUuidError:
             project_hex = None
         project = (
-            await asyncio.to_thread(project_store.get, project_hex, user_id=caller_id)
+            await asyncio.to_thread(project_store.get, project_hex, user_id=_project_owner(caller))
             if project_store is not None and project_hex
             else None
         )
