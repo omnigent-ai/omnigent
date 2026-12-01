@@ -47,6 +47,9 @@ LEAD_NAME = "Lead"
 #: Factory settings naming identities: the one that receives routed events, and the
 #: retired ones (``{identity_id: {"retired_at": ..., "reason": ...}}``).
 ROUTER_SETTING = "router_identity"
+#: The identity whose sessions sign off changes for the owner (``approved``), chosen
+#: by the owner in person; its name and instructions are the owner's to change.
+REVIEWER_SETTING = "reviewer_identity"
 RETIRED_SETTING = "retired_roles"
 RETIRE_REASON_MAX_CHARS = 200
 #: Most identities a project may define besides its Lead, retired ones included.
@@ -244,6 +247,14 @@ def effective_router(settings: Mapping[str, Any], identity_ids: list[str]) -> st
     return present[0] if present else None
 
 
+def reviewer_identity(settings: Mapping[str, Any]) -> str | None:
+    """The identity the owner chose to review the project's changes, if any."""
+    chosen = settings.get(REVIEWER_SETTING)
+    return (
+        chosen if isinstance(chosen, str) and chosen not in retired_identities(settings) else None
+    )
+
+
 def identity_ids(session: Session, project_id: str) -> list[str]:
     """The project's identity ids, oldest first; the count cap keeps this one page."""
     stmt = (
@@ -270,9 +281,10 @@ def _forget_identity(project: SqlProject, identity_id: str) -> None:
         settings[RETIRED_SETTING] = retired
     elif named:
         settings.pop(RETIRED_SETTING)
-    if settings.get(ROUTER_SETTING) == identity_id:
-        settings.pop(ROUTER_SETTING)
-        named = True
+    for setting in (ROUTER_SETTING, REVIEWER_SETTING):
+        if settings.get(setting) == identity_id:
+            settings.pop(setting)
+            named = True
     if named:
         config[FACTORY_CONFIG_KEY] = settings
         project.config = encode_config(config)
@@ -499,7 +511,8 @@ class SqlAlchemyProjectIdentityStore:
 
         An agent (*by_agent*) may edit only identities an agent created, and never
         their owner-only overrides. The Lead keeps its name, and only the owner
-        changes its charter.
+        changes its charter. Only the owner, in person, renames the project's
+        Reviewer or changes its instructions.
 
         :returns: The identity, or ``None`` when it doesn't exist.
         """
@@ -520,6 +533,19 @@ class SqlAlchemyProjectIdentityStore:
             if by_agent and row.created_by_session_id is None:
                 raise OmnigentError(
                     "Agents can't edit an identity a person created", code=ErrorCode.FORBIDDEN
+                )
+            settings = decode_config(project.config).get(FACTORY_CONFIG_KEY)
+            if row.id == reviewer_identity(settings if isinstance(settings, dict) else {}):
+                changed = [
+                    field
+                    for field, value, current in (
+                        ("name", stored_name, row.name),
+                        ("instructions", stored_instructions, row.instructions),
+                    )
+                    if value is not None and value != current
+                ]
+                _require_owner_in_person(
+                    project, actor_user_id, by_agent, changed, "change the Reviewer's"
                 )
             if stored_name is not None and stored_name != row.name:
                 if row.id == LEAD_IDENTITY_UUID:

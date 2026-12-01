@@ -4,7 +4,8 @@ Anyone who can read the board lists identities. A Manager creates them and edits
 their names, project-specific instructions and the run and placement overrides.
 Only the owner changes the Lead's charter and the overrides that choose what runs
 with their credentials, and deletes identities; retiring, restoring and choosing
-the identity that receives routed events take the owner in person. An agent acts
+the identity that receives routed events, or the one that reviews changes, take the
+owner in person. An agent acts
 at its user's level, may edit only identities an agent created, and never sets
 owner-only overrides.
 
@@ -24,12 +25,14 @@ from omnigent.factory.access import LEVEL_NAMES, FactoryCaller, not_found
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
     LEAD_IDENTITY_UUID,
+    REVIEWER_SETTING,
     ROUTER_SETTING,
     ProjectIdentity,
     api_identity_id,
     effective_router,
     identity_key,
     retired_identities,
+    reviewer_identity,
 )
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
@@ -92,6 +95,7 @@ def identity_view(
         "created_at": identity.created_at,
         "updated_at": identity.updated_at,
         "router": identity.id == router_id,
+        "reviewer": identity.id == reviewer_identity(settings),
         "retired": retired_identities(settings).get(identity.id),
     }
 
@@ -114,7 +118,12 @@ def list_identities(
         "data": [identity_view(item, settings, router_id) for item in page.items],
         "next_cursor": page.next_cursor,
         "router_identity_id": api_identity_id(router_id) if router_id else None,
+        "reviewer_identity_id": _api_id(reviewer_identity(settings)),
     }
+
+
+def _api_id(identity_id: str | None) -> str | None:
+    return api_identity_id(identity_id) if identity_id else None
 
 
 def get_identity(
@@ -249,4 +258,24 @@ def set_router(
         "object": "project.router",
         "identity_id": api_identity_id(router_id) if router_id else None,
         "chosen": key is not None,
+    }
+
+
+def set_reviewer(
+    factory: FactoryRuntime, caller: FactoryCaller, identity_id: str | None
+) -> dict[str, Any]:
+    """Choose the identity whose sessions may approve changes for the owner; ``None``
+    leaves approving to the owner in person. The owner only, in person."""
+    _require_owner_in_person(caller, "choose who reviews the project's changes")
+    key = identity_key(identity_id) if identity_id is not None else None
+    if identity_id is not None and key is None:
+        raise _identity_not_found()
+    project = factory.settings.update(
+        caller.project.id, actor_user_id=caller.user_id, changes={REVIEWER_SETTING: key}
+    )
+    if project is None:
+        raise not_found()
+    return {
+        "object": "project.reviewer",
+        "identity_id": _api_id(reviewer_identity(factory_settings(project.config))),
     }
