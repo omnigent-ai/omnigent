@@ -104,6 +104,49 @@ describe("InsightsPanels", () => {
   });
 });
 
+describe("InsightsPanels cell grid", () => {
+  const span = (cell: HTMLElement) => (cell.className.includes("col-span-2") ? 2 : 1);
+
+  it("gives each panel exactly the cells its numbers need, with none left empty", () => {
+    render(<InsightsPanels numbers={insightsNumbers(project("Alpha"))} />);
+    for (const panel of screen.getAllByTestId("insights-panel")) {
+      const cells = within(panel).getAllByTestId("insights-cell");
+      // Two columns filled edge to edge: the spans add up to whole rows.
+      expect(cells.reduce((sum, cell) => sum + span(cell), 0) % 2).toBe(0);
+      for (const cell of cells) expect(cell.textContent?.trim()).not.toBe("");
+    }
+    // Five numbers: the lone last one widens to fill its row.
+    const roles = within(screen.getByRole("region", { name: "Lead and roles" }));
+    const roleCells = roles.getAllByTestId("insights-cell");
+    expect(roleCells.map(span)).toEqual([1, 1, 1, 1, 2]);
+    expect(roleCells.at(-1)).toHaveTextContent("Side chats");
+    // A share bar takes a full row of its own, above the numbers.
+    const team = within(screen.getByRole("region", { name: "Team" }));
+    const [bar, ...teamStats] = team.getAllByTestId("insights-cell");
+    expect(span(bar)).toBe(2);
+    expect(bar).toHaveTextContent("By the Lead 67%");
+    expect(teamStats.map(span)).toEqual([1, 1, 2]);
+  });
+
+  it("keeps an empty share bar's row instead of collapsing the grid", () => {
+    const base = project("Alpha");
+    render(
+      <InsightsPanels
+        numbers={insightsNumbers({
+          ...base,
+          team_building: {
+            ...base.team_building,
+            roles_created_by_lead: 0,
+            roles_created_by_hand: 0,
+          },
+        })}
+      />,
+    );
+    const team = within(screen.getByRole("region", { name: "Team" }));
+    expect(team.getAllByTestId("insights-cell")[0]).toHaveTextContent("No data yet");
+  });
+});
+
 describe("InsightsPanels caveats", () => {
   it("names the PRs-merged info button briefly and keeps the caveat in its tooltip", async () => {
     const base = project("Alpha");

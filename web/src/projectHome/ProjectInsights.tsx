@@ -51,19 +51,28 @@ function About({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-/** One panel: a title, its question behind an info button, then numbers. */
+// One cell of a panel's grid; the grid's gaps show through as thin gray lines.
+const CELL = "flex min-w-0 flex-col justify-between gap-2 bg-background p-2.5";
+
+/**
+ * One panel: a title, its question behind an info button, then a two-column grid of
+ * cells. A share bar takes a full row, and a lone last number widens to fill its row,
+ * so a panel has exactly the cells its numbers need and none sit empty.
+ */
 function Panel({
   title,
   about,
   bar,
-  children,
+  stats,
 }: {
   title: string;
   /** The question the panel answers and the decision it informs. */
   about: string;
   bar?: ReactNode;
-  children: ReactNode;
+  /** The panel's numbers in order; a missing one (`null`) takes no cell. */
+  stats: (StatProps | null)[];
 }) {
+  const shown = stats.filter((stat): stat is StatProps => stat !== null);
   return (
     <section
       aria-label={title}
@@ -74,29 +83,51 @@ function Panel({
         <h3 className="font-medium">{title}</h3>
         <About label={`About ${title}`}>{about}</About>
       </div>
-      {bar}
-      <dl className="grid grid-cols-2 gap-x-3 gap-y-2.5">{children}</dl>
+      <dl
+        className="grid flex-1 auto-rows-[minmax(4.5rem,1fr)] grid-cols-2 gap-px overflow-hidden rounded-md border border-border/60 bg-border/60"
+        data-testid="insights-grid"
+      >
+        {bar && (
+          <div className={cn(CELL, "col-span-2 justify-center")} data-testid="insights-cell">
+            <dt className="sr-only">{`${title} split`}</dt>
+            <dd>{bar}</dd>
+          </div>
+        )}
+        {shown.map((stat, index) => (
+          <Stat
+            key={stat.label}
+            {...stat}
+            wide={shown.length % 2 === 1 && index === shown.length - 1}
+          />
+        ))}
+      </dl>
     </section>
   );
 }
 
-/** A number first, with a short caption under it. */
-function Stat({
-  value,
-  label,
-  warn = false,
-  note,
-}: {
+interface StatProps {
   value: string;
   label: string;
   /** Tint the number when it signals a problem, e.g. stalled work. */
   warn?: boolean;
   /** A caveat about this number, shown behind an info button. */
   note?: string;
+}
+
+/** A cell: the number top left, its label bottom left. */
+function Stat({
+  value,
+  label,
+  warn = false,
+  note,
+  wide = false,
+}: StatProps & {
+  /** Spans both columns: the panel's lone last number. */
+  wide?: boolean;
 }) {
   return (
-    <div className="flex min-w-0 flex-col">
-      <dt className="text-xs text-muted-foreground">{label}</dt>
+    <div className={cn(CELL, wide && "col-span-2")} data-testid="insights-cell">
+      <dt className="text-xs break-words text-muted-foreground">{label}</dt>
       <dd
         className={cn(
           "order-first flex items-center gap-1 text-xl leading-tight font-semibold tabular-nums",
@@ -113,7 +144,14 @@ function Stat({
 /** A share bar with a dot legend, e.g. roles created by the Lead vs by hand. */
 function ShareBar({ parts }: { parts: { label: string; value: number; className: string }[] }) {
   const total = parts.reduce((sum, part) => sum + part.value, 0);
-  if (total === 0) return null;
+  // Nothing to split yet: an empty track keeps the row, so the grid doesn't shift.
+  if (total === 0)
+    return (
+      <div className="space-y-1.5">
+        <div className="h-2 rounded-full bg-muted" aria-hidden />
+        <p className="text-xs text-muted-foreground">No data yet</p>
+      </div>
+    );
   return (
     <div className="space-y-1.5">
       <div className="flex h-2 overflow-hidden rounded-full bg-muted" aria-hidden>
@@ -147,133 +185,150 @@ export function InsightsPanels({ numbers }: { numbers: InsightsNumbers }) {
   return (
     <TooltipProvider delayDuration={200}>
       <div className="space-y-2">
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
-          <Panel
-            title="Starting work"
-            about="Is chat or the board the real front door? This decides what the project page leads with."
-            bar={
-              <ShareBar
-                parts={[
-                  { label: "Chat", value: workStart.people.session_first, className: "bg-primary" },
-                  {
-                    label: "Tickets",
-                    value: workStart.people.ticket_first,
-                    className: "bg-primary/40",
-                  },
-                  {
-                    label: "Both",
-                    value: workStart.people.both,
-                    className: "bg-muted-foreground/50",
-                  },
-                ]}
-              />
-            }
-          >
-            <Stat
-              value={formatTelemetryNumber(workStart.sessions_started_by_people)}
-              label="Sessions by people"
+        {/* Cards go four across only where the space allows it, so cells keep room for labels. */}
+        <div className="@container">
+          <div className="grid grid-cols-1 gap-3 @md:grid-cols-2 @4xl:grid-cols-4">
+            <Panel
+              title="Starting work"
+              about="Is chat or the board the real front door? This decides what the project page leads with."
+              bar={
+                <ShareBar
+                  parts={[
+                    {
+                      label: "Chat",
+                      value: workStart.people.session_first,
+                      className: "bg-primary",
+                    },
+                    {
+                      label: "Tickets",
+                      value: workStart.people.ticket_first,
+                      className: "bg-primary/40",
+                    },
+                    {
+                      label: "Both",
+                      value: workStart.people.both,
+                      className: "bg-muted-foreground/50",
+                    },
+                  ]}
+                />
+              }
+              stats={[
+                {
+                  value: formatTelemetryNumber(workStart.sessions_started_by_people),
+                  label: "Sessions by people",
+                },
+                {
+                  value: formatTelemetryNumber(workStart.tickets_filed_directly),
+                  label: "Board tickets",
+                },
+                {
+                  value: formatTelemetryNumber(workStart.tickets_filed_from_a_chat),
+                  label: "Chat tickets",
+                },
+                {
+                  value: formatTelemetryNumber(workStart.tickets_filed_by_agents),
+                  label: "Agent tickets",
+                },
+              ]}
             />
-            <Stat
-              value={formatTelemetryNumber(workStart.tickets_filed_directly)}
-              label="Board tickets"
+            <Panel
+              title="Lead and roles"
+              about="Do people talk to roles, or route everything through tickets? This decides whether roles get their own chat entry points."
+              stats={[
+                { value: formatTelemetryNumber(roles.messages_to_lead), label: "Messages to Lead" },
+                {
+                  value: formatTelemetryNumber(roles.messages_to_roles),
+                  label: "Messages to roles",
+                },
+                {
+                  value: formatTelemetryNumber(roles.people_messaging_roles),
+                  label: "People messaging roles",
+                },
+                {
+                  value: formatTelemetryNumber(roles.people_ticket_only),
+                  label: "Comment-only people",
+                },
+                { value: formatTelemetryNumber(roles.side_chats_opened), label: "Side chats" },
+              ]}
             />
-            <Stat
-              value={formatTelemetryNumber(workStart.tickets_filed_from_a_chat)}
-              label="Chat tickets"
+            <Panel
+              title="Team"
+              about="Do people trust the Lead to staff the project? If roles keep being reworked, invest in better role defaults."
+              bar={
+                <ShareBar
+                  parts={[
+                    {
+                      label: "By the Lead",
+                      value: team.roles_created_by_lead,
+                      className: "bg-primary",
+                    },
+                    {
+                      label: "By hand",
+                      value: team.roles_created_by_hand,
+                      className: "bg-muted-foreground/50",
+                    },
+                  ]}
+                />
+              }
+              stats={[
+                { value: formatTelemetryNumber(team.roles), label: "Roles" },
+                {
+                  value: formatTelemetryNumber(team.roles_edited_after_creation),
+                  label: "Edited after creation",
+                },
+                {
+                  value: formatTelemetryNumber(team.median_hours_to_last_role_edit, " h"),
+                  label: "Median to last edit",
+                },
+              ]}
             />
-            <Stat
-              value={formatTelemetryNumber(workStart.tickets_filed_by_agents)}
-              label="Agent tickets"
+            <Panel
+              title="Shipping"
+              about="Is the factory productive, and where does work get stuck? This points performance and workflow fixes."
+              stats={[
+                {
+                  value: formatTelemetryNumber(shipping.tickets_shipped),
+                  label: "Tickets shipped",
+                },
+                {
+                  value: formatTelemetryNumber(shipping.merged_prs),
+                  label: "PRs merged",
+                  note: prsMergedZeroNote(shipping.merged_prs, shipping.tickets_shipped),
+                },
+                shipping.changes_landed != null
+                  ? {
+                      value: formatTelemetryNumber(shipping.changes_landed),
+                      label: "Changes landed",
+                    }
+                  : null,
+                shipping.daily_active_humans != null
+                  ? {
+                      value: formatTelemetryNumber(shipping.daily_active_humans),
+                      label: "Daily active people (weekdays)",
+                    }
+                  : null,
+                shipping.spend_per_finished_ticket_usd != null
+                  ? {
+                      value: `$${shipping.spend_per_finished_ticket_usd.toFixed(2)}`,
+                      label: "Spend per finished ticket",
+                    }
+                  : null,
+                {
+                  value: formatTelemetryNumber(shipping.time_to_merged_median_hours, " h"),
+                  label: "Median to merge",
+                },
+                {
+                  value: formatTelemetryNumber(shipping.review_rounds_per_shipped_ticket),
+                  label: "Review rounds per ticket",
+                },
+                {
+                  value: formatTelemetryNumber(shipping.stalled_tickets),
+                  label: "Stalled 3+ days",
+                  warn: (shipping.stalled_tickets ?? 0) > 0,
+                },
+              ]}
             />
-          </Panel>
-          <Panel
-            title="Lead and roles"
-            about="Do people talk to roles, or route everything through tickets? This decides whether roles get their own chat entry points."
-          >
-            <Stat value={formatTelemetryNumber(roles.messages_to_lead)} label="Messages to Lead" />
-            <Stat
-              value={formatTelemetryNumber(roles.messages_to_roles)}
-              label="Messages to roles"
-            />
-            <Stat
-              value={formatTelemetryNumber(roles.people_messaging_roles)}
-              label="People messaging roles"
-            />
-            <Stat
-              value={formatTelemetryNumber(roles.people_ticket_only)}
-              label="Comment-only people"
-            />
-            <Stat value={formatTelemetryNumber(roles.side_chats_opened)} label="Side chats" />
-          </Panel>
-          <Panel
-            title="Team"
-            about="Do people trust the Lead to staff the project? If roles keep being reworked, invest in better role defaults."
-            bar={
-              <ShareBar
-                parts={[
-                  {
-                    label: "By the Lead",
-                    value: team.roles_created_by_lead,
-                    className: "bg-primary",
-                  },
-                  {
-                    label: "By hand",
-                    value: team.roles_created_by_hand,
-                    className: "bg-muted-foreground/50",
-                  },
-                ]}
-              />
-            }
-          >
-            <Stat value={formatTelemetryNumber(team.roles)} label="Roles" />
-            <Stat
-              value={formatTelemetryNumber(team.roles_edited_after_creation)}
-              label="Edited after creation"
-            />
-            <Stat
-              value={formatTelemetryNumber(team.median_hours_to_last_role_edit, " h")}
-              label="Median to last edit"
-            />
-          </Panel>
-          <Panel
-            title="Shipping"
-            about="Is the factory productive, and where does work get stuck? This points performance and workflow fixes."
-          >
-            <Stat value={formatTelemetryNumber(shipping.tickets_shipped)} label="Tickets shipped" />
-            <Stat
-              value={formatTelemetryNumber(shipping.merged_prs)}
-              label="PRs merged"
-              note={prsMergedZeroNote(shipping.merged_prs, shipping.tickets_shipped)}
-            />
-            {shipping.changes_landed != null && (
-              <Stat value={formatTelemetryNumber(shipping.changes_landed)} label="Changes landed" />
-            )}
-            {shipping.daily_active_humans != null && (
-              <Stat
-                value={formatTelemetryNumber(shipping.daily_active_humans)}
-                label="Daily active people (weekdays)"
-              />
-            )}
-            {shipping.spend_per_finished_ticket_usd != null && (
-              <Stat
-                value={`$${shipping.spend_per_finished_ticket_usd.toFixed(2)}`}
-                label="Spend per finished ticket"
-              />
-            )}
-            <Stat
-              value={formatTelemetryNumber(shipping.time_to_merged_median_hours, " h")}
-              label="Median to merge"
-            />
-            <Stat
-              value={formatTelemetryNumber(shipping.review_rounds_per_shipped_ticket)}
-              label="Review rounds per ticket"
-            />
-            <Stat
-              value={formatTelemetryNumber(shipping.stalled_tickets)}
-              label="Stalled 3+ days"
-              warn={(shipping.stalled_tickets ?? 0) > 0}
-            />
-          </Panel>
+          </div>
         </div>
         {unmeasured && (
           <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
