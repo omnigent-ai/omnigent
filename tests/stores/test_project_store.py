@@ -767,6 +767,35 @@ def test_share_grants_member_access_until_revoked(store: SqlAlchemyProjectStore)
     assert store.list_shares(_uid("shared"), user_id="alice@example.com") == []
 
 
+def test_a_share_matches_its_member_in_any_letter_case(store: SqlAlchemyProjectStore) -> None:
+    """A sign-in that differs from the typed address only in letter case is the same member."""
+    pid = _uid("cased")
+    store.create(pid, "Cased", "alice@example.com")
+    store.add_share(pid, "bob@example.com", user_id="alice@example.com")
+    signed_in = "Bob@Example.com"
+    assert store.get(pid, user_id=signed_in) is not None
+    assert [p.id for p in store.list(user_id=signed_in)] == [pid]
+
+    # Re-adding under another case updates the one share instead of adding a second.
+    store.add_share(pid, "BOB@example.com", user_id="alice@example.com", role="manager")
+    shares = store.list_shares(pid, user_id=signed_in)
+    assert [(share.user_id, share.role) for share in shares] == [("bob@example.com", "manager")]
+    invited = store.add_share(pid, "carol@example.com", user_id=signed_in)
+    assert invited.created_by == signed_in
+    demoted = store.set_share_role(pid, "Bob@example.com", "member", user_id="alice@example.com")
+    assert demoted.role == "member"
+
+    # The owner isn't a member under any case, and owner rights stay with the exact ID.
+    with pytest.raises(OmnigentError) as owner_again:
+        store.add_share(pid, "Alice@example.com", user_id="alice@example.com")
+    assert owner_again.value.code == ErrorCode.INVALID_INPUT
+    assert store.get(pid, user_id="Alice@example.com") is None
+    assert store.get(pid, user_id="bobby@example.com") is None
+
+    assert store.remove_share(pid, "BOB@EXAMPLE.COM", user_id="alice@example.com")
+    assert store.get(pid, user_id=signed_in) is None
+
+
 def test_manager_invites_and_removes_members_but_not_managers(
     store: SqlAlchemyProjectStore,
 ) -> None:

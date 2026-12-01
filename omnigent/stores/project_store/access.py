@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from sqlalchemy import Select, or_, select, union
+from sqlalchemy import ColumnElement, Select, asc, func, or_, select, union
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import (
@@ -30,6 +30,38 @@ ShareRole = Literal["manager", "member"]
 SHARE_ROLES: tuple[ShareRole, ...] = ("member", "manager")
 
 
+def same_member(column: ColumnElement[str], user_id: str) -> ColumnElement[bool]:
+    """Match a stored member ID to a signed-in ID, ignoring letter case.
+
+    A sign-in header may carry ``Ann@example.com`` while the owner typed ``ann@example.com``.
+    """
+    return func.lower(column) == func.lower(user_id)
+
+
+def same_user_id(left: str | None, right: str | None) -> bool:
+    """Whether two user IDs name the same person, ignoring letter case."""
+    return left is not None and right is not None and left.lower() == right.lower()
+
+
+def find_share(
+    session: Session, workspace_id: int, project_id: str, user_id: str
+) -> SqlProjectShare | None:
+    """Return *user_id*'s share of a project: an exact match, else one differing in case."""
+    exact = session.get(SqlProjectShare, (workspace_id, project_id, user_id))
+    if exact is not None:
+        return exact
+    return session.scalar(
+        select(SqlProjectShare)
+        .where(
+            SqlProjectShare.workspace_id == workspace_id,
+            SqlProjectShare.project_id == project_id,
+            same_member(SqlProjectShare.user_id, user_id),
+        )
+        .order_by(asc(SqlProjectShare.created_at), asc(SqlProjectShare.user_id))
+        .limit(1)
+    )
+
+
 def project_role(
     session: Session, row: SqlProject | None, user_id: str | None
 ) -> ProjectRole | None:
@@ -40,7 +72,7 @@ def project_role(
         return "owner"
     if user_id is None:
         return None
-    share = session.get(SqlProjectShare, (row.workspace_id, row.id, user_id))
+    share = find_share(session, row.workspace_id, row.id, user_id)
     if share is None:
         return None
     return "manager" if share.role == "manager" else "member"
@@ -57,7 +89,7 @@ def accessible_project_ids(user_id: str | None) -> Select[tuple[str]]:
         return owned
     shared = select(SqlProjectShare.project_id).where(
         SqlProjectShare.workspace_id == workspace,
-        SqlProjectShare.user_id == user_id,
+        same_member(SqlProjectShare.user_id, user_id),
     )
     return select(union(owned, shared).subquery().c[0])
 
@@ -76,8 +108,8 @@ def project_session_owners(user_id: str) -> Select[tuple[str, str | None]]:
             SqlSessionPermission.level >= LEVEL_OWNER,
             or_(
                 SqlSessionPermission.user_id == SqlProject.user_id,
-                SqlSessionPermission.user_id.in_(
-                    select(SqlProjectShare.user_id).where(
+                func.lower(SqlSessionPermission.user_id).in_(
+                    select(func.lower(SqlProjectShare.user_id)).where(
                         SqlProjectShare.workspace_id == SqlProject.workspace_id,
                         SqlProjectShare.project_id == SqlProject.id,
                     )

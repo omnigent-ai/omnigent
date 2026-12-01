@@ -79,7 +79,9 @@ from omnigent.stores.project_store.access import (
     SHARE_ROLES,
     ProjectRole,
     accessible_project_ids,
+    find_share,
     project_role,
+    same_user_id,
 )
 
 # Max serialized length of a project's config blob. The value is persisted
@@ -1149,13 +1151,11 @@ class SqlAlchemyProjectStore(ProjectStore):
                 raise OmnigentError(
                     "Only the project owner can make someone a Manager", code=ErrorCode.FORBIDDEN
                 )
-            if member_id == row.user_id:
+            if same_user_id(member_id, row.user_id):
                 raise OmnigentError(
                     "The owner already has access to this project", code=ErrorCode.INVALID_INPUT
                 )
-            existing = session.get(
-                SqlProjectShare, (current_workspace_id(), project_id, member_id)
-            )
+            existing = find_share(session, current_workspace_id(), project_id, member_id)
             if existing is None:
                 existing = SqlProjectShare(
                     workspace_id=current_workspace_id(),
@@ -1184,9 +1184,7 @@ class SqlAlchemyProjectStore(ProjectStore):
         def write(session: Session) -> ProjectShare:
             require_active_account(session, user_id)
             self._require_owner(session, project_id, user_id, action="change a member's role")
-            existing = session.get(
-                SqlProjectShare, (current_workspace_id(), project_id, member_id)
-            )
+            existing = find_share(session, current_workspace_id(), project_id, member_id)
             if existing is None:
                 raise OmnigentError("Share not found", code=ErrorCode.NOT_FOUND)
             if existing.role != role:
@@ -1200,9 +1198,7 @@ class SqlAlchemyProjectStore(ProjectStore):
         def write(session: Session) -> bool:
             require_active_account(session, user_id)
             _, caller_role = self._require_share_manager(session, project_id, user_id)
-            existing = session.get(
-                SqlProjectShare, (current_workspace_id(), project_id, member_id)
-            )
+            existing = find_share(session, current_workspace_id(), project_id, member_id)
             if existing is None:
                 return False
             if caller_role != "owner" and existing.role != "member":

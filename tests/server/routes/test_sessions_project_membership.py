@@ -343,6 +343,39 @@ def test_a_shared_project_lists_beside_a_same_named_one_of_your_own(db_uri: str)
     assert [entry["id"] for entry in alice_sees] == [shared["id"]]
 
 
+def test_a_member_signed_in_with_other_letter_case_reaches_the_shared_project(
+    db_uri: str,
+) -> None:
+    """A share typed in lowercase admits a member whose sign-in carries capitals."""
+    _ensure_agent(db_uri)
+    client = TestClient(_multi_user_app(db_uri))
+    project = client.post("/v1/projects", json={"name": "Shared"}, headers=_hdr(ALICE)).json()
+    path = f"/v1/projects/{project['id']}"
+    shared = client.post(f"{path}/shares", json={"user_id": BOB}, headers=_hdr(ALICE))
+    assert shared.status_code == 200, shared.text
+    member, stranger = _hdr(BOB.capitalize()), _hdr("bobby@example.com")
+
+    listed = client.get("/v1/sessions/projects", headers=member)
+    assert [entry["id"] for entry in listed.json()] == [project["id"]]
+    assert client.get(path, headers=member).status_code == 200
+    assert client.get(f"{path}/shares", headers=member).json()["viewer_role"] == "member"
+
+    # Each one's sessions filed in the project reach the other, and nobody else.
+    alice_session = _seed_owned_session(db_uri, ALICE)
+    bob_session = _seed_owned_session(db_uri, BOB.capitalize())
+    for session_id, owner in ((alice_session, _hdr(ALICE)), (bob_session, member)):
+        filed = client.patch(
+            f"/v1/sessions/{session_id}", json={"project_id": project["id"]}, headers=owner
+        )
+        assert filed.status_code == 200, filed.text
+    assert client.get(f"/v1/sessions/{alice_session}", headers=member).status_code == 200
+    assert client.get(f"/v1/sessions/{bob_session}", headers=_hdr(ALICE)).status_code == 200
+    assert client.get("/v1/sessions/projects", headers=stranger).json() == []
+    assert client.get(path, headers=stranger).status_code == 404
+    for session_id in (alice_session, bob_session):
+        assert client.get(f"/v1/sessions/{session_id}", headers=stranger).status_code in (403, 404)
+
+
 def test_cannot_file_into_another_owners_project(db_uri: str) -> None:
     """Alice owns the session but the target project is Bob's — rejected 404,
     and the session stays unfiled."""

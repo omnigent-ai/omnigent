@@ -97,6 +97,7 @@ from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.inbox_item_store import InboxItemStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectOrderPreference, ProjectStore, apply_project_order
+from omnigent.stores.project_store.access import same_user_id
 from omnigent.util.uuid import InvalidUuidError, normalize_uuid, uuid_to_bytes
 
 logger = logging.getLogger(__name__)
@@ -1738,7 +1739,7 @@ def create_projects_router(
         viewer_role = "owner" if project.user_id == user_id else None
         if viewer_role is None:
             viewer_role = next(
-                (share.role for share in shares if share.user_id == user_id), "member"
+                (share.role for share in shares if same_user_id(share.user_id, user_id)), "member"
             )
         return {
             "object": "list",
