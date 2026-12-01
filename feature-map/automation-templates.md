@@ -200,8 +200,10 @@ to customize.
   without discarding the automation draft. The footer stays visible while the form scrolls.
   Gallery cards use two columns on desktop and one on narrow screens.
 - `prefilled-link`: `/tasks?new=1&name=…&prompt=…&schedule=<RRULE>` opens New
-  automation filled in for review (a gadget's **Make it an automation** uses it);
-  nothing is saved until the user saves, and New afterwards starts empty.
+  automation filled in for review; nothing is saved until the user saves, and New
+  afterwards starts empty. Gadgets don't use it: their **Make it an automation**
+  (`navigation.newAutomation`) and the gadget menu's **Create automation** open the
+  same form over the gadget.
 
 ## How to get to it (user POV)
 

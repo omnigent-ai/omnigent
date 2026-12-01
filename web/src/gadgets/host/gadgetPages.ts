@@ -84,19 +84,6 @@ export function gadgetNewSessionUrl(prompt: string): string {
   return withQuery("/", { prompt });
 }
 
-/** Automations with the create dialog open and prefilled; the viewer reviews and saves it. */
-export function gadgetNewAutomationUrl({
-  name,
-  prompt,
-  schedule,
-}: {
-  name: string;
-  prompt: string;
-  schedule?: string;
-}): string {
-  return withQuery("/tasks", { new: "1", name, prompt, schedule });
-}
-
 export function gadgetSessionUrl(sessionId: string): string {
   return `/c/${encodeURIComponent(sessionId)}`;
 }
