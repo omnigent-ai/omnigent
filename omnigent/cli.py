@@ -12919,6 +12919,33 @@ def debug_db_upgrade(url: str) -> None:
     click.echo("Upgrade complete.")
 
 
+@debug.command("dogfood-converge")
+@click.argument("url")
+def debug_dogfood_converge(url: str) -> None:
+    """
+    Converge a ticket-board dogfood database onto the upstream Factory schema, once.
+
+    URL is a SQLAlchemy database URL, as for ``db-upgrade``.
+
+    \b
+    Irreversible. Before running it:
+      1. take a backup of the database and get the owner's OK;
+      2. stop every server that uses the database.
+    It accepts only a database at revision bfb223ba0a8b (the branch head),
+    or at dd2519120462 or bfb223ba0a8b after an attempt that stopped
+    part-way, which it finishes. It ends by stamping upstream revision
+    b6331f2646e7. The branch build refuses the database after that, so
+    switch the dogfood to the upstream-based build in the same window.
+    """
+    from omnigent.db.dogfood_converge import run_converge
+
+    _require_existing_sqlite_db(url)
+    try:
+        run_converge(url, echo=click.echo)
+    except RuntimeError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
 @debug.command("migrate-accounts-to-oidc")
 @click.argument("url")
 @click.option(
