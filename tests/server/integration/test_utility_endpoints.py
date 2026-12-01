@@ -164,6 +164,8 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
     assert data["session_create_permission_modes"] is True
     # Lets sys_session_create refuse workflow_id on servers that would ignore it.
     assert data["session_create_workflow_id"] is True
+    # Lets trigger prompts pass repositories to runners that accept them.
+    assert data["session_create_managed_repositories"] is True
     # Gates the automation picker's approval-skipping modes; older servers reject them.
     assert data["scheduled_task_approval_skipping_modes"] is True
     assert data["agent_detail"] is True

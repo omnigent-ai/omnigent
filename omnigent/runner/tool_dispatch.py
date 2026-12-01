@@ -3932,6 +3932,16 @@ async def _execute_session_create(
         return json.dumps({"error": "Sandbox selection fields must be nonempty strings"})
     if selection.get("sandbox_profile_revision") and not selection.get("sandbox_profile_id"):
         return json.dumps({"error": "sandbox_profile_revision requires sandbox_profile_id"})
+    repositories = args.get("repositories")
+    if repositories is not None:
+        if placement != "managed":
+            return json.dumps({"error": "repositories require placement='managed'"})
+        if (
+            not isinstance(repositories, list)
+            or not repositories
+            or any(not isinstance(url, str) or not url.strip() for url in repositories)
+        ):
+            return json.dumps({"error": "repositories must be a nonempty list of repository URLs"})
     if placement != "child" and message is not None:
         if (
             not isinstance(message, str)
@@ -3989,6 +3999,8 @@ async def _execute_session_create(
         if placement == "managed":
             body["host_type"] = "managed"
             body.update(selection)
+            if repositories:
+                body["workspaces"] = [url.strip() for url in repositories]
             if isinstance(message, str) and message:
                 body["initial_input"] = {
                     "type": "message",

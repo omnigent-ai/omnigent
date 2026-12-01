@@ -101,6 +101,8 @@ export interface TriggerPromptContext {
   effort?: string;
   /** The workers' permission mode; omitted, they use their agent's default. */
   permissionMode?: string;
+  /** Repository URLs each managed worker's sandbox checks out; empty keeps the provider's default. */
+  repositories?: readonly string[];
   /** The initial search must cover the wait until the first poll. */
   pollingIntervalMinutes?: number;
   /** "continue" sends every match to one task session; "new" is the default. */
@@ -769,10 +771,11 @@ export interface TriggerWorkerSettings {
 }
 
 const QUOTED_WORKER_VALUE = String.raw`"(?:[^"\\]|\\.)*"`;
+const PLACEMENT_ARGUMENTS = `placement "(?:same_host|managed)"(?:, repositories \\[${QUOTED_WORKER_VALUE}(?:,${QUOTED_WORKER_VALUE})*\\])?`;
 const WORKER_SETTINGS_PATTERN = new RegExp(
   `call sys_session_create with agent_id (set to your agent ID|${QUOTED_WORKER_VALUE}), ` +
     // The saved workflow follows the instructions, so worker settings edits keep it.
-    `(placement "(?:same_host|managed)", title ${QUOTED_WORKER_VALUE}(?:, workflow_id "[0-9a-f]{32}")?)` +
+    `(${PLACEMENT_ARGUMENTS}, title ${QUOTED_WORKER_VALUE}(?:, workflow_id "[0-9a-f]{32}")?)` +
     `(?:, model (${QUOTED_WORKER_VALUE}))?` +
     `(?:, reasoning_effort (${QUOTED_WORKER_VALUE}))?` +
     `(?:, permission_mode (${QUOTED_WORKER_VALUE}))?` +
@@ -830,12 +833,45 @@ export function readTriggerWorkerPlacement(prompt: string): "managed" | "same_ho
   return parsed.match[2].startsWith('placement "managed"') ? "managed" : "same_host";
 }
 
-/** Change only the creation call's placement, preserving the rest of the authored prompt. */
-export function updateTriggerWorkerPlacement(prompt: string, placement: WorkerPlacement): string {
+/** The repositories the generated creation call gives managed workers; empty when it names none. */
+export function readTriggerWorkerRepositories(prompt: string): string[] | null {
+  const parsed = workerSettingsMatch(prompt);
+  if (parsed === null) return null;
+  const listed = new RegExp(
+    `^placement "managed", repositories (\\[${QUOTED_WORKER_VALUE}(?:,${QUOTED_WORKER_VALUE})*\\])`,
+  ).exec(parsed.match[2]);
+  try {
+    return listed === null ? [] : (JSON.parse(listed[1]) as string[]);
+  } catch {
+    return null;
+  }
+}
+
+/** A creation call's placement, with the repositories a managed worker's sandbox checks out. */
+function workerPlacementArguments(
+  placement: WorkerPlacement,
+  repositories: readonly string[],
+): string {
+  return placement === "managed" && repositories.length > 0
+    ? `placement "managed", repositories ${JSON.stringify(repositories)}`
+    : `placement "${placement}"`;
+}
+
+/**
+ * Change only the creation call's placement and repositories, preserving the rest of the
+ * authored prompt. Repositories apply only to managed workers.
+ */
+export function updateTriggerWorkerPlacement(
+  prompt: string,
+  placement: WorkerPlacement,
+  repositories: readonly string[] = [],
+): string {
   const parsed = workerSettingsMatch(prompt);
   if (parsed === null) return prompt;
   const { parts, match } = parsed;
-  const args = match[2].replace(/^placement "(?:same_host|managed)"/, `placement "${placement}"`);
+  const args = match[2].replace(new RegExp(`^${PLACEMENT_ARGUMENTS}`), () =>
+    workerPlacementArguments(placement, repositories),
+  );
   if (args === match[2]) return prompt;
   const call = withCreationCallPlacementArgs(match, args);
   const systemPrompt = parts.systemPrompt!.replace(match[0], () => call);
@@ -1061,6 +1097,7 @@ export type TriggerConfigContext = Pick<
   | "taskSessionTitle"
   | "messageMaxChars"
   | "workflowIdSupported"
+  | "repositories"
 >;
 
 /** The prompt the model receives for `config`, without the header line. */
@@ -1922,7 +1959,7 @@ export function renderTriggerPrompt(
     !shared && ctx.workflowIdSupported ? parseSavedWorkflowRun(fields.instructions) : null;
   const createArgs = [
     `agent_id ${ctx.agentId ? JSON.stringify(ctx.agentId) : "set to your agent ID"}`,
-    `placement "${ctx.placement}"`,
+    workerPlacementArguments(ctx.placement, ctx.repositories ?? []),
     `title ${shared ? taskSessionTitle : text.title}`,
     ...(workflowRun ? [`workflow_id ${JSON.stringify(workflowRun.id)}`] : []),
     ...(ctx.model ? [`model ${JSON.stringify(ctx.model)}`] : []),

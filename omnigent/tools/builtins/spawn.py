@@ -1050,6 +1050,17 @@ class SysSessionCreateTool(Tool):
                                 "Absolute path on the chosen host; required for placement='host'."
                             ),
                         },
+                        "repositories": {
+                            "type": "array",
+                            "items": {"type": "string", "minLength": 1},
+                            "minItems": 1,
+                            "description": (
+                                "For placement='managed', repository URLs the new sandbox "
+                                "checks out, e.g. ['https://github.com/org/repo'] or "
+                                "['https://github.com/org/repo#branch']. Omit to use the "
+                                "provider's default."
+                            ),
+                        },
                         "git": {
                             "type": "object",
                             "description": (

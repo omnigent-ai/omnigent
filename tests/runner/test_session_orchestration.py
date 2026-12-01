@@ -46,6 +46,7 @@ def test_create_schema_exposes_project_name_and_permission_mode():
     assert schema["parameters"]["properties"]["permission_mode"]["type"] == "string"
     assert schema["parameters"]["properties"]["project_id"]["type"] == "string"
     assert schema["parameters"]["properties"]["workflow_id"]["type"] == "string"
+    assert schema["parameters"]["properties"]["repositories"]["type"] == "array"
 
 
 @pytest.mark.asyncio
@@ -198,6 +199,75 @@ async def test_runner_disabled_message_never_contacts_server(monkeypatch):
         "error": "Messaging other sessions is disabled on this runner",
         "delivery": "refused",
     }
+
+
+@pytest.mark.asyncio
+async def test_managed_create_sends_repositories_as_workspaces():
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={})
+        return httpx.Response(201, json={"id": "conv_worker", "agent_id": "worker"})
+
+    repositories = ["https://github.com/org/repo", "https://github.com/org/docs#main"]
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server"
+    ) as client:
+        result = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps(
+                    {
+                        "agent_id": "worker",
+                        "placement": "managed",
+                        # The server refuses padded repository URLs.
+                        "repositories": [f" {url} " for url in repositories],
+                    }
+                ),
+                server_client=client,
+                conversation_id="manager",
+            )
+        )
+
+    assert result["conversation_id"] == "conv_worker", result
+    (post,) = [request for request in requests if request.method == "POST"]
+    assert post.url.path == "/v1/sessions/orchestrated"
+    body = json.loads(post.content)
+    assert body["host_type"] == "managed"
+    assert body["workspaces"] == repositories
+    assert "workspace" not in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arguments", "error"),
+    [
+        ({"placement": "same_host", "repositories": ["https://github.com/org/repo"]}, "managed"),
+        ({"placement": "child", "repositories": ["https://github.com/org/repo"]}, "managed"),
+        ({"placement": "managed", "repositories": []}, "nonempty list"),
+        ({"placement": "managed", "repositories": "https://github.com/org/repo"}, "nonempty list"),
+        ({"placement": "managed", "repositories": [" "]}, "nonempty list"),
+        ({"placement": "managed", "repositories": [1]}, "nonempty list"),
+    ],
+)
+async def test_create_refuses_unusable_repositories(arguments, error):
+    def unexpected(request):
+        pytest.fail("A refused option must not reach the server")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(unexpected), base_url="http://server"
+    ) as client:
+        result = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps({"agent_id": "worker", **arguments}),
+                server_client=client,
+                conversation_id="manager",
+            )
+        )
+    assert error in result["error"]
 
 
 @pytest.mark.asyncio

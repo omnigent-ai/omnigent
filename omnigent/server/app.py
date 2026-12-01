@@ -390,6 +390,10 @@ class ServerInfoResponse(BaseModel):
     session_create_permission_modes: bool = True
     # Session creates accept ``workflow_id``; older servers ignore it.
     session_create_workflow_id: bool = True
+    # ``sys_session_create`` accepts ``repositories`` for managed sessions. Older
+    # runners don't declare it in a schema that forbids unlisted properties, so
+    # clients only write it when this is set.
+    session_create_managed_repositories: bool = True
     scripted_sessions: bool = False
     # Scheduled tasks accept explicit modes that skip approval; servers that omit
     # this may reject them, so clients hide those modes.

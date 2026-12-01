@@ -313,6 +313,12 @@ export interface ServerInfo {
    */
   session_create_workflow_id?: boolean;
   /**
+   * True when ``sys_session_create`` accepts ``repositories`` for a managed
+   * session. Older runners don't declare the argument, so trigger templates pass
+   * the automation's repository to managed workers only here. Fails to ``false``.
+   */
+  session_create_managed_repositories?: boolean;
+  /**
    * True when a scheduled task can start every run from a copy of an existing
    * session (``source_session_id``). Gates the session menu's "Create
    * automation…" item. Fails to ``false``.
@@ -603,6 +609,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   scheduled_task_session_modes: false,
   session_create_permission_modes: false,
   session_create_workflow_id: false,
+  session_create_managed_repositories: false,
   scheduled_task_mcp_services: false,
   scheduled_task_workflow_id: false,
   scheduled_task_source_sessions: false,
@@ -807,6 +814,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           scheduled_task_session_modes: data.scheduled_task_session_modes === true,
           session_create_permission_modes: data.session_create_permission_modes === true,
           session_create_workflow_id: data.session_create_workflow_id === true,
+          session_create_managed_repositories: data.session_create_managed_repositories === true,
           scheduled_task_mcp_services: data.scheduled_task_mcp_services === true,
           scheduled_task_workflow_id: data.scheduled_task_workflow_id === true,
           scheduled_task_source_sessions: data.scheduled_task_source_sessions === true,

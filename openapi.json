@@ -8519,6 +8519,11 @@
             "title": "Session Claude Sdk Clear",
             "type": "boolean"
           },
+          "session_create_managed_repositories": {
+            "default": true,
+            "title": "Session Create Managed Repositories",
+            "type": "boolean"
+          },
           "session_create_mute": {
             "default": true,
             "title": "Session Create Mute",

@@ -5158,6 +5158,42 @@ describe("CreateScheduledTaskDialog trigger template", () => {
     expect(prompt).toContain('placement "managed"');
   });
 
+  // An older runner refuses the repositories argument, so only a server that advertises it gets it.
+  it.each([true, false])(
+    "gives each sandbox worker the automation's repository (runners accept it: %s)",
+    async (supported) => {
+      const repository = "https://github.com/example/service";
+      renderTrigger("jira", {
+        managed_sandboxes_enabled: true,
+        scheduled_task_sandbox_workspaces: true,
+        session_create_managed_repositories: supported,
+        sandbox_provider: "repo_sandbox",
+        sandbox_provider_capabilities: {
+          repo_sandbox: { repo_catalog: [{ name: "service", url: repository }] },
+        },
+      });
+      fillJira();
+      const host = screen.getByTestId("task-host-trigger");
+      fireEvent.pointerDown(host, new MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+      fireEvent.click(host);
+      fireEvent.click(screen.getByTestId("task-host-sandbox-option"));
+      fireEvent.keyDown(screen.getByLabelText("Repository"), { key: "Enter" });
+      fireEvent.click(await screen.findByRole("option", { name: "service" }));
+
+      const prompt = await submittedPrompt();
+      expect(mutateAsync.mock.calls[0][0]).toMatchObject({
+        executionTarget: "managed_sandbox",
+        workspace: repository,
+      });
+      if (supported) {
+        expect(prompt).toContain(`placement "managed", repositories ["${repository}"], title `);
+      } else {
+        expect(prompt).toContain('placement "managed", title ');
+        expect(prompt).not.toContain("repositories [");
+      }
+    },
+  );
+
   it("still starts sessions without a link-back when the checkbox is unchecked", async () => {
     renderTrigger("slack");
     expect(screen.getByTestId("task-trigger-event")).toHaveTextContent("Message posted");
@@ -6091,6 +6127,89 @@ describe("editing template prompts", () => {
     expect(readTriggerWorkerSettings(input.prompt)?.agentId).toBe("ag_claude_native");
     expect(input.prompt).toContain('placement "managed"');
     expect(input).not.toHaveProperty("executionTarget");
+  });
+
+  it("moves managed workers to the repository an edit picks for the poller", async () => {
+    const service = "https://github.com/example/service";
+    const docs = "https://github.com/example/docs";
+    render(
+      <CapabilitiesProvider
+        info={{
+          ...SERVER_INFO_OFFLINE_FALLBACK,
+          managed_sandboxes_enabled: true,
+          scheduled_task_sandbox_workspaces: true,
+          session_create_managed_repositories: true,
+          sandbox_provider: "repo_sandbox",
+          sandbox_provider_capabilities: {
+            repo_sandbox: {
+              repo_catalog: [
+                { name: "service", url: service },
+                { name: "docs", url: docs },
+              ],
+            },
+          },
+        }}
+      >
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={vi.fn()}
+          editingTask={scheduledTask({
+            prompt: original.replace(
+              'placement "same_host"',
+              `placement "managed", repositories ["${service}"]`,
+            ),
+            executionTarget: "managed_sandbox",
+            workspace: service,
+            hostId: null,
+          })}
+        />
+      </CapabilitiesProvider>,
+    );
+    fireEvent.keyDown(screen.getByLabelText("Repository"), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("option", { name: "docs" }));
+    const submit = screen.getByTestId("create-scheduled-task-submit");
+    await waitFor(() => expect(submit).toBeEnabled());
+    fireEvent.click(submit);
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    const input = updateMutateAsync.mock.calls[0][0].input;
+    expect(input.workspace).toBe(docs);
+    expect(input.prompt).toContain(`placement "managed", repositories ["${docs}"], title `);
+    expect(input.prompt).not.toContain(service);
+  });
+
+  it("gives managed workers of an older prompt the poller's repository on save", async () => {
+    const service = "https://github.com/example/service";
+    render(
+      <CapabilitiesProvider
+        info={{
+          ...SERVER_INFO_OFFLINE_FALLBACK,
+          managed_sandboxes_enabled: true,
+          scheduled_task_sandbox_workspaces: true,
+          session_create_managed_repositories: true,
+          sandbox_provider: "repo_sandbox",
+          sandbox_provider_capabilities: {
+            repo_sandbox: { repo_catalog: [{ name: "service", url: service }] },
+          },
+        }}
+      >
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={vi.fn()}
+          editingTask={scheduledTask({
+            prompt: original.replace('placement "same_host"', 'placement "managed"'),
+            executionTarget: "managed_sandbox",
+            workspace: service,
+            hostId: null,
+          })}
+        />
+      </CapabilitiesProvider>,
+    );
+    const submit = screen.getByTestId("create-scheduled-task-submit");
+    await waitFor(() => expect(submit).toBeEnabled());
+    fireEvent.click(submit);
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    const input = updateMutateAsync.mock.calls[0][0].input;
+    expect(input.prompt).toContain(`placement "managed", repositories ["${service}"], title `);
   });
 
   it("saves a customized creation call unchanged without offering worker controls", async () => {

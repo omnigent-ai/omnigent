@@ -83,6 +83,7 @@ import {
   isTriggerPrompt,
   promptMayRunSavedWorkflow,
   readTriggerWorkerPlacement,
+  readTriggerWorkerRepositories,
   readTriggerMessageMaxChars,
   readTriggerWorkerSettings,
   renderTriggerConfigPrompt,
@@ -1166,16 +1167,46 @@ export function CreateScheduledTaskDialog({
     workflowsEnabled && info !== "loading" && info.session_create_workflow_id === true;
   // The server stores a schedule's workflow and writes its prompt, even with workflows off here.
   const scheduledWorkflowSupported = info !== "loading" && info.scheduled_task_workflow_id === true;
+  // The repository each run's sandbox checks out, as the task saves it.
+  let runRepository = "";
+  if (sandboxMode) {
+    runRepository = sandboxRepoCatalog.length > 0 ? sandboxWorkspace.trim() : savedSandboxWorkspace;
+  }
+  // Managed workers check out the same repository, where runners accept it.
+  const workerRepositories =
+    runRepository && info !== "loading" && info.session_create_managed_repositories === true
+      ? [runRepository]
+      : [];
   // The prompt when no trigger form is open: as typed, or an older trigger's instructions
   // inside its saved template text, whose creation call follows the workflow they run.
   const syncedFreeTextPrompt = syncTriggerWorkflowId(
     combineTriggerPrompt(withWorkflow(prompt), systemPrompt),
     workflowIdSupported,
   );
-  const freeTextPrompt =
-    targetWorkerPlacement === null
-      ? syncedFreeTextPrompt
-      : updateTriggerWorkerPlacement(syncedFreeTextPrompt, targetWorkerPlacement);
+  let freeTextPrompt = syncedFreeTextPrompt;
+  if (targetWorkerPlacement !== null) {
+    freeTextPrompt = updateTriggerWorkerPlacement(
+      syncedFreeTextPrompt,
+      targetWorkerPlacement,
+      workerRepositories,
+    );
+  } else if (
+    editingTask !== null &&
+    readTriggerWorkerPlacement(syncedFreeTextPrompt) === "managed" &&
+    // A repository edit, or a prompt saved before workers named one, moves managed
+    // workers to the polling session's repository.
+    (runRepository !== savedSandboxWorkspace ||
+      (sandboxMode &&
+        workerRepositories.length > 0 &&
+        JSON.stringify(readTriggerWorkerRepositories(syncedFreeTextPrompt)) !==
+          JSON.stringify(workerRepositories)))
+  ) {
+    freeTextPrompt = updateTriggerWorkerPlacement(
+      syncedFreeTextPrompt,
+      "managed",
+      workerRepositories,
+    );
+  }
   const triggerComplete =
     trigger !== null &&
     triggerFieldsComplete(promptTriggerFields, trigger, messageBudget.instructionsMaxChars);
@@ -1243,6 +1274,7 @@ export function CreateScheduledTaskDialog({
     taskSessionTitle: name,
     messageMaxChars: messageBudget.messageMaxChars,
     workflowIdSupported,
+    repositories: workerRepositories,
   };
   // An edit keeps the saved workers; a new trigger's workers run where the manager
   // runs (beside it on a connected host, or each in its own sandbox).

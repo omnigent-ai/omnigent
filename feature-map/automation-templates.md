@@ -74,6 +74,9 @@ to customize.
   `session_create_permission_modes`. New templates give workers the automation's mode when
   it keeps approval and the server supports it; otherwise the server chooses their mode, as
   `session-orchestration`'s `create` describes.
+  An automation that runs in a sandbox with a repository picked names that repository
+  in its managed workers' `repositories`, on servers that advertise
+  `session_create_managed_repositories`; target and repository edits update it.
   Existing worker sessions retain their settings. Customized creation calls in a single
   Instructions field keep **Edit worker instructions**, which focuses that field. Edits
   that remove the template signature or add ambiguous section headings show a notice
