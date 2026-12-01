@@ -98,7 +98,9 @@ async def test_owner_gets_mcp_tools(
     async with _client(app) as client:
         task = asyncio.create_task(
             client.post(
-                _URL, json={**_REQUEST, "source_id": "a" * 64}, headers={"x-test-user": "owner"}
+                _URL,
+                json={**_REQUEST, "source_id": "a" * 64, "accepts_forbidden": True},
+                headers={"x-test-user": "owner"},
             )
         )
         frame = await sent_to_host(conn, task)
@@ -116,6 +118,30 @@ async def test_owner_gets_mcp_tools(
             "truncated": result.truncated,
         }
     assert not conn.pending_mcp_tools
+
+
+@pytest.mark.parametrize(
+    "accepts_forbidden,connection",
+    [(None, "unreachable"), (False, "unreachable"), (True, "forbidden")],
+)
+async def test_forbidden_reaches_only_clients_that_render_it(
+    tools_app, accepts_forbidden: bool | None, connection: str
+) -> None:
+    """A client that predates ``forbidden`` gets the ``unreachable`` it can explain."""
+    app, registry, _ = tools_app
+    conn = _register(registry, CAP_MCP_TOOLS)
+    body = dict(_REQUEST)
+    if accepts_forbidden is not None:
+        body["accepts_forbidden"] = accepts_forbidden
+    async with _client(app) as client:
+        task = asyncio.create_task(client.post(_URL, json=body, headers={"x-test-user": "owner"}))
+        frame = await sent_to_host(conn, task)
+        conn.pending_mcp_tools[frame.request_id].set_result(
+            HostMcpToolsResultFrame(frame.request_id, "ok", connection="forbidden")
+        )
+        response = await task
+    assert response.status_code == 200
+    assert response.json()["connection"] == connection
 
 
 @pytest.mark.parametrize("user,status", [("stranger", 403), (None, 401)])

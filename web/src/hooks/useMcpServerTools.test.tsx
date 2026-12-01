@@ -51,6 +51,8 @@ it.each([false, true])("probes lazily and retries an uncached busy response: %s"
         server: "odd/server",
         plugin: "toolkit",
         source_id: "source-id",
+        // This client renders `forbidden`; the server down-maps it for older ones.
+        accepts_forbidden: true,
       }),
     }),
   );

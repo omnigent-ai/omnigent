@@ -5416,6 +5416,11 @@
       },
       "McpToolsRequest": {
         "properties": {
+          "accepts_forbidden": {
+            "default": false,
+            "title": "Accepts Forbidden",
+            "type": "boolean"
+          },
           "harness": {
             "enum": [
               "claude",

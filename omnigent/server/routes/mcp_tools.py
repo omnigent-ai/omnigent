@@ -29,6 +29,8 @@ class McpToolsRequest(BaseModel):
     server: str = Field(min_length=1, max_length=1024)
     plugin: str | None = Field(default=None, max_length=1024)
     source_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    # Clients that render ``forbidden`` say so; older ones get the ``unreachable`` they know.
+    accepts_forbidden: bool = False
 
 
 class McpToolSummary(BaseModel):
@@ -83,7 +85,11 @@ def create_mcp_tools_router(
             return McpToolsResponse.model_validate(
                 {
                     "tools": result.tools,
-                    "connection": result.connection,
+                    "connection": (
+                        "unreachable"
+                        if result.connection == "forbidden" and not body.accepts_forbidden
+                        else result.connection
+                    ),
                     "truncated": result.truncated,
                 }
             )

@@ -1264,7 +1264,23 @@ def _note_mcp_tool_outcome(
     outcomes.pop(tool_name, None)
     outcomes[tool_name] = reason
     if len(outcomes) > _MCP_TOOL_OUTCOMES_MAX:
-        del outcomes[next(iter(outcomes))]
+        del outcomes[_evictable_mcp_outcome(outcomes)]
+
+
+def _evictable_mcp_outcome(outcomes: Mapping[str, str | None]) -> str:
+    """The oldest outcome a newer one from its server supersedes, else the oldest.
+
+    A server's latest outcome decides its status, so it is kept while older ones go.
+    Servers are grouped by the tool name up to its last ``__``, a guess when a name
+    itself contains ``__``.
+    """
+    newest_by_server: dict[str, str] = {}
+    for tool_name in outcomes:
+        newest_by_server[tool_name.rsplit("__", 1)[0]] = tool_name
+    return next(
+        (tool for tool in outcomes if newest_by_server[tool.rsplit("__", 1)[0]] != tool),
+        next(iter(outcomes)),
+    )
 
 
 def _with_forbidden(

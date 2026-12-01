@@ -41,23 +41,26 @@ def mcp_forbidden_reason(error: str) -> str | None:
         ``"Streamable HTTP error: Error POSTing to endpoint: Forbidden"``.
     :returns: The server's message, e.g. ``"Forbidden"``.
     """
-    transports = list(_TRANSPORT_ERROR.finditer(error))
-    if transports:
-        # The client's own prefix comes first; a later one may be the server's body.
-        transport = next((m for m in transports if m["http"] or m["sse"]), transports[0])
-        detail = error[transport.end() :]
-        # The client nests its prefixes, e.g. "Streamable HTTP error: Error POSTing ...: ".
-        while (nested := _TRANSPORT_ERROR.match(detail)) is not None and nested.end():
-            transport, detail = nested, detail[nested.end() :]
+    transport = _TRANSPORT_ERROR.search(error)
+    rpc = _RPC_ERROR.search(error)
+    # A JSON-RPC error quoting a transport failure is a tool reporting a downstream call.
+    if transport is not None and (rpc is None or transport.start() < rpc.start()):
+        # The client chains its prefixes back to back, e.g. "Streamable HTTP error: Error
+        # POSTing ...: "; any later prefix is the server's body and names no status here.
         status = transport["http"] or transport["sse"]
+        detail = error[transport.end() :]
+        while (nested := _TRANSPORT_ERROR.match(detail)) is not None and nested.end():
+            status = status or nested["http"] or nested["sse"]
+            detail = detail[nested.end() :]
         # A named status decides; a body's words only count when the client omits it.
         if status is not None:
             return _clean(detail) if status == "403" else None
         return _clean(detail) if _HTTP_REFUSAL.search(detail) else None
-    rpc = _RPC_ERROR.search(error)
     if rpc is None:
         return None
     detail = error[rpc.end() :]
+    if transport is not None:
+        return None
     return _clean(detail) if _RPC_REFUSAL.search(detail) else None
 
 

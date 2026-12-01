@@ -4779,6 +4779,35 @@ async def test_mcp_panel_reports_a_server_that_refuses_this_account_as_forbidden
         assert (await statuses())["crm"].status == "forbidden"
 
 
+def test_mcp_refusal_outlives_other_servers_successes_at_the_outcome_cap() -> None:
+    """Overflow evicts superseded outcomes, keeping each server's latest one."""
+    from omnigent.inner.claude_sdk_executor import (
+        _MCP_TOOL_OUTCOMES_MAX,
+        _ClaudeClientState,
+        _note_mcp_tool_outcome,
+        _with_forbidden,
+    )
+    from omnigent.inner.executor import LiveMcpServerStatus
+
+    refused = "MCP error -32003: Forbidden"
+    state = _ClaudeClientState(client=SimpleNamespace(), model=None)
+    _note_mcp_tool_outcome(state, "mcp__crm__lookup", True, refused)
+    # A server that recovered keeps its recovery when older outcomes are evicted.
+    _note_mcp_tool_outcome(state, "mcp__docs__read", True, refused)
+    _note_mcp_tool_outcome(state, "mcp__docs__search", False, "")
+    for index in range(_MCP_TOOL_OUTCOMES_MAX + 5):
+        _note_mcp_tool_outcome(state, f"mcp__wiki__tool_{index}", False, "")
+    assert len(state.mcp_tool_outcomes) == _MCP_TOOL_OUTCOMES_MAX
+    statuses = [
+        LiveMcpServerStatus(name="crm", status="connected"),
+        LiveMcpServerStatus(name="docs", status="connected"),
+    ]
+    assert [s.status for s in _with_forbidden(statuses, state.mcp_tool_outcomes)] == [
+        "forbidden",
+        "connected",
+    ]
+
+
 @pytest.mark.asyncio
 async def test_mcp_refusal_tells_the_model_the_account_lacks_access() -> None:
     """The CLI's failure hook adds context for a refused account, and only for that."""
