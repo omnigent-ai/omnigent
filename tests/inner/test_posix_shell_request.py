@@ -39,6 +39,40 @@ def _policy(cwd: Path) -> SandboxPolicy:
     )
 
 
+def test_bootstrap_releases_nonowning_output_descriptors_before_waiting_for_completion() -> None:
+    import os
+
+    with contextlib.ExitStack() as stack:
+        streams = []
+        readers = []
+        for text in ("stdout", "stderr"):
+            reader, writer = os.pipe()
+            stack.callback(os.close, reader)
+            stack.callback(os.close, writer)
+            os.set_blocking(reader, False)
+            stream = stack.enter_context(
+                io.TextIOWrapper(io.FileIO(writer, "wb", closefd=False), encoding="utf-8")
+            )
+            stream.write(text)
+            streams.append(stream)
+            readers.append(reader)
+        stdout, stderr = streams
+        with os.fdopen(os.dup(stdout.fileno()), "wb", buffering=0) as descendant:
+            bootstrap._release_output(stdout, stderr)
+            assert os.read(readers[0], 1024) == b"stdout"
+            assert os.read(readers[1], 1024) == b"stderr"
+            assert os.read(readers[1], 1) == b""
+            descendant.write(b"descendant")
+            assert os.read(readers[0], 1024) == b"descendant"
+            with pytest.raises(BlockingIOError):
+                os.read(readers[0], 1)
+        assert os.read(readers[0], 1) == b""
+        for stream in streams:
+            assert not stream.closed
+            stream.write("shutdown flush")
+            stream.flush()
+
+
 @pytest.fixture
 def launch_case(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[SimpleNamespace]:
     case = SimpleNamespace(

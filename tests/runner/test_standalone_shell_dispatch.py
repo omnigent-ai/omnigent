@@ -113,7 +113,9 @@ async def test_real_standalone_shells_preserve_a_single_file_helper(
     monkeypatch.setattr(_HelperProcessClient, "_start_locked", record_start)
     monkeypatch.setattr(_HelperProcessClient, "_spawn_standalone_shell", record_spawn)
     try:
-        first = json.loads(await execute("sys_os_shell", {"command": "printf first"}))
+        first = json.loads(
+            await execute("sys_os_shell", {"command": "printf first", "timeout": 10})
+        )
         assert first.get("stdout") == "first" and first.get("exit_code") == 0, first
         assert not helpers
         assert (
@@ -132,12 +134,14 @@ async def test_real_standalone_shells_preserve_a_single_file_helper(
             == 1
         )
         result = json.loads(
-            await execute("sys_os_shell", {"command": "pwd; cat note.txt created.txt"})
+            await execute(
+                "sys_os_shell", {"command": "pwd; cat note.txt created.txt", "timeout": 10}
+            )
         )
         assert result["exit_code"] == 0, result
         assert result["stdout"] == f"{tmp_path.resolve()}\nafter\nhello\n"
         nonzero = json.loads(
-            await execute("sys_os_shell", {"command": "printf detail >&2; exit 7"})
+            await execute("sys_os_shell", {"command": "printf detail >&2; exit 7", "timeout": 10})
         )
         assert nonzero["exit_code"] == 7 and "detail" in nonzero["error"], nonzero
         for status in (0, 7):
@@ -149,7 +153,8 @@ async def test_real_standalone_shells_preserve_a_single_file_helper(
                         "command": (
                             "sleep 30 >/dev/null 2>&1 & "
                             f"echo $! > {shlex.quote(str(marker))}; exit {status}"
-                        )
+                        ),
+                        "timeout": 10,
                     },
                 )
             )
@@ -307,18 +312,22 @@ async def test_real_standalone_shells_refresh_cwd_environment_and_masks(
             result = json.loads(
                 await execute(
                     "sys_os_shell",
-                    {"command": 'printf "%s" "$OMNIGENT_TEST_SHELL_VALUE"'},
+                    {"command": 'printf "%s" "$OMNIGENT_TEST_SHELL_VALUE"', "timeout": 10},
                     agent_spec=spec,
                 )
             )
             assert result["stdout"] == value and result["cwd"] == str(workspace.resolve()), result
         moved = json.loads(
-            await execute("sys_os_shell", {"command": "pwd"}, agent_spec=_spec(other, backend))
+            await execute(
+                "sys_os_shell", {"command": "pwd", "timeout": 10}, agent_spec=_spec(other, backend)
+            )
         )
         assert moved["stdout"].strip() == str(other.resolve()), moved
         (workspace / ".secret").write_text("private")
         result = json.loads(
-            await execute("sys_os_shell", {"command": "cat .secret"}, agent_spec=spec)
+            await execute(
+                "sys_os_shell", {"command": "cat .secret", "timeout": 10}, agent_spec=spec
+            )
         )
         if backend == "darwin_seatbelt":
             assert result["exit_code"] != 0 and "private" not in result["stdout"], result
@@ -336,7 +345,9 @@ async def test_real_standalone_shells_bound_decoded_output_and_keep_timeout_resu
     execute = partial(_execute_os_env_tool, agent_spec=spec)
     code = "import os; os.write(1, b'x' * 100100); os.write(2, b'detail'); raise SystemExit(7)"
     result = json.loads(
-        await execute("sys_os_shell", {"command": shlex.join([sys.executable, "-c", code])})
+        await execute(
+            "sys_os_shell", {"command": shlex.join([sys.executable, "-c", code]), "timeout": 10}
+        )
     )
     assert result.get("exit_code") == 7 and result["stderr"] == "detail", result
     assert result["stdout"].startswith(

@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Sequence
+from typing import TextIO
 
 _MAX_CONFIG_BYTES = 8 * 1024 * 1024
 _STARTUP_TIMEOUT_S = 10.0
@@ -35,6 +36,14 @@ def _read_frame(control: socket.socket, limit: int) -> bytes:
     if not frame.endswith(b"\n") or b"\n" in frame[:-1]:
         raise ValueError("Invalid shell owner frame")
     return bytes(frame[:-1])
+
+
+def _release_output(stdout: TextIO, stderr: TextIO) -> None:
+    stdout.flush()
+    stderr.flush()
+    with open(os.devnull, "wb", buffering=0) as sink:
+        os.dup2(sink.fileno(), stdout.fileno())
+        os.dup2(sink.fileno(), stderr.fileno())
 
 
 def _run(control: socket.socket) -> None:
@@ -98,8 +107,7 @@ def _run(control: socket.socket) -> None:
     exit_code = process.wait()
     command_exited.set()
     # Only command descendants can retain output after its direct child exits.
-    sys.stdout.close()
-    sys.stderr.close()
+    _release_output(sys.stdout, sys.stderr)
     control.sendall(f"exit:{token}:{exit_code}\n".encode("ascii"))
     watcher.join()
 
