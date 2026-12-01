@@ -1400,6 +1400,61 @@ def test_harness_login_resolves_agy_outside_path(monkeypatch: pytest.MonkeyPatch
     assert calls == [["/home/user/.local/bin/agy"]]
 
 
+_ONBOARDED_GENIE_CONFIG = """model_provider = "databricks"
+
+[model_providers.databricks]
+base_url = "https://workspace.example.com/ai-gateway/clients/genie-cli/openai/v1"
+
+[model_providers.databricks.auth]
+command = "databricks"
+args = ["auth", "token", "--profile", "work", "--output", "text"]
+"""
+
+
+def test_harness_login_runs_genie_onboarding_in_an_empty_folder(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Genie sign-in runs bare ``genie`` and is done once onboarding wrote a provider."""
+    genie_home = tmp_path / "genie-home"
+    genie_home.mkdir()
+    monkeypatch.setenv("GENIE_HOME", str(genie_home))
+    monkeypatch.setattr(hi, "harness_cli_binary", lambda key: "/opt/genie/bin/genie")
+    monkeypatch.setattr(hi.sys.stdin, "isatty", lambda: True)
+    calls: list[tuple[list[str], str]] = []
+
+    def _run(argv: list[str], **kwargs: object):
+        cwd = str(kwargs["cwd"])
+        calls.append((argv, cwd))
+        # A trust prompt names the cwd, so it must be an empty throwaway folder.
+        assert os.listdir(cwd) == []
+        (genie_home / "config.toml").write_text(_ONBOARDED_GENIE_CONFIG)
+        return subprocess.CompletedProcess(args=argv, returncode=0)
+
+    monkeypatch.setattr(hi.subprocess, "run", _run)
+
+    assert hi.harness_login(hi.GENIE_KEY) is True
+    [(argv, cwd)] = calls
+    assert argv == ["/opt/genie/bin/genie"]
+    assert cwd != os.getcwd()
+    assert not Path(cwd).exists()
+    assert hi.genie_workspace() == ("https://workspace.example.com", "work")
+
+
+def test_harness_login_reports_an_unfinished_genie_onboarding(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("GENIE_HOME", str(tmp_path))
+    monkeypatch.setattr(hi, "harness_cli_binary", lambda key: "/opt/genie/bin/genie")
+    monkeypatch.setattr(hi.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(
+        hi.subprocess,
+        "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(args=argv, returncode=0),
+    )
+    assert hi.harness_login(hi.GENIE_KEY) is False
+    assert hi.genie_workspace() == (None, None)
+
+
 def test_harness_login_wires_dev_tty_when_stdin_not_a_tty(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
