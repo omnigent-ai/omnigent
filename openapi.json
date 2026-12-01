@@ -18301,7 +18301,7 @@
       },
       "SlackLinkBody": {
         "additionalProperties": false,
-        "description": "What a product approver enters in Project settings \u2192 Slack.",
+        "description": "What the owner, a Manager or a product approver enters in Project settings \u2192 Slack.",
         "properties": {
           "channel_id": {
             "anyOf": [
@@ -28288,7 +28288,7 @@
     },
     "/v1/projects/{project_id}/slack/audit": {
       "get": {
-        "description": "Recent link changes and relay events, newest first; product approvers only.",
+        "description": "Recent link changes and relay events, newest first; for people who can change it.",
         "operationId": "project_slack_audit_v1_projects__project_id__slack_audit_get",
         "parameters": [
           {
