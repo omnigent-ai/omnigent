@@ -14,17 +14,24 @@ data may be lost, payloads carry ``{"v": n}``, and reads skip rows they can't op
 - **Event limits:** lossy. Each pod keeps a token bucket and a day count per
   (project, stream), and drops the excess. Counts are per pod and reset on restart,
   so with N pods a day can reach N times its cap.
+- **Queue:** claims lease due items through ``FOR UPDATE SKIP LOCKED``; items that
+  run out of attempts become dead-letter documents that expire like any other.
+- **Retention:** ``omnigent.factory.beta.workers`` runs the purge and the
+  deleted-project sweep here, in leased, paced batches.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import threading
 import time
-from collections import OrderedDict
+import uuid
+from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any, Generic, TypeVar
 
 from sqlalchemy import LargeBinary, delete, select, tuple_, type_coerce, update
@@ -35,8 +42,9 @@ from omnigent.db.beta_factory_models import (
     BETA_FACTORY_DOC_KEY_MAX_BYTES,
     SqlBetaFactoryDoc,
     SqlBetaFactoryEvent,
+    SqlBetaFactoryQueue,
 )
-from omnigent.db.db_models import current_workspace_id
+from omnigent.db.db_models import SqlProject, current_workspace_id
 from omnigent.db.envelope import open_envelope
 from omnigent.db.keyset import keyset_after
 from omnigent.db.utils import (
@@ -46,10 +54,14 @@ from omnigent.db.utils import (
 )
 from omnigent.factory.beta.kinds import (
     COUNTER_KIND_CODE,
+    DEAD_LETTER_KIND_CODE,
     DOC_KINDS,
     EVENT_STREAMS,
+    LEASE_QUEUE_CODE,
+    QUEUES,
     DocKind,
     EventStream,
+    WorkQueue,
 )
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
@@ -75,10 +87,25 @@ POOL_SIZE = 2
 POOL_TIMEOUT_SECONDS = 2.0
 #: Most buckets and day counts a pod keeps; the least recently used go first.
 TRACKED_KEYS_MAX = 10_000
+#: Most items one claim leases.
+CLAIM_MAX = 32
+#: Longest retry delay.
+BACKOFF_MAX_SECONDS = 3_600
+#: Dead letters one project keeps, and for how long.
+DEAD_LETTER_CAP = 1_000
+DEAD_LETTER_TTL_DAYS = 7
+#: Events of streams no longer registered are purged after this many days.
+UNKNOWN_STREAM_TTL_DAYS = 90
+#: Most projects one deleted-project page checks.
+SWEEP_PAGE_MAX = 100
 
 _HINT = "/*+ MAX_EXECUTION_TIME(1000) */"
 _TOTAL_KEY = b"total"
 _DAY_SECONDS = 86_400
+
+_DEAD_LETTERS = DocKind(
+    code=DEAD_LETTER_KIND_CODE, cap=DEAD_LETTER_CAP, ttl_days=DEAD_LETTER_TTL_DAYS
+)
 
 _ItemT = TypeVar("_ItemT")
 _T = TypeVar("_T")
@@ -125,6 +152,18 @@ class Event:
     day: int
     id: str
     payload: dict[str, Any]
+    created_at: int
+
+
+@dataclass(frozen=True)
+class QueueItem:
+    """A claimed work item; ``attempts`` counts this claim."""
+
+    queue: str
+    id: str
+    project_id: str
+    payload: dict[str, Any]
+    attempts: int
     created_at: int
 
 
@@ -186,6 +225,24 @@ def _stream(name: str) -> EventStream:
     return EVENT_STREAMS[name]
 
 
+def _queue(name: str) -> WorkQueue:
+    if name not in QUEUES:
+        raise BetaStoreError(f"unknown work queue {name!r}")
+    return QUEUES[name]
+
+
+def _lease_id(name: str) -> str:
+    return hashlib.blake2b(name.encode(), digest_size=16).hexdigest()
+
+
+def _lease_pk(name: str) -> tuple[Any, ...]:
+    return (
+        SqlBetaFactoryQueue.workspace_id == current_workspace_id(),
+        SqlBetaFactoryQueue.queue == LEASE_QUEUE_CODE,
+        SqlBetaFactoryQueue.id == _lease_id(name),
+    )
+
+
 def _key(key: str) -> bytes:
     raw = key.encode()
     if not raw:
@@ -230,6 +287,7 @@ _DOC_COLUMNS = (
     SqlBetaFactoryDoc.updated_at,
     SqlBetaFactoryDoc.expires_day,
 )
+_RAW_QUEUE_PAYLOAD = type_coerce(SqlBetaFactoryQueue.payload, LargeBinary)
 _EVENT_COLUMNS = (
     SqlBetaFactoryEvent.day,
     SqlBetaFactoryEvent.id,
@@ -292,25 +350,9 @@ class SqlAlchemyBetaFactoryStore:
         if not self._limits.take(bucket, spec.writes_per_second, spec.burst, 1):
             raise BetaRateLimitError(f"too many {kind} writes for this project")
         now = int(self._clock())
-        expires = None if spec.ttl_days is None else day_of(now) + spec.ttl_days
-        pk = _doc_pk(workspace, project, spec.code, raw_key)
 
         def write(session: Session) -> None:
-            values = {"payload": payload, "updated_at": now, "expires_day": expires}
-            found = select(SqlBetaFactoryDoc.updated_at).where(*pk).with_for_update()
-            if session.execute(found).first() is not None:
-                session.execute(update(SqlBetaFactoryDoc).where(*pk).values(**values))
-                return
-            self._count(session, workspace, project, spec, 1, now)
-            session.add(
-                SqlBetaFactoryDoc(
-                    workspace_id=workspace,
-                    project_id=project,
-                    kind=spec.code,
-                    doc_key=raw_key,
-                    **values,
-                )
-            )
+            self._upsert(session, workspace, project, spec, raw_key, now, lambda _: payload)
 
         try:
             self._write("put_doc", write)
@@ -536,6 +578,292 @@ class SqlAlchemyBetaFactoryStore:
                 return deleted
         return 0
 
+    # ── Queue ───────────────────────────────────────────────────────────────
+
+    def enqueue(
+        self, queue: str, project_id: str, payload: dict[str, Any], *, delay_seconds: int = 0
+    ) -> str | None:
+        """Add a work item, due after *delay_seconds*; its id, or ``None`` when gated off.
+
+        :raises BetaRateLimitError: When this pod's rate for (project, queue) is spent.
+        :raises BetaValueTooLargeError: When the stored payload is too large.
+        """
+        project, spec = _project(project_id), _queue(queue)
+        _require_version(payload)
+        if not self._gate(project):
+            return None
+        workspace = current_workspace_id()
+        bucket = ("queue", workspace, project, spec.code)
+        if not self._limits.take(bucket, spec.writes_per_second, spec.burst, 1):
+            raise BetaRateLimitError(f"too many {queue} items for this project")
+        now, item_id = int(self._clock()), uuid.uuid4().hex
+
+        def write(session: Session) -> None:
+            session.add(
+                SqlBetaFactoryQueue(
+                    workspace_id=workspace,
+                    queue=spec.code,
+                    id=item_id,
+                    project_id=project,
+                    due_at=now + max(0, delay_seconds),
+                    lease_until=None,
+                    attempts=0,
+                    payload=payload,
+                    created_at=now,
+                )
+            )
+
+        self._write("enqueue_work", write)
+        return item_id
+
+    def claim(self, queue: str, *, limit: int = CLAIM_MAX) -> list[QueueItem]:
+        """Lease up to *limit* (at most :data:`CLAIM_MAX`) due items of *queue*, earliest first.
+
+        A claim extends an item's ``due_at`` to the end of its lease, so it comes back
+        if it isn't acked or retried in time. Claims run per workspace, through the due
+        index. Items for projects whose gate is closed, or whose payload can't be
+        read, are dropped; items past their attempts become dead letters.
+        """
+        spec, workspace, now = _queue(queue), current_workspace_id(), int(self._clock())
+        table, until = SqlBetaFactoryQueue, now + spec.lease_seconds
+        scope = (table.workspace_id == workspace, table.queue == spec.code)
+        due = (
+            select(
+                table.id,
+                table.project_id,
+                table.attempts,
+                _RAW_QUEUE_PAYLOAD,
+                table.created_at,
+            )
+            .where(*scope, table.due_at <= now)
+            .order_by(table.due_at, table.id)
+            .limit(min(max(1, limit), CLAIM_MAX))
+            .with_for_update(skip_locked=True)
+        )
+
+        def write(session: Session) -> list[Any]:
+            rows = list(session.execute(due))
+            if rows:
+                session.execute(
+                    update(table)
+                    .where(*scope, table.id.in_([row.id for row in rows]))
+                    .values(lease_until=until, due_at=until, attempts=table.attempts + 1)
+                )
+            return rows
+
+        items, dropped = [], []
+        for row in self._write("claim_work", write):
+            payload = _opened(row[3])
+            item = QueueItem(
+                queue, row.id, row.project_id, payload or {}, row.attempts + 1, row.created_at
+            )
+            if payload is None or not self._gate(row.project_id):
+                dropped.append(row.id)
+            elif row.attempts >= spec.max_attempts:
+                # Its last claim's lease ran out with no ack or retry.
+                self._dead_letter(spec, replace(item, attempts=row.attempts))
+            else:
+                items.append(item)
+        if dropped:
+            self._drop(spec.code, dropped)
+        return items
+
+    def ack(self, item: QueueItem) -> bool:
+        """Delete a finished item; whether it was still queued."""
+        return self._drop(_queue(item.queue).code, [item.id]) > 0
+
+    def retry(self, item: QueueItem) -> None:
+        """Make a failed item due again after a doubling backoff, or a dead letter once
+        it has used its attempts."""
+        spec = _queue(item.queue)
+        if item.attempts >= spec.max_attempts:
+            self._dead_letter(spec, item)
+            return
+        workspace, now = current_workspace_id(), int(self._clock())
+        delay = min(BACKOFF_MAX_SECONDS, spec.backoff_seconds * 2 ** max(0, item.attempts - 1))
+        table = SqlBetaFactoryQueue
+        pk = (table.workspace_id == workspace, table.queue == spec.code, table.id == item.id)
+
+        def write(session: Session) -> None:
+            session.execute(update(table).where(*pk).values(due_at=now + delay, lease_until=None))
+
+        self._write("retry_work", write)
+
+    # ── Worker leases ───────────────────────────────────────────────────────
+
+    def acquire_lease(
+        self, name: str, holder: str, seconds: int, *, state: dict[str, Any] | None = None
+    ) -> dict[str, Any] | None:
+        """Take or renew the worker lease *name* for *seconds*.
+
+        Not gated, like the retention work it serializes. The lease is a queue row in
+        the workspace in scope, and it keeps the worker's saved state between runs.
+
+        :param state: Replaces the saved state when given.
+        :returns: The saved state when *holder* now holds the lease, else ``None``.
+        """
+        now, pk = int(self._clock()), _lease_pk(name)
+        values = {"lease_until": now + seconds, "due_at": now + seconds}
+
+        def write(session: Session) -> dict[str, Any] | None:
+            found = session.execute(
+                select(SqlBetaFactoryQueue.lease_until, _RAW_QUEUE_PAYLOAD)
+                .where(*pk)
+                .with_for_update()
+            ).first()
+            lease = (_opened(found[1]) if found is not None else None) or {}
+            held = found is not None and found.lease_until is not None and found.lease_until > now
+            if held and lease.get("holder") != holder:
+                return None
+            saved = lease.get("state", {}) if state is None else state
+            payload = {"v": 1, "holder": holder, "state": saved}
+            if found is not None:
+                session.execute(
+                    update(SqlBetaFactoryQueue).where(*pk).values(payload=payload, **values)
+                )
+                return saved
+            session.add(
+                SqlBetaFactoryQueue(
+                    workspace_id=current_workspace_id(),
+                    queue=LEASE_QUEUE_CODE,
+                    id=_lease_id(name),
+                    project_id=WORKSPACE_SCOPE,
+                    attempts=0,
+                    payload=payload,
+                    created_at=now,
+                    **values,
+                )
+            )
+            return saved
+
+        return self._write("acquire_worker_lease", write)
+
+    def release_lease(self, name: str, holder: str) -> None:
+        """Give up the worker lease *name* if *holder* holds it, keeping its saved state."""
+        pk = _lease_pk(name)
+
+        def write(session: Session) -> None:
+            found = session.execute(
+                select(_RAW_QUEUE_PAYLOAD).where(*pk).with_for_update()
+            ).first()
+            if found is not None and (_opened(found[0]) or {}).get("holder") == holder:
+                session.execute(update(SqlBetaFactoryQueue).where(*pk).values(lease_until=None))
+
+        self._write("release_worker_lease", write)
+
+    # ── Retention ───────────────────────────────────────────────────────────
+
+    def purge_steps(self) -> list[Callable[[], int]]:
+        """The purge's steps; each call deletes up to :data:`DELETE_BATCH` expired rows.
+
+        Expired documents first, then each stream's events past its TTL, then any
+        event past the longest TTL. Each runs across workspaces over a purge index, so
+        its lease must sit in one fixed workspace, ``DEFAULT_WORKSPACE_ID`` (0), for
+        every pod to contend for it; :func:`~omnigent.factory.beta.workers.run_purge`
+        takes it there. Not gated: retention runs while Factory is off.
+        """
+        streams = list(EVENT_STREAMS.values())
+        longest = max([UNKNOWN_STREAM_TTL_DAYS, *(stream.ttl_days for stream in streams)])
+        return [
+            self._purge_documents,
+            *(partial(self._purge_events, stream.code, stream.ttl_days) for stream in streams),
+            partial(self._purge_events, None, longest),
+        ]
+
+    def _purge_documents(self) -> int:
+        """Delete a batch of expired documents and move their counters down with them."""
+        docs, now = SqlBetaFactoryDoc, int(self._clock())
+        key = (docs.workspace_id, docs.project_id, docs.kind, docs.doc_key)
+        batch = (
+            select(*key)
+            .where(docs.expires_day < day_of(now))
+            .order_by(docs.expires_day, *key)
+            .limit(DELETE_BATCH)
+            .with_for_update(skip_locked=True)
+        )
+
+        def write(session: Session) -> int:
+            rows = [tuple(row) for row in session.execute(batch)]
+            if rows:
+                session.execute(delete(docs).where(tuple_(*key).in_(rows)))
+            per_project: defaultdict[tuple[int, str], Counter[int]] = defaultdict(Counter)
+            for workspace, project, kind, _ in rows:
+                per_project[(workspace, project)][kind] += 1
+            for (workspace, project), kinds in sorted(per_project.items()):
+                for code, count in sorted(kinds.items()):
+                    kind_key = code.to_bytes(2, "big")
+                    self._move_counter(session, workspace, project, kind_key, -count, None, now)
+                total = -sum(kinds.values())
+                self._move_counter(session, workspace, project, _TOTAL_KEY, total, None, now)
+            return len(rows)
+
+        return self._write("purge_documents", write)
+
+    def _purge_events(self, stream: int | None, ttl_days: int) -> int:
+        """Delete a batch of events older than *ttl_days*, of one stream or of any."""
+        events = SqlBetaFactoryEvent
+        key = (events.day, events.workspace_id, events.project_id, events.stream, events.id)
+        batch = select(*key).prefix_with(_HINT, dialect="mysql")
+        batch = batch.where(events.day < day_of(self._clock()) - ttl_days)
+        if stream is not None:
+            batch = batch.where(events.stream == stream)
+        batch = batch.order_by(*key).limit(DELETE_BATCH)
+
+        def write(session: Session) -> int:
+            rows = [tuple(row) for row in session.execute(batch)]
+            if not rows:
+                return 0
+            result = session.execute(delete(events).where(tuple_(*key).in_(rows)))
+            return int(getattr(result, "rowcount", 0))
+
+        return self._write("purge_events", write)
+
+    def deleted_projects(
+        self, after: list[Any] | None = None
+    ) -> tuple[list[tuple[int, str]], list[Any] | None]:
+        """A page of ``(workspace, project)`` pairs whose beta rows outlive their project.
+
+        Walks documents, then events, one distinct (workspace, project) per primary-key
+        seek, at most :data:`SWEEP_PAGE_MAX` per call, and checks the page against
+        ``projects`` by primary key. Reserved scopes are never reported. Not gated.
+
+        :param after: The cursor the previous page returned.
+        :returns: The missing projects, and the next cursor, ``None`` once both tables
+            are walked.
+        """
+        tables = (SqlBetaFactoryDoc, SqlBetaFactoryEvent)
+        table_index = 0 if after is None else int(after[0])
+        cursor = None if after is None else (tuple(after[1:]) or None)
+        page: list[tuple[int, str]] = []
+        missing: list[tuple[int, str]] = []
+        with self._session("find_deleted_projects") as session:
+            while len(page) < SWEEP_PAGE_MAX and table_index < len(tables):
+                model = tables[table_index]
+                columns = (model.workspace_id, model.project_id)
+                stmt = select(*columns).prefix_with(_HINT, dialect="mysql")
+                if cursor is not None:
+                    stmt = stmt.where(keyset_after(self._engine.dialect.name, columns, cursor))
+                row = session.execute(stmt.order_by(*columns).limit(1)).first()
+                if row is None:
+                    table_index, cursor = table_index + 1, None
+                    continue
+                cursor = (row.workspace_id, row.project_id)
+                page.append(cursor)
+            for workspace in sorted({workspace for workspace, _ in page}):
+                ids = [
+                    project
+                    for owner, project in page
+                    if owner == workspace and project not in (WORKSPACE_SCOPE, USER_SCOPE)
+                ]
+                existing = select(SqlProject.id).where(
+                    SqlProject.workspace_id == workspace, SqlProject.id.in_(ids)
+                )
+                found = set(session.execute(existing).scalars()) if ids else set()
+                missing += [(workspace, project) for project in ids if project not in found]
+        if table_index >= len(tables):
+            return missing, None
+        return missing, [table_index, *(cursor or ())]
+
     # ── Internals ───────────────────────────────────────────────────────────
 
     def _doc(self, project: str, kind: str, row: Any) -> Doc | None:
@@ -544,36 +872,122 @@ class SqlAlchemyBetaFactoryStore:
             return None
         return Doc(project, kind, row.doc_key.decode(), payload, row.updated_at, row.expires_day)
 
+    def _upsert(
+        self,
+        session: Session,
+        workspace: int,
+        project: str,
+        spec: DocKind,
+        key: bytes,
+        now: int,
+        make: Callable[[dict[str, Any] | None], dict[str, Any]],
+    ) -> None:
+        """Write *key*'s document as ``make(current payload or None)``, counting a new key."""
+        pk = _doc_pk(workspace, project, spec.code, key)
+        found = session.execute(
+            select(type_coerce(SqlBetaFactoryDoc.payload, LargeBinary))
+            .where(*pk)
+            .with_for_update()
+        ).first()
+        payload = make(None if found is None else _opened(found[0]))
+        _require_version(payload)
+        expires = None if spec.ttl_days is None else day_of(now) + spec.ttl_days
+        values = {"payload": payload, "updated_at": now, "expires_day": expires}
+        if found is not None:
+            session.execute(update(SqlBetaFactoryDoc).where(*pk).values(**values))
+            return
+        self._count(session, workspace, project, spec, 1, now)
+        session.add(
+            SqlBetaFactoryDoc(
+                workspace_id=workspace, project_id=project, kind=spec.code, doc_key=key, **values
+            )
+        )
+
     def _count(
         self, session: Session, workspace: int, project: str, spec: DocKind, delta: int, now: int
     ) -> None:
         """Move the (project, kind) and project counters by *delta*, refusing to pass a cap.
 
-        Any other path that deletes documents, such as the expiry purge, must move
-        these counters too, or capped kinds with a TTL fill up for good.
+        Every path that deletes documents moves these counters in its transaction, or
+        capped kinds would fill up for good. Kind counters lock before the total.
         """
-        for key, cap in ((spec.code.to_bytes(2, "big"), spec.cap), (_TOTAL_KEY, PROJECT_DOC_CAP)):
-            pk = _doc_pk(workspace, project, COUNTER_KIND_CODE, key)
-            found = session.execute(
-                select(SqlBetaFactoryDoc.payload).where(*pk).with_for_update()
-            ).first()
-            count = max(0, int(found.payload.get("n", 0)) if found is not None else 0) + delta
-            if delta > 0 and count > cap:
-                raise BetaCapError(f"at most {cap} documents (kind code {spec.code} or total)")
-            values = {"payload": {"v": 1, "n": max(0, count)}, "updated_at": now}
-            if found is not None:
-                session.execute(update(SqlBetaFactoryDoc).where(*pk).values(**values))
-                continue
-            session.add(
-                SqlBetaFactoryDoc(
-                    workspace_id=workspace,
-                    project_id=project,
-                    kind=COUNTER_KIND_CODE,
-                    doc_key=key,
-                    expires_day=None,
-                    **values,
+        kind_key = spec.code.to_bytes(2, "big")
+        self._move_counter(session, workspace, project, kind_key, delta, spec.cap, now)
+        self._move_counter(session, workspace, project, _TOTAL_KEY, delta, PROJECT_DOC_CAP, now)
+
+    def _move_counter(
+        self,
+        session: Session,
+        workspace: int,
+        project: str,
+        key: bytes,
+        delta: int,
+        cap: int | None,
+        now: int,
+    ) -> None:
+        pk = _doc_pk(workspace, project, COUNTER_KIND_CODE, key)
+        found = session.execute(
+            select(SqlBetaFactoryDoc.payload).where(*pk).with_for_update()
+        ).first()
+        count = max(0, int(found.payload.get("n", 0)) if found is not None else 0) + delta
+        if cap is not None and delta > 0 and count > cap:
+            raise BetaCapError(f"at most {cap} documents ({key.hex()} counter)")
+        values = {"payload": {"v": 1, "n": max(0, count)}, "updated_at": now}
+        if found is not None:
+            session.execute(update(SqlBetaFactoryDoc).where(*pk).values(**values))
+            return
+        session.add(
+            SqlBetaFactoryDoc(
+                workspace_id=workspace,
+                project_id=project,
+                kind=COUNTER_KIND_CODE,
+                doc_key=key,
+                expires_day=None,
+                **values,
+            )
+        )
+
+    def _drop(self, code: int, ids: list[str]) -> int:
+        """Delete queue items of this workspace by id; returns how many."""
+        table, workspace = SqlBetaFactoryQueue, current_workspace_id()
+
+        def write(session: Session) -> int:
+            result = session.execute(
+                delete(table).where(
+                    table.workspace_id == workspace, table.queue == code, table.id.in_(ids)
                 )
             )
+            return int(getattr(result, "rowcount", 0))
+
+        return self._write("drop_work", write)
+
+    def _dead_letter(self, spec: WorkQueue, item: QueueItem) -> None:
+        """Replace an item that ran out of attempts with a dead-letter document. The
+        item is dropped instead when its project's dead letters are full or it won't fit."""
+        workspace, now = current_workspace_id(), int(self._clock())
+        letter = {"v": 1, "queue": item.queue, "attempts": item.attempts, "item": item.payload}
+        table, key = SqlBetaFactoryQueue, f"{spec.code}:{item.id}".encode()
+
+        def write(session: Session) -> None:
+            session.execute(
+                delete(table).where(
+                    table.workspace_id == workspace, table.queue == spec.code, table.id == item.id
+                )
+            )
+            self._upsert(
+                session, workspace, item.project_id, _DEAD_LETTERS, key, now, lambda _: letter
+            )
+
+        try:
+            self._write("dead_letter_work", write)
+        except (BetaCapError, BetaValueTooLargeError) as exc:
+            _logger.warning(
+                "Dropped beta work item %s of queue %s without a dead letter (%s)",
+                item.id,
+                item.queue,
+                type(exc).__name__,
+            )
+            self._drop(spec.code, [item.id])
 
     def _write(self, operation: str, callback: Callable[[Session], _T]) -> _T:
         """Run a write transaction, replaying once a lost race to insert the same new key."""
