@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import StatementError
 from sqlalchemy.orm import Session
 
@@ -438,6 +438,31 @@ class SqlAlchemyProjectTicketStore:
         tickets = [_ticket(row) for row in rows[:limit]]
         next_cursor = ticket_cursor(tickets[-1]) if len(rows) > limit and tickets else None
         return Page(tickets, next_cursor)
+
+    def stage_counts(
+        self, project_id: str, stage_ids: Sequence[str], *, cap: int
+    ) -> dict[str, int]:
+        """How many of a project's tickets are in each of *stage_ids*, counting at most
+        ``cap + 1`` in each, so a count above *cap* means "more than *cap*".
+
+        Each count is one bounded range of ``ix_project_tickets_stage``.
+        """
+        project_id = _require_id(project_id, "project")
+        counts: dict[str, int] = {}
+        with self._session("count_tickets_by_stage") as session:
+            for stage_id in dict.fromkeys(stage_ids):
+                in_stage = (
+                    select(SqlProjectTicket.id)
+                    .where(
+                        SqlProjectTicket.workspace_id == current_workspace_id(),
+                        SqlProjectTicket.project_id == project_id,
+                        SqlProjectTicket.stage_id == stage_id,
+                    )
+                    .limit(cap + 1)
+                    .subquery()
+                )
+                counts[stage_id] = session.scalar(select(func.count()).select_from(in_stage)) or 0
+        return counts
 
     def update_ticket(
         self,
