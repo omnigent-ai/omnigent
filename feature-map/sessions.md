@@ -603,7 +603,8 @@ browser). While it is on, a turn that ends with background work still running
 goal) raises no notification, adds nothing to the app badge, and shows that icon
 instead of the unread dot. Once the work ends, the dot appears and, after the
 usual 10-second settle, one notification. Resuming the session, its runner going
-offline, muting or archiving it, or opening it drops the held notification.
+offline, muting or archiving it, or reading it drops the held notification.
+Mark all as read skips a held session, as it skips a running one.
 Sub-agents and async waits already show the session as running, so their parent
 never notifies early. Approvals, questions, failed turns and Mark as unread
 notify or show as before. Turning the setting off releases held notifications.

@@ -59,7 +59,7 @@ import {
   detectIdleTransitions,
   detectNewElicitations,
 } from "@/lib/idleTransitions";
-import { isConversationUnseen, useUnseenTick } from "@/hooks/useUnseenConversations";
+import { hasSeenSince, isConversationUnseen, useUnseenTick } from "@/hooks/useUnseenConversations";
 import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import {
   isConversationMuted,
@@ -165,11 +165,14 @@ export function useIdleNotifications(activeConversationId?: string): void {
   // Each session's own last observed mute, kept after a row leaves the list so a
   // preview still loading for a muted session stays silent. Project mutes are read live.
   const mutedSessions = useRef<Set<string>>(new Set());
-  // Turn-ends held while the session's background work runs, each with whether it
-  // read as unread when held; scheduled like a fresh turn-end once that work ends.
-  const heldTurnEnds = useRef<Map<string, boolean>>(new Map());
+  // Turn-ends held while the session's background work runs, each with its time and
+  // whether it was already read when held; scheduled like a fresh turn-end once that work ends.
+  const heldTurnEnds = useRef<Map<string, { updatedAt: number; seenWhenHeld: boolean }>>(new Map());
   const holdTurnEnd = (row: Conversation) => {
-    heldTurnEnds.current.set(row.id, isConversationUnseen(row.id, row.updated_at, row.status));
+    heldTurnEnds.current.set(row.id, {
+      updatedAt: row.updated_at,
+      seenWhenHeld: hasSeenSince(row.id, row.updated_at),
+    });
   };
 
   useLazyPermissionRequest();
@@ -286,11 +289,11 @@ export function useIdleNotifications(activeConversationId?: string): void {
     if (conversations === null) return;
     const rows = new Map(conversations.map((conversation) => [conversation.id, conversation]));
     const viewedId = windowFocusedRef.current ? activeIdRef.current : undefined;
-    for (const [id, unseenWhenHeld] of heldTurnEnds.current) {
+    for (const [id, held] of heldTurnEnds.current) {
       const row = rows.get(id);
       if (
         row === undefined ||
-        (unseenWhenHeld && !isConversationUnseen(row.id, row.updated_at, row.status)) ||
+        (!held.seenWhenHeld && hasSeenSince(id, held.updatedAt)) ||
         row.archived ||
         row.status === "running" ||
         row.runner_online === false ||

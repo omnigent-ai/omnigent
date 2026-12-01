@@ -635,11 +635,16 @@ describe("useIdleNotifications background-work hold", () => {
     expect(showMock).toHaveBeenCalledOnce();
   });
 
-  it.each([true, false])(
-    "notifies a held unread turn-end only if it was not marked read elsewhere (marked=%s)",
-    async (markedRead) => {
+  it.each([
+    { markedRead: true, priorBaseline: true },
+    { markedRead: false, priorBaseline: true },
+    { markedRead: true, priorBaseline: false },
+  ])(
+    "notifies a held turn-end only if it was not marked read elsewhere (%o)",
+    async ({ markedRead, priorBaseline }) => {
       writeHoldNotificationsForBackgroundWork(true);
-      markConversationSeen("a", 50);
+      // Without a prior baseline (never opened here) the held turn shows no unread dot.
+      if (priorBaseline) markConversationSeen("a", 50);
       setConversations([withBackground({ ...conv("a", "running"), updated_at: 60 })]);
       const { rerender } = renderHook(() => useIdleNotifications());
       setConversations([withBackground({ ...conv("a", "idle"), updated_at: 100 })]);
@@ -680,6 +685,24 @@ describe("useIdleNotifications background-work hold", () => {
     rerender();
     // The server clears an offline runner's background flag.
     setConversations([{ ...conv("a", "idle"), runner_online: false }]);
+    rerender();
+    await settle();
+    expect(showMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["archived", (row: Conversation) => [{ ...row, archived: true }]],
+    ["removed", () => []],
+  ] as const)("drops a held turn-end whose session is %s before the work ends", async (_, hide) => {
+    writeHoldNotificationsForBackgroundWork(true);
+    setConversations([withBackground(conv("a", "running"))]);
+    const { rerender } = renderHook(() => useIdleNotifications());
+    setConversations([withBackground(conv("a", "idle"))]);
+    rerender();
+    setConversations(hide(withBackground(conv("a", "idle"))));
+    rerender();
+    // Restored with its background work finished.
+    setConversations([withBackground(conv("a", "idle"), false)]);
     rerender();
     await settle();
     expect(showMock).not.toHaveBeenCalled();

@@ -420,6 +420,13 @@ export function isConversationUnseen(
   return isUnseenSince(lastSeenMap[conversationId], updatedAt, status);
 }
 
+/** True when this client read the conversation at or after `updatedAt` (and it isn't marked unread). */
+export function hasSeenSince(conversationId: string, updatedAt: number): boolean {
+  if (explicitlyUnread.has(conversationId)) return false;
+  const baseline = lastSeenMap[conversationId];
+  return baseline !== undefined && baseline >= updatedAt;
+}
+
 function isUnseenSince(
   baseline: number | undefined,
   updatedAt: number,
