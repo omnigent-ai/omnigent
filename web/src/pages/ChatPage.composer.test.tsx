@@ -8766,12 +8766,11 @@ describe("Composer — queued-message flush gating", () => {
     useChatStore.setState({ queuedMessages: [] });
   });
 
-  // Regression (Polly review 3a): the level-triggered flush effect must NOT
-  // drain the queue while the session is unreachable — flushing would POST
-  // into a void, bypassing onSend's reconnect dialog. It must drain once
-  // reachable again.
+  // A queued follow-up waits through an unreachable terminal settlement and
+  // drains once the runner is reachable again.
   it.each([
     [false, "idle"],
+    [false, "failed"],
     [true, "failed"],
   ] as const)(
     "holds the queue while unreachable (sending reconnects Arca: %s, session %s), then flushes when reachable",
@@ -8781,18 +8780,20 @@ describe("Composer — queued-message flush gating", () => {
         conversationId: "conv_test",
         boundAgentId: "agent_xyz",
         status: "idle",
-        sessionStatus,
+        sessionStatus: "running",
         send: sendSpy,
-        queuedMessages: [{ queueId: "q_1", text: "held", conversationId: "conv_test" }],
+        queuedMessages: [],
       });
 
-      // Idle + a waiting head, but unreachable → the effect must not flush.
-      // Wrapped in TooltipProvider since the queued-message strip renders the
-      // steer button's tooltip.
+      act(() => useChatStore.getState().enqueueMessage("held", undefined, undefined, "conv_test"));
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(useChatStore.getState().queuedMessages).toHaveLength(1);
+
       const { rerender } = renderWithTooltips(
         <Composer {...composerProps({ unreachable: true, sendReconnectsArca })} />,
       );
-      await waitFor(() => expect(sendSpy).not.toHaveBeenCalled());
+      await act(async () => useChatStore.setState({ sessionStatus }));
+      expect(sendSpy).not.toHaveBeenCalled();
       expect(useChatStore.getState().queuedMessages).toHaveLength(1);
 
       // Becomes reachable → the effect re-fires and drains the head.
