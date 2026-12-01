@@ -428,8 +428,12 @@ the header menu), and each place is a separate entry point.
   it. A gadget's toolbar renames it in place from its name, and has **Comments**
   (where **Address all** sends the open comments to its session), **Share** (only where
   the server offers gadget sharing; the bundled SQL store doesn't yet), and a **⋯** menu with
-  **Gadget details**, **Make a copy** (for a published gadget: a copy the viewer owns, with
-  its data if they check **Copy its data too**) and **Delete gadget**.
+  **Gadget details**, **Create automation** (for viewers who can edit it: New automation
+  opens over the gadget, filled in from the revision's `automation`, or a generic refresh,
+  with the gadget's name and ID added to the prompt), **Make a copy** (for a published
+  gadget: a copy the viewer owns, with its data if they check **Copy its data too**) and
+  **Delete gadget**. A gadget's own `navigation.newAutomation` opens the same dialog in
+  place, whatever `display` it asks for.
   A gadget's collections are shared, or per viewer (`collection_scopes`): in a
   per-viewer collection each viewer, even one who can only view, keeps their own
   records, which no one else sees and a copy never takes.
@@ -1712,11 +1716,12 @@ its discoverability.
   from the Gadget page, open it from the sidebar pin (sidebar stays) and from its
   copied link in a new tab (sidebar collapses). The templates' own buttons send
   actions to the gadget's session the same way: Data story's **Find stories in my
-  work** (before a story exists) and **Refresh data**, and the agent-designed views'
-  **Back to the previous look**; `web/src/gadgets/templates/*.test.ts` drive them.
-  Once a story is built, Data story drops its "How this works" guide and shows
-  **Refresh every Monday** (a weekly automation) beside **Refresh data**, to viewers
-  who can run actions.
+  work** (before a story exists) and **Refresh data**; `web/src/gadgets/templates/*.test.ts`
+  drive them. Once a story is built, Data story drops its "How this works" guide. Neither
+  template has a way back to an earlier look on the page; the gadget session restores one
+  when asked or when a design fails to draw. Their scheduled refreshes (Data story weekly
+  on Monday, Where was I daily) come from the gadget's **⋯** → **Create automation**;
+  `web/src/gadgets/ui/GadgetToolbar.test.tsx` covers it.
 
 ## Gotchas
 
