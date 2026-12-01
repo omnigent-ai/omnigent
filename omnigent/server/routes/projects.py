@@ -251,15 +251,19 @@ def _refuse_answering_role_write(
     requested: dict[str, Any] | None, current: dict[str, Any] | None
 ) -> None:
     """Which role answers Slack changes only in Slack settings, where its checks run."""
-    from omnigent.server.slack_responder import ANSWERING_ROLE_CONFIG_KEY
+    from omnigent.server.slack_responder import (
+        ANSWERING_ROLE_CONFIG_KEY,
+        MEMBERS_ONLY_CONFIG_KEY,
+    )
 
     if requested is None:
         return
-    if requested.get(ANSWERING_ROLE_CONFIG_KEY) != (current or {}).get(ANSWERING_ROLE_CONFIG_KEY):
-        raise OmnigentError(
-            "Change which role answers Slack in Project settings → Slack",
-            code=ErrorCode.FORBIDDEN,
-        )
+    for key in (ANSWERING_ROLE_CONFIG_KEY, MEMBERS_ONLY_CONFIG_KEY):
+        if requested.get(key) != (current or {}).get(key):
+            raise OmnigentError(
+                "Change the project's Slack answers in Project settings → Slack",
+                code=ErrorCode.FORBIDDEN,
+            )
 
 
 def _refuse_member_agent_choice(project: Project, user_id: str | None, changed: bool) -> None:

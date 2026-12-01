@@ -24,6 +24,8 @@ export interface ProjectSlackLink {
   overlaps?: string[];
   /** The role whose setup answers Slack threads; the Lead unless one is chosen. */
   answering_role?: ProjectSlackAnsweringRole;
+  /** Whether only project members are in the channel; answers may then use the board. */
+  members_only?: boolean;
 }
 
 export interface ProjectSlackAnsweringRole {
@@ -94,4 +96,18 @@ export async function setProjectSlackAnsweringRole(
   });
   if (!res.ok) throw await apiErrorFromResponse(res);
   return (await res.json()) as ProjectSlackAnsweringRole;
+}
+
+/** Say whether only project members are in the channel; if not, answers stay narrow. */
+export async function setProjectSlackAudience(
+  projectId: string,
+  membersOnly: boolean,
+): Promise<{ members_only: boolean }> {
+  const res = await authenticatedFetch(slackPath(projectId, "/audience"), {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ members_only: membersOnly }),
+  });
+  if (!res.ok) throw await apiErrorFromResponse(res);
+  return (await res.json()) as { members_only: boolean };
 }

@@ -567,6 +567,8 @@ async def test_a_responder_writes_nothing_and_its_lead_messages_stay_marked_untr
     client = multi_user_client
     project = await _project(client, ALICE, "zz-slack-writes (throwaway)")
     pid, lead = project["id"], project["main_session_id"]
+    link = await client.put(f"/v1/projects/{pid}/slack", json=LINK, headers=_as_user(ALICE))
+    binding_id = link.json()["id"]
     ticket = await client.post(
         f"/v1/projects/{pid}/tickets", json={"title": "Ship it"}, headers=_as_user(ALICE)
     )
@@ -575,7 +577,7 @@ async def test_a_responder_writes_nothing_and_its_lead_messages_stay_marked_untr
     responder = SqlAlchemyConversationStore(db_uri).create_conversation(
         project_id=pid,
         title=f"Slack thread {THREAD}",
-        labels={SLACK_RESPONDER_LABEL_KEY: f"{'b' * 32}:{THREAD}"},
+        labels={SLACK_RESPONDER_LABEL_KEY: f"{binding_id}:{THREAD}"},
     )
     SqlAlchemyPermissionStore(db_uri).grant(ALICE, responder.id, LEVEL_OWNER)
     answering = _session_headers(db_uri, responder.id, ALICE)
@@ -811,3 +813,88 @@ async def test_the_role_that_answers_slack_is_chosen_in_slack_settings(
 
     back = await client.put(role_route, json={"role_id": None}, headers=_as_user(ALICE))
     assert back.json() == {"object": "project.slack.answering_role", **lead}
+
+
+async def test_an_open_channels_responder_reads_only_its_threads_ticket(
+    multi_user_app, multi_user_client, db_uri
+):
+    """With others in the channel, a responder reads its thread's ticket and nothing else."""
+    from tests.server.routes.test_project_intake import CAROL
+
+    client = multi_user_client
+    project = await _project(client, ALICE, "zz-slack-open (throwaway)")
+    pid = project["id"]
+    base = f"/v1/projects/{pid}/slack"
+    assert (await client.put(base, json=LINK, headers=_as_user(ALICE))).status_code == 200
+    for user, role in ((BOB, "manager"), (CAROL, "member")):
+        await client.post(
+            f"/v1/projects/{pid}/shares",
+            json={"user_id": user, "role": role},
+            headers=_as_user(ALICE),
+        )
+    assert (await client.get(base, headers=_as_user(ALICE))).json()["members_only"] is True
+    audience = f"{base}/audience"
+    assert (
+        await client.put(audience, json={"members_only": False}, headers=_as_user(CAROL))
+    ).status_code == 403
+    patched = await client.patch(
+        f"/v1/projects/{pid}",
+        json={"config": {"slack_members_only": False}},
+        headers=_as_user(ALICE),
+    )
+    assert patched.status_code == 403
+    opened = await client.put(audience, json={"members_only": False}, headers=_as_user(BOB))
+    assert opened.status_code == 200 and opened.json()["members_only"] is False
+
+    tickets = f"/v1/projects/{pid}/tickets"
+    mine = (
+        await client.post(tickets, json={"title": "Ann's ask"}, headers=_as_user(ALICE))
+    ).json()
+    other = (
+        await client.post(tickets, json={"title": "Internal"}, headers=_as_user(ALICE))
+    ).json()
+    slack = multi_user_app.state.project_slack_store
+    binding = slack.set_state(pid, "active", actor_user_id=ALICE)
+    relay = SlackRelayStore(db_uri)
+    relay.commit(
+        binding.id,
+        delivered=[SlackEvent(THREAD, THREAD, "UZZANN", "Ann", "hi", "", True)],
+        skipped=[],
+        cursor=None,
+    )
+    responder = SqlAlchemyConversationStore(db_uri).create_conversation(
+        project_id=pid,
+        title=f"Slack thread {THREAD}",
+        labels={SLACK_RESPONDER_LABEL_KEY: f"{binding.id}:{THREAD}"},
+    )
+    SqlAlchemyPermissionStore(db_uri).grant(ALICE, responder.id, LEVEL_OWNER)
+    answering = _session_headers(db_uri, responder.id, ALICE)
+
+    async def status(path: str) -> int:
+        return (await client.get(path, headers=answering)).status_code
+
+    async def reply(headers: dict[str, str], ticket: str) -> int:
+        body = {"thread": THREAD, "message": "Filed.", "ticket_id": ticket}
+        return (await client.post(f"{base}/replies", json=body, headers=headers)).status_code
+
+    # The responder can't attach a ticket to widen what it reads; only the Lead attaches one.
+    assert await reply(answering, other["id"]) == 403
+    assert await reply(answering, mine["id"]) == 403
+    assert await status(f"{tickets}/{other['id']}") == 403
+    assert await reply(_lead_headers(db_uri, project, ALICE), mine["id"]) == 201
+    assert await reply(answering, mine["id"]) == 201
+    assert await reply(answering, other["id"]) == 403
+    assert await status(f"{tickets}/{mine['id']}") == 200
+    for path in (
+        tickets,
+        f"{tickets}/{other['id']}",
+        f"{tickets}/{mine['id']}/events",
+        f"/v1/projects/{pid}/files",
+        f"/v1/projects/{pid}/board-reads/tickets",
+        f"/v1/projects/{pid}/ticket-attachments/{'a' * 32}/content",
+    ):
+        assert await status(path) == 403, path
+    # Back to members only, the responder reads the board as before.
+    await client.put(audience, json={"members_only": True}, headers=_as_user(BOB))
+    assert await status(tickets) == 200
+    assert await status(f"{tickets}/{other['id']}") == 200

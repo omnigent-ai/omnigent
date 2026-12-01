@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from fastapi import APIRouter, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, Request, Response, UploadFile
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.slack_responder import responder_write_guard
+from omnigent.stores import ConversationStore, ProjectStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.project_ticket_store import ProjectTicketStore
@@ -34,8 +36,20 @@ def create_project_ticket_attachments_router(
     artifact_store: ArtifactStore,
     *,
     auth_provider: AuthProvider | None = None,
+    conversation_store: ConversationStore | None = None,
+    project_store: ProjectStore | None = None,
 ) -> APIRouter:
-    router = APIRouter(prefix="/projects/{project_id}/ticket-attachments")
+    # A Slack thread's responder uploads nothing, and reads none in a channel open to outsiders.
+    router = APIRouter(
+        prefix="/projects/{project_id}/ticket-attachments",
+        dependencies=[
+            Depends(
+                responder_write_guard(
+                    conversation_store, "Attaching ticket images", projects=project_store
+                )
+            )
+        ],
+    )
 
     async def require_project(request: Request, project_id: str) -> str:
         user_id = require_user(request, auth_provider)

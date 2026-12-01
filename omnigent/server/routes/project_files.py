@@ -217,7 +217,11 @@ def create_project_files_router(
     router = APIRouter(
         prefix="/projects/{project_id}/files",
         dependencies=[
-            Depends(responder_write_guard(conversation_store, "Changing project files"))
+            Depends(
+                responder_write_guard(
+                    conversation_store, "Changing project files", projects=project_store
+                )
+            )
         ],
     )
 

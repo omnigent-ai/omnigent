@@ -21,7 +21,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.product_approval import product_approvers
 from omnigent.server.routes._auth_helpers import require_user
-from omnigent.server.slack_responder import ANSWERING_ROLE_CONFIG_KEY, answering_role
+from omnigent.server.slack_responder import (
+    ANSWERING_ROLE_CONFIG_KEY,
+    MEMBERS_ONLY_CONFIG_KEY,
+    answering_role,
+    channel_is_members_only,
+)
 from omnigent.stores.project_slack_store import TEAM_ID, ChannelTakenError, SlackBinding
 from omnigent.stores.project_store.access import same_user_id
 
@@ -51,6 +56,14 @@ class AnsweringRoleBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     role_id: str | None = Field(default=None, max_length=64)
+
+
+class AudienceBody(BaseModel):
+    """Whether only project members are in the linked Slack channel."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    members_only: bool
 
 
 class SlackLinkBody(BaseModel):
@@ -248,6 +261,7 @@ def create_project_slack_router(
         binding = await asyncio.to_thread(slack_store.get, project.id)
         body = view(request, binding, can_manage=can_manage)
         body["answering_role"] = await answering_role_json(project)
+        body["members_only"] = channel_is_members_only(project)
         active = provisioner(request)
         if binding is not None and can_manage and active is not None:
             body["overlaps"] = await active.overlaps(project, binding)
@@ -257,6 +271,36 @@ def create_project_slack_router(
         role = await asyncio.to_thread(answering_role, project, project_store)
         configured = (project.config or {}).get(ANSWERING_ROLE_CONFIG_KEY)
         return {"id": role.role_id, "name": role.name, "is_default": configured is None}
+
+    @router.put("/audience")
+    async def set_audience(
+        request: Request, project_id: str, body: AudienceBody
+    ) -> dict[str, Any]:
+        """Say whether only project members are in the channel.
+
+        When others are too, Slack answers use only their thread's own ticket and the
+        project's name and description; the server refuses other reads. Members only is
+        the default.
+        """
+        actor, project = await load_manager(request, project_id)
+        config = dict(project.config or {})
+        if body.members_only:
+            config.pop(MEMBERS_ONLY_CONFIG_KEY, None)
+        else:
+            config[MEMBERS_ONLY_CONFIG_KEY] = False
+        updated = await asyncio.to_thread(
+            project_store.update, project.id, user_id=project.user_id, config=config
+        )
+        if updated is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        await asyncio.to_thread(
+            slack_store.record,
+            project.id,
+            "audience_changed",
+            actor_user_id=actor,
+            detail={"members_only": body.members_only},
+        )
+        return {"object": "project.slack.audience", "members_only": body.members_only}
 
     @router.put("/answering-role")
     async def set_answering_role(

@@ -775,6 +775,21 @@
         "title": "AnsweringRoleBody",
         "type": "object"
       },
+      "AudienceBody": {
+        "additionalProperties": false,
+        "description": "Whether only project members are in the linked Slack channel.",
+        "properties": {
+          "members_only": {
+            "title": "Members Only",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "members_only"
+        ],
+        "title": "AudienceBody",
+        "type": "object"
+      },
       "AutomaticSessionRenameRequest": {
         "additionalProperties": false,
         "description": "Proposed title for a framework or agent-initiated rename.",
@@ -28410,6 +28425,61 @@
           }
         },
         "summary": "Set Answering Role",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/slack/audience": {
+      "put": {
+        "description": "Say whether only project members are in the channel.\n\nWhen others are too, Slack answers use only their thread's own ticket and the\nproject's name and description; the server refuses other reads. Members only is\nthe default.",
+        "operationId": "set_audience_v1_projects__project_id__slack_audience_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AudienceBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Set Audience V1 Projects  Project Id  Slack Audience Put",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Audience",
         "tags": [
           "projects"
         ]

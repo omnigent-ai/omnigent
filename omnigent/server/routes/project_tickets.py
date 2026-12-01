@@ -417,7 +417,16 @@ def create_project_tickets_router(
     # A Slack thread's responder reads tickets but writes nothing, comments included.
     router = APIRouter(
         prefix="/projects/{project_id}/tickets",
-        dependencies=[Depends(responder_write_guard(conversations, "Changing tickets"))],
+        dependencies=[
+            Depends(
+                responder_write_guard(
+                    conversations,
+                    "Changing tickets",
+                    projects=projects,
+                    open_reads="thread_ticket",
+                )
+            )
+        ],
     )
 
     async def actor(

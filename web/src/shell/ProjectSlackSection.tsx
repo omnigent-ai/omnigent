@@ -8,6 +8,7 @@ import { ExternalLinkIcon } from "lucide-react";
 import { type FormEvent, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import {
   Select,
   SelectContent,
@@ -22,6 +23,7 @@ import {
   type ProjectSlackLink,
   type ProjectSlackState,
   setProjectSlackAnsweringRole,
+  setProjectSlackAudience,
   setProjectSlackEnabled,
   unlinkProjectSlack,
 } from "@/lib/projectSlackApi";
@@ -101,14 +103,28 @@ export function ProjectSlackSection({ projectId }: { projectId: string }) {
         current ? { ...current, answering_role: role } : current,
       ),
   });
+  const chooseAudience = useMutation({
+    mutationFn: (membersOnly: boolean) => setProjectSlackAudience(projectId, membersOnly),
+    onSuccess: ({ members_only }) =>
+      queryClient.setQueryData<ProjectSlackLink>(projectSlackQueryKey(projectId), (current) =>
+        current ? { ...current, members_only } : current,
+      ),
+  });
   const data = link.data;
   const canManage = data?.can_manage === true;
+  const membersOnly = data?.members_only !== false;
   const identities = useProjectIdentities(canManage ? projectId : null);
   const answering = data?.answering_role;
   const roleName = answering?.name ?? "Lead";
-  const busy = save.isPending || toggle.isPending || unlink.isPending || chooseRole.isPending;
-  const failure = [save, toggle, unlink, chooseRole].find((mutation) => mutation.isError)?.error as
-    Error | undefined;
+  const busy =
+    save.isPending ||
+    toggle.isPending ||
+    unlink.isPending ||
+    chooseRole.isPending ||
+    chooseAudience.isPending;
+  const failure = [save, toggle, unlink, chooseRole, chooseAudience].find(
+    (mutation) => mutation.isError,
+  )?.error as Error | undefined;
   const retry = data?.state !== undefined && RETRY_STATES.has(data.state);
   const onSubmit = (event: FormEvent) => {
     event.preventDefault();
@@ -157,6 +173,31 @@ export function ProjectSlackSection({ projectId }: { projectId: string }) {
         <p className="text-destructive text-sm" role="alert">
           {(link.error as Error).message}
         </p>
+      )}
+      {canManage ? (
+        <label className="flex items-start gap-2 text-sm" data-testid="project-slack-audience">
+          <Switch
+            checked={membersOnly}
+            onCheckedChange={(checked) => chooseAudience.mutate(checked)}
+            disabled={busy}
+            aria-label="Only project members are in this channel"
+          />
+          <span className="flex flex-col">
+            <span>Only project members are in this channel</span>
+            <span className="text-muted-foreground text-xs">
+              {membersOnly
+                ? "Answers can use the project's board."
+                : "Others are in the channel too, so answers use only the thread's own ticket and the project's name and description."}
+            </span>
+          </span>
+        </label>
+      ) : (
+        !membersOnly && (
+          <p className="text-muted-foreground text-sm" data-testid="project-slack-audience">
+            This channel includes people outside the project, so answers stay to the thread's own
+            ticket.
+          </p>
+        )
       )}
       {data?.linked === true && (
         <div className="flex flex-col gap-1 text-sm" data-testid="project-slack-link">

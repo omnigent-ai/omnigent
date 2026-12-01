@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 
 from omnigent.db.utils import now_epoch
 from omnigent.entities.project import Project
@@ -23,6 +23,7 @@ from omnigent.server.board_readers import may_read_board
 from omnigent.server.persona_mentions import MentionRateLimiter
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.project_lead_messages import calling_lead
+from omnigent.server.slack_responder import responder_write_guard
 from omnigent.server.usage_events import record_usage_event, usage_event_store
 from omnigent.stores import ConversationStore, PermissionStore, ProjectStore
 from omnigent.stores.project_ticket_store import ProjectTicketStore
@@ -105,7 +106,15 @@ def create_project_board_reads_router(
     auth_provider: AuthProvider | None = None,
     permissions: PermissionStore | None = None,
 ) -> APIRouter:
-    router = APIRouter(prefix="/projects/{project_id}/board-reads")
+    # A Slack responder of a channel open to outsiders reads no other project's board.
+    router = APIRouter(
+        prefix="/projects/{project_id}/board-reads",
+        dependencies=[
+            Depends(
+                responder_write_guard(conversations, "Reading other boards", projects=projects)
+            )
+        ],
+    )
 
     async def reader(
         request: Request, project_id: str, action: str

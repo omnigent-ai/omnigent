@@ -8,12 +8,14 @@ import type { ProjectSlackLink } from "@/lib/projectSlackApi";
 const slackApi = vi.hoisted(() => ({
   getProjectSlack: vi.fn(),
   setProjectSlackAnsweringRole: vi.fn(),
+  setProjectSlackAudience: vi.fn(),
 }));
 
 vi.mock("@/lib/projectSlackApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SlackApiModule>()),
   getProjectSlack: slackApi.getProjectSlack,
   setProjectSlackAnsweringRole: slackApi.setProjectSlackAnsweringRole,
+  setProjectSlackAudience: slackApi.setProjectSlackAudience,
 }));
 
 vi.mock("@/projectHome/useProjectIdentities", () => ({
@@ -79,5 +81,25 @@ describe("ProjectSlackSection answering role", () => {
     renderSection();
     expect(await screen.findByText("Answers as the PM.")).toBeInTheDocument();
     expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+  });
+
+  it("lets a manager say the channel includes people outside the project", async () => {
+    slackApi.getProjectSlack.mockResolvedValue(link({}));
+    slackApi.setProjectSlackAudience.mockResolvedValue({ members_only: false });
+    renderSection();
+    const toggle = await screen.findByRole("switch", {
+      name: "Only project members are in this channel",
+    });
+    expect(toggle).toBeChecked();
+    fireEvent.click(toggle);
+    await waitFor(() => expect(slackApi.setProjectSlackAudience).toHaveBeenCalledWith("p1", false));
+    expect(await screen.findByText(/answers use only the thread's own ticket/)).toBeInTheDocument();
+  });
+
+  it("tells a member when the channel includes outsiders", async () => {
+    slackApi.getProjectSlack.mockResolvedValue(link({ can_manage: false, members_only: false }));
+    renderSection();
+    expect(await screen.findByText(/includes people outside the project/)).toBeInTheDocument();
+    expect(screen.queryByRole("switch")).not.toBeInTheDocument();
   });
 });

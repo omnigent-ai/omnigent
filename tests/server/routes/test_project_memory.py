@@ -592,8 +592,17 @@ async def test_a_slack_responder_reads_only_the_shared_area_and_its_roles(client
         )
         assert written.status_code == 200, written.text
 
+    # A real link: a responder whose link can't be found reads nothing.
+    link = await client.put(
+        f"/v1/projects/{project['id']}/slack",
+        json={"channel_link": "https://app.slack.com/client/T0ZZMEM1/C0ZZMEM1"},
+        headers=_as_user(ALICE),
+    )
+    assert link.status_code == 200, link.text
+    binding_id = link.json()["id"]
+
     def responder(role: str | None) -> dict[str, str]:
-        labels = {SLACK_RESPONDER_LABEL_KEY: f"{'b' * 32}:1790000001.000100"}
+        labels = {SLACK_RESPONDER_LABEL_KEY: f"{binding_id}:1790000001.000100"}
         if role is not None:
             labels[SLACK_RESPONDER_ROLE_LABEL_KEY] = role
         session = SqlAlchemyConversationStore(db_uri).create_conversation(
@@ -636,3 +645,11 @@ async def test_a_slack_responder_reads_only_the_shared_area_and_its_roles(client
     )
     assert wrote.status_code == 403
     assert (await get("/project/stack", headers=responder(None))).status_code == 403
+    # Once the channel is marked as including outsiders, the responder reads no memory.
+    opened = await client.put(
+        f"/v1/projects/{project['id']}/slack/audience",
+        json={"members_only": False},
+        headers=_as_user(ALICE),
+    )
+    assert opened.status_code == 200, opened.text
+    assert (await get("/project/stack")).status_code == 403

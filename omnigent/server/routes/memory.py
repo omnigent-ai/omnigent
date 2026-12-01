@@ -42,7 +42,11 @@ from omnigent.server.session_orchestration import (
     require_bound_source,
     require_private_bound_source,
 )
-from omnigent.server.slack_responder import calling_responder_lineage, responder_memory_prefixes
+from omnigent.server.slack_responder import (
+    calling_responder_lineage,
+    open_channel_scope,
+    responder_memory_prefixes,
+)
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.memory_store import (
     ACTOR_TYPE_USER,
@@ -377,7 +381,12 @@ def create_memory_router(
         if ORCHESTRATION_SOURCE_HEADER not in request.headers:
             return None
         responder = calling_responder_lineage(request, conversation_store)
-        return None if responder is None else responder_memory_prefixes(responder)
+        if responder is None:
+            return None
+        # A channel open to people outside the project reads no memory at all.
+        if open_channel_scope(request, conversation_store, project_store) is not None:
+            return ()
+        return responder_memory_prefixes(responder)
 
     def scoped(request: Request) -> tuple[MemoryActor, ProjectMemoryCaller | None]:
         scope = resolve_scope(request)

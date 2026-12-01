@@ -270,15 +270,96 @@ def refuse_slack_responder(
         )
 
 
+# Project config: whether only project members are in the Slack channel; absent means
+# they are, so answers may use the board as before.
+MEMBERS_ONLY_CONFIG_KEY = "slack_members_only"
+_OPEN_CHANNEL_REFUSAL = (
+    "This project's Slack channel includes people outside the project, so a Slack "
+    "answer may use only this thread's own ticket and the project's name and description"
+)
+
+
+def channel_is_members_only(project: Project) -> bool:
+    return (project.config or {}).get(MEMBERS_ONLY_CONFIG_KEY) is not False
+
+
+@dataclass(frozen=True)
+class OpenChannelScope:
+    """What a responder of a channel open to outsiders may read: its thread's own ticket."""
+
+    ticket_ids: frozenset[str]
+
+
+def open_channel_scope(
+    request: Request, conversations: ConversationStore, projects: ProjectStore | None
+) -> OpenChannelScope | None:
+    """The calling responder's limits when its channel isn't members-only, else ``None``.
+
+    The setting is read at every call, so turning it off applies at once. A responder whose
+    project or link can't be resolved gets an empty scope, which reads nothing.
+    """
+    if ORCHESTRATION_SOURCE_HEADER not in request.headers:
+        return None
+    responder = calling_responder_lineage(request, conversations)
+    if responder is None:
+        return None
+    state = getattr(request.app, "state", None)
+    links = getattr(state, "project_slack_store", None)
+    binding = links.get_by_id(responder.binding_id) if links and responder.binding_id else None
+    project = (
+        projects.get(binding.project_id, user_id=binding.owner_user_id)
+        if binding is not None and projects is not None
+        else None
+    )
+    if project is None:
+        return OpenChannelScope(frozenset())
+    if channel_is_members_only(project):
+        return None
+    relay = getattr(state, "project_slack_relay_store", None)
+    thread = (
+        relay.thread(responder.binding_id, responder.thread_ts)
+        if relay is not None and responder.binding_id
+        else None
+    )
+    ticket_id = getattr(thread, "ticket_id", None)
+    return OpenChannelScope(frozenset({normalize_uuid(ticket_id)} if ticket_id else ()))
+
+
 def responder_write_guard(
-    conversations: ConversationStore | None, action: str
+    conversations: ConversationStore | None,
+    action: str,
+    *,
+    projects: ProjectStore | None = None,
+    open_reads: str = "none",
 ) -> Callable[[Request], Awaitable[None]]:
-    """A router dependency refusing every write a responder lineage makes; reads pass."""
+    """A router dependency refusing every write a responder lineage makes.
+
+    Reads pass, unless the responder's channel is open to outsiders. Then *open_reads*
+    decides: ``"thread_ticket"`` allows only ``GET …/tickets/<its thread's ticket>``, and
+    ``"none"`` refuses every read.
+    """
 
     async def guard(request: Request) -> None:
-        if conversations is None or request.method in ("GET", "HEAD", "OPTIONS"):
+        if conversations is None:
             return
-        await asyncio.to_thread(refuse_slack_responder, request, conversations, action)
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            await asyncio.to_thread(refuse_slack_responder, request, conversations, action)
+            return
+        if projects is None:
+            return
+        scope = await asyncio.to_thread(open_channel_scope, request, conversations, projects)
+        if scope is None:
+            return
+        route = getattr(request.scope.get("route"), "path", "")
+        ticket = request.path_params.get("ticket_id")
+        allowed = (
+            open_reads == "thread_ticket"
+            and route.endswith("/{ticket_id}")
+            and isinstance(ticket, str)
+            and (normalize_uuid(ticket) or ticket) in scope.ticket_ids
+        )
+        if not allowed:
+            raise OmnigentError(_OPEN_CHANNEL_REFUSAL, code=ErrorCode.FORBIDDEN)
 
     return guard
 
