@@ -116,23 +116,22 @@ pub fn run(
         let (cert, key) = dev_tls_files(&paths::cache_home()?.join("omnidev").join("dev-tls"))?;
         vite.env("OMNIGENT_DEV_TLS_CERT", cert)
             .env("OMNIGENT_DEV_TLS_KEY", key);
-    } else {
-        vite.env_remove("OMNIGENT_DEV_TLS_CERT")
-            .env_remove("OMNIGENT_DEV_TLS_KEY");
     }
     eprintln!("Starting this checkout's UI against {}", label(&server));
     // exec so Ctrl-C and Vite's own keyboard shortcuts reach Vite directly.
     Err(vite.exec()).context("starting Vite with pnpm")
 }
 
-/// `pnpm <args>` in `web/` with the proxy env for `server`.
+/// `pnpm <args>` in `web/` with the proxy env for `server`; TLS is off unless the caller adds it.
 fn pnpm(web: &Path, server: &Server, args: &[&str]) -> Command {
     let mut command = Command::new("pnpm");
     command
         .args(args)
         .current_dir(web)
         .env("OMNIGENT_URL", &server.url)
-        .env_remove("OMNIGENT_AUTH_TOKEN");
+        .env_remove("OMNIGENT_AUTH_TOKEN")
+        .env_remove("OMNIGENT_DEV_TLS_CERT")
+        .env_remove("OMNIGENT_DEV_TLS_KEY");
     match &server.databricks_profile {
         Some(profile) => command.env("OMNIGENT_DATABRICKS_PROFILE", profile),
         None => command.env_remove("OMNIGENT_DATABRICKS_PROFILE"),
@@ -146,11 +145,17 @@ fn dev_tls_files(dir: &Path) -> Result<(PathBuf, PathBuf)> {
     if cert.exists() && key.exists() {
         return Ok((cert, key));
     }
+    // Generate in a fresh private dir, then publish the pair with one rename, so concurrent
+    // or interrupted runs can never leave a key next to another run's certificate.
+    let staging = dir.with_extension(format!("tmp-{}", std::process::id()));
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
     std::fs::DirBuilder::new()
-        .recursive(true)
         .mode(0o700)
-        .create(dir)
-        .with_context(|| format!("creating {}", dir.display()))?;
+        .create(&staging)
+        .with_context(|| format!("creating {}", staging.display()))?;
     let output = Command::new("openssl")
         .args([
             "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650",
@@ -158,21 +163,40 @@ fn dev_tls_files(dir: &Path) -> Result<(PathBuf, PathBuf)> {
         .args(["-subj", "/CN=localhost"])
         .args(["-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"])
         .arg("-keyout")
-        .arg(&key)
+        .arg(staging.join("key.pem"))
         .arg("-out")
-        .arg(&cert)
+        .arg(staging.join("cert.pem"))
         .output()
-        .context("running openssl to create a localhost certificate")?;
-    if !output.status.success() {
-        bail!(
-            "openssl could not create a localhost certificate:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        .context("running openssl to create a localhost certificate");
+    let published = match output {
+        Ok(output) if output.status.success() => std::fs::rename(&staging, dir),
+        Ok(output) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            bail!(
+                "openssl could not create a localhost certificate:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+    };
+    match published {
+        Ok(()) => eprintln!(
+            "Created a self-signed localhost certificate in {}",
+            dir.display()
+        ),
+        // Another run published first; its complete pair wins.
+        Err(_) if cert.exists() && key.exists() => {
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(error)
+                .with_context(|| format!("saving the certificate to {}", dir.display()));
+        }
     }
-    eprintln!(
-        "Created a self-signed localhost certificate in {}",
-        dir.display()
-    );
     Ok((cert, key))
 }
 
@@ -398,12 +422,24 @@ mod tests {
         )));
         assert!(envs.contains(&("OMNIGENT_AUTH_TOKEN".as_ref(), None)));
         assert!(envs.contains(&("OMNIGENT_DATABRICKS_PROFILE".as_ref(), None)));
+        assert!(envs.contains(&("OMNIGENT_DEV_TLS_CERT".as_ref(), None)));
+        assert!(envs.contains(&("OMNIGENT_DEV_TLS_KEY".as_ref(), None)));
     }
 
     #[test]
     fn dev_tls_files_creates_a_localhost_certificate_once() {
-        let dir = std::env::temp_dir().join(format!("omnidev-dev-tls-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "omnidev-dev-tls-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let (cert, key) = dev_tls_files(&dir).unwrap();
+        assert!(!dir
+            .with_extension(format!("tmp-{}", std::process::id()))
+            .exists());
         assert!(std::fs::read_to_string(&cert)
             .unwrap()
             .contains("BEGIN CERTIFICATE"));
