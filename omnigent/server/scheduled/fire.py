@@ -68,7 +68,7 @@ import contextlib
 import logging
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -1424,6 +1424,13 @@ _APPROVAL_SKIPPING_LAUNCH_ARGS: tuple[tuple[str, ...], ...] = (
     ("--dangerously-bypass-approvals-and-sandbox",),
     ("--ask-for-approval", "never"),
 )
+
+
+def launch_args_skip_approval(launch_args: Sequence[str]) -> bool:
+    """Whether *launch_args* start a native CLI without an approval gate."""
+    return any(
+        launch_args_contain(list(launch_args), needle) for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS
+    )
 
 
 def session_approval_skipping_mode(conv: Conversation) -> str | None:

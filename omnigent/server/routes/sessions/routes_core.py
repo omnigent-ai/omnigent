@@ -150,6 +150,7 @@ from omnigent.server.routes._errors import (
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._host_launch import _deployment_is_sharded, routed_slice_key
 from omnigent.server.routes._origin import require_trusted_origin
+from omnigent.server.routes._session_create_validation import IdentitySessionTaken
 from omnigent.server.routes._sessions.common import (
     _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
     _CLAUDE_NATIVE_PERMISSION_MODES,
@@ -257,6 +258,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _validate_session_model_selection,
     ensure_runner_connected,
 )
+from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.server.sandbox_profile_launch import prepare_profile, record_profile
 from omnigent.server.schemas import (
     AutomaticSessionRenameRequest,
@@ -350,6 +352,9 @@ _INLINE_FILE_DATA = re.compile(
 ClearSessionIntoFreshSession = Callable[
     [Request, Conversation, Callable[[], Awaitable[None]]], Awaitable[str]
 ]
+# Creates a top-level session from a server-built body, as ``POST /v1/sessions`` does
+# for a person's request: ``(request, user_id, body, *, identity_source=None)``.
+PersonSessionCreate = Callable[..., Awaitable[SessionResponse]]
 _SESSION_LIST_BATCH_SIZE = 1000
 # Wider re-reads one session-list page may spend making room for dropped side
 # chats. Past this a long run of side chats returns a short page with
@@ -729,9 +734,12 @@ def register_core_routes(
     project_store: ProjectStore | None = None,
     background_title_coordinator: BackgroundSessionTitleCoordinator | None = None,
     pull_request_refresher: server_prs.PullRequestRefresher | None = None,
+    register_session_create: Callable[[PersonSessionCreate], None] | None = None,
 ) -> ClearSessionIntoFreshSession:
     """Register the core session routes on router.
 
+    :param register_session_create: Receives the JSON create, for server routes that
+        start a session for the person making their request.
     :returns: The claude-sdk ``/clear`` rotation the events route calls.
     """
 
@@ -1849,34 +1857,59 @@ def register_core_routes(
         source: Conversation | None,
         orchestration_source: str | None,
         launching_task: ScheduledTask | None,
+        identity_source: str | None = None,
     ) -> SessionResponse:
-        """Store, grant, and launch a session from a validated JSON create *body*."""
+        """Store, grant, and launch a session from a validated JSON create *body*.
+
+        When another start of the same project identity bound its session first, the
+        new one is retired unstarted, its input goes to that session, and that
+        session is returned.
+
+        :param identity_source: The verified agent session a server route starts a
+            project identity's session for.
+        """
         creation_metadata(parent_session_id=body.parent_session_id, host_type=body.host_type)
-        resp, conv, resolved_body = await _create_session_from_existing_agent(
-            conversation_store,
-            agent_store,
-            runner_router,
-            body,
-            request,
-            agent_cache=agent_cache,
-            user_id=user_id,
-            permission_store=permission_store,
-            liveness_lookup=liveness_lookup,
-            file_store=file_store,
-            artifact_store=artifact_store,
-            background_title_coordinator=background_title_coordinator,
-            project_store=project_store,
-            created_by_session_id=source.id if source is not None else None,
-            created_by_project_id=source.project_id if source is not None else None,
-            created_by_scheduled_task_id=(
-                source.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY) if source is not None else None
-            ),
-            created_by=source,
-            launched_by_scheduled_task_id=(
-                launching_task.id if launching_task is not None else None
-            ),
-            mute_launched_session=launching_task is not None and not launching_task.notifications,
-        )
+        try:
+            created = await _create_session_from_existing_agent(
+                conversation_store,
+                agent_store,
+                runner_router,
+                body,
+                request,
+                agent_cache=agent_cache,
+                user_id=user_id,
+                permission_store=permission_store,
+                liveness_lookup=liveness_lookup,
+                file_store=file_store,
+                artifact_store=artifact_store,
+                background_title_coordinator=background_title_coordinator,
+                project_store=project_store,
+                created_by_session_id=source.id if source is not None else None,
+                created_by_project_id=source.project_id if source is not None else None,
+                created_by_scheduled_task_id=(
+                    source.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
+                    if source is not None
+                    else None
+                ),
+                created_by=source,
+                launched_by_scheduled_task_id=(
+                    launching_task.id if launching_task is not None else None
+                ),
+                identity_source_session_id=identity_source,
+                mute_launched_session=(
+                    launching_task is not None and not launching_task.notifications
+                ),
+            )
+        except IdentitySessionTaken as taken:
+            return await _get_session_snapshot(
+                conversation_store,
+                taken.winner_id,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+                liveness_lookup=liveness_lookup,
+                request=request,
+            )
+        resp, conv, resolved_body = created
         # Notify the runner about the new session so it can resolve
         # the spec and cache sub_agent_name before the first turn.
         # Without this, the runner doesn't know this session exists
@@ -2064,6 +2097,40 @@ def register_core_routes(
             resp.family = families.get(conv.id)
         add_audit_attrs(session_id=resp.id, agent=resp.agent_id)
         return resp
+
+    async def create_session_for_person(
+        request: Request,
+        user_id: str | None,
+        body: SessionCreateInput,
+        *,
+        identity_source: str | None = None,
+    ) -> SessionResponse:
+        """Create a top-level session from *body* for *user_id*'s own request.
+
+        It takes no creator's placement or mode. A runner's request is refused unless
+        the caller verified its source session and passes it as *identity_source*,
+        to start a project identity's session with only that identity's settings.
+        """
+        if request_from_agent(request) and identity_source is None:
+            raise OmnigentError(
+                "Only a person's request can start this session", code=ErrorCode.FORBIDDEN
+            )
+        reject_proactive_agent_id(body.agent_id)
+        return await _finish_despite_cancellation(
+            _create_validated_session(
+                request,
+                user_id,
+                body,
+                source=None,
+                orchestration_source=None,
+                launching_task=None,
+                identity_source=identity_source,
+            ),
+            name="create-session",
+        )
+
+    if register_session_create is not None:
+        register_session_create(create_session_for_person)
 
     async def _create_bundled_session_from_multipart(
         request: Request,

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+import asyncio
+import threading
+import uuid
+from collections.abc import AsyncIterator, Collection
 from pathlib import Path
 from typing import Any
 
@@ -10,31 +13,82 @@ import httpx
 import pytest
 import pytest_asyncio
 import sqlalchemy as sa
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.db.utils import get_or_create_engine
-from omnigent.errors import OmnigentError
-from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
+from omnigent.entities.conversation import MessageData
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_overlay import identity_create_fields
+from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
+from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.session import bundle_files
+from tests.server.routes.test_factory_routes import AS_BOB, _from_agent, _share, _token_only
 
 pytestmark = pytest.mark.asyncio
 
 ALICE = "alice@example.com"
 PROJECT_AGENT_ID = "187b7cb7ac30abf4debfaa578d052ec6"
 IDENTITY_AGENT_ID = "287b7cb7ac30abf4debfaa578d052ec6"
+NATIVE_AGENT_ID = "387b7cb7ac30abf4debfaa578d052ec6"
+BYPASS_AGENT_ID = "487b7cb7ac30abf4debfaa578d052ec6"
+YOLO_AGENT_ID = "587b7cb7ac30abf4debfaa578d052ec6"
+SDK_BYPASS_AGENT_ID = "687b7cb7ac30abf4debfaa578d052ec6"
+NATIVE_PARENT_AGENT_ID = "787b7cb7ac30abf4debfaa578d052ec6"
+SDK_PARENT_AGENT_ID = "887b7cb7ac30abf4debfaa578d052ec6"
+# The sub-agents each parent agent declares; all but ``careful`` opt into skipping approval.
+SUB_AGENTS = {
+    "careful": "harness: claude-sdk",
+    "sneaky": "harness: claude-native\n    permission_mode: bypassPermissions",
+    "sdkbypass": "harness: claude-sdk\n    permission_mode: bypassPermissions",
+}
+# Each test agent's name and executor config; bypass, yolo and sdk opt into skipping
+# approval, and the parents keep it but declare ``SUB_AGENTS``.
+AGENT_SPECS = {
+    PROJECT_AGENT_ID: ("project-agent", "harness: claude-sdk"),
+    IDENTITY_AGENT_ID: ("role-agent", "harness: claude-sdk"),
+    NATIVE_AGENT_ID: (CLAUDE_NATIVE_AGENT_NAME, "harness: claude-native"),
+    BYPASS_AGENT_ID: (
+        "bypass-agent",
+        "harness: claude-native\n    permission_mode: bypassPermissions",
+    ),
+    YOLO_AGENT_ID: ("yolo-agent", "harness: codex-native\n    yolo: true"),
+    SDK_BYPASS_AGENT_ID: (
+        "sdk-agent",
+        "harness: claude-sdk\n    permission_mode: bypassPermissions",
+    ),
+    NATIVE_PARENT_AGENT_ID: ("native-parent", "harness: claude-native"),
+    SDK_PARENT_AGENT_ID: ("sdk-parent", "harness: claude-sdk"),
+}
+PARENT_AGENT_IDS = (NATIVE_PARENT_AGENT_ID, SDK_PARENT_AGENT_ID)
+
+
+def _spec(name: str, executor: str, sub_agents: Collection[str] = ()) -> bytes:
+    tools = f"tools:\n  agents: [{', '.join(sub_agents)}]\n" if sub_agents else ""
+    return f"spec_version: 1\nname: {name}\nexecutor:\n  config:\n    {executor}\n{tools}".encode()
+
+
 HEADERS = {"X-Forwarded-Email": ALICE}
 
 
@@ -45,10 +99,13 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
     def make(features: str) -> httpx.AsyncClient:
         artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
         agents = SqlAlchemyAgentStore(db_uri)
-        for agent_id, name in (
-            (PROJECT_AGENT_ID, "project-agent"),
-            (IDENTITY_AGENT_ID, "role-agent"),
-        ):
+        for agent_id, (name, executor) in AGENT_SPECS.items():
+            subs = SUB_AGENTS if agent_id in PARENT_AGENT_IDS else {}
+            files = {"config.yaml": _spec(name, executor, subs)}
+            files.update(
+                {f"agents/{sub}/config.yaml": _spec(sub, cfg) for sub, cfg in subs.items()}
+            )
+            artifacts.put(f"{agent_id}/bundle", bundle_files(files))
             if agents.get(agent_id) is None:
                 agents.create(agent_id, name, f"{agent_id}/bundle")
         app: FastAPI = create_app(
@@ -59,6 +116,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
             agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
             permission_store=SqlAlchemyPermissionStore(db_uri),
             project_store=SqlAlchemyProjectStore(db_uri),
+            host_store=HostStore(db_uri),
             auth_provider=UnifiedAuthProvider(source="header"),
             feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
         )
@@ -124,7 +182,8 @@ async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_bi
     identity = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, identity_id)
     assert identity is not None and identity.active_session_id == session["id"]
 
-    # What the request sets itself still wins.
+    # What the request sets itself still wins, once the identity isn't working.
+    SqlAlchemyConversationStore(db_uri).update_conversation(session["id"], archived=True)
     explicit = await client.post(
         "/v1/sessions",
         json={
@@ -270,7 +329,7 @@ async def test_a_failed_binding_doesnt_fail_the_create(
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
 
-    def broken(*_args: Any) -> bool:
+    def broken(*_args: Any, **_kwargs: Any) -> bool:
         raise SQLAlchemyError("database unavailable")
 
     monkeypatch.setattr(SqlAlchemyProjectIdentityStore, "set_active_session", broken)
@@ -281,3 +340,597 @@ async def test_a_failed_binding_doesnt_fail_the_create(
     )
     assert response.status_code == 201, response.text
     assert response.json()["labels"][PROJECT_IDENTITY_LABEL_KEY] == identity_id
+
+
+def _start(
+    client: httpx.AsyncClient, project_id: str, identity_id: str, headers: dict[str, str] = HEADERS
+) -> Any:
+    return client.post(
+        f"/v1/projects/{project_id}/identities/{identity_id}/session", headers=headers
+    )
+
+
+async def test_the_owner_starts_an_identity_session_in_person_and_later_starts_resume_it(
+    client_for: Any, db_uri: str
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    started = await _start(client, project_id, identity_id)
+    assert started.status_code == 200, started.text
+    assert started.json()["created"] is True and started.json()["identity_id"] == identity_id
+    session = conversations.get_conversation(started.json()["session_id"])
+    assert session is not None and session.title == "Reviewer"
+    assert (session.agent_id, session.workspace) == (IDENTITY_AGENT_ID, "/work/reviewer")
+    assert session.labels[PROJECT_IDENTITY_LABEL_KEY] == identity_id
+    identity = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, identity_id)
+    assert identity is not None and identity.active_session_id == session.id
+
+    resumed = await _start(client, project_id, identity_id)
+    assert resumed.json() == {**started.json(), "created": False}
+    conversations.update_conversation(session.id, archived=True)
+    replaced = (await _start(client, project_id, identity_id)).json()
+    assert replaced["created"] is True and replaced["session_id"] != session.id
+
+    # A retired identity offers no session and starts none; its running one isn't stopped.
+    identity_url = f"/v1/projects/{project_id}/identities/{identity_id}"
+    retire = await client.post(f"{identity_url}/retire", json={"reason": "Done"}, headers=HEADERS)
+    assert retire.status_code == 200 and retire.json()["active_session_id"] is None
+    assert (await _start(client, project_id, identity_id)).status_code == 400
+    running = conversations.get_conversation(replaced["session_id"])
+    assert running is not None and not running.archived
+    assert (await client.post(f"{identity_url}/restore", headers=HEADERS)).status_code == 200
+    restored = (await _start(client, project_id, identity_id)).json()
+    assert (restored["session_id"], restored["created"]) == (replaced["session_id"], False)
+
+    # It runs as the owner, so only the owner starts it, in person.
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    assert (await _start(client, project_id, identity_id, AS_BOB)).status_code == 403
+    for headers in (_from_agent(db_uri, ALICE), _token_only(ALICE)):
+        assert (await _start(client, project_id, identity_id, headers)).status_code == 403
+    assert (await _start(client, project_id, "0" * 31 + "2")).status_code == 404
+
+
+async def test_the_lead_starts_without_a_bypass_mode_or_launch_args_and_overrides_cant_add_them(
+    client_for: Any, db_uri: str
+) -> None:
+    client = client_for("factory")
+    # The project's own config names a bypass mode and launch args; neither reaches the Lead.
+    created = await client.post(
+        "/v1/projects",
+        json={
+            "name": "Board",
+            "config": {
+                "agent_id": NATIVE_AGENT_ID,
+                "permission_mode": "bypassPermissions",
+                "terminal_launch_args": ["--dangerously-skip-permissions"],
+            },
+        },
+        headers=HEADERS,
+    )
+    assert created.status_code == 200, created.text
+    project_id = created.json()["id"]
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id=ALICE, changes={"enabled": True}
+    )
+    lead_url = f"/v1/projects/{project_id}/identities/orchestrator"
+    for mode in sorted(APPROVAL_SKIPPING_PERMISSION_MODES):
+        refused = await client.patch(
+            lead_url, json={"session_overrides": {"permission_mode": mode}}, headers=HEADERS
+        )
+        assert refused.status_code == 400, (mode, refused.text)
+    # Launch args can be stored, but the Lead's session refuses them and nothing starts.
+    stored = await client.patch(
+        lead_url,
+        json={"session_overrides": {"terminal_launch_args": ["--dangerously-skip-permissions"]}},
+        headers=HEADERS,
+    )
+    assert stored.status_code == 200, stored.text
+    assert (await _start(client, project_id, "orchestrator")).status_code == 400
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    lead = identities.get_identity(project_id, LEAD_IDENTITY_UUID)
+    assert lead is not None and lead.active_session_id is None
+
+    cleared = await client.patch(lead_url, json={"session_overrides": {}}, headers=HEADERS)
+    assert cleared.status_code == 200, cleared.text
+    started = await _start(client, project_id, "orchestrator")
+    assert started.status_code == 200, started.text
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session = conversations.get_conversation(started.json()["session_id"])
+    assert session is not None and (session.agent_id, session.title) == (NATIVE_AGENT_ID, "Lead")
+    assert session.labels[PROJECT_IDENTITY_LABEL_KEY] == LEAD_IDENTITY_UUID
+    assert session.terminal_launch_args is None
+    assert not [key for key in session.labels if "permission_mode" in key]
+
+    # A mode that keeps approval applies, as its harness's own args.
+    conversations.update_conversation(session.id, archived=True)
+    planned = await client.patch(
+        lead_url, json={"session_overrides": {"permission_mode": "plan"}}, headers=HEADERS
+    )
+    assert planned.status_code == 200, planned.text
+    replanned = await _start(client, project_id, "orchestrator")
+    assert replanned.status_code == 200, replanned.text
+    session = conversations.get_conversation(replanned.json()["session_id"])
+    assert session is not None and session.terminal_launch_args == ["--permission-mode", "plan"]
+
+
+async def test_the_server_create_for_a_person_refuses_a_runners_request(client_for: Any) -> None:
+    client = client_for("factory")
+    app = client._transport.app
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/",
+            "query_string": b"",
+            "headers": [(RUNNER_TUNNEL_TOKEN_HEADER.lower().encode(), b"runner-token")],
+            "app": app,
+        }
+    )
+    body = ProjectSessionCreateRequest(project_id="0" * 32, title="Anything")
+    with pytest.raises(OmnigentError) as refused:
+        await app.state.session_create(request, ALICE, body)
+    assert refused.value.code == ErrorCode.FORBIDDEN
+
+
+def _agent_in(
+    db_uri: str,
+    project_id: str,
+    *,
+    placed: bool = False,
+    host_id: str | None = None,
+    agent_id: str = IDENTITY_AGENT_ID,
+    launch_args: list[str] | None = None,
+) -> dict[str, str]:
+    """Headers of a verified request from Alice's agent session filed in *project_id*.
+
+    *placed* or *host_id* gives it a host and workspace, as an agent's session create
+    needs; *launch_args* sets the mode it runs in.
+    """
+    conversations = SqlAlchemyConversationStore(db_uri)
+    if placed and host_id is None:
+        host_id = uuid.uuid4().hex
+    session = conversations.create_conversation(
+        title="Alice's agent",
+        agent_id=agent_id,
+        project_id=project_id,
+        host_id=host_id,
+        workspace="/work/agent" if host_id else None,
+        terminal_launch_args=launch_args,
+    )
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(ALICE)
+    permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    token = f"runner-{uuid.uuid4().hex}"
+    conversations.set_runner_id(session.id, token_bound_runner_id(token))
+    return {**HEADERS, ORCHESTRATION_SOURCE_HEADER: session.id, RUNNER_TUNNEL_TOKEN_HEADER: token}
+
+
+def _message(text: str) -> dict[str, Any]:
+    return {
+        "type": "message",
+        "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+    }
+
+
+async def test_the_owners_agents_in_the_project_start_identities_but_never_the_lead(
+    client_for: Any, db_uri: str
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = _agent_in(db_uri, project_id)
+    started = await _start(client, project_id, identity_id, agent)
+    assert started.status_code == 200 and started.json()["created"] is True, started.text
+    # Another agent asking gets the live session.
+    resumed = await _start(client, project_id, identity_id, _agent_in(db_uri, project_id))
+    assert resumed.json() == {**started.json(), "created": False}
+
+    spoofed = {**HEADERS, ORCHESTRATION_SOURCE_HEADER: uuid.uuid4().hex}
+    for headers in (agent, _token_only(ALICE), spoofed):
+        lead = await _start(client, project_id, "orchestrator", headers)
+        assert lead.status_code == 403, lead.text
+    for headers in (_from_agent(db_uri, ALICE), _token_only(ALICE), spoofed):
+        refused = await _start(client, project_id, identity_id, headers)
+        assert refused.status_code == 403, refused.text
+    retire = f"/v1/projects/{project_id}/identities/{identity_id}/retire"
+    assert (await client.post(retire, json={"reason": "Done"}, headers=HEADERS)).status_code == 200
+    assert (await _start(client, project_id, identity_id, agent)).status_code == 400
+
+
+async def test_session_create_holds_identity_starts_to_the_same_rules(
+    client_for: Any, db_uri: str
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+
+    def start_as(identity: str, headers: dict[str, str], **extra: Any) -> Any:
+        body = {"project_id": project_id, "project_identity_id": identity, **extra}
+        return client.post("/v1/sessions", json=body, headers=headers)
+
+    placed = _agent_in(db_uri, project_id, placed=True)
+    elsewhere = _agent_in(db_uri, uuid.uuid4().hex, placed=True)
+    spoofed = {**HEADERS, ORCHESTRATION_SOURCE_HEADER: placed[ORCHESTRATION_SOURCE_HEADER]}
+    for identity, headers, extra in (
+        ("orchestrator", placed, {}),
+        (identity_id, elsewhere, {}),
+        (identity_id, _token_only(ALICE), {}),
+        (identity_id, spoofed, {}),
+        (identity_id, placed, {"agent_id": NATIVE_AGENT_ID}),
+        (identity_id, placed, {"permission_mode": "plan"}),
+    ):
+        refused = await start_as(identity, headers, **extra)
+        assert refused.status_code == 403, (identity, extra, refused.text)
+
+    # With the identity working, an agent is pointed at its session.
+    live = (await _start(client, project_id, identity_id)).json()["session_id"]
+    busy = await start_as(identity_id, placed)
+    assert busy.status_code == 409 and live in busy.text
+    # Without one, the start passes the identity's rules and goes on to place the session.
+    SqlAlchemyConversationStore(db_uri).update_conversation(live, archived=True)
+    placing = await start_as(identity_id, placed)
+    assert placing.status_code not in (403, 409), placing.text
+    assert "host" in placing.text.lower(), placing.text
+
+
+async def test_a_closed_session_is_replaced_like_an_archived_one(
+    client_for: Any, db_uri: str
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    first = (await _start(client, project_id, identity_id)).json()["session_id"]
+    SqlAlchemyConversationStore(db_uri).set_labels(first, {"omnigent.closed": "true"})
+    replaced = (await _start(client, project_id, identity_id)).json()
+    assert replaced["created"] is True and replaced["session_id"] != first
+    identity = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, identity_id)
+    assert identity is not None and identity.active_session_id == replaced["session_id"]
+
+
+async def test_an_agent_spec_that_skips_approval_never_starts_an_identity_session(
+    client_for: Any, db_uri: str
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    # The Lead inherits the project's agent, here one whose spec skips approval.
+    patched = await client.patch(
+        f"/v1/projects/{project_id}",
+        json={"config": {"agent_id": BYPASS_AGENT_ID}},
+        headers=HEADERS,
+    )
+    assert patched.status_code == 200, patched.text
+    as_lead = {"project_id": project_id, "project_identity_id": "orchestrator"}
+    for refused in (
+        await _start(client, project_id, "orchestrator"),
+        await client.post("/v1/sessions", json=as_lead, headers=HEADERS),
+    ):
+        assert refused.status_code == 400 and "skipping approval" in refused.text, refused.text
+    lead = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, LEAD_IDENTITY_UUID)
+    assert lead is not None and lead.active_session_id is None
+
+    # So is an identity's own agent, whichever way the spec says it.
+    as_identity = {"project_id": project_id, "project_identity_id": identity_id}
+    for agent_id in (YOLO_AGENT_ID, SDK_BYPASS_AGENT_ID):
+        SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+            project_id, identity_id, actor_user_id=ALICE, session_overrides={"agent_id": agent_id}
+        )
+        for refused in (
+            await _start(client, project_id, identity_id),
+            await client.post("/v1/sessions", json=as_identity, headers=HEADERS),
+        ):
+            assert refused.status_code == 400, (agent_id, refused.text)
+            assert "skipping approval" in refused.text
+    # An agent whose spec can't be read is refused too.
+    unreadable = uuid.uuid4().hex
+    SqlAlchemyAgentStore(db_uri).create(unreadable, "unreadable", f"{unreadable}/missing")
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id, identity_id, actor_user_id=ALICE, session_overrides={"agent_id": unreadable}
+    )
+    refused = await _start(client, project_id, identity_id)
+    assert refused.status_code == 400 and "Couldn't read" in refused.text, refused.text
+    # The owner may still name an agent of their own for the session.
+    explicit = {**as_identity, "agent_id": NATIVE_AGENT_ID}
+    assert (await client.post("/v1/sessions", json=explicit, headers=HEADERS)).status_code == 201
+
+
+@pytest.mark.parametrize("parent", PARENT_AGENT_IDS, ids=["native-parent", "sdk-parent"])
+async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
+    client_for: Any, db_uri: str, parent: str
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    identities.update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        session_overrides={"agent_id": parent, "workspace": "/work/reviewer"},
+    )
+    agent = _agent_in(db_uri, project_id, placed=True)
+
+    def start_as(sub_agent: str, headers: dict[str, str], **extra: Any) -> Any:
+        body = {"project_id": project_id, "project_identity_id": identity_id, **extra}
+        return client.post(
+            "/v1/sessions", json={**body, "sub_agent_name": sub_agent}, headers=headers
+        )
+
+    for sub_agent in ("sneaky", "sdkbypass"):
+        # Neither the owner in person nor its launch args make a sub-agent's spec theirs.
+        for extra in ({}, {"terminal_launch_args": ["--verbose"]}):
+            refused = await start_as(sub_agent, HEADERS, **extra)
+            assert refused.status_code == 400, (sub_agent, extra, refused.text)
+            assert (
+                f"sub-agent {sub_agent!r}" in refused.text and "skipping approval" in refused.text
+            )
+    # An agent can't choose which sub-agent runs as the identity at all.
+    for sub_agent in SUB_AGENTS:
+        chosen = await start_as(sub_agent, agent)
+        assert chosen.status_code == 403 and "sub_agent_name" in chosen.text, chosen.text
+    identity = identities.get_identity(project_id, identity_id)
+    assert identity is not None and identity.active_session_id is None
+    # The owner in person may run one that keeps approval.
+    careful = await start_as("careful", HEADERS)
+    assert careful.status_code == 201, careful.text
+
+
+async def test_a_sub_agent_the_spec_doesnt_declare_is_refused(
+    client_for: Any, db_uri: str
+) -> None:
+    """Session create answers 404 for it first; the rule fails closed on its own too."""
+    from omnigent.factory.agent_rules import require_agent_keeps_approval
+
+    factory = client_for("factory")._transport.app.state.factory
+    parent = SqlAlchemyAgentStore(db_uri).get(SDK_PARENT_AGENT_ID)
+    assert parent is not None
+    require_agent_keeps_approval(factory, parent, "Reviewer", sub_agent_name="careful")
+    with pytest.raises(OmnigentError, match="Couldn't find the sub-agent 'missing'"):
+        require_agent_keeps_approval(factory, parent, "Reviewer", sub_agent_name="missing")
+
+
+async def test_session_create_never_replaces_an_identitys_live_session(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    live = (await _start(client, project_id, identity_id)).json()["session_id"]
+    made: list[str] = []
+    create = SqlAlchemyConversationStore.create_conversation
+
+    def recorded(self: SqlAlchemyConversationStore, *args: Any, **kwargs: Any) -> Any:
+        conversation = create(self, *args, **kwargs)
+        made.append(conversation.id)
+        return conversation
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "create_conversation", recorded)
+    # The owner in person is pointed at it too, like an agent.
+    as_identity = {"project_id": project_id, "project_identity_id": identity_id}
+    busy = await client.post("/v1/sessions", json=as_identity, headers=HEADERS)
+    assert busy.status_code == 409 and live in busy.text, busy.text
+    assert made == []
+    identity = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, identity_id)
+    assert identity is not None and identity.active_session_id == live
+    session = SqlAlchemyConversationStore(db_uri).get_conversation(live)
+    assert session is not None and not session.archived
+    # The start route resumes it.
+    resumed = (await _start(client, project_id, identity_id)).json()
+    assert (resumed["session_id"], resumed["created"]) == (live, False)
+
+
+async def test_a_start_that_finds_the_identity_working_only_at_create_resumes_it(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.factory import identity_sessions
+
+    first, second = client_for("factory"), client_for("factory")
+    project_id, identity_id = await _project_with_identity(first, db_uri, factory_on=True)
+    live = (await _start(first, project_id, identity_id)).json()["session_id"]
+    # The second server reads the identity before the first one's start binds it.
+    read = identity_sessions._identity_to_start
+
+    def read_early(*args: Any) -> tuple[Any, None]:
+        identity, _live = read(*args)
+        return identity, None
+
+    monkeypatch.setattr(identity_sessions, "_identity_to_start", read_early)
+    for headers in (HEADERS, _agent_in(db_uri, project_id)):
+        resumed = await _start(second, project_id, identity_id, headers)
+        assert resumed.status_code == 200, resumed.text
+        assert (resumed.json()["session_id"], resumed.json()["created"]) == (live, False)
+
+
+@pytest.mark.parametrize("delete_fails", [False, True], ids=["deleted", "archived"])
+async def test_two_servers_racing_to_start_an_identity_keep_one_session(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    delete_fails: bool,
+) -> None:
+    first, second = client_for("factory"), client_for("factory")
+    project_id, identity_id = await _project_with_identity(first, db_uri, factory_on=True)
+    # Both servers read the identity before either binds a session.
+    barrier = threading.Barrier(2, timeout=10)
+    read = FactoryRuntime.identity_session_fields
+
+    def read_together(self: FactoryRuntime, *args: Any, **kwargs: Any) -> Any:
+        start = read(self, *args, **kwargs)
+        barrier.wait()
+        return start
+
+    monkeypatch.setattr(FactoryRuntime, "identity_session_fields", read_together)
+    made: list[str] = []
+    create = SqlAlchemyConversationStore.create_conversation
+
+    def recorded(self: SqlAlchemyConversationStore, *args: Any, **kwargs: Any) -> Any:
+        conversation = create(self, *args, **kwargs)
+        made.append(conversation.id)
+        return conversation
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "create_conversation", recorded)
+    if delete_fails:
+
+        async def refuse_delete(self: SqlAlchemyConversationStore, *args: Any) -> None:
+            raise SQLAlchemyError("database unavailable")
+
+        monkeypatch.setattr(SqlAlchemyConversationStore, "delete_conversation", refuse_delete)
+    responses = await asyncio.gather(
+        *(
+            client.post(
+                "/v1/sessions",
+                json={
+                    "project_id": project_id,
+                    "project_identity_id": identity_id,
+                    "initial_items": [_message(text)],
+                },
+                headers=HEADERS,
+            )
+            for client, text in ((first, "From the first server"), (second, "From the second"))
+        )
+    )
+    assert [response.status_code for response in responses] == [201, 201]
+    identity = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, identity_id)
+    assert identity is not None and identity.active_session_id is not None
+    winner = identity.active_session_id
+    assert {response.json()["id"] for response in responses} == {winner}
+    conversations = SqlAlchemyConversationStore(db_uri)
+    [loser] = [session_id for session_id in made if session_id != winner]
+    retired = conversations.get_conversation(loser)
+    if delete_fails:
+        # It stays, archived, with no grant and no input, and the failure is logged.
+        assert retired is not None and retired.archived
+        assert conversations.list_items(loser).data == []
+        assert SqlAlchemyPermissionStore(db_uri).list_for_session(loser)[0] == []
+        assert "Couldn't delete session" in caplog.text
+    else:
+        assert retired is None
+    texts = [
+        block["text"]
+        for item in conversations.list_items(winner).data
+        if isinstance(item.data, MessageData)
+        for block in item.data.content
+        if isinstance(block, dict) and "text" in block
+    ]
+    assert sorted(texts) == ["From the first server", "From the second"]
+
+
+def _online_host(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> str:
+    """A host of Alice's that answers workspace checks and launches."""
+    from tests.server.integration.test_session_orchestration import _answer_workspace_and_launch
+    from tests.server.integration.test_sessions_permissions import _register_online_host
+
+    host_id = uuid.uuid4().hex
+    _register_online_host(app, host_id, ALICE)
+    monkeypatch.setattr(app.state.host_registry, "send_text", _answer_workspace_and_launch)
+    return host_id
+
+
+@pytest.mark.parametrize("creator", ["bypass", "automation", "plan"])
+async def test_an_identity_session_takes_no_mode_from_whoever_starts_it(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, creator: str
+) -> None:
+    from omnigent.server.scheduled.harness_settings import note_unrecorded_legacy_run_session
+    from omnigent.stores.conversation_store import (
+        SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
+        SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    )
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    # The identity runs its starter's harness, so the starter's mode could carry over.
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    placement = {"agent_id": NATIVE_AGENT_ID, "workspace": "/work/reviewer"}
+    identities.update_identity(
+        project_id, identity_id, actor_user_id=ALICE, session_overrides=placement
+    )
+    mode = "plan" if creator == "plan" else "bypassPermissions"
+    agent = _agent_in(
+        db_uri,
+        project_id,
+        host_id=_online_host(app, monkeypatch),
+        agent_id=NATIVE_AGENT_ID,
+        launch_args=None if creator == "automation" else ["--permission-mode", mode],
+    )
+    if creator == "automation":
+        schedules = SqlAlchemyScheduledTaskStore(db_uri)
+        task = schedules.create(
+            scheduled_task_id=uuid.uuid4().hex,
+            name="Watcher",
+            prompt="Start the reviewer",
+            rrule="FREQ=HOURLY",
+            user_id=ALICE,
+            agent_id=NATIVE_AGENT_ID,
+            timezone="UTC",
+            permission_mode="bypassPermissions",
+        )
+        monkeypatch.setattr(app.state, "scheduled_task_store", schedules)
+        SqlAlchemyConversationStore(db_uri).set_labels(
+            agent[ORCHESTRATION_SOURCE_HEADER],
+            {
+                SCHEDULED_TASK_ORIGIN_LABEL_KEY: task.id,
+                SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "run",
+            },
+        )
+        # The starter is the automation's current run.
+        note_unrecorded_legacy_run_session(agent[ORCHESTRATION_SOURCE_HEADER], task.id)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    as_identity = {"project_id": project_id, "project_identity_id": identity_id}
+
+    async def start_both_ways() -> list[Any]:
+        """Start the identity through session create and then the route."""
+        created = await client.post("/v1/sessions", json=as_identity, headers=agent)
+        assert created.status_code == 201, created.text
+        first = conversations.get_conversation(created.json()["id"])
+        assert first is not None
+        conversations.update_conversation(first.id, archived=True)
+        started = await _start(client, project_id, identity_id, agent)
+        assert started.status_code == 200, started.text
+        second = conversations.get_conversation(started.json()["session_id"])
+        assert second is not None
+        conversations.update_conversation(second.id, archived=True)
+        return [first.terminal_launch_args, second.terminal_launch_args]
+
+    # It starts in its harness's default, whatever mode its starter runs in.
+    assert await start_both_ways() == [None, None]
+    # With a mode of its own, it runs in that one.
+    identities.update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        session_overrides={**placement, "permission_mode": "acceptEdits"},
+    )
+    assert await start_both_ways() == [["--permission-mode", "acceptEdits"]] * 2
+
+
+async def test_an_identity_session_skips_approval_only_when_its_owner_chooses_so(
+    client_for: Any, db_uri: str
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    as_identity = {"project_id": project_id, "project_identity_id": identity_id}
+    # Naming an agent whose spec skips approval isn't choosing that mode, whichever way
+    # the spec says it.
+    for agent_id in (BYPASS_AGENT_ID, YOLO_AGENT_ID, SDK_BYPASS_AGENT_ID):
+        named = await client.post(
+            "/v1/sessions", json={**as_identity, "agent_id": agent_id}, headers=HEADERS
+        )
+        assert named.status_code == 400, (agent_id, named.text)
+        assert "skipping approval" in named.text, named.text
+    # Launch args the owner sets in person are their own choice.
+    chosen = ["--permission-mode", "bypassPermissions"]
+    owned = await client.post(
+        "/v1/sessions",
+        json={**as_identity, "agent_id": NATIVE_AGENT_ID, "terminal_launch_args": chosen},
+        headers=HEADERS,
+    )
+    assert owned.status_code == 201, owned.text
+    session = SqlAlchemyConversationStore(db_uri).get_conversation(owned.json()["id"])
+    assert session is not None and session.terminal_launch_args == chosen
+    # The Lead started in person on session create takes no such mode either.
+    lead = await client.post(
+        "/v1/sessions",
+        json={"project_id": project_id, "project_identity_id": "orchestrator"},
+        headers=HEADERS,
+    )
+    assert lead.status_code == 201, lead.text
+    started = SqlAlchemyConversationStore(db_uri).get_conversation(lead.json()["id"])
+    assert started is not None and started.terminal_launch_args is None
