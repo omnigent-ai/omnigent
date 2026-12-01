@@ -139,6 +139,9 @@ _RECYCLE_RECONNECT_MIN_S = 0.5
 _RECYCLE_RECONNECT_MAX_S = 3.0
 _RUNNER_TUNNEL_CLOSE_TIMEOUT_S = 0.25
 _RUNNER_TUNNEL_OPEN_TIMEOUT_S = 10.0
+# Consecutive handshake timeouts double the open timeout up to this cap while
+# the server is slow to accept the upgrade; an accepted upgrade resets it.
+_RUNNER_TUNNEL_OPEN_TIMEOUT_CAP_S = 30.0
 # In-flight requests can own inference; preserve their existing keepalive tolerance.
 _RUNNER_TUNNEL_REQUEST_SILENCE_TIMEOUT_S = (
     TUNNEL_KEEPALIVE_PING_INTERVAL_S + TUNNEL_KEEPALIVE_PING_TIMEOUT_S
@@ -489,6 +492,8 @@ async def serve_tunnel(
     sign_in_wait_started: float | None = None
     # A repeated sign-in cannot extend this launch's bounded wait.
     sign_in_wait_ended = False
+    # Open timeout for the next attempt, grown after handshake timeouts.
+    open_timeout_s = _RUNNER_TUNNEL_OPEN_TIMEOUT_S
 
     def _mark_connected() -> None:
         nonlocal connected_this_attempt
@@ -496,6 +501,7 @@ async def serve_tunnel(
         nonlocal login_redirect_streak
         nonlocal http_auth_rejection_streak
         nonlocal connect_monotonic
+        nonlocal open_timeout_s
         record_websocket_connected("runner", reconnect=ever_connected)
         # Tell the launching host's connect watchdog this runner made it.
         touch_connect_marker()
@@ -503,6 +509,8 @@ async def serve_tunnel(
         ever_connected = True
         login_redirect_streak = 0
         http_auth_rejection_streak = 0
+        # An accepted upgrade resets the slow-accept streak.
+        open_timeout_s = _RUNNER_TUNNEL_OPEN_TIMEOUT_S
         connect_monotonic = time.monotonic()
 
     # Set by the per-connection suspend watcher (in _serve_tunnel_once) when it
@@ -664,6 +672,7 @@ async def serve_tunnel(
                 connection_id=connection_id,
                 reconnect=reconnecting,
                 attempt=attempt,
+                open_timeout=open_timeout_s,
                 disconnected_monotonic=disconnected_monotonic,
                 event_dispatcher=event_dispatcher,
                 diagnostics=diagnostics,
@@ -910,6 +919,7 @@ async def serve_tunnel(
                 connection_id=connection_id,
                 attempt=attempt,
                 connected=connected_this_attempt,
+                open_timeout_s=open_timeout_s,
                 connection_age_s=_round_seconds(connection_age_s),
                 disconnect_reason=classify_disconnect_reason(
                     disconnect_error,
@@ -933,6 +943,10 @@ async def serve_tunnel(
         )
         if connected_this_attempt:
             attempt = 0
+        elif isinstance(disconnect_error, TimeoutError):
+            # Only a handshake timeout grows the timeout; promptly-answered
+            # failures (rejected upgrades, refused connections) keep it.
+            open_timeout_s = min(open_timeout_s * 2, _RUNNER_TUNNEL_OPEN_TIMEOUT_CAP_S)
         await asyncio.sleep(jittered)
         # Match the host tunnel (connect.py): escalate the backoff only on
         # non-recycle failures. A routine ingress recycle keeps reconnecting
@@ -1151,6 +1165,7 @@ async def _serve_tunnel_once(
     connection_id: str | None = None,
     reconnect: bool = False,
     attempt: int = 1,
+    open_timeout: float = _RUNNER_TUNNEL_OPEN_TIMEOUT_S,
     disconnected_monotonic: float | None = None,
     event_dispatcher: RunnerEventDispatcher | None = None,
     diagnostics: TunnelDiagnostics | None = None,
@@ -1198,6 +1213,8 @@ async def _serve_tunnel_once(
     :param reconnect: Whether this process already had a connection
         accepted; separates a reconnect from a fresh runner process.
     :param attempt: Ordinal of this attempt within the reconnect streak.
+    :param open_timeout: Seconds to wait for the server to accept the
+        WebSocket upgrade before this attempt times out.
     :param disconnected_monotonic: ``time.monotonic()`` when the previous
         connection ended, or ``None``. The gap to this connect is the
         outage the server saw.
@@ -1272,7 +1289,7 @@ async def _serve_tunnel_once(
             tunnel_url,
             additional_headers=headers,
             user_agent_header=user_agent,
-            open_timeout=_RUNNER_TUNNEL_OPEN_TIMEOUT_S,
+            open_timeout=open_timeout,
             close_timeout=close_timeout,
             max_size=RUNNER_TUNNEL_MAX_MESSAGE_BYTES,
             ssl=ssl_ctx,
