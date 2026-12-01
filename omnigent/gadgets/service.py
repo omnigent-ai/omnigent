@@ -53,6 +53,7 @@ from omnigent.gadgets.access import (
 from omnigent.gadgets.accounts import DeletedAccountGadgets
 from omnigent.gadgets.actions import (
     validate_actions,
+    validate_automation,
     validate_request,
     validate_session_id,
     validate_update,
@@ -351,6 +352,7 @@ def _frontend_input(
     guide = validate_guide(body.get("guide"))
     constraints = validate_constraints(body.get("constraints"), collections)
     actions = validate_actions(body.get("actions"), _validate_schema)
+    validate_automation(body.get("automation"))
     return html, sorted(set(capabilities)), collections, guide, constraints, actions
 
 
@@ -621,6 +623,7 @@ _REVISION_FIELDS = (
     "guide",
     "constraints",
     "actions",
+    "automation",
 )
 MAX_REVISION_EDITS = 32
 
@@ -1371,6 +1374,7 @@ class GadgetService:
                 "collections": revision["collections"],
                 "collection_scopes": revision.get("collection_scopes", {}),
                 "actions": revision.get("actions", []),
+                "automation": revision.get("automation"),
                 "guide": revision.get("guide"),
                 "default_records": {
                     name: len(records)
@@ -1863,6 +1867,9 @@ class GadgetService:
             value["constraints"] = constraints
         if actions:
             value["actions"] = actions
+        automation = validate_automation(body.get("automation"))
+        if automation is not None:
+            value["automation"] = automation
         scopes = _collection_scopes(body.get("collection_scopes"), collections, constraints)
         if scopes:
             value["collection_scopes"] = scopes
@@ -2036,6 +2043,7 @@ class GadgetService:
             "sdk_version": 1,
             "capabilities": sorted(granted),
             "collection_scopes": scopes,
+            "automation": revision.get("automation"),
             "viewer": {
                 "id": self._gadget_user_id(gadget, self.viewer.user_id),
                 "display_name": self._shown_name(),
@@ -2127,6 +2135,7 @@ class GadgetService:
             "guide": revision.get("guide"),
             "constraints": revision.get("constraints", []),
             "actions": revision.get("actions", []),
+            "automation": revision.get("automation"),
         }
 
     def describe(self, app_id: str) -> dict:
@@ -2152,6 +2161,8 @@ class GadgetService:
             "collection_defaults": revision.get("collection_defaults", {}),
             "constraints": revision.get("constraints", []),
             "actions": revision.get("actions", []),
+            # What the gadget menu's Create automation starts from.
+            "automation": revision.get("automation"),
             "next_steps": _NEXT_STEPS_UNPUBLISHED if publication is None else _NEXT_STEPS,
         }
 

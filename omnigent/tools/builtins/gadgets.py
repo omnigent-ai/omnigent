@@ -173,8 +173,8 @@ SysGadgetRevisionGetTool = _gadget_tool(
 )
 SysGadgetRevisionCreateTool = _gadget_tool(
     "sys_gadget_revision_create",
-    "Upload an immutable gadget revision: one self-contained HTML page using the gadget SDK, "
-    "with its collections (JSON Schemas), rules, actions and a guide for agents. To change one, "
+    "Upload an immutable gadget revision: one self-contained HTML page on the gadget SDK, "
+    "with collections (JSON Schemas), rules, actions and an agent guide. To change one, "
     "give base_revision_id and edits instead of html; the rest is carried over." + _SKILL,
     {
         "gadget_id": _ID,
@@ -207,6 +207,8 @@ SysGadgetRevisionCreateTool = _gadget_tool(
         "guide": _STRING,
         "constraints": {"type": "array", "items": {"type": "object"}},
         "actions": {"type": "array", "items": {"type": "object"}},
+        # {name, prompt, schedule?}; the skill explains it and the server checks it.
+        "automation": {"type": "object"},
     },
     ["gadget_id"],
 )
