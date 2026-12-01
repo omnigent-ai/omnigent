@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type * as Identity from "@/lib/identity";
+import { authenticatedFetch } from "@/lib/identity";
 import type { ProjectFile } from "@/lib/projectTicketsApi";
 import { isHtmlProjectFile, ProjectHomePageView } from "./projectHomeFile";
 
@@ -64,6 +65,28 @@ describe("project Home page", () => {
     // A member sees the page but can't change it.
     expect(screen.queryByRole("button", { name: "Home page options" })).toBeNull();
     expect(screen.getByRole("button", { name: "Open" })).toBeInTheDocument();
+  });
+
+  it("refreshes in place to the file's latest version, still sandboxed", async () => {
+    renderHome(false);
+    const frame = await screen.findByTitle("Factory status");
+    expect(frame.getAttribute("srcdoc")).toContain("<h1>Factory status</h1>");
+    expect(screen.getByTestId("project-home").querySelector("time")).not.toBeNull();
+    // An agent re-saves the file; Refresh shows the new version without a page reload.
+    vi.mocked(authenticatedFetch).mockImplementationOnce(
+      async () => new Response(PAGE_HTML.replace("Factory status", "Build 2"), { status: 200 }),
+    );
+    const calls = vi.mocked(authenticatedFetch).mock.calls.length;
+    await userEvent.click(screen.getByRole("button", { name: "Refresh Home page" }));
+    await waitFor(() =>
+      expect(screen.getByTitle("Factory status").getAttribute("srcdoc")).toContain(
+        "<h1>Build 2</h1>",
+      ),
+    );
+    expect(vi.mocked(authenticatedFetch).mock.calls.length).toBeGreaterThan(calls);
+    expect(screen.getByTitle("Factory status").getAttribute("sandbox")).not.toContain(
+      "allow-same-origin",
+    );
   });
 
   it("lets the owner stop using it", async () => {

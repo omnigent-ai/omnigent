@@ -1,6 +1,7 @@
 import { useCallback, useState } from "react";
-import { MoreHorizontalIcon } from "lucide-react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { MoreHorizontalIcon, RefreshCwIcon } from "lucide-react";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { KeyboardShortcutTooltip } from "@/components/KeyboardShortcut";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -14,11 +15,13 @@ import { useProjects } from "@/hooks/useConversations";
 import { useViewerId } from "@/hooks/useViewerId";
 import { getOmnigentHtmlPreviewFrame } from "@/lib/host";
 import { authenticatedFetch } from "@/lib/identity";
+import { cn } from "@/lib/utils";
 import { projectFileApiPath } from "@/lib/projectFileScope";
 import { getProject, updateProjectConfig } from "@/lib/projectsApi";
 import { getProjectFile, type ProjectFile } from "@/lib/projectTicketsApi";
 import { HTML_PREVIEW_SANDBOX, prepareHtmlPreviewDoc } from "@/shell/codeViewerHelpers";
 import { useProjectContentViewer } from "./ProjectFileViewer";
+import { FileUploadTime } from "./ProjectFiles";
 
 /** Whether a project file can be a Home page: an HTML page, never a file of another kind. */
 export function isHtmlProjectFile(file: Pick<ProjectFile, "filename" | "content_type">): boolean {
@@ -89,6 +92,7 @@ export function ProjectHomePageView({
   onStopUsing: () => void;
 }) {
   const viewer = useProjectContentViewer();
+  const queryClient = useQueryClient();
   const content = useQuery({
     queryKey: ["project-file-content", projectId, file?.id, file?.updated_at ?? file?.created_at],
     queryFn: async ({ signal }) => {
@@ -98,7 +102,24 @@ export function ProjectHomePageView({
     },
     enabled: !!file,
     staleTime: 30_000,
+    // A refresh keeps the current page on screen until the new one arrives.
+    placeholderData: keepPreviousData,
   });
+  const [refreshing, setRefreshing] = useState(false);
+  // Re-read the file's details (its update time) and its content; the sandbox stays.
+  const refresh = async () => {
+    if (!file) return;
+    setRefreshing(true);
+    try {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["project-file", projectId, file.id] }),
+        queryClient.invalidateQueries({ queryKey: ["project-file-content", projectId, file.id] }),
+      ]);
+    } finally {
+      setRefreshing(false);
+    }
+  };
+  const busy = refreshing || content.isFetching;
   const name = file ? file.title || file.filename : "";
   return (
     <div className="mx-4 mb-4 flex min-h-0 flex-1 flex-col" data-testid="project-home">
@@ -108,9 +129,28 @@ export function ProjectHomePageView({
             <>
               <span className="font-medium text-foreground">{name}</span>
               {name !== file.filename && <span> · {file.filename}</span>}
+              <span>
+                {" · Updated "}
+                <FileUploadTime createdAt={file.updated_at ?? file.created_at} />
+              </span>
             </>
           ) : null}
         </p>
+        {file && (
+          <KeyboardShortcutTooltip label="Refresh">
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label="Refresh Home page"
+              aria-busy={busy || undefined}
+              disabled={busy}
+              onClick={() => void refresh()}
+            >
+              <RefreshCwIcon className={cn("size-4", busy && "animate-spin")} />
+            </Button>
+          </KeyboardShortcutTooltip>
+        )}
         {file && (
           <Button
             type="button"
