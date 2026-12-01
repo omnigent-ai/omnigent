@@ -9404,6 +9404,41 @@ async def test_sys_agent_download_rejects_symlink_escape_from_cwd(tmp_path: Path
     assert not outside_target.exists()
 
 
+@pytest.mark.parametrize("version", ["invalid/version", "invalid\\version", "invalid\x00version"])
+def test_agent_bundle_filename_validates_generated_name(version: str) -> None:
+    """Header-derived filenames follow the same rules as explicit names."""
+    from omnigent.runner.tool_dispatch import _agent_bundle_filename
+
+    assert _agent_bundle_filename(None, "helper", version) is None
+    assert _agent_bundle_filename("bundle.tar.gz", "helper", version) == "bundle.tar.gz"
+
+
+def test_write_agent_bundle_replaces_regular_file(tmp_path: Path) -> None:
+    """Replacing a bundle also removes any old trailing bytes."""
+    from omnigent.runner.tool_dispatch import _OPEN_BENEATH_SUPPORTED, _write_agent_bundle
+
+    if not _OPEN_BENEATH_SUPPORTED:
+        pytest.skip("descriptor-relative opens are unavailable")
+    target = tmp_path / "bundle.tar.gz"
+    target.write_bytes(b"old bundle contents")
+    _write_agent_bundle(tmp_path, target.name, b"new")
+    assert target.read_bytes() == b"new"
+
+
+def test_write_agent_bundle_refuses_link(tmp_path: Path) -> None:
+    """A link is not a writable bundle destination."""
+    from omnigent.runner.tool_dispatch import _OPEN_BENEATH_SUPPORTED, _write_agent_bundle
+
+    if not _OPEN_BENEATH_SUPPORTED:
+        pytest.skip("descriptor-relative opens are unavailable")
+    target = tmp_path / "existing.tar.gz"
+    target.write_bytes(b"existing")
+    (tmp_path / "bundle.tar.gz").symlink_to(target)
+    with pytest.raises(OSError):
+        _write_agent_bundle(tmp_path, "bundle.tar.gz", b"new")
+    assert target.read_bytes() == b"existing"
+
+
 @pytest.mark.asyncio
 async def test_sys_agent_download_writes_bundle_to_workspace(tmp_path: Path) -> None:
     """
