@@ -1,7 +1,7 @@
 """Project settings → Slack: link a project to one Slack channel.
 
-Any member can see the link; only a product approver (the owner or a configured
-approver) can link, change, disable, enable or unlink it. Linking claims the
+Any member can see the link; only the owner, a Manager or a configured product
+approver can link, change, disable, enable or unlink it. Linking claims the
 channel first: the database refuses a channel another project holds. The
 watcher automation is then provisioned for the link (see
 :mod:`omnigent.server.slack_provisioning`); disabling pauses it and keeps the
@@ -44,7 +44,7 @@ _OWNER_ONLY_KEYS = ("automation_url", "agent", "mcp_services", "relay_url")
 
 
 class SlackLinkBody(BaseModel):
-    """What a product approver enters in Project settings → Slack."""
+    """What the owner, a Manager or a product approver enters in Project settings → Slack."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -191,6 +191,13 @@ def create_project_slack_router(
         if project is None:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
         can_manage = user_id is None or user_id in product_approvers(project)
+        if not can_manage:
+            shares = await asyncio.to_thread(
+                project_store.list_shares, project.id, user_id=user_id
+            )
+            can_manage = any(
+                share.user_id == user_id and share.role == "manager" for share in shares
+            )
         return user_id, project, can_manage
 
     async def load_manager(request: Request, project_id: str) -> tuple[str, Project]:
@@ -209,7 +216,8 @@ def create_project_slack_router(
         user_id, project, can_manage = await load(request, project_id)
         if not can_manage:
             raise OmnigentError(
-                "Only the project owner or a product approver can change its Slack link",
+                "Only the project owner, a Manager or a product approver can change its "
+                "Slack link",
                 code=ErrorCode.FORBIDDEN,
             )
         return user_id or project.user_id or "local", project
@@ -340,7 +348,7 @@ def create_project_slack_router(
 
     @router.get("/audit")
     async def project_slack_audit(request: Request, project_id: str) -> dict[str, Any]:
-        """Recent link changes and relay events, newest first; product approvers only."""
+        """Recent link changes and relay events, newest first; for people who can change it."""
         _, project = await load_manager(request, project_id)
         entries = await asyncio.to_thread(slack_store.audit, project.id)
         return {

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import httpx
 
 from omnigent.host.automation_requests import run_automation_request
@@ -50,10 +52,41 @@ def test_refuses_anything_but_scheduled_task_calls_without_resolving_a_login() -
         _frame(url="https://user:pw@automation.example.com/api/2.0/agent/scheduled-tasks"),
         _frame(method="PUT"),
         _frame(url=API + "?page_size=50"),
+        _frame(url=API + "/t1/permissions/bo@example.com", method="PUT"),
+        _frame(url=API + "/t1/runs/r1/permissions", method="PUT"),
+        # Dot segments are resolved before sending, which would reach other APIs.
+        _frame(url=API + "/../permissions", method="PUT"),
+        _frame(url=API + "/t1/permissions/..", method="DELETE"),
+        _frame(url=API + "/t1/permissions/%2E%2E", method="DELETE"),
+        _frame(url=API + "/t1/permissions/..%2F..%2F..%2Fclusters%2Fdelete", method="DELETE"),
+        _frame(url=API + "/t1/permissions/a%5Cb", method="DELETE"),
+        _frame(
+            url="https://automation.example.com/api/2.0/clusters/delete/a/scheduled-tasks/../.."
+        ),
     ):
         result = run_automation_request(frame, resolve_auth=resolve)
         assert result.status_code == 0 and result.error, frame
     assert calls == []
+
+
+def test_sharing_one_task_with_a_person_is_allowed() -> None:
+    resolve, calls = _resolver()
+    sent: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append((request.method, request.url.path))
+        return httpx.Response(200, json={})
+
+    for frame in (
+        _frame(url=API + "/t1/permissions", method="PUT", body={"user_id": "bo@example.com"}),
+        _frame(url=API + "/t1/permissions/cy%2Bops@example.com", method="DELETE"),
+    ):
+        result = run_automation_request(
+            frame, resolve_auth=resolve, transport=httpx.MockTransport(handler)
+        )
+        assert result.status_code == 200 and not result.error, (frame, result.error)
+    assert [method for method, _ in sent] == ["PUT", "DELETE"]
+    assert len(calls) == 2
 
 
 def test_token_only_goes_to_its_own_workspace() -> None:
@@ -105,3 +138,28 @@ def test_a_hung_login_lookup_is_reported_in_time(monkeypatch) -> None:
     release.set()
     assert result.status_code == 0
     assert "timed out" in (result.error or "") and "databricks auth login" in (result.error or "")
+
+
+def test_a_large_answer_is_passed_on_whole_and_a_too_large_one_refused(monkeypatch) -> None:
+    from omnigent.host import automation_requests
+
+    resolve, _ = _resolver()
+    # Several Slack watchers' instructions make an owner's listing far bigger than 64 KB.
+    listing = {
+        "scheduled_tasks": [{"id": f"t{index}", "prompt": "x" * 30_000} for index in range(4)]
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=listing)
+
+    def call():
+        return run_automation_request(
+            _frame(method="GET"), resolve_auth=resolve, transport=httpx.MockTransport(handler)
+        )
+
+    whole = call()
+    assert whole.status_code == 200 and not whole.error
+    assert json.loads(whole.body) == listing
+    monkeypatch.setattr(automation_requests, "_BODY_MAX_CHARS", 1000)
+    refused = call()
+    assert refused.status_code == 0 and "too large" in refused.error

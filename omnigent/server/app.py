@@ -4889,6 +4889,7 @@ def create_app(
                     connection_client=getattr(app.state, "databricks_client", None),
                     host_registry=getattr(app.state, "host_registry", None),
                     conversations=conversation_store,
+                    projects=project_store,
                 )
                 from omnigent.server.routes.slack_relay import create_slack_relay_router
                 from omnigent.stores.project_slack_relay_store import SlackRelayStore

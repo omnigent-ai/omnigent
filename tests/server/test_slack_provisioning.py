@@ -19,13 +19,16 @@ import pytest
 from pydantic import ValidationError
 
 from omnigent.db.utils import builtin_agent_id
+from omnigent.server import slack_provisioning
 from omnigent.server.routes.scheduled_tasks import (
     CreateScheduledTaskRequest,
     UpdateScheduledTaskRequest,
 )
 from omnigent.server.scheduled.rrule import validate_rrule
 from omnigent.server.scheduled.slack_trigger import project_slack_trigger
+from omnigent.server.schemas import GrantPermissionRequest
 from omnigent.server.slack_provisioning import (
+    AutomationClient,
     SlackAutomationConfig,
     SlackProvisioner,
     schedule_rrule,
@@ -67,6 +70,9 @@ class _ManagedApi:
         self.status = status
         self.drop_create_answer = False
         self.detail = "nope"
+        self.grants: dict[str, set[str]] = {}
+        self.refuse_sharing = False
+        self.canonical = lambda user_id: user_id
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content) if request.content else {}
@@ -94,7 +100,20 @@ class _ManagedApi:
                 self.drop_create_answer = False
                 return httpx.Response(502, text="lost")
             return httpx.Response(200, json=task)
-        task_id = path.removeprefix(TASKS + "/")
+        task_id, _, grant = path.removeprefix(TASKS + "/").partition("/permissions")
+        if grant or path.endswith("/permissions"):
+            if self.refuse_sharing and request.method != "GET":
+                return httpx.Response(403, json={"detail": "sharing is off"})
+            people = self.grants.setdefault(task_id, set())
+            if request.method == "GET":
+                listed = [{"user_id": user_id, "level": 1} for user_id in sorted(people)]
+                return httpx.Response(200, json={"permissions": listed, "next_cursor": None})
+            if request.method == "PUT":
+                stored = self.canonical(GrantPermissionRequest.model_validate(body).user_id)
+                people.add(stored)
+                return httpx.Response(200, json={"user_id": stored, "level": 1})
+            people.discard(request.url.path.rpartition("/")[2])
+            return httpx.Response(204)
         if task_id not in self.tasks:
             return httpx.Response(404, json={"detail": "Scheduled task not found"})
         if request.method == "PATCH":
@@ -115,15 +134,22 @@ def _setup(
     channel_id: str = "C0001",
     config: SlackAutomationConfig = CONFIG,
     destination: dict | None = None,
+    members: list[str] | None = None,
 ):
     store = ProjectSlackStore(db_uri)
     service = _ManagedApi(status)
+    members = [] if members is None else members
     provisioner = SlackProvisioner(
         config,
         store,
         connection_store=_Connections(connection),
         connection_client=SimpleNamespace(),
         transport=httpx.MockTransport(service.handler),
+        projects=SimpleNamespace(
+            list_shares=lambda project_id, *, user_id: [
+                SimpleNamespace(user_id=member) for member in members
+            ]
+        ),
     )
     project = SimpleNamespace(
         id=uuid.uuid4().hex, name="zz-slack (throwaway)", user_id="ann.lee@example.com"
@@ -477,6 +503,143 @@ def test_pause_resume_and_unlink(db_uri: str) -> None:
     assert service.calls[-1][:2] == ("DELETE", f"{TASKS}/{task_id}") and not service.tasks
 
 
+def test_the_watcher_is_shared_with_exactly_the_projects_members(db_uri: str) -> None:
+    members = ["bo@example.com", "cy+ops@example.com", "admins", ".."]
+    store, service, provisioner, project, binding = _setup(db_uri, members=members)
+
+    async def provision() -> str:
+        active = await provisioner.provision(project, binding, actor_user_id=None)
+        # Provisioning starts the sharing sync on its own.
+        await provisioner._share_tasks[project.id]
+        return active.automation_id
+
+    task_id = _run(provision())
+    # Only personal accounts are shared: never a group name or a path segment.
+    assert service.grants[task_id] == {"bo@example.com", "cy+ops@example.com"}
+
+    # Someone leaves, someone joins, and a grant for an outsider is removed.
+    service.grants[task_id].add("outsider@example.com")
+    members[:] = ["bo@example.com", "di@example.com", project.user_id]
+    _run(_sync(provisioner, project))
+    assert service.grants[task_id] == {"bo@example.com", "di@example.com"}
+
+    # A refused change is audited, the link stays active and nobody loses access.
+    service.refuse_sharing = True
+    members.append("ed@example.com")
+    _run(_sync(provisioner, project))
+    assert store.get(project.id).state == "active"
+    assert service.grants[task_id] == {"bo@example.com", "di@example.com"}
+    failed = [
+        entry for entry in store.audit(project.id) if entry.action == "watcher_sharing_failed"
+    ]
+    assert "ed@example.com" in failed[0].detail["user_ids"]
+
+
+async def _sync(provisioner: SlackProvisioner, project) -> None:
+    await provisioner.sync_sharing(project)
+
+
+def test_ids_the_managed_server_respells_stay_shared_on_every_pass(db_uri: str) -> None:
+    _, service, provisioner, project, binding = _setup(db_uri, members=["Bo@Example.com"])
+    service.canonical = str.lower
+    active = _run(provisioner.provision(project, binding, actor_user_id=None))
+    _run(_sync(provisioner, project))
+    changes = len([call for call in service.calls if call[0] in ("PUT", "DELETE")])
+    for _ in range(2):
+        _run(_sync(provisioner, project))
+        assert service.grants[active.automation_id] == {"bo@example.com"}
+    # Later passes see the respelled grant and change nothing.
+    assert len([call for call in service.calls if call[0] in ("PUT", "DELETE")]) == changes
+
+
+def test_every_page_of_grants_is_read() -> None:
+    pages = {
+        "": {"permissions": [{"user_id": "a@example.com"}], "next_cursor": "a@example.com"},
+        "a@example.com": {"permissions": [{"user_id": "b@example.com"}], "next_cursor": None},
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"{TASKS}/t1/permissions"
+        return httpx.Response(200, json=pages[request.url.params.get("after", "")])
+
+    client = AutomationClient(API, transport=httpx.MockTransport(handler))
+    assert _run(client.grants("owner-token", "t1")) == ({"a@example.com", "b@example.com"}, True)
+
+
+def test_a_partial_grant_read_only_revokes_and_never_loops(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, service, provisioner, project, binding = _setup(db_uri, members=["bo@example.com"])
+    active = _run(provisioner.provision(project, binding, actor_user_id=None))
+    service.grants[active.automation_id] = {"gone@example.com"}
+
+    async def first_page_only(self, token, task_id):
+        return set(service.grants[task_id]), False
+
+    monkeypatch.setattr(slack_provisioning.AutomationClient, "grants", first_page_only)
+    monkeypatch.setattr(slack_provisioning, "_SHARING_RETRY_S", ())
+    _run(_sync(provisioner, project))
+    # Bo's grant may sit on an unread page, so only the person seen to have left changes.
+    assert service.grants[active.automation_id] == set()
+    failed = [e for e in store.audit(project.id) if e.action == "watcher_sharing_failed"]
+    assert "more grants than a sync reads" in failed[0].detail["reason"]
+
+
+def test_a_large_project_is_shared_in_bounded_passes(db_uri: str) -> None:
+    members = [f"member{index:03}@example.com" for index in range(120)]
+    _, service, provisioner, project, binding = _setup(db_uri, members=members)
+    active = _run(provisioner.provision(project, binding, actor_user_id=None))
+    _run(_sync(provisioner, project))
+    assert service.grants[active.automation_id] == set(members)
+    # Each pass re-reads the grants, then makes at most 50 changes.
+    per_pass: list[int] = []
+    for method, path, _ in service.calls:
+        if method == "GET" and path.endswith("/permissions"):
+            per_pass.append(0)
+        elif method in ("PUT", "DELETE") and per_pass:
+            per_pass[-1] += 1
+    assert max(per_pass) <= 50 and sum(per_pass) == len(members)
+
+
+def test_a_failed_sharing_sync_is_retried(db_uri: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    members = ["bo@example.com"]
+    _, service, provisioner, project, binding = _setup(db_uri, members=members)
+    monkeypatch.setattr(slack_provisioning, "_SHARING_RETRY_S", (0.0,))
+    active = _run(provisioner.provision(project, binding, actor_user_id=None))
+    service.refuse_sharing = True
+    service.grants.setdefault(active.automation_id, set()).add("gone@example.com")
+
+    async def fail_then_recover() -> None:
+        await provisioner.sync_sharing(project)
+        service.refuse_sharing = False
+        while project.id not in provisioner._share_tasks:
+            await asyncio.sleep(0)
+        await provisioner._share_tasks[project.id]
+
+    _run(fail_then_recover())
+    assert service.grants[active.automation_id] == {"bo@example.com"}
+
+
+def test_changes_during_a_sharing_sync_get_one_more_pass(db_uri: str) -> None:
+    members = ["bo@example.com"]
+    _, service, provisioner, project, binding = _setup(db_uri, members=members)
+    active = _run(provisioner.provision(project, binding, actor_user_id=None))
+    reads: list[list[str]] = []
+
+    def list_shares(project_id: str, *, user_id: str | None) -> list[SimpleNamespace]:
+        reads.append(list(members))
+        if len(reads) == 1:
+            # Bo leaves while the first pass is still granting from this read.
+            members.clear()
+            provisioner.sync_sharing(project)
+        return [SimpleNamespace(user_id=member) for member in reads[-1]]
+
+    provisioner._projects = SimpleNamespace(list_shares=list_shares)
+    _run(_sync(provisioner, project))
+    assert reads == [["bo@example.com"], []]
+    assert service.grants[active.automation_id] == set()
+
+
 def test_refusals_are_explained_and_never_reported_active(db_uri: str) -> None:
     _, _, provisioner, project, binding = _setup(db_uri, status=422)
     failed = _run(provisioner.provision(project, binding, actor_user_id=None))
@@ -775,6 +938,18 @@ def test_the_watcher_link_opens_its_page_on_the_managed_server(db_uri: str) -> N
     assert provisioner.config.automation_link(active) == (
         f"https://automation.example.com/omnigent/tasks/{active.automation_id}"
     )
+
+
+def test_a_databricks_app_calls_back_on_its_own_url(monkeypatch) -> None:
+    for name in ("OMNIGENT_SLACK_RELAY_URL", "OMNIGENT_DOMAIN"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("DATABRICKS_APP_URL", "https://factory.example.com/")
+    assert SlackAutomationConfig.from_env().relay_url == "https://factory.example.com"
+    monkeypatch.setenv("DATABRICKS_APP_URL", "factory.example.com")
+    assert SlackAutomationConfig.from_env().relay_url == "https://factory.example.com"
+    # An explicit setting still wins.
+    monkeypatch.setenv("OMNIGENT_SLACK_RELAY_URL", "https://relay.example.com")
+    assert SlackAutomationConfig.from_env().relay_url == "https://relay.example.com"
 
 
 def test_the_app_falls_back_to_the_hack_automation_url_unless_one_is_set(monkeypatch) -> None:

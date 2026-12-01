@@ -1,5 +1,7 @@
 """Only people change a project's Slack link, and only its Lead replies in Slack."""
 
+from types import SimpleNamespace
+
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.stores.project_slack_relay_store import SlackEvent, SlackRelayStore
 from tests.server.routes.test_project_intake import _project
@@ -37,6 +39,34 @@ async def test_agents_cannot_change_the_link_and_only_the_lead_replies(
         refused = await client.request(method, base + path, headers=lead)
         assert refused.status_code == 403, (method, path, refused.text)
     # A member who isn't a product approver can't either.
+    assert (await client.post(base + "/disable", headers=_as_user(BOB))).status_code == 403
+    # A Manager can, though only the owner chooses where the watcher runs.
+    promoted = await client.patch(
+        f"/v1/projects/{project['id']}/shares/{BOB}",
+        json={"role": "manager"},
+        headers=_as_user(ALICE),
+    )
+    assert promoted.status_code == 200, promoted.text
+    assert (await client.get(base, headers=_as_user(BOB))).json()["can_manage"] is True
+    refused = await client.put(
+        base, json={**LINK, "destination": {"agent": "polly"}}, headers=_as_user(BOB)
+    )
+    assert refused.status_code == 403, refused.text
+    changed = await client.put(
+        base, json={**LINK, "channel_name": "zz-renamed"}, headers=_as_user(BOB)
+    )
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["destination"]["relay_url"].endswith("://factory.example.com")
+    paused = await client.post(base + "/disable", headers=_as_user(BOB))
+    assert paused.status_code == 200, paused.text
+    assert paused.json()["state"] == "disabled"
+    resumed = await client.post(base + "/enable", headers=_as_user(BOB))
+    assert resumed.status_code == 200, resumed.text
+    await client.patch(
+        f"/v1/projects/{project['id']}/shares/{BOB}",
+        json={"role": "member"},
+        headers=_as_user(ALICE),
+    )
     assert (await client.post(base + "/disable", headers=_as_user(BOB))).status_code == 403
 
     slack = multi_user_app.state.project_slack_store
@@ -355,3 +385,23 @@ async def test_the_owners_agents_on_this_server_cannot_call_the_slack_relay(
             assert refused.status_code == 403, (method, path, refused.text)
     state = (await client.get(f"{relay}/state", headers=_as_user(ALICE))).json()
     assert state["bot_user_id"] is None  # no agent call pinned an identity
+
+
+async def test_joining_or_leaving_the_project_updates_who_sees_the_watcher(
+    multi_user_app, multi_user_client, monkeypatch
+):
+    client = multi_user_client
+    synced: list[str] = []
+    monkeypatch.setattr(
+        multi_user_app.state,
+        "slack_provisioner",
+        SimpleNamespace(sync_sharing=lambda project: synced.append(project.id)),
+        raising=False,
+    )
+    project = await _project(client, ALICE, "zz-slack-share (throwaway)")
+    shares = f"/v1/projects/{project['id']}/shares"
+    added = await client.post(shares, json={"user_id": BOB}, headers=_as_user(ALICE))
+    assert added.status_code == 200, added.text
+    removed = await client.delete(f"{shares}/{BOB}", headers=_as_user(ALICE))
+    assert removed.status_code == 200, removed.text
+    assert synced == [project["id"], project["id"]]
