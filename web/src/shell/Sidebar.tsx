@@ -18,6 +18,8 @@ import { GridSidebar } from "@/grid/GridWorkspace";
 import { GridDropTargets, SPLIT_EDGES, type GridDropTarget } from "@/grid/GridDropTargets";
 import { gridSessionIds, splitGrid } from "@/grid/gridLayout";
 import { getCurrentUserId } from "@/lib/identity";
+import { withBasePath } from "@/lib/basePath";
+import { sessionIdAtPath } from "@/lib/sessionRoutes";
 import { switchSessionBeforeNavigate } from "@/lib/warmSessionSwitch";
 import { PinCapacityContext, SidebarConfigContext } from "@/lib/sidebarConfig";
 import {
@@ -892,7 +894,10 @@ function inboxBadgeLabel(count: number, incomplete: boolean, capped: boolean): s
   return incomplete ? `${label}; more automations not yet checked` : label;
 }
 
-function isPlainPrimaryClick(event: MouseEvent<HTMLAnchorElement>): boolean {
+const BROWSER_DETACH_WAIT_MS = 2000;
+const replayedSidebarClicks = new WeakSet<Event>();
+
+function isPlainPrimaryClick(event: MouseEvent<HTMLElement>): boolean {
   return (
     !event.defaultPrevented &&
     event.button === 0 &&
@@ -1050,6 +1055,106 @@ function SidebarImpl({
     scrollContainerRef.current = node;
     setHasScrolled((node?.scrollTop ?? 0) > 0);
   }, []);
+
+  const rebasePath = useRebasePath();
+  const pendingNavigation = useRef<{ element: HTMLElement; restore: () => void } | null>(null);
+  useEffect(
+    () => () => {
+      const request = pendingNavigation.current;
+      pendingNavigation.current = null;
+      request?.element.removeAttribute("data-browser-pending");
+      request?.restore();
+    },
+    [],
+  );
+  const deferBrowserNavigation = useStableCallback(async (event: MouseEvent<HTMLElement>) => {
+    if (
+      replayedSidebarClicks.has(event.nativeEvent) ||
+      !isPlainPrimaryClick(event) ||
+      !(event.target instanceof Element)
+    )
+      return;
+    const clicked = event.target;
+    if (clicked.closest("[data-section-toggle]")) return;
+    const element = clicked.closest<HTMLElement>("a[href], [data-sidebar-href]");
+    const anchorHref = element?.getAttribute("href");
+    const href = anchorHref ?? element?.dataset.sidebarHref;
+    if (
+      !element ||
+      !href ||
+      href.startsWith("#") ||
+      element.matches('a[download], a[target]:not([target="_self"])')
+    )
+      return;
+    const url = new URL(anchorHref ? href : withBasePath(rebasePath(href)), window.location.href);
+    if (url.origin !== window.location.origin) return;
+    const previous = pendingNavigation.current;
+    previous?.element.removeAttribute("data-browser-pending");
+    pendingNavigation.current = null;
+    if (url.pathname === window.location.pathname) {
+      previous?.restore();
+      return;
+    }
+    const bridge = window as unknown as {
+      omnigentDesktop?: { browserSetActive?: (id: string | null) => Promise<unknown> };
+    };
+    const setActive = bridge.omnigentDesktop?.browserSetActive;
+    const viewId = document
+      .querySelector("[data-native-browser-view]")
+      ?.getAttribute("data-native-browser-view");
+    if (!setActive || !viewId) return;
+    const replay = new window.MouseEvent("click", event.nativeEvent);
+    event.preventDefault();
+    event.stopPropagation();
+    const source = window.location.pathname;
+    const sourceSessionId = sessionIdAtPath(source, rebasePath);
+    const request = {
+      element,
+      restore: () => {
+        void Promise.resolve()
+          .then(() => {
+            const pathname = window.location.pathname;
+            const sameOwner =
+              pathname === source ||
+              (sourceSessionId !== null &&
+                sessionIdAtPath(pathname, rebasePath) === sourceSessionId);
+            if (
+              sameOwner &&
+              !pendingNavigation.current &&
+              document
+                .querySelector("[data-native-browser-view]")
+                ?.getAttribute("data-native-browser-view") === viewId
+            )
+              return setActive(viewId);
+            return undefined;
+          })
+          .catch((error) => console.warn("[Sidebar] native browser restore failed:", error));
+      },
+    };
+    pendingNavigation.current = request;
+    element.dataset.browserPending = "";
+    await new Promise<void>((resolve) => {
+      const timer = window.setTimeout(resolve, BROWSER_DETACH_WAIT_MS);
+      const finish = () => {
+        window.clearTimeout(timer);
+        resolve();
+      };
+      void Promise.resolve()
+        .then(() => setActive(null))
+        .then(finish, (error) => {
+          console.warn("[Sidebar] native browser detach failed:", error);
+          finish();
+        });
+    });
+    if (pendingNavigation.current !== request) return;
+    pendingNavigation.current = null;
+    element.removeAttribute("data-browser-pending");
+    if (window.location.pathname === source && clicked.isConnected) {
+      replayedSidebarClicks.add(replay);
+      clicked.dispatchEvent(replay);
+    }
+    request.restore();
+  });
 
   // Row-Link click handler. The Link navigates natively (so modifier/middle
   // clicks open tabs); we only close the drawer on a plain primary click on
@@ -1359,6 +1464,7 @@ function SidebarImpl({
       <aside
         ref={sidebarInertRef}
         aria-label="Conversations"
+        onClickCapture={deferBrowserNavigation}
         onAnimationEnd={(event) => {
           if (event.target === event.currentTarget) setPeekInteractive(true);
         }}
@@ -1383,6 +1489,7 @@ function SidebarImpl({
           // shell, where it pushes the card below the traffic lights
           // (see the [data-electron-mac] rules in index.css).
           "conversations-sidebar flex flex-col md:bg-card md:select-none",
+          "[&_[data-browser-pending]]:bg-[var(--sidebar-active)] [&_[data-browser-pending]]:text-[var(--sidebar-active-foreground)]",
           nativeSidebarSurface ? "omnigent-native-sidebar-surface" : "omnigent-sidebar-panel",
           !isElectronShell() && !nativeSidebarSurface && (open || peek) && "md:pl-1",
           // Mobile (default): a fixed drawer that slides in via translate-x
@@ -4566,6 +4673,7 @@ function SectionHeader({
       }}
       data-project-order-name={headerDrag ? title : undefined}
       type="button"
+      data-sidebar-href={onActivate ? projectHomePath(title) : undefined}
       aria-expanded={!collapsed}
       aria-current={active ? "page" : undefined}
       onClick={(event) => {

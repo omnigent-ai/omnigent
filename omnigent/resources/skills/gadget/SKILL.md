@@ -105,10 +105,14 @@ Do not edit or delete records unless the person asks or an action says so.
    appear once and keeps the markers. Edits apply in order; a failed one names
    itself (`details.edit`, `details.reason`) and nothing is created. Prefer
    edits for a large page: they are smaller and cannot change the rest by
-   accident.
+   accident. An uploaded revision is your draft: only you can read it, publish
+   it or build on it, and another editor's drafts are not found. Build on the
+   published revision or one of your own.
 3. Publish it with `sys_gadget_publish`, passing the gadget's current `version`
    from `sys_gadget_get` as `if_version` (`null` for its first publication). A
-   stale version fails with `CONFLICT`. Publishing keeps the records.
+   stale version fails with `CONFLICT`: another editor published meanwhile, so
+   read the new revision and rebuild your change on it. Publishing keeps the
+   records.
 4. On a new gadget's first build, rename it once with `sys_gadget_rename` to a
    short name for what you built (at most 120 characters); it starts as
    "Untitled gadget", a template's name or words from the description. After
