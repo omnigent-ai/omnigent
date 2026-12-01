@@ -7253,7 +7253,7 @@ async def test_inherited_mcp_settings_use_the_terminal_sandbox_view(
 ) -> None:
     from omnigent.inner.datamodel import OSEnvSpec
     from omnigent.inner.os_env import create_os_environment
-    from omnigent.inner.sandbox import SandboxPolicy
+    from omnigent.inner.sandbox import resolve_sandbox
     from omnigent.inner.terminal import TerminalInstance
     from omnigent.mcp_disabled_servers import apply_claude_settings
     from tests._helpers.mcp_disabled_servers import write_mcp_inheritance
@@ -7279,18 +7279,23 @@ async def test_inherited_mcp_settings_use_the_terminal_sandbox_view(
         setting_sources=["user"],
     )
     assert host_settings["deniedMcpServers"] == [{"serverName": "view-specific"}]
-    policy = SandboxPolicy(
-        backend_type="linux_bwrap",
-        active=True,
-        read_roots=[tmp_path, Path(__file__).resolve().parents[3], Path(sys.prefix).resolve()],
-        write_roots=[private],
-        write_files=[],
-        allow_network=False,
-        mask_paths=[config] if masked else [],
+    spec = OSEnvSpec(
+        type="caller_process",
+        cwd=str(workspace),
+        sandbox=OSEnvSandboxSpec(
+            type="linux_bwrap",
+            read_paths=[
+                str(tmp_path),
+                str(Path(__file__).resolve().parents[3]),
+                str(Path(sys.prefix).resolve()),
+            ],
+            write_paths=[str(private)],
+            allow_network=False,
+            mask_paths=[str(config)] if masked else [],
+        ),
     )
-    environment = create_os_environment(
-        OSEnvSpec(type="caller_process", cwd=str(workspace)), sandbox_policy=policy
-    )
+    policy = resolve_sandbox(spec, workspace)
+    environment = create_os_environment(spec, sandbox_policy=policy)
     args = augment_claude_args(
         ("--setting-sources", "user"),
         bridge_dir=tmp_path,
