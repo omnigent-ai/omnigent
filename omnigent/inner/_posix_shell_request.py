@@ -34,7 +34,7 @@ def supports_standalone_shell(policy: SandboxPolicy) -> bool:
     return (
         os.name == "posix"
         and (
-            not policy.active
+            (not policy.active and _posix_shell_bootstrap._CAN_PIN_COMMAND)
             or (sys.platform == "darwin" and policy.backend_type == "darwin_seatbelt")
         )
         and not policy.copy_on_write_roots
@@ -85,12 +85,22 @@ class StandaloneShellRequest:
         if time.monotonic() >= deadline:
             raise TimeoutError("Shell request startup timed out")
 
-    def _send(self, control: socket.socket, frame: bytes, deadline: float) -> None:
+    def _send(
+        self,
+        control: socket.socket,
+        frame: bytes,
+        deadline: float,
+        *,
+        allow_cancelled: bool = False,
+    ) -> None:
         pending = memoryview(frame)
         with selectors.DefaultSelector() as readiness:
             readiness.register(control, selectors.EVENT_WRITE)
             while pending:
-                self._check(deadline)
+                if not allow_cancelled:
+                    self._check(deadline)
+                elif time.monotonic() >= deadline:
+                    raise TimeoutError("Shell request cleanup timed out")
                 if not readiness.select(_POLL_S):
                     continue
                 try:
@@ -102,22 +112,48 @@ class StandaloneShellRequest:
                 pending = pending[sent:]
 
     def _read_frame(self, control: socket.socket, pending: bytearray) -> bytes | None:
-        try:
-            chunk = control.recv(1025 - len(pending))
-        except BlockingIOError:
-            return None
-        if not chunk:
-            raise ConnectionError("Shell bootstrap channel ended")
-        pending.extend(chunk)
-        if len(pending) > 1024:
+        if b"\n" not in pending:
+            try:
+                chunk = control.recv(1025 - len(pending))
+            except BlockingIOError:
+                return None
+            if not chunk:
+                raise ConnectionError("Shell bootstrap channel ended")
+            pending.extend(chunk)
+        end = pending.find(b"\n")
+        if end > 1024 or (end < 0 and len(pending) > 1024):
             raise OSError("Shell bootstrap returned an oversized frame")
         if b"\n" not in pending:
             return None
-        if not pending.endswith(b"\n") or b"\n" in pending[:-1]:
-            raise OSError("Shell bootstrap returned an invalid frame")
-        frame = bytes(pending[:-1])
-        pending.clear()
+        frame = bytes(pending[:end])
+        del pending[: end + 1]
         return frame
+
+    def _abort_command(
+        self,
+        control: socket.socket,
+        pending: bytearray,
+        readiness: selectors.BaseSelector,
+        token: str,
+    ) -> None:
+        """Let the bootstrap signal its unreaped child before retiring the owner."""
+        deadline = time.monotonic() + _DRAIN_TIMEOUT_S
+        try:
+            self._send(control, f"abort:{token}\n".encode("ascii"), deadline, allow_cancelled=True)
+            while time.monotonic() < deadline:
+                frame = self._read_frame(control, pending)
+                if frame == f"stopped:{token}".encode("ascii"):
+                    return
+                if frame is not None:
+                    prefix = f"exit:{token}:".encode("ascii")
+                    if not frame.startswith(prefix):
+                        return
+                    int(frame[len(prefix) :])
+                    continue
+                readiness.select(min(_POLL_S, max(0, deadline - time.monotonic())))
+        except (OSError, ValueError):
+            # Broken peers still receive the bounded process-tree cleanup.
+            pass
 
     def run(
         self,
@@ -143,6 +179,7 @@ class StandaloneShellRequest:
             "argv": argv,
             "cwd": str(cwd),
             "env": command_env,
+            "separate_group": not policy.active,
         }
         if policy.egress_relay_port is not None or policy.egress_socket_path is not None:
             if policy.egress_relay_port is None or policy.egress_socket_path is None:
@@ -167,6 +204,9 @@ class StandaloneShellRequest:
             resources.enter_context(parent)
             resources.enter_context(child)
             parent.setblocking(False)
+            pending = bytearray()
+            readiness = resources.enter_context(selectors.DefaultSelector())
+            readiness.register(parent, selectors.EVENT_READ)
             wrapped = [sys.executable, "-P", "-c", _bootstrap_source(), str(child.fileno())]
             if policy.active:
                 backend = get_backend(policy.backend_type)
@@ -177,10 +217,7 @@ class StandaloneShellRequest:
                 child.close()
                 remember_process_group(process)
                 self._send(parent, configuration, deadline)
-                pending = bytearray()
                 ready = None
-                readiness = resources.enter_context(selectors.DefaultSelector())
-                readiness.register(parent, selectors.EVENT_READ)
                 while ready is None:
                     self._check(deadline)
                     if readiness.select(_POLL_S):
@@ -195,6 +232,8 @@ class StandaloneShellRequest:
                     codecs.lookup(encoding)
                 except (LookupError, UnicodeError, ValueError) as exc:
                     raise OSError("Shell bootstrap returned an invalid encoding") from exc
+                # The separate command leader already exists behind its admission gate.
+                refresh_process_tree(process)
                 capture = BoundedPipeCapture(
                     process.stdout, process.stderr, encoding=encoding, max_chars=max_output
                 )
@@ -249,7 +288,13 @@ class StandaloneShellRequest:
                                 _stop_launcher(process)
                                 raise
                         else:
-                            _stop_launcher(process)
+                            try:
+                                if not policy.active:
+                                    refresh_process_tree(process)
+                                    if self._admitted:
+                                        self._abort_command(parent, pending, readiness, token)
+                            finally:
+                                _stop_launcher(process)
                         if capture is not None:
                             drain_deadline = time.monotonic() + _DRAIN_TIMEOUT_S
                             while time.monotonic() < drain_deadline and not capture.poll(_POLL_S):

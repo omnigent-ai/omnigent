@@ -348,7 +348,8 @@ async def test_real_standalone_shells_refresh_cwd_environment_and_masks(
     other.mkdir()
     spec = _spec(workspace, backend)
     assert spec.os_env is not None and spec.os_env.sandbox is not None
-    spec.os_env.sandbox.env_passthrough = ["OMNIGENT_TEST_SHELL_VALUE"]
+    spec.os_env.sandbox.env_passthrough = ["OMNIGENT_TEST_SHELL_VALUE", "SHLVL"]
+    monkeypatch.setenv("SHLVL", "7")
     registry = SessionResourceRegistry()
     execute = partial(
         _execute_os_env_tool, conversation_id="standalone-shell", resource_registry=registry
@@ -356,14 +357,23 @@ async def test_real_standalone_shells_refresh_cwd_environment_and_masks(
     try:
         for value in ("first", "second"):
             monkeypatch.setenv("OMNIGENT_TEST_SHELL_VALUE", value)
+            command = 'printf "%s|%s" "$OMNIGENT_TEST_SHELL_VALUE" "$SHLVL"'
+            legacy = create_os_environment(spec.os_env)
+            assert legacy is not None
+            try:
+                expected = await legacy.shell(command, timeout=10)
+            finally:
+                await run_sync_cleanup(legacy.close, component="standalone_shell_environment")
             result = json.loads(
                 await execute(
                     "sys_os_shell",
-                    {"command": 'printf "%s" "$OMNIGENT_TEST_SHELL_VALUE"', "timeout": 10},
+                    {"command": command, "timeout": 10},
                     agent_spec=spec,
                 )
             )
-            assert result["stdout"] == value and result["cwd"] == str(workspace.resolve()), result
+            assert result["stdout"].split("|")[0] == value, result
+            assert result["stdout"] == expected["stdout"], (result, expected)
+            assert result["cwd"] == str(workspace.resolve()), result
         moved = json.loads(
             await execute(
                 "sys_os_shell", {"command": "pwd", "timeout": 10}, agent_spec=_spec(other, backend)
@@ -391,17 +401,23 @@ async def test_real_standalone_shells_preserve_group_signal_results(
     spec = _spec(tmp_path, backend)
     execute = partial(_execute_os_env_tool, agent_spec=spec)
     assert spec.os_env is not None
-    legacy = create_os_environment(spec.os_env)
-    assert legacy is not None
-    command = "trap 'kill 0' EXIT; echo hi"
-    try:
-        expected = await legacy.shell(command, timeout=10)
-    finally:
-        await run_sync_cleanup(legacy.close, component="standalone_shell_compatibility")
-    signaled = json.loads(await execute("sys_os_shell", {"command": command, "timeout": 10}))
-    assert signaled["stdout"] == expected["stdout"] == "hi\n", (signaled, expected)
-    assert signaled["exit_code"] == expected["exit_code"], (signaled, expected)
-    assert signaled["timed_out"] is expected["timed_out"] is False, (signaled, expected)
-    if sys.platform.startswith("linux"):
-        assert signaled["exit_code"] == -signal.SIGTERM, signaled
-    assert "may already have run" not in signaled.get("error", ""), signaled
+    commands = [("trap 'kill 0' EXIT; echo hi", signal.SIGTERM)]
+    if backend == "none":
+        commands.extend(
+            (f"printf 'hi\\n'; kill -{name} 0", signum)
+            for name, signum in (("KILL", signal.SIGKILL), ("ALRM", signal.SIGALRM))
+        )
+    for command, signum in commands:
+        legacy = create_os_environment(spec.os_env)
+        assert legacy is not None
+        try:
+            expected = await legacy.shell(command, timeout=10)
+        finally:
+            await run_sync_cleanup(legacy.close, component="standalone_shell_compatibility")
+        signaled = json.loads(await execute("sys_os_shell", {"command": command, "timeout": 10}))
+        assert signaled["stdout"] == expected["stdout"] == "hi\n", (signaled, expected)
+        assert signaled["exit_code"] == expected["exit_code"], (signaled, expected)
+        assert signaled["timed_out"] is expected["timed_out"] is False, (signaled, expected)
+        if sys.platform.startswith("linux") or signum in {signal.SIGKILL, signal.SIGALRM}:
+            assert signaled["exit_code"] == -signum, signaled
+        assert "may already have run" not in signaled.get("error", ""), signaled

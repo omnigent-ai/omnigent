@@ -6,22 +6,39 @@ The bootstrap retains the group leader until its owner acknowledges completion.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import locale
 import logging
 import os
 import runpy
+import select
 import signal
 import socket
 import subprocess
 import sys
 import threading
 from collections.abc import Sequence
-from typing import TextIO
+from typing import Any, BinaryIO, TextIO
 
 _MAX_CONFIG_BYTES = 8 * 1024 * 1024
 _STARTUP_TIMEOUT_S = 10.0
 _RELAY_MODULE = "_omnigent_shell_request_relay"
+_DARWIN_NOTE_EXITSTATUS = 0x04000000
+_CAN_PIN_COMMAND = all(
+    hasattr(os, name) for name in ("waitid", "P_PID", "WEXITED", "WNOWAIT")
+) or (sys.platform == "darwin" and hasattr(select, "kqueue"))
+_COMMAND_GATE = """\
+import json, os, signal, sys
+configuration = json.load(sys.stdin.buffer)
+for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ"):
+    if hasattr(signal, name):
+        signal.signal(getattr(signal, name), signal.SIG_DFL)
+sink = os.open(os.devnull, os.O_RDONLY)
+os.dup2(sink, 0)
+os.close(sink)
+os.execvpe(configuration["argv"][0], configuration["argv"], configuration["env"])
+"""
 
 
 def _read_frame(control: socket.socket, limit: int) -> bytes:
@@ -57,6 +74,96 @@ def _abort_group() -> None:
         os.kill(os.getpid(), signal.SIGKILL)
 
 
+class _CommandGroup:
+    """Keep a command's separate group pinned until its owner decides retirement."""
+
+    def __init__(self, argv: list[str], cwd: str, env: dict[str, str], separate: bool) -> None:
+        self.argv, self.cwd, self.env, self.separate = argv, cwd, env, separate
+        self.process: subprocess.Popen[bytes] | None = None
+        self.gate: BinaryIO | None = None
+        self.exit_queue: Any = None
+        self.lock = threading.Lock()
+        self.aborted = False
+        self.retired = False
+        if separate:
+            reader, writer = os.pipe()
+            self.gate = os.fdopen(writer, "wb")
+            try:
+                with os.fdopen(reader, "rb", buffering=0) as admission:
+                    self.process = subprocess.Popen(
+                        [sys.executable, "-I", "-S", "-c", _COMMAND_GATE],
+                        cwd=cwd,
+                        env=env,
+                        stdin=admission,
+                        close_fds=True,
+                        start_new_session=True,
+                    )
+                if sys.platform == "darwin":
+                    self.exit_queue = select.kqueue()
+                    event = select.kevent(
+                        self.process.pid,
+                        filter=select.KQ_FILTER_PROC,
+                        flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                        fflags=select.KQ_NOTE_EXIT | _DARWIN_NOTE_EXITSTATUS,
+                    )
+                    self.exit_queue.control([event], 0, 0)
+            except BaseException:
+                self.close(normal=False)
+                raise
+
+    def start(self) -> None:
+        with self.lock:
+            if self.aborted:
+                return
+            if self.gate is not None:
+                self.gate.write(json.dumps({"argv": self.argv, "env": self.env}).encode("utf-8"))
+                self.gate.close()
+            else:
+                self.process = subprocess.Popen(
+                    self.argv, cwd=self.cwd, env=self.env, stdin=subprocess.DEVNULL, close_fds=True
+                )
+
+    def wait_status(self) -> int:
+        assert self.process is not None
+        if not self.separate:
+            return self.process.wait()
+        if sys.platform == "darwin":
+            assert self.exit_queue is not None
+            event = self.exit_queue.control(None, 1, None)[0]
+            if (
+                event.ident != self.process.pid
+                or event.flags & select.KQ_EV_ERROR
+                or not event.fflags & _DARWIN_NOTE_EXITSTATUS
+            ):
+                raise OSError("Command exit status was not reported")
+            return os.waitstatus_to_exitcode(event.data)
+        status = os.waitid(os.P_PID, self.process.pid, os.WEXITED | os.WNOWAIT)
+        if status is None:
+            raise OSError("Command exit status was not reported")
+        return status.si_status if status.si_code == os.CLD_EXITED else -status.si_status
+
+    def abort(self) -> None:
+        with self.lock:
+            self.aborted = True
+            if self.separate and self.process is not None and not self.retired:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(self.process.pid, signal.SIGKILL)
+
+    def close(self, *, normal: bool) -> None:
+        try:
+            if not normal:
+                self.abort()
+            with self.lock:
+                self.retired = True
+                if self.gate is not None:
+                    self.gate.close()
+                if self.process is not None:
+                    self.process.wait(timeout=2)
+        finally:
+            if self.exit_queue is not None:
+                self.exit_queue.close()
+
+
 def _run(control: socket.socket) -> None:
     if os.getpid() <= 1 or os.getpgrp() != os.getpid():
         raise ValueError("Shell bootstrap must own its process group")
@@ -88,6 +195,9 @@ def _run(control: socket.socket) -> None:
         isinstance(k, str) and isinstance(v, str) for k, v in env.items()
     ):
         raise ValueError("Invalid shell environment")
+    separate = config.get("separate_group")
+    if type(separate) is not bool or (separate and not _CAN_PIN_COMMAND):
+        raise ValueError("Invalid command group configuration")
     os.chdir(cwd)
     relay = config.get("relay")
     if relay is not None:
@@ -107,30 +217,50 @@ def _run(control: socket.socket) -> None:
         if key in {"LANG", "LANGUAGE"} or key.startswith("LC_"):
             env.pop(key)
     env.update(locale_env)
-    control.sendall(f"ready:{token}:{encoding}\n".encode("ascii"))
-    if _read_frame(control, 128) != f"admit:{token}".encode("ascii"):
-        raise ConnectionError("Shell request was not admitted")
-    control.settimeout(None)
-    command_exited = threading.Event()
+    command = _CommandGroup(argv, cwd, env, separate)
+    completed = False
+    try:
+        control.sendall(f"ready:{token}:{encoding}\n".encode("ascii"))
+        if _read_frame(control, 128) != f"admit:{token}".encode("ascii"):
+            raise ConnectionError("Shell request was not admitted")
+        control.settimeout(None)
+        command_exited = threading.Event()
+        result_lock = threading.Lock()
 
-    def watch_owner() -> None:
-        try:
-            completion = _read_frame(control, 128)
-            if completion == f"complete:{token}".encode("ascii") and command_exited.is_set():
-                return
-        except (OSError, ValueError):
-            pass
-        _abort_group()
+        def watch_owner() -> None:
+            try:
+                while True:
+                    completion = _read_frame(control, 128)
+                    if (
+                        completion == f"complete:{token}".encode("ascii")
+                        and command_exited.is_set()
+                        and not command.aborted
+                    ):
+                        return
+                    if completion == f"abort:{token}".encode("ascii") and separate:
+                        command.abort()
+                        with result_lock:
+                            control.sendall(f"stopped:{token}\n".encode("ascii"))
+                        continue
+                    break
+            except (OSError, ValueError):
+                pass
+            command.abort()
+            _abort_group()
 
-    watcher = threading.Thread(target=watch_owner, name="shell-owner", daemon=True)
-    watcher.start()
-    process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, close_fds=True)
-    exit_code = process.wait()
-    command_exited.set()
-    # Only command descendants can retain output after its direct child exits.
-    _release_output(sys.stdout, sys.stderr)
-    control.sendall(f"exit:{token}:{exit_code}\n".encode("ascii"))
-    watcher.join()
+        watcher = threading.Thread(target=watch_owner, name="shell-owner", daemon=True)
+        watcher.start()
+        command.start()
+        exit_code = command.wait_status()
+        command_exited.set()
+        # Only command descendants can retain output after its direct child exits.
+        _release_output(sys.stdout, sys.stderr)
+        with result_lock:
+            control.sendall(f"exit:{token}:{exit_code}\n".encode("ascii"))
+        watcher.join()
+        completed = True
+    finally:
+        command.close(normal=completed)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
