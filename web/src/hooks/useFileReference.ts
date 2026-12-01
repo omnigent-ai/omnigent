@@ -1,7 +1,7 @@
 // Resolves a parsed file reference against the session's filesystem; it links
 // only once a candidate is found to exist.
 
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import type { FileReference } from "@/lib/fileReferences";
 import { worthSearching } from "@/lib/fileReferences";
@@ -111,11 +111,10 @@ export function useFileReference(
   const { root, home } = useWorkspacePaths();
   const serveable = useWorkspaceServeable(conversationId);
 
-  // A miss counts only from a listing fetched after this reference first
-  // rendered: an earlier mention (the user asking for `report.md`) may have
-  // cached the directory before the agent wrote the file.
-  const [renderedAt] = useState(() => Date.now());
   const candidates = reference?.candidates ?? [];
+  // A miss counts only from a listing fetched after this reference first rendered:
+  // an earlier mention may have cached the directory before the agent wrote the file.
+  const renderedAt = firstRenderedAt(`${conversationId}\n${candidates.join("\n")}`);
   const resolutions = candidates.map((candidate) =>
     resolveReferenceCandidate(candidate, root, home),
   );
@@ -195,7 +194,8 @@ export function useFileReference(
   });
   let searchMatch: string | null = null;
   let searchPending = false;
-  if (searchable && searchName) {
+  if (searchable && searchName && changedPathsLoading) searchPending = true;
+  else if (searchable && searchName) {
     const result = search.data;
     if (!search.isSuccess || !result || result.unavailable) searchPending = true;
     else {
@@ -224,6 +224,7 @@ export function useFileReference(
     .join();
   const searchOutdated =
     searchable &&
+    !changedPathsLoading &&
     search.isSuccess &&
     !search.isFetching &&
     !searchMatch &&
@@ -280,6 +281,19 @@ export function useFileReference(
   // haven't verified anything.
   if (!checking) return { ...base, status: "pending", open: null };
   return { ...base, status: "missing", open: null };
+}
+
+// When each reference first rendered, so remounting it while scrolling doesn't re-check it.
+const firstRendered = new Map<string, number>();
+
+function firstRenderedAt(key: string): number {
+  let time = firstRendered.get(key);
+  if (time === undefined) {
+    if (firstRendered.size >= 10_000) firstRendered.clear();
+    time = Date.now();
+    firstRendered.set(key, time);
+  }
+  return time;
 }
 
 /** True when a query's answer predates `renderedAt`, so its "not there" may be out of date. */

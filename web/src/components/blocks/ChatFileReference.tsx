@@ -139,7 +139,7 @@ export function ProseFileReference({
     // Searching for a bare prose word is too noisy; a directory or position is evidence.
     search:
       !!reference &&
-      merged?.candidateLengths.length === 1 &&
+      new Set(merged?.candidateLengths).size === 1 &&
       (reference.hasDirectory || reference.citation.hasPosition),
   });
   if (!merged) return children;

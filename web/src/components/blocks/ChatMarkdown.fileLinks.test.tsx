@@ -989,14 +989,47 @@ describe("file references beyond backticks and links", () => {
     expect(screen.queryByRole("button")).toBeNull();
   });
 
-  it("links inline code whose first folder has spaces and an ampersand", async () => {
-    routeFetch(["Architecture & Migration/plan.md"]);
-    renderMarkdown("`Architecture & Migration/plan.md`", [], FILE_VIEWER_WITH_SESSION);
+  it.each(["Architecture & Migration/plan.md", "docs/Design - Notes.md"])(
+    "links inline code whose path has spaces and punctuation: %s",
+    async (path) => {
+      routeFetch([path]);
+      renderMarkdown(`\`${path}\``, [], FILE_VIEWER_WITH_SESSION);
 
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Architecture & Migration/plan.md" }),
+      fireEvent.click(await screen.findByRole("button", { name: path }));
+      expect(openFile).toHaveBeenCalledWith(path);
+    },
+  );
+
+  it("searches for a diff-prefixed prose path as inline code does", async () => {
+    routeFetch([], ["pkg/src/x.ts"]);
+    renderMarkdown("See b/src/x.ts now.", [], FILE_VIEWER_WITH_SESSION);
+
+    fireEvent.click(await screen.findByRole("button", { name: "b/src/x.ts" }));
+    expect(openFile).toHaveBeenCalledWith("pkg/src/x.ts");
+  });
+
+  it("re-checks nothing when a missing reference is mounted again", async () => {
+    routeFetch([]);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const tree = (
+      <QueryClientProvider client={client}>
+        <FileViewerContext.Provider value={FILE_VIEWER_WITH_SESSION}>
+          <FilePathAwareMessageResponse>{"`docs/ghost.md`"}</FilePathAwareMessageResponse>
+        </FileViewerContext.Provider>
+      </QueryClientProvider>
     );
-    expect(openFile).toHaveBeenCalledWith("Architecture & Migration/plan.md");
+    const first = render(tree);
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/search?"))).toBe(true),
+    );
+    await settleQueries();
+    first.unmount();
+    const requests = fetchMock.mock.calls.length;
+
+    // Scrolling a long transcript unmounts and remounts the same message.
+    render(tree);
+    await settleQueries();
+    expect(fetchMock.mock.calls.length).toBe(requests);
   });
 
   it("finds a bare file name cited at a range below the working folder", async () => {
@@ -1199,6 +1232,37 @@ describe("a file written after an earlier mention", () => {
 });
 
 describe("a link to a changed file while the changed-files list loads", () => {
+  it("ignores a cached search result until the list loads", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(["file-reference-search", "conv_1", "target.ts"], {
+      files: [{ path: "other/src/target.ts", name: "target.ts", type: "file" }],
+      truncated: false,
+      hasMore: false,
+      unavailable: false,
+    });
+    const tree = (viewer: typeof FILE_VIEWER_WITH_SESSION & { changedPathsLoading: boolean }) => (
+      <QueryClientProvider client={client}>
+        <FileViewerContext.Provider value={viewer}>
+          <FilePathAwareMessageResponse>{"`src/target.ts`"}</FilePathAwareMessageResponse>
+        </FileViewerContext.Provider>
+      </QueryClientProvider>
+    );
+    fetchMock.mockResolvedValue(jsonResponse({ object: "list", data: [], has_more: false }));
+    const { rerender } = render(tree({ ...FILE_VIEWER_WITH_SESSION, changedPathsLoading: true }));
+    await waitFor(() =>
+      expect(client.getQueryState(["workspace-dir-listing", "conv_1", "src"])?.status).toBe(
+        "success",
+      ),
+    );
+    await settleQueries();
+    expect(screen.queryByRole("button")).toBeNull();
+
+    changedPaths = ["src/target.ts"];
+    rerender(tree({ ...FILE_VIEWER_WITH_SESSION, changedPathsLoading: false }));
+    fireEvent.click(await screen.findByRole("button", { name: "src/target.ts" }));
+    expect(openFile).toHaveBeenCalledWith("src/target.ts");
+  });
+
   it("waits for the list instead of searching the workspace", async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const markdown = "[Line 100](src/citation_target.py:100)";

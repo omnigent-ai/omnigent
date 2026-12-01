@@ -38,6 +38,7 @@ describe("parseFileReference in inline code", () => {
     ["docs/", ["docs"]],
     ["devtools/ai", ["devtools/ai"]],
     ["Architecture & Migration/plan.md", ["Architecture & Migration/plan.md"]],
+    ["docs/Design - Notes.md", ["docs/Design - Notes.md"]],
     [
       "accounts/Example (EMEA)/Predictive Optimization/notes.md",
       ["accounts/Example (EMEA)/Predictive Optimization/notes.md"],
