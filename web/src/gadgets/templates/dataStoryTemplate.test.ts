@@ -676,6 +676,12 @@ describe("data story revision", () => {
     expect(unguarded).toContain(
       ":where(.chart .draw) { animation: draw 900ms ease-out forwards; }",
     );
+    // With its animation turned off, a line is fully drawn: the hidden offset is only in the keyframes.
+    expect(DATA_STORY_HTML).toContain(".chart .draw { stroke-dasharray: var(--len); }");
+    expect(DATA_STORY_HTML).toMatch(
+      /@keyframes draw \{ from \{ stroke-dashoffset: var\(--len\); \} to \{ stroke-dashoffset: 0; \} \}/,
+    );
+    expect(DATA_STORY_HTML.match(/stroke-dashoffset: var\(--len\)/g)).toHaveLength(1);
     // The reveal starts from a readable state, never fully transparent.
     const reveal = DATA_STORY_HTML.match(/@keyframes story-reveal \{ from \{ opacity: ([\d.]+);/);
     expect(Number(reveal?.[1])).toBeGreaterThanOrEqual(0.3);

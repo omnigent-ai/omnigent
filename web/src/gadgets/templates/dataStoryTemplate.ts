@@ -244,10 +244,11 @@ input[type='text']:focus-visible { outline: 2px solid var(--focus); outline-offs
 .chart .note-line { stroke: var(--muted); stroke-dasharray: 3 4; }
 .chart .note-text { fill: var(--text); font-size: 11.5px; font-weight: 600; paint-order: stroke; stroke: var(--surface); stroke-width: 4px; stroke-linejoin: round; }
 .chart .note-dot { fill: var(--accent); }
-.chart .draw { stroke-dasharray: var(--len); stroke-dashoffset: var(--len); }
+.chart .draw { stroke-dasharray: var(--len); }
 /* The kit's motion has zero specificity (:where), so any rule in a design overrides it. */
 :where(.chart .draw) { animation: draw 900ms ease-out forwards; }
-@keyframes draw { to { stroke-dashoffset: 0; } }
+/* The hidden starting offset lives in the keyframes, so a line with no animation stays drawn. */
+@keyframes draw { from { stroke-dashoffset: var(--len); } to { stroke-dashoffset: 0; } }
 /* Where supported, sections ease in and lines draw as the reader scrolls. Both end within "entry", which
    scrolling to the bottom always reaches, so the last chart finishes drawing. */
 @supports (animation-timeline: view()) {
