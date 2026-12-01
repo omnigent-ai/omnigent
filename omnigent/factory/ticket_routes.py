@@ -1,4 +1,5 @@
-"""Factory's board routes: a project's tickets, their activity, linked sessions and search.
+"""Factory's board routes: a project's tickets, their activity, linked sessions and search,
+what each person has read, and their Inbox.
 
 The rules live in :mod:`omnigent.factory.tickets`. Each route passes the Factory gate
 at the least level its action needs, and the service checks the rest, such as who
@@ -15,11 +16,14 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
-from omnigent.factory import tickets
+from omnigent.db.utils import now_epoch
+from omnigent.factory import inbox, tickets
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
 from omnigent.factory.module import gate
+from omnigent.factory.seen import SEEN_ROWS_PAGE_MAX
 from omnigent.factory.ticket_store import EVENT_PAGE_MAX, RELATED_IDS_MAX, TICKET_PAGE_MAX
 from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT
+from omnigent.server.routes._auth_helpers import require_user
 
 #: Default page of the ticket and activity listings.
 TICKET_PAGE = 50
@@ -91,6 +95,14 @@ class CommentCreate(BaseModel):
     final: StrictBool = Field(default=False, description=_FINAL)
 
 
+class SeenMark(BaseModel):
+    """The latest activity position the person has read on a ticket."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    position: int = Field(ge=0, le=2**31 - 1)
+
+
 class SessionLink(BaseModel):
     """What a linked session did on the ticket."""
 
@@ -112,6 +124,7 @@ def _listing(page: dict[str, Any]) -> dict[str, Any]:
 def create_ticket_router(access: FactoryAccess) -> APIRouter:
     router = APIRouter(include_in_schema=False)
     reader = Annotated[FactoryCaller, Depends(gate(access))]
+    person = Annotated[FactoryCaller, Depends(gate(access, human_only=True))]
     commenter = Annotated[FactoryCaller, Depends(gate(access, min_level=LEVEL_COMMENT))]
     editor = Annotated[FactoryCaller, Depends(gate(access, min_level=LEVEL_EDIT))]
     tickets_path = "/projects/{project_id}/tickets"
@@ -265,5 +278,40 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         """The tickets a ticket lists as related that still exist."""
         related = await run(request, caller, tickets.related_tickets, ticket_id)
         return {"object": "list", "data": related, "next_cursor": None}
+
+    @router.post(ticket_path + "/seen")
+    async def mark_seen(
+        request: Request, ticket_id: TicketId, body: SeenMark, caller: person
+    ) -> dict[str, Any]:
+        """Record that the caller, in person, has read a ticket up to ``position``."""
+        return await run(request, caller, inbox.mark_seen, ticket_id, body.position)
+
+    @router.get("/projects/{project_id}/read-state")
+    async def read_state(
+        request: Request,
+        caller: reader,
+        stage_id: StageFilter = None,
+        after: Cursor = None,
+        limit: int = Query(default=TICKET_PAGE, ge=1, le=TICKET_PAGE_MAX),
+    ) -> dict[str, Any]:
+        """Which of a page of the board's tickets have activity the caller hasn't read."""
+        page = await run(
+            request, caller, inbox.read_state, stage_id=stage_id, after=after, limit=limit
+        )
+        return _listing(page)
+
+    @router.get("/factory/requests")
+    async def ticket_requests(
+        request: Request,
+        after: Cursor = None,
+        limit: int = Query(default=SEEN_ROWS_PAGE_MAX, ge=1, le=SEEN_ROWS_PAGE_MAX),
+    ) -> dict[str, Any]:
+        """The caller's Inbox: open asks routed to them and unread cc's, newest first,
+        across one page of their boards."""
+        user_id = require_user(request, access.auth_provider)
+        factory = factory_for(request, user_id)
+        return await asyncio.to_thread(
+            inbox.requests, factory, user_id, now=now_epoch(), after=after, limit=limit
+        )
 
     return router

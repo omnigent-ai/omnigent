@@ -38,6 +38,7 @@ from omnigent.factory.project_settings import (
     factory_settings,
     factory_turned_on,
 )
+from omnigent.factory.seen import SqlAlchemyFactorySeenStore
 from omnigent.factory.session_overlay import identity_create_fields
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
@@ -438,6 +439,40 @@ class FactoryRuntime:
                 break
         return members
 
+    def visible_projects(
+        self, user_id: str | None, project_ids: Sequence[str]
+    ) -> dict[str, tuple[Project, int]]:
+        """The Factory projects among the first ``MAX_LEVELS_BATCH`` of *project_ids*
+        that *user_id* can see, with its level: its own, and those shared with it.
+
+        Reads the projects by primary key and asks the provider once for the rest.
+        """
+        wanted = list(dict.fromkeys(p for value in project_ids if (p := parse_id(value))))
+        wanted = wanted[:MAX_LEVELS_BATCH]
+        if self._project_store is not None:
+            projects = self._active_projects(wanted)
+        else:
+            read = {project_id: self.project(project_id) for project_id in wanted}
+            projects = {
+                key: project
+                for key, project in read.items()
+                if project is not None and self.project_active(project)
+            }
+        visible = {
+            key: (project, LEVEL_OWNER)
+            for key, project in projects.items()
+            if project.user_id == user_id
+        }
+        others = [project for key, project in projects.items() if key not in visible]
+        if others and self._sharing_on_for(user_id):
+            levels = self._access_provider.levels([project.id for project in others], user_id)
+            visible.update(
+                (project.id, (project, levels[project.id]))
+                for project in others
+                if levels.get(project.id) in GRANTABLE_LEVELS
+            )
+        return visible
+
     def session_identity(self, session_id: str, project_id: str) -> str | None:
         """The identity *session_id* works as in project *project_id*, or ``None``.
 
@@ -542,6 +577,11 @@ class FactoryRuntime:
         return self._store("tickets", lambda: SqlAlchemyProjectTicketStore(self._storage_location))
 
     @property
+    def seen(self) -> SqlAlchemyFactorySeenStore:
+        """People's read markers and Inbox entries, one ``preferences`` row per board."""
+        return self._store("seen", lambda: SqlAlchemyFactorySeenStore(self._storage_location))
+
+    @property
     def identities(self) -> SqlAlchemyProjectIdentityStore:
         return self._store(
             "identities", lambda: SqlAlchemyProjectIdentityStore(self._storage_location)
@@ -578,11 +618,24 @@ class FactoryRuntime:
             if self.tickets.list_tickets(project.id, limit=1).items:
                 return False
         self.identities.delete_project_identities(project.id)
+        self.seen.delete_project(project.id, self._grantees(project))
         self._access_provider.on_project_deleted(project)
         for _ in range(PROJECT_DELETE_MAX_BATCHES):
             if not self.beta.delete_project(project.id):
                 break
         return True
+
+    def _grantees(self, project: Project) -> list[str]:
+        """The project's owner and grantees, at most ``PROJECT_DELETE_MAX_BATCHES``
+        pages of grants, whose read state goes with it."""
+        users = [project.user_id or RESERVED_USER_LOCAL]
+        after: str | None = None
+        for _ in range(PROJECT_DELETE_MAX_BATCHES):
+            page = self._access_provider.grants(project, after=after, limit=SHARED_PROJECT_PAGE)
+            users += [grant.user_id for grant in page.items]
+            if (after := page.next_cursor) is None:
+                break
+        return users
 
     def start_beta_retention(self, *, enabled: Callable[[], bool]) -> asyncio.Task[None] | None:
         """Start beta retention when Factory is on deployment-wide, else return ``None``.
