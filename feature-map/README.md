@@ -131,6 +131,10 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
   GitHub threads and replies through Workspace, composer, mobile and Canvas, and
   PR reference links in chat messages.
 
+- [Pull request page](./pull-request-page.md) covers the new pull request page
+  behind `pull_requests_v2`: host recovery, comment recovery, Finish and Discard
+  for a pending review, and the commit history.
+
 - [Pull request review navigation](./pull-request-review-navigation.md) covers the
   Changes tab's path filter, find in the fetched patch, copy and open actions, and
   browser-local viewed marks with progress and hide-viewed.
@@ -230,6 +234,7 @@ map an area, remove it here in the same change.
 - Web sign-in: `tests/e2e_ui/auth/`
 - Branding and base-path deploys: `tests/e2e_ui/branding/`, `tests/e2e_ui/base_path/`
 - Hotkeys: `tests/e2e_ui/hotkeys/`
+- Settings search and Appearance settings: `tests/e2e_ui/appearance/`
 - Message rendering: `tests/e2e_ui/messages/` (only per-harness render parity,
   Claude and Codex shell-command settlement, refused-delivery persistence, and
   tool-run folding are mapped)

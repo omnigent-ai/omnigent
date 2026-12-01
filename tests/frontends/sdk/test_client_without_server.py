@@ -14,6 +14,7 @@ import textwrap
 import tomllib
 from pathlib import Path
 
+import omnigent_client._session_host as client_session_host
 import omnigent_client.session_lifecycle as client_session_lifecycle
 import omnigent_client.wire as client_wire
 from packaging.requirements import Requirement
@@ -21,6 +22,7 @@ from packaging.utils import canonicalize_name
 
 import omnigent.runner.identity as runner_identity
 import omnigent.server.schemas as server_schemas
+import omnigent.session_host as server_session_host
 import omnigent.util.session_lifecycle as server_session_lifecycle
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -143,3 +145,4 @@ def test_server_reuses_client_wire_schemas() -> None:
     assert server_schemas.DailyCost is client_wire.DailyCost
     assert server_session_lifecycle.is_session_closed is client_session_lifecycle.is_session_closed
     assert runner_identity.OMNIGENT_INTERNAL_WS_ORIGIN == client_wire.OMNIGENT_INTERNAL_WS_ORIGIN
+    assert server_session_host.REQUEST_HOST_EXTENSION == client_session_host.REQUEST_HOST_EXTENSION

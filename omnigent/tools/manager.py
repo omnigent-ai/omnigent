@@ -13,7 +13,6 @@ from typing import Any
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner.os_env import OSEnvironment
-from omnigent.runtime import get_caps
 from omnigent.spec import AgentSpec
 from omnigent.spec.types import SharePolicy, ToolRuntime
 from omnigent.tools._srt import is_srt_available
@@ -187,12 +186,8 @@ class ToolManager:
         # registration only cares about the gate — no
         # construction-time wiring.
         self._register_async_inbox_tools()
-        # Step 10: register sys_timer_set / sys_timer_cancel when
-        # the spec opts in via ``timers: true``. Defaults off
-        # (matches the inner stack's ``AgentDef.timers`` default).
-        # Firings ride the same ``async_work_complete`` drain path
-        # as ``sys_call_async``, but with ``kind="timer"`` so they
-        # don't block end-of-turn auto-collect.
+        # Step 10: register sys_timer_set / sys_timer_cancel unless
+        # the spec turns them off with ``timers: false``.
         self._register_timer_tools()
         # Task lifecycle builtin (sys_cancel_task) is auto-enabled
         # at the end so any AP-created background handle can point
@@ -207,6 +202,7 @@ class ToolManager:
         self._register_journal_tools()
         self._register_user_inbox_tools()
         self._register_memory_tools()
+        self._register_gadget_tools()
         self._register_browser_tools()
 
     def _register_policy_tools(self) -> None:
@@ -260,6 +256,15 @@ class ToolManager:
         from omnigent.tools.builtins.journal import JOURNAL_TOOLS
 
         for tool_class in JOURNAL_TOOLS:
+            self._tools[tool_class.name()] = tool_class()
+
+    def _register_gadget_tools(self) -> None:
+        """Register the runner-dispatched gadget tools when enabled."""
+        if not self._spec.tool_groups.gadgets:
+            return
+        from omnigent.tools.builtins.gadgets import GADGET_TOOLS
+
+        for tool_class in GADGET_TOOLS:
             self._tools[tool_class.name()] = tool_class()
 
     def _register_user_inbox_tools(self) -> None:
@@ -325,12 +330,11 @@ class ToolManager:
 
     def _register_timer_tools(self) -> None:
         """
-        Register the timer builtins when the agent spec opts in.
+        Register the timer builtins unless the agent spec turns them off.
 
-        Gated on :attr:`AgentSpec.timers` (defaults to ``False`` to
-        match ``omnigent/inner/datamodel.py::AgentDef.timers``).
-        Agents that want timer scheduling declare ``timers: true``
-        at the top level of their YAML.
+        Gated on :attr:`AgentSpec.timers`, which defaults to ``True``
+        like ``omnigent/inner/datamodel.py::AgentDef.timers``. An agent
+        drops them with ``timers: false`` at the top level of its YAML.
 
         Registers (in order):
 
@@ -556,9 +560,9 @@ class ToolManager:
         # Advise-models is capability-gated: expose it only when some router can
         # answer. Hiding the tool prevents agents from probing router_on via a
         # no-op call when routing is disabled.
-        from omnigent.server.routing_backend import routing_available
+        from omnigent.runtime import routing_stamp
 
-        if routing_available(get_caps()):
+        if routing_stamp():
             self._tools[SysAdviseModelsTool.name()] = SysAdviseModelsTool()
 
         # create: spawning OUTSIDE the declared list (existing agents

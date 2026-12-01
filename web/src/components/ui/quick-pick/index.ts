@@ -22,6 +22,7 @@ export {
 } from "./itemRanking";
 export {
   compareCandidateMatches,
+  foldText,
   matchCandidate,
   matchText,
   mergeRanges,
@@ -50,10 +51,12 @@ export { readQuickPickHistory, recordQuickPickHistory, removeQuickPickHistory } 
 export type {
   QuickPickAcceptDetails,
   QuickPickAcceptResult,
+  QuickPickGroupAction,
   QuickPickInputError,
   QuickPickItem,
   QuickPickLoadRequest,
   QuickPickRanking,
+  QuickPickRowAction,
   QuickPickSource,
   QuickPickStats,
 } from "./model";

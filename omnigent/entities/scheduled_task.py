@@ -73,6 +73,9 @@ class ScheduledTask:
         blocks all models once cumulative spend reaches this limit. ``None``
         means no per-firing cost cap (the session runs unconstrained unless the
         agent spec or server-wide defaults impose one).
+    :param notifications: Whether the sessions its runs start, and the sessions
+        those runs launch, notify ``user_id``. ``False`` starts them muted;
+        sessions already started keep their own mute.
     :param session_mode: ``"new"`` (default) starts a new session per firing;
         ``"continue"`` sends each firing's prompt into ``session_id``.
     :param session_id: The session a ``"continue"`` task sends its prompt to.
@@ -81,6 +84,11 @@ class ScheduledTask:
     :param source_session_id: The session each firing copies. Every run starts a
         new session that begins with that session's history. ``None`` for a
         task whose runs start empty.
+    :param workflow_id: The saved workflow every run starts as a run of, e.g.
+        ``"0123456789abcdef0123456789abcdef"``. ``prompt`` holds the message that
+        runs it. ``None`` for a task saved without one, whose prompt may still
+        run a workflow in the form older servers wrote (see
+        :func:`~omnigent.server.scheduled.workflow_automations.task_workflow_id`).
     :param workspace: Connected-host directory or managed-sandbox repository URL.
         ``None`` uses the execution target's default workspace.
     :param base_branch: Create a random worktree from this ref for each new
@@ -118,10 +126,12 @@ class ScheduledTask:
     permission_mode: str | None = None
     mcp_services: tuple[str, ...] = ()
     max_cost_usd: float | None = None
+    notifications: bool = True
     session_mode: str = "new"
     kind: str = "automation"
     session_id: str | None = None
     source_session_id: str | None = None
+    workflow_id: str | None = None
     workspace: str | None = None
     base_branch: str | None = None
     execution_target: str = "connected_host"

@@ -50,13 +50,16 @@ from omnigent.server.scheduled.schedule import (
     scheduled_trigger_key,
     timer_rule,
 )
+from omnigent.server.session_journal import open_store as open_journal_store
 from omnigent.server.startup_inputs import STARTUP_LABEL
+from omnigent.server.workflows import open_store as open_workflow_store
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 from tests.server.scheduled.test_dispatch_scheduler import _drain
 from tests.server.scheduled.test_fire import (
+    _WORKFLOW_STEPS,
     FakeAgentStore,
     FakeHostStore,
     FakePermissionStore,
@@ -68,6 +71,8 @@ from tests.server.scheduled.test_fire import (
     _FakeConversation,
     _FakeHost,
     _managed_sandbox_config,
+    _workflow_prompt,
+    _workflows_on,
 )
 from tests.server.scheduled.test_scheduler import FakeClock
 
@@ -123,6 +128,7 @@ def _claim(
     agent_id: str = _AGENT_ID,
     user_id: str | None = None,
     one_time: bool = False,
+    prompt: str = "do the thing",
     **kwargs: Any,
 ) -> _Claimed:
     """Create a due task and claim its first occurrence, as the scheduler's poll would.
@@ -135,7 +141,7 @@ def _claim(
     created = store.create(
         uuid.uuid4().hex,
         "nightly",
-        "do the thing",
+        prompt,
         "FREQ=HOURLY;COUNT=1" if one_time else "FREQ=HOURLY",
         user_id,
         agent_id,
@@ -169,6 +175,7 @@ def _deps(store: SqlAlchemyScheduledTaskStore, **overrides: Any) -> FireDeps:
         managed_launches=overrides.get("managed_launches"),
         startup_inputs=overrides.get("startup_inputs"),
         project_store=overrides.get("project_store"),
+        app_state=overrides.get("app_state"),
     )
 
 
@@ -217,6 +224,34 @@ async def test_connected_fire_runs_on_the_claimed_run(
     assert row["attributes"]["run_id"] == run.id
     assert row["attributes"]["task_id"] == claimed.task.id
     assert row["attributes"]["trigger_key"] == run.trigger_key
+
+
+async def test_a_claimed_run_of_a_workflow_automation_starts_as_a_run_of_the_workflow(
+    store, db_uri
+) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    workflow = open_workflow_store(conversations).create(
+        user_id=None, name="Triage", description="Triage the queue", steps=_WORKFLOW_STEPS
+    )
+    journal = open_journal_store(conversations)
+    assert journal is not None
+    claimed = _claim(store, prompt=_workflow_prompt(workflow.id))
+    plans_at_launch: list[Any] = []
+
+    async def dispatch(conv: Any, task: ScheduledTask) -> None:
+        plans_at_launch.append(journal.current_workflow_run(conv.id))
+
+    executor = ClaimedRunExecutor(
+        _deps(store, conversation_store=conversations, app_state=_workflows_on()),
+        launch_dispatch=dispatch,
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    [run] = _runs(store, claimed.task)
+    [plan] = plans_at_launch
+    assert (run.status, run.conversation_id) == ("running", plan.conversation_id)
+    assert (plan.workflow_id, plan.scheduled_task_run_id) == (workflow.id, run.id)
+    assert plan.content["steps"] == workflow.steps
 
 
 @pytest.mark.parametrize(
@@ -1194,7 +1229,7 @@ async def test_sandbox_that_never_registers_is_abandoned_and_torn_down(
     release_hint = threading.Event()
     event_loop_thread = threading.get_ident()
     hint_threads: list[int] = []
-    monkeypatch.setattr(fire_mod, "_REGISTRATION_HINT_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(managed_hosts, "PROVIDER_RECOVERY_HINT_TIMEOUT_S", 0.01)
 
     def hint() -> str | None:
         hint_threads.append(threading.get_ident())
@@ -1325,11 +1360,11 @@ async def test_replacement_registration_timeout_preserves_provider_guidance(
 
 
 @pytest.mark.parametrize("same_server", [True, False])
+@pytest.mark.parametrize("failed_launches", [1, 3])
 async def test_the_run_after_an_unregistered_sandbox_starts_a_new_session(
-    store, db_uri, monkeypatch, same_server
+    store, db_uri, monkeypatch, same_server, failed_launches
 ) -> None:
-    """Nothing ran in a session whose sandbox never connected, so the next run of a
-    continue task starts a new session and sandbox instead of failing on it."""
+    """Retrying failed startups keeps one session and preserves each run's error."""
     from omnigent.server.routes import sessions
 
     claimed = _claim(
@@ -1339,51 +1374,110 @@ async def test_the_run_after_an_unregistered_sandbox_starts_a_new_session(
         host_id=None,
         workspace=None,
     )
-    second = _second_claim(store, claimed)
-    leases = (claimed.lease, second)
     conversations = SqlAlchemyConversationStore(db_uri)
     launched: list[str] = []
 
     async def launch(**kwargs: Any) -> None:
         session_id, tracker = kwargs["session_id"], kwargs["tracker"]
         launched.append(session_id)
-        if len(launched) == 1:
-            await asyncio.Event().wait()  # The first sandbox never registers.
+        if len(launched) <= failed_launches:
+            await asyncio.Event().wait()  # The sandbox never registers.
         conversations.set_host_id(session_id, kwargs["host_id"], workspace="/workspace")
         tracker.get(session_id).bound.set()
         tracker.finish(session_id)
 
     monkeypatch.setattr(sessions, "_run_managed_launch", AsyncMock(side_effect=launch))
     _bound_unstarted_session_waits(monkeypatch)
-
     tracker = ManagedLaunchTracker()
-    first = _unregistered_executor(store, conversations, tracker)
+    leases = []
     try:
-        await asyncio.wait_for(first.fire(claimed.task, claimed.lease), 10)
-        unstarted = store.get(claimed.task.id)
-        next_tracker = tracker if same_server else ManagedLaunchTracker()
-        # Only the stalled first sandbox should reach the short registration timeout.
-        replacement_executor = _unregistered_executor(
-            store, conversations, next_tracker, registration_timeout_s=5
-        )
-        await asyncio.wait_for(replacement_executor.fire(unstarted, second), 10)
+        for attempt in range(failed_launches + 1):
+            lease = claimed.lease if attempt == 0 else _second_claim(store, claimed)
+            leases.append(lease)
+            if not same_server:
+                tracker = ManagedLaunchTracker()
+            executor = _unregistered_executor(
+                store,
+                conversations,
+                tracker,
+                registration_timeout_s=0.2 if attempt < failed_launches else 5,
+            )
+            await asyncio.wait_for(executor.fire(store.get(claimed.task.id), lease), 10)
+            assert len(conversations.list_conversations().data) == 1
     finally:
         await _drain_managed_launches()
 
     replacement = store.get(claimed.task.id).session_id
     runs = {run.id: run for run in _runs(store, claimed.task)}
     assert [(runs[lease.run.id].status, runs[lease.run.id].error_code) for lease in leases] == [
-        ("failed", "sandbox_registration_timeout"),
+        *[("failed", "sandbox_registration_timeout")] * failed_launches,
         ("running", None),
     ]
-    assert replacement not in (None, unstarted.session_id)
-    assert runs[second.run.id].conversation_id == replacement
-    assert launched == [unstarted.session_id, replacement]
+    assert replacement == launched[-1]
+    assert len(set(launched)) == failed_launches + 1
+    assert runs[leases[-1].run.id].conversation_id == replacement
     assert conversations.get_conversation(replacement).host_id == continued_sandbox_host_id(
         claimed.task.id, claimed.task.workspace_id
     )
-    # The unstarted session stays, with the reason its prompt never ran.
-    assert conversations.get_conversation(unstarted.session_id).labels[STARTUP_LABEL] == "failed"
+    for session_id, lease in zip(launched[:-1], leases[:-1], strict=True):
+        assert conversations.get_conversation(session_id) is None
+        assert runs[lease.run.id].error == "the sandbox did not register within 0.2 seconds"
+
+
+async def test_a_failed_cleanup_keeps_the_session_until_a_later_run_removes_it(
+    store, db_uri, monkeypatch
+) -> None:
+    """A failed delete cannot lose the reference and create another abandoned session."""
+    claimed = _claim(
+        store,
+        execution_target="managed_sandbox",
+        session_mode="continue",
+        host_id=None,
+        workspace=None,
+    )
+    conversations = SqlAlchemyConversationStore(db_uri)
+    abandoned = conversations.create_conversation(
+        agent_id=claimed.task.agent_id,
+        labels={
+            fire_mod.SCHEDULED_TASK_ORIGIN_LABEL_KEY: claimed.task.id,
+            STARTUP_LABEL: "failed",
+        },
+    )
+    store.adopt_session(claimed.task.id, abandoned.id, snapshot=claimed.task)
+    delete = conversations.delete_conversation
+
+    async def unavailable(conversation_id: str) -> bool:
+        raise OSError("session storage unavailable")
+
+    # The external session backend can be unavailable independently of task persistence.
+    monkeypatch.setattr(conversations, "delete_conversation", unavailable)
+    executor = ClaimedRunExecutor(_deps(store, conversation_store=conversations))
+    await executor.fire(store.get(claimed.task.id), claimed.lease)
+
+    assert store.get(claimed.task.id).session_id == abandoned.id
+    assert [conv.id for conv in conversations.list_conversations().data] == [abandoned.id]
+    [failed] = _runs(store, claimed.task)
+    assert (failed.status, failed.error_code) == ("failed", "session_cleanup_failed")
+
+    monkeypatch.setattr(conversations, "delete_conversation", delete)
+    launched = []
+
+    async def dispatch(conv: Any, task: ScheduledTask) -> None:
+        launched.append(conv.id)
+
+    retry = ClaimedRunExecutor(
+        _deps(
+            store,
+            conversation_store=conversations,
+            sandbox_config=_managed_sandbox_config(),
+            startup_inputs=FakeStartupInputs(),
+        ),
+        launch_dispatch=dispatch,
+    )
+    await retry.fire(store.get(claimed.task.id), _second_claim(store, claimed))
+    assert conversations.get_conversation(abandoned.id) is None
+    assert launched == [store.get(claimed.task.id).session_id]
+    assert len(conversations.list_conversations().data) == 1
 
 
 async def test_a_run_during_an_unregistered_sandboxs_teardown_keeps_the_session(

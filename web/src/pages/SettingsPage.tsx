@@ -42,7 +42,10 @@ import {
   useRef,
   useState,
 } from "react";
+import { paneCornersSetting } from "@/shell/settingsCommands";
+import { usePaneCorners } from "@/shell/useFloatingPanes";
 import { useViewerId } from "@/hooks/useViewerId";
+import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { useProactiveAgentSettings } from "@/hooks/useProactiveAgentSettings";
 import {
   ArchiveRestoreIcon,
@@ -73,6 +76,7 @@ import {
   UserCogIcon,
   XIcon,
   ClockIcon,
+  SearchIcon,
 } from "lucide-react";
 import { useTheme } from "next-themes";
 import { PageScroll } from "@/components/PageScroll";
@@ -109,8 +113,11 @@ import {
   ADMIN_VIEW_ENTRY,
   ALWAYS_STEER_ENTRY,
   BACKGROUND_SESSION_TITLES_ENTRY,
+  HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY,
+  OPEN_IN_DESKTOP_APP_ENTRY,
   OPEN_LINKS_IN_APP_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
+  PROACTIVE_AGENT_ENTRY,
   PROJECT_KANBAN_BOARD_ENTRY,
   SUBMIT_WITH_MOD_ENTER_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,
@@ -124,6 +131,7 @@ import {
   HIDE_UNCONFIGURED_HARNESSES_ENTRY,
   PEER_SESSION_MESSAGES_ENTRY,
   SHOW_FINAL_ANSWER_ENTRY,
+  PANE_CORNERS_ENTRY,
   TERMINAL_THEME_ENTRY,
   THEME_MODE_ENTRY,
   TRANSCRIPT_VIEW_DEFAULT_ENTRY,
@@ -159,6 +167,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { BrowserAgentToolsSettingsGroup } from "@/components/BrowserPane/agentTools/BrowserAgentToolsSettingsGroup";
+import { TrustedRemoteHostsSettingsGroup } from "@/components/BrowserPane/agentTools/TrustedRemoteHostsSettingsGroup";
 import {
   Select,
   SelectContent,
@@ -177,7 +186,6 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog";
 import { ALT_KEY, MOD_KEY } from "@/components/KeyboardShortcut";
-import { KeyboardShortcutsList } from "@/components/KeyboardShortcutsDialog";
 import { changePassword, signOutOfBrowserSession } from "@/lib/accountsApi";
 import {
   beginGithubConnect,
@@ -214,7 +222,7 @@ import {
 } from "@/hooks/useConversations";
 import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { absoluteTime } from "@/lib/relativeTime";
-import { useNavigate } from "@/lib/routing";
+import { useLocation, useNavigate } from "@/lib/routing";
 import { useSettingsRoute } from "@/shell/settingsNav";
 import { ImportSessionsPanel } from "@/shell/ImportSessionsPanel";
 import { isThemeMode, normalizeThemeMode, type ThemeMode } from "@/components/theme/themeMode";
@@ -334,6 +342,10 @@ import {
   writeOpenSubagentsInPanel,
 } from "@/lib/subagentPanelPreferences";
 import {
+  useHoldNotificationsForBackgroundWork,
+  writeHoldNotificationsForBackgroundWork,
+} from "@/lib/backgroundWorkNotifications";
+import {
   useProjectKanbanBoardPreference,
   writeProjectKanbanBoard,
 } from "@/lib/projectKanbanPreferences";
@@ -395,10 +407,16 @@ import {
   resetCliPath,
   supportsBrowser,
   supportsGlobalShortcut,
+  supportsWidenWindowForRightSidebar,
   type UpdateConfig,
   type UpdateMode,
   updateBridge,
 } from "@/lib/nativeBridge";
+import {
+  desktopAppHandoffSupported,
+  readOpenInDesktopApp,
+  writeOpenInDesktopApp,
+} from "@/lib/desktopAppHandoff";
 import { readOpenLinksInApp, writeOpenLinksInApp } from "@/lib/linkOpenPreferences";
 import { PROACTIVE_AGENT_DISPLAY_NAME } from "@/lib/proactiveInbox";
 import { cn } from "@/lib/utils";
@@ -408,8 +426,10 @@ import {
 } from "@/lib/backgroundSessionTitlesPreferences";
 import { SettingsHarnessesSection } from "./settings/SettingsHarnessesSection";
 import { SettingsCustomAgentsSection } from "./settings/SettingsCustomAgentsSection";
+import { SearchableShortcutsList } from "./settings/SearchableShortcutsList";
 import { PickerVisibilitySetting } from "./settings/PickerVisibilitySetting";
 import { GlobalShortcutControl } from "./settings/GlobalShortcutControl";
+import { WidenWindowForRightSidebarControl } from "./settings/WidenWindowForRightSidebarControl";
 
 // Admin-only management surfaces, rendered as the Members / Policies settings
 // sub-categories. Visible to admins in all modes (accounts, OIDC, single-user).
@@ -687,6 +707,54 @@ function TerminalThemeControl() {
         />
       </SettingsOwner>
     </SettingsItem>
+  );
+}
+
+/** Floating panes or sharp corners on this device; the same setting ⌘K's Pane corners row offers. */
+function PaneCornersControl() {
+  const paneCorners = usePaneCorners();
+  const setting = paneCornersSetting(paneCorners);
+  const current = setting.choices.find((choice) => choice.value === setting.current);
+  return (
+    <SettingsItem entry={PANE_CORNERS_ENTRY} className="flex items-center justify-between gap-4">
+      <SettingsEntryLabel entry={PANE_CORNERS_ENTRY} className="flex-1" />
+      <SettingsOwner entry={PANE_CORNERS_ENTRY}>
+        <Select
+          value={setting.current}
+          onValueChange={(next) => void setting.choose(next)}
+          componentId="settings.appearance.pane_corners"
+          valueHasNoPii
+        >
+          <SelectTrigger
+            {...settingsControlProps(PANE_CORNERS_ENTRY)}
+            data-testid="pane-corners-select"
+            className="w-full sm:w-56"
+          >
+            <SelectValue>{current?.label}</SelectValue>
+          </SelectTrigger>
+          <SelectContent {...settingsOverlayProps(PANE_CORNERS_ENTRY)}>
+            {setting.choices.map((choice) => (
+              <SelectItem
+                key={choice.value}
+                value={choice.value}
+                data-testid={`pane-corners-${choice.value}`}
+              >
+                {choice.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </SettingsOwner>
+    </SettingsItem>
+  );
+}
+
+function PaneCornersRow() {
+  if (!usePaneCorners().available) return null;
+  return (
+    <div className="mt-4 border-t border-border pt-4">
+      <PaneCornersControl />
+    </div>
   );
 }
 
@@ -1345,6 +1413,7 @@ function AppearanceSection() {
             <div className="mt-4 border-t border-border pt-4">
               <ColorThemeControl />
             </div>
+            <PaneCornersRow />
           </SettingsGroup>
 
           <SettingsGroup title="Chat defaults" testId="settings-group-chat">
@@ -2015,6 +2084,35 @@ function OpenLinksInAppControl() {
   );
 }
 
+/**
+ * Whether a conversation link opened in this browser moves to the running
+ * desktop app. Ordinary browsers only; off until the user accepts the page's offer.
+ */
+function OpenInDesktopAppControl() {
+  const [enabled, setEnabled] = useState(readOpenInDesktopApp);
+  const toggle = useCallback((next: boolean) => {
+    setEnabled(next);
+    writeOpenInDesktopApp(next);
+  }, []);
+
+  return (
+    <SettingsItem
+      entry={OPEN_IN_DESKTOP_APP_ENTRY}
+      className="flex items-start justify-between gap-6"
+    >
+      <SettingsEntryLabel entry={OPEN_IN_DESKTOP_APP_ENTRY} className="flex-1" />
+      <Switch
+        {...settingsControlProps(OPEN_IN_DESKTOP_APP_ENTRY)}
+        checked={enabled}
+        onCheckedChange={toggle}
+        data-testid="open-in-desktop-app-toggle"
+        className="mt-0.5 shrink-0"
+        componentId="settings.general.open_in_desktop_app"
+      />
+    </SettingsItem>
+  );
+}
+
 function BackgroundSessionTitlesControl() {
   const [enabled, setEnabled] = useState(readBackgroundSessionTitlesEnabled);
 
@@ -2063,6 +2161,33 @@ function OpenSubagentsInPanelControl() {
         data-testid="open-subagents-in-panel-toggle"
         className="mt-0.5 shrink-0"
         componentId="settings.general.open_subagents_in_panel"
+      />
+    </SettingsItem>
+  );
+}
+
+function HoldNotificationsForBackgroundWorkControl() {
+  const enabled = useHoldNotificationsForBackgroundWork();
+
+  const toggle = useCallback((next: boolean) => {
+    if (!writeHoldNotificationsForBackgroundWork(next)) {
+      toast.error("Couldn't save this setting. Check that your browser allows site storage.");
+    }
+  }, []);
+
+  return (
+    <SettingsItem
+      entry={HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY}
+      className="flex items-start justify-between gap-6"
+    >
+      <SettingsEntryLabel entry={HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY} className="flex-1" />
+      <Switch
+        {...settingsControlProps(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY)}
+        checked={enabled}
+        onCheckedChange={toggle}
+        data-testid="hold-notifications-for-background-work-toggle"
+        className="mt-0.5 shrink-0"
+        componentId="settings.general.hold_notifications_for_background_work"
       />
     </SettingsItem>
   );
@@ -2167,7 +2292,7 @@ function ProactiveAgentGroup() {
   if (!available) return null;
   return (
     <SettingsGroup title={PROACTIVE_AGENT_DISPLAY_NAME} testId="settings-group-proactive-agent">
-      <ProactiveAgentSettingControl scope="me" />
+      <ProactiveAgentSettingControl scope="me" entry={PROACTIVE_AGENT_ENTRY} />
     </SettingsGroup>
   );
 }
@@ -2175,6 +2300,8 @@ function ProactiveAgentGroup() {
 function GeneralSection() {
   const info = useServerInfo();
   const titleInstructions = info !== "loading" && info.session_title_instructions === true;
+  const globalShortcut = supportsGlobalShortcut();
+  const widenWindowForRightSidebar = supportsWidenWindowForRightSidebar();
   return (
     <Section title="General" description="Configure general Omnigent behavior.">
       <div className="flex flex-col gap-6">
@@ -2200,6 +2327,9 @@ function GeneralSection() {
             <OpenSubagentsInPanelControl />
           </div>
         </SettingsGroup>
+        <SettingsGroup title="Notifications" testId="settings-group-notifications">
+          <HoldNotificationsForBackgroundWorkControl />
+        </SettingsGroup>
         <SettingsGroup title="Terminal" testId="settings-group-terminal">
           <TerminalClipboardControl />
         </SettingsGroup>
@@ -2209,14 +2339,25 @@ function GeneralSection() {
             <OpenLinksInAppControl />
           </SettingsGroup>
         )}
+        {desktopAppHandoffSupported() && (
+          <SettingsGroup title="Conversation links" testId="settings-group-conversation-links">
+            <OpenInDesktopAppControl />
+          </SettingsGroup>
+        )}
         <BrowserAgentToolsSettingsGroup />
-        {supportsGlobalShortcut() && (
+        <TrustedRemoteHostsSettingsGroup />
+        {(globalShortcut || widenWindowForRightSidebar) && (
           <SettingsGroup title="Desktop app" testId="settings-group-desktop-app">
-            <GlobalShortcutControl />
-            {isFeatureEnabled(info, "floating_composer") && (
+            {globalShortcut && <GlobalShortcutControl />}
+            {globalShortcut && isFeatureEnabled(info, "floating_composer") && (
               // Empty, and hidden, unless the shell can change the panel's shortcut by id.
               <div className="mt-4 border-t border-border pt-4 empty:hidden">
                 <GlobalShortcutControl shortcutId="floatingComposer" />
+              </div>
+            )}
+            {widenWindowForRightSidebar && (
+              <div className={cn(globalShortcut && "mt-4 border-t border-border pt-4")}>
+                <WidenWindowForRightSidebarControl />
               </div>
             )}
           </SettingsGroup>
@@ -2656,7 +2797,7 @@ function StepperButton({
 function ShortcutsSection() {
   return (
     <Section title="Keyboard shortcuts" description="Speed up common actions with the keyboard.">
-      <KeyboardShortcutsList variant="settings" />
+      <SearchableShortcutsList />
     </Section>
   );
 }
@@ -3239,9 +3380,63 @@ function ImportSection() {
   );
 }
 
+/** Wait after the last keystroke before searching archived sessions. */
+const ARCHIVED_SEARCH_DEBOUNCE_MS = 300;
+
+/** The Archived list's empty state for the active search and project filter. */
+function archivedEmptyMessage(searchQuery: string, project: string | undefined): string {
+  if (searchQuery) {
+    return project
+      ? `No archived sessions in this project match “${searchQuery}”.`
+      : `No archived sessions match “${searchQuery}”.`;
+  }
+  return project ? "No archived sessions in this project." : "No archived sessions.";
+}
+
+/** The Archived list's message when the loaded page holds no archived rows but more pages exist. */
+function archivedPageEmptyMessage(searchQuery: string, project: string | undefined): string {
+  if (searchQuery) return "No matching archived sessions on this page.";
+  return project
+    ? "No archived sessions in this project on this page."
+    : "No archived sessions on this page.";
+}
+
+/** What went wrong loading the Archived list, given what it still shows. */
+function archivedLoadErrorMessage(
+  searchQuery: string,
+  hasRows: boolean,
+  loadingMore: boolean,
+): string {
+  if (loadingMore) return "Couldn't load more archived sessions.";
+  if (hasRows) {
+    return searchQuery ? "Couldn't refresh this search." : "Couldn't refresh archived sessions.";
+  }
+  return searchQuery ? "Couldn't search archived sessions." : "Couldn't load archived sessions.";
+}
+
+/** `checkpoint()` returns a check that holds while the user stays put and this stays mounted. */
+function useLocationCheckpoint(): () => () => boolean {
+  const { key } = useLocation();
+  const currentKey = useRef<string | null>(key);
+  useEffect(() => {
+    currentKey.current = key;
+    return () => {
+      currentKey.current = null;
+    };
+  }, [key]);
+  return useCallback(() => {
+    const keyAtCheckpoint = currentKey.current;
+    return () => keyAtCheckpoint !== null && currentKey.current === keyAtCheckpoint;
+  }, []);
+}
+
 function ArchivedSection() {
   // `undefined` = all projects; a name scopes the list to that project.
   const [project, setProject] = useState<string | undefined>(undefined);
+  // Matches titles and message text server-side, as the sidebar and ⌘K search do.
+  const [searchInput, setSearchInput] = useState("");
+  const searchQuery = useDebouncedValue(searchInput.trim(), ARCHIVED_SEARCH_DEBOUNCE_MS);
+  const locationCheckpoint = useLocationCheckpoint();
   const [retentionDays, setRetentionDays] = useState<number | null>(() => readRetentionDays());
   const [deleteExpiredOpen, setDeleteExpiredOpen] = useState(false);
   const bulkDelete = useBulkDeleteConversations();
@@ -3274,7 +3469,7 @@ function ArchivedSection() {
   // The unfiltered view can request only archives across all accessible sessions.
   // Keep includeArchived for older servers that ignore visibility.
   const listQuery = useConversations(
-    "",
+    searchQuery,
     true,
     undefined,
     project,
@@ -3359,12 +3554,65 @@ function ArchivedSection() {
     });
   }, [archived]);
 
+  // A failed search must not read as "no matches", nor stale rows as current ones.
+  const loadError = listQuery.isError && (
+    <div className="mb-3 flex items-center gap-3">
+      <p className="text-ui text-muted-foreground">
+        {archivedLoadErrorMessage(searchQuery, archived.length > 0, listQuery.isFetchNextPageError)}
+      </p>
+      <Button
+        {...settingsControlProps(ARCHIVED_SESSIONS_ENTRY, "retry")}
+        type="button"
+        variant="outline"
+        size="sm"
+        data-testid="archived-retry"
+        onClick={() =>
+          void (listQuery.isFetchNextPageError ? listQuery.fetchNextPage() : listQuery.refetch())
+        }
+      >
+        Retry
+      </Button>
+    </div>
+  );
+
+  /** What shows in place of the list, if anything; an error wins over "no matches". */
+  function archivedListStatus(): ReactNode {
+    if (listQuery.isLoading) {
+      return (
+        <p className="text-ui text-muted-foreground">{searchQuery ? "Searching…" : "Loading…"}</p>
+      );
+    }
+    if (listQuery.isError && archived.length === 0) return loadError;
+    // Definitive empty only when there are no archived rows and no further pages to fetch.
+    if (archived.length === 0 && !listQuery.hasNextPage) {
+      return (
+        <p className="text-ui text-muted-foreground">
+          {archivedEmptyMessage(searchQuery, project)}
+        </p>
+      );
+    }
+    return null;
+  }
+  const listStatus = archivedListStatus();
+
   return (
     <SettingsItem entry={ARCHIVED_SESSIONS_ENTRY}>
       <Section
         title={ARCHIVED_SESSIONS_ENTRY.label}
         description={ARCHIVED_SESSIONS_ENTRY.description}
       >
+        <div className="mb-3 flex h-8 max-w-md items-center gap-2 rounded-lg border border-border px-2.5">
+          <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+          <input
+            {...settingsControlProps(ARCHIVED_SESSIONS_ENTRY, "search")}
+            type="search"
+            data-testid="archived-search"
+            placeholder="Search archived sessions…"
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
+            className="min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-muted-foreground/50"
+          />
+        </div>
         <div className="mb-4 flex flex-wrap items-center gap-x-6 gap-y-2">
           <div className="flex items-center gap-2">
             <label htmlFor="archived-retention" className="text-ui text-muted-foreground">
@@ -3532,16 +3780,9 @@ function ArchivedSection() {
           </div>
         )}
 
-        {listQuery.isLoading ? (
-          <p className="text-ui text-muted-foreground">Loading…</p>
-        ) : archived.length === 0 && !listQuery.hasNextPage ? (
-          // Definitive empty only when there are no archived rows AND no further
-          // pages to fetch.
-          <p className="text-ui text-muted-foreground">
-            {project ? "No archived sessions in this project." : "No archived sessions."}
-          </p>
-        ) : (
+        {listStatus ?? (
           <>
+            {loadError}
             {archived.length > 0 && (
               <div className="flex flex-col gap-4">
                 {groupedArchived.map((group) => (
@@ -3559,6 +3800,7 @@ function ArchivedSection() {
                             selectionMode={selectionMode}
                             isSelected={selectedIds.has(conv.id)}
                             onToggleSelected={toggleSelected}
+                            locationCheckpoint={locationCheckpoint}
                           />
                         ))}
                       </ul>
@@ -3573,9 +3815,7 @@ function ArchivedSection() {
               // onto later pages, so a page with none isn't the end. Offer to page
               // forward instead of dead-ending on the definitive empty state.
               <p className="text-ui text-muted-foreground">
-                {project
-                  ? "No archived sessions in this project on this page."
-                  : "No archived sessions on this page."}
+                {archivedPageEmptyMessage(searchQuery, project)}
               </p>
             )}
             {/* Keep the pager visible whenever more pages exist, independent of the
@@ -3791,12 +4031,15 @@ function ArchivedRow({
   selectionMode,
   isSelected,
   onToggleSelected,
+  locationCheckpoint,
 }: {
   conversation: Conversation;
   cutoff: number | null;
   selectionMode: boolean;
   isSelected: boolean;
   onToggleSelected: (id: string) => void;
+  /** From the Archived list, which stays mounted after this row leaves it. */
+  locationCheckpoint: () => () => boolean;
 }) {
   const isExpired = cutoff !== null && archivedAtSeconds(conversation) < cutoff;
   const navigate = useNavigate();
@@ -3865,12 +4108,18 @@ function ArchivedRow({
             className="gap-1.5 dark:bg-secondary dark:hover:bg-secondary/80"
             data-testid="unarchive-conversation"
             disabled={busy}
-            onClick={() =>
-              archive.mutate(
-                { id: conversation.id, archived: false },
-                { onSuccess: () => navigate(`/c/${conversation.id}`) },
-              )
-            }
+            onClick={() => {
+              // The row leaves the list before the request settles, so react-query would skip
+              // mutate's callbacks. Open the session only if the user is still on Archived.
+              const stillOnArchived = locationCheckpoint();
+              void archive.mutateAsync({ id: conversation.id, archived: false }).then(
+                () => {
+                  if (stillOnArchived()) navigate(`/c/${conversation.id}`);
+                },
+                // useArchiveConversation already reports the failure.
+                () => undefined,
+              );
+            }}
           >
             <ArchiveRestoreIcon className="size-3.5" />
             Unarchive

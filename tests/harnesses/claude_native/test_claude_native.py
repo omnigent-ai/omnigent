@@ -14,6 +14,9 @@ import os
 import queue
 import re
 import shlex
+import shutil
+import signal
+import socket
 import ssl
 import subprocess
 import sys
@@ -182,6 +185,44 @@ def test_claude_terminal_request_pins_launch_cwd(tmp_path, monkeypatch) -> None:
         "TaskCreated",
         "UserPromptSubmit",
     ]
+
+
+@pytest.mark.parametrize("shell", ["bash", "zsh"])
+def test_claude_tool_env_gives_heredoc_commands_eof_on_stdin(shell: str) -> None:
+    """
+    A stdin reader after a heredoc in one Bash call must not wait on Claude's pipe.
+
+    Claude Code inlines the env script ahead of each command, spawns the shell
+    with a stdin pipe it never closes, and skips its own ``< /dev/null`` when the
+    command has a heredoc. A pathless ``rg`` then hangs reading that pipe.
+    """
+    shell_path = shutil.which(shell)
+    if shell_path is None:
+        pytest.skip(f"{shell} is not installed")
+    script = Path(claude_native.claude_tool_env_file()).read_text(encoding="utf-8").strip()
+    command = "python3 - <<'EOF'\nprint('heredoc ran')\nEOF\ncat; echo stdin-closed"
+    # Mirrors how Claude Code assembles the Bash tool command line.
+    command_line = f"{script}\n: && eval {shlex.quote(command)}"
+
+    held_stdin, child_stdin = socket.socketpair()
+    with held_stdin, child_stdin:
+        process = subprocess.Popen(
+            [shell_path, "-c", command_line],
+            stdin=child_stdin.fileno(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            stdout, stderr = process.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            # The blocked reader is a grandchild holding stdout open; end the group.
+            os.killpg(process.pid, signal.SIGKILL)
+            process.communicate()
+            pytest.fail("stdin reader blocked on the shell's open stdin socket")
+
+    assert process.returncode == 0, stderr.decode()
+    assert stdout.decode().splitlines() == ["heredoc ran", "stdin-closed"]
 
 
 def test_claude_terminal_request_omits_mcp_flags_under_managed_mcp_config(
@@ -2398,7 +2439,7 @@ async def test_prepare_daemon_terminal_reports_progress_steps(
         headers={},
         session_id=None,
         session_bundle=b"bundle",
-        claude_args=("--resume", "abc", "--print", "hi"),
+        claude_args=("--resume", "-r", "--resume", "-r", "abc", "--print", "hi"),
         host_id="host_progress",
         workspace="/workspace",
         startup_progress=progress,
@@ -5807,6 +5848,12 @@ async def _noop_async() -> None:
         # only the ``--resume`` token itself is stripped.
         (("--resume", "--print"), ("--print",)),
         (("-r", "--dangerously-skip-permissions"), ("--dangerously-skip-permissions",)),
+        # An adjacent resume flag is still an option, not the preceding
+        # optional value. Strip each occurrence before interpreting a value.
+        (("--resume", "--resume", "conv_x", "--verbose"), ("--verbose",)),
+        (("--resume", "-r=conv_x", "--model", "sonnet"), ("--model", "sonnet")),
+        (("-r", "--resume=conv_x"), ()),
+        (("--resume", "-r", "--resume", "-r", "conv_x"), ()),
         # Empty input is a no-op.
         ((), ()),
     ],
@@ -10413,6 +10460,65 @@ def test_transcript_records_keep_genuine_repeats_across_turns() -> None:
         bridge_dir=Path("/tmp/test-bridge"),
     )
     assert len(records) == 2, f"Genuine repeats must both survive: {records}"
+
+
+def test_transcript_records_give_each_run_of_tool_calls_one_message_id() -> None:
+    """Parallel tool calls share a ``message.id``, so ``--resume`` keeps every call.
+
+    Each result hangs off its own call, as Claude Code writes them. Claude Code finds
+    a batch's earlier calls through the shared id; without it, a resume keeps only the
+    batch's last call. A call after the batch's results is a new model response.
+    """
+
+    def call(name: str) -> dict[str, Any]:
+        return {
+            "type": "function_call",
+            "name": "Read",
+            "call_id": f"toolu_{name}",
+            "arguments": json.dumps({"file_path": f"{name}.txt"}),
+            "response_id": "resp_1",
+        }
+
+    def output(name: str) -> dict[str, Any]:
+        return {
+            "type": "function_call_output",
+            "call_id": f"toolu_{name}",
+            "output": f"contents of {name}.txt",
+            "response_id": "resp_1",
+        }
+
+    items: list[dict[str, Any]] = [
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Read a, b and c."}],
+            "response_id": "resp_1",
+        },
+        call("a"),
+        call("b"),
+        output("a"),
+        output("b"),
+        call("c"),
+        output("c"),
+    ]
+    records = claude_native._claude_transcript_records_from_session_items(
+        items,
+        session_id="conv_test",
+        external_session_id="02857840-6362-408f-b41f-309e396ed7c6",
+        cwd=Path("/tmp/test"),
+        bridge_dir=Path("/tmp/test-bridge"),
+    )
+    blocks = [(record, record["message"]["content"][0]) for record in records[1:]]
+    calls = {block["id"]: record for record, block in blocks if block["type"] == "tool_use"}
+    results = {
+        block["tool_use_id"]: record for record, block in blocks if block["type"] == "tool_result"
+    }
+    batch_id = calls["toolu_a"]["message"]["id"]
+    assert batch_id
+    assert calls["toolu_b"]["message"]["id"] == batch_id
+    assert calls["toolu_c"]["message"]["id"] not in (None, batch_id)
+    assert results["toolu_a"]["parentUuid"] == calls["toolu_a"]["uuid"]
+    assert results["toolu_b"]["parentUuid"] == calls["toolu_b"]["uuid"]
 
 
 def test_claude_transcript_records_handles_native_compaction_messages() -> None:

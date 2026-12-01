@@ -16,6 +16,7 @@ from ._http import is_loopback_url, session_url
 from ._query import QueryResult, QueryStream
 from ._responses import ResponsesNamespace
 from ._session import Session
+from ._session_host import default_transport
 from ._sessions import SessionsNamespace
 from ._sessions_chat import SessionsChat, ToolCallable
 from ._tool_handler import StreamHooks, ToolHandler
@@ -118,8 +119,10 @@ class OmnigentClient:
         flows. ``None`` (default) relies on static ``headers``.
     :param request_hooks: Async HTTP request hooks, run after authentication.
     :param transport: Optional ``httpx.AsyncBaseTransport`` that sends every
-        request, e.g. one that routes requests across server replicas or a
-        test ``httpx.MockTransport``. ``None`` uses httpx's network transport.
+        request, e.g. a test ``httpx.MockTransport``. ``None`` routes each
+        session request to its session's host across server replicas
+        (``omnigent.session_host.SessionRoutingTransport``) when the
+        ``omnigent`` package is installed, and uses httpx's own otherwise.
     :param timeout: Default timeout for non-streaming HTTP requests in
         seconds. SSE streams use a 600-second read timeout so server-side
         tool execution can pause the stream for several minutes. Session
@@ -157,7 +160,8 @@ class OmnigentClient:
         )
         if headers:
             default_headers.update(headers)
-        # Only a caller's transport replaces httpx's own; None leaves the default in place.
+        if transport is None:
+            transport = default_transport(trust_env=not is_loopback_url(self._base_url))
         transport_kwargs: dict[str, Any] = {} if transport is None else {"transport": transport}
         self._http = httpx.AsyncClient(
             headers=default_headers,
