@@ -87,6 +87,10 @@ def test_turn_end_waits_for_background_work(
         # Leave the session so its turn end is eligible to notify.
         page.get_by_test_id("new-chat-button").click()
         page.wait_for_url(lambda url: f"/c/{session_id}" not in url, timeout=10_000)
+        # Landing the reply in the same wall-clock second as this departure would
+        # anchor the read baseline at the reply's updated_at, so no dot could ever
+        # show; let the second tick over before releasing it.
+        page.wait_for_timeout(1_200)
     finally:
         httpx.post(f"{mock_llm_server_url}/gate/release", timeout=5.0)
 
