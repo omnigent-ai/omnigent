@@ -416,6 +416,9 @@ describe("ProjectHomePage links by project ID", () => {
     mocks.ticketsEnabled = true;
     const fetchList = serveProjectList(projects);
     renderPage(`/projects/${"d".repeat(32)}?ticket=ticket-1`, projects);
+    // Nothing claims the project is missing until the recheck has settled.
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByLabelText("Loading project")).toBeInTheDocument();
     expect(await screen.findByRole("alert")).toHaveTextContent("Project not found");
     expect(fetchList).toHaveBeenCalledTimes(1);
     expect(screen.queryByTestId("ticket-board")).toBeNull();

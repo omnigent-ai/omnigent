@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { PageScroll } from "@/components/PageScroll";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useIsPhoneViewport } from "@/hooks/useIsPhoneViewport";
@@ -102,18 +102,19 @@ export function ProjectHomePage({ orchestrator = false }: { orchestrator?: boole
   }, [redirectId, orchestrator, search, navigate]);
   // A cached list can predate a share or a new project, so check once more before "not found".
   const missing = match?.kind === "missing";
-  const [rechecked, setRechecked] = useState<string | null>(null);
+  const recheckStarted = useRef<string | null>(null);
+  const [recheckedRef, setRecheckedRef] = useState<string | null>(null);
   const { refetch } = projects;
   useEffect(() => {
-    if (!missing || rechecked === routeRef) return;
-    setRechecked(routeRef);
-    void refetch();
-  }, [missing, rechecked, routeRef, refetch]);
+    if (!missing || recheckStarted.current === routeRef) return;
+    recheckStarted.current = routeRef;
+    void refetch().finally(() => setRecheckedRef(routeRef));
+  }, [missing, routeRef, refetch]);
 
   if (match?.kind === "ambiguous")
     return <ProjectNameChooser name={routeRef} matches={match.matches} search={search} />;
   if (match?.kind === "missing")
-    return projects.isFetching || rechecked !== routeRef ? (
+    return projects.isFetching || recheckedRef !== routeRef ? (
       <div className="flex flex-1 items-center justify-center">
         <Spinner aria-label="Loading project" />
       </div>
