@@ -2,9 +2,12 @@
 
 :class:`SqlProjectShareProvider` implements
 :class:`~omnigent.stores.project_store.access.ProjectAccessProvider` for servers
-that keep their own grants. A project's owner always holds ``LEVEL_OWNER``. A
-grant applies only while the project has turned Factory on, so turning it off
-falls back to owner-only access and turning it back on restores the grants.
+that keep their own grants. A grant is READ, EDIT or MANAGE, compared as ints;
+any other stored level, such as an older server's 5 for a commenter, reads as no
+access. A project's owner (``projects.user_id``) holds MANAGE without a grant: it's
+never stored or listed, and nobody can revoke or lower it. A grant applies only
+while the project has turned Factory on, so turning it off falls back to
+owner-only access and turning it back on restores the grants.
 """
 
 from __future__ import annotations
@@ -37,7 +40,6 @@ from omnigent.factory.ticket_store import DELETE_BATCH
 from omnigent.stores.project_store.access import (
     GRANTABLE_LEVELS,
     LEVEL_MANAGE,
-    LEVEL_OWNER,
     MAX_LEVELS_BATCH,
     Grant,
     Page,
@@ -63,7 +65,7 @@ def _batch(ids: Sequence[str]) -> list[str]:
 
 def _granted(level: int | None, owner_id: str | None, user_id: str, config: Any) -> int | None:
     """*user_id*'s stored grant on a project with this owner and stored *config*, if it
-    applies: a known level, not the owner, and the project has Factory on."""
+    applies: READ, EDIT or MANAGE, not the owner, and the project has Factory on."""
     if level not in GRANTABLE_LEVELS or owner_id == user_id:
         return None
     return level if factory_turned_on(decode_config(config)) else None
@@ -86,7 +88,7 @@ class SqlProjectShareProvider:
 
     def level(self, project: Project, user_id: str | None) -> int | None:
         if project.user_id == user_id:
-            return LEVEL_OWNER
+            return LEVEL_MANAGE
         if user_id is None or not factory_turned_on(project.config):
             return None
         with self._session("select_project_share") as session:
@@ -158,7 +160,10 @@ class SqlProjectShareProvider:
         )
 
     def grants(self, project: Project, *, after: str | None, limit: int) -> Page[Grant]:
-        """The project's stored grants by user id, including any that don't apply right now."""
+        """The project's stored grants by user id, including any that don't apply right now.
+
+        Rows with an unknown level, or naming the owner, are never listed.
+        """
         limit = _page_limit(limit)
         stmt = select(SqlProjectShare).where(
             SqlProjectShare.workspace_id == current_workspace_id(),
@@ -187,8 +192,9 @@ class SqlProjectShareProvider:
         The actor must own the project or hold ``LEVEL_MANAGE`` on it, checked on
         the locked project row.
 
-        :raises OmnigentError: ``INVALID_INPUT`` for an unknown level, a bad user id
-            or the owner; ``FORBIDDEN`` when the actor can't share the project;
+        :raises OmnigentError: ``INVALID_INPUT`` for a level other than READ, EDIT or
+            MANAGE, a bad user id, or the owner, whose MANAGE can't be granted or
+            lowered; ``FORBIDDEN`` when the actor can't share the project;
             ``NOT_FOUND`` when it no longer exists.
         """
         if level not in GRANTABLE_LEVELS:
@@ -271,7 +277,7 @@ class SqlProjectShareProvider:
         levels: dict[str, int] = {}
         for session_id, owner_id, config, stored in rows:
             if owner_id == user_id:
-                project_level = LEVEL_OWNER if factory_turned_on(decode_config(config)) else None
+                project_level = LEVEL_MANAGE if factory_turned_on(decode_config(config)) else None
             else:
                 project_level = _granted(stored, owner_id, user_id, config)
             if (level := session_level_via_project(project_level)) is not None:

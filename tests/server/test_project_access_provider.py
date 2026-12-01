@@ -125,6 +125,7 @@ def test_default_provider_bounds_its_inputs() -> None:
         provider.shared_with_me(BOB, after=None, limit=0)
     with pytest.raises(ValueError, match="limit must be positive"):
         provider.grants(_project(ALICE), after=None, limit=0)
+    assert provider.levels(["a" * 32] * MAX_LEVELS_BATCH, BOB) == {}
     with pytest.raises(ValueError, match=f"at most {MAX_LEVELS_BATCH}"):
         provider.levels(["a" * 32] * (MAX_LEVELS_BATCH + 1), BOB)
 
