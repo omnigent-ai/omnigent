@@ -489,6 +489,7 @@ from omnigent.stores.file_store import FileStore
 from omnigent.stores.host_store import Host, HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectStore
+from omnigent.stores.project_store.access import higher_level
 from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_PREFIX, public_profile
 from omnigent.telemetry import emit as _tel_emit
 from omnigent.telemetry.anon import anon_user_id as _tel_anon_user_id
@@ -1397,6 +1398,7 @@ def _build_session_list_item(
     harness: str | None = None,
     pull_request: SessionPullRequestSummary | None = None,
     pull_requests_synced: bool | None = None,
+    project_level: int | None = None,
 ) -> SessionListItem:
     """
     Assemble one :class:`SessionListItem` from a conversation row and
@@ -1443,12 +1445,15 @@ def _build_session_list_item(
         from the server's PR store; ``None`` when it has none.
     :param pull_requests_synced: Whether the server has imported the
         conversation's PRs, or ``None`` without PR storage.
+    :param project_level: The level the session's project gives *user_id*, if any.
     :returns: The assembled :class:`SessionListItem`.
     """
     # ``conv.agent_id`` is guaranteed non-None by the caller (sessions
     # only); assert for the type checker without a runtime branch.
     assert conv.agent_id is not None
     level = _permission_level_from_grants(user_id, grants, user_is_admin)
+    if project_level is not None:
+        level = higher_level(level, project_level)
     owner = _owner_from_grants(grants) if permissions_enabled else None
     # Owner-only, and the public link doesn't count: deployments can make every
     # new session public by default, which would mark every row.

@@ -32,15 +32,18 @@ from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
     AuthProvider,
     effective_admin,
+    level_satisfies,
     local_single_user_enabled,
 )
 from omnigent.server.permissions import (
     check_session_access,
+    project_level,
     resolved_allows,
     resolved_level,
 )
 from omnigent.stores import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.stores.project_store.access import higher_level
 
 _LEVEL_NAMES = {1: "read", 2: "edit", 3: "manage", 4: "owner"}
 
@@ -358,10 +361,16 @@ def require_access_and_level_sync(
                 code=ErrorCode.NOT_FOUND,
             )
 
+        via_project: int | None = None
         if conv.parent_conversation_id is None:
             # Top-level session: the access-governing grant lives on this same
-            # conversation, so reuse the rows already fetched — no extra reads.
-            allowed = resolved_allows(access, required_level)
+            # conversation, so reuse the rows already fetched, then add its project's.
+            via_project = project_level(user_id, conv, level)
+            if via_project is not None:
+                level = higher_level(level, via_project)
+            allowed = resolved_allows(access, required_level) or level_satisfies(
+                via_project, required_level
+            )
         else:
             # Sub-agent: access delegates to the parent chain. Defer to the
             # canonical recursive checker (its own reads); sub-agents are rare
@@ -379,7 +388,7 @@ def require_access_and_level_sync(
         # Denied — distinguish "has some access but not enough" (403) from
         # "no access at all" (404, to avoid leaking session existence).
         if conv.parent_conversation_id is None:
-            has_any = resolved_allows(access, 1)
+            has_any = resolved_allows(access, 1) or via_project is not None
         else:
             has_any = check_session_access(
                 user_id, conv.parent_conversation_id, 1, permission_store, conversation_store
