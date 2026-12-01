@@ -938,7 +938,7 @@ class _DatabricksTokenAuth(httpx.Auth):
         self, request: httpx.Request
     ) -> AsyncGenerator[httpx.Request, httpx.Response]:
         """Async twin of :meth:`sync_auth_flow`."""
-        self._apply_headers(request)
+        await asyncio.to_thread(self._apply_headers, request)
         response = yield request
         if _keyed_wrong_replica_candidate(request, response):
             await response.aread()
