@@ -169,7 +169,12 @@ fn dev_tls_files(dir: &Path) -> Result<(PathBuf, PathBuf)> {
         return Ok((cert, key));
     }
     // Missing or incomplete (a PEM deleted by hand, or a run killed mid-write): start over.
-    let _ = std::fs::remove_dir_all(dir);
+    match std::fs::remove_dir_all(dir) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(error).with_context(|| format!("removing {}", dir.display()));
+        }
+        _ => {}
+    }
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(dir)
@@ -441,17 +446,25 @@ mod tests {
         ));
         let dir = root.join("dev-tls");
         let (cert, key) = dev_tls_files(&dir).unwrap();
-        // The private key's dir is owner-only.
         assert_eq!(
             std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        assert!(std::fs::read_to_string(&cert)
-            .unwrap()
-            .contains("BEGIN CERTIFICATE"));
-        assert!(std::fs::read_to_string(&key)
-            .unwrap()
-            .contains("PRIVATE KEY"));
+        let openssl = |args: &[&str]| {
+            String::from_utf8(Command::new("openssl").args(args).output().unwrap().stdout).unwrap()
+        };
+        let (cert_path, key_path) = (cert.to_str().unwrap(), key.to_str().unwrap());
+        assert!(
+            openssl(&["x509", "-noout", "-ext", "subjectAltName", "-in", cert_path])
+                .contains("DNS:localhost, IP Address:127.0.0.1")
+        );
+        // The certificate belongs to the key next to it.
+        let public_key = openssl(&["pkey", "-pubout", "-in", key_path]);
+        assert!(public_key.contains("BEGIN PUBLIC KEY"));
+        assert_eq!(
+            openssl(&["x509", "-noout", "-pubkey", "-in", cert_path]),
+            public_key
+        );
         // A second run reuses the files, so the browser's certificate exception survives restarts.
         let created = std::fs::metadata(&cert).unwrap().modified().unwrap();
         dev_tls_files(&dir).unwrap();
@@ -499,7 +512,10 @@ mod tests {
         ));
         std::fs::write(&key, &winner_key).unwrap();
         drop(lock);
-        done_rx.recv().unwrap().unwrap();
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the waiter never finished after the lock was released")
+            .unwrap();
         // The waiter checked completeness under the lock, so it reused the pair untouched.
         assert_eq!(std::fs::read(&cert).unwrap(), winner_cert);
         assert_eq!(std::fs::read(&key).unwrap(), winner_key);
