@@ -33,6 +33,8 @@ from tests.e2e_ui.start_session._managed_replica_server import terminate
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _SANDBOX_OPTION = "Modal Sandbox"
 _AGENT_NAME = "hostless_attach_probe"
+_IMPORTED_QUESTION = "Why does the parser drop the last line?"
+_IMPORTED_ANSWER = "The loop stops one line early; I fixed the bound."
 
 
 @dataclass(frozen=True)
@@ -124,7 +126,7 @@ def sandbox_rig(
 
 
 def _create_hostless_session(rig: SandboxRig) -> str:
-    """A session no host or runner holds, as a half-finished switch leaves one."""
+    """A session no host or runner holds and whose agent can answer; imports can't run here."""
     response = httpx.post(
         f"{rig.base_url}/v1/sessions", json={"agent_id": rig.agent_id}, timeout=10, trust_env=False
     )
@@ -135,7 +137,12 @@ def _create_hostless_session(rig: SandboxRig) -> str:
 
 
 def _import_hostless_session(rig: SandboxRig) -> str:
-    """An imported transcript: it records its original directory but has no host."""
+    """
+    An imported conversation whose agent ran on another machine.
+
+    It keeps its history and the directory it had there, but has no host or runner,
+    so the page shows the red "Agent disconnected" pill.
+    """
     response = httpx.post(
         f"{rig.base_url}/v1/imports",
         json={
@@ -148,9 +155,18 @@ def _import_hostless_session(rig: SandboxRig) -> str:
                     "response_id": "resp_1",
                     "data": {
                         "role": "user",
-                        "content": [{"type": "input_text", "text": "carry this over"}],
+                        "content": [{"type": "input_text", "text": _IMPORTED_QUESTION}],
                     },
-                }
+                },
+                {
+                    "type": "message",
+                    "response_id": "resp_1",
+                    "data": {
+                        "role": "assistant",
+                        "agent": "claude",
+                        "content": [{"type": "output_text", "text": _IMPORTED_ANSWER}],
+                    },
+                },
             ],
         },
         timeout=30,
@@ -158,6 +174,24 @@ def _import_hostless_session(rig: SandboxRig) -> str:
     )
     assert response.status_code in (200, 201), response.text
     return response.json()["session_id"]
+
+
+def _open_disconnected_session(page: Page, rig: SandboxRig) -> str:
+    """Open an imported session with history and wait for its red disconnected pill."""
+    session_id = _import_hostless_session(rig)
+    page.goto(f"{rig.base_url}/c/{session_id}")
+    expect(page.get_by_text(_IMPORTED_ANSWER)).to_be_visible(timeout=30_000)
+    pill = page.get_by_test_id("disconnected-indicator")
+    expect(pill).to_be_visible(timeout=30_000)
+    expect(pill).to_contain_text("Agent disconnected")
+    return session_id
+
+
+def _open_switch_host(page: Page) -> None:
+    """Open "Switch host…" from the composer's host picker."""
+    page.get_by_test_id("composer-host-select").click()
+    expect(page.get_by_test_id("composer-host-menu")).to_contain_text("No host bound")
+    page.get_by_role("menuitem", name="Switch host…").click()
 
 
 def _release_provisioning(rig: SandboxRig) -> None:
@@ -193,10 +227,9 @@ def _wait_for_sandbox_binding(rig: SandboxRig, session_id: str, *, runner: bool)
 def test_resume_dialog_offers_new_sandbox_when_no_machine_is_online(
     page: Page, sandbox_rig: SandboxRig
 ) -> None:
-    """With none of the user's machines online, the resume dialog still offers a sandbox."""
-    session_id = _import_hostless_session(sandbox_rig)
-    page.goto(f"{sandbox_rig.base_url}/c/{session_id}")
-    page.get_by_test_id("disconnected-indicator").click(timeout=30_000)
+    """From the red pill, with none of the user's machines online, the dialog offers a sandbox."""
+    _open_disconnected_session(page, sandbox_rig)
+    page.get_by_test_id("disconnected-indicator").click()
 
     dialog = page.get_by_test_id("resume-dir-dialog")
     expect(dialog).to_be_visible()
@@ -208,12 +241,9 @@ def test_resume_dialog_offers_new_sandbox_when_no_machine_is_online(
 def test_switch_host_offers_sandbox_for_hostless_session(
     page: Page, sandbox_rig: SandboxRig
 ) -> None:
-    """ "Switch host…" on a session with no host offers a new sandbox, not a dead end."""
-    session_id = _create_hostless_session(sandbox_rig)
-    page.goto(f"{sandbox_rig.base_url}/c/{session_id}")
-    expect(page.get_by_test_id("composer-host-select")).to_be_visible(timeout=30_000)
-    page.get_by_test_id("composer-host-select").click()
-    page.get_by_role("menuitem", name="Switch host…").click()
+    """ "Switch host…" on the disconnected session offers a new sandbox, not a dead end."""
+    _open_disconnected_session(page, sandbox_rig)
+    _open_switch_host(page)
 
     dialog = page.get_by_test_id("switch-host-dialog")
     expect(dialog).to_be_visible()
@@ -224,7 +254,7 @@ def test_switch_host_offers_sandbox_for_hostless_session(
 
 def test_managed_host_request_attaches_hostless_session(sandbox_rig: SandboxRig) -> None:
     """The move endpoint binds a new sandbox to a session that has no host to move from."""
-    session_id = _create_hostless_session(sandbox_rig)
+    session_id = _import_hostless_session(sandbox_rig)
     with httpx.Client(base_url=sandbox_rig.base_url, timeout=10, trust_env=False) as client:
         response = client.post(
             f"/v1/sessions/{session_id}/managed-host", json={"sandbox_provider": "modal"}
@@ -245,8 +275,7 @@ def test_hostless_session_attaches_sandbox_and_answers_a_message(
     session_id = _create_hostless_session(sandbox_rig)
     page.goto(f"{sandbox_rig.base_url}/c/{session_id}")
     expect(page.get_by_test_id("composer-host-select")).to_be_visible(timeout=30_000)
-    page.get_by_test_id("composer-host-select").click()
-    page.get_by_role("menuitem", name="Switch host…").click()
+    _open_switch_host(page)
 
     dialog = page.get_by_test_id("switch-host-dialog")
     dialog.get_by_test_id("switch-host-select").click(timeout=10_000)
@@ -268,10 +297,9 @@ def test_hostless_session_attaches_sandbox_and_answers_a_message(
 def test_resume_dialog_attaches_sandbox_to_hostless_session(
     page: Page, sandbox_rig: SandboxRig
 ) -> None:
-    """Choosing the sandbox in the resume dialog binds the imported session to it."""
-    session_id = _import_hostless_session(sandbox_rig)
-    page.goto(f"{sandbox_rig.base_url}/c/{session_id}")
-    page.get_by_test_id("disconnected-indicator").click(timeout=30_000)
+    """Choosing the sandbox in the resume dialog binds the disconnected session to it."""
+    session_id = _open_disconnected_session(page, sandbox_rig)
+    page.get_by_test_id("disconnected-indicator").click()
 
     dialog = page.get_by_test_id("resume-dir-dialog")
     dialog.get_by_test_id("resume-dir-host-select").click(timeout=10_000)
