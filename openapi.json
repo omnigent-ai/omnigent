@@ -7776,7 +7776,7 @@
                 "type": "null"
               }
             ],
-            "description": "The window's value in the unit; null when unmeasured or without data.",
+            "description": "The value in the unit over the window's full UTC days, ending yesterday (for 7d, the trend's last_7_days); null when unmeasured or without data.",
             "title": "Value"
           },
           "why": {
@@ -7866,10 +7866,16 @@
                 "type": "null"
               }
             ],
+            "description": "The first full UTC day each KPI value covers; null for all time.",
             "title": "Since Day Utc"
           },
           "today_utc": {
             "title": "Today Utc",
+            "type": "string"
+          },
+          "until_day_utc": {
+            "description": "The last full UTC day each value covers: yesterday. Today shows in the trend's today until it ends.",
+            "title": "Until Day Utc",
             "type": "string"
           },
           "updated_at": {
@@ -7923,6 +7929,7 @@
           "window",
           "today_utc",
           "since_day_utc",
+          "until_day_utc",
           "generated_at",
           "revision",
           "updated_at",

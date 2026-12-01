@@ -21,6 +21,7 @@ from omnigent.server.project_kpis import (
     hours_to_final_stage,
     kpi_rows,
     kpi_status,
+    kpi_window,
     landed_items,
     landed_stage_index,
     load_series,
@@ -157,6 +158,71 @@ def test_daily_active_people_of_an_older_project_only_lose_today() -> None:
 
 def _day_start_epoch(day: str) -> int:
     return _epoch(f"{day}T00:00:00")
+
+
+def _kpi(metric: str, target: float, direction: str = "at_least") -> ProjectKpi:
+    return ProjectKpi(name=metric, metric=metric, why="w", target=target, direction=direction)
+
+
+def test_a_kpi_headline_covers_its_trends_full_days_never_today() -> None:
+    # NOW is Tuesday 2026-03-10 12:00 UTC: yesterday is Monday 03-09, 03-02 is 8 days back.
+    at = {day: _epoch(f"2026-{day}T10:00:00") for day in ("02-18", "03-02", "03-09", "03-10")}
+    series = {
+        "tickets_shipped": MetricSeries(
+            "distinct", items=[SeriesItem(at[day], f"t{day}", "ticket") for day in at]
+        ),
+        "spend_usd": MetricSeries(
+            "daily_sum",
+            items=[
+                SeriesItem(None, "root", "session", value=1_000_000, day_utc=f"2026-{day}")
+                for day in at
+            ],
+        ),
+        "time_to_merged_p90_hours": MetricSeries(
+            "p90",
+            items=[
+                SeriesItem(at[day], f"t{day}", "ticket", value=hours)
+                for day, hours in (("02-18", 5.0), ("03-02", 8.0), ("03-09", 2.0), ("03-10", 99.0))
+            ],
+        ),
+        "daily_active_humans": MetricSeries(
+            "weekday_mean", items=[SeriesItem(at[day], "ann", "person") for day in at]
+        ),
+    }
+    kpis = [
+        _kpi("tickets_shipped", 1),
+        _kpi("spend_usd", 1.5, "at_most"),
+        _kpi("time_to_merged_p90_hours", 24, "at_most"),
+        _kpi("daily_active_humans", 1),
+    ]
+    week = {row["metric"]: row for row in kpi_rows(kpis, series, status_period("7d", NOW))}
+    # 7d is the trend's 7 full days (03-03..03-09): only yesterday's items, never today's.
+    for row in week.values():
+        assert (row["value"], row["status"]) == (
+            row["trend"]["last_7_days"],
+            row["trend"]["status"],
+        )
+    assert {metric: row["value"] for metric, row in week.items()} == {
+        "tickets_shipped": 1,
+        "spend_usd": 1.0,
+        "time_to_merged_p90_hours": 2.0,
+        "daily_active_humans": 0.2,
+    }
+    # Today's p90 of 99h would miss the target; it shows only as today.
+    assert week["time_to_merged_p90_hours"]["trend"]["today"] == 99.0
+    month = {
+        row["metric"]: row["value"] for row in kpi_rows(kpis, series, status_period("30d", NOW))
+    }
+    # 30 full days (02-08..03-09) reach back to 02-18, still without today.
+    assert month["tickets_shipped"] == 3
+    assert month["spend_usd"] == 3.0
+    assert month["time_to_merged_p90_hours"] == 8.0
+    everything = kpi_rows(kpis, series, status_period("all", NOW))
+    assert everything[0]["value"] == 3
+    today = _epoch("2026-03-10T00:00:00")
+    assert kpi_window(status_period("7d", NOW)) == (today - 7 * DAY, today)
+    assert kpi_window(status_period("24h", NOW)) == (today - DAY, today)
+    assert kpi_window(status_period("all", NOW)) == (None, today)
 
 
 def test_rework_counts_backward_moves_and_reopens_in_the_window() -> None:
@@ -380,13 +446,12 @@ def test_trend_covers_seven_full_days_and_today() -> None:
     assert [day["day_utc"] for day in trend["days"]][-1] == "2026-03-10"
     assert len(trend["days"]) == 8
     assert (trend["last_7_days"], trend["today"], trend["status"]) == (1, 1, "missed")
-    # The 7d window includes today, so it sees both tickets.
-    assert tiles[0]["value"] == 2
+    # The headline covers the same 7 full days as the trend; today shows only as today.
+    assert (tiles[0]["value"], tiles[0]["status"]) == (1, "missed")
     spend_trend = tiles[1]["trend"]
     assert (spend_trend["last_7_days"], spend_trend["today"]) == (3.5, 9.99)
     assert spend_trend["status"] == "missed"
-    # The 7d window (from 2026-03-04) holds 2026-03-09 and today: $2.50 + $9.99.
-    assert tiles[1]["value"] == 12.49
+    assert (tiles[1]["value"], tiles[1]["status"]) == (3.5, "missed")
     # Undated merges count only without a lower bound, so not in the trend.
     assert (tiles[2]["trend"]["last_7_days"], tiles[2]["trend"]["status"]) == (1, "met")
     unmeasured = ProjectKpi(name="N", metric="none", why="w", not_measured_reason="Later.")
@@ -577,14 +642,16 @@ def test_drilldown_days_match_the_tile_and_list_what_is_left_out() -> None:
         (day["day_utc"], day["value"]) for day in tile["days"]
     ]
     assert all(day["items"] == day["value"] for day in result["days"])
-    assert result["total"] == 2
+    # The total is the tile's: its 7 full days. Today's merge is listed, not counted yet.
+    assert result["total"] == tile["last_7_days"] == 1
     twice = [row for row in result["items"] if row["id"] == "twice"]
     assert [(row["day_utc"], row["counted_in_total"]) for row in twice] == [
         ("2026-03-09", True),
         ("2026-03-08", False),
     ]
     assert [(row["id"], row["reason"]) for row in result["excluded"]] == [
-        ("born-done", "Created in a completed stage, never moved into it")
+        ("once", "Today: counted once the day ends"),
+        ("born-done", "Created in a completed stage, never moved into it"),
     ]
     # A member sees what's credited to them: the latest move decides.
     mine = drilldown(series["tickets_shipped"], inputs.period, "trend", "user:b@example.com")
@@ -621,9 +688,12 @@ async def test_status_items_endpoint_lists_tickets_with_titles(
     )
     assert response.status_code == 200, response.text
     body = response.json()
-    assert (body["total"], body["unit"], len(body["days"])) == (1, "count", 8)
+    # Shipped today: the day shows it, but the tile's total counts it once the day ends.
+    assert (body["total"], body["unit"], len(body["days"])) == (0, "count", 8)
     assert body["days"][-1]["items"] == 1
-    [row] = body["items"]
+    assert body["items"] == []
+    [row] = body["excluded"]
+    assert row["reason"] == "Today: counted once the day ends"
     assert (row["kind"], row["title"], row["member"]) == (
         "ticket",
         "Ship it",
@@ -736,9 +806,11 @@ async def test_a_role_has_its_own_kpis_set_by_the_owner_or_lead(
         assert moved.status_code == 200, moved.text
     await project_client.put(role_path, json={"kpis": [shipped_kpi]})
     await project_client.put(f"{path}/kpis", json={"kpis": [shipped_kpi]})
-    role_value = (await project_client.get(role_path)).json()["kpis"][0]["value"]
-    project_value = (await project_client.get(f"{path}/kpis")).json()["kpis"][0]["value"]
-    assert (role_value, project_value) == (1, 2)
+    role_kpi = (await project_client.get(role_path)).json()["kpis"][0]
+    project_kpi = (await project_client.get(f"{path}/kpis")).json()["kpis"][0]
+    # Shipped today, so the full-day value has none yet; today so far shows them.
+    assert (role_kpi["trend"]["today"], project_kpi["trend"]["today"]) == (1, 2)
+    assert (role_kpi["value"], project_kpi["value"]) == (0, 0)
 
 
 async def test_summary_and_insights_count_changes_landed_only_once_one_landed(

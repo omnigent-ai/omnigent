@@ -67,7 +67,9 @@ export interface ProjectKpis {
   project_id: string;
   window: ProjectStatusWindow;
   today_utc: string;
+  /** The first and last full UTC day each value covers; today waits until it ends. */
   since_day_utc: string | null;
+  until_day_utc?: string;
   generated_at: number;
   /** 0 when KPIs were never set. */
   revision: number;

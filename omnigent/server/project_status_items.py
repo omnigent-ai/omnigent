@@ -78,17 +78,22 @@ def drilldown(
     """
     since, since_day = range_bounds(range_id, period)
     until = period.until_epoch + 1
+    # A KPI tile counts its 7 full days; today's items are listed but wait until the day ends.
+    counted_until = _day_start(period.today_utc) if range_id == "trend" else until
     in_range = [item for item in series.items if item_in_range(item, since, until)]
     if series.kind == "distinct":
         # A key counts once, for whoever made its latest move in the range.
-        credited = _latest_per_key(in_range)
+        latest = _latest_per_key(in_range)
         if member is not None:
-            in_range = [item for item in in_range if credited[item.key].member == member]
-        total = aggregate(series.kind, in_range)
+            in_range = [item for item in in_range if latest[item.key].member == member]
+        counted = [item for item in in_range if item_in_range(item, since, counted_until)]
+        credited = _latest_per_key(counted)
+        total = aggregate(series.kind, counted)
     else:
         if member is not None:
             in_range = [item for item in in_range if item.member == member]
-        total = aggregate(series.kind, in_range)
+        counted = [item for item in in_range if item_in_range(item, since, counted_until)]
+        total = aggregate(series.kind, counted)
         credited = {}
     first_day = since_day or min(
         (day for item in in_range if (day := item_day(item)) is not None),
@@ -133,7 +138,7 @@ def drilldown(
         for item in sorted(in_range, key=lambda entry: item_epoch(entry) or 0):
             seen[(item_day(item), item.key)] = item
         for (_, key), item in seen.items():
-            rows.append({**_row(item, series.kind), "counted_in_total": credited[key] is item})
+            rows.append({**_row(item, series.kind), "counted_in_total": credited.get(key) is item})
     elif series.kind == "weekday_mean":
         # One row per person per day; weekend days are listed as left out.
         latest: dict[tuple[str | None, str], SeriesItem] = {}
@@ -154,6 +159,16 @@ def drilldown(
                 weekend.append({**_row(item, series.kind), "reason": reason})
     else:
         rows = [{**_row(item, series.kind), "counted_in_total": True} for item in in_range]
+    if counted_until < until and series.kind != "weekday_mean":
+        waiting = [row for row in rows if row["day_utc"] == period.today_utc]
+        rows = [row for row in rows if row["day_utc"] != period.today_utc]
+        weekend.extend(
+            {
+                **{key: value for key, value in row.items() if key != "counted_in_total"},
+                "reason": "Today: counted once the day ends",
+            }
+            for row in waiting
+        )
     rows.sort(key=lambda row: (row["day_utc"] or "", row["at"] or 0), reverse=True)
     excluded = [
         {**_row(entry.item, series.kind), "reason": entry.reason}

@@ -28,14 +28,17 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server.github_pr_status import pull_request_status
 from omnigent.server.project_kpis import (
+    DAY,
     LANDED_COMMIT_LABELS,
     KpiInputs,
     KpiStatus,
     MetricSeries,
     SeriesItem,
+    day_of,
     has_landed_commits,
     kpi_history_since,
     kpi_rows,
+    kpi_window,
     load_series,
     role_series,
 )
@@ -104,7 +107,8 @@ class ProjectKpiValue(BaseModel):
     direction: KpiDirection | None
     not_measured_reason: str | None
     value: float | None = Field(
-        description="The window's value in the unit; null when unmeasured or without data."
+        description="The value in the unit over the window's full UTC days, ending yesterday "
+        "(for 7d, the trend's last_7_days); null when unmeasured or without data."
     )
     sample_size: int | None = Field(
         description="Tickets behind a time-to-merged value; null for other metrics."
@@ -128,7 +132,13 @@ class ProjectKpis(BaseModel):
     )
     window: StatusWindow
     today_utc: str
-    since_day_utc: str | None
+    since_day_utc: str | None = Field(
+        description="The first full UTC day each KPI value covers; null for all time."
+    )
+    until_day_utc: str = Field(
+        description="The last full UTC day each value covers: yesterday. Today shows in the "
+        "trend's today until it ends."
+    )
     generated_at: int
     revision: int = Field(description="The current revision; 0 when KPIs were never set.")
     updated_at: int | None
@@ -405,6 +415,7 @@ def create_project_kpis_router(
         identity: ProjectIdentity | None = None,
     ) -> dict[str, Any]:
         period = status_period(window, now_epoch())
+        kpi_since, kpi_until = kpi_window(period)
         kpis = current.kpis if current else []
         inputs = inputs_for(request, project, period, user_id, kpi_history_since(period))
         series = load_series((kpi.metric for kpi in kpis), inputs)
@@ -420,7 +431,8 @@ def create_project_kpis_router(
             "identity_id": identity.id if identity is not None else None,
             "window": window,
             "today_utc": period.today_utc,
-            "since_day_utc": period.since_day_utc,
+            "since_day_utc": None if kpi_since is None else day_of(kpi_since),
+            "until_day_utc": day_of(kpi_until - DAY),
             "generated_at": period.until_epoch,
             "revision": current.revision if current else 0,
             "updated_at": current.created_at if current else None,

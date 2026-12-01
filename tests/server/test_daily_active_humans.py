@@ -138,8 +138,10 @@ async def test_kpis_and_insights_count_people_not_agents(
     assert items["total"] is None
     assert rows["daily_active_humans"]["value"] is None
     assert rows["daily_active_humans"]["status"] == "no_data"
-    # No spend recorded yet: $0 over the one finished ticket.
-    assert rows["spend_per_finished_ticket_usd"]["value"] == 0
+    # The ticket finished today, so the KPI's full days have none yet; Insights, which
+    # includes today, reads $0 over that one ticket.
+    assert rows["spend_per_finished_ticket_usd"]["value"] is None
+    assert rows["spend_per_finished_ticket_usd"]["status"] == "no_data"
     throughput = (await project_client.get(f"{path}/telemetry")).json()["throughput"]
     assert throughput["daily_active_humans"] == items["total"]
     assert throughput["spend_per_finished_ticket_usd"] == 0

@@ -175,6 +175,11 @@ def day_start(day_utc: str) -> int:
     return _day_start(day_utc)
 
 
+def day_of(epoch: int) -> str:
+    """The UTC day ``YYYY-MM-DD`` that *epoch* falls in."""
+    return datetime.fromtimestamp(epoch, tz=UTC).date().isoformat()
+
+
 def _in_range(epoch: int | None, since: int | None, until: int) -> bool:
     if epoch is None:
         return since is None
@@ -621,11 +626,27 @@ def _covering(period: StatusPeriod, trend_since_day: str) -> StatusPeriod:
     )
 
 
+#: How many full UTC days each window's KPI values cover, ending yesterday; ``None`` is all.
+KPI_WINDOW_DAYS: dict[str, int | None] = {"24h": 1, "7d": 7, "30d": 30, "all": None}
+
+
+def kpi_window(period: StatusPeriod) -> tuple[int | None, int]:
+    """``[since, until)`` a KPI's value covers: the window's full UTC days, ending yesterday.
+
+    Today waits until it ends, so a 7-day KPI covers exactly its trend's 7 full days and the
+    headline, status and trend never disagree.
+    """
+    until = _day_start(period.today_utc)
+    days = KPI_WINDOW_DAYS.get(period.window)
+    return (None if days is None else until - days * DAY), until
+
+
 def kpi_history_since(period: StatusPeriod) -> int | None:
     """The earliest moment a KPI request needs: its window's start or the trend's."""
-    if period.since_epoch is None:
+    since = kpi_window(period)[0]
+    if since is None:
         return None
-    return min(period.since_epoch, _day_start(trend_since_day(period.today_utc)))
+    return min(since, _day_start(trend_since_day(period.today_utc)))
 
 
 def trend_since_day(today_utc: str) -> str:
@@ -837,12 +858,19 @@ def kpi_trend(
 def kpi_rows(
     kpis: list[ProjectKpi], series: dict[str, MetricSeries], period: StatusPeriod
 ) -> list[dict[str, Any]]:
-    """Each KPI with its metric's label, unit, window value, status and trend, in order."""
+    """Each KPI with its metric's label, unit, value over :func:`kpi_window`, status and trend."""
+    since, until = kpi_window(period)
     rows = []
     for position, kpi in enumerate(kpis):
         metric = KPI_METRICS_BY_ID.get(kpi.metric)
         metric_series = series.get(kpi.metric)
-        value = None if metric_series is None else window_value(metric_series, period)
+        if metric_series is None:
+            value = None
+        elif metric_series.window_value is not None:
+            # A source with only a window total can't be split by day.
+            value = metric_series.window_value
+        else:
+            value = series_value(metric_series, since, until)
         rows.append(
             {
                 "position": position,

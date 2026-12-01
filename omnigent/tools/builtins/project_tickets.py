@@ -842,8 +842,9 @@ class GetProjectKpis(BaseModel):
     model_config = ConfigDict(extra="forbid")
     window: Literal["24h", "7d", "30d", "all"] = Field(
         default="7d",
-        description="The UTC window values are measured over, as on the Summary; 24h is the "
-        "rolling last 24 hours (spend counts whole UTC days it touches).",
+        description="The full UTC days each KPI value covers, ending yesterday: 24h is "
+        "yesterday, 7d the 7 days the Summary's KPI tiles show, 30d the last 30. Today "
+        "isn't counted until it ends; each KPI's trend shows it as today.",
     )
     role: str | None = _KPI_ROLE
 
@@ -866,6 +867,11 @@ class SysProjectKpisGetTool(_TicketTool):
 
 
 class GetProjectTelemetry(GetProjectKpis):
+    window: Literal["24h", "7d", "30d", "all"] = Field(
+        default="7d",
+        description="The UTC window values are measured over, as on the Summary; 24h is the "
+        "rolling last 24 hours (spend counts whole UTC days it touches).",
+    )
     series: Literal["daily"] | None = Field(
         default=None,
         description="daily adds per-day tickets filed and finished, open tickets, changes "

@@ -37,9 +37,16 @@ const KIND_LABEL: Record<ProjectStatusItem["kind"], string> = {
   person: "Person",
 };
 
+/** The UTC day before `day` ("YYYY-MM-DD"). */
+function dayBefore(day: string): string {
+  const date = new Date(`${day}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() - 1);
+  return date.toISOString().slice(0, 10);
+}
+
 function rangeText(items: ProjectStatusItems): string {
   if (items.range === "trend")
-    return `the 7 full UTC days from ${items.since_day_utc} plus today (${items.today_utc})`;
+    return `the 7 full UTC days ${items.since_day_utc} to ${dayBefore(items.today_utc)}, as on the tile; today (${items.today_utc}) is listed but counts once it ends`;
   return items.since_day_utc
     ? `${items.since_day_utc} to ${items.today_utc}, UTC`
     : `all time to ${items.today_utc}, UTC`;
