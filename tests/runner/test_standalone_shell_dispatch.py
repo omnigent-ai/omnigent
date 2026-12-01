@@ -126,7 +126,11 @@ async def test_real_standalone_shells_preserve_a_single_file_helper(
         )
         result = json.loads(
             await execute(
-                "sys_os_shell", {"command": "pwd; cat note.txt created.txt", "timeout": 10}
+                "sys_os_shell",
+                {
+                    "command": "pwd; cat note.txt created.txt; printf shell > shell-created.txt",
+                    "timeout": 10,
+                },
             )
         )
         assert result["exit_code"] == 0, result
@@ -164,6 +168,13 @@ async def test_real_standalone_shells_preserve_a_single_file_helper(
         assert {
             item["status"] for item in changes.list_changed_files("standalone-shell", limit=10)
         } == {"created", "modified"}
+        await poll_until_async(
+            lambda: any(
+                item["path"] == "shell-created.txt" and item["status"] == "created"
+                for item in changes.list_changed_files("standalone-shell", limit=10)
+            ),
+            timeout_s=5,
+        )
     finally:
         try:
             for child in backgrounds:
@@ -204,6 +215,7 @@ async def test_real_standalone_failures_keep_the_file_helper_and_never_replay(
     task = None
     lease = None
     child_pid = None
+    ordinary_child: psutil.Process | None = None
     detached: list[psutil.Process] = []
     effect = ending.removeprefix("detached-")
     reply_lost = threading.Event()
@@ -288,6 +300,7 @@ async def test_real_standalone_failures_keep_the_file_helper_and_never_replay(
             ), "The captured tree must include a non-direct child that owns a separate session"
         elif ending != "lost":
             child_pid = int(ready.read_text())
+            ordinary_child = psutil.Process(child_pid)
         if ending == "owner-lost":
             assert child_pid is not None
             await poll_until_async(cleanup_started.is_set, timeout_s=5)
@@ -336,7 +349,8 @@ async def test_real_standalone_failures_keep_the_file_helper_and_never_replay(
             await asyncio.gather(task, return_exceptions=True)
         if lease is not None:
             await lease.release(reusable=False)
-        for child in detached:
+        cleanup_targets = detached if ordinary_child is None else [ordinary_child, *detached]
+        for child in cleanup_targets:
             with contextlib.suppress(psutil.NoSuchProcess):
                 child.kill()
         await registry.cleanup_session("standalone-shell")
