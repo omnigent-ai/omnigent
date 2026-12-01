@@ -10,7 +10,7 @@ control, and the composer renders the server's reconnect error inline.
 
 The e2e harness binds a real *online* ``openai-agents`` runner, not a native
 one with a sleeping sandbox, so the server-side auto-wake path itself is covered
-by ``tests/server/integration/test_sessions_compact.py``. Here the browser's
+by ``tests/server/integration/test_session_host_launch.py``. Here the browser's
 view is patched into a native-wrapper session and the compact ``POST`` is
 intercepted to return the exact 503 envelope the server change produces, so the
 test exercises the real client ``/compact`` → error-render path.

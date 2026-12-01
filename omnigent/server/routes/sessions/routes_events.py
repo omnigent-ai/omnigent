@@ -1605,13 +1605,14 @@ def register_events_routes(
             await _require_access_and_level(
                 user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
             )
-        starts_turn = body.type in _TURN_STARTING_EVENT_TYPES or (
+        is_claude_sdk_compact = (
             body.type == _COMPACT_TYPE
             and await asyncio.to_thread(
                 _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
             )
             == "claude-sdk"
         )
+        starts_turn = body.type in _TURN_STARTING_EVENT_TYPES or is_claude_sdk_compact
         # Checked and marked with no await between, so an input and a
         # ``/clear`` moving the session cannot both proceed. Covers saved
         # startup inputs too, which are dispatched without ``in_flight``.
@@ -2067,9 +2068,9 @@ def register_events_routes(
             """
             Relaunch a disconnected-but-wakeable runner for a control event.
 
-            A native-terminal /compact must run in the vendor TUI, so when no
-            runner is bound we wake it the same way the message-dispatch path
-            does (resume a managed sandbox / relaunch the runner on its still-
+            A native-terminal or claude-sdk /compact must run on the runner,
+            so when no runner is bound we wake it the same way the
+            message-dispatch path does (resume a managed sandbox / relaunch the runner on its still-
             online host), wait for the tunnel to connect, then re-run the
             session-init handshake and relay so the forwarded control reaches
             a live harness. Returns the (possibly re-read) conversation row and
@@ -2157,14 +2158,10 @@ def register_events_routes(
             _refreshed = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if _refreshed is not None:
                 wake_conv = _refreshed
-            # Bring the terminal + transcript forwarder up before the control
-            # is injected, mirroring the message-dispatch relaunch path.
-            # suppress_recovery_turn=True: unlike the message path (which
-            # suppresses because the server already persisted a pending message
-            # the runner's history load would otherwise start a recovery turn
-            # for), /compact persists nothing — so there is no pending item to
-            # trigger recovery. Suppression is a harmless no-op here; kept for
-            # parity so a wake never spuriously starts a turn.
+            # Bring the session (and any terminal + transcript forwarder) up
+            # before the control is sent, mirroring the message-dispatch path.
+            # Recovery is suppressed so the wake itself never starts a turn
+            # that the control (e.g. a claude-sdk /compact turn) would race.
             await _ensure_runner_session_initialized(
                 session_id,
                 wake_conv,
@@ -2524,10 +2521,9 @@ def register_events_routes(
             # "Control events dispatch on the runner"): forward /compact
             # to the bound runner first, regardless of harness. The
             # runner dispatches by harness — native harnesses inject
-            # /compact into the vendor TUI and return 200 on success or
-            # 5xx on failure. SDK harnesses return 204 (no-op) because
-            # their context is controlled entirely by the vendor harness.
-            # A 4xx/5xx from the runner is surfaced as an error.
+            # /compact into the vendor TUI, and claude-sdk accepts it as a
+            # /compact turn; both return 200 when handled or 5xx on
+            # failure. Other SDK harnesses return 204 (unsupported).
             # TUI budget, not the 5s default: the claude-native handler
             # drives a delivery-verified slash-command inject, and a timeout
             # here would surface as an error mid-TUI-compact.
@@ -2537,53 +2533,38 @@ def register_events_routes(
                 {"type": _COMPACT_TYPE},
                 timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S,
             )
-            if runner_result is not None and runner_result.status_code == 200:
-                return {"queued": False}
-            if runner_result is not None and runner_result.status_code != 204:
-                raise OmnigentError(
-                    f"Compaction failed: runner returned {runner_result.status_code}",
-                    code=ErrorCode.INTERNAL_ERROR,
-                )
-            # ``runner_result is None`` means no runner was reachable. For a
-            # native-terminal session /compact MUST run in the vendor TUI —
-            # falling through to server-side in-process compaction is wrong
-            # (it wouldn't compact the terminal's own context) and errors for
-            # a harness that declares no LLM model. A disconnected-but-wakeable
-            # session (runner_asleep / host_asleep) should wake and compact
-            # just like sending a message does, so relaunch the runner the same
-            # way the message-dispatch path does, then retry the forward once.
-            if runner_result is None and _is_native_terminal_session(conv):
+            # No runner was reachable. Only the runner can compact a native or
+            # claude-sdk session, so wake it the way sending a message does,
+            # then retry the forward once.
+            if runner_result is None and (
+                is_claude_sdk_compact or _is_native_terminal_session(conv)
+            ):
                 conv, woke_client = await _wake_bound_runner_for_control(conv)
                 if woke_client is not None:
-                    # Same TUI-inject budget as the initial forward: a
-                    # just-relaunched runner is the slow case (cold pane, just
-                    # advertised), and the claude-native injector's worst case
-                    # (~16s) exceeds the 5s default — a timeout there returns
-                    # None and would wrongly fall through to the "reconnect"
-                    # 503 while Claude Code is actually compacting.
+                    # A just-relaunched runner is the slow case (cold pane),
+                    # so keep the TUI-inject budget; a timeout would wrongly
+                    # report "reconnect" while the harness is compacting.
                     runner_result = await _forward_session_change_to_runner(
                         session_id,
                         runner_router,
                         {"type": _COMPACT_TYPE},
                         timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S,
                     )
-                    if runner_result is not None and runner_result.status_code == 200:
-                        return {"queued": False}
-                    if runner_result is not None and runner_result.status_code != 204:
-                        raise OmnigentError(
-                            f"Compaction failed: runner returned {runner_result.status_code}",
-                            code=ErrorCode.INTERNAL_ERROR,
-                        )
-                # Native session that couldn't be woken (host offline) — the
-                # runner is the only thing that can compact it, so surface a
-                # clear "reconnect first" error rather than falling through to
-                # in-process compaction (which fails with a confusing
-                # no-LLM-model message).
+                # These harnesses compact on the runner, so a woken runner that
+                # can't (204, e.g. its session failed to initialize) is not ready.
+                if runner_result is None or runner_result.status_code == 204:
+                    raise OmnigentError(
+                        "Can't compact this session while its runner is offline. "
+                        "Reconnect the session (send a message to wake it), then "
+                        "run /compact again.",
+                        code=ErrorCode.RUNNER_UNAVAILABLE,
+                    )
+            if runner_result is not None and runner_result.status_code == 200:
+                return {"queued": False}
+            if runner_result is not None and runner_result.status_code != 204:
                 raise OmnigentError(
-                    "Can't compact this session while its runner is offline. "
-                    "Reconnect the session (send a message to wake it), then "
-                    "run /compact again.",
-                    code=ErrorCode.RUNNER_UNAVAILABLE,
+                    f"Compaction failed: runner returned {runner_result.status_code}",
+                    code=ErrorCode.INTERNAL_ERROR,
                 )
             raise OmnigentError(
                 "/compact is not available for this session type.",

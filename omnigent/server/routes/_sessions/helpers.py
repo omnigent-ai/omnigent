@@ -8264,10 +8264,9 @@ async def _forward_session_change_to_runner_impl(
       the previous selection; in-process harnesses re-read the persisted
       value at the next turn boundary.
     * Explicit ``compact`` — the caller inspects the returned status
-      to decide whether the runner handled the control (claude-native,
-      200) or the Omnigent server must run its own in-process compaction
-      (204 / no runner). See the ``compact`` branch in
-      :func:`post_event`.
+      to decide whether the runner handled the control (native harnesses
+      and claude-sdk, 200), does not support it (204), or was unreachable
+      (``None``). See the ``compact`` branch in :func:`post_event`.
 
     Mirrors the interrupt-forward fallback chain: prefer the per-
     session router binding, fall back to the global runner client
