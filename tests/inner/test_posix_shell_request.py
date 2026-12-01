@@ -40,6 +40,81 @@ def _policy(cwd: Path) -> SandboxPolicy:
     )
 
 
+@pytest.mark.parametrize("failure", ["rejected", "partial", "owner-lost", "owner-partial"])
+def test_bootstrap_retires_the_command_on_admission_failure_or_owner_loss(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str
+) -> None:
+    token = "a" * 64
+    config = {
+        "token": token,
+        "argv": ["/bin/sh", "-c", "true"],
+        "cwd": str(tmp_path),
+        "env": {},
+        "separate_group": True,
+    }
+    frames = [json.dumps(config).encode() + b"\n"]
+    if failure == "rejected":
+        frames.append(b"reject\n")
+    elif failure == "partial":
+        frames.extend([f"admit:{token[:12]}".encode(), b""])
+    else:
+        frames.append(f"admit:{token}\n".encode())
+        if failure == "owner-partial":
+            frames.append(f"complete:{token[:12]}".encode())
+        frames.append(b"")
+    control = Mock(spec=socket.socket)
+    control.recv.side_effect = frames
+    command = Mock(spec=bootstrap._CommandGroup)
+    command.aborted = False
+    prepare = Mock(return_value=(command, "utf-8"))
+    signal_handler = Mock()
+    abort_group = Mock(side_effect=SystemExit("simulated group termination"))
+    release_output = Mock()
+    owner = Mock()
+    watchers = []
+
+    def watch_owner(*, target, name, daemon):
+        assert name == "shell-owner" and daemon
+        watchers.append(target)
+        return owner
+
+    # Execute the actual watcher at the command's wait, with no background scheduling.
+    command.wait_status.side_effect = lambda: watchers[0]()
+    monkeypatch.setattr(
+        bootstrap,
+        "os",
+        SimpleNamespace(getpid=lambda: 713260, getpgrp=lambda: 713260, path=bootstrap.os.path),
+    )
+    monkeypatch.setattr(bootstrap.signal, "signal", signal_handler)
+    monkeypatch.setattr(bootstrap, "_CAN_PIN_COMMAND", True)
+    monkeypatch.setattr(bootstrap, "_prepare_command", prepare)
+    monkeypatch.setattr(bootstrap, "_abort_group", abort_group)
+    monkeypatch.setattr(bootstrap, "_release_output", release_output)
+    monkeypatch.setattr(
+        bootstrap,
+        "threading",
+        SimpleNamespace(Event=threading.Event, Lock=threading.Lock, Thread=watch_owner),
+    )
+    owner_lost = failure.startswith("owner-")
+    with pytest.raises(SystemExit if owner_lost else ConnectionError):
+        bootstrap._run(control)
+    prepare.assert_called_once_with(control, token, config["argv"], str(tmp_path), {}, True, None)
+    control.sendall.assert_called_once_with(f"ready:{token}:utf-8\n".encode())
+    command.close.assert_called_once_with(normal=False)
+    release_output.assert_not_called()
+    if owner_lost:
+        owner.start.assert_called_once_with()
+        command.start.assert_called_once_with()
+        command.wait_status.assert_called_once_with()
+        command.abort.assert_called_once_with()
+        abort_group.assert_called_once_with()
+    else:
+        assert not watchers
+        command.start.assert_not_called()
+        command.wait_status.assert_not_called()
+        abort_group.assert_not_called()
+
+
 def test_bootstrap_releases_nonowning_output_descriptors_before_waiting_for_completion() -> None:
     import os
 
@@ -499,6 +574,52 @@ def test_standalone_results_keep_configuration_private_and_retire_before_reaping
         max_chars=17,
     )
     case.capture.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("failure", ["spawn", "cancel-before-run"])
+def test_failure_before_launcher_attachment_closes_resources_without_admission(
+    monkeypatch: pytest.MonkeyPatch,
+    launch_case: SimpleNamespace,
+    tmp_path: Path,
+    failure: str,
+) -> None:
+    case = launch_case
+    pairs = []
+    selectors = []
+    socketpair = socket.socketpair
+    selector_factory = shell_request.selectors.DefaultSelector
+
+    def allocate_pair():
+        pair = socketpair()
+        pairs.extend(pair)
+        return pair
+
+    def allocate_selector():
+        selector = selector_factory()
+        selectors.append(selector)
+        return selector
+
+    monkeypatch.setattr(shell_request.socket, "socketpair", allocate_pair)
+    monkeypatch.setattr(shell_request.selectors, "DefaultSelector", allocate_selector)
+    case.spawn.side_effect = OSError("launcher creation failed")
+    if failure == "cancel-before-run":
+        case.request.cancel()
+    with pytest.raises(RequestCancelled if failure == "cancel-before-run" else OSError):
+        _launch(case, tmp_path)
+    assert not case.request.admitted and not case.command_started
+    assert case.config is case.admission is case.peer is case.thread is None
+    case.capture_factory.assert_not_called()
+    shell_request.remember_process_group.assert_not_called()
+    shell_request.refresh_process_tree.assert_not_called()
+    case.process.wait.assert_not_called()
+    assert case.events == []
+    if failure == "cancel-before-run":
+        case.spawn.assert_not_called()
+        assert not pairs and not selectors
+    else:
+        case.spawn.assert_called_once()
+        assert len(pairs) == 2 and all(stream.fileno() == -1 for stream in pairs)
+        assert len(selectors) == 1 and selectors[0].get_map() is None
 
 
 @pytest.mark.parametrize(
