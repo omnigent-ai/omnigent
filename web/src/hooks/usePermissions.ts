@@ -1,6 +1,6 @@
 import { useLoadedConversations } from "@/hooks/useSidebarData";
 /**
- * TanStack Query hooks for session and automation permissions CRUD.
+ * TanStack Query hooks for session, automation and workflow permissions CRUD.
  * Wraps the fetch functions in `permissionsApi.ts`.
  */
 
@@ -26,19 +26,21 @@ import {
   isOwnerLevel,
   listAutomationPermissions,
   listPermissions,
+  listGadgetPermissions,
+  listWorkflowPermissions,
   revokePermission,
   revokeSharePermission,
 } from "@/lib/permissionsApi";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { useSession } from "./useSession";
+import type { Session } from "@/lib/types";
 
 /** Every session's grants list, which also names the automation managing it. */
 const SESSION_PERMISSIONS_KEY = ["permissions"] as const;
 
 function permissionsKey(target: ShareTarget) {
-  return target.kind === "session"
-    ? ([...SESSION_PERMISSIONS_KEY, target.id] as const)
-    : (["automation-permissions", target.id] as const);
+  if (target.kind === "session") return [...SESSION_PERMISSIONS_KEY, target.id] as const;
+  return [`${target.kind}-permissions`, target.id] as const;
 }
 
 function sessionOwnerKey(sessionId: string) {
@@ -50,10 +52,12 @@ function grantListQuery(rawTarget: ShareTarget | null, enabled: boolean) {
   const target = rawTarget?.kind === "session" && isTempConvId(rawTarget.id) ? null : rawTarget;
   return queryOptions<GrantList>({
     queryKey: target ? permissionsKey(target) : [...SESSION_PERMISSIONS_KEY, ""],
-    queryFn: () =>
-      target!.kind === "session"
-        ? listPermissions(target!.id)
-        : listAutomationPermissions(target!.id),
+    queryFn: () => {
+      if (target!.kind === "session") return listPermissions(target!.id);
+      if (target!.kind === "workflow") return listWorkflowPermissions(target!.id);
+      if (target!.kind === "gadget") return listGadgetPermissions(target!.id);
+      return listAutomationPermissions(target!.id);
+    },
     enabled: enabled && !!target,
   });
 }
@@ -106,6 +110,8 @@ function invalidateAfterShareChange(qc: QueryClient, target: ShareTarget): void 
   void qc.invalidateQueries({ queryKey: permissionsKey(target) });
   // The server shares an automation's continued session at once.
   if (target.kind === "automation") invalidateSessionGrants(qc);
+  // A change can be the viewer's own access, which every open view of the gadget shows.
+  if (target.kind === "gadget") void qc.invalidateQueries({ queryKey: ["gadgets"] });
   void qc.invalidateQueries({ queryKey: ["conversations"] });
   void qc.invalidateQueries({ queryKey: ["project-sessions"] });
   void qc.invalidateQueries({ queryKey: PINNED_CONVERSATIONS_KEY });
@@ -113,7 +119,8 @@ function invalidateAfterShareChange(qc: QueryClient, target: ShareTarget): void 
 
 /**
  * Grant or update a permission. Invalidates the grants and session lists on
- * success. An automation is shared at read access whatever `level` says.
+ * success. An automation or a workflow is shared at read access whatever `level` says;
+ * a gadget at the level given.
  */
 export function useGrantPermission(target: ShareTarget) {
   const qc = useQueryClient();
@@ -127,7 +134,11 @@ export function useGrantPermission(target: ShareTarget) {
       level: number;
       ensureMinimum?: boolean;
     }): Promise<ShareGrant> => {
-      if (target.kind === "automation") return grantSharePermission(target, userId, LEVEL_READ);
+      if (target.kind === "gadget")
+        return ensureMinimum
+          ? grantSharePermission(target, userId, level, true)
+          : grantSharePermission(target, userId, level);
+      if (target.kind !== "session") return grantSharePermission(target, userId, LEVEL_READ);
       return ensureMinimum
         ? grantPermission(target.id, userId, level, true)
         : grantPermission(target.id, userId, level);
@@ -141,9 +152,9 @@ export function useRevokePermission(target: ShareTarget) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (userId: string) =>
-      target.kind === "automation"
-        ? revokeSharePermission(target, userId)
-        : revokePermission(target.id, userId),
+      target.kind === "session"
+        ? revokePermission(target.id, userId)
+        : revokeSharePermission(target, userId),
     onSuccess: () => invalidateAfterShareChange(qc, target),
   });
 }
@@ -182,4 +193,47 @@ export function useCanStartSideChat(
   return session?.sideChatAllowed ?? (!isLoading && isOwnerLevel(permissionLevel));
 }
 
+/**
+ * Whether the viewer holds the owner grant on the session's root, as the server decides
+ * it for side chats (no admin bypass). `null` while loading or from a server that doesn't say.
+ */
+export function useIsSessionOwner(sessionId: string | null | undefined): boolean | null {
+  const { session } = useSession(sessionId);
+  return session?.sideChatAllowed ?? null;
+}
+
 export type { GrantList, Permission, ShareGrant, ShareTarget };
+
+/**
+ * Who may change a session's pull requests: on a shared session only its owner, since
+ * every change runs as the owner's code-host account or speaks for the session. "unknown"
+ * while the session loads, so neither the controls nor the owner-only note flash.
+ */
+export type PullRequestChangeAccess = "owner" | "not_owner" | "unknown";
+/**
+ * The server's answer for whether the viewer owns the session's root (its owner grant, never
+ * an admin flag; everyone where permissions are off), sent as `side_chat_allowed`. Older
+ * servers fall back to the viewer's own level.
+ */
+export function pullRequestChangeAccess(
+  session: Pick<Session, "sideChatAllowed" | "permissionLevel"> | null | undefined,
+  isLoading: boolean,
+): PullRequestChangeAccess {
+  if (!session) return isLoading ? "unknown" : "not_owner";
+  const owner = session.sideChatAllowed ?? isOwnerLevel(session.permissionLevel ?? null);
+  return owner ? "owner" : "not_owner";
+}
+/** {@link pullRequestChangeAccess} for `sessionId`. */
+export function usePullRequestChangeAccess(sessionId: string): PullRequestChangeAccess {
+  const { session, isLoading } = useSession(sessionId);
+  return pullRequestChangeAccess(session, isLoading);
+}
+/**
+ * The one gate for changing a session's pull requests here, through its machine or this
+ * Mac alike: edit access, held by the session's owner.
+ */
+export function useCanChangePullRequests(sessionId: string): boolean {
+  const canEdit = useCanEdit(sessionId);
+  const access = usePullRequestChangeAccess(sessionId);
+  return canEdit && access === "owner";
+}

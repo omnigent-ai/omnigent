@@ -291,13 +291,21 @@ describe.each([
   "scheduled_task_harness_settings",
   "scheduled_task_approval_skipping_modes",
   "scheduled_task_subhour",
+  "scheduled_task_subhour_new_sandbox",
   "scheduled_task_trigger_headers",
   "scheduled_task_sandbox_workspaces",
   "scheduled_task_inbox",
   "scheduled_task_sharing",
   "scheduled_task_shared_with_me",
+  "scheduled_task_run_pull_requests",
   "proactive_agent_available",
   "session_create_workflow_id",
+  "scheduled_task_workflow_id",
+  "workflow_sharing",
+  "gadget_sharing",
+  "gadget_copy",
+  "gadget_templates",
+  "gadget_template_links",
 ] as const)("resolveServerInfo %s", (capability) => {
   it.each([
     [true, true],
@@ -612,14 +620,15 @@ describe("picker curation", () => {
   });
 });
 
-describe("resolveServerInfo scheduled_task_worktrees", () => {
-  it.each([
-    [true, true],
-    [undefined, false],
-    ["true", false],
-  ])("requires explicit support (%s)", async (advertised, expected) => {
-    expect((await probe({ scheduled_task_worktrees: advertised })).scheduled_task_worktrees).toBe(
-      expected,
-    );
-  });
-});
+describe.each(["scheduled_task_worktrees", "scheduled_task_notifications"] as const)(
+  "resolveServerInfo %s",
+  (flag) => {
+    it.each([
+      [true, true],
+      [undefined, false],
+      ["true", false],
+    ])("requires explicit support (%s)", async (advertised, expected) => {
+      expect((await probe({ [flag]: advertised }))[flag]).toBe(expected);
+    });
+  },
+);

@@ -8,20 +8,31 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
 import type { Session } from "@/lib/types";
-import { FALLBACK_SERVER_INFO } from "./capabilities";
+import { FALLBACK_SERVER_INFO, SHARING_OFF_REASON } from "./capabilities";
 import * as identity from "./identity";
 import {
+  LEGACY_AUTOMATION_RECREATE_REASON,
+  LEGACY_AUTOMATION_SHARE_REASON,
+  LEVEL_EDIT,
   LEVEL_OWNER,
+  LEVEL_READ,
+  automationShareDisabledReason,
+  canBrowseWorkspaceFiles,
   canShareAutomation,
   derivePermissionLevel,
   grantPermission,
   grantSharePermission,
   isOwnerLevel,
+  isPermissionLevelPending,
   listAutomationPermissions,
+  listGadgetPermissions,
   listPermissions,
+  listWorkflowPermissions,
   revokePermission,
   revokeSharePermission,
   sharedAutomationsListed,
+  gadgetSharingAvailable,
+  workflowSharingAvailable,
   workspaceSharingBlocked,
 } from "./permissionsApi";
 
@@ -138,6 +149,69 @@ describe("grantPermission", () => {
       ensure_minimum: true,
     });
     expect(result.level).toBe(2);
+  });
+
+  it("asks for at least a level on a gadget and returns the higher grant kept", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ user_id: "bob", gadget_id: "g1", level: 3, display_name: "Bob" }),
+    );
+
+    const result = await grantSharePermission({ kind: "gadget", id: "g1" }, "bob", 1, true);
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toContain("/v1/gadgets/g1/permissions");
+    expect(init.method).toBe("PUT");
+    expect(JSON.parse(init.body as string)).toEqual({
+      user_id: "bob",
+      level: 1,
+      ensure_minimum: true,
+    });
+    expect(result.level).toBe(3);
+  });
+
+  it("follows every page of a gadget's grants", async () => {
+    const grant = (userId: string) => ({
+      user_id: userId,
+      gadget_id: "app-1",
+      level: 2,
+      display_name: userId,
+    });
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse({ permissions: [grant("a@example.com")], next_cursor: "c1" }),
+      )
+      .mockResolvedValueOnce(
+        mockResponse({ permissions: [grant("b@example.com")], next_cursor: null }),
+      );
+
+    const grants = await listGadgetPermissions("app-1");
+
+    const urls = fetchMock.mock.calls.map((call) => String(call[0]));
+    expect(urls[0]).toMatch(/\/v1\/gadgets\/app-1\/permissions$/);
+    expect(urls[1]).toMatch(/\/v1\/gadgets\/app-1\/permissions\?after=c1$/);
+    expect(grants.permissions.map((item) => item.user_id)).toEqual([
+      "a@example.com",
+      "b@example.com",
+    ]);
+  });
+
+  it("grants and revokes access to a gadget", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse({ user_id: "team", gadget_id: "app-1", level: 1, display_name: "Team" }),
+      )
+      .mockResolvedValueOnce(mockResponse(null, { status: 204 }));
+
+    const granted = await grantSharePermission({ kind: "gadget", id: "app-1" }, "team", 1);
+    await revokeSharePermission({ kind: "gadget", id: "app-1" }, "a b");
+
+    expect(granted.level).toBe(1);
+    const [, put] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(put.method).toBe("PUT");
+    expect(JSON.parse(put.body as string)).toEqual({ user_id: "team", level: 1 });
+    const [deleteUrl, del] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(String(deleteUrl)).toMatch(/\/v1\/gadgets\/app-1\/permissions\/a%20b$/);
+    expect(del.method).toBe("DELETE");
   });
 
   it("PUTs /v1/sessions/{id}/permissions with user_id and level", async () => {
@@ -399,6 +473,84 @@ describe("automation permissions", () => {
   );
 });
 
+describe("workflow permissions", () => {
+  const workflow = { kind: "workflow", id: "a".repeat(32) } as const;
+  const path = `/v1/workflows/${"a".repeat(32)}/permissions`;
+
+  it("lists every page of a workflow's grants, then shares and unshares one", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse({
+          permissions: [
+            {
+              user_id: "alice@example.com",
+              workflow_id: workflow.id,
+              level: 1,
+              display_name: "Alice",
+            },
+          ],
+          next_cursor: "alice@example.com",
+        }),
+      )
+      .mockResolvedValueOnce(mockResponse({ permissions: [], next_cursor: null }))
+      .mockResolvedValueOnce(
+        mockResponse({ user_id: "bob@example.com", workflow_id: workflow.id, level: 1 }),
+      )
+      .mockResolvedValueOnce(mockResponse(null, { status: 204 }));
+
+    const grants = await listWorkflowPermissions(workflow.id);
+    expect(grants.permissions.map((grant) => grant.display_name)).toEqual(["Alice"]);
+    await grantSharePermission(workflow, "bob@example.com", 1);
+    await revokeSharePermission(workflow, "bob@example.com");
+
+    expect(fetchMock.mock.calls.map(([url, init]) => [url, init?.method ?? "GET"])).toEqual([
+      [path, "GET"],
+      [`${path}?after=alice%40example.com`, "GET"],
+      [path, "PUT"],
+      [`${path}/bob%40example.com`, "DELETE"],
+    ]);
+    expect(JSON.parse(fetchMock.mock.calls[2]![1].body as string)).toEqual({
+      user_id: "bob@example.com",
+      level: 1,
+    });
+  });
+
+  it("surfaces the server's refusal of a workflow saved before sharing", async () => {
+    const message =
+      "This workflow was saved before sharing was available. Clone it, then share the copy.";
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ error: { code: "forbidden", message } }, { ok: false, status: 403 }),
+    );
+    await expect(grantSharePermission(workflow, "bob@example.com", 1)).rejects.toThrow(message);
+  });
+});
+
+describe("workflowSharingAvailable", () => {
+  const sharing = { ...FALLBACK_SERVER_INFO, workflow_sharing: true };
+  it.each([
+    ["a multi-user server that shares workflows", sharing, true],
+    ["a single-user server", { ...sharing, single_user: true }, false],
+    ["a server without workflow sharing", FALLBACK_SERVER_INFO, false],
+    ["a server still loading", "loading" as const, false],
+  ])("answers for %s", (_label, info, expected) => {
+    expect(workflowSharingAvailable(info)).toBe(expected);
+  });
+});
+
+describe("gadgetSharingAvailable", () => {
+  const sharing = { ...FALLBACK_SERVER_INFO, features: { gadgets: true }, gadget_sharing: true };
+  it.each([
+    ["a multi-user server that keeps gadget grants", sharing, true],
+    ["a server that says it keeps no gadget grants", { ...sharing, gadget_sharing: false }, false],
+    ["a server that doesn't say", { ...sharing, gadget_sharing: undefined }, false],
+    ["a single-user server", { ...sharing, single_user: true }, false],
+    ["a server without gadgets", { ...sharing, features: {} }, false],
+    ["a server still loading", "loading" as const, false],
+  ])("answers for %s", (_label, info, expected) => {
+    expect(gadgetSharingAvailable(info)).toBe(expected);
+  });
+});
+
 describe("canShareAutomation", () => {
   const sharing = { ...FALLBACK_SERVER_INFO, scheduled_task_sharing: true };
   const owner = "alice@example.com";
@@ -411,6 +563,26 @@ describe("canShareAutomation", () => {
     ["a server still loading", "loading" as const, owner, false],
   ])("answers for %s", (_label, info, viewerId, expected) => {
     expect(canShareAutomation(info, viewerId, owner)).toBe(expected);
+  });
+});
+
+describe("automationShareDisabledReason", () => {
+  const off = { ...FALLBACK_SERVER_INFO, sharing_mode: "off" as const };
+  const cloning = { ...FALLBACK_SERVER_INFO, scheduled_task_clone: true };
+  it.each([
+    ["a shareable automation", FALLBACK_SERVER_INFO, true, undefined],
+    ["an older server's automation", FALLBACK_SERVER_INFO, undefined, undefined],
+    ["a legacy automation", cloning, false, LEGACY_AUTOMATION_SHARE_REASON],
+    [
+      "a legacy automation on a server that can't clone",
+      FALLBACK_SERVER_INFO,
+      false,
+      LEGACY_AUTOMATION_RECREATE_REASON,
+    ],
+    ["sharing off", off, true, SHARING_OFF_REASON],
+    ["sharing off and a legacy automation", off, false, SHARING_OFF_REASON],
+  ])("explains %s", (_label, info, shareable, expected) => {
+    expect(automationShareDisabledReason(info, { shareable })).toBe(expected);
   });
 });
 
@@ -532,6 +704,63 @@ describe("derivePermissionLevel — resolution order", () => {
   });
 });
 
+describe("isPermissionLevelPending", () => {
+  const session = { permissionLevel: null } as Session;
+  const row = (permission_level: number | null) => ({ permission_level }) as Conversation;
+
+  it.each([
+    [
+      "pending while the snapshot loads and the row has no level",
+      null,
+      true,
+      null,
+      "conv_test",
+      true,
+      true,
+    ],
+    [
+      "pending when the snapshot failed before the list loaded",
+      null,
+      false,
+      null,
+      "conv_test",
+      false,
+      true,
+    ],
+    [
+      "known once the snapshot says null (owner by default)",
+      session,
+      false,
+      null,
+      "conv_test",
+      true,
+      false,
+    ],
+    ["known when the row carries a level", null, true, row(2), "conv_test", true, false],
+    [
+      "known when the list loaded without the session (read-only)",
+      null,
+      false,
+      null,
+      "conv_test",
+      true,
+      false,
+    ],
+    ["not pending without a conversation", null, false, null, undefined, false, false],
+    [
+      "pending on a new chat's temp id before its session exists",
+      null,
+      false,
+      null,
+      "temp:abc",
+      true,
+      true,
+    ],
+  ] as const)("%s", (_label, snap, loading, conv, id, listLoaded, pending) => {
+    expect(isPermissionLevelPending(snap, loading, conv, id, listLoaded)).toBe(pending);
+  });
+});
+
 describe("isOwnerLevel — owner boundary", () => {
   it("treats the owner level and above as owner", () => {
     expect(isOwnerLevel(LEVEL_OWNER)).toBe(true);
@@ -571,5 +800,30 @@ describe("authenticatedFetch integration", () => {
     expect(spy).toHaveBeenCalledTimes(3);
 
     spy.mockRestore();
+  });
+});
+
+describe("canBrowseWorkspaceFiles", () => {
+  const session = (permissionLevel: number | null, shareWorkspaceFiles?: boolean) => ({
+    permissionLevel,
+    shareWorkspaceFiles,
+  });
+
+  it("lets editors read the workspace's files, with or without sharing", () => {
+    expect(canBrowseWorkspaceFiles(session(LEVEL_EDIT, false))).toBe(true);
+    expect(canBrowseWorkspaceFiles(session(LEVEL_OWNER))).toBe(true);
+  });
+
+  it("lets a viewer read them only when the owner shared files", () => {
+    expect(canBrowseWorkspaceFiles(session(LEVEL_READ, true))).toBe(true);
+    expect(canBrowseWorkspaceFiles(session(LEVEL_READ, false))).toBe(false);
+    expect(canBrowseWorkspaceFiles(session(LEVEL_READ))).toBe(false);
+  });
+
+  it("reads nothing until the session is known, then follows its level", () => {
+    expect(canBrowseWorkspaceFiles(null)).toBe(false);
+    expect(canBrowseWorkspaceFiles(undefined)).toBe(false);
+    // A loaded session without a level has permissions off, as in single-user mode.
+    expect(canBrowseWorkspaceFiles(session(null, false))).toBe(true);
   });
 });

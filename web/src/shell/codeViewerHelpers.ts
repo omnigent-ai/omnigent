@@ -1,8 +1,10 @@
 // Pure helpers for CodeViewer: file-type detection and DOM→offset mapping.
 // No React imports — these are plain functions, easy to unit-test in isolation.
 
+import type { Element as HastElement, ElementContent, Root } from "hast";
 import type { BundledLanguage } from "shiki";
 import type { ResolvedThemeMode } from "@/components/theme/themeMode";
+import { isVideoFile } from "@/lib/video";
 
 // ---------------------------------------------------------------------------
 // Shared selection type
@@ -79,6 +81,72 @@ export function hasRawHtmlNode(node: HastNode): boolean {
   return node.type === "raw" || (node.children?.some(hasRawHtmlNode) ?? false);
 }
 
+/** Top-level elements per `content-visibility` chunk of a deferred Markdown preview. */
+export const MARKDOWN_CHUNK_BLOCKS = 32;
+const MARKDOWN_BLOCK_ESTIMATE_REM = 2.5;
+
+/**
+ * Rehype plugin: wrap every run of {@link MARKDOWN_CHUNK_BLOCKS} top-level elements in
+ * `<div data-md-chunk>` so one `content-visibility` box covers many blocks, not one each.
+ */
+export function rehypeChunkBlocks() {
+  return (tree: Root) => {
+    const chunks: HastElement[] = [];
+    let current: ElementContent[] = [];
+    let blocks = 0;
+    const flush = () => {
+      if (current.length === 0) return;
+      chunks.push({
+        type: "element",
+        tagName: "div",
+        properties: {
+          dataMdChunk: "",
+          style: `contain-intrinsic-size:auto ${blocks * MARKDOWN_BLOCK_ESTIMATE_REM}rem`,
+        },
+        children: current,
+      });
+      current = [];
+      blocks = 0;
+    };
+    // A Markdown tree has no doctype, so every root child can sit inside a div.
+    for (const node of tree.children as ElementContent[]) {
+      current.push(node);
+      if (node.type === "element") blocks += 1;
+      if (blocks === MARKDOWN_CHUNK_BLOCKS) flush();
+    }
+    flush();
+    tree.children = chunks;
+  };
+}
+
+/**
+ * LRU of built values bounded by entry count and by the total length of their keys (for a
+ * rendered preview the key holds its source, so this caps the source kept alive). A build
+ * that throws caches nothing; a key longer than `maxSize` is built but not kept.
+ */
+export function createLruCache<V>(maxEntries: number, maxSize: number) {
+  const entries = new Map<string, V>();
+  let size = 0;
+  return (key: string, build: () => V): V => {
+    if (entries.has(key)) {
+      const hit = entries.get(key) as V;
+      entries.delete(key);
+      entries.set(key, hit);
+      return hit;
+    }
+    const value = build();
+    if (key.length > maxSize) return value;
+    entries.set(key, value);
+    size += key.length;
+    for (const oldest of entries.keys()) {
+      if (entries.size <= maxEntries && size <= maxSize) break;
+      entries.delete(oldest);
+      size -= oldest.length;
+    }
+    return value;
+  };
+}
+
 export type PreviewableViewMode = "editor" | "preview" | "source";
 
 /**
@@ -91,6 +159,7 @@ export function resolveFileViewMode({
   largeMarkdown,
   largeMarkdownVisitMode,
   deepLinkedComment,
+  previewHidesComments = false,
   preference,
 }: {
   isPreviewable: boolean;
@@ -100,9 +169,12 @@ export function resolveFileViewMode({
   largeMarkdownVisitMode?: "preview" | "source";
   /** A ?comment= link targets this file and needs a surface that shows anchors. */
   deepLinkedComment: boolean;
+  /** The preview can't show comment anchors (a data table), so such a link opens source. */
+  previewHidesComments?: boolean;
   preference: PreviewableViewMode;
 }): PreviewableViewMode {
   if (!isPreviewable) return "source";
+  if (deepLinkedComment && previewHidesComments) return "source";
   if (lang === "markdown" && largeMarkdown) {
     if (largeMarkdownVisitMode) return largeMarkdownVisitMode;
     return deepLinkedComment || preference === "source" ? "source" : "preview";
@@ -791,4 +863,15 @@ export function lineOverlapsSelection(
   for (let i = 0; i < lineIdx; i++) lineStart += rawLines[i].length + 1;
   const lineEnd = lineStart + rawLines[lineIdx].length;
   return start <= lineEnd && end > lineStart;
+}
+
+/** Files a diff can't show as text: images, PDFs, video, 3D models, other binaries. */
+export function hasNoTextDiff(path: string): boolean {
+  return (
+    isBinaryPath(path) ||
+    isImageFile(path) ||
+    isPdfFile(path) ||
+    isVideoFile(path) ||
+    isModelFile(path)
+  );
 }

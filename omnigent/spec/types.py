@@ -417,6 +417,7 @@ class ApiKeyAuth:
     :param base_url: Optional OpenAI-compatible endpoint URL,
         e.g. ``"https://my-gateway.example.com/v1"``. When omitted,
         the default ``https://api.openai.com/v1`` is used.
+    :param source_env_names: Credential environment names retained before expansion.
     """
 
     # Required: the resolved API key value (env-var refs expanded at parse time).
@@ -424,6 +425,8 @@ class ApiKeyAuth:
     # Optional: custom endpoint; None means use the default OpenAI endpoint.
     base_url: str | None = None
     type: Literal["api_key"] = "api_key"
+    # Original credential env refs survive expansion for child-process scrubbing.
+    source_env_names: tuple[str, ...] = field(default=(), repr=False, compare=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -887,9 +890,10 @@ class ToolGroupsConfig:
     """
     Which framework-owned tool groups an agent advertises.
 
-    Every group defaults to ``True``: groups register on every agent unless
-    the spec opts out under a top-level ``tool_groups:`` block (a mapping of
-    group name to boolean). Trimming a group the agent cannot use keeps the
+    Every group except ``files`` defaults to ``True``: groups register on every
+    agent unless the spec opts out under a top-level ``tool_groups:`` block (a
+    mapping of group name to boolean). ``files`` is off until an agent opts in
+    with ``files: true``. Trimming a group the agent cannot use keeps the
     advertised tool payload under a strict provider's byte limit and stops a
     small model from picking an irrelevant tool.
 
@@ -906,6 +910,11 @@ class ToolGroupsConfig:
         which write to and read the owner's Inbox. The runner also drops them
         unless the server offers the Inbox to the session's owner.
     :param memory: The ``memory_*`` long-term memory tools (5).
+    :param files: ``sys_files_upload``, ``sys_files_list`` and ``sys_files_download``,
+        which share workspace files through the session's file store. Off by
+        default.
+    :param gadgets: The ``sys_gadget_*`` tools (13), which build and run gadgets.
+        The runner also drops them unless the server enables the ``gadgets`` feature.
     """
 
     browser: bool = True
@@ -917,6 +926,8 @@ class ToolGroupsConfig:
     projects: bool = True
     user_inbox: bool = True
     memory: bool = True
+    files: bool = False
+    gadgets: bool = True
 
 
 @dataclass
@@ -1579,16 +1590,11 @@ class AgentSpec:  # type: ignore[explicit-any]  # params: dict[str, Any] field (
     :param timers: Whether the LLM-callable timer builtins
         (``sys_timer_set``, ``sys_timer_cancel``) are
         registered. YAML key is ``timers:``. **Defaults to
-        ``False``** to match the legacy inner-stack default at
-        ``omnigent/inner/datamodel.py::AgentDef.timers`` —
-        agents opt into the timer surface explicitly. Step 10
-        of the harness contract migration adds the AP-side
-        port; firings durable across server restarts via the
-        the legacy background-timer workflow (the inner
-        stack uses in-memory asyncio tasks; Omnigent supersedes that
-        with a workflow per timer pinned to the timer_id). See
-        ``designs/SERVER_HARNESS_CONTRACT.md`` §Timers and
-        step 10.
+        ``True``**, like ``omnigent/inner/datamodel.py::AgentDef.timers``;
+        an agent drops the tools with ``timers: false``. A timer of at
+        least two minutes in a top-level session is saved on the
+        server, and others run in the runner (see
+        ``omnigent/tools/builtins/timer.py``).
     :param spawn: Whether the agent may spawn child sessions
         OUTSIDE any declared sub-agent list: registers
         ``sys_session_create`` (launch an existing agent by id or
@@ -1672,7 +1678,7 @@ class AgentSpec:  # type: ignore[explicit-any]  # params: dict[str, Any] field (
     # egress_rules so generic network access cannot authorize credentials.
     model_egress: list[str] | None = None
     terminals: dict[str, TerminalEnvSpec] | None = None
-    timers: bool = False
+    timers: bool = True
     spawn: bool = False
     tool_groups: ToolGroupsConfig = field(default_factory=ToolGroupsConfig)
     # Not read from YAML: the runner clears it when the server's memory backend

@@ -59,6 +59,7 @@ from omnigent.server.managed_hosts import (
     ManagedSandboxConfig,
     ManagedSandboxDeployment,
     RepoWorkspace,
+    build_owner_launcher,
     host_resume_supported,
     launch_managed_host,
     managed_repo_labels,
@@ -424,6 +425,10 @@ def test_parse_valid_daytona_config_builds_parameterized_factory(
             "daytona": {
                 "image": "docker.io/me/omnigent-host:latest",
                 "env": ["OPENAI_API_KEY", "GIT_TOKEN"],
+                "cpu": 4,
+                "memory": 8,
+                "disk": 20,
+                "auto_delete_interval": 60,
             },
         }
     )
@@ -437,15 +442,17 @@ def test_parse_valid_daytona_config_builds_parameterized_factory(
     assert cfg.launcher_factory() is fake
     assert fake.image == "docker.io/me/omnigent-host:latest"
     assert fake.env == ["OPENAI_API_KEY", "GIT_TOKEN"]
+    assert (fake.cpu, fake.memory, fake.disk) == (4, 8, 20)
+    assert fake.auto_delete_interval == 60
 
 
 def test_parse_daytona_without_section_defaults(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    `provider: daytona` + `server_url` is a complete config: image and
-    env are optional and reach the launcher as None (its own env-var
-    fallbacks / official-image default apply).
+    `provider: daytona` + `server_url` is a complete config: image,
+    env and sizing are optional and reach the launcher as None (its own
+    env-var fallbacks / official-image and size defaults apply).
     """
     cfg = parse_sandbox_config({"provider": "daytona", "server_url": "https://s.example.com"})
     assert cfg is not None
@@ -455,6 +462,7 @@ def test_parse_daytona_without_section_defaults(
     assert cfg.launcher_factory() is fake
     assert fake.image is None
     assert fake.env is None
+    assert (fake.cpu, fake.memory, fake.disk, fake.auto_delete_interval) == (None,) * 4
 
 
 def test_parse_valid_blaxel_config_builds_parameterized_factory(
@@ -1883,6 +1891,27 @@ def test_parse_microsandbox_public_server_keeps_explicit_host_ports(
         (
             {"provider": "daytona", "server_url": "https://s", "daytona": {"env": ["", "X"]}},
             "sandbox.daytona.env",
+        ),
+        (
+            {"provider": "daytona", "server_url": "https://s", "daytona": {"memory": 0}},
+            "sandbox.daytona.memory",
+        ),
+        (
+            {"provider": "daytona", "server_url": "https://s", "daytona": {"cpu": "4"}},
+            "sandbox.daytona.cpu",
+        ),
+        (
+            {
+                "provider": "daytona",
+                "server_url": "https://s",
+                "daytona": {"auto_delete_interval": -1},
+            },
+            "sandbox.daytona.auto_delete_interval",
+        ),
+        # A typo would otherwise be ignored and silently keep the default size.
+        (
+            {"provider": "daytona", "server_url": "https://s", "daytona": {"momory": 8}},
+            "sandbox.daytona",
         ),
         # blaxel section present but malformed.
         ({"provider": "blaxel", "server_url": "https://s", "blaxel": "x"}, "sandbox.blaxel"),
@@ -3741,6 +3770,62 @@ class _ReusedIdFakeLauncher(FakeSandboxLauncher):
         return name
 
 
+class _OwnerRecordingLauncher(FakeSandboxLauncher):
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.events: list[tuple[str, str | None]] = []
+
+    def bind_owner(self, owner: str) -> None:
+        self.events.append(("bind_owner", owner))
+
+    def provision(self, name: str) -> str:
+        self.events.append(("provision", None))
+        return super().provision(name)
+
+
+async def test_launch_binds_owner_before_provision(db_uri: str) -> None:
+    host_store = HostStore(db_uri)
+
+    def _register(invocation: HostStartInvocation) -> None:
+        host_store.upsert_on_connect(
+            host_id=invocation.host_id, name=invocation.host_name, user_id=_OWNER
+        )
+
+    fake = _OwnerRecordingLauncher(on_host_start=_register)
+    await launch_managed_host(config=_injected_config(fake), owner=_OWNER, host_store=host_store)
+
+    assert fake.events[:2] == [("bind_owner", _OWNER), ("provision", None)]
+
+
+async def test_relaunch_binds_the_host_owner(db_uri: str) -> None:
+    host_store = HostStore(db_uri)
+    host_owner = "bob@example.com"
+
+    def _register(invocation: HostStartInvocation) -> None:
+        host_store.upsert_on_connect(
+            host_id=invocation.host_id, name=invocation.host_name, user_id=host_owner
+        )
+
+    fake = _OwnerRecordingLauncher(on_host_start=_register)
+    config = _injected_config(fake)
+    first = await launch_managed_host(config=config, owner=host_owner, host_store=host_store)
+    gen1 = host_store.get_host(first.host_id)
+    assert gen1 is not None
+    assert gen1.user_id == host_owner
+
+    fake.events.clear()
+    await relaunch_managed_host(config=config, host=gen1, host_store=host_store)
+
+    assert fake.events[-2:] == [("bind_owner", host_owner), ("provision", None)]
+
+
+def test_build_owner_launcher_tolerates_launcher_without_bind_owner() -> None:
+    duck = SimpleNamespace(provider="duck")
+    entry = SimpleNamespace(launcher_factory=lambda: duck)
+
+    assert build_owner_launcher(entry, None, _OWNER) is duck
+
+
 async def test_relaunch_rejects_pending_reused_id_then_allows_retry(
     db_uri: str, monkeypatch
 ) -> None:
@@ -4357,6 +4442,82 @@ async def test_run_managed_wake_forwards_recorded_repo(
         [parse_repo_workspace(raw_repo)] if raw_repo is not None and raw_repo != "bad" else []
     )
     assert tracker.get("conv_1") is None
+
+
+@pytest.mark.parametrize(
+    ("resume_preserves_host", "hint"),
+    [
+        (False, "Sign the sandbox host in again, then retry."),
+        (False, None),
+        (True, "Sign the sandbox host in again, then retry."),
+    ],
+)
+async def test_wake_rendezvous_reports_sandbox_host_that_cannot_register(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, resume_preserves_host: bool, hint: str | None
+) -> None:
+    """A message waiting on a wake whose host cannot register is not told it is provisioning."""
+    from omnigent.errors import OmnigentError
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes._sessions.helpers import _await_settled_managed_launch
+    from tests._helpers.polling import poll_until_async
+
+    host_store = HostStore(db_uri)
+    host_signs_in = threading.Event()
+    host_signs_in.set()
+
+    def _register(invocation: HostStartInvocation) -> None:
+        if host_signs_in.is_set():
+            host_store.upsert_on_connect(
+                host_id=invocation.host_id, name=invocation.host_name, user_id=_OWNER
+            )
+
+    fake = _IsloFakeLauncher(
+        on_host_start=_register, can_resume=True, resume_preserves_host=resume_preserves_host
+    )
+    monkeypatch.setattr(fake, "host_online_failure_hint", lambda _sandbox_id: hint)
+    config = _injected_config(fake)
+    first = await launch_managed_host(config=config, owner=_OWNER, host_store=host_store)
+    # The sandbox keeps running, but its host has lost the login it registers with.
+    host_signs_in.clear()
+    host_store.set_offline(first.host_id)
+    monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_HOST_ONLINE_TIMEOUT_S", 60)
+    monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S", 0.5)
+    tracker = ManagedLaunchTracker()
+    tracker.begin("conv-wake")
+    state = tracker.get("conv-wake")
+    assert state is not None
+    with pytest.raises(OmnigentError, match="still provisioning"):
+        await _await_settled_managed_launch(state)
+
+    conv = SimpleNamespace(inference_snapshot=None, labels={}, host_id=first.host_id)
+    wake = asyncio.create_task(
+        orchestration._run_managed_wake(
+            session_id="conv-wake",
+            conv=conv,
+            sandbox_config=config,
+            tracker=tracker,
+            conversation_store=SimpleNamespace(get_conversation=lambda _sid: conv),
+            host_store=host_store,
+            host_registry=None,
+            tunnel_registry=None,
+        )
+    )
+    try:
+        await poll_until_async(
+            lambda: fake.resumed if resume_preserves_host else len(fake.host_starts) == 2
+        )
+        with pytest.raises(OmnigentError) as error:
+            await _await_settled_managed_launch(state)
+    finally:
+        wake.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await wake
+    assert fake.resumed == ["sb-fake-1"]
+    assert state.host_online_failure_hint is None
+    unconnected = "The host in the session's managed sandbox has not connected to the server"
+    assert error.value.message == (
+        f"{unconnected} — {hint}" if hint else f"{unconnected} yet; try again shortly"
+    )
 
 
 async def test_host_resume_supported_requires_resumable_matching_launcher(db_uri: str) -> None:
@@ -6597,9 +6758,9 @@ async def test_concurrent_relaunch_messages_kick_a_single_launch(
     # above, which this test stubs False forever — so a fixed-turn hold made the
     # test fail for a reason unrelated to the invariant.
     #
-    # Hold until the racer has demonstrably checked instead. Three reads are the
-    # whole exchange: the winner checks and re-reads after kicking, and the racer
-    # checks once and rendezvouses.
+    # Hold until the racer has demonstrably checked instead. Four reads are the
+    # whole exchange: the winner checks, re-reads after the routing guard and again
+    # after kicking, and the racer checks once and rendezvouses.
     raced = asyncio.Event()
     reads = 0
     tracker_get = tracker.get
@@ -6607,7 +6768,7 @@ async def test_concurrent_relaunch_messages_kick_a_single_launch(
     def _counting_get(session_id: str) -> ManagedLaunch | None:
         nonlocal reads
         reads += 1
-        if reads >= 3:
+        if reads >= 4:
             raced.set()
         return tracker_get(session_id)
 
@@ -6665,6 +6826,94 @@ async def test_concurrent_relaunch_messages_kick_a_single_launch(
     assert engaged == [True, True]
     assert len(calls) == 1
     assert calls[0]["agent_id"] == builtin.id
+
+
+async def test_unattended_relaunch_backs_off_after_failed_launches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    An automation does not relaunch a sandbox whose launches keep failing.
+
+    Each failure doubles the wait an unattended caller must sit out; a user's
+    message still relaunches at once, and a success clears the streak.
+    """
+    from omnigent.errors import OmnigentError
+    from omnigent.server.managed_hosts import unattended_relaunch_backoff_s
+    from omnigent.server.routes._sessions import orchestration
+
+    monkeypatch.setattr(orchestration, "host_resume_supported", lambda *a, **k: False)
+    now = [1000.0]
+    tracker = ManagedLaunchTracker(clock=lambda: now[0])
+    outcomes = ["fail", "fail", "fail", "succeed", "fail"]
+    launches: list[str] = []
+
+    async def _launch(**kwargs: object) -> None:
+        session_id = str(kwargs["session_id"])
+        outcome = outcomes[len(launches)]
+        launches.append(outcome)
+        if outcome == "fail":
+            tracker.fail(session_id, "managed host did not come online within 720s")
+        else:
+            tracker.finish(session_id)
+
+    monkeypatch.setattr(orchestration, "_run_managed_launch", _launch)
+    dead_host = SimpleNamespace(
+        sandbox_provider="modal", user_id=_OWNER, status="offline", updated_at=0
+    )
+    app_state = SimpleNamespace(
+        host_store=SimpleNamespace(get_host=lambda _hid: dead_host, is_online=lambda _hid: False),
+        sandbox_config=SimpleNamespace(configs=()),
+        managed_launches=tracker,
+        agent_store=None,
+        host_registry=None,
+        tunnel_registry=None,
+    )
+    conv = SimpleNamespace(labels={}, host_id="host_1", agent_id=None)
+
+    async def _relaunch(*, unattended: bool) -> bool:
+        try:
+            return await orchestration._maybe_relaunch_managed_sandbox(
+                session_id="conv_1",
+                conv=conv,
+                app_state=app_state,
+                conversation_store=SimpleNamespace(),
+                unattended=unattended,
+            )
+        finally:
+            await asyncio.gather(*list(orchestration._managed_launch_tasks))
+
+    with pytest.raises(OmnigentError, match="failed to launch"):
+        await _relaunch(unattended=True)
+    with pytest.raises(OmnigentError, match=r"1 time\(s\) in a row.*another 15 min"):
+        await _relaunch(unattended=True)
+    assert launches == ["fail"]
+
+    # A user's message is not held back, and its failure doubles the wait.
+    with pytest.raises(OmnigentError, match="failed to launch"):
+        await _relaunch(unattended=False)
+    now[0] += 15 * 60 + 1
+    with pytest.raises(OmnigentError, match=r"2 time\(s\) in a row.*another 15 min"):
+        await _relaunch(unattended=True)
+    assert launches == ["fail", "fail"]
+
+    # Once the wait passes, an automation tries again; a success clears the streak.
+    now[0] += 15 * 60
+    with pytest.raises(OmnigentError, match="failed to launch"):
+        await _relaunch(unattended=True)
+    now[0] += 60 * 60 + 1
+    assert await _relaunch(unattended=True) is True
+    with pytest.raises(OmnigentError, match="failed to launch"):
+        await _relaunch(unattended=True)
+    with pytest.raises(OmnigentError, match=r"1 time\(s\) in a row"):
+        await _relaunch(unattended=True)
+    assert launches == ["fail", "fail", "fail", "succeed", "fail"]
+    # The wait never grows past four hours however long the sandbox stays broken.
+    assert [unattended_relaunch_backoff_s(n) for n in (4, 5, 6, 50)] == [
+        7200.0,
+        14400.0,
+        14400.0,
+        14400.0,
+    ]
 
 
 # ── Gensee sandbox provider ─────────────────────────────────
