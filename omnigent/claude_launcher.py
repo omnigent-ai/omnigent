@@ -6,8 +6,8 @@ The local CLI's
 model probes and runner background-title generation also use this resolver.
 By default it returns the inputs unchanged. A plugin can wrap the Claude Code
 process with a binary that supplies auth, telemetry, cost controls, enforcement
-hooks, or plugin management. For example, Databricks' ``isaac`` launches
-``isaac claude`` instead of bare ``claude``.
+hooks, or plugin management, for example by launching ``<wrapper> claude``
+instead of bare ``claude``.
 
 Managed-host terminal auto-create (``_auto_create_claude_terminal`` in
 :mod:`omnigent.runner.native.orchestration`) does not use this plugin resolver

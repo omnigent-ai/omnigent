@@ -1,77 +1,22 @@
-// Vitest cases for the chat store.
-//
-// `switchTo` opens the session SSE stream and hydrates session
-// metadata plus committed item history. We mock `fetch` at the global so we
-// control:
-//   - `GET  /v1/sessions/{id}/stream`  → empty SSE body (pump
-//     terminates immediately, no blocks delivered)
-//   - `GET  /v1/sessions/{id}`         → session metadata snapshot
-//   - `GET  /v1/sessions/{id}/items`   → paginated committed items
-//   - `POST /v1/sessions`              → new session JSON
-//   - `GET  /v1/runners`               → one online runner
-//   - `PATCH /v1/sessions/{id}`        → runner / effort binding
-//   - `POST /v1/sessions/{id}/events`  → `{ queued }` ack
-//
-// Session metadata and item pages are shimmed through `seedSession`
-// helpers so tests can model capped snapshots and full transcripts.
-
 import type * as IdentityModule from "@/lib/identity";
 import { sideChatSettingsMutationKey } from "@/lib/sideChat";
 
-import { type InfiniteData, QueryClient, QueryObserver } from "@tanstack/react-query";
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { toast } from "sonner";
-import type { Conversation, ConversationsPage } from "@/hooks/useConversations";
+import { withUncommittedUserBubbles } from "@/components/chat/chatBubbleParts";
+import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
+import type { Conversation } from "@/hooks/useConversations";
+import { useSetConversationMuted } from "@/hooks/useConversations";
+import type { TerminalInfo } from "@/hooks/useTerminals";
+import { terminalsQueryKey } from "@/hooks/useTerminals";
+import { getAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
 import type {
   AnyBlock,
   ElicitationBlock,
   ErrorBlock,
-  NativeToolBlock,
   TextDone,
-  ToolGroup,
   UserMessageBlock,
 } from "@/lib/blocks";
+import { orderedTranscriptItemIds } from "@/lib/blocks";
 import type { ConversationItem, MessageItem } from "@/lib/conversationItems";
-import { itemsToBlocks } from "@/lib/itemsToBlocks";
-import { latestActivityErrorState } from "@/lib/sessionError";
-import { RECONNECT_BASE_MS } from "@/lib/reconnectBackoff";
-import { buildBubbles } from "@/lib/renderItems";
-import { getSessionSlim, INITIAL_WINDOW_ITEMS, SESSION_HISTORY_PAGE_SIZE } from "@/lib/sessionsApi";
-import { SSE_STALL_TIMEOUT_MS } from "@/lib/sse";
-import { serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
-import {
-  clearUnsentSends,
-  peekQueuedSends,
-  peekUnsentSend,
-  rememberQueuedSends,
-  rememberUnsentSend,
-} from "@/lib/unsentSends";
-import {
-  askUserQuestionSignature,
-  clearAskUserQuestionDraft,
-  getAskUserQuestionDraft,
-  saveAskUserQuestionDraft,
-} from "@/lib/askUserQuestionDrafts";
-import {
-  ACK_SETTLE_MS,
-  getLocalElicitationResolutions,
-  observeSessionPendingCounts,
-  resetLocalElicitationResolutionsForTests,
-} from "@/lib/localElicitationResolutions";
-import {
-  clearSessionDrafts,
-  getSessionDraft,
-  promoteSessionDraft,
-  setSessionDraft,
-} from "@/lib/sessionDrafts";
-import { getCurrentAuthorId, getCurrentUserId, subscribeIdentity } from "@/lib/identity";
-import { PRESENCE_IDLE_AFTER_MS } from "@/lib/presenceIdle";
-import { getSessionHost, setSessionHost, setSessionParent } from "@/lib/sessionHost";
-import {
-  setOmnigentHostConfig,
-  type OmnigentAnalyticsEvent,
-  type OmnigentInteractionKind,
-} from "@/lib/host";
 import type {
   McpServerStartup,
   SessionCreatedEvent,
@@ -84,66 +29,113 @@ import type {
   StreamEvent,
   TerminalCommandEvent,
 } from "@/lib/events";
-import type { TerminalInfo } from "@/hooks/useTerminals";
-import { terminalsQueryKey } from "@/hooks/useTerminals";
+import {
+  setOmnigentHostConfig,
+  type OmnigentAnalyticsEvent,
+  type OmnigentInteractionKind,
+} from "@/lib/host";
+import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
+import { itemsToBlocks } from "@/lib/itemsToBlocks";
+import {
+  ACK_SETTLE_MS,
+  getLocalElicitationResolutions,
+  observeSessionPendingCounts,
+} from "@/lib/localElicitationResolutions";
+import { PRESENCE_IDLE_AFTER_MS } from "@/lib/presenceIdle";
+import { RECONNECT_BASE_MS } from "@/lib/reconnectBackoff";
+import { buildBubbles } from "@/lib/renderItems";
+import { serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
+import { clearSessionDrafts, getSessionDraft } from "@/lib/sessionDrafts";
+import { getSessionHost, setSessionHost, setSessionParent } from "@/lib/sessionHost";
+import { clearSessionMuteState, MUTED_LABEL_KEY } from "@/lib/sessionMute";
+import {
+  getSessionSlim,
+  INITIAL_WINDOW_ITEMS,
+  OLDER_HISTORY_PAGE_ITEMS,
+  SESSION_HISTORY_PAGE_SIZE,
+} from "@/lib/sessionsApi";
+import { SSE_STALL_TIMEOUT_MS } from "@/lib/sse";
 import {
   clearClosedDuringLaunch,
   requestCloseDuringLaunch,
   setTerminalLaunching,
 } from "@/lib/terminals";
-import { type ChildSessionInfo, childSessionsQueryKey } from "@/hooks/useChildSessions";
+import {
+  clearUnsentSends,
+  peekQueuedSends,
+  peekUnsentSend,
+  peekUnsentSends,
+  rememberQueuedSends,
+  rememberUnsentSend,
+} from "@/lib/unsentSends";
+import { QueryClientProvider, QueryObserver } from "@tanstack/react-query";
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { createElement, type ReactNode } from "react";
+import { toast } from "sonner";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS,
   ACTIVE_SESSION_STATUS_RECONCILE_TIMEOUT_MS,
   beginLocalConversation,
-  committedItemProvesDelivery,
-  takeFailedSendDraft,
-  restoredSendDraftUnchanged,
+  bindConversationForTest,
   consumePendingInitialPrompt,
   handleSessionEvent,
   hydrateLocalConversation,
-  isStaleCompletedResponse,
-  isStaleTempConvId,
-  isTempConvId,
   initChatStore,
+  isListeningForInitialPrompt,
+  isTempConvId,
+  onPendingInitialPrompt,
   pumpStreamEvents,
-  retryConversationLoad,
-  SEND_STILL_SENDING_AFTER_MS,
+  releaseConversation,
+  restoredSendDraftUnchanged,
+  returnPendingInitialPrompt,
   SESSION_READ_TIMEOUT_MS,
+  setPendingInitialPrompt,
   SSE_MAX_STREAM_AGE_MS,
   SSE_STALE_RECYCLE_MS,
-  setPendingInitialPrompt,
   startStreamPump,
+  takeFailedSendDraft,
   useChatStore,
   type ConversationState,
   type FrameScheduler,
   type PendingUserMessage,
-  bindConversationForTest,
-  releaseConversation,
-  withoutFailedInputs,
 } from "./chatStore";
 import { conversationRegistry } from "./conversationRegistry";
 import { markSessionCreated, resetInteractionTelemetryForTests } from "./interactionTelemetry";
-import {
-  resetStreamSlotManager,
-  setStreamSlotManagerForTest,
-  type StreamSlot,
-  type StreamSlotManager,
-} from "./streamSlots";
+import { setStreamSlotManagerForTest } from "./streamSlots";
 import { useTerminalActivityStore } from "./terminalActivity";
 
-// The real `send` action, captured before any test stubs it via
-// setState({ send: spy }). Zustand's setState permanently overwrites the
-// action, so beforeEach restores this so a later test (e.g. cross-path
-// ordering) exercises the genuine send() path rather than a leftover spy.
-const realSend = useChatStore.getState().send;
+import {
+  assistantMessage,
+  client,
+  conv,
+  defaultFetchHandler,
+  elicitationBlock,
+  fetchMock,
+  holdNextSessionSnapshot,
+  makeFakeSlotManager,
+  mockResponse,
+  pushableStream,
+  readConversationRows,
+  regionSignature,
+  saveRegionDraft,
+  seedConversationsCache,
+  seedPendingElicitations,
+  seedPendingInputs,
+  seedSession,
+  seedSessionItems,
+  sessionCostControlOverrides,
+  sessionLabels,
+  sessionMcpStartup,
+  sessionSnapshots,
+  sessionSubagentRoutingOverrides,
+  sessionTerminalPending,
+  sse,
+  tick,
+  userMessage,
+  type StreamSink,
+} from "./chatStore.testHarness";
 
-// Stub the viewer-identity lookup for deterministic author stamping on
-// optimistic sends. Defaults to null — the same value the real module
-// returns before identity resolves / in single-user mode — so tests
-// don't pick up ambient identity. A `vi.fn` (not the real impl) so
-// per-test `mockReturnValue` works; reset in afterEach so a stubbed
-// identity never leaks across tests.
 vi.mock("@/lib/identity", async (importOriginal) => {
   const actual = await importOriginal<typeof IdentityModule>();
   return {
@@ -152,7364 +144,6 @@ vi.mock("@/lib/identity", async (importOriginal) => {
     getCurrentUserId: vi.fn<() => string | null>(() => null),
     subscribeIdentity: vi.fn(actual.subscribeIdentity),
   };
-});
-
-function userMessage(responseId: string, text: string): ConversationItem {
-  return {
-    id: `msg_${responseId}_user`,
-    response_id: responseId,
-    type: "message",
-    role: "user",
-    status: "completed",
-    content: [{ type: "input_text", text }],
-  };
-}
-
-function assistantMessage(
-  responseId: string,
-  text: string,
-  streamMessageId?: string,
-): ConversationItem {
-  return {
-    id: `msg_${responseId}_asst`,
-    response_id: responseId,
-    type: "message",
-    role: "assistant",
-    status: "completed",
-    model: "test-agent",
-    content: [{ type: "output_text", text }],
-    ...(streamMessageId !== undefined ? { stream_message_id: streamMessageId } : {}),
-  };
-}
-
-function nativeToolItem(responseId: string): ConversationItem {
-  return {
-    id: `nt_${responseId}`,
-    response_id: responseId,
-    type: "mcp_call",
-    status: "completed",
-    name: "read_database",
-    data: { rows: 3 },
-  };
-}
-
-// Controllers of every open `emptyStream`, closed in `afterEach`.
-//
-// Aborting the store's `AbortController` does NOT settle a parked
-// `reader.read()`: `mockResponse` hands back a plain object, so there is no
-// fetch plumbing tying the signal to the stream (a real fetch errors the body on
-// abort). Without closing these explicitly, `parseSseStream` stays parked on the
-// read forever and the pump outlives the test — `conversationRegistry.clear()`
-// aborts the controller, which is not enough.
-const openEmptyStreams = new Set<ReadableStreamDefaultController<Uint8Array>>();
-
-// A stream that delivers no events and stays open, like a real idle session
-// stream between turns (the server holds it and emits heartbeats). Never
-// closing keeps it OPEN — `switchTo`/`ensureBoundSession` treat a stream that
-// ended as no longer current and re-bind, so a mock that closed immediately
-// would make every entry look dead and defeat background retention.
-//
-// Deliberately not `data: [DONE]`: in production that sentinel means a
-// clean server-side close, which is terminal by design.
-function emptyStream(): ReadableStream<Uint8Array> {
-  let own: ReadableStreamDefaultController<Uint8Array> | null = null;
-  return new ReadableStream({
-    start(controller) {
-      own = controller;
-      openEmptyStreams.add(controller);
-    },
-    cancel() {
-      // The consumer let go first, so this one needs no closing. Drop only its
-      // own controller — the set holds every other live stream's too.
-      if (own !== null) openEmptyStreams.delete(own);
-    },
-  });
-}
-
-/** Close every open `emptyStream` so parked readers settle. */
-function closeOpenEmptyStreams(): void {
-  for (const controller of openEmptyStreams) {
-    try {
-      controller.close();
-    } catch {
-      // Already closed or errored — nothing to do.
-    }
-  }
-  openEmptyStreams.clear();
-}
-
-function mockResponse(
-  body: unknown,
-  init?: {
-    ok?: boolean;
-    status?: number;
-    bodyStream?: ReadableStream<Uint8Array> | null;
-    contentType?: string;
-  },
-): Response {
-  return {
-    ok: init?.ok ?? true,
-    status: init?.status ?? 200,
-    statusText: "OK",
-    // Stream responses default to the SSE content type the pump's
-    // non-SSE-answer guard expects; JSON handlers don't care.
-    headers: new Headers({
-      "content-type":
-        init?.contentType ?? (init?.bodyStream ? "text/event-stream" : "application/json"),
-    }),
-    json: async () => body,
-    text: async () => JSON.stringify(body),
-    body: init?.bodyStream ?? null,
-  } as unknown as Response;
-}
-
-function streamResponse(): Response {
-  return mockResponse(null, { bodyStream: emptyStream() });
-}
-
-/** A byte stream the test pushes SSE frames into, then closes or errors. */
-interface StreamSink {
-  stream: ReadableStream<Uint8Array>;
-  push: (frame: string) => void;
-  close: () => void;
-  error: (err?: unknown) => void;
-}
-
-function pushableStream(): StreamSink {
-  let ctrl: ReadableStreamDefaultController<Uint8Array> | null = null;
-  const enc = new TextEncoder();
-  const stream = new ReadableStream<Uint8Array>({
-    start(c) {
-      ctrl = c;
-    },
-  });
-  return {
-    stream,
-    push: (frame) => ctrl!.enqueue(enc.encode(frame)),
-    close: () => ctrl!.close(),
-    error: (err) => ctrl!.error(err ?? new Error("stream dropped")),
-  };
-}
-
-/** Serialize one SSE frame. */
-function sse(event: string, data: Record<string, unknown>): string {
-  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-}
-
-let client: QueryClient;
-const fetchMock = vi.fn();
-let sessionSnapshots: Map<string, ConversationItem[]>;
-let sessionItems: Map<string, ConversationItem[]>;
-let sessionPendingElicitations: Map<string, Record<string, unknown>[]>;
-let sessionPendingInputs: Map<
-  string,
-  { pending_id: string; content: unknown[]; created_by?: string }[]
->;
-// Per-session cost-control switch the snapshot/PATCH handlers serve;
-// absent key = unset (the wire field comes back null).
-let sessionCostControlOverrides: Map<string, "on" | "off">;
-let sessionSubagentRoutingOverrides: Map<string, "on" | "off">;
-// Per-session labels the snapshot/PATCH handlers serve.
-let sessionLabels: Map<string, Record<string, string>>;
-// Per-session MCP startup map the GET snapshot handler serves; absent key =
-// settled round (the server evicts its cache entry, so the wire field is null).
-let sessionMcpStartup: Map<string, Record<string, McpServerStartup>>;
-let sessionTerminalPending: Map<string, boolean>;
-
-/** Hold the next GET of `id`'s session snapshot until the returned release
- *  runs. The response is built when the request is made, so it reflects the
- *  server state at that moment. */
-function holdNextSessionSnapshot(id: string): () => void {
-  const route = fetchMock.getMockImplementation()!;
-  let release!: () => void;
-  const held = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  let holdNext = true;
-  const snapshotUrl = new RegExp(`^/v1/sessions/${id}(?:\\?.*)?$`);
-  fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = typeof input === "string" ? input : input.toString();
-    if (holdNext && snapshotUrl.test(url) && (init?.method ?? "GET") === "GET") {
-      holdNext = false;
-      const response = route(input, init);
-      await held;
-      return response;
-    }
-    return route(input, init);
-  });
-  return release;
-}
-
-/** Default fetch router: dispatch by URL. Tests override per-call as needed. */
-function defaultFetchHandler(input: RequestInfo | URL, init?: RequestInit): Response {
-  const url = typeof input === "string" ? input : input.toString();
-  // Path without the query string: getSessionSlim appends
-  // ?include_items=false&include_liveness=false, which must not leak into
-  // the matched session id below.
-  const path = url.split("?")[0]!;
-  if (url.match(/\/v1\/sessions\/[^/]+\/stream$/)) return streamResponse();
-  const itemsMatch = url.match(/^\/v1\/sessions\/([^/]+)\/items(?:\?.*)?$/);
-  if (itemsMatch) {
-    const sessionId = itemsMatch[1]!;
-    const parsedUrl = new URL(url, "http://test.local");
-    const limit = Number(parsedUrl.searchParams.get("limit") ?? "100");
-    const order = parsedUrl.searchParams.get("order") ?? "asc";
-    const after = parsedUrl.searchParams.get("after");
-    const before = parsedUrl.searchParams.get("before");
-    const allItems = sessionItems.get(sessionId) ?? sessionSnapshots.get(sessionId) ?? [];
-    // Faithful copy of the server's position-cursor query: position ==
-    // chronological index. after/before are relative to the sort
-    // direction; the page is `limit` items after sorting + filtering.
-    const posOf = (id: string) => allItems.findIndex((item) => item.id === id);
-    let pool = allItems.map((item, pos) => ({ item, pos }));
-    if (after !== null) {
-      const a = posOf(after);
-      pool = pool.filter((p) => (order === "asc" ? p.pos > a : p.pos < a));
-    }
-    if (before !== null) {
-      const b = posOf(before);
-      pool = pool.filter((p) => (order === "asc" ? p.pos < b : p.pos > b));
-    }
-    pool.sort((x, y) => (order === "asc" ? x.pos - y.pos : y.pos - x.pos));
-    const data = pool.slice(0, limit).map((p) => p.item);
-    return mockResponse({
-      object: "list",
-      data,
-      first_id: data[0]?.id ?? null,
-      last_id: data.at(-1)?.id ?? null,
-      has_more: pool.length > limit,
-    });
-  }
-  if (url.match(/\/v1\/sessions\/[^/]+\/events$/)) {
-    return mockResponse({ queued: true, item_id: "ci_mock" });
-  }
-  // URL-based elicitation resolve endpoint (the approve button's
-  // target). Returns the {queued: false} ack the server sends.
-  if (url.match(/\/v1\/sessions\/[^/]+\/elicitations\/[^/]+\/resolve$/)) {
-    return mockResponse({ queued: false });
-  }
-  if (url === "/v1/runners") {
-    return mockResponse({
-      data: [
-        {
-          runner_id: "runner_ui_test",
-          online: true,
-          harnesses: ["openai-agents"],
-        },
-      ],
-    });
-  }
-  // GET /v1/sessions/{id} — snapshot used by bindStream for items + agentId.
-  const snapshotMatch = path.match(/^\/v1\/sessions\/([^/]+)$/);
-  if (snapshotMatch && init?.method === "PATCH") {
-    const sessionId = snapshotMatch[1]!;
-    const body = init.body
-      ? (JSON.parse(init.body as string) as {
-          runner_id?: string;
-          cost_control_mode_override?: "on" | "off" | null;
-          subagent_routing_override?: "on" | "off" | null;
-          collaboration_mode?: string;
-          approval_mode?: string;
-        })
-      : {};
-    const labels = { ...(sessionLabels.get(sessionId) ?? {}) };
-    // Echo a cost-switch write back like the real server does, so the
-    // store's canonical refresh sees the persisted value.
-    if ("cost_control_mode_override" in body) {
-      if (body.cost_control_mode_override == null) {
-        sessionCostControlOverrides.delete(sessionId);
-      } else {
-        sessionCostControlOverrides.set(sessionId, body.cost_control_mode_override);
-      }
-    }
-    if ("subagent_routing_override" in body) {
-      if (body.subagent_routing_override == null) {
-        sessionSubagentRoutingOverrides.delete(sessionId);
-      } else {
-        sessionSubagentRoutingOverrides.set(sessionId, body.subagent_routing_override);
-      }
-    }
-    if ("collaboration_mode" in body && typeof body.collaboration_mode === "string") {
-      labels["omnigent.codex_native.collaboration_mode"] = body.collaboration_mode;
-      sessionLabels.set(sessionId, labels);
-    }
-    if ("approval_mode" in body && typeof body.approval_mode === "string") {
-      labels["omnigent.codex_native.approval_mode"] = body.approval_mode;
-      sessionLabels.set(sessionId, labels);
-    }
-    return mockResponse({
-      id: sessionId,
-      agent_id: "agent_xyz",
-      runner_id: body.runner_id ?? null,
-      status: "idle",
-      created_at: 0,
-      items: sessionSnapshots.get(sessionId) ?? [],
-      labels,
-      cost_control_mode_override: sessionCostControlOverrides.get(sessionId) ?? null,
-      subagent_routing_override: sessionSubagentRoutingOverrides.get(sessionId) ?? null,
-    });
-  }
-  if (snapshotMatch && (init?.method ?? "GET") === "GET") {
-    const sessionId = snapshotMatch[1]!;
-    return mockResponse({
-      id: sessionId,
-      agent_id: "agent_xyz",
-      status: "idle",
-      created_at: 0,
-      items: sessionSnapshots.get(sessionId) ?? [],
-      labels: sessionLabels.get(sessionId) ?? {},
-      pending_elicitations: sessionPendingElicitations.get(sessionId) ?? [],
-      pending_inputs: sessionPendingInputs.get(sessionId) ?? [],
-      cost_control_mode_override: sessionCostControlOverrides.get(sessionId) ?? null,
-      subagent_routing_override: sessionSubagentRoutingOverrides.get(sessionId) ?? null,
-      mcp_startup: sessionMcpStartup.get(sessionId) ?? null,
-      terminal_pending: sessionTerminalPending.get(sessionId) ?? false,
-    });
-  }
-  if (url === "/v1/sessions" && init?.method === "POST") {
-    const parsed = init?.body
-      ? (JSON.parse(init.body as string) as { agent_id: string })
-      : { agent_id: "?" };
-    return mockResponse({
-      id: "conv_new",
-      agent_id: parsed.agent_id,
-      status: "idle",
-      created_at: 0,
-      items: [],
-    });
-  }
-  throw new Error(`Unhandled fetch in test: ${init?.method ?? "GET"} ${url}`);
-}
-
-/** Minimal sidebar Conversation row with a given status. */
-function conv(id: string, status: Conversation["status"]): Conversation {
-  return {
-    id,
-    object: "conversation",
-    title: null,
-    created_at: 0,
-    updated_at: 0,
-    labels: {},
-    permission_level: null,
-    status,
-  };
-}
-
-/** Seed the sidebar conversations infinite-query cache (default "" search variant). */
-function seedConversationsCache(convs: Conversation[]): void {
-  client.setQueryData<InfiniteData<ConversationsPage>>(["conversations", "", false], {
-    pages: [
-      {
-        data: convs,
-        first_id: convs[0]?.id ?? null,
-        last_id: convs.at(-1)?.id ?? null,
-        has_more: false,
-      },
-    ],
-    pageParams: [undefined],
-  });
-}
-
-/** Flatten the seeded conversations cache back to its rows. */
-function readConversationRows(): Conversation[] {
-  const data = client.getQueryData<InfiniteData<ConversationsPage>>(["conversations", "", false]);
-  return data?.pages.flatMap((p) => p.data) ?? [];
-}
-
-/**
- * Deterministic origin-wide slot manager for tests (jsdom has no
- * `navigator.locks`). `capacity` total slots, of which `externallyHeld` model
- * other tabs' holds; the rest are grantable to this tab.
- */
-interface FakeSlotManager extends StreamSlotManager {
-  heldByTab: () => number;
-  setCapacity: (n: number) => void;
-  setExternallyHeld: (n: number) => void;
-}
-function makeFakeSlotManager(
-  opts: { capacity?: number; externallyHeld?: number } = {},
-): FakeSlotManager {
-  let capacity = opts.capacity ?? 100;
-  let externallyHeld = opts.externallyHeld ?? 0;
-  let held = 0;
-  return {
-    tryAcquire: (): Promise<StreamSlot | null> => {
-      if (externallyHeld + held >= capacity) return Promise.resolve(null);
-      held += 1;
-      let released = false;
-      return Promise.resolve({
-        release: () => {
-          if (!released) {
-            released = true;
-            held -= 1;
-          }
-          return Promise.resolve();
-        },
-      });
-    },
-    heldByTab: () => held,
-    setCapacity: (n) => {
-      capacity = n;
-    },
-    setExternallyHeld: (n) => {
-      externallyHeld = n;
-    },
-  };
-}
-
-beforeEach(() => {
-  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  sessionSnapshots = new Map();
-  sessionItems = new Map();
-  sessionPendingElicitations = new Map();
-  sessionPendingInputs = new Map();
-  sessionCostControlOverrides = new Map();
-  sessionSubagentRoutingOverrides = new Map();
-  sessionLabels = new Map();
-  sessionMcpStartup = new Map();
-  sessionTerminalPending = new Map();
-  initChatStore(client);
-  // Generous, deterministic slots for tests that aren't about the cap; the
-  // dedicated stream-slot tests install their own small-capacity manager.
-  setStreamSlotManagerForTest(makeFakeSlotManager());
-  useChatStore.setState({
-    conversationId: null,
-    blocks: [],
-    pendingUserMessages: [],
-    settledShellInputs: [],
-    queuedMessages: [],
-    activeResponse: null,
-    status: "idle",
-    sessionStatus: "idle",
-    isNativeTerminalSession: false,
-    loadingConversation: false,
-    conversationLoadError: null,
-    costControlModeOverride: null,
-    subagentRoutingOverride: null,
-    codexPlanMode: false,
-    abortController: null,
-    streamBudgetExceeded: false,
-    streamBudgetBannerDismissed: false,
-    // Restore the real send action; a prior test may have stubbed it.
-    send: realSend,
-  });
-  fetchMock.mockReset();
-  fetchMock.mockImplementation(defaultFetchHandler);
-  vi.stubGlobal("fetch", fetchMock);
-});
-
-afterEach(() => {
-  useChatStore.getState().abortController?.abort();
-  // Every live entry owns an open stream now (the default mock never closes),
-  // so tear the registry down or its pumps outlive the test and leak into the
-  // next one's fetch mock.
-  conversationRegistry.clear();
-  // Aborting is not enough on its own: the mocked Response has no fetch
-  // plumbing, so nothing errors the body and `parseSseStream` stays parked on
-  // `reader.read()`. Close the streams so those reads actually settle.
-  closeOpenEmptyStreams();
-  resetStreamSlotManager();
-  resetLocalElicitationResolutionsForTests();
-  vi.useRealTimers();
-  vi.unstubAllGlobals();
-  // Reset the stubbed viewer identity to the default (null) so a value set
-  // in one test doesn't leak into the next.
-  vi.mocked(getCurrentAuthorId).mockReturnValue(null);
-});
-
-/** Yield to the microtask queue so background pump kicks off. */
-const tick = () =>
-  new Promise<void>((resolve) => {
-    setTimeout(resolve, 0);
-  });
-
-/** Seed the session snapshot returned by GET /v1/sessions/{id}. */
-function seedSession(id: string, items: ConversationItem[] = []): void {
-  sessionSnapshots.set(id, items);
-  sessionItems.set(id, items);
-}
-
-function seedSessionSnapshot(id: string, items: ConversationItem[] = []): void {
-  sessionSnapshots.set(id, items);
-}
-
-function seedSessionItems(id: string, items: ConversationItem[] = []): void {
-  sessionItems.set(id, items);
-}
-
-function seedPendingElicitations(id: string, events: Record<string, unknown>[]): void {
-  sessionPendingElicitations.set(id, events);
-}
-
-function seedPendingInputs(
-  id: string,
-  inputs: { pending_id: string; content: unknown[]; created_by?: string }[],
-): void {
-  sessionPendingInputs.set(id, inputs);
-}
-
-describe("isTempConvId", () => {
-  it("recognizes client-only temp conversation ids and rejects real ones", () => {
-    expect(isTempConvId("temp:0a1b2c3d")).toBe(true);
-    expect(isTempConvId("temp:ffffffff")).toBe(true);
-    expect(isTempConvId("conv_abc123")).toBe(false);
-    expect(isTempConvId("pend_conv_1")).toBe(false); // sidebar-only skeleton id
-    expect(isTempConvId(null)).toBe(false);
-    expect(isTempConvId(undefined)).toBe(false);
-  });
-
-  it("isStaleTempConvId: true for a temp id with no live entry, false once live", () => {
-    // No entry → stale (a reloaded/foreign temp URL that can't be re-created).
-    expect(isStaleTempConvId("temp:00001111")).toBe(true);
-    // A live entry (mid-create) is NOT stale.
-    conversationRegistry.acquire("temp:00001111");
-    expect(isStaleTempConvId("temp:00001111")).toBe(false);
-    // Real ids and empties are never stale-temp.
-    expect(isStaleTempConvId("conv_real")).toBe(false);
-    expect(isStaleTempConvId(null)).toBe(false);
-  });
-});
-
-describe("withoutFailedInputs", () => {
-  const text = (value: string) => [{ type: "input_text" as const, text: value }];
-  const failed = [
-    { pendingId: "pending_a", content: text("retry this") },
-    { pendingId: "pending_b", content: text("again") },
-  ];
-
-  it.each<[string, PendingUserMessage, boolean]>([
-    ["a replayed bubble by its id", { tempId: "pending_b", content: text("other") }, false],
-    [
-      "an accepted follow-up by its id",
-      { tempId: "tmp_1", pendingId: "pending_a", content: text("x") },
-      false,
-    ],
-    [
-      "this tab's accepted first message by text",
-      { tempId: "tmp_1", content: text("again"), posted: true },
-      false,
-    ],
-    ["a send still in flight", { tempId: "tmp_1", content: text("again") }, true],
-    [
-      "a follow-up whose id names nothing failed",
-      { tempId: "tmp_1", pendingId: "pending_c", content: text("again"), posted: true },
-      true,
-    ],
-  ])("drops %s only when it matches", (_case, message, kept) => {
-    expect(withoutFailedInputs([message], failed)).toEqual(kept ? [message] : []);
-  });
-
-  it("matches one bubble per failed input", () => {
-    const twin = { tempId: "tmp_1", content: text("again"), posted: true };
-    const later = { tempId: "tmp_2", content: text("again"), posted: true };
-    expect(withoutFailedInputs([twin, later], failed)).toEqual([later]);
-  });
-});
-
-describe("test harness teardown", () => {
-  it("settles a parked SSE reader, which aborting alone cannot do", async () => {
-    // Guards the `afterEach` contract. The default `/stream` mock stays open (so
-    // background retention is exercised faithfully), but `mockResponse` returns a
-    // plain object with no fetch plumbing — so aborting the store's controller
-    // never errors the body, and `parseSseStream` would stay parked on
-    // `reader.read()` for the whole run. Closing the stream is what settles it.
-    seedSession("conv_teardown", []);
-    await useChatStore.getState().switchTo("conv_teardown");
-    expect(openEmptyStreams.size).toBeGreaterThan(0);
-
-    // What `conversationRegistry.clear()` does, and all it does.
-    useChatStore.getState().abortController?.abort();
-    const stream = emptyStream();
-    const reader = stream.getReader();
-    let settled = false;
-    void reader.read().then(() => {
-      settled = true;
-    });
-    await tick();
-    // Still parked: the abort above has no relationship to this stream.
-    expect(settled).toBe(false);
-
-    closeOpenEmptyStreams();
-    await tick();
-    // Closing settled it, and the registry of open streams is empty.
-    expect(settled).toBe(true);
-    expect(openEmptyStreams.size).toBe(0);
-  });
-});
-
-describe("chatStore — lazy subtree usage", () => {
-  function snapshot(id: string, fields: Record<string, unknown> = {}): Response {
-    return mockResponse({
-      id,
-      agent_id: "agent_xyz",
-      status: "idle",
-      created_at: 0,
-      usage_included: false,
-      total_cost_usd: null,
-      usage_by_model: null,
-      ...fields,
-    });
-  }
-
-  function routeUsage(
-    id: string,
-    readUsage: () => Response | Promise<Response>,
-    metadata: Response | Promise<Response> = snapshot(id),
-  ): void {
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = new URL(String(input), "http://test.local");
-      if (url.pathname === `/v1/sessions/${encodeURIComponent(id)}`) {
-        if (url.searchParams.get("include_usage") === "true") return readUsage();
-        if (url.searchParams.get("include_usage") === "false") return metadata;
-      }
-      return defaultFetchHandler(input, init);
-    });
-  }
-
-  function usage(id: string, cost: number, inputTokens = 100): Response {
-    return mockResponse({
-      id,
-      total_cost_usd: cost,
-      usage_by_model: { "model-a": { input_tokens: inputTokens, total_cost_usd: cost } },
-    });
-  }
-
-  it("finishes binding before usage, then hydrates the full cost and model map", async () => {
-    seedSession("conv_usage", [userMessage("resp_1", "hello")]);
-    let finishUsage!: (response: Response) => void;
-    const pending = new Promise<Response>((resolve) => {
-      finishUsage = resolve;
-    });
-    routeUsage("conv_usage", () => pending);
-
-    await useChatStore.getState().switchTo("conv_usage");
-
-    expect(useChatStore.getState().loadingConversation).toBe(false);
-    expect(useChatStore.getState().conversationLoadError).toBeNull();
-    expect(useChatStore.getState().blocks).toHaveLength(1);
-    expect(useChatStore.getState().sessionCostUsd).toBeNull();
-    expect(useChatStore.getState().sessionUsageByModel).toBeNull();
-
-    finishUsage(usage("conv_usage", 3.5));
-    await tick();
-
-    expect(useChatStore.getState().sessionCostUsd).toBe(3.5);
-    expect(useChatStore.getState().sessionUsageByModel).toEqual({
-      "model-a": {
-        inputTokens: 100,
-        outputTokens: null,
-        totalTokens: null,
-        cacheReadInputTokens: null,
-        cacheCreationInputTokens: null,
-        totalCostUsd: 3.5,
-      },
-    });
-  });
-
-  it("keeps the metadata query independent of a held usage snapshot", async () => {
-    let finishUsage!: (response: Response) => void;
-    const pending = new Promise<Response>((resolve) => {
-      finishUsage = resolve;
-    });
-    const readUsage = vi.fn(() => pending);
-    routeUsage("conv_usage", readUsage, snapshot("conv_usage", { status: "running" }));
-
-    await useChatStore.getState().switchTo("conv_usage");
-    await tick();
-
-    expect(readUsage).toHaveBeenCalledOnce();
-    expect(client.getQueryState(["session", "conv_usage"])?.fetchStatus).toBe("idle");
-    const readMetadata = vi.fn(() => getSessionSlim("conv_usage"));
-    const metadata = await client.fetchQuery({
-      queryKey: ["session", "conv_usage"],
-      queryFn: readMetadata,
-      staleTime: 0,
-      retry: false,
-    });
-    expect(readMetadata).toHaveBeenCalledOnce();
-    expect(metadata.status).toBe("running");
-    const cachedMetadata = client.getQueryData(["session", "conv_usage"]);
-    expect(cachedMetadata).toEqual(metadata);
-    expect(useChatStore.getState().loadingConversation).toBe(false);
-    expect(useChatStore.getState().sessionCostUsd).toBeNull();
-
-    finishUsage(
-      snapshot("conv_usage", {
-        agent_id: "agent_old",
-        status: "failed",
-        usage_included: true,
-        total_cost_usd: 3.5,
-      }),
-    );
-    await tick();
-
-    expect(client.getQueryData(["session", "conv_usage"])).toBe(cachedMetadata);
-    expect(useChatStore.getState().sessionStatus).toBe("running");
-    expect(useChatStore.getState().boundAgentId).toBe("agent_xyz");
-    expect(useChatStore.getState().sessionCostUsd).toBe(3.5);
-    expect(readUsage).toHaveBeenCalledOnce();
-  });
-
-  it("keeps a usage failure non-blocking and unknown without retries", async () => {
-    const readUsage = vi.fn(() => Promise.reject(new Error("Usage read unavailable")));
-    routeUsage("conv_usage", readUsage);
-
-    await useChatStore.getState().switchTo("conv_usage");
-    await tick();
-
-    expect(useChatStore.getState().loadingConversation).toBe(false);
-    expect(useChatStore.getState().conversationLoadError).toBeNull();
-    expect(useChatStore.getState().sessionCostUsd).toBeNull();
-    expect(useChatStore.getState().sessionUsageByModel).toBeNull();
-    expect(readUsage).toHaveBeenCalledOnce();
-  });
-
-  it("preserves streamed usage that arrives before a delayed metadata snapshot", async () => {
-    let finishSnapshot!: (response: Response) => void;
-    const pending = new Promise<Response>((resolve) => {
-      finishSnapshot = resolve;
-    });
-    routeUsage(
-      "conv_usage",
-      () => mockResponse({ id: "conv_usage", total_cost_usd: null, usage_by_model: null }),
-      pending,
-    );
-    const binding = useChatStore.getState().switchTo("conv_usage");
-    await tick();
-    handleSessionEvent({
-      type: "session_usage",
-      conversationId: "conv_usage",
-      totalCostUsd: 8,
-    });
-
-    finishSnapshot(snapshot("conv_usage"));
-    await binding;
-    await tick();
-
-    expect(useChatStore.getState().sessionCostUsd).toBe(8);
-  });
-
-  it("does not overwrite newer streamed cost or model usage with a slow read", async () => {
-    let finishUsage!: (response: Response) => void;
-    const pending = new Promise<Response>((resolve) => {
-      finishUsage = resolve;
-    });
-    routeUsage("conv_usage", () => pending);
-    await useChatStore.getState().switchTo("conv_usage");
-    const liveModels = {
-      "model-a": {
-        inputTokens: 500,
-        outputTokens: null,
-        totalTokens: null,
-        cacheReadInputTokens: null,
-        cacheCreationInputTokens: null,
-        totalCostUsd: 8,
-      },
-    };
-    handleSessionEvent({
-      type: "session_usage",
-      conversationId: "conv_usage",
-      totalCostUsd: 8,
-      usageByModel: liveModels,
-    });
-
-    finishUsage(usage("conv_usage", 3.5));
-    await tick();
-
-    expect(useChatStore.getState().sessionCostUsd).toBe(8);
-    expect(useChatStore.getState().sessionUsageByModel).toEqual(liveModels);
-  });
-
-  it.each(["cost", "models"])(
-    "preserves a reaffirmed %s field during reconnect without blocking the other field",
-    async (field) => {
-      let finishUsage!: (response: Response) => void;
-      const pending = new Promise<Response>((resolve) => {
-        finishUsage = resolve;
-      });
-      const readUsage = vi
-        .fn()
-        .mockReturnValueOnce(usage("conv_usage", 8))
-        .mockReturnValue(pending);
-      routeUsage("conv_usage", readUsage);
-      await useChatStore.getState().switchTo("conv_usage");
-      await tick();
-      const knownModels = useChatStore.getState().sessionUsageByModel!;
-      expect(useChatStore.getState().sessionCostUsd).toBe(8);
-
-      await useChatStore.getState().switchTo("conv_other");
-      await useChatStore.getState().switchTo("conv_usage");
-      await tick();
-      expect(readUsage).toHaveBeenCalledTimes(2);
-      handleSessionEvent({
-        type: "session_usage",
-        conversationId: "conv_usage",
-        ...(field === "cost" ? { totalCostUsd: 8 } : { usageByModel: knownModels }),
-      });
-
-      finishUsage(usage("conv_usage", 3.5));
-      await tick();
-
-      expect(useChatStore.getState().sessionCostUsd).toBe(field === "cost" ? 8 : 3.5);
-      expect(useChatStore.getState().sessionUsageByModel!["model-a"]!.totalCostUsd).toBe(
-        field === "models" ? 8 : 3.5,
-      );
-    },
-  );
-
-  it("allows cost and model hydration after a token-only stream update", async () => {
-    let finishUsage!: (response: Response) => void;
-    const pending = new Promise<Response>((resolve) => {
-      finishUsage = resolve;
-    });
-    routeUsage("conv_usage", () => pending);
-    await useChatStore.getState().switchTo("conv_usage");
-    handleSessionEvent({
-      type: "session_usage",
-      conversationId: "conv_usage",
-      contextTokens: 42,
-      contextWindow: 200_000,
-    });
-
-    finishUsage(usage("conv_usage", 3.5));
-    await tick();
-
-    expect(useChatStore.getState().tokensUsed).toBe(42);
-    expect(useChatStore.getState().contextWindow).toBe(200_000);
-    expect(useChatStore.getState().sessionCostUsd).toBe(3.5);
-    expect(useChatStore.getState().sessionUsageByModel!["model-a"]!.totalCostUsd).toBe(3.5);
-  });
-
-  it("hydrates the original background conversation and deduplicates a revisit", async () => {
-    let finishUsage!: (response: Response) => void;
-    const pending = new Promise<Response>((resolve) => {
-      finishUsage = resolve;
-    });
-    const readUsage = vi.fn(() => pending);
-    routeUsage("conv_usage", readUsage);
-    await useChatStore.getState().switchTo("conv_usage");
-    await useChatStore.getState().switchTo("conv_other");
-    await useChatStore.getState().switchTo("conv_usage");
-    await tick();
-    expect(readUsage).toHaveBeenCalledOnce();
-    await useChatStore.getState().switchTo("conv_other");
-
-    finishUsage(usage("conv_usage", 3.5));
-    await tick();
-
-    expect(useChatStore.getState().sessionCostUsd).toBeNull();
-    expect(conversationRegistry.peek("conv_usage")!.getState().sessionCostUsd).toBe(3.5);
-  });
-
-  it("refreshes usage independently on a retained conversation's reconnect reconciliation", async () => {
-    const readUsage = vi.fn(() => usage("conv_usage", 3.5));
-    routeUsage("conv_usage", readUsage);
-    await useChatStore.getState().switchTo("conv_usage");
-    await tick();
-    expect(useChatStore.getState().sessionCostUsd).toBe(3.5);
-
-    await useChatStore.getState().switchTo("conv_other");
-    readUsage.mockImplementation(() => usage("conv_usage", 8));
-    await useChatStore.getState().switchTo("conv_usage");
-    await tick();
-
-    expect(readUsage).toHaveBeenCalledTimes(2);
-    expect(useChatStore.getState().sessionCostUsd).toBe(8);
-  });
-
-  describe("periodic usage reconciliation", () => {
-    beforeEach(() => {
-      vi.useFakeTimers();
-    });
-
-    const drainAsync = () => vi.advanceTimersByTimeAsync(0);
-
-    async function advanceReconcileInterval(): Promise<void> {
-      const heartbeat = new TextEncoder().encode(sse("session.heartbeat", {}));
-      /* oxlint-disable no-await-in-loop */
-      for (
-        let elapsed = 0;
-        elapsed < ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS;
-        elapsed += 15_000
-      ) {
-        for (const stream of openEmptyStreams) stream.enqueue(heartbeat);
-        await drainAsync();
-        await vi.advanceTimersByTimeAsync(15_000);
-      }
-      /* oxlint-enable no-await-in-loop */
-      await drainAsync();
-    }
-
-    function streamOpenCount(): number {
-      return fetchMock.mock.calls.filter(([input]) => String(input).endsWith("/stream")).length;
-    }
-
-    function metadataSnapshotCount(): number {
-      return fetchMock.mock.calls.filter(([input]) => {
-        const url = new URL(String(input), "http://test.local");
-        return (
-          url.pathname === "/v1/sessions/conv_usage" &&
-          url.searchParams.get("include_usage") === "false"
-        );
-      }).length;
-    }
-
-    it("recovers missed usage while the stream stays heartbeat-alive", async () => {
-      const readUsage = vi
-        .fn()
-        .mockReturnValueOnce(usage("conv_usage", 3.5))
-        .mockReturnValue(usage("conv_usage", 8, 500));
-      routeUsage("conv_usage", readUsage);
-      await useChatStore.getState().switchTo("conv_usage");
-      await drainAsync();
-      expect(useChatStore.getState().sessionCostUsd).toBe(3.5);
-
-      await advanceReconcileInterval();
-
-      expect(streamOpenCount()).toBe(1);
-      expect(readUsage).toHaveBeenCalledTimes(2);
-      expect(useChatStore.getState().sessionCostUsd).toBe(8);
-      expect(useChatStore.getState().sessionUsageByModel?.["model-a"]).toMatchObject({
-        inputTokens: 500,
-        totalCostUsd: 8,
-      });
-    });
-
-    it("deduplicates pending usage without blocking periodic status reconciliation", async () => {
-      let finishUsage!: (response: Response) => void;
-      const pending = new Promise<Response>((resolve) => {
-        finishUsage = resolve;
-      });
-      const readUsage = vi
-        .fn()
-        .mockReturnValueOnce(usage("conv_usage", 3.5))
-        .mockReturnValue(pending);
-      routeUsage("conv_usage", readUsage);
-      await useChatStore.getState().switchTo("conv_usage");
-      await drainAsync();
-      const initialSnapshots = metadataSnapshotCount();
-
-      await advanceReconcileInterval();
-      expect(readUsage).toHaveBeenCalledTimes(2);
-      handleSessionEvent({
-        type: "session_status",
-        conversationId: "conv_usage",
-        status: "running",
-      });
-      expect(useChatStore.getState().sessionStatus).toBe("running");
-
-      await advanceReconcileInterval();
-
-      expect(streamOpenCount()).toBe(1);
-      expect(metadataSnapshotCount()).toBe(initialSnapshots + 2);
-      expect(readUsage).toHaveBeenCalledTimes(2);
-      expect(useChatStore.getState().sessionStatus).toBe("idle");
-      expect(useChatStore.getState().loadingConversation).toBe(false);
-      expect(useChatStore.getState().sessionCostUsd).toBe(3.5);
-
-      finishUsage(usage("conv_usage", 8));
-      await drainAsync();
-      expect(useChatStore.getState().sessionCostUsd).toBe(8);
-    });
-
-    it.each(["cost", "models"])(
-      "preserves a reaffirmed live %s field during periodic usage hydration",
-      async (field) => {
-        let finishUsage!: (response: Response) => void;
-        const pending = new Promise<Response>((resolve) => {
-          finishUsage = resolve;
-        });
-        const readUsage = vi
-          .fn()
-          .mockReturnValueOnce(usage("conv_usage", 8))
-          .mockReturnValue(pending);
-        routeUsage("conv_usage", readUsage);
-        await useChatStore.getState().switchTo("conv_usage");
-        await drainAsync();
-        const knownModels = useChatStore.getState().sessionUsageByModel!;
-
-        await advanceReconcileInterval();
-        expect(readUsage).toHaveBeenCalledTimes(2);
-        handleSessionEvent({
-          type: "session_usage",
-          conversationId: "conv_usage",
-          ...(field === "cost" ? { totalCostUsd: 8 } : { usageByModel: knownModels }),
-        });
-        finishUsage(usage("conv_usage", 3.5));
-        await drainAsync();
-
-        expect(streamOpenCount()).toBe(1);
-        expect(useChatStore.getState().sessionCostUsd).toBe(field === "cost" ? 8 : 3.5);
-        expect(useChatStore.getState().sessionUsageByModel?.["model-a"]?.totalCostUsd).toBe(
-          field === "models" ? 8 : 3.5,
-        );
-      },
-    );
-
-    it("does not refresh usage for a retained background conversation", async () => {
-      const readUsage = vi.fn(() => usage("conv_usage", 3.5));
-      routeUsage("conv_usage", readUsage);
-      await useChatStore.getState().switchTo("conv_usage");
-      await useChatStore.getState().switchTo("conv_other");
-      await drainAsync();
-      const initialSnapshots = metadataSnapshotCount();
-
-      await advanceReconcileInterval();
-
-      expect(streamOpenCount()).toBe(2);
-      expect(readUsage).toHaveBeenCalledOnce();
-      expect(metadataSnapshotCount()).toBe(initialSnapshots);
-      expect(useChatStore.getState().sessionCostUsd).toBeNull();
-      expect(conversationRegistry.peek("conv_usage")?.getState().sessionCostUsd).toBe(3.5);
-    });
-  });
-
-  it("does not apply a late usage result to an evicted and recreated conversation", async () => {
-    let finishUsage!: (response: Response) => void;
-    const pending = new Promise<Response>((resolve) => {
-      finishUsage = resolve;
-    });
-    const readUsage = vi.fn().mockReturnValueOnce(pending).mockReturnValue(usage("conv_usage", 8));
-    routeUsage("conv_usage", readUsage);
-    await useChatStore.getState().switchTo("conv_usage");
-    releaseConversation("conv_usage");
-    await useChatStore.getState().switchTo("conv_other");
-    await useChatStore.getState().switchTo("conv_usage");
-    await tick();
-    expect(useChatStore.getState().sessionCostUsd).toBe(8);
-
-    finishUsage(usage("conv_usage", 3.5));
-    await tick();
-
-    expect(useChatStore.getState().sessionCostUsd).toBe(8);
-  });
-
-  it.each([undefined, true])(
-    "uses included snapshot usage without another request (%s)",
-    async (included) => {
-      const readUsage = vi.fn(() => usage("conv_usage", 99));
-      routeUsage(
-        "conv_usage",
-        readUsage,
-        snapshot("conv_usage", { usage_included: included, total_cost_usd: 3.5 }),
-      );
-
-      await useChatStore.getState().switchTo("conv_usage");
-      await tick();
-
-      expect(useChatStore.getState().sessionCostUsd).toBe(3.5);
-      expect(readUsage).not.toHaveBeenCalled();
-    },
-  );
-});
-
-describe("chatStore — switchTo", () => {
-  it("hydrates blocks from the session snapshot when switching to a real conv id", async () => {
-    const items: ConversationItem[] = [
-      userMessage("resp_1", "hello"),
-      assistantMessage("resp_1", "hi there"),
-    ];
-    seedSession("conv_abc", items);
-
-    await useChatStore.getState().switchTo("conv_abc");
-
-    const state = useChatStore.getState();
-    expect(state.conversationId).toBe("conv_abc");
-    expect(state.blocks.length).toBe(2);
-    expect(state.blocks[0]!.type).toBe("user_message");
-    expect(state.blocks[1]!.type).toBe("text_done");
-    const user = state.blocks[0] as UserMessageBlock;
-    expect(user.content).toEqual([{ type: "input_text", text: "hello" }]);
-    expect(state.loadingConversation).toBe(false);
-    expect(state.conversationLoadError).toBeNull();
-  });
-
-  it("paints a backgrounded conversation instantly from its live entry, no rebind", async () => {
-    // The feature: switching away no longer tears the stream down, so switching
-    // back paints from the retained entry without a hydrating placeholder or a
-    // stream re-open. A background snapshot check revalidates the paint (see
-    // the stale-revisit test below), but the paint itself never waits on it.
-    seedSession("conv_a", [userMessage("resp_a", "in a")]);
-    seedSession("conv_b", [userMessage("resp_b", "in b")]);
-
-    await useChatStore.getState().switchTo("conv_a");
-    expect(useChatStore.getState().blocks).toHaveLength(1);
-    const streamOpens = () =>
-      fetchMock.mock.calls.filter(([input]) => String(input).includes("/stream")).length;
-    const opensAfterA = streamOpens();
-
-    await useChatStore.getState().switchTo("conv_b");
-    const opensAfterB = streamOpens();
-
-    await useChatStore.getState().switchTo("conv_a");
-    // Painted from the live entry the moment switchTo returns: conv_a's
-    // transcript is right there, with no hydrating placeholder.
-    expect(useChatStore.getState().conversationId).toBe("conv_a");
-    expect(useChatStore.getState().blocks).toHaveLength(1);
-    expect(useChatStore.getState().loadingConversation).toBe(false);
-    // And no stream was re-opened to get it — the retained pump is reused.
-    expect(streamOpens()).toBe(opensAfterB);
-    expect(opensAfterB).toBe(opensAfterA + 1); // only conv_b's first bind opened one
-
-    // The background revalidation must not duplicate the already-painted
-    // transcript (itemId dedupe): still exactly one block after it settles.
-    await tick();
-    await tick();
-    expect(useChatStore.getState().blocks).toHaveLength(1);
-  });
-
-  it("scopes the background-task pill state to the active conversation", async () => {
-    seedSession("conv_with_task", []);
-    seedSession("conv_empty", []);
-
-    await useChatStore.getState().switchTo("conv_with_task");
-    handleSessionEvent({
-      type: "session_status",
-      conversationId: "conv_with_task",
-      status: "idle",
-      backgroundTaskCount: 1,
-      backgroundTasks: [{ description: "Wait for CI" }],
-    });
-    expect(useChatStore.getState().backgroundTaskCount).toBe(1);
-
-    await useChatStore.getState().switchTo("conv_empty");
-    expect(useChatStore.getState().backgroundTaskCount).toBe(0);
-
-    await useChatStore.getState().switchTo("conv_with_task");
-    expect(useChatStore.getState().backgroundTaskCount).toBe(1);
-    expect(useChatStore.getState().backgroundTasks).toEqual([{ description: "Wait for CI" }]);
-  });
-
-  it("revalidates a retained live conversation on revisit, recovering items its stream never delivered", async () => {
-    // The stale-revisit bug: a session stream can be open yet deliver nothing
-    // (on a sharded deployment an unkeyed open routes to the wrong replica and
-    // silently misses every event). The retained entry then never learns about
-    // committed items, and — because the entry still counts as live — a revisit
-    // used to paint the stale transcript and skip the refetch entirely, leaving
-    // a finished sub-agent's conversation empty until a full page reload.
-    seedSession("conv_child", []);
-    seedSession("conv_parent", [userMessage("resp_p", "dispatch the worker")]);
-
-    // Visit the child while it has no committed items; its stream stays open
-    // but delivers nothing (the default mock — an eventless live tail).
-    await useChatStore.getState().switchTo("conv_child");
-    expect(useChatStore.getState().blocks).toHaveLength(0);
-
-    // Return to the parent; the child entry stays retained and "live".
-    await useChatStore.getState().switchTo("conv_parent");
-
-    // The child finishes server-side: its reply commits as an item, but the
-    // eventless stream never tells the entry about it.
-    seedSession("conv_child", [assistantMessage("resp_w", "Worker result ready.")]);
-
-    // Revisit the child: paint is instant (stale), then the background
-    // revalidation fetches the committed snapshot and splices the reply in —
-    // no page reload, no rebind.
-    await useChatStore.getState().switchTo("conv_child");
-    await vi.waitFor(() => {
-      const texts = useChatStore
-        .getState()
-        .blocks.filter((b): b is TextDone => b.type === "text_done")
-        .map((b) => b.fullText);
-      expect(texts).toContain("Worker result ready.");
-    });
-  });
-
-  it("shares snapshot completion tombstones with a retained live stream", async () => {
-    const sink = pushableStream();
-    seedSession("conv_native_revisit", []);
-    seedSession("conv_other", []);
-    const base = fetchMock.getMockImplementation()!;
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url === "/v1/sessions/conv_native_revisit/stream") {
-        return mockResponse(null, { bodyStream: sink.stream });
-      }
-      return base(input, init);
-    });
-
-    await useChatStore.getState().switchTo("conv_native_revisit");
-    sink.push(
-      sse("response.output_text.delta", {
-        delta: "stale preview",
-        message_id: "message_revisit",
-        index: 0,
-      }),
-    );
-    await tick();
-    expect(useChatStore.getState().blocks.map((block) => block.ctx.itemId)).toContain(
-      "live:message_revisit",
-    );
-
-    await useChatStore.getState().switchTo("conv_other");
-    const completed = assistantMessage("resp_revisit", "authoritative", "message_revisit");
-    seedSession("conv_native_revisit", [completed]);
-
-    await useChatStore.getState().switchTo("conv_native_revisit");
-    await vi.waitFor(() => {
-      expect(useChatStore.getState().blocks.map((block) => block.ctx.itemId)).toEqual([
-        completed.id,
-      ]);
-    });
-
-    sink.push(
-      sse("response.output_text.delta", {
-        delta: "late preview",
-        message_id: "message_revisit",
-        index: 1,
-      }),
-    );
-    await tick();
-    expect(useChatStore.getState().blocks.map((block) => block.ctx.itemId)).toEqual([completed.id]);
-  });
-
-  it("commits a message sent in a backgrounded conversation, in transcript order", async () => {
-    // End-to-end version of the interleaving regression, through the real pump.
-    //
-    // The renderer appends `pendingUserMessages` AFTER committed `blocks`
-    // (ChatPage's `mergePendingBubbles`), so an optimistic bubble is always
-    // visually last. That is correct while it is in flight, and becomes a bug if
-    // it never commits: `session.input.consumed` is the ONLY thing that promotes
-    // it into `blocks`. Drop that event for a background conversation and the
-    // user message stays pinned below assistant output that arrived after it —
-    // which reads as scrambled ordering when the user switches back.
-    const sink = pushableStream();
-    seedSession("conv_bgsend", []);
-    seedSession("conv_other", []);
-    const base = fetchMock.getMockImplementation()!;
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url === "/v1/sessions/conv_bgsend/stream")
-        return mockResponse(null, { bodyStream: sink.stream });
-      return base(input, init);
-    });
-
-    await useChatStore.getState().switchTo("conv_bgsend");
-    await useChatStore.getState().send("hello from bg", "agent_xyz");
-    // Optimistic bubble is pending: nothing committed yet.
-    expect(useChatStore.getState().pendingUserMessages).toHaveLength(1);
-
-    // The user navigates away; conv_bgsend keeps its stream.
-    await useChatStore.getState().switchTo("conv_other");
-
-    // The runner commits the message, then streams its reply — the order the
-    // user should see on return.
-    sink.push(
-      sse("session.input.consumed", {
-        // Nested envelope, as the server sends it (see `parseEvent`).
-        data: {
-          item_id: "item_bg_user",
-          type: "message",
-          data: { role: "user", content: [{ type: "input_text", text: "hello from bg" }] },
-        },
-      }),
-    );
-    sink.push(sse("response.created", { id: "resp_bg", status: "in_progress", output: [] }));
-    // Past the reducer's flush threshold so the text lands as a block.
-    sink.push(sse("response.output_text.delta", { delta: `${"z".repeat(34)} ` }));
-    await tick();
-    await tick();
-
-    // Back to the backgrounded conversation.
-    await useChatStore.getState().switchTo("conv_bgsend");
-    const state = useChatStore.getState();
-
-    // The bubble was promoted, so nothing trails the transcript...
-    expect(state.pendingUserMessages).toEqual([]);
-    // ...and the user message sits BEFORE the assistant reply that followed it.
-    const kinds = state.blocks.map((b) => b.type);
-    expect(kinds[0]).toBe("user_message");
-    expect(state.blocks[0]!.ctx.itemId).toBe("item_bg_user");
-    expect(kinds.slice(1)).not.toContain("user_message");
-
-    sink.close();
-  });
-
-  it("re-binds a retained conversation whose stream ended, instead of painting it stale", async () => {
-    // Registry membership alone does not mean "current". A clean server close
-    // (`[DONE]`) ends the pump for good and clears `abortController`, but does
-    // not release the entry — so treating "has an entry" as live meant returning
-    // to the conversation repainted whatever it held when the stream died and
-    // never reopened it: permanently stale until the next send.
-    const sink = pushableStream();
-    seedSession("conv_dead", [userMessage("resp_d", "first")]);
-    seedSession("conv_away", []);
-    const base = fetchMock.getMockImplementation()!;
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url === "/v1/sessions/conv_dead/stream")
-        return mockResponse(null, { bodyStream: sink.stream });
-      return base(input, init);
-    });
-
-    await useChatStore.getState().switchTo("conv_dead");
-    expect(useChatStore.getState().blocks).toHaveLength(1);
-
-    // The server closes the stream deliberately; the pump stops for good.
-    sink.push("data: [DONE]\n\n");
-    sink.close();
-    await tick();
-    await tick();
-    expect(conversationRegistry.peek("conv_dead")!.getState().abortController).toBeNull();
-
-    await useChatStore.getState().switchTo("conv_away");
-    // Meanwhile the conversation gained an item the dead stream never delivered.
-    seedSession("conv_dead", [
-      userMessage("resp_d", "first"),
-      assistantMessage("resp_d", "second"),
-    ]);
-
-    await useChatStore.getState().switchTo("conv_dead");
-    // Re-bound: the fresh snapshot is here, exactly once.
-    expect(useChatStore.getState().blocks).toHaveLength(2);
-    expect(useChatStore.getState().blocks.map((b) => b.type)).toEqual([
-      "user_message",
-      "text_done",
-    ]);
-    expect(useChatStore.getState().abortController).not.toBeNull();
-  });
-
-  it("keeps an unsent bubble when re-binding a conversation whose stream died", async () => {
-    // The re-bind starts from a clean entry so the snapshot can't duplicate a
-    // stale transcript — but a send the server never acknowledged exists nowhere
-    // else, so dropping the entry wholesale would lose the user's message.
-    seedSession("conv_rebind_keep", []);
-    await useChatStore.getState().switchTo("conv_rebind_keep");
-    const entry = conversationRegistry.peek("conv_rebind_keep")!;
-    // A dead stream (cleared controller) holding an unsettled optimistic bubble.
-    entry.setState({
-      abortController: null,
-      pendingUserMessages: [{ tempId: "pend_keep", content: [{ type: "input_text", text: "hi" }] }],
-    });
-    await useChatStore.getState().switchTo(null);
-
-    await useChatStore.getState().switchTo("conv_rebind_keep");
-
-    expect(useChatStore.getState().pendingUserMessages.map((p) => p.tempId)).toEqual(["pend_keep"]);
-  });
-
-  it("reconciles a backgrounded conversation's stale approval card on tab focus", async () => {
-    // `bindStream` registers a visibilitychange reconcile per stream, so every
-    // LIVE conversation gets one — not just the visible one. Gating the apply on
-    // the active conversation made a background reconcile fetch the snapshot and
-    // then discard it, leaving a card that was answered elsewhere stuck pending
-    // until a page refresh.
-    seedSession("conv_vis_elic", []);
-    seedPendingElicitations("conv_vis_elic", [
-      {
-        type: "response.elicitation_request",
-        elicitation_id: "elic_vis",
-        params: {
-          mode: "form",
-          message: "Approve while hidden?",
-          phase: "tool_call_approval",
-          policy_name: "test_policy",
-          content_preview: "",
-        },
-      },
-    ]);
-    seedSession("conv_vis_other", []);
-
-    await useChatStore.getState().switchTo("conv_vis_elic");
-    const cardOf = (id: string) =>
-      conversationRegistry
-        .peek(id)!
-        .getState()
-        .blocks.filter((b): b is ElicitationBlock => b.type === "elicitation");
-    expect(cardOf("conv_vis_elic")[0]!.status).toBe("pending");
-
-    // Background it, then the prompt is answered on another surface.
-    saveRegionDraft("elic_vis");
-    await useChatStore.getState().switchTo("conv_vis_other");
-    seedPendingElicitations("conv_vis_elic", []);
-
-    // Tab regains focus: every live stream's listener reconciles.
-    document.dispatchEvent(new Event("visibilitychange"));
-    await tick();
-    await tick();
-
-    const reconciled = cardOf("conv_vis_elic");
-    expect(reconciled).toHaveLength(1);
-    expect(reconciled[0]!.status).toBe("responded");
-    expect(reconciled[0]!.response).toEqual({ action: "auto_resolved" });
-    expect(getAskUserQuestionDraft("elic_vis", regionSignature)).toBeDefined();
-  });
-
-  it("does not abort a conversation's stream when switching away", async () => {
-    const sink = pushableStream();
-    seedSession("conv_a", []);
-    seedSession("conv_b", []);
-    const base = fetchMock.getMockImplementation()!;
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url === "/v1/sessions/conv_a/stream")
-        return mockResponse(null, { bodyStream: sink.stream });
-      return base(input, init);
-    });
-
-    await useChatStore.getState().switchTo("conv_a");
-    const aController = useChatStore.getState().abortController;
-    expect(aController).not.toBeNull();
-
-    await useChatStore.getState().switchTo("conv_b");
-    // conv_a keeps pumping in the background — that is the whole point.
-    expect(aController!.signal.aborted).toBe(false);
-
-    sink.close();
-  });
-
-  it("keeps each conversation's transcript separate across switches", async () => {
-    seedSession("conv_a", [userMessage("resp_a", "in a")]);
-    seedSession("conv_b", [userMessage("resp_b", "in b"), assistantMessage("resp_b", "reply b")]);
-
-    await useChatStore.getState().switchTo("conv_a");
-    await useChatStore.getState().switchTo("conv_b");
-    expect(useChatStore.getState().blocks).toHaveLength(2);
-    await useChatStore.getState().switchTo("conv_a");
-    expect(useChatStore.getState().blocks).toHaveLength(1);
-  });
-
-  it("hydrates pendingUserMessages from the snapshot's pending_inputs (native rebind)", async () => {
-    // The core fix: a native web message that hasn't round-tripped
-    // through the transcript yet is replayed by the server in
-    // pending_inputs. switchTo (which resets pendingUserMessages) must
-    // re-hydrate the optimistic bubble from it — otherwise navigating
-    // away and back loses the message until it persists.
-    seedSession("conv_native", []);
-    seedPendingInputs("conv_native", [
-      { pending_id: "pending_srv1", content: [{ type: "input_text", text: "queued msg" }] },
-    ]);
-
-    await useChatStore.getState().switchTo("conv_native");
-
-    const state = useChatStore.getState();
-    // Keyed by the server pending id so a later consumed event drops it
-    // by id, and content is replayed verbatim so the bubble renders.
-    expect(state.pendingUserMessages).toEqual([
-      { tempId: "pending_srv1", content: [{ type: "input_text", text: "queued msg" }] },
-    ]);
-  });
-
-  it.each([
-    [[{ pending_id: "pending_first", content: [{ type: "input_text", text: "first" }] }], true],
-    [[], false],
-  ])(
-    "a reopened tab sends follow-ups to the server while a ready startup has saved inputs (%#)",
-    async (pendingInputs, durable) => {
-      seedSession("conv_native", []);
-      sessionLabels.set("conv_native", { "omnigent.startup": "ready" });
-      seedPendingInputs("conv_native", pendingInputs);
-
-      await useChatStore.getState().switchTo("conv_native");
-      useChatStore.setState({ sessionStatus: "running" });
-      useChatStore.getState().enqueueMessage("reopened follow-up");
-      await tick();
-
-      const posts = fetchMock.mock.calls.filter(
-        ([url, init]) => String(url).endsWith("/events") && init?.method === "POST",
-      );
-      expect(useChatStore.getState().startupPending).toBe(durable);
-      expect(posts).toHaveLength(durable ? 1 : 0);
-      expect(useChatStore.getState().queuedMessages).toHaveLength(durable ? 0 : 1);
-    },
-  );
-
-  it("drops a snapshot pending_input whose message already committed (no resume re-inject)", async () => {
-    // Regression: a native pending_inputs entry whose message DID
-    // round-trip into history (or a ghost the TUI never accepted that
-    // lingers until its server-side TTL) must NOT replay as a second
-    // bubble on a cold-load resume — that is the "initial prompt got
-    // re-injected on resume" report. The committed item is the single
-    // source of truth; the stale pending copy is dropped.
-    seedSession("conv_native", [userMessage("resp1", "the initial prompt")]);
-    seedPendingInputs("conv_native", [
-      {
-        pending_id: "pending_stale",
-        content: [{ type: "input_text", text: "the initial prompt" }],
-      },
-      {
-        pending_id: "pending_live",
-        content: [{ type: "input_text", text: "a genuinely queued msg" }],
-      },
-    ]);
-
-    await useChatStore.getState().switchTo("conv_native");
-
-    // Only the not-yet-committed entry survives; the one already in
-    // history is dropped so the message renders exactly once.
-    expect(useChatStore.getState().pendingUserMessages).toEqual([
-      { tempId: "pending_live", content: [{ type: "input_text", text: "a genuinely queued msg" }] },
-    ]);
-  });
-
-  it("keeps a pending_input matching a committed message that the transcript reformatted", async () => {
-    // The native transcript can prepend markers/blockquotes, so the
-    // committed text is a superset of the POSTed text. Containment (not
-    // equality) still dedupes it, so the optimistic bubble doesn't
-    // double up with the reformatted committed copy.
-    seedSession("conv_native", [userMessage("resp1", "[Attached: a.png]\n\nthe initial prompt")]);
-    seedPendingInputs("conv_native", [
-      {
-        pending_id: "pending_stale",
-        content: [{ type: "input_text", text: "the initial prompt" }],
-      },
-    ]);
-
-    await useChatStore.getState().switchTo("conv_native");
-
-    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
-  });
-
-  it("keeps an image-only pending_input that has no text to dedupe on", async () => {
-    // An image-only message carries no text, so it can't be matched
-    // against committed history. It must be kept — dropping it would
-    // lose the user's upload bubble on resume.
-    seedSession("conv_native", [userMessage("resp1", "some committed text")]);
-    seedPendingInputs("conv_native", [
-      {
-        pending_id: "pending_img",
-        content: [{ type: "input_image", file_id: "file_xyz", filename: "a.png" }],
-      },
-    ]);
-
-    await useChatStore.getState().switchTo("conv_native");
-
-    expect(useChatStore.getState().pendingUserMessages).toEqual([
-      {
-        tempId: "pending_img",
-        content: [{ type: "input_image", file_id: "file_xyz", filename: "a.png" }],
-      },
-    ]);
-  });
-
-  // The session.status handler keys off isNativeTerminalSession to decide
-  // whether to clear the optimistic bubble on idle (see that handler's
-  // test). It must be true for every registered native wrapper and false otherwise,
-  // or the host-restart "bubble disappears" fix mis-fires.
-  // ``isNativeTerminalSession`` gates the optimistic-bubble clear; the companion
-  // ``nativeVendorOwnsModel`` hides the composer model/effort chip for native
-  // wrappers whose model is chosen inside the vendor TUI (qwen/goose/pi/cursor/
-  // opencode) — claude/codex keep it (they expose an Omnigent model picker).
-  it.each([
-    ["claude-code-native-ui", true, false],
-    ["codex-native-ui", true, false],
-    ["pi-native-ui", true, true],
-    ["qwen-native-ui", true, true],
-    ["goose-native-ui", true, true],
-    ["some-other-wrapper", false, false],
-    [null, false, false],
-  ])(
-    "switchTo derives native flags from wrapper=%s",
-    async (wrapper, expectedNative, expectedVendorOwnsModel) => {
-      seedSession("conv_wrap", []);
-      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-        const url = typeof input === "string" ? input : input.toString();
-        if (url.split("?")[0] === "/v1/sessions/conv_wrap" && (init?.method ?? "GET") === "GET") {
-          return mockResponse({
-            id: "conv_wrap",
-            agent_id: "agent_xyz",
-            status: "idle",
-            created_at: 0,
-            items: [],
-            labels: wrapper === null ? {} : { "omnigent.wrapper": wrapper },
-          });
-        }
-        return defaultFetchHandler(input, init);
-      });
-
-      await useChatStore.getState().switchTo("conv_wrap");
-
-      expect(useChatStore.getState().isNativeTerminalSession).toBe(expectedNative);
-      expect(useChatStore.getState().nativeVendorOwnsModel).toBe(expectedVendorOwnsModel);
-    },
-  );
-
-  it.each([
-    ["nessie", undefined, "Nessie ran into an error during this turn."],
-    [
-      "Release Reviewer (fork ag_copy)",
-      undefined,
-      "Release Reviewer ran into an error during this turn.",
-    ],
-    ["claude-native-ui", "Usage limit reached", "Usage limit reached"],
-  ])(
-    "hydrates a failed session headline for agent_name=%s, title=%s",
-    async (agentName, title, expectedTitle) => {
-      seedSession("conv_named_error", []);
-      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-        const url = typeof input === "string" ? input : input.toString();
-        if (
-          url.split("?")[0] === "/v1/sessions/conv_named_error" &&
-          (init?.method ?? "GET") === "GET"
-        ) {
-          return mockResponse({
-            id: "conv_named_error",
-            agent_id: "ag_custom",
-            agent_name: agentName,
-            status: "failed",
-            created_at: 0,
-            items: [],
-            last_task_error: {
-              code: "executor_error",
-              message: "The turn failed.",
-              agent_name: agentName,
-              title,
-            },
-          });
-        }
-        return defaultFetchHandler(input, init);
-      });
-
-      await useChatStore.getState().switchTo("conv_named_error");
-
-      expect(useChatStore.getState().boundAgentName).toBe(agentName);
-      expect(useChatStore.getState().blocks.find((block) => block.type === "error")).toMatchObject({
-        title: expectedTitle,
-        code: "executor_error",
-        message: "The turn failed.",
-      });
-    },
-  );
-
-  it.each(["claude-native-ui", undefined])(
-    "does not attribute an old snapshot error to the new binding (saved name=%s)",
-    async (failureAgentName) => {
-      seedSession("conv_switched_error", []);
-      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input).split("?")[0];
-        if (url === "/v1/sessions/conv_switched_error" && (init?.method ?? "GET") === "GET") {
-          return mockResponse({
-            id: "conv_switched_error",
-            agent_id: "ag_codex",
-            agent_name: "codex-native-ui",
-            status: "failed",
-            created_at: 0,
-            items: [],
-            last_task_error: {
-              code: "native_turn_error",
-              message: "Claude's original diagnostic.",
-              agent_name: failureAgentName,
-            },
-          });
-        }
-        return defaultFetchHandler(input, init);
-      });
-
-      await useChatStore.getState().switchTo("conv_switched_error");
-
-      expect(useChatStore.getState().boundAgentName).toBe("codex-native-ui");
-      const error = useChatStore.getState().blocks.find((block) => block.type === "error");
-      expect(error?.message).toBe("Claude's original diagnostic.");
-      expect(error?.title).toBe(
-        failureAgentName ? "Claude Code ran into an error during this turn." : undefined,
-      );
-    },
-  );
-
-  it("refetches the session snapshot even when a stale cached session exists", async () => {
-    client.setQueryData(["session", "conv_abc"], {
-      id: "conv_abc",
-      agentId: "agent_xyz",
-      status: "idle",
-      createdAt: 0,
-      items: [userMessage("resp_old", "stale cached message")],
-    });
-    seedSession("conv_abc", [userMessage("resp_new", "fresh server message")]);
-
-    await useChatStore.getState().switchTo("conv_abc");
-
-    const sessionFetches = fetchMock.mock.calls.filter(
-      ([u, init]) =>
-        String(u).split("?")[0] === "/v1/sessions/conv_abc" && (init?.method ?? "GET") === "GET",
-    );
-    // One GET proves bindStream refetched instead of trusting the
-    // pre-populated React Query session cache.
-    expect(sessionFetches).toHaveLength(1);
-    expect(String(sessionFetches[0]?.[0])).toContain("refresh_state=true");
-
-    const blocks = useChatStore.getState().blocks;
-    // The server snapshot has one message; seeing any other count would
-    // mean stale cached data was reused or hydration duplicated blocks.
-    expect(blocks).toHaveLength(1);
-    expect((blocks[0] as UserMessageBlock).content).toEqual([
-      { type: "input_text", text: "fresh server message" },
-    ]);
-  });
-
-  it("hydrates from paginated session items instead of the capped session snapshot", async () => {
-    const fullItems: ConversationItem[] = [
-      userMessage("resp_1", "first user"),
-      assistantMessage("resp_1", "first assistant"),
-      userMessage("resp_2", "second user"),
-      assistantMessage("resp_2", "second assistant"),
-    ];
-    seedSessionSnapshot("conv_long", [assistantMessage("resp_2", "snapshot tail only")]);
-    seedSessionItems("conv_long", fullItems);
-
-    await useChatStore.getState().switchTo("conv_long");
-
-    const blocks = useChatStore.getState().blocks;
-    expect(blocks).toHaveLength(4);
-    expect((blocks[0] as UserMessageBlock).content).toEqual([
-      { type: "input_text", text: "first user" },
-    ]);
-    expect(blocks[1]).toMatchObject({ type: "text_done", fullText: "first assistant" });
-    expect((blocks[2] as UserMessageBlock).content).toEqual([
-      { type: "input_text", text: "second user" },
-    ]);
-    expect(blocks[3]).toMatchObject({ type: "text_done", fullText: "second assistant" });
-    expect(useChatStore.getState().hasMoreHistory).toBe(false);
-  });
-
-  it("hydrates pending elicitations from the session snapshot after refresh", async () => {
-    seedSession("conv_waiting", [userMessage("resp_1", "please do risky thing")]);
-    seedPendingElicitations("conv_waiting", [
-      {
-        type: "response.elicitation_request",
-        elicitation_id: "elicit_waiting",
-        params: {
-          mode: "form",
-          message: "Codex wants to run **date**",
-          requestedSchema: null,
-          phase: "codex_command_approval",
-          policy_name: "codex_native_command_approval",
-          content_preview: "date",
-          command: "date",
-          cwd: "/tmp/workspace",
-          reason: "needs current time",
-          target_session_id: "conv_child_waiting",
-        },
-      },
-    ]);
-
-    await useChatStore.getState().switchTo("conv_waiting");
-
-    const blocks = useChatStore.getState().blocks;
-    const elicitation = blocks.find(
-      (b): b is ElicitationBlock =>
-        b.type === "elicitation" && b.elicitationId === "elicit_waiting",
-    );
-    expect(elicitation).toBeDefined();
-    expect(elicitation?.status).toBe("pending");
-    expect(elicitation?.targetSessionId).toBe("conv_child_waiting");
-    expect(elicitation?.message).toBe("Codex wants to run **date**");
-    expect(elicitation?.codexCommand).toEqual({
-      command: "date",
-      cwd: "/tmp/workspace",
-      reason: "needs current time",
-      execPolicyAmendment: null,
-    });
-
-    await useChatStore.getState().submitApproval("elicit_waiting", "accept");
-
-    const childCalls = fetchMock.mock.calls.filter(([u]) =>
-      String(u).endsWith("/v1/sessions/conv_child_waiting/elicitations/elicit_waiting/resolve"),
-    );
-    const parentCalls = fetchMock.mock.calls.filter(([u]) =>
-      String(u).endsWith("/v1/sessions/conv_waiting/elicitations/elicit_waiting/resolve"),
-    );
-    expect(childCalls).toHaveLength(1);
-    expect(parentCalls).toHaveLength(0);
-  });
-
-  it("hydrates pending elicitations even when the stream response stalls", async () => {
-    seedSession("conv_waiting", [userMessage("resp_1", "please do risky thing")]);
-    seedPendingElicitations("conv_waiting", [
-      {
-        type: "response.elicitation_request",
-        elicitation_id: "elicit_waiting",
-        params: {
-          mode: "form",
-          message: "Approve stalled stream command?",
-          requestedSchema: null,
-          phase: "codex_command_approval",
-          policy_name: "codex_native_command_approval",
-          content_preview: "date",
-          command: "date",
-          cwd: "/tmp/workspace",
-          reason: "needs current time",
-        },
-      },
-    ]);
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url.match(/\/v1\/sessions\/[^/]+\/stream$/)) {
-        return new Promise<Response>((_, reject) => {
-          init?.signal?.addEventListener(
-            "abort",
-            () => reject(new DOMException("aborted", "AbortError")),
-            { once: true },
-          );
-        });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    await Promise.race([
-      useChatStore.getState().switchTo("conv_waiting"),
-      new Promise<never>((_, reject) => {
-        setTimeout(() => reject(new Error("switchTo timed out waiting for stalled stream")), 200);
-      }),
-    ]);
-
-    const elicitation = useChatStore
-      .getState()
-      .blocks.find(
-        (b): b is ElicitationBlock =>
-          b.type === "elicitation" && b.elicitationId === "elicit_waiting",
-      );
-    expect(elicitation?.status).toBe("pending");
-    expect(elicitation?.message).toBe("Approve stalled stream command?");
-  });
-
-  it("replaces an answered question card with the copy hydration rebuilt", async () => {
-    // The user answered a question live; the tool call it gated then
-    // persisted, so a rebind's hydration rebuilds the same card from the
-    // items. Both copies rendering would show the exchange twice — and
-    // they can't pair on ids, since the live elicitation id is never
-    // persisted.
-    const questions = {
-      questions: [
-        { question: "Which library?", options: [{ label: "date-fns" }], multiSelect: false },
-      ],
-    };
-    seedSession("conv_answered", [userMessage("resp_1", "pick one")]);
-    await useChatStore.getState().switchTo("conv_answered");
-    useChatStore.setState((s) => ({
-      blocks: [
-        ...s.blocks,
-        {
-          type: "elicitation",
-          ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "resp_1", itemId: null },
-          elicitationId: "elicit_claude_native_deadbeef",
-          message: "Claude wants to call **AskUserQuestion**",
-          phase: "pre_tool_use",
-          policyName: "claude_native_permission",
-          contentPreview: "",
-          requestedSchema: {},
-          status: "responded",
-          response: { action: "accept", content: { "Which library?": "date-fns" } },
-          askUserQuestion: questions,
-        } satisfies ElicitationBlock,
-      ],
-    }));
-    seedSession("conv_answered", [
-      userMessage("resp_1", "pick one"),
-      {
-        id: "fc_ask",
-        response_id: "resp_1",
-        type: "function_call",
-        status: "completed",
-        name: "AskUserQuestion",
-        arguments: JSON.stringify(questions),
-        call_id: "call_ask",
-      },
-      {
-        id: "fco_ask",
-        response_id: "resp_1",
-        type: "function_call_output",
-        status: "completed",
-        call_id: "call_ask",
-        output: 'Your questions have been answered: "Which library?"="date-fns".',
-      },
-    ]);
-
-    // The stream died (idle disconnect): the send-triggered rebind
-    // re-hydrates the window alongside the live blocks.
-    useChatStore.setState({ abortController: null });
-    await useChatStore.getState().send("thanks", "agent_xyz");
-
-    const cards = useChatStore
-      .getState()
-      .blocks.filter((b): b is ElicitationBlock => b.type === "elicitation");
-    expect(cards).toHaveLength(1);
-    expect(cards[0]!.ctx.itemId).toBe("fc_ask:answer");
-  });
-
-  it("hydrates only the initial window and flags that older history remains", async () => {
-    // Longer than the initial window so the loaded window is a strict subset.
-    const total = INITIAL_WINDOW_ITEMS + SESSION_HISTORY_PAGE_SIZE + 5;
-    const fullItems = Array.from({ length: total }, (_, idx) =>
-      userMessage(`resp_${idx.toString().padStart(4, "0")}`, `message ${idx}`),
-    );
-    seedSessionSnapshot("conv_big", fullItems.slice(-INITIAL_WINDOW_ITEMS));
-    seedSessionItems("conv_big", fullItems);
-
-    await useChatStore.getState().switchTo("conv_big");
-
-    const state = useChatStore.getState();
-    // Only the initial window is hydrated. If bind regressed to loading the
-    // whole transcript this would be `total` — the slow-open bug this
-    // windowing fixes.
-    expect(state.blocks).toHaveLength(INITIAL_WINDOW_ITEMS);
-    // Newest item is the last block: proves we fetched the tail
-    // (order=desc) and reversed to chronological, not the convo head.
-    expect(state.blocks.at(-1)).toMatchObject({
-      type: "user_message",
-      ctx: { itemId: `msg_resp_${(total - 1).toString().padStart(4, "0")}_user` },
-    });
-    // Older items remain, so scroll-up loading is armed. `false` here
-    // would strand the user with no way to reach earlier turns.
-    expect(state.hasMoreHistory).toBe(true);
-    // Exactly ONE request on bind. More than one means the open resumed
-    // fetching history the reader never asked for.
-    const itemFetches = fetchMock.mock.calls.filter(([u]) =>
-      String(u).startsWith("/v1/sessions/conv_big/items"),
-    );
-    expect(itemFetches).toHaveLength(1);
-    expect(String(itemFetches[0]![0])).toContain("order=desc");
-  });
-
-  it.each([false, true])(
-    "loadMoreHistory prepends the correct page (scoped pane: %s)",
-    async (scoped) => {
-      const total = INITIAL_WINDOW_ITEMS + SESSION_HISTORY_PAGE_SIZE + 5;
-      const fullItems = Array.from({ length: total }, (_, idx) =>
-        userMessage(`resp_${idx.toString().padStart(4, "0")}`, `message ${idx}`),
-      );
-      seedSessionSnapshot("conv_big", fullItems.slice(-INITIAL_WINDOW_ITEMS));
-      seedSessionItems("conv_big", fullItems);
-
-      await useChatStore.getState().switchTo("conv_big");
-      // Precondition: bind loaded exactly the initial window.
-      expect(useChatStore.getState().blocks).toHaveLength(INITIAL_WINDOW_ITEMS);
-
-      if (scoped) await useChatStore.getState().switchTo(null);
-      await useChatStore.getState().loadMoreHistory(scoped ? "conv_big" : undefined);
-
-      const state = conversationRegistry.peek("conv_big")!.getState();
-      if (scoped) expect(useChatStore.getState().blocks).toHaveLength(0);
-      // Window + one older page. A wrong older-page cursor — e.g. the pre-fix
-      // bug that fetched the convo head — would yield the wrong count or
-      // duplicate blocks.
-      expect(state.blocks).toHaveLength(INITIAL_WINDOW_ITEMS + SESSION_HISTORY_PAGE_SIZE);
-      // The older page sits before the original, oldest item first. Its first
-      // block is index `total - WINDOW - PAGE` (= 5): proves the prepend order
-      // and the descending+after cursor math are correct.
-      expect(state.blocks[0]).toMatchObject({
-        type: "user_message",
-        ctx: {
-          itemId: `msg_resp_${(total - INITIAL_WINDOW_ITEMS - SESSION_HISTORY_PAGE_SIZE)
-            .toString()
-            .padStart(4, "0")}_user`,
-        },
-      });
-      // 5 still-older items remain, so more is flagged.
-      expect(state.hasMoreHistory).toBe(true);
-    },
-  );
-
-  it("applies a scroll-up page that resolves after navigating away and back", async () => {
-    // This used to be "drops a stale page": navigating away destroyed the window
-    // and re-hydrated it on return, so an in-flight cursor-relative page was
-    // relative to a window that no longer existed. The conversation now keeps its
-    // window across navigation, so the page is still valid when it lands and must
-    // be applied rather than discarded.
-    const total = INITIAL_WINDOW_ITEMS + SESSION_HISTORY_PAGE_SIZE;
-    const itemsA = Array.from({ length: total }, (_, idx) =>
-      userMessage(`a_${idx.toString().padStart(4, "0")}`, `a ${idx}`),
-    );
-    seedSession("conv_a", itemsA);
-    seedSession("conv_b", []);
-
-    await useChatStore.getState().switchTo("conv_a");
-    const windowIds = useChatStore.getState().blocks.map((b) => b.ctx.itemId);
-    expect(windowIds).toHaveLength(INITIAL_WINDOW_ITEMS);
-
-    // Hold the scroll-up page open across the navigation round trip.
-    let releasePage: (() => void) | null = null;
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (/\/v1\/sessions\/conv_a\/items\?.*after=/.test(url) && releasePage === null) {
-        return new Promise<Response>((resolve) => {
-          releasePage = () => resolve(defaultFetchHandler(input, init));
-        });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    const inFlight = useChatStore.getState().loadMoreHistory();
-    await useChatStore.getState().switchTo("conv_b");
-    await useChatStore.getState().switchTo("conv_a");
-    releasePage!();
-    await inFlight;
-
-    const state = useChatStore.getState();
-    // Prepended onto the window it was fetched against, which is still current.
-    expect(state.blocks.map((b) => b.ctx.itemId)).toEqual([
-      ...itemsA.slice(0, SESSION_HISTORY_PAGE_SIZE).map((item) => item.id),
-      ...windowIds,
-    ]);
-    expect(state.oldestItemId).toBe(itemsA[0]!.id);
-    expect(state.hasMoreHistory).toBe(false);
-    expect(state.loadingMoreHistory).toBe(false);
-  });
-
-  it("loadMoreHistory dedupes a page overlapping blocks kept across a rebind", async () => {
-    const total = INITIAL_WINDOW_ITEMS + SESSION_HISTORY_PAGE_SIZE * 2;
-    const items = Array.from({ length: total }, (_, idx) =>
-      userMessage(`r_${idx.toString().padStart(4, "0")}`, `r ${idx}`),
-    );
-    seedSession("conv_re", items);
-
-    await useChatStore.getState().switchTo("conv_re");
-    await useChatStore.getState().loadMoreHistory();
-    expect(useChatStore.getState().blocks).toHaveLength(
-      INITIAL_WINDOW_ITEMS + SESSION_HISTORY_PAGE_SIZE,
-    );
-
-    // The stream died (idle disconnect): the send-triggered rebind
-    // re-hydrates the newest window, resetting the cursor to its top while
-    // the scrolled-up blocks stay rendered.
-    useChatStore.setState({ abortController: null });
-    await useChatStore.getState().send("hello again", "agent_xyz");
-    expect(useChatStore.getState().oldestItemId).toBe(items.at(-INITIAL_WINDOW_ITEMS)!.id);
-
-    // This page (older than the rewound cursor) fully overlaps the blocks
-    // kept across the rebind — without itemId dedupe each would render twice.
-    await useChatStore.getState().loadMoreHistory();
-    expect(useChatStore.getState().blocks.map((b) => b.ctx.itemId)).toEqual(
-      items.slice(SESSION_HISTORY_PAGE_SIZE).map((item) => item.id),
-    );
-
-    // The cursor advanced through the overlap, so the oldest page loads next.
-    await useChatStore.getState().loadMoreHistory();
-    expect(useChatStore.getState().blocks.map((b) => b.ctx.itemId)).toEqual(
-      items.map((item) => item.id),
-    );
-  });
-
-  it("clears loadingMoreHistory when a rebind hydration voids the in-flight page", async () => {
-    const total = INITIAL_WINDOW_ITEMS + SESSION_HISTORY_PAGE_SIZE;
-    const items = Array.from({ length: total }, (_, idx) =>
-      userMessage(`lh_${idx.toString().padStart(4, "0")}`, `lh ${idx}`),
-    );
-    seedSession("conv_lh", items);
-
-    await useChatStore.getState().switchTo("conv_lh");
-    const windowIds = useChatStore.getState().blocks.map((b) => b.ctx.itemId);
-
-    // Defer ONLY the scroll-up page; the rebind's cursorless fetches stay live.
-    let releaseStalePage: (() => void) | null = null;
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (/\/v1\/sessions\/conv_lh\/items\?.*after=/.test(url) && releaseStalePage === null) {
-        return new Promise<Response>((resolve) => {
-          releaseStalePage = () => resolve(defaultFetchHandler(input, init));
-        });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    const stalePage = useChatStore.getState().loadMoreHistory();
-    expect(useChatStore.getState().loadingMoreHistory).toBe(true);
-
-    // The stream died on idle; the send-triggered rebind hydration voids
-    // the in-flight page (generation bump) while it is still unresolved.
-    useChatStore.setState({ abortController: null });
-    await useChatStore.getState().send("hello again", "agent_xyz");
-    releaseStalePage!();
-    await stalePage;
-
-    // The voided page's stale early-return skips its own flag clear, so the
-    // hydration must clear it — stuck true makes every future loadMoreHistory
-    // no-op on the loadingMoreHistory guard (scroll-up dead permanently).
-    expect(useChatStore.getState().loadingMoreHistory).toBe(false);
-
-    // Scroll-up still works: the older page actually fetches and prepends.
-    await useChatStore.getState().loadMoreHistory();
-    expect(useChatStore.getState().blocks.map((b) => b.ctx.itemId)).toEqual([
-      ...items.slice(0, SESSION_HISTORY_PAGE_SIZE).map((item) => item.id),
-      ...windowIds,
-    ]);
-  });
-
-  it("keeps each conversation's own effort across a warm A→B→A switch", async () => {
-    // `sessionReasoningEffort` is a single app-global sticky pick, so it cannot answer
-    // "what is THIS conversation at" once a warm switch skips hydration: cold
-    // opening B set it to B's value, and returning to still-live A mirrored no
-    // effort field and returned without a bind — so A displayed B's effort.
-    // `sessionReasoningEffort` is conversation-scoped, so each keeps its own.
-    seedSession("conv_eff_a", []);
-    seedSession("conv_eff_b", []);
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      const path = url.split("?")[0];
-      if (
-        (path === "/v1/sessions/conv_eff_a" || path === "/v1/sessions/conv_eff_b") &&
-        (init?.method ?? "GET") === "GET"
-      ) {
-        return mockResponse({
-          id: path.split("/").pop(),
-          agent_id: "agent_xyz",
-          status: "idle",
-          created_at: 0,
-          items: [],
-          labels: { "omnigent.wrapper": "claude-code-native-ui" },
-          reasoning_effort: path.endsWith("conv_eff_a") ? "high" : "low",
-        });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    await useChatStore.getState().switchTo("conv_eff_a");
-    expect(useChatStore.getState().sessionReasoningEffort).toBe("high");
-
-    // Cold-open B at a different effort. This moves the app-global sticky pick.
-    await useChatStore.getState().switchTo("conv_eff_b");
-    expect(useChatStore.getState().sessionReasoningEffort).toBe("low");
-
-    // Warm switch back: no bind, so the projection is the only source of truth.
-    await useChatStore.getState().switchTo("conv_eff_a");
-    expect(useChatStore.getState().sessionReasoningEffort).toBe("high");
-    // And B still holds its own.
-    expect(conversationRegistry.peek("conv_eff_b")!.getState().sessionReasoningEffort).toBe("low");
-  });
-
-  // An SDK session (claude-sdk / codex) has no wrapper label; its effort control
-  // is gated on the harness catalog's declared family. The catalog must only
-  // gate display — never hold up hydration or erase the server's saved value.
-  function sdkSessionFetch(id: string, reasoningEffort: string | null) {
-    return (input: RequestInfo | URL, init?: RequestInit): Response | Promise<Response> => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url.split("?")[0] === `/v1/sessions/${id}` && (init?.method ?? "GET") === "GET") {
-        return mockResponse({
-          id,
-          agent_id: "agent_xyz",
-          status: "idle",
-          created_at: 0,
-          items: [],
-          labels: {},
-          harness: "claude-sdk",
-          reasoning_effort: reasoningEffort,
-        });
-      }
-      return defaultFetchHandler(input, init);
-    };
-  }
-
-  it.each(["anthropic", "none", "unavailable"])(
-    "hydrates an SDK session's saved effort without a catalog, but waits for %s before PATCHing",
-    async (family) => {
-      seedSession("conv_sdk_eff", []);
-      let catalogRequests = 0;
-      let resolveCatalog!: (response: Response) => void;
-      const catalogResponse = new Promise<Response>((resolve) => {
-        resolveCatalog = resolve;
-      });
-      onTestFinished(() => client.clear());
-      const session = sdkSessionFetch("conv_sdk_eff", "high");
-      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-        if (String(input).split("?")[0] === "/v1/harnesses") {
-          catalogRequests += 1;
-          return catalogResponse;
-        }
-        return session(input, init);
-      });
-
-      await useChatStore.getState().switchTo("conv_sdk_eff");
-
-      // The transcript settled and the server's value is shown; the catalog was
-      // only prefetched in the background for the next lookup.
-      expect(useChatStore.getState().sessionReasoningEffort).toBe("high");
-      expect(catalogRequests).toBe(1);
-      fetchMock.mockClear();
-
-      const picked = vi.fn();
-      const pick = useChatStore.getState().setEffort("max").then(picked);
-      const patches = () =>
-        fetchMock.mock.calls
-          .filter(
-            ([u, init]) => String(u) === "/v1/sessions/conv_sdk_eff" && init?.method === "PATCH",
-          )
-          .map(([, init]) => JSON.parse(String(init?.body)) as Record<string, unknown>);
-      await tick();
-      expect(patches()).toEqual([]);
-      expect(picked).not.toHaveBeenCalled();
-
-      resolveCatalog(
-        family === "unavailable"
-          ? mockResponse({ error: "catalog down" }, { ok: false, status: 503 })
-          : mockResponse({ data: [{ id: "claude-sdk", capabilities: { effort: family } }] }),
-      );
-      await pick;
-      expect(catalogRequests).toBe(1);
-      expect(patches()).toEqual(family === "anthropic" ? [{ reasoning_effort: "max" }] : []);
-      expect(useChatStore.getState().sessionReasoningEffort).toBe(
-        family === "anthropic" ? "max" : null,
-      );
-    },
-  );
-
-  it.each(["fails", "never resolves"])(
-    "keeps PATCHing an SDK session's effort when the catalog refresh %s but a cached catalog exists",
-    async (refresh) => {
-      seedSession("conv_sdk_stale", []);
-      // A catalog the picker already rendered from, now past its staleTime.
-      client.setQueryData(
-        ["harness-labels"],
-        {
-          labels: {},
-          setupSteps: {},
-          acpHarnesses: new Set<string>(),
-          effortFamilies: { "claude-sdk": "anthropic" },
-        },
-        { updatedAt: Date.now() - 60_000 },
-      );
-      const session = sdkSessionFetch("conv_sdk_stale", null);
-      const refreshCatalog = vi.fn(() =>
-        refresh === "never resolves"
-          ? new Promise<Response>(() => {})
-          : mockResponse({ error: "catalog down" }, { ok: false, status: 503 }),
-      );
-      onTestFinished(() => client.clear());
-      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-        if (String(input).split("?")[0] === "/v1/harnesses") {
-          return refreshCatalog();
-        }
-        return session(input, init);
-      });
-      await useChatStore.getState().switchTo("conv_sdk_stale");
-      fetchMock.mockClear();
-
-      const picked = vi.fn();
-      const pick = useChatStore.getState().setEffort("high").then(picked);
-
-      const patches = () =>
-        fetchMock.mock.calls
-          .filter(
-            ([u, init]) => String(u) === "/v1/sessions/conv_sdk_stale" && init?.method === "PATCH",
-          )
-          .map(([, init]) => JSON.parse(String(init?.body)) as Record<string, unknown>);
-      await vi.waitFor(() => {
-        expect(patches()).toEqual([expect.objectContaining({ reasoning_effort: "high" })]);
-        expect(picked).toHaveBeenCalledOnce();
-      });
-      await pick;
-      expect(refreshCatalog).toHaveBeenCalledOnce();
-      if (refresh === "never resolves") {
-        expect(client.getQueryState(["harness-labels"])?.fetchStatus).toBe("fetching");
-      }
-      expect(useChatStore.getState().sessionReasoningEffort).toBe("high");
-    },
-  );
-
-  it("loadMoreHistory settles on the conversation that scrolled, not the visible one", async () => {
-    // Backgrounding is not staleness. Resolving the target after the await left
-    // `loadingMoreHistory: true` pinned on the scrolling conversation — and since
-    // a live entry is never re-bound on return, that guard then no-oped EVERY
-    // future scroll-up: dead history until a page refresh.
-    // One full window plus one page, so there is genuinely more to scroll to.
-    const items: ConversationItem[] = Array.from(
-      { length: INITIAL_WINDOW_ITEMS + SESSION_HISTORY_PAGE_SIZE },
-      (_, idx) => userMessage(`bh_${idx.toString().padStart(4, "0")}`, `bh ${idx}`),
-    );
-    seedSession("conv_scroll", items);
-    seedSession("conv_visible", []);
-    await useChatStore.getState().switchTo("conv_scroll");
-    const windowIds = useChatStore.getState().blocks.map((b) => b.ctx.itemId);
-
-    let releasePage: (() => void) | null = null;
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (/\/v1\/sessions\/conv_scroll\/items\?.*after=/.test(url) && releasePage === null) {
-        return new Promise<Response>((resolve) => {
-          releasePage = () => resolve(defaultFetchHandler(input, init));
-        });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    const page = useChatStore.getState().loadMoreHistory();
-    expect(conversationRegistry.peek("conv_scroll")!.getState().loadingMoreHistory).toBe(true);
-
-    // Switch away while the page is still open, then let it land.
-    await useChatStore.getState().switchTo("conv_visible");
-    releasePage!();
-    await page;
-
-    const scrolled = conversationRegistry.peek("conv_scroll")!.getState();
-    // The flag cleared, so scroll-up still works when the user returns...
-    expect(scrolled.loadingMoreHistory).toBe(false);
-    // ...and the page landed on the conversation it belongs to, in order.
-    expect(scrolled.blocks.map((b) => b.ctx.itemId)).toEqual([
-      ...items.slice(0, SESSION_HISTORY_PAGE_SIZE).map((item) => item.id),
-      ...windowIds,
-    ]);
-    // The visible conversation gained nothing.
-    expect(useChatStore.getState().blocks).toEqual([]);
-  });
-
-  it("does not run flat session items through the nested snapshot flattener", async () => {
-    seedSessionSnapshot("conv_native", []);
-    seedSessionItems("conv_native", [nativeToolItem("resp_native")]);
-
-    await useChatStore.getState().switchTo("conv_native");
-
-    const native = useChatStore
-      .getState()
-      .blocks.find((block): block is NativeToolBlock => block.type === "native_tool");
-    if (native === undefined) {
-      throw new Error("expected native tool block");
-    }
-    expect(native.toolType).toBe("mcp_call");
-    expect(native.data).toMatchObject({
-      type: "mcp_call",
-      name: "read_database",
-      data: { rows: 3 },
-    });
-  });
-
-  it("keeps undelivered messages a failure re-read found while the bind snapshot was out", async () => {
-    // The bind's snapshot predates the launch failure; both failure re-reads
-    // land first.
-    seedSession("conv_bind_failed");
-    const lost = { type: "input_text" as const, text: "Summarize the open PRs" };
-    const normalFetch = fetchMock.getMockImplementation()!;
-    let answerBind: (() => void) | null = null;
-    let snapshotGets = 0;
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (
-        url.split("?")[0] === "/v1/sessions/conv_bind_failed" &&
-        (init?.method ?? "GET") === "GET"
-      ) {
-        snapshotGets += 1;
-        if (snapshotGets === 1) {
-          return new Promise<Response>((resolve) => {
-            answerBind = () => resolve(normalFetch(input, init) as Response);
-          });
-        }
-        return Promise.resolve(
-          mockResponse({
-            id: "conv_bind_failed",
-            agent_id: "agent_xyz",
-            status: "failed",
-            created_at: 0,
-            items: [],
-            labels: { "omnigent.startup": "failed" },
-            pending_elicitations: [],
-            pending_inputs: [],
-            failed_inputs: [{ pending_id: "pending_first", content: [lost] }],
-          }),
-        );
-      }
-      return normalFetch(input, init);
-    });
-
-    const bind = useChatStore.getState().switchTo("conv_bind_failed");
-    await vi.waitFor(() => expect(answerBind).not.toBeNull());
-    for (let report = 0; report < 2; report += 1) {
-      handleSessionEvent(
-        {
-          type: "session_sandbox_status",
-          conversationId: "conv_bind_failed",
-          stage: "failed",
-          error: "managed host did not come online",
-        },
-        "conv_bind_failed",
-      );
-    }
-    await vi.waitFor(() => expect(useChatStore.getState().failedInputs).toHaveLength(1));
-    answerBind!();
-    await bind;
-
-    expect(useChatStore.getState().failedInputs).toEqual([
-      { pendingId: "pending_first", content: [lost] },
-    ]);
-  });
-
-  it("keeps a live status that arrives while the bind snapshot is in flight", async () => {
-    // A turn starting during page load must not read as idle: a send then would
-    // not count as steering the running turn.
-    seedSession("conv_race");
-    const normalFetch = fetchMock.getMockImplementation()!;
-    let answerSnapshot: (() => void) | null = null;
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url.split("?")[0] === "/v1/sessions/conv_race" && (init?.method ?? "GET") === "GET") {
-        return new Promise<Response>((resolve) => {
-          answerSnapshot = () => resolve(normalFetch(input, init) as Response);
-        });
-      }
-      return normalFetch(input, init);
-    });
-
-    const bind = useChatStore.getState().switchTo("conv_race");
-    await vi.waitFor(() => expect(answerSnapshot).not.toBeNull());
-    handleSessionEvent(
-      { type: "session_status", conversationId: "conv_race", status: "running" },
-      "conv_race",
-    );
-    answerSnapshot!();
-    await bind;
-
-    expect(useChatStore.getState().sessionStatus).toBe("running");
-  });
-
-  it("opens the session SSE stream during bind", async () => {
-    seedSession("conv_abc");
-
-    await useChatStore.getState().switchTo("conv_abc");
-
-    const streamCall = fetchMock.mock.calls.find(([u]) =>
-      String(u).endsWith("/v1/sessions/conv_abc/stream"),
-    );
-    expect(streamCall).toBeDefined();
-  });
-
-  it("switching to the same conversation is a no-op (blocks preserved, no stream re-open)", async () => {
-    const block: AnyBlock = {
-      type: "user_message",
-      ctx: {
-        agent: null,
-        depth: 0,
-        turn: 0,
-        timestamp: 0,
-        responseId: "resp_1",
-        itemId: "msg_keep",
-      },
-      content: [{ type: "input_text", text: "preserved" }],
-    };
-    useChatStore.setState({ conversationId: "conv_abc", blocks: [block] });
-
-    await useChatStore.getState().switchTo("conv_abc");
-
-    expect(useChatStore.getState().blocks).toEqual([block]);
-    expect(useChatStore.getState().conversationId).toBe("conv_abc");
-    // Same-id guard must short-circuit BEFORE the stream open, otherwise
-    // every URL-effect-driven re-call would churn a fresh connection.
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it("aborts a conversation's stream when it is released, not when switched away", async () => {
-    // Switch-away used to abort (see "does not abort a conversation's stream
-    // when switching away"). Release — conversation deleted, or evicted from the
-    // registry — is what tears the stream down now.
-    const controller = new AbortController();
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      abortController: controller,
-    });
-    seedSession("conv_def");
-
-    await useChatStore.getState().switchTo("conv_def");
-    expect(controller.signal.aborted).toBe(false);
-    expect(useChatStore.getState().conversationId).toBe("conv_def");
-
-    releaseConversation("conv_abc");
-    expect(controller.signal.aborted).toBe(true);
-  });
-
-  it("shows the hydrating placeholder while a COLD conversation binds", async () => {
-    // `loadingConversation` unmounts the chat surface during hydration. It has
-    // to be set for a cold entry: the composer would otherwise mount against
-    // empty session-scoped state (`llmModel` / `sessionModelOverride` null) and
-    // resolve its model label from the sticky cross-session pick — painting the
-    // PREVIOUS conversation's model until the snapshot lands.
-    const seen: boolean[] = [];
-    const unsubscribe = useChatStore.subscribe((s) => seen.push(s.loadingConversation));
-    // Hold every request so the hydrating window stays open to observe.
-    fetchMock.mockImplementation(() => new Promise<Response>(() => {}));
-    void useChatStore.getState().switchTo("conv_cold_hydrate");
-    await tick();
-    unsubscribe();
-
-    expect(seen).toContain(true);
-    expect(useChatStore.getState().loadingConversation).toBe(true);
-  });
-
-  it("does NOT show the placeholder when returning to a live conversation", async () => {
-    // The converse, and the whole point of keeping streams open: a revisit
-    // repaints the entry's own settled state, so flashing a spinner over an
-    // already-current transcript would undo the snappiness this buys.
-    seedSession("conv_warm", [userMessage("resp_w", "already here")]);
-    await useChatStore.getState().switchTo("conv_warm");
-    seedSession("conv_elsewhere", []);
-    await useChatStore.getState().switchTo("conv_elsewhere");
-
-    const seen: boolean[] = [];
-    const unsubscribe = useChatStore.subscribe((s) => seen.push(s.loadingConversation));
-    await useChatStore.getState().switchTo("conv_warm");
-    unsubscribe();
-
-    expect(seen).not.toContain(true);
-    expect(useChatStore.getState().loadingConversation).toBe(false);
-    // And it painted from the live entry, not from a refetch.
-    expect(useChatStore.getState().blocks).toHaveLength(1);
-  });
-
-  it("switching to null clears state without opening a stream", async () => {
-    const block: AnyBlock = {
-      type: "user_message",
-      ctx: {
-        agent: null,
-        depth: 0,
-        turn: 0,
-        timestamp: 0,
-        responseId: "resp_1",
-        itemId: "msg_x",
-      },
-      content: [{ type: "input_text", text: "x" }],
-    };
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      blocks: [block],
-      pendingUserMessages: [
-        { tempId: "pend_unacked", content: [{ type: "input_text", text: "still waiting" }] },
-      ],
-    });
-
-    await useChatStore.getState().switchTo(null);
-
-    const state = useChatStore.getState();
-    expect(state.conversationId).toBeNull();
-    expect(state.blocks).toEqual([]);
-    // Pending sends from the prior conversation must not leak into a
-    // fresh chat surface — otherwise the user opens / and sees a
-    // ghost bubble from the conv they just left.
-    expect(state.pendingUserMessages).toEqual([]);
-    expect(state.loadingConversation).toBe(false);
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it("ignores stale snapshot if a second switchTo races ahead", async () => {
-    seedSession("conv_def", [
-      userMessage("resp_def", "def turn"),
-      assistantMessage("resp_def", "def reply"),
-    ]);
-    seedSession("conv_other");
-
-    const first = useChatStore.getState().switchTo("conv_def");
-    const second = useChatStore.getState().switchTo("conv_other");
-    await Promise.all([first, second]);
-
-    expect(useChatStore.getState().conversationId).toBe("conv_other");
-    expect(useChatStore.getState().blocks).toEqual([]);
-  });
-});
-
-describe("chatStore — send (first-send ordering)", () => {
-  it("creates session → binds stream → posts message (in order)", async () => {
-    seedSession("conv_new");
-    const invalidateSpy = vi.spyOn(client, "invalidateQueries");
-
-    let navigatedTo: string | null = null;
-    await useChatStore.getState().send("hi", "agent_xyz", undefined, {
-      onConversationCreated: (id) => {
-        navigatedTo = id;
-      },
-    });
-
-    // Order of fetch calls during first send: POST /v1/sessions →
-    // GET /v1/runners → PATCH /v1/sessions/{id} →
-    // GET /v1/sessions/{id}/stream → metadata/items hydration →
-    // POST /v1/sessions/{id}/events.
-    const calls = fetchMock.mock.calls.map(([u, init]) => ({
-      url: String(u),
-      method: (init as RequestInit | undefined)?.method ?? "GET",
-    }));
-    expect(calls[0]).toEqual({ url: "/v1/sessions", method: "POST" });
-    expect(calls[1]).toEqual({ url: "/v1/runners", method: "GET" });
-    expect(calls[2]).toEqual({ url: "/v1/sessions/conv_new", method: "PATCH" });
-    expect(calls[3]?.url).toBe("/v1/sessions/conv_new/stream");
-    const metadataIndex = calls.findIndex(
-      (call) => call.url.split("?")[0] === "/v1/sessions/conv_new" && call.method === "GET",
-    );
-    const itemsIndex = calls.findIndex((call) =>
-      call.url.startsWith("/v1/sessions/conv_new/items"),
-    );
-    const eventIndex = calls.findIndex(
-      (call) => call.url === "/v1/sessions/conv_new/events" && call.method === "POST",
-    );
-    expect(metadataIndex).toBeGreaterThan(3);
-    expect(itemsIndex).toBeGreaterThan(3);
-    expect(eventIndex).toBeGreaterThan(Math.max(metadataIndex, itemsIndex));
-
-    // POST /v1/sessions body: durable agent_id (NOT name) + empty initial_items.
-    const createBody = JSON.parse((fetchMock.mock.calls[0]![1] as RequestInit).body as string);
-    expect(createBody).toEqual({ agent_id: "agent_xyz", initial_items: [] });
-
-    // POST /v1/events body: a user message event.
-    const bindBody = JSON.parse((fetchMock.mock.calls[2]![1] as RequestInit).body as string);
-    expect(bindBody).toEqual({ runner_id: "runner_ui_test" });
-
-    const eventBody = JSON.parse(
-      (fetchMock.mock.calls[eventIndex]![1] as RequestInit).body as string,
-    );
-    expect(eventBody).toEqual({
-      type: "message",
-      data: {
-        role: "user",
-        content: [{ type: "input_text", text: "hi" }],
-        stable_id: expect.any(String),
-      },
-    });
-
-    expect(navigatedTo).toBe("conv_new");
-    expect(useChatStore.getState().conversationId).toBe("conv_new");
-
-    // The user's input lands in `pendingUserMessages` (sidecar) with
-    // a client-side tempId. It migrates into `blocks` via FIFO when
-    // `session.input.consumed` arrives on the stream — that step is
-    // covered separately in the handleSessionEvent tests.
-    const state = useChatStore.getState();
-    expect(state.pendingUserMessages).toHaveLength(1);
-    expect(state.pendingUserMessages[0]!.content).toEqual([{ type: "input_text", text: "hi" }]);
-    expect(state.pendingUserMessages[0]!.tempId).toMatch(/^pend_/);
-    // No premature insertion into `blocks` — those are reserved for
-    // server-acked + streamed content, plus snapshot hydration.
-    expect(state.blocks.filter((b) => b.type === "user_message")).toHaveLength(0);
-
-    expect(invalidateSpy).toHaveBeenCalledTimes(2);
-    expect(invalidateSpy.mock.calls.map(([arg]) => arg)).toEqual([
-      { queryKey: ["conversations"] },
-      { queryKey: ["conversations"] },
-    ]);
-  });
-
-  it("serializes rapid-fire sends so POSTs reach the server in submission order", async () => {
-    // Existing, already-bound conversation: send() skips session-create and
-    // the stream rebind, so the only network call is POST /events.
-    useChatStore.setState({
-      conversationId: "conv_x",
-      abortController: new AbortController(),
-      status: "idle",
-    });
-
-    // Control /events resolution: each POST returns a deferred promise so the
-    // test can hold the first one open and observe whether the next fires.
-    const eventBodies: string[] = [];
-    const resolvers: (() => void)[] = [];
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url === "/v1/sessions/conv_x/events" && init?.method === "POST") {
-        eventBodies.push(init.body as string);
-        return new Promise<Response>((resolve) => {
-          resolvers.push(() => resolve(mockResponse({ queued: true, item_id: "ci_mock" })));
-        });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    const textOf = (body: string): string =>
-      (JSON.parse(body).data.content[0] as { text: string }).text;
-
-    // Fire three sends WITHOUT awaiting — simulates rapid Enter presses.
-    const p1 = useChatStore.getState().send("1", "agent_xyz");
-    const p2 = useChatStore.getState().send("2", "agent_xyz");
-    const p3 = useChatStore.getState().send("3", "agent_xyz");
-
-    await tick();
-    // Serialization invariant: only the first POST is in flight; the second
-    // and third are blocked on the prior send's completion. Without
-    // serialization all three concurrent POSTs would already have fired,
-    // and the server could accept them out of order.
-    expect(eventBodies.map(textOf)).toEqual(["1"]);
-
-    resolvers[0]!(); // complete send 1's POST → unblocks send 2
-    await tick();
-    expect(eventBodies.map(textOf)).toEqual(["1", "2"]);
-
-    resolvers[1]!(); // complete send 2's POST → unblocks send 3
-    await tick();
-    expect(eventBodies.map(textOf)).toEqual(["1", "2", "3"]);
-
-    resolvers[2]!();
-    await Promise.all([p1, p2, p3]);
-
-    // Final delivery order is exactly submission order.
-    expect(eventBodies.map(textOf)).toEqual(["1", "2", "3"]);
-  });
-
-  it("serializes a second send issued while a NEW chat's session is still being created", async () => {
-    // The narrowest ordering window, and the one a per-conversation chain
-    // opens: the first send from `/` has no conversation id, so it takes a slot
-    // under the new-session key. `ensureBoundSession` then publishes the real id
-    // to the store BEFORE that send's POST — so a second send fired in that
-    // window pins the real id and would key on an EMPTY chain, overtaking the
-    // first. The first send's slot has to reach the real id before the id
-    // becomes visible to anyone else.
-    const eventBodies: string[] = [];
-    const resolvers: (() => void)[] = [];
-    seedSession("conv_new");
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url === "/v1/sessions/conv_new/events" && init?.method === "POST") {
-        eventBodies.push(init.body as string);
-        return new Promise<Response>((resolve) => {
-          resolvers.push(() => resolve(mockResponse({ queued: true, item_id: "ci_mock" })));
-        });
-      }
-      return defaultFetchHandler(input, init);
-    });
-    const textOf = (body: string): string =>
-      (JSON.parse(body).data.content[0] as { text: string }).text;
-
-    // Hold the bind's snapshot GET so `ensureBoundSession` parks INSIDE
-    // `bindStream` — after it published the real id to the store, but before
-    // the first send reaches its POST. That is the window, and it lasts as long
-    // as the bind's network work does.
-    let releaseSnapshot: (() => void) | null = null;
-    const baseHandler = fetchMock.getMockImplementation()!;
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      // Only the FIRST snapshot GET is held; later ones (the second send's
-      // rebind check) pass through, so the latch isolates the window under test.
-      if (
-        /^\/v1\/sessions\/conv_new(\?|$)/.test(url) &&
-        (init?.method ?? "GET") === "GET" &&
-        releaseSnapshot === null
-      ) {
-        return new Promise<Response>((resolve) => {
-          releaseSnapshot = () => resolve(baseHandler(input, init) as Promise<Response>);
-        });
-      }
-      return baseHandler(input, init);
-    });
-
-    // First send from the landing route (conversationId === null).
-    const p1 = useChatStore.getState().send("first", "agent_xyz");
-    await tick();
-    await tick();
-    await tick();
-    // The id is visible to any other send, but the first send is still parked
-    // in its bind and has not reached `rekey` yet.
-    expect(useChatStore.getState().conversationId).toBe("conv_new");
-    expect(releaseSnapshot).not.toBeNull();
-
-    // Second send now resolves `conv_new` as its own submit-time target.
-    const p2 = useChatStore.getState().send("second", "agent_xyz");
-    await tick();
-    await tick();
-
-    // The first send is still parked in its bind, so ITS post hasn't fired.
-    // The second must not overtake it: pre-fix it keyed an empty chain (the
-    // first send's slot was still under the new-session key) and fired here,
-    // reaching the server before "first".
-    expect(eventBodies.map(textOf)).toEqual([]);
-
-    releaseSnapshot!();
-    await tick();
-    await tick();
-    // The bind finished; the first send's POST goes out first, alone.
-    expect(eventBodies.map(textOf)).toEqual(["first"]);
-
-    // Releasing the first POST hands the chain to the second, which then runs
-    // its own bind check + upload before posting.
-    resolvers[0]!();
-    /* oxlint-disable no-await-in-loop */
-    for (let i = 0; i < 6; i++) await tick();
-    /* oxlint-enable no-await-in-loop */
-    expect(eventBodies.map(textOf)).toEqual(["first", "second"]);
-
-    resolvers[1]!();
-    await Promise.all([p1, p2]);
-    // Delivery order is submission order.
-    expect(eventBodies.map(textOf)).toEqual(["first", "second"]);
-  });
-
-  it("keeps three sends ordered across a new chat's id publication", async () => {
-    // The chain has to migrate as ONE unit, carrying its already-queued
-    // followers. Send 2 queues under the new-session key (before the id exists);
-    // send 3 arrives after the id is published, so it keys the real id directly.
-    // Moving only the creating send's slot left send 3 waiting on send 1 rather
-    // than on send 2 — so both became runnable at once.
-    //
-    // The invariant is strict serialization, asserted by leaving send 2's POST
-    // UNRESOLVED: send 3 must not reach the wire until send 2's has returned.
-    // (Asserting only the final array can't catch this — with both in flight
-    // the mock's microtask order still happens to append them in sequence,
-    // while against a real server the two are racing.)
-    const eventBodies: string[] = [];
-    const resolvers: (() => void)[] = [];
-    seedSession("conv_new");
-    const baseHandler = fetchMock.getMockImplementation()!;
-    let releaseSnapshot: (() => void) | null = null;
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url === "/v1/sessions/conv_new/events" && init?.method === "POST") {
-        eventBodies.push(init.body as string);
-        return new Promise<Response>((resolve) => {
-          resolvers.push(() => resolve(mockResponse({ queued: true, item_id: "ci_mock" })));
-        });
-      }
-      // Hold the first bind's snapshot so send 1 parks inside `bindStream` with
-      // the id already published — the window both followers land in.
-      if (
-        /^\/v1\/sessions\/conv_new(\?|$)/.test(url) &&
-        (init?.method ?? "GET") === "GET" &&
-        releaseSnapshot === null
-      ) {
-        return new Promise<Response>((resolve) => {
-          releaseSnapshot = () => resolve(baseHandler(input, init) as Promise<Response>);
-        });
-      }
-      return baseHandler(input, init);
-    });
-    const textOf = (body: string): string =>
-      (JSON.parse(body).data.content[0] as { text: string }).text;
-
-    // Sends 1 and 2 are submitted in the SAME tick, from the landing route: no
-    // id exists yet, so both take slots under the new-session key. This has to
-    // be synchronous — `rekey` fires as soon as `createSession` returns, so any
-    // await here would let send 2 key the real id and miss the case under test.
-    const p1 = useChatStore.getState().send("1", "agent_xyz");
-    const p2 = useChatStore.getState().send("2", "agent_xyz");
-    /* oxlint-disable no-await-in-loop */
-    for (let i = 0; i < 3; i++) await tick();
-    /* oxlint-enable no-await-in-loop */
-    // The id is now visible, and send 1 is parked in its bind.
-    expect(useChatStore.getState().conversationId).toBe("conv_new");
-    expect(releaseSnapshot).not.toBeNull();
-    // Send 3 resolves the real id and must queue behind send 2, not send 1.
-    const p3 = useChatStore.getState().send("3", "agent_xyz");
-    await tick();
-    await tick();
-    expect(eventBodies.map(textOf)).toEqual([]);
-
-    releaseSnapshot!();
-    /* oxlint-disable no-await-in-loop */
-    for (let i = 0; i < 4; i++) await tick();
-    /* oxlint-enable no-await-in-loop */
-    // Send 1 posts alone — the followers are still chained behind it.
-    expect(eventBodies.map(textOf)).toEqual(["1"]);
-
-    // Release ONLY send 1. Send 2 may now post; send 3 must stay parked, because
-    // its predecessor's POST has not returned. Pre-fix, send 3 waited on send 1
-    // too, so it posts here alongside send 2 — two writes racing on one session.
-    resolvers[0]!();
-    /* oxlint-disable no-await-in-loop */
-    for (let i = 0; i < 10; i++) await tick();
-    /* oxlint-enable no-await-in-loop */
-    expect(eventBodies.map(textOf)).toEqual(["1", "2"]);
-
-    // Only now that send 2's POST has returned may send 3 go out.
-    resolvers[1]!();
-    /* oxlint-disable no-await-in-loop */
-    for (let i = 0; i < 10; i++) await tick();
-    /* oxlint-enable no-await-in-loop */
-    expect(eventBodies.map(textOf)).toEqual(["1", "2", "3"]);
-
-    resolvers[2]!();
-    await Promise.all([p1, p2, p3]);
-    expect(eventBodies.map(textOf)).toEqual(["1", "2", "3"]);
-  });
-
-  it("does not apply prior session config while creating a brand-new session", async () => {
-    seedSession("conv_new");
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url === "/v1/sessions" && init?.method === "POST") {
-        const body = init?.body;
-        const parsed = body
-          ? (JSON.parse(body as string) as { agent_id: string })
-          : { agent_id: "?" };
-        return mockResponse({
-          id: "conv_new",
-          agent_id: parsed.agent_id,
-          status: "idle",
-          created_at: 0,
-          items: [],
-          labels: { "omnigent.wrapper": "claude-code-native-ui" },
-        });
-      }
-      return defaultFetchHandler(input, init);
-    });
-    useChatStore.setState({
-      sessionModelOverride: "opus",
-      sessionReasoningEffort: "max",
-    });
-
-    await useChatStore.getState().send("hi", "agent_xyz");
-
-    // This fallback create path has no create-composer selection of its own.
-    // Prior session state must affect neither the create POST nor a follow-up PATCH.
-    const calls = fetchMock.mock.calls.map(([u, init]) => ({
-      url: String(u),
-      method: (init as RequestInit | undefined)?.method ?? "GET",
-      body: (init as RequestInit | undefined)?.body
-        ? JSON.parse((init as RequestInit).body as string)
-        : undefined,
-    }));
-    expect(calls[0]).toMatchObject({
-      url: "/v1/sessions",
-      method: "POST",
-      body: {
-        agent_id: "agent_xyz",
-        initial_items: [],
-      },
-    });
-    expect(calls[0]?.body).not.toHaveProperty("model_override");
-    expect(calls[0]?.body).not.toHaveProperty("reasoning_effort");
-    expect(calls[1]).toMatchObject({ url: "/v1/runners", method: "GET" });
-    expect(
-      calls.some(
-        (call) =>
-          call.url === "/v1/sessions/conv_new" &&
-          call.method === "PATCH" &&
-          ("reasoning_effort" in (call.body ?? {}) || "model_override" in (call.body ?? {})),
-      ),
-    ).toBe(false);
-  });
-
-  it("existing-session send only posts an event (no createSession, no stream open)", async () => {
-    // Simulate a session already bound: state has conversationId +
-    // abortController set. send must NOT createSession or openStream.
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-    });
-
-    await useChatStore.getState().send("follow up", "agent_xyz");
-
-    const calls = fetchMock.mock.calls.map(([u, init]) => ({
-      url: String(u),
-      method: (init as RequestInit | undefined)?.method ?? "GET",
-    }));
-    expect(calls).toEqual([{ url: "/v1/sessions/conv_existing/events", method: "POST" }]);
-  });
-
-  it("invalidates conversations after every postEvent (existing-session sidebar reorder)", async () => {
-    // Without this, the sender's chat lags 0-4 s behind their own message.
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-    });
-    const invalidateSpy = vi.spyOn(client, "invalidateQueries");
-
-    await useChatStore.getState().send("follow up", "agent_xyz");
-
-    const conversationInvalidations = invalidateSpy.mock.calls.filter(
-      ([arg]) =>
-        typeof arg === "object" &&
-        arg !== null &&
-        "queryKey" in arg &&
-        Array.isArray((arg as { queryKey: unknown[] }).queryKey) &&
-        (arg as { queryKey: unknown[] }).queryKey[0] === "conversations",
-    );
-    expect(conversationInvalidations).toHaveLength(1);
-  });
-
-  it("rebinds the SSE stream before posting when the controller was cleared (idle disconnect)", async () => {
-    // Post-disconnect state: session is still selected, but the pump
-    // already exited (e.g. idle proxy closed the connection) and
-    // cleared abortController. `send` must rebind before POSTing or
-    // the response events publish into an empty subscriber set.
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: null,
-    });
-
-    await useChatStore.getState().send("after disconnect", "agent_xyz");
-
-    const calls = fetchMock.mock.calls.map(([u, init]) => ({
-      url: String(u),
-      method: (init as RequestInit | undefined)?.method ?? "GET",
-    }));
-    // Order: open stream → metadata/items hydration → POST event.
-    // Asserting position (not just presence) is the proof that the
-    // rebind happened BEFORE the POST.
-    expect(calls[0]?.url).toBe("/v1/sessions/conv_existing/stream");
-    const metadataIndex = calls.findIndex(
-      (call) => call.url.split("?")[0] === "/v1/sessions/conv_existing" && call.method === "GET",
-    );
-    const itemsIndex = calls.findIndex((call) =>
-      call.url.startsWith("/v1/sessions/conv_existing/items"),
-    );
-    const eventIndex = calls.findIndex(
-      (call) => call.url === "/v1/sessions/conv_existing/events" && call.method === "POST",
-    );
-    expect(metadataIndex).toBeGreaterThan(0);
-    expect(itemsIndex).toBeGreaterThan(0);
-    expect(eventIndex).toBeGreaterThan(Math.max(metadataIndex, itemsIndex));
-
-    // The optimistic bubble survives — the POST succeeded.
-    expect(useChatStore.getState().pendingUserMessages).toHaveLength(1);
-  });
-
-  it("tears the old pump down before rebinding after a failed snapshot", async () => {
-    // A snapshot failure leaves `conversationLoadError` set while the pump it
-    // opened is STILL RUNNING — `bindStream` catches the error without aborting
-    // its controller. Rebinding blind then replaced the stored controller and
-    // left two subscribers on one entry, so any delta with no item id to dedupe
-    // on (live claude-native text) applied twice.
-    seedSession("conv_two_subs", []);
-    let failSnapshot = true;
-    const openedStreams: AbortSignal[] = [];
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url === "/v1/sessions/conv_two_subs/stream") {
-        if (init?.signal) openedStreams.push(init.signal);
-        return mockResponse(null, { bodyStream: pushableStream().stream });
-      }
-      // Fail only the FIRST snapshot GET, so the bind errors with its pump live.
-      // A 404 isn't retried, so the bind fails at once.
-      if (url.split("?")[0] === "/v1/sessions/conv_two_subs" && (init?.method ?? "GET") === "GET") {
-        if (failSnapshot) {
-          failSnapshot = false;
-          return mockResponse({}, { ok: false, status: 404 });
-        }
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    await useChatStore.getState().switchTo("conv_two_subs");
-    const entry = conversationRegistry.peek("conv_two_subs")!;
-    // The failed bind: error recorded, but its pump is still open.
-    expect(entry.getState().conversationLoadError).not.toBeNull();
-    expect(openedStreams).toHaveLength(1);
-    expect(openedStreams[0]!.aborted).toBe(false);
-
-    // Sending rebinds, because the entry is not stream-current.
-    await useChatStore.getState().send("after a failed load", "agent_xyz");
-
-    // The first pump was aborted rather than orphaned — one live subscriber.
-    expect(openedStreams).toHaveLength(2);
-    expect(openedStreams[0]!.aborted).toBe(true);
-    expect(openedStreams[1]!.aborted).toBe(false);
-    expect(entry.getState().conversationLoadError).toBeNull();
-  });
-
-  describe("a session snapshot that fails to load", () => {
-    afterEach(() => {
-      vi.useRealTimers();
-      vi.unstubAllEnvs();
-    });
-
-    /**
-     * Answer the session's next `request` GETs with `statuses` (`"hang"` never
-     * answers), and open its streams on sinks the test writes to. Returns both
-     * requests' GETs.
-     */
-    function failSnapshots(
-      id: string,
-      statuses: (number | "hang")[],
-      request: "metadata" | "items" = "metadata",
-    ): { gets: Record<"metadata" | "items", string[]>; streams: StreamSink[] } {
-      const gets = { metadata: [] as string[], items: [] as string[] };
-      const streams: StreamSink[] = [];
-      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-        const url = typeof input === "string" ? input : input.toString();
-        const path = url.split("?")[0];
-        if (path === `/v1/sessions/${id}/stream`) {
-          const sink = pushableStream();
-          streams.push(sink);
-          init?.signal?.addEventListener("abort", () =>
-            sink.error(new DOMException("aborted", "AbortError")),
-          );
-          return mockResponse(null, { bodyStream: sink.stream });
-        }
-        const requested =
-          path === `/v1/sessions/${id}`
-            ? "metadata"
-            : path === `/v1/sessions/${id}/items`
-              ? "items"
-              : null;
-        if (requested !== null && (init?.method ?? "GET") === "GET") {
-          gets[requested].push(url);
-          const status = requested === request ? statuses.shift() : undefined;
-          if (status === "hang") return new Promise<Response>(() => {});
-          if (status !== undefined) return mockResponse({}, { ok: false, status });
-        }
-        return defaultFetchHandler(input, init);
-      });
-      return { gets, streams };
-    }
-
-    /** One chunk of a native reply's live preview. */
-    function previewDelta(delta: string, index: number): string {
-      return sse("response.output_text.delta", { delta, message_id: "m1", index });
-    }
-
-    it.each([
-      ["a failed", "metadata", 503, 0],
-      ["a failed", "items", 503, 0],
-      ["an unanswered", "metadata", "hang", SESSION_READ_TIMEOUT_MS],
-      ["an unanswered", "items", "hang", SESSION_READ_TIMEOUT_MS],
-    ] as const)("retries %s %s request on its own", async (_label, request, answer, waitMs) => {
-      vi.useFakeTimers();
-      seedSession("conv_flaky", []);
-      const { gets } = failSnapshots("conv_flaky", [answer], request);
-
-      const switched = useChatStore.getState().switchTo("conv_flaky");
-      await vi.advanceTimersByTimeAsync(100 + waitMs);
-      const entry = conversationRegistry.peek("conv_flaky")!;
-      expect(entry.getState()).toMatchObject({
-        loadingConversation: true,
-        conversationLoadError: null,
-      });
-      await vi.advanceTimersByTimeAsync(2_000);
-
-      expect(entry.getState()).toMatchObject({
-        loadingConversation: false,
-        conversationLoadError: null,
-      });
-      expect(gets[request]).toHaveLength(2);
-      expect(gets[request === "metadata" ? "items" : "metadata"]).toHaveLength(1);
-      await switched;
-    });
-
-    it("lets a first load that is slow but progressing succeed on a longer retry", async () => {
-      vi.useFakeTimers();
-      seedSession("conv_slow_load", []);
-      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-        const url = typeof input === "string" ? input : input.toString();
-        const path = url.split("?")[0];
-        if (
-          path === "/v1/sessions/conv_slow_load" ||
-          path === "/v1/sessions/conv_slow_load/items"
-        ) {
-          // Each answer arrives 20 s in, past the first read deadline but within the retry's.
-          return new Promise<Response>((resolve) => {
-            setTimeout(() => resolve(defaultFetchHandler(input, init)), 20_000);
-          });
-        }
-        return defaultFetchHandler(input, init);
-      });
-
-      const switched = useChatStore.getState().switchTo("conv_slow_load");
-      await vi.advanceTimersByTimeAsync(60_000);
-      await switched;
-
-      expect(conversationRegistry.peek("conv_slow_load")!.getState()).toMatchObject({
-        loadingConversation: false,
-        conversationLoadError: null,
-      });
-    });
-
-    it("leaves another caller's read in flight when a load that joined it times out", async () => {
-      vi.useFakeTimers();
-      seedSession("conv_joined_load", []);
-      // Another caller's read of the same session, which the server never answers.
-      void client.fetchQuery({
-        queryKey: ["session", "conv_joined_load"],
-        queryFn: () => new Promise(() => {}),
-      });
-
-      void useChatStore.getState().switchTo("conv_joined_load");
-      await vi.advanceTimersByTimeAsync(SESSION_READ_TIMEOUT_MS + 100);
-
-      expect(client.isFetching({ queryKey: ["session", "conv_joined_load"], exact: true })).toBe(1);
-    });
-
-    it("recovers a load stuck on a shared read that never answers, even past a transient 503", async () => {
-      vi.useFakeTimers();
-      seedSession("conv_stuck_join", []);
-      // Another caller's read of the same session, which the server never answers.
-      void client.fetchQuery({
-        queryKey: ["session", "conv_stuck_join"],
-        queryFn: () => new Promise(() => {}),
-      });
-      // The first direct read after the timeout gets a temporary 503; later reads succeed.
-      let directReads = 0;
-      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-        const path = String(input).split("?")[0];
-        if (path === "/v1/sessions/conv_stuck_join" && (init?.method ?? "GET") === "GET") {
-          directReads += 1;
-          if (directReads === 1) return mockResponse({}, { ok: false, status: 503 });
-        }
-        return defaultFetchHandler(input, init);
-      });
-
-      void useChatStore.getState().switchTo("conv_stuck_join");
-      await vi.advanceTimersByTimeAsync(SESSION_READ_TIMEOUT_MS - 1_000);
-      expect(conversationRegistry.peek("conv_stuck_join")!.getState()).toMatchObject({
-        loadingConversation: true,
-      });
-
-      await vi.advanceTimersByTimeAsync(SESSION_READ_TIMEOUT_MS);
-      expect(directReads).toBeGreaterThanOrEqual(2);
-      expect(conversationRegistry.peek("conv_stuck_join")!.getState()).toMatchObject({
-        loadingConversation: false,
-        conversationLoadError: null,
-      });
-    });
-
-    it("reads a session once when its load joins a shared read that answers", async () => {
-      vi.useFakeTimers();
-      seedSession("conv_shared_read", []);
-      void client.fetchQuery({
-        queryKey: ["session", "conv_shared_read"],
-        queryFn: () => getSessionSlim("conv_shared_read", { refreshState: true }),
-      });
-
-      void useChatStore.getState().switchTo("conv_shared_read");
-      await vi.advanceTimersByTimeAsync(100);
-
-      const sessionReads = fetchMock.mock.calls.filter(
-        ([input]) => String(input).split("?")[0] === "/v1/sessions/conv_shared_read",
-      );
-      expect(sessionReads).toHaveLength(1);
-    });
-
-    it("fails a missing session at once", async () => {
-      seedSession("conv_missing", []);
-      const { gets } = failSnapshots("conv_missing", [404, 404, 404]);
-
-      await useChatStore.getState().switchTo("conv_missing");
-
-      const error = conversationRegistry.peek("conv_missing")!.getState().conversationLoadError;
-      expect(error).toMatchObject({ status: 404 });
-      expect(gets.metadata).toHaveLength(1);
-    });
-
-    it("loads again in place once the retries run out", async () => {
-      vi.useFakeTimers();
-      seedSession("conv_down", []);
-      const { gets, streams } = failSnapshots("conv_down", [503, 503, 503]);
-
-      const switched = useChatStore.getState().switchTo("conv_down");
-      await vi.advanceTimersByTimeAsync(10_000);
-      await switched;
-      const entry = conversationRegistry.peek("conv_down")!;
-      expect(entry.getState().conversationLoadError).not.toBeNull();
-      expect(gets.metadata).toHaveLength(3);
-      // The stream stays up meanwhile, partway through a reply.
-      streams[0]!.push(previewDelta("Hello ", 0));
-      streams[0]!.push(previewDelta("wor", 1));
-      await vi.advanceTimersByTimeAsync(10);
-      const preview = () =>
-        entry
-          .getState()
-          .blocks.filter((block) => block.ctx.itemId === "live:m1")
-          .map((block) => (block.type === "text_done" ? block.fullText : block.type));
-      expect(preview()).toEqual(["Hello wor"]);
-
-      await retryConversationLoad("conv_down");
-      expect(streams).toHaveLength(2);
-      // A new stream replays the reply so far as one cumulative chunk.
-      streams[1]!.push(previewDelta("Hello world!", 2));
-      await vi.advanceTimersByTimeAsync(10);
-
-      expect(entry.getState().conversationLoadError).toBeNull();
-      expect(gets.metadata).toHaveLength(4);
-      expect(preview()).toEqual(["Hello world!"]);
-    });
-
-    it("keeps the stream slot while the replacing bind waits on the session's host", async () => {
-      vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
-      const slots = makeFakeSlotManager();
-      setStreamSlotManagerForTest(slots);
-      seedSession("conv_hostless", []);
-      let retrying = false;
-      let answerHost: (() => void) | null = null;
-      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        if (url.split("?")[0] === "/v1/sessions/conv_hostless/stream") {
-          // Like a real fetch, the body errors once its request is aborted.
-          const body = new ReadableStream<Uint8Array>({
-            start(controller) {
-              init?.signal?.addEventListener("abort", () => {
-                controller.error(new DOMException("Aborted", "AbortError"));
-              });
-            },
-          });
-          return mockResponse(null, { bodyStream: body });
-        }
-        if (
-          url.split("?")[0] === "/v1/sessions/conv_hostless" &&
-          (init?.method ?? "GET") === "GET"
-        ) {
-          if (!retrying) return mockResponse({}, { ok: false, status: 404 });
-          if (answerHost === null) {
-            // The replacing bind looks up the session's host first; hold it.
-            return new Promise<Response>((resolve) => {
-              answerHost = () => resolve(defaultFetchHandler(input, init));
-            });
-          }
-        }
-        return defaultFetchHandler(input, init);
-      });
-      await useChatStore.getState().switchTo("conv_hostless");
-      expect(slots.heldByTab()).toBe(1);
-
-      retrying = true;
-      const retried = retryConversationLoad("conv_hostless");
-      // The replaced pump exits while the new bind waits on the host lookup.
-      await new Promise<void>((resolve) => {
-        setTimeout(resolve, 50);
-      });
-      answerHost!();
-      await retried;
-
-      expect(
-        conversationRegistry.peek("conv_hostless")!.getState().conversationLoadError,
-      ).toBeNull();
-      expect(slots.heldByTab()).toBe(1);
-    });
-
-    it("stops retrying once the session is closed", async () => {
-      vi.useFakeTimers();
-      seedSession("conv_closed", []);
-      const { gets } = failSnapshots("conv_closed", [503, 503, 503]);
-
-      const switched = useChatStore.getState().switchTo("conv_closed");
-      await vi.advanceTimersByTimeAsync(100);
-      releaseConversation("conv_closed");
-      await vi.advanceTimersByTimeAsync(10_000);
-      await switched;
-
-      expect(gets.metadata).toHaveLength(1);
-    });
-  });
-
-  it("degrades gracefully when stream rebind fails — message still posts", async () => {
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: null,
-    });
-    // Make the stream-open call fail. With graceful degradation,
-    // bindStream logs the failure but doesn't block — send proceeds
-    // to post the message. The user sees history in read-only mode
-    // and the message reaches the server even without a live stream.
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/stream")) {
-        return mockResponse({}, { ok: false, status: 500 });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    await useChatStore.getState().send("still lands", "agent_xyz");
-
-    // The message was posted — an /events POST should have fired.
-    const eventPosts = fetchMock.mock.calls.filter(([u, init]) => {
-      return String(u).endsWith("/events") && (init as RequestInit | undefined)?.method === "POST";
-    });
-    expect(eventPosts).toHaveLength(1);
-  });
-
-  it("pushes the optimistic message bubble before any await", async () => {
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-      pendingUserMessages: [],
-    });
-
-    const sendPromise = useChatStore.getState().send("hi", "agent_xyz");
-    // The optimistic bubble is pushed synchronously, before any network
-    // call resolves, so the user sees their message immediately.
-    expect(useChatStore.getState().pendingUserMessages).toHaveLength(1);
-    await sendPromise;
-  });
-
-  it.each([
-    { native: true, status: "running" as const, expected: true },
-    { native: true, status: "idle" as const, expected: undefined },
-    { native: true, status: "waiting" as const, expected: undefined },
-    { native: false, status: "running" as const, expected: undefined },
-  ])(
-    "marks the bubble sentMidTurn=$expected for native=$native, status=$status",
-    async ({ native, status, expected }) => {
-      // Only a native session holds a mid-turn message until its agent reads
-      // it; `waiting` means the turn already ended.
-      useChatStore.setState({
-        conversationId: "conv_existing",
-        abortController: new AbortController(),
-        isNativeTerminalSession: native,
-        sessionStatus: status,
-        pendingUserMessages: [],
-      });
-
-      const sendPromise = useChatStore.getState().send("steer", "agent_xyz");
-      expect(useChatStore.getState().pendingUserMessages[0]?.sentMidTurn).toBe(expected);
-      await sendPromise;
-    },
-  );
-
-  it("marks a pinned send from the target conversation's turn, not the visible one", async () => {
-    // A queued Send now is pinned to its own conversation, which may not be on screen.
-    seedSession("conv_target");
-    seedSession("conv_visible");
-    await useChatStore.getState().switchTo("conv_target");
-    await useChatStore.getState().switchTo("conv_visible");
-    useChatStore.setState({ isNativeTerminalSession: true, sessionStatus: "idle" });
-    conversationRegistry.peek("conv_target")!.setState({
-      isNativeTerminalSession: true,
-      sessionStatus: "running",
-    });
-
-    const sendPromise = useChatStore.getState().send("steer", "agent_xyz", undefined, {
-      pinnedConversationId: "conv_target",
-    });
-    const target = conversationRegistry.peek("conv_target")!.getState();
-    expect(target.pendingUserMessages.at(-1)?.sentMidTurn).toBe(true);
-    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
-    await sendPromise;
-  });
-
-  it("rolls back the optimistic message bubble when postEvent throws", async () => {
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-      pendingUserMessages: [],
-    });
-    fetchMock.mockImplementation((input, init) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/events")) {
-        return mockResponse({ error: "boom" }, { ok: false, status: 500 });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    await useChatStore.getState().send("hi", "agent_xyz");
-    // The bubble pushed before the POST is removed on failure — no server
-    // idle will fire to reconcile it.
-    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
-  });
-
-  it("surfaces a visible error block with friendly copy when the runner is unavailable (503)", async () => {
-    // The fresh-send failure mode: POST /events 503s because a host-bound
-    // runner never came online. Before this, finalizeActive was a no-op (no
-    // activeResponse) so the user was left on a silent, empty composer. Now
-    // the failure must render as an error block explaining what happened.
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-      status: "idle",
-      sessionStatus: "running",
-      blocks: [],
-      pendingUserMessages: [],
-    });
-    fetchMock.mockImplementation((input, init) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/events")) {
-        // Exact AP error wire shape: {"error": {"code", "message"}} @ 503.
-        return mockResponse(
-          { error: { code: "runner_unavailable", message: "No runner bound for session" } },
-          { ok: false, status: 503 },
-        );
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    await useChatStore.getState().send("hi", "agent_xyz");
-
-    const state = useChatStore.getState();
-    // Optimistic bubble rolled back, turn settled to idle.
-    expect(state.pendingUserMessages).toEqual([]);
-    expect(state.status).toBe("idle");
-    expect(state.sessionStatus).toBe("idle");
-    // Use friendly copy for the no-context fallback, but retain its code.
-    const errorBlocks = state.blocks.filter((b) => b.type === "error");
-    expect(errorBlocks).toHaveLength(1);
-    expect(errorBlocks[0]).toMatchObject({
-      type: "error",
-      message: "The runner didn't come online in time. Please try again.",
-      code: "runner_unavailable",
-    });
-  });
-
-  it("holds a send whose host is offline and sends it once released", async () => {
-    // The server refuses (and records nothing) only because this client asks to
-    // hold: the message must wait in the queue, not land back in the composer.
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      boundAgentId: "agent_xyz",
-      abortController: new AbortController(),
-      status: "idle",
-      sessionStatus: "idle",
-      blocks: [],
-      pendingUserMessages: [],
-      queuedMessages: [],
-    });
-    const holdHeaders: (string | null)[] = [];
-    let hostBack = false;
-    fetchMock.mockImplementation((input, init) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/events")) {
-        holdHeaders.push(new Headers(init?.headers).get("x-omnigent-hold-when-host-offline"));
-        if (!hostBack) {
-          return mockResponse(
-            {
-              error: {
-                code: "host_offline",
-                message:
-                  "The host for this session is offline. Your message will be sent when it reconnects.",
-              },
-            },
-            { ok: false, status: 503 },
-          );
-        }
-        return mockResponse({ queued: true, item_id: "item_1" });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    await useChatStore.getState().send("hi", "agent_xyz");
-
-    let state = useChatStore.getState();
-    expect(holdHeaders).toEqual(["on"]);
-    expect(state.failedSendDraft).toBeFalsy();
-    expect(state.queuedMessages).toHaveLength(1);
-    expect(state.queuedMessages[0]).toMatchObject({
-      text: "hi",
-      conversationId: "conv_existing",
-      waitingForHost: true,
-    });
-    expect(state.blocks.filter((b) => b.type === "error")).toMatchObject([
-      { code: "host_offline" },
-    ]);
-
-    // Still held: an idle flush must not post it into the offline host.
-    useChatStore.getState().maybeFlushQueuedHead();
-    expect(holdHeaders).toHaveLength(1);
-
-    hostBack = true;
-    useChatStore.getState().releaseHostHeldMessages("conv_existing");
-    // ChatPage's level-triggered flush effect runs on the queue change.
-    useChatStore.getState().maybeFlushQueuedHead();
-    await vi.waitFor(() => expect(holdHeaders).toEqual(["on", "on"]));
-    expect(useChatStore.getState().queuedMessages).toEqual([]);
-  });
-
-  // waitingForHost must also bypass enqueueMessage's startupPending direct send.
-  it.each([false, true])(
-    "doesn't post anything when queueing a message for an offline host (startupPending: %s)",
-    (startupPending) => {
-      useChatStore.setState({
-        conversationId: "conv_existing",
-        boundAgentId: "agent_xyz",
-        abortController: new AbortController(),
-        status: "idle",
-        sessionStatus: "idle",
-        startupPending,
-        blocks: [],
-        pendingUserMessages: [],
-        // Queued mid-turn before the host dropped; the composer holds it while unreachable.
-        queuedMessages: [
-          { queueId: "q_earlier", text: "earlier", conversationId: "conv_existing" },
-        ],
-      });
-      const posts: string[] = [];
-      fetchMock.mockImplementation((input, init) => {
-        if (String(input).endsWith("/v1/sessions/conv_existing/events")) {
-          posts.push(String(init?.body));
-          return mockResponse({ queued: true, item_id: "item_1" });
-        }
-        return defaultFetchHandler(input, init);
-      });
-
-      useChatStore
-        .getState()
-        .enqueueMessage("hi", undefined, undefined, undefined, { waitingForHost: true });
-
-      // "earlier" waits too: refused while offline, it would be re-held behind "hi".
-      useChatStore.getState().maybeFlushQueuedHead();
-
-      expect(posts).toEqual([]);
-      expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual(["earlier", "hi"]);
-    },
-  );
-
-  it("sends nothing early while a conversation has a message waiting for its host", () => {
-    const sendSpy = vi.fn().mockResolvedValue(undefined);
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      boundAgentId: "agent_xyz",
-      status: "idle",
-      sessionStatus: "idle",
-      send: sendSpy,
-      queuedMessages: [
-        { queueId: "q_before", text: "before", conversationId: "conv_existing" },
-        {
-          queueId: "q_held",
-          text: "held",
-          conversationId: "conv_existing",
-          waitingForHost: true,
-        },
-        { queueId: "q_after", text: "after", conversationId: "conv_existing" },
-      ],
-    });
-
-    // "before" too: refused while offline, it would be re-held behind "held".
-    for (const queueId of ["q_before", "q_held", "q_after"]) {
-      useChatStore.getState().steerMessage(queueId);
-    }
-    useChatStore.getState().steerAllQueuedMessages("conv_existing");
-    useChatStore.getState().maybeFlushQueuedHead();
-
-    expect(sendSpy).not.toHaveBeenCalled();
-    expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual([
-      "before",
-      "held",
-      "after",
-    ]);
-  });
-
-  it("queues a message for an offline host without posting it until released", async () => {
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      boundAgentId: "agent_xyz",
-      abortController: new AbortController(),
-      status: "idle",
-      sessionStatus: "idle",
-      blocks: [],
-      pendingUserMessages: [],
-      queuedMessages: [],
-    });
-    const posts: string[] = [];
-    fetchMock.mockImplementation((input, init) => {
-      if (String(input).endsWith("/v1/sessions/conv_existing/events")) {
-        posts.push(String(init?.body));
-        return mockResponse({ queued: true, item_id: "item_1" });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    useChatStore
-      .getState()
-      .enqueueMessage("hi", undefined, undefined, undefined, { waitingForHost: true });
-    useChatStore.getState().maybeFlushQueuedHead();
-
-    expect(posts).toEqual([]);
-    expect(useChatStore.getState().queuedMessages).toMatchObject([
-      { text: "hi", conversationId: "conv_existing", waitingForHost: true },
-    ]);
-    expect(useChatStore.getState().blocks).toEqual([]);
-
-    useChatStore.getState().releaseHostHeldMessages("conv_existing");
-    useChatStore.getState().maybeFlushQueuedHead();
-    await vi.waitFor(() => expect(posts).toHaveLength(1));
-    expect(JSON.parse(posts[0])).toMatchObject({ type: "message" });
-    expect(useChatStore.getState().queuedMessages).toEqual([]);
-  });
-
-  it("surfaces the server's runner-unavailable cause verbatim when it names one", async () => {
-    // Preserve the server's phase-specific detail in the error block.
-    const causefulDetail =
-      "The host launched runner runner_token_abc123 for this session, but it " +
-      "never connected to the server within 30s — the runner process may be " +
-      "hung or unable to reach the server. Check the runner log on the host.";
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-      status: "idle",
-      sessionStatus: "running",
-      blocks: [],
-      pendingUserMessages: [],
-    });
-    fetchMock.mockImplementation((input, init) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/events")) {
-        return mockResponse(
-          { error: { code: "runner_unavailable", message: causefulDetail } },
-          { ok: false, status: 503 },
-        );
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    await useChatStore.getState().send("hi", "agent_xyz");
-
-    const errorBlocks = useChatStore.getState().blocks.filter((b) => b.type === "error");
-    expect(errorBlocks).toHaveLength(1);
-    expect(errorBlocks[0]).toMatchObject({
-      type: "error",
-      message: causefulDetail,
-      code: "runner_unavailable",
-    });
-  });
-
-  it.each(["hi", "/compact"])("reports direct send failure (%s)", async (text) => {
-    // A generic failure (not runner_unavailable) must still become visible,
-    // using the server-provided message and code so it isn't swallowed.
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-      sessionHarness: "codex-native",
-      status: "idle",
-      blocks: [],
-      pendingUserMessages: [],
-    });
-    fetchMock.mockImplementation((input, init) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/events")) {
-        return mockResponse(
-          { error: { code: "internal_error", message: "boom on the server" } },
-          { ok: false, status: 500 },
-        );
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    await useChatStore.getState().send(text, "agent_xyz");
-
-    expect(fetchMock).toHaveBeenCalledWith(
-      "/v1/sessions/conv_existing/events",
-      expect.objectContaining({
-        body: expect.stringContaining(`"type":"${text === "/compact" ? "compact" : "message"}"`),
-      }),
-    );
-    expect(useChatStore.getState().status).toBe("idle");
-    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
-    expect(useChatStore.getState().failedSendDraft).toMatchObject({ text });
-
-    const errorBlocks = useChatStore.getState().blocks.filter((b) => b.type === "error");
-    expect(errorBlocks).toHaveLength(1);
-    expect(errorBlocks[0]).toMatchObject({
-      type: "error",
-      message: "boom on the server",
-      code: "internal_error",
-    });
-  });
-
-  it("routes a send failure to opts.onError and suppresses the default error block + draft", async () => {
-    // A caller that owns its failure UX (e.g. a codex `/side`, whose error
-    // belongs to the side-chat tab) passes onError. The failure must reach it,
-    // and the default surfacing — a parent error block and a restored
-    // failedSendDraft — must be suppressed so the parent chat stays clean.
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-      status: "idle",
-      sessionStatus: "running",
-      blocks: [],
-      pendingUserMessages: [],
-      failedSendDraft: null,
-    });
-    fetchMock.mockImplementation((input, init) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/events")) {
-        return mockResponse(
-          { error: { code: "invalid_input", message: "host too old for side chat" } },
-          { ok: false, status: 400 },
-        );
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    const seen: string[] = [];
-    await useChatStore.getState().send("/side why", "agent_xyz", undefined, {
-      onError: (message) => seen.push(message),
-    });
-
-    const state = useChatStore.getState();
-    expect(seen).toEqual(["host too old for side chat"]);
-    // Default surfacing suppressed: no error block, no restored draft.
-    expect(state.blocks.filter((b) => b.type === "error")).toHaveLength(0);
-    expect(state.failedSendDraft).toBeNull();
-    // Bubble still rolled back and status still settled.
-    expect(state.pendingUserMessages).toEqual([]);
-    expect(state.status).toBe("idle");
-  });
-
-  it("settles optimistic pending state when an input policy denies the send", async () => {
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-      status: "idle",
-      sessionStatus: "running",
-    });
-    fetchMock.mockImplementation((input, init) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/events")) {
-        return mockResponse({ queued: false, denied: true });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    await useChatStore.getState().send("blocked by policy", "agent_xyz");
-
-    const state = useChatStore.getState();
-    // A denied INPUT policy does not persist the user message, so no
-    // session.input.consumed can promote or remove the optimistic bubble.
-    // The POST response itself must settle the pending entry.
-    expect(state.pendingUserMessages).toEqual([]);
-    // The denied POST is terminal for this attempted turn; leaving the
-    // local streaming flag or sessionStatus live would keep the active
-    // sidebar row running without a server turn to finish it.
-    expect(state.status).toBe("idle");
-    expect(state.sessionStatus).toBe("idle");
-  });
-
-  it("does not settle a later active chat when an old denied send resolves after navigation", async () => {
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-      status: "idle",
-      sessionStatus: "idle",
-    });
-    let resolvePost: (() => void) | null = null;
-    fetchMock.mockImplementation((input, init) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/events")) {
-        return new Promise<Response>((resolve) => {
-          resolvePost = () => resolve(mockResponse({ queued: false, denied: true }));
-        });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    const sendPromise = useChatStore.getState().send("blocked by policy", "agent_xyz");
-    await tick();
-    // The POST for conv_existing is paused; if it resolves after
-    // navigation, its cleanup must not mutate the newly active chat.
-    expect(resolvePost).not.toBeNull();
-    seedSession("conv_other");
-    await useChatStore.getState().switchTo("conv_other");
-    useChatStore.setState({
-      pendingUserMessages: [
-        { tempId: "pend_other", content: [{ type: "input_text", text: "other pending" }] },
-      ],
-      status: "streaming",
-      sessionStatus: "running",
-    });
-
-    resolvePost!();
-    await sendPromise;
-
-    const state = useChatStore.getState();
-    // These values belong to conv_other. A stale denied POST from
-    // conv_existing must leave them byte-for-byte intact.
-    expect(state.conversationId).toBe("conv_other");
-    expect(state.pendingUserMessages).toEqual([
-      { tempId: "pend_other", content: [{ type: "input_text", text: "other pending" }] },
-    ]);
-    expect(state.status).toBe("streaming");
-    expect(state.sessionStatus).toBe("running");
-  });
-
-  it("duplicate-bind: navigation-triggered switchTo after first send is a no-op", async () => {
-    // After send creates a session, it sets conversationId and calls
-    // bindStream. The caller's onConversationCreated navigates to
-    // /c/:newId, which makes ChatPage's URL effect call switchTo(newId).
-    // That call must hit the same-id guard, NOT open a second stream.
-    seedSession("conv_new");
-
-    await useChatStore.getState().send("hi", "agent_xyz", undefined, {
-      onConversationCreated: () => {
-        // Synchronous: model the URL-effect calling switchTo here. It
-        // should return immediately via the conversationId === id guard
-        // (which `send` set before invoking this callback).
-        void useChatStore.getState().switchTo("conv_new");
-      },
-    });
-
-    const streamOpens = fetchMock.mock.calls.filter(([u]) =>
-      String(u).endsWith("/v1/sessions/conv_new/stream"),
-    );
-    expect(streamOpens).toHaveLength(1);
-  });
-});
-
-describe("chatStore — navigate-first first send (B1/B2 regressions)", () => {
-  // Drives the navigate-first flow directly (NewChatDialog owns createSession;
-  // these exercise the store side): begin a client-only conversation, then
-  // hydrate it onto a real id, which fires the first-message `send` internally.
-  const noopNavigate = () => {};
-
-  // hydrateLocalConversation fires `void send(...)`; flush enough microtasks +
-  // the timer-based fetch acks for it to settle.
-  async function settle() {
-    await tick();
-    await tick();
-  }
-
-  it.each([
-    {
-      project: { id: "proj_alpha", name: "Alpha" },
-      expected: { project_id: "proj_alpha", labels: {} },
-    },
-    {
-      project: { id: null, name: "Legacy" },
-      expected: { labels: { omni_project: "Legacy" } },
-    },
-  ])("keeps project placement across the provisional-to-real rekey", ({ project, expected }) => {
-    seedSession("conv_real");
-    seedConversationsCache([]);
-
-    const begun = beginLocalConversation("hello there", undefined, undefined, project)!;
-    expect(readConversationRows()).toEqual([
-      expect.objectContaining({ id: begun.tempConvId, provisional: true, ...expected }),
-    ]);
-
-    hydrateLocalConversation(
-      begun.tempConvId,
-      "conv_real",
-      "agent_xyz",
-      "hello there",
-      undefined,
-      begun.pendingMsgTempId,
-      null,
-      noopNavigate,
-      undefined,
-      project,
-    );
-
-    expect(readConversationRows()).toEqual([
-      expect.objectContaining({ id: "conv_real", ...expected }),
-    ]);
-    expect(readConversationRows()[0]?.provisional).toBeUndefined();
-  });
-
-  it("happy path: reuses the bubble (no duplicate), stays streaming, arms the latch", async () => {
-    seedSession("conv_real");
-    const begun = beginLocalConversation("hello there", undefined);
-    expect(begun).not.toBeNull();
-    const { tempConvId, pendingMsgTempId } = begun!;
-    expect(isTempConvId(tempConvId)).toBe(true);
-    // One optimistic bubble is shown under the temp id, entry pre-streaming.
-    expect(useChatStore.getState().pendingUserMessages).toHaveLength(1);
-
-    hydrateLocalConversation(
-      tempConvId,
-      "conv_real",
-      "agent_xyz",
-      "hello there",
-      undefined,
-      pendingMsgTempId,
-      null,
-      noopNavigate,
-    );
-    await settle();
-
-    const state = useChatStore.getState();
-    // The bubble was reused, not duplicated.
-    expect(state.pendingUserMessages).toHaveLength(1);
-    expect(state.pendingUserMessages[0]!.tempId).toBe(pendingMsgTempId);
-    // The hydrating send armed the latch, so the stranded-latch watchdog is live.
-    const real = conversationRegistry.peek("conv_real")!.getState();
-    expect(real.sendLatchedAt).not.toBeNull();
-    // Exactly one POST /events for the real session (reuse ⇒ no second bubble/POST).
-    const posts = fetchMock.mock.calls.filter(
-      ([u, init]) =>
-        String(u) === "/v1/sessions/conv_real/events" &&
-        (init as RequestInit | undefined)?.method === "POST",
-    );
-    expect(posts).toHaveLength(1);
-  });
-
-  it("binds an accepted managed first input without posting or retaining an unsent draft", async () => {
-    seedSession("conv_real");
-    const { tempConvId, pendingMsgTempId } = beginLocalConversation("saved on server", undefined)!;
-    hydrateLocalConversation(
-      tempConvId,
-      "conv_real",
-      "agent_xyz",
-      "saved on server",
-      undefined,
-      pendingMsgTempId,
-      null,
-      noopNavigate,
-      undefined,
-      undefined,
-      true,
-    );
-    await settle();
-
-    const posts = fetchMock.mock.calls.filter(
-      ([u, init]) => String(u).endsWith("/events") && init?.method === "POST",
-    );
-    expect(posts).toHaveLength(0);
-    expect(fetchMock.mock.calls.some(([u]) => String(u).endsWith("/conv_real/stream"))).toBe(true);
-    expect(useChatStore.getState().pendingUserMessages).toEqual([
-      expect.objectContaining({ posted: true, initialDraft: undefined }),
-    ]);
-  });
-
-  it("B1: a failed first message settles to idle (not stuck streaming)", async () => {
-    seedSession("conv_real");
-    fetchMock.mockImplementation((input, init) => {
-      const url = String(input);
-      if (url === "/v1/sessions/conv_real/events") {
-        return mockResponse(
-          { error: { code: "internal_error", message: "boom" } },
-          {
-            ok: false,
-            status: 500,
-          },
-        );
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    const { tempConvId, pendingMsgTempId } = beginLocalConversation("hi", undefined)!;
-    hydrateLocalConversation(
-      tempConvId,
-      "conv_real",
-      "agent_xyz",
-      "hi",
-      undefined,
-      pendingMsgTempId,
-      null,
-      noopNavigate,
-    );
-    await settle();
-
-    const real = conversationRegistry.peek("conv_real")!.getState();
-    // Without the fix the entry stays "streaming" forever with no latch; the
-    // fix arms the latch on the hydrating send and runs the failure-settle.
-    expect(real.status).toBe("idle");
-    expect(real.pendingUserMessages).toEqual([]);
-    // The failure is surfaced, not swallowed.
-    expect(real.blocks.filter((b) => b.type === "error")).toHaveLength(1);
-  });
-
-  it("B1: a policy-denied first message settles to idle", async () => {
-    seedSession("conv_real");
-    fetchMock.mockImplementation((input, init) => {
-      const url = String(input);
-      if (url === "/v1/sessions/conv_real/events") {
-        return mockResponse({ queued: false, denied: true });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    const { tempConvId, pendingMsgTempId } = beginLocalConversation("blocked", undefined)!;
-    hydrateLocalConversation(
-      tempConvId,
-      "conv_real",
-      "agent_xyz",
-      "blocked",
-      undefined,
-      pendingMsgTempId,
-      null,
-      noopNavigate,
-    );
-    await settle();
-
-    const real = conversationRegistry.peek("conv_real")!.getState();
-    expect(real.status).toBe("idle");
-    expect(real.sessionStatus).toBe("idle");
-    expect(real.pendingUserMessages).toEqual([]);
-  });
-
-  it("B2: a bind failure after navigate-away settles the real session, not the visible one", async () => {
-    // The real session's snapshot fails, so ensureBoundSession rethrows the
-    // load error BEFORE postedSessionId is assigned — the catch's B2 path.
-    // A 404 isn't retried, so the bind fails at once.
-    seedSession("conv_visible");
-    fetchMock.mockImplementation((input, init) => {
-      const url = String(input);
-      const path = url.split("?")[0];
-      if (path === "/v1/sessions/conv_real" && (init?.method ?? "GET") === "GET") {
-        return mockResponse({}, { ok: false, status: 404 });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    const { tempConvId, pendingMsgTempId } = beginLocalConversation("hi", undefined)!;
-    // User navigates to another chat before the create resolves.
-    useChatStore.setState({
-      conversationId: "conv_visible",
-      abortController: new AbortController(),
-      status: "idle",
-      blocks: [],
-      pendingUserMessages: [],
-    });
-    conversationRegistry.setActive("conv_visible");
-
-    hydrateLocalConversation(
-      tempConvId,
-      "conv_real",
-      "agent_xyz",
-      "hi",
-      undefined,
-      pendingMsgTempId,
-      null,
-      noopNavigate,
-    );
-    await settle();
-
-    const visible = useChatStore.getState();
-    // The visible conversation is untouched — no stray error block or status flip.
-    expect(visible.conversationId).toBe("conv_visible");
-    expect(visible.blocks.filter((b) => b.type === "error")).toHaveLength(0);
-    expect(visible.status).toBe("idle");
-    // The real (background) session carried the failure and settled to idle.
-    const real = conversationRegistry.peek("conv_real")!.getState();
-    expect(real.status).toBe("idle");
-    expect(real.pendingUserMessages).toEqual([]);
-    expect(real.blocks.filter((b) => b.type === "error")).toHaveLength(1);
-  });
-
-  it("does not promote the visible store when the route already left the temp chat", () => {
-    seedSession("conv_real");
-    const { tempConvId, pendingMsgTempId } = beginLocalConversation("hi", undefined)!;
-    const navigate = vi.fn();
-
-    hydrateLocalConversation(
-      tempConvId,
-      "conv_real",
-      "agent_xyz",
-      "hi",
-      undefined,
-      pendingMsgTempId,
-      null,
-      navigate,
-      () => false,
-    );
-
-    expect(navigate).not.toHaveBeenCalled();
-    expect(useChatStore.getState().conversationId).toBe(tempConvId);
-  });
-
-  it("a pinned background send does not consume the visible conversation's retry id", async () => {
-    seedSession("conv_target");
-    seedSession("conv_visible");
-    await useChatStore.getState().switchTo("conv_target");
-    await useChatStore.getState().switchTo("conv_visible");
-    useChatStore.setState({ pendingRetryStableId: "retry_visible" });
-
-    await useChatStore.getState().send("background first message", "agent_xyz", undefined, {
-      pinnedConversationId: "conv_target",
-    });
-
-    expect(useChatStore.getState().pendingRetryStableId).toBe("retry_visible");
-    const post = fetchMock.mock.calls.find(
-      ([url, init]) =>
-        String(url) === "/v1/sessions/conv_target/events" &&
-        (init as RequestInit | undefined)?.method === "POST",
-    );
-    expect(post).toBeDefined();
-    const body = JSON.parse((post![1] as RequestInit).body as string);
-    expect(body.data.stable_id).not.toBe("retry_visible");
-  });
-});
-
-describe("chatStore — cancel first message during session creation", () => {
-  beforeEach(clearSessionDrafts);
-  afterEach(clearSessionDrafts);
-
-  it("cancels the server-owned input when Stop preceded the create response", async () => {
-    seedSession("conv_cancelled");
-    const { tempConvId, pendingMsgTempId } = beginLocalConversation(
-      "cancel saved input",
-      undefined,
-    )!;
-    useChatStore.getState().stop();
-    hydrateLocalConversation(
-      tempConvId,
-      "conv_cancelled",
-      "agent_xyz",
-      "cancel saved input",
-      undefined,
-      pendingMsgTempId,
-      null,
-      () => {},
-      undefined,
-      undefined,
-      true,
-    );
-    await tick();
-    await tick();
-    const posts = fetchMock.mock.calls.filter(([, init]) => init?.method === "POST");
-    expect(posts).toHaveLength(1);
-    expect(String(posts[0]![0])).toBe("/v1/sessions/conv_cancelled/events");
-    expect(JSON.parse(String(posts[0]![1]?.body))).toMatchObject({ type: "interrupt" });
-    expect(useChatStore.getState().failedSendDraft?.text).toBe("cancel saved input");
-  });
-
-  it("cancels locally and restores the original text and raw attachments immediately", () => {
-    const file = new File(["unfinished instructions"], "instructions.txt", { type: "text/plain" });
-    const { tempConvId } = beginLocalConversation("this prompt needs correcting", [file])!;
-
-    useChatStore.getState().stop();
-
-    expect(fetchMock).not.toHaveBeenCalled();
-    expect(useChatStore.getState()).toMatchObject({
-      conversationId: tempConvId,
-      status: "idle",
-      pendingUserMessages: [],
-      failedSendDraft: {
-        conversationId: tempConvId,
-        text: "this prompt needs correcting",
-        files: [file],
-      },
-    });
-    expect(useChatStore.getState().failedSendDraft?.files[0]).toBe(file);
-    expect(getSessionDraft(tempConvId)).toEqual({
-      text: "this prompt needs correcting",
-      files: [file],
-    });
-    expect(getSessionDraft(tempConvId)?.files[0]).toBe(file);
-  });
-
-  it.each([
-    { label: "plain message", text: "do not send this", skill: null },
-    {
-      label: "slash command",
-      text: "/review unfinished",
-      skill: { name: "review", args: "unfinished" },
-    },
-  ])("binds the real session without dispatching the canceled $label", async ({ text, skill }) => {
-    seedSession("conv_cancelled");
-    const file = new File(["attachment"], "notes.txt", { type: "text/plain" });
-    const { tempConvId, pendingMsgTempId } = beginLocalConversation(text, [file])!;
-    const navigate = vi.fn();
-    useChatStore.getState().stop();
-
-    // NewChatDialog promotes the draft before handing off the created session.
-    promoteSessionDraft(tempConvId, "conv_cancelled");
-    hydrateLocalConversation(
-      tempConvId,
-      "conv_cancelled",
-      "agent_xyz",
-      text,
-      [file],
-      pendingMsgTempId,
-      skill,
-      navigate,
-    );
-    await tick();
-    await tick();
-
-    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toEqual([]);
-    expect(
-      fetchMock.mock.calls.filter(([url]) => String(url) === "/v1/sessions/conv_cancelled/stream"),
-    ).toHaveLength(1);
-    expect(navigate).toHaveBeenCalledWith("/c/conv_cancelled", { replace: true });
-    expect(useChatStore.getState()).toMatchObject({
-      conversationId: "conv_cancelled",
-      status: "idle",
-      loadingConversation: false,
-      pendingUserMessages: [],
-      failedSendDraft: { conversationId: "conv_cancelled", text, files: [file] },
-    });
-    expect(useChatStore.getState().abortController?.signal.aborted).toBe(false);
-    expect(getSessionDraft(tempConvId)).toBeUndefined();
-    expect(getSessionDraft("conv_cancelled")).toEqual({ text, files: [file] });
-  });
-
-  it("preserves a newer draft and does not navigate away from another conversation", async () => {
-    seedSession("conv_cancelled");
-    seedSession("conv_other");
-    const { tempConvId, pendingMsgTempId } = beginLocalConversation(
-      "cancel this initial prompt",
-      undefined,
-    )!;
-    const newerFile = new File(["correction"], "correction.txt", { type: "text/plain" });
-    const newerDraft = { text: "use these corrected instructions", files: [newerFile] };
-    setSessionDraft(tempConvId, newerDraft);
-
-    useChatStore.getState().stop();
-    expect(getSessionDraft(tempConvId)).toEqual(newerDraft);
-    await useChatStore.getState().switchTo("conv_other");
-    const otherDraft = { text: "unrelated work", files: [] };
-    setSessionDraft("conv_other", otherDraft);
-    const navigate = vi.fn();
-
-    promoteSessionDraft(tempConvId, "conv_cancelled");
-    hydrateLocalConversation(
-      tempConvId,
-      "conv_cancelled",
-      "agent_xyz",
-      "cancel this initial prompt",
-      undefined,
-      pendingMsgTempId,
-      null,
-      navigate,
-    );
-    await tick();
-    await tick();
-
-    expect(navigate).not.toHaveBeenCalled();
-    expect(useChatStore.getState()).toMatchObject({
-      conversationId: "conv_other",
-      status: "idle",
-      pendingUserMessages: [],
-      failedSendDraft: null,
-    });
-    expect(getSessionDraft("conv_other")).toEqual(otherDraft);
-    expect(getSessionDraft("conv_cancelled")).toEqual(newerDraft);
-    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toEqual([]);
-    expect(conversationRegistry.peek("conv_cancelled")?.getState()).toMatchObject({
-      status: "idle",
-      pendingUserMessages: [],
-      failedSendDraft: { conversationId: "conv_cancelled" },
-    });
-  });
-});
-
-describe("chatStore — first message during native model startup", () => {
-  const sessionId = "conv_native_startup";
-  const original = "unfinished first prompt";
-  let harness = "claude-native";
-  let sandboxStage: string | null = null;
-  let failedSnapshotReads = 0;
-  let snapshotModel: string | null = null;
-
-  beforeEach(() => {
-    harness = "claude-native";
-    sandboxStage = null;
-    failedSnapshotReads = 0;
-    snapshotModel = null;
-    clearSessionDrafts();
-    seedSession(sessionId);
-    fetchMock.mockImplementation((input, init) => {
-      if (String(input).split("?")[0] === `/v1/sessions/${sessionId}`) {
-        if (failedSnapshotReads > 0) {
-          failedSnapshotReads -= 1;
-          return mockResponse({}, { ok: false, status: 500 });
-        }
-        return mockResponse({
-          id: sessionId,
-          agent_id: "agent_xyz",
-          status: "idle",
-          created_at: 0,
-          harness,
-          labels: {
-            "omnigent.wrapper":
-              harness === "claude-native" ? "claude-code-native-ui" : "codex-native-ui",
-          },
-          llm_model: snapshotModel,
-          sandbox_status: sandboxStage === null ? null : { stage: sandboxStage, error: null },
-        });
-      }
-      return defaultFetchHandler(input, init);
-    });
-  });
-  afterEach(clearSessionDrafts);
-
-  function begin(files?: File[]): void {
-    const { tempConvId, pendingMsgTempId } = beginLocalConversation(
-      original,
-      files,
-      undefined,
-      undefined,
-      { modelOverride: harness === "claude-native" ? "haiku" : "gpt-5.6", harness },
-    )!;
-    hydrateLocalConversation(
-      tempConvId,
-      sessionId,
-      "agent_xyz",
-      original,
-      files,
-      pendingMsgTempId,
-      null,
-      () => {},
-    );
-  }
-
-  function reportModel(): void {
-    handleSessionEvent(
-      { type: "session_model", conversationId: sessionId, model: "haiku" },
-      sessionId,
-    );
-  }
-
-  function reportSandbox(
-    stage: "provisioning" | "ready" | "failed",
-    error: string | null = null,
-  ): void {
-    handleSessionEvent(
-      { type: "session_sandbox_status", conversationId: sessionId, stage, error },
-      sessionId,
-    );
-  }
-
-  function eventBodies(): { type: string; data: Record<string, unknown> }[] {
-    return fetchMock.mock.calls
-      .filter(([url, init]) => String(url).endsWith("/events") && init?.method === "POST")
-      .map(([, init]) => JSON.parse(init.body as string));
-  }
-
-  async function settle(): Promise<void> {
-    await tick();
-    await tick();
-  }
-
-  it("keeps the first draft local until the model reports, then hands Interrupt to the runner", async () => {
-    begin();
-    await settle();
-    expect(useChatStore.getState()).toMatchObject({
-      conversationId: sessionId,
-      sessionModelSeeded: true,
-      pendingUserMessages: [{ initialDraft: { text: original, files: [] } }],
-    });
-    expect(eventBodies()).toEqual([]);
-
-    handleSessionEvent({ type: "session_status", conversationId: sessionId, status: "idle" });
-    expect(useChatStore.getState().pendingUserMessages[0]?.initialDraft).toBeDefined();
-    reportModel();
-    await settle();
-
-    expect(eventBodies()).toEqual([
-      {
-        type: "message",
-        data: expect.objectContaining({ content: [{ type: "input_text", text: original }] }),
-      },
-    ]);
-    expect(useChatStore.getState().pendingUserMessages[0]?.initialDraft).toBeUndefined();
-    expect(useChatStore.getState().status).toBe("streaming");
-    useChatStore.getState().stop();
-    await settle();
-    expect(eventBodies().at(-1)?.type).toBe("interrupt");
-    expect(useChatStore.getState().failedSendDraft).toBeNull();
-  });
-
-  it("cancels and restores repeated corrected drafts before native startup finishes", async () => {
-    begin();
-    await settle();
-    const cancelAndExpectDraft = (text: string) => {
-      useChatStore.getState().stop();
-      expect(useChatStore.getState().failedSendDraft).toMatchObject({
-        conversationId: sessionId,
-        text,
-        files: [],
-      });
-      expect(eventBodies()).toEqual([]);
-    };
-    const correctAndCancel = async (text: string) => {
-      setSessionDraft(sessionId, { text: "", files: [] });
-      useChatStore.setState({ failedSendDraft: null });
-      const sending = useChatStore.getState().send(text, "agent_xyz");
-      await settle();
-      cancelAndExpectDraft(text);
-      await sending;
-    };
-    cancelAndExpectDraft(original);
-    await correctAndCancel("first correction");
-    await correctAndCancel("second correction");
-
-    const corrected = useChatStore.getState().send("final correction", "agent_xyz");
-    reportModel();
-    await corrected;
-    expect(eventBodies()).toEqual([
-      {
-        type: "message",
-        data: expect.objectContaining({
-          content: [{ type: "input_text", text: "final correction" }],
-        }),
-      },
-    ]);
-  });
-
-  it("does not wait for Codex's first-turn model report or own its subsequent sends locally", async () => {
-    harness = "codex-native";
-    begin();
-    await settle();
-
-    expect(eventBodies()).toHaveLength(1);
-    expect(useChatStore.getState().sessionModelSeeded).toBe(true);
-    expect(useChatStore.getState().pendingUserMessages[0]?.initialDraft).toBeUndefined();
-    useChatStore.getState().stop();
-    await settle();
-    expect(eventBodies().at(-1)?.type).toBe("interrupt");
-    expect(useChatStore.getState().failedSendDraft).toBeNull();
-
-    const following = useChatStore.getState().send("a later Codex message", "agent_xyz");
-    expect(useChatStore.getState().pendingUserMessages[0]?.initialDraft).toBeUndefined();
-    await following;
-    expect(eventBodies().at(-1)?.type).toBe("message");
-  });
-
-  it("waits on the background conversation's model rather than the visible conversation", async () => {
-    begin();
-    await settle();
-    seedSession("conv_other");
-    await useChatStore.getState().switchTo("conv_other");
-    reportModel();
-    await settle();
-
-    expect(eventBodies()).toHaveLength(1);
-    expect(useChatStore.getState()).toMatchObject({
-      conversationId: "conv_other",
-      pendingUserMessages: [],
-      status: "idle",
-      failedSendDraft: null,
-    });
-    expect(conversationRegistry.peek(sessionId)?.getState().pendingUserMessages[0]?.posted).toBe(
-      true,
-    );
-  });
-
-  it.each([false, true])(
-    "does not dispatch or restore a canceled draft when binding settles (failed=%s)",
-    async (failed) => {
-      const baseFetch = fetchMock.getMockImplementation()!;
-      let releaseBind!: () => void;
-      fetchMock.mockImplementation((input, init) => {
-        if (String(input).split("?")[0] === `/v1/sessions/${sessionId}`) {
-          return new Promise<Response>((resolve) => {
-            releaseBind = () =>
-              resolve(
-                failed ? mockResponse({}, { ok: false, status: 500 }) : baseFetch(input, init),
-              );
-          });
-        }
-        return baseFetch(input, init);
-      });
-      begin();
-      await settle();
-      useChatStore.getState().stop();
-      setSessionDraft(sessionId, { text: "newer correction", files: [] });
-      useChatStore.setState({ failedSendDraft: null });
-      releaseBind();
-      await settle();
-
-      expect(eventBodies()).toEqual([]);
-      expect(getSessionDraft(sessionId)?.text).toBe("newer correction");
-      expect(useChatStore.getState().failedSendDraft).toBeNull();
-      expect(useChatStore.getState().blocks.filter((b) => b.type === "error")).toEqual([]);
-    },
-  );
-
-  it.each([false, true])(
-    "never posts an initial message canceled during upload (failed=%s)",
-    async (failed) => {
-      const file = new File(["notes"], "notes.txt", { type: "text/plain" });
-      const baseFetch = fetchMock.getMockImplementation()!;
-      let releaseUpload!: () => void;
-      fetchMock.mockImplementation((input, init) => {
-        if (String(input).endsWith("/resources/files")) {
-          return new Promise<Response>((resolve) => {
-            releaseUpload = () =>
-              resolve(
-                failed
-                  ? mockResponse({}, { ok: false, status: 500 })
-                  : mockResponse({ id: "file_uploaded" }),
-              );
-          });
-        }
-        return baseFetch(input, init);
-      });
-      begin([file]);
-      await settle();
-      reportModel();
-      await settle();
-      expect(releaseUpload).toBeDefined();
-
-      useChatStore.getState().stop();
-      expect(useChatStore.getState().failedSendDraft?.files[0]).toBe(file);
-      releaseUpload();
-      await settle();
-
-      expect(eventBodies()).toEqual([]);
-      expect(useChatStore.getState().failedSendDraft).toMatchObject({
-        text: original,
-        files: [file],
-      });
-      expect(useChatStore.getState().blocks.filter((b) => b.type === "error")).toEqual([]);
-    },
-  );
-
-  it("restores the draft when native startup fails without dispatching", async () => {
-    begin();
-    await settle();
-    handleSessionEvent({ type: "session_status", conversationId: sessionId, status: "failed" });
-    await settle();
-
-    expect(eventBodies()).toEqual([]);
-    expect(useChatStore.getState()).toMatchObject({
-      status: "idle",
-      pendingUserMessages: [],
-      failedSendDraft: { conversationId: sessionId, text: original, files: [] },
-    });
-    expect(useChatStore.getState().blocks.some((b) => b.type === "error")).toBe(true);
-  });
-
-  it("bounds the model wait and restores the draft instead of silently sending it", async () => {
-    vi.useFakeTimers();
-    begin();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(eventBodies()).toEqual([]);
-    await vi.advanceTimersByTimeAsync(180_000);
-
-    expect(eventBodies()).toEqual([]);
-    expect(useChatStore.getState()).toMatchObject({
-      status: "idle",
-      pendingUserMessages: [],
-      failedSendDraft: { conversationId: sessionId, text: original, files: [] },
-    });
-    expect(useChatStore.getState().blocks).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          type: "error",
-          message: expect.stringContaining("model did not finish starting"),
-        }),
-      ]),
-    );
-  });
-
-  it("does not count a sandbox launch against the model wait", async () => {
-    sandboxStage = "provisioning";
-    vi.useFakeTimers();
-    begin();
-    await vi.advanceTimersByTimeAsync(10 * 60_000);
-    expect(eventBodies()).toEqual([]);
-    expect(useChatStore.getState().pendingUserMessages[0]?.initialDraft).toBeDefined();
-    expect(useChatStore.getState().blocks.filter((b) => b.type === "error")).toEqual([]);
-
-    reportSandbox("ready");
-    await vi.advanceTimersByTimeAsync(179_000);
-    expect(useChatStore.getState().pendingUserMessages[0]?.initialDraft).toBeDefined();
-    reportModel();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(eventBodies()).toEqual([
-      {
-        type: "message",
-        data: expect.objectContaining({ content: [{ type: "input_text", text: original }] }),
-      },
-    ]);
-  });
-
-  it("bounds the model wait once the sandbox is up", async () => {
-    sandboxStage = "provisioning";
-    vi.useFakeTimers();
-    begin();
-    await vi.advanceTimersByTimeAsync(10 * 60_000);
-    reportSandbox("ready");
-    await vi.advanceTimersByTimeAsync(180_000);
-
-    expect(eventBodies()).toEqual([]);
-    expect(useChatStore.getState().failedSendDraft).toMatchObject({ text: original });
-    expect(useChatStore.getState().blocks).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          type: "error",
-          message: expect.stringContaining("model did not finish starting"),
-        }),
-      ]),
-    );
-  });
-
-  it.each(["claude-native", "codex-native"])(
-    "restores the %s draft with the reason when the sandbox launch fails",
-    async (nativeHarness) => {
-      harness = nativeHarness;
-      sandboxStage = "provisioning";
-      begin();
-      await settle();
-      reportSandbox("failed", "quota exceeded");
-      await settle();
-
-      expect(eventBodies()).toEqual([]);
-      expect(useChatStore.getState()).toMatchObject({
-        status: "idle",
-        pendingUserMessages: [],
-        failedSendDraft: { conversationId: sessionId, text: original, files: [] },
-      });
-      expect(useChatStore.getState().blocks).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            type: "error",
-            message: "The session's managed sandbox failed to launch: quota exceeded",
-          }),
-        ]),
-      );
-    },
-  );
-
-  it("sends the held message when a reconnect shows the launch ended while the stream was down", async () => {
-    sandboxStage = "connecting";
-    begin();
-    await settle();
-    reportModel();
-    await settle();
-    expect(eventBodies()).toEqual([]);
-
-    // `ready` is not replayed: one sent while the stream reconnects (re-addressing
-    // to the host's replica) only shows up in the reconnect snapshot.
-    sandboxStage = null;
-    closeOpenEmptyStreams();
-
-    await vi.waitFor(() =>
-      expect(eventBodies()).toEqual([
-        {
-          type: "message",
-          data: expect.objectContaining({ content: [{ type: "input_text", text: original }] }),
-        },
-      ]),
-    );
-    expect(useChatStore.getState().sandboxStatus).toBeNull();
-  });
-
-  it("sends the held message soon after load when the launch ended before the stream subscribed", async () => {
-    sandboxStage = "connecting";
-    vi.useFakeTimers();
-    begin();
-    await vi.advanceTimersByTimeAsync(0);
-    reportModel();
-    // The 3 s re-read still sees the launch, as one dropped for a racing event would.
-    await vi.advanceTimersByTimeAsync(3_000);
-    expect(eventBodies()).toEqual([]);
-
-    // A `ready` sent between the page's first snapshot and its stream subscribing.
-    sandboxStage = null;
-    await vi.advanceTimersByTimeAsync(5_000);
-
-    expect(eventBodies()).toEqual([
-      {
-        type: "message",
-        data: expect.objectContaining({ content: [{ type: "input_text", text: original }] }),
-      },
-    ]);
-    expect(useChatStore.getState().sandboxStatus).toBeNull();
-  });
-
-  it("re-reads a launch seen at load while another conversation is on screen", async () => {
-    sandboxStage = "connecting";
-    vi.useFakeTimers();
-    begin();
-    await vi.advanceTimersByTimeAsync(0);
-    reportModel();
-    seedSession("conv_other");
-    await Promise.all([
-      useChatStore.getState().switchTo("conv_other"),
-      vi.advanceTimersByTimeAsync(0),
-    ]);
-
-    // A `ready` sent between the page's first snapshot and its stream subscribing.
-    sandboxStage = null;
-    await vi.advanceTimersByTimeAsync(3_000);
-
-    expect(eventBodies()).toEqual([
-      {
-        type: "message",
-        data: expect.objectContaining({ content: [{ type: "input_text", text: original }] }),
-      },
-    ]);
-    expect(conversationRegistry.peek(sessionId)?.getState().sandboxStatus).toBeNull();
-  });
-
-  it("re-reads a launch after an off-screen reconnect whose own snapshot read failed", async () => {
-    sandboxStage = "connecting";
-    vi.useFakeTimers();
-    begin();
-    await vi.advanceTimersByTimeAsync(0);
-    reportModel();
-    // Past the first open's re-reads, which still see the launch.
-    await vi.advanceTimersByTimeAsync(30_000);
-    seedSession("conv_other");
-    await Promise.all([
-      useChatStore.getState().switchTo("conv_other"),
-      vi.advanceTimersByTimeAsync(0),
-    ]);
-    expect(eventBodies()).toEqual([]);
-
-    // `ready` lands while the stream is down, and the reconnect's own read fails.
-    sandboxStage = null;
-    failedSnapshotReads = 1;
-    closeOpenEmptyStreams();
-    // Up to 3 s of background reconnect jitter, then the first 3 s re-read.
-    await vi.advanceTimersByTimeAsync(6_000);
-
-    expect(eventBodies()).toEqual([
-      {
-        type: "message",
-        data: expect.objectContaining({ content: [{ type: "input_text", text: original }] }),
-      },
-    ]);
-  });
-
-  it("restores the draft if the sandbox launch never reports an end", async () => {
-    harness = "codex-native";
-    sandboxStage = "provisioning";
-    vi.useFakeTimers();
-    begin();
-    await vi.advanceTimersByTimeAsync(20 * 60_000);
-
-    expect(eventBodies()).toEqual([]);
-    expect(useChatStore.getState().failedSendDraft).toMatchObject({ text: original });
-    expect(useChatStore.getState().blocks).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          type: "error",
-          message: expect.stringContaining("sandbox did not finish launching"),
-        }),
-      ]),
-    );
-  });
-
-  it("keeps a Codex first message local until its sandbox is ready", async () => {
-    // Codex doesn't report its model before a prompt, so only the launch holds it.
-    harness = "codex-native";
-    sandboxStage = "provisioning";
-    begin();
-    await settle();
-    expect(eventBodies()).toEqual([]);
-    expect(useChatStore.getState().pendingUserMessages[0]?.initialDraft).toBeDefined();
-
-    reportSandbox("ready");
-    await settle();
-    expect(eventBodies()).toEqual([
-      {
-        type: "message",
-        data: expect.objectContaining({ content: [{ type: "input_text", text: original }] }),
-      },
-    ]);
-  });
-
-  it("keeps a queued follow-up behind a first message held past the stranded-send bound", async () => {
-    harness = "codex-native";
-    sandboxStage = "provisioning";
-    seedConversationsCache([conv(sessionId, "idle")]);
-    vi.useFakeTimers();
-    begin();
-    await vi.advanceTimersByTimeAsync(0);
-    useChatStore.getState().enqueueMessage("follow-up", undefined);
-    await vi.advanceTimersByTimeAsync(4 * 60_000);
-    useChatStore.getState().maybeFlushQueuedHead();
-    reportSandbox("ready");
-    await vi.advanceTimersByTimeAsync(0);
-
-    expect(eventBodies().map((body) => body.data.content)).toEqual([
-      [{ type: "input_text", text: original }],
-    ]);
-    expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual(["follow-up"]);
-  });
-
-  it("releases a queued follow-up only once the dispatched first message itself stalls", async () => {
-    harness = "codex-native";
-    sandboxStage = "provisioning";
-    seedConversationsCache([conv(sessionId, "idle")]);
-    // The first POST never settles once the sandbox is up.
-    const respond = fetchMock.getMockImplementation()!;
-    fetchMock.mockImplementation((input, init) => {
-      const body = init?.method === "POST" ? JSON.parse(String(init.body ?? "{}")) : {};
-      if (String(input).endsWith("/events") && body.data?.content?.[0]?.text === original) {
-        return new Promise<Response>(() => {});
-      }
-      return respond(input, init);
-    });
-    const sentTexts = () =>
-      eventBodies().map((body) => (body.data.content as { text?: string }[])[0]?.text);
-    vi.useFakeTimers();
-    begin();
-    await vi.advanceTimersByTimeAsync(0);
-    useChatStore.getState().enqueueMessage("follow-up", undefined);
-    await vi.advanceTimersByTimeAsync(359_000);
-    reportSandbox("ready");
-    await vi.advanceTimersByTimeAsync(2_000);
-    useChatStore.getState().maybeFlushQueuedHead();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(sentTexts()).toEqual([original]);
-
-    // The stranded-send bound counts from the dispatch, not from the hold.
-    await vi.advanceTimersByTimeAsync(180_000);
-    useChatStore.getState().maybeFlushQueuedHead();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(sentTexts()).toEqual([original, "follow-up"]);
-  });
-
-  it.each([
-    ["send now", "stop"],
-    ["send now", "failed launch"],
-    ["steer all", "stop"],
-    ["steer all", "failed launch"],
-    ["steer all", "ready"],
-  ] as const)(
-    "keeps a follow-up queued through %s while the first message is held, then %s",
-    async (entry, outcome) => {
-      harness = "codex-native";
-      sandboxStage = "provisioning";
-      const queuedTexts = () => useChatStore.getState().queuedMessages.map((m) => m.text);
-      const sentTexts = () =>
-        eventBodies().map((body) => (body.data.content as { text?: string }[])[0]?.text);
-      begin();
-      await settle();
-      useChatStore.getState().enqueueMessage("follow-up", undefined);
-      const [queued] = useChatStore.getState().queuedMessages;
-      if (entry === "send now") useChatStore.getState().steerMessage(queued!.queueId);
-      else useChatStore.getState().steerAllQueuedMessages(sessionId);
-      await settle();
-      expect(queuedTexts()).toEqual(["follow-up"]);
-
-      if (outcome === "stop") useChatStore.getState().stop();
-      else if (outcome === "failed launch") reportSandbox("failed", "quota exceeded");
-      else reportSandbox("ready");
-      await settle();
-
-      // The page drains the queue whenever the store settles (ChatPage's level-triggered
-      // flush); however the hold ended, that must neither lose the follow-up nor send it first.
-      useChatStore.getState().maybeFlushQueuedHead();
-      await settle();
-      expect(queuedTexts()).toEqual(["follow-up"]);
-      expect(sentTexts()).toEqual(outcome === "ready" ? [original] : []);
-      if (outcome !== "ready") {
-        expect(useChatStore.getState().failedSendDraft).toMatchObject({ text: original });
-        expect(useChatStore.getState().queuedMessages[0]?.requiresRetry).toBe(true);
-      }
-    },
-  );
-
-  it("queues a direct send behind a first message still held for startup", async () => {
-    harness = "codex-native";
-    sandboxStage = "provisioning";
-    begin();
-    await settle();
-    void useChatStore.getState().send("follow-up", "agent_xyz");
-    await settle();
-
-    expect(eventBodies()).toEqual([]);
-    expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual(["follow-up"]);
-    expect(useChatStore.getState().pendingUserMessages).toHaveLength(1);
-  });
-
-  it("turns away a pinned side chat while the first message is still held", async () => {
-    // A side chat forks the agent's thread, which doesn't exist until the first message lands.
-    harness = "codex-native";
-    sandboxStage = "provisioning";
-    vi.useFakeTimers();
-    begin();
-    await vi.advanceTimersByTimeAsync(0);
-    const onError = vi.fn();
-    void useChatStore.getState().send("/side what changed?", "agent_xyz", undefined, {
-      pinnedConversationId: sessionId,
-      onError,
-    });
-    await vi.advanceTimersByTimeAsync(4 * 60_000);
-
-    expect(eventBodies()).toEqual([]);
-    expect(onError).toHaveBeenCalledWith(expect.stringContaining("still starting"));
-  });
-
-  it.each(["a sandbox launch", "a model start"] as const)(
-    "steers only the first queued message while %s holds sends, keeping the rest in place",
-    async (cause) => {
-      // Claude holds a message until it reports its model, with or without a launch.
-      if (cause === "a sandbox launch") {
-        harness = "codex-native";
-        sandboxStage = "provisioning";
-      }
-      begin();
-      await settle();
-      useChatStore.getState().stop();
-      await settle();
-      const queued = ["second", "third"].map((text, index) => ({
-        queueId: `q_held_${index}`,
-        stableId: `stable_held_${index}`,
-        text,
-        conversationId: sessionId,
-      }));
-      useChatStore.setState({ queuedMessages: queued });
-      useChatStore.getState().steerAllQueuedMessages(sessionId);
-      await settle();
-
-      expect(eventBodies()).toEqual([]);
-      expect(useChatStore.getState().pendingUserMessages).toMatchObject([
-        { initialDraft: { text: "second" } },
-      ]);
-      expect(useChatStore.getState().queuedMessages).toEqual([queued[1]]);
-      expect(useChatStore.getState().blocks.filter((b) => b.type === "error")).toEqual([]);
-    },
-  );
-
-  it("hands a held-time send with its own error handler back to it", async () => {
-    harness = "codex-native";
-    sandboxStage = "provisioning";
-    begin();
-    await settle();
-    const onError = vi.fn();
-    void useChatStore.getState().send("second", "agent_xyz", undefined, {
-      stableId: "stable_second",
-      pinnedConversationId: sessionId,
-      onError,
-    });
-    await settle();
-
-    expect(onError).toHaveBeenCalledWith(expect.stringContaining("still starting"));
-    expect(eventBodies()).toEqual([]);
-    expect(useChatStore.getState().queuedMessages).toEqual([]);
-  });
-
-  it("queues a pinned send to another held session that has no handler", async () => {
-    harness = "codex-native";
-    sandboxStage = "provisioning";
-    begin();
-    await settle();
-    conversationRegistry.acquire("conv_child").setState({
-      pendingUserMessages: [
-        {
-          tempId: "pend_child",
-          content: [{ type: "input_text", text: "child first" }],
-          initialDraft: { text: "child first", files: [] },
-          createdAtS: 0,
-        },
-      ],
-    });
-    void useChatStore.getState().send("child second", "agent_xyz", undefined, {
-      pinnedConversationId: "conv_child",
-    });
-    await settle();
-
-    expect(eventBodies()).toEqual([]);
-    expect(useChatStore.getState().queuedMessages).toMatchObject([
-      { conversationId: "conv_child", text: "child second" },
-    ]);
-    expect(conversationRegistry.peek("conv_child")?.getState().failedSendDraft).toBeNull();
-  });
-
-  it("sends the draft once a status snapshot carries the model report the stream missed", async () => {
-    vi.useFakeTimers();
-    begin();
-    await vi.advanceTimersByTimeAsync(0);
-    snapshotModel = "haiku";
-    await vi.advanceTimersByTimeAsync(60_000);
-
-    expect(eventBodies()).toEqual([
-      {
-        type: "message",
-        data: expect.objectContaining({ content: [{ type: "input_text", text: original }] }),
-      },
-    ]);
-    expect(useChatStore.getState()).toMatchObject({ llmModel: "haiku", sessionModelSeeded: false });
-  });
-
-  /** Park matching requests until `release` answers them or their signal aborts. */
-  function parkRequests(matches: (url: string, init?: RequestInit) => boolean): {
-    release: () => void;
-  } {
-    const baseFetch = fetchMock.getMockImplementation()!;
-    const parked: (() => void)[] = [];
-    fetchMock.mockImplementation((input, init) =>
-      matches(String(input), init)
-        ? new Promise<Response>((resolve, reject) => {
-            init?.signal?.addEventListener("abort", () =>
-              reject(new DOMException("aborted", "AbortError")),
-            );
-            parked.push(() => resolve(baseFetch(input, init)));
-          })
-        : baseFetch(input, init),
-    );
-    return { release: () => parked.splice(0).forEach((answer) => answer()) };
-  }
-
-  /**
-   * Start the session, then switch away with its stream unopened, so only the
-   * model-wait deadline can read its snapshot.
-   */
-  async function beginInBackground(): Promise<void> {
-    vi.useFakeTimers();
-    parkRequests((url) => url === `/v1/sessions/${sessionId}/stream`);
-    begin();
-    await vi.advanceTimersByTimeAsync(0);
-    seedSession("conv_other");
-    const switching = useChatStore.getState().switchTo("conv_other");
-    await vi.advanceTimersByTimeAsync(0);
-    await switching;
-  }
-
-  const parkSnapshots = () =>
-    parkRequests(
-      (url, init) =>
-        url.split("?")[0] === `/v1/sessions/${sessionId}` && (init?.method ?? "GET") === "GET",
-    );
-
-  it("re-reads the snapshot at the model-wait deadline before failing the draft", async () => {
-    await beginInBackground();
-    snapshotModel = "haiku";
-    await vi.advanceTimersByTimeAsync(179_000);
-    expect(eventBodies()).toEqual([]);
-    await vi.advanceTimersByTimeAsync(1_000);
-
-    expect(eventBodies()).toHaveLength(1);
-    expect(conversationRegistry.peek(sessionId)?.getState()).toMatchObject({
-      llmModel: "haiku",
-      sessionModelSeeded: false,
-    });
-    expect(useChatStore.getState().failedSendDraft).toBeNull();
-  });
-
-  it("sends once when the live report lands during the deadline re-read", async () => {
-    await beginInBackground();
-    const snapshots = parkSnapshots();
-    await vi.advanceTimersByTimeAsync(180_000);
-    expect(eventBodies()).toEqual([]);
-
-    reportModel();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(eventBodies()).toHaveLength(1);
-    snapshotModel = "stale-model";
-    snapshots.release();
-    await vi.advanceTimersByTimeAsync(0);
-
-    expect(eventBodies()).toHaveLength(1);
-    expect(conversationRegistry.peek(sessionId)?.getState()).toMatchObject({
-      llmModel: "haiku",
-      failedSendDraft: null,
-    });
-  });
-
-  it("restores the draft when the deadline re-read times out", async () => {
-    await beginInBackground();
-    parkSnapshots();
-    await vi.advanceTimersByTimeAsync(180_000);
-    expect(conversationRegistry.peek(sessionId)?.getState().failedSendDraft).toBeNull();
-    await vi.advanceTimersByTimeAsync(15_000);
-
-    expect(eventBodies()).toEqual([]);
-    const state = conversationRegistry.peek(sessionId)?.getState();
-    expect(state).toMatchObject({
-      pendingUserMessages: [],
-      failedSendDraft: { conversationId: sessionId, text: original, files: [] },
-    });
-    expect(state?.blocks).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          type: "error",
-          message: expect.stringContaining("model did not finish starting"),
-        }),
-      ]),
-    );
-  });
-
-  it("gives the model a fresh deadline after a launch during the deadline re-read", async () => {
-    await beginInBackground();
-    const snapshots = parkSnapshots();
-    await vi.advanceTimersByTimeAsync(180_000);
-    reportSandbox("provisioning");
-    reportSandbox("ready");
-    snapshots.release();
-    await vi.advanceTimersByTimeAsync(179_000);
-
-    const state = conversationRegistry.peek(sessionId)?.getState();
-    expect(eventBodies()).toEqual([]);
-    expect(state?.failedSendDraft).toBeNull();
-    expect(state?.pendingUserMessages[0]?.initialDraft).toBeDefined();
-    reportModel();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(eventBodies()).toHaveLength(1);
-  });
-
-  it("abandons the waiting send when its conversation is disposed", async () => {
-    begin();
-    await settle();
-    conversationRegistry.release(sessionId);
-    reportModel();
-    await settle();
-
-    expect(eventBodies()).toEqual([]);
-    expect(conversationRegistry.peek(sessionId)).toBeUndefined();
-  });
-});
-
-describe("chatStore — sending during a model switch", () => {
-  const sessionId = "conv_model_switch_send";
-
-  beforeEach(clearSessionDrafts);
-  afterEach(clearSessionDrafts);
-
-  async function beginModelSwitch(): Promise<() => Promise<void>> {
-    seedSession(sessionId, [
-      userMessage("previous", "hello"),
-      assistantMessage("previous", "hello"),
-    ]);
-    let releasePatch!: (response: Response) => void;
-    fetchMock.mockImplementation((input, init) => {
-      if (String(input).split("?")[0] === `/v1/sessions/${sessionId}`) {
-        if (init?.method === "PATCH") {
-          return new Promise<Response>((resolve) => {
-            releasePatch = resolve;
-          });
-        }
-        return mockResponse({
-          id: sessionId,
-          agent_id: "agent_xyz",
-          status: "idle",
-          created_at: 0,
-          harness: "claude-native",
-          labels: { "omnigent.wrapper": "claude-code-native-ui" },
-          llm_model: "haiku",
-        });
-      }
-      return defaultFetchHandler(input, init);
-    });
-    await useChatStore.getState().switchTo(sessionId);
-    expect(useChatStore.getState()).toMatchObject({
-      status: "idle",
-      sessionModelSeeded: false,
-      llmModel: "haiku",
-    });
-    const changingModel = useChatStore.getState().setModel("sonnet", { expectConfirmation: true });
-    await tick();
-    expect(useChatStore.getState().pendingModelChange).toBe("sonnet");
-    return async () => {
-      handleSessionEvent(
-        { type: "session_model", conversationId: sessionId, model: "sonnet" },
-        sessionId,
-      );
-      releasePatch(mockResponse({ id: sessionId, model_override: "sonnet" }));
-      await changingModel;
-    };
-  }
-
-  function eventBodies(): { type: string; data: Record<string, unknown> }[] {
-    return fetchMock.mock.calls
-      .filter(([url, init]) => String(url).endsWith("/events") && init?.method === "POST")
-      .map(([, init]) => JSON.parse(init.body as string));
-  }
-
-  it("keeps an existing session's message local until the model switch is confirmed", async () => {
-    const confirmModel = await beginModelSwitch();
-    const sending = useChatStore.getState().send("use the new model", "agent_xyz");
-    await tick();
-    expect(eventBodies()).toEqual([]);
-
-    await confirmModel();
-    await sending;
-    expect(eventBodies()).toEqual([
-      {
-        type: "message",
-        data: expect.objectContaining({
-          content: [{ type: "input_text", text: "use the new model" }],
-        }),
-      },
-    ]);
-    expect(useChatStore.getState().pendingUserMessages[0]?.initialDraft).toBeUndefined();
-  });
-
-  it("restores a stopped draft and sends only its correction after the model switch", async () => {
-    const confirmModel = await beginModelSwitch();
-    const sending = useChatStore.getState().send("unfinished instructions", "agent_xyz");
-    await tick();
-    useChatStore.getState().stop();
-    await sending;
-
-    expect(useChatStore.getState()).toMatchObject({
-      status: "idle",
-      pendingUserMessages: [],
-      pendingModelChange: "sonnet",
-      failedSendDraft: { conversationId: sessionId, text: "unfinished instructions", files: [] },
-    });
-    expect(getSessionDraft(sessionId)).toEqual({ text: "unfinished instructions", files: [] });
-    expect(eventBodies()).toEqual([]);
-
-    setSessionDraft(sessionId, { text: "", files: [] });
-    useChatStore.setState({ failedSendDraft: null });
-    const corrected = useChatStore.getState().send("corrected instructions", "agent_xyz");
-    await tick();
-    expect(eventBodies()).toEqual([]);
-    const correctedPending = useChatStore.getState().pendingUserMessages;
-    handleSessionEvent(
-      {
-        type: "slash_command",
-        kind: "command",
-        name: "model",
-        arguments: "sonnet",
-        output: null,
-        agentName: "claude-native-ui",
-        itemId: "item_model_switch",
-        responseId: "response_model_switch",
-      },
-      sessionId,
-    );
-    expect(useChatStore.getState().pendingUserMessages).toEqual(correctedPending);
-    await confirmModel();
-    await corrected;
-
-    expect(eventBodies()).toEqual([
-      {
-        type: "message",
-        data: expect.objectContaining({
-          content: [{ type: "input_text", text: "corrected instructions" }],
-        }),
-      },
-    ]);
-  });
-
-  it("still interrupts an active response while restoring a model-switch draft", async () => {
-    const confirmModel = await beginModelSwitch();
-    useChatStore.setState({
-      status: "streaming",
-      sessionStatus: "running",
-      activeResponse: { responseId: "response_active", state: "streaming", error: null },
-    });
-    const sending = useChatStore.getState().send("unfinished steering instructions", "agent_xyz");
-    await tick();
-    useChatStore.getState().stop();
-    await sending;
-
-    expect(useChatStore.getState()).toMatchObject({
-      status: "idle",
-      sessionStatus: "idle",
-      pendingUserMessages: [],
-      activeResponse: { responseId: "response_active", state: "cancelled" },
-      failedSendDraft: {
-        conversationId: sessionId,
-        text: "unfinished steering instructions",
-        files: [],
-      },
-    });
-    await confirmModel();
-    await tick();
-    expect(eventBodies()).toEqual([expect.objectContaining({ type: "interrupt" })]);
-  });
-});
-
-describe("chatStore — sendSlashCommand", () => {
-  /** Parse the JSON body of the single POST /events call. */
-  function lastEventBody(): { type: string; data: Record<string, unknown> } {
-    const post = fetchMock.mock.calls.find(
-      ([u, init]) =>
-        String(u).endsWith("/events") && (init as RequestInit | undefined)?.method === "POST",
-    );
-    if (!post) throw new Error("no POST /events call recorded");
-    return JSON.parse((post[1] as RequestInit).body as string);
-  }
-
-  it("posts a slash_command event with the skill name and arguments", async () => {
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-    });
-
-    await useChatStore.getState().sendSlashCommand("grill-me", "review this plan", "agent_xyz");
-
-    // The wire shape must match the REPL's: type=slash_command, kind=skill,
-    // name without leading slash, and the raw argument text. A regression to
-    // a plaintext message would set type="message" and fail here.
-    expect(lastEventBody()).toEqual({
-      type: "slash_command",
-      data: { kind: "skill", name: "grill-me", arguments: "review this plan" },
-    });
-  });
-
-  it("sends empty arguments when the skill is invoked with no args", async () => {
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-    });
-
-    await useChatStore.getState().sendSlashCommand("deslop", "", "agent_xyz");
-
-    expect(lastEventBody().data).toEqual({ kind: "skill", name: "deslop", arguments: "" });
-  });
-
-  it("sets streaming status and pushes an optimistic echo of the typed command", async () => {
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-      status: "idle",
-    });
-
-    // Hold the POST open so we can observe state between send and ack.
-    let resolvePost: () => void = () => {};
-    fetchMock.mockImplementation((input, init) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/events")) {
-        return new Promise<Response>((resolve) => {
-          resolvePost = () => resolve(mockResponse({ queued: true, item_id: "ci_mock" }));
-        });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    const p = useChatStore.getState().sendSlashCommand("grill-me", "review this", "agent_xyz");
-    await tick();
-
-    // The typed "/name args" renders immediately as an optimistic bubble —
-    // while this POST is held the server may still be booting a runner and
-    // resolving the skill (the skill-first-session case), and without the
-    // echo the chat sat on the empty state until the receipt arrived. The
-    // pump's slash_command case pops this entry when the receipt lands.
-    expect(useChatStore.getState().status).toBe("streaming");
-    const pending = useChatStore.getState().pendingUserMessages;
-    expect(pending).toHaveLength(1);
-    expect(pending[0]!.content).toEqual([{ type: "input_text", text: "/grill-me review this" }]);
-
-    resolvePost();
-    await p;
-  });
-
-  it("settles local working state when an input policy denies a slash command", async () => {
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-      status: "idle",
-      sessionStatus: "running",
-    });
-    fetchMock.mockImplementation((input, init) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/events")) {
-        return mockResponse({ queued: false, denied: true });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    await useChatStore.getState().sendSlashCommand("grill-me", "", "agent_xyz");
-
-    const state = useChatStore.getState();
-    // A denied command publishes no receipt, so nothing would ever pop the
-    // optimistic echo — the denial path must roll it back itself (a stuck
-    // entry here means a phantom "/grill-me" bubble lingers after the
-    // denial), and reset the local streaming flag + sessionStatus because
-    // the server will not start a response turn.
-    expect(state.pendingUserMessages).toEqual([]);
-    expect(state.status).toBe("idle");
-    expect(state.sessionStatus).toBe("idle");
-  });
-
-  it("does not settle a later active chat when an old denied slash command resolves", async () => {
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-      status: "idle",
-      sessionStatus: "idle",
-    });
-    let resolvePost: (() => void) | null = null;
-    fetchMock.mockImplementation((input, init) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/events")) {
-        return new Promise<Response>((resolve) => {
-          resolvePost = () => resolve(mockResponse({ queued: false, denied: true }));
-        });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    const sendPromise = useChatStore.getState().sendSlashCommand("grill-me", "", "agent_xyz");
-    await tick();
-    // The old slash POST is still unresolved. Navigating away before it
-    // denies should make the eventual cleanup a no-op for the new chat.
-    expect(resolvePost).not.toBeNull();
-    seedSession("conv_other");
-    await useChatStore.getState().switchTo("conv_other");
-    useChatStore.setState({
-      status: "streaming",
-      sessionStatus: "running",
-    });
-
-    resolvePost!();
-    await sendPromise;
-
-    const state = useChatStore.getState();
-    // A stale slash denial from conv_existing must not idle the
-    // currently active conv_other state.
-    expect(state.conversationId).toBe("conv_other");
-    expect(state.status).toBe("streaming");
-    expect(state.sessionStatus).toBe("running");
-  });
-
-  it("rolls back a denied slash command on the conversation that sent it", async () => {
-    // The converse of the test above: settling must be routed, not skipped. The
-    // denial has to land on the sending conversation even once it is
-    // backgrounded, or its echo hangs there forever with nothing to pop it (a
-    // denied command publishes no receipt).
-    seedSession("conv_slash_bg", []);
-    seedSession("conv_slash_other", []);
-    let resolvePost: (() => void) | null = null;
-    fetchMock.mockImplementation((input, init) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_slash_bg/events")) {
-        return new Promise<Response>((resolve) => {
-          resolvePost = () => resolve(mockResponse({ queued: false, denied: true }));
-        });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    await useChatStore.getState().switchTo("conv_slash_bg");
-    const sending = useChatStore.getState().sendSlashCommand("grill-me", "", "agent_xyz");
-    await tick();
-    expect(conversationRegistry.peek("conv_slash_bg")!.getState().pendingUserMessages).toHaveLength(
-      1,
-    );
-
-    await useChatStore.getState().switchTo("conv_slash_other");
-    resolvePost!();
-    await sending;
-
-    // The sender's echo rolled back and its status settled...
-    const sender = conversationRegistry.peek("conv_slash_bg")!.getState();
-    expect(sender.pendingUserMessages).toEqual([]);
-    expect(sender.status).toBe("idle");
-    expect(sender.sessionStatus).toBe("idle");
-    // ...without disturbing the conversation now on screen.
-    expect(useChatStore.getState().conversationId).toBe("conv_slash_other");
-  });
-
-  it("rolls back a failed slash command on the conversation that sent it", async () => {
-    // Same for a thrown POST: the old code skipped the rollback entirely once
-    // the sender was backgrounded, stranding the echo and leaving `status`
-    // pinned at "streaming" for that conversation.
-    seedSession("conv_slash_fail", []);
-    seedSession("conv_slash_elsewhere", []);
-    let rejectPost: (() => void) | null = null;
-    fetchMock.mockImplementation((input, init) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_slash_fail/events")) {
-        return new Promise<Response>((resolve) => {
-          rejectPost = () => resolve(mockResponse({ error: "boom" }, { ok: false, status: 500 }));
-        });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    await useChatStore.getState().switchTo("conv_slash_fail");
-    const sending = useChatStore.getState().sendSlashCommand("deslop", "", "agent_xyz");
-    await tick();
-
-    await useChatStore.getState().switchTo("conv_slash_elsewhere");
-    rejectPost!();
-    await sending;
-
-    const sender = conversationRegistry.peek("conv_slash_fail")!.getState();
-    expect(sender.pendingUserMessages).toEqual([]);
-    expect(sender.status).toBe("idle");
-  });
-
-  it("creates and binds a brand-new session before posting the slash_command", async () => {
-    // First-message-is-a-skill path: no conversation yet. Must create the
-    // session + bind the stream (like send) before POSTing.
-    seedSession("conv_new");
-
-    let createdId: string | null = null;
-    await useChatStore.getState().sendSlashCommand("grill-me", "", "agent_xyz", {
-      onConversationCreated: (id) => {
-        createdId = id;
-      },
-    });
-
-    expect(createdId).toBe("conv_new");
-    const calls = fetchMock.mock.calls.map(([u, init]) => ({
-      url: String(u),
-      method: (init as RequestInit | undefined)?.method ?? "GET",
-    }));
-    // Session created, runner bound, stream opened, then the event posted.
-    expect(calls[0]).toMatchObject({ url: "/v1/sessions", method: "POST" });
-    // The runner-discovery GET proves bindOnlyOnlineRunner ran — without it
-    // the POST /events would queue into a session with no executor. (If this
-    // step were dropped the create + callback would still fire, so assert it
-    // explicitly rather than relying on createdId.)
-    expect(calls.some((c) => c.url === "/v1/runners" && c.method === "GET")).toBe(true);
-    expect(calls.some((c) => c.url === "/v1/sessions/conv_new/stream")).toBe(true);
-    expect(calls.at(-1)).toMatchObject({
-      url: "/v1/sessions/conv_new/events",
-      method: "POST",
-    });
-  });
-
-  it("resets the streaming status when the POST fails", async () => {
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-      status: "idle",
-    });
-    fetchMock.mockImplementation((input, init) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/events")) {
-        return mockResponse({ error: "boom" }, { ok: false, status: 500 });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    await useChatStore.getState().sendSlashCommand("grill-me", "", "agent_xyz");
-    // No server idle will fire for a failed POST, so the action resets its
-    // own local streaming flag.
-    expect(useChatStore.getState().status).toBe("idle");
-    // And rolls back the optimistic echo — no receipt will ever pop it.
-    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
-  });
-});
-
-describe("chatStore — send while streaming (queueing)", () => {
-  it("posts the queued event without resetting activeResponse or status", async () => {
-    // Simulate an in-flight response: status streaming, an active
-    // bubble bound to resp_in_flight. Sending another message must
-    // queue server-side and leave the in-flight bubble's lifecycle
-    // untouched (any reset would flicker its rendered state from
-    // "streaming" → null → "streaming" on the next response.created).
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      abortController: new AbortController(),
-      status: "streaming",
-      activeResponse: { responseId: "resp_in_flight", state: "streaming", error: null },
-    });
-
-    await useChatStore.getState().send("queue me", "agent_xyz");
-
-    const events = fetchMock.mock.calls.filter(([u]) =>
-      String(u).endsWith("/v1/sessions/conv_abc/events"),
-    );
-    expect(events).toHaveLength(1);
-    const body = JSON.parse((events[0]![1] as RequestInit).body as string);
-    expect(body).toEqual({
-      type: "message",
-      data: {
-        role: "user",
-        content: [{ type: "input_text", text: "queue me" }],
-        stable_id: expect.any(String),
-      },
-    });
-
-    const state = useChatStore.getState();
-    expect(state.status).toBe("streaming");
-    expect(state.activeResponse).toEqual({
-      responseId: "resp_in_flight",
-      state: "streaming",
-      error: null,
-    });
-
-    // Queued message goes into the pending sidecar; nothing touches
-    // `blocks` until session.input.consumed promotes it. Keeping it off
-    // `blocks` is what lets the still-streaming response 1 keep appending
-    // its events cleanly at the tail.
-    expect(state.pendingUserMessages).toHaveLength(1);
-    expect(state.pendingUserMessages[0]!.content).toEqual([
-      { type: "input_text", text: "queue me" },
-    ]);
-    expect(state.blocks.filter((b) => b.type === "user_message")).toHaveLength(0);
-  });
-
-  it("rolls back the pending entry when the queue POST fails", async () => {
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      abortController: new AbortController(),
-      status: "streaming",
-      activeResponse: { responseId: "resp_in_flight", state: "streaming", error: null },
-    });
-    fetchMock.mockImplementationOnce(() => mockResponse({}, { ok: false, status: 500 }));
-
-    await useChatStore.getState().send("flaky", "agent_xyz");
-
-    const state = useChatStore.getState();
-    // The pending entry inserted optimistically must be removed on
-    // failure — otherwise a phantom bubble lingers for a message the
-    // server never accepted.
-    expect(state.pendingUserMessages).toEqual([]);
-    // Active response state is unchanged — failures while queueing
-    // must not poison the still-streaming prior response's lifecycle.
-    expect(state.status).toBe("streaming");
-    expect(state.activeResponse).toEqual({
-      responseId: "resp_in_flight",
-      state: "streaming",
-      error: null,
-    });
-  });
-
-  it("removes only the queued pending entry when policy denies a send during an in-flight response", async () => {
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      abortController: new AbortController(),
-      status: "streaming",
-      sessionStatus: "running",
-      activeResponse: { responseId: "resp_in_flight", state: "streaming", error: null },
-    });
-    fetchMock.mockImplementation((input, init) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_abc/events")) {
-        return mockResponse({ queued: false, denied: true });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    await useChatStore.getState().send("blocked queue item", "agent_xyz");
-
-    const state = useChatStore.getState();
-    // The denied queued message was never persisted, so its optimistic
-    // bubble must disappear even though the previous response is still live.
-    expect(state.pendingUserMessages).toEqual([]);
-    // The denied branch of `send` only settles status when NOT already
-    // streaming, so the POST-return path leaves the prior turn's
-    // running/streaming state intact here.
-    expect(state.status).toBe("streaming");
-    expect(state.sessionStatus).toBe("running");
-    expect(state.activeResponse).toEqual({
-      responseId: "resp_in_flight",
-      state: "streaming",
-      error: null,
-    });
-
-    // The deny publishes no session-status pair at all: the agent never ran,
-    // so there is no turn to report. The live turn streaming alongside it is
-    // therefore untouched — no stray idle to fold its bubble, and no
-    // client-side revive needed to undo one.
-    expect(state.sessionStatus).toBe("running");
-    expect(state.activeResponse).toEqual({
-      responseId: "resp_in_flight",
-      state: "streaming",
-      error: null,
-    });
-  });
-
-  it("finalizes a streaming turn on a bare idle edge (no response id)", () => {
-    // Most idle publishes carry no response_id (the PTY-activity relay,
-    // orchestration teardown). Leaving the turn "streaming" hid the
-    // settled turn's "Worked for" fold and Fork action until a reload.
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      status: "streaming",
-      sessionStatus: "running",
-      activeResponse: { responseId: "resp_a", state: "streaming", error: null },
-    });
-    handleSessionEvent({
-      type: "session_status",
-      conversationId: "conv_abc",
-      status: "idle",
-    });
-    const state = useChatStore.getState();
-    expect(state.status).toBe("idle");
-    expect(state.activeResponse).toEqual({
-      responseId: "resp_a",
-      state: "completed",
-      error: null,
-      completedAt: expect.any(Number),
-    });
-  });
-
-  it("finalizes a streaming turn to failed on a bare failed edge", () => {
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      status: "streaming",
-      sessionStatus: "running",
-      activeResponse: { responseId: "resp_a", state: "streaming", error: null },
-    });
-    handleSessionEvent({
-      type: "session_status",
-      conversationId: "conv_abc",
-      status: "failed",
-    });
-    expect(useChatStore.getState().activeResponse?.state).toBe("failed");
-  });
-
-  it("opens a transient /btw overlay and drops the optimistic bubble", () => {
-    // A /btw side chat is ephemeral: it must show in the overlay (never a
-    // transcript block) and clear the stuck "queued" /btw bubble.
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      pendingUserMessages: [
-        {
-          tempId: "t1",
-          content: [{ type: "input_text", text: "/btw hi" }],
-        } satisfies PendingUserMessage,
-      ],
-      btwSidechat: null,
-    });
-    handleSessionEvent({
-      type: "session_btw_sidechat",
-      conversationId: "conv_abc",
-      question: "/btw hi",
-      answer: "Hi! What would you like to know?",
-      truncated: false,
-    });
-    const state = useChatStore.getState();
-    expect(state.btwSidechat).toEqual({
-      question: "/btw hi",
-      answer: "Hi! What would you like to know?",
-      truncated: false,
-    });
-    expect(state.pendingUserMessages).toEqual([]);
-  });
-
-  it("dismissBtwSidechat clears the /btw overlay", () => {
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      btwSidechat: { question: "/btw hi", answer: "Hi!", truncated: false },
-    });
-    useChatStore.getState().dismissBtwSidechat();
-    expect(useChatStore.getState().btwSidechat).toBeNull();
-  });
-
-  it("drops a runner_disconnected error card once the runner reports a live status", () => {
-    // A deploy-time tunnel drop lights a "connection to the host dropped"
-    // card; the runner's next status edge proves it is reachable again, so
-    // the stale card must go instead of sitting beside a live turn.
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      sessionStatus: "running",
-      blocks: [],
-    });
-    handleSessionEvent({
-      type: "session_status",
-      conversationId: "conv_abc",
-      status: "failed",
-      error: { code: "runner_disconnected", message: "Runner disconnected unexpectedly." },
-    });
-    expect(useChatStore.getState().blocks.filter((b) => b.type === "error")).toHaveLength(1);
-
-    handleSessionEvent({
-      type: "session_status",
-      conversationId: "conv_abc",
-      status: "running",
-    });
-    expect(useChatStore.getState().blocks.filter((b) => b.type === "error")).toHaveLength(0);
-  });
-
-  it("keeps a genuine failure card across a later live status edge", () => {
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      sessionStatus: "running",
-      blocks: [],
-    });
-    handleSessionEvent({
-      type: "session_status",
-      conversationId: "conv_abc",
-      status: "failed",
-      error: { code: "executor_error", message: "boom" },
-    });
-    handleSessionEvent({
-      type: "session_status",
-      conversationId: "conv_abc",
-      status: "running",
-    });
-    const errorBlocks = useChatStore.getState().blocks.filter((b) => b.type === "error");
-    expect(errorBlocks).toHaveLength(1);
-    expect(errorBlocks[0]).toMatchObject({ code: "executor_error", message: "boom" });
-  });
-
-  it("stops reporting a status-only relaunch failure as the latest error after a resume", () => {
-    // A failed resume, then a successful one that adds no items.
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      sessionStatus: "idle",
-      blocks: itemsToBlocks([userMessage("resp_a", "hi"), assistantMessage("resp_a", "Done.")]),
-    });
-    handleSessionEvent({
-      type: "session_status",
-      conversationId: "conv_abc",
-      status: "failed",
-      error: { code: "required_terminal_exited", message: "Required terminal exited." },
-    });
-    let state = useChatStore.getState();
-    expect(latestActivityErrorState(state.blocks, null, state.sessionStatus)).toBe("error");
-
-    for (const status of ["idle", "running", "idle"] as const) {
-      handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status });
-    }
-    state = useChatStore.getState();
-    expect(state.blocks.at(-1)).toMatchObject({
-      type: "error",
-      code: "required_terminal_exited",
-      fromSessionStatus: true,
-    });
-    expect(latestActivityErrorState(state.blocks, null, state.sessionStatus)).toBeNull();
-  });
-
-  it("preserves a cancelled turn across a bare idle edge", () => {
-    // The user's interrupt verdict must survive the trailing idle the
-    // teardown publishes.
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      status: "idle",
-      sessionStatus: "running",
-      activeResponse: { responseId: "resp_a", state: "cancelled", error: null },
-    });
-    handleSessionEvent({
-      type: "session_status",
-      conversationId: "conv_abc",
-      status: "idle",
-    });
-    expect(useChatStore.getState().activeResponse?.state).toBe("cancelled");
-  });
-
-  it("surfaces a failed send without settling the live turn", async () => {
-    // A send that fails while a turn is streaming used to roll its optimistic
-    // bubble back and stop there — no error block, no status change. That
-    // silence is why a message that never reaches the agent looks like it was
-    // never typed. The error must show; the live turn must not be touched.
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      boundAgentId: "agent_xyz",
-      abortController: new AbortController(),
-      status: "streaming",
-      sessionStatus: "running",
-      activeResponse: { responseId: "resp_in_flight", state: "streaming", error: null },
-      blocks: [],
-      pendingUserMessages: [],
-    });
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url === "/v1/sessions/conv_abc/events" && init?.method === "POST") {
-        return Promise.reject(new Error("network down"));
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    await useChatStore.getState().send("does this vanish?", "agent_xyz");
-
-    const state = useChatStore.getState();
-    const errorBlocks = state.blocks.filter((b) => b.type === "error");
-    expect(errorBlocks).toHaveLength(1);
-    expect(errorBlocks[0]).toMatchObject({ type: "error", message: "network down" });
-    // The optimistic bubble rolls back — no server record will reconcile it.
-    expect(state.pendingUserMessages).toHaveLength(0);
-    // The in-flight turn keeps its lifecycle: not failed, not settled.
-    expect(state.activeResponse).toEqual({
-      responseId: "resp_in_flight",
-      state: "streaming",
-      error: null,
-    });
-    expect(state.status).toBe("streaming");
-  });
-
-  it("isStaleCompletedResponse: only an old finalize is stale", () => {
-    const base = { responseId: "r", error: null } as const;
-    expect(
-      isStaleCompletedResponse({
-        activeResponse: { ...base, state: "completed", completedAt: Date.now() - 60_000 },
-      }),
-    ).toBe(true);
-    expect(
-      isStaleCompletedResponse({
-        activeResponse: { ...base, state: "completed", completedAt: Date.now() - 1_000 },
-      }),
-    ).toBe(false);
-    // No stamp (legacy snapshot) and non-completed states are never stale.
-    expect(isStaleCompletedResponse({ activeResponse: { ...base, state: "completed" } })).toBe(
-      false,
-    );
-    expect(
-      isStaleCompletedResponse({
-        activeResponse: { ...base, state: "streaming", completedAt: Date.now() - 60_000 },
-      }),
-    ).toBe(false);
-    expect(isStaleCompletedResponse({ activeResponse: null })).toBe(false);
-  });
-});
-
-describe("chatStore — background-shell tally (claude-native)", () => {
-  it("adopts the shell count from a Stop-derived waiting status", () => {
-    useChatStore.setState({ conversationId: "conv_abc", backgroundTaskCount: 0 });
-    handleSessionEvent({
-      type: "session_status",
-      conversationId: "conv_abc",
-      status: "waiting",
-      backgroundTaskCount: 2,
-    });
-    const state = useChatStore.getState();
-    expect(state.sessionStatus).toBe("waiting");
-    expect(state.backgroundTaskCount).toBe(2);
-  });
-
-  it("keeps the sticky shell count when a trailing PTY idle lands", () => {
-    // The claude-native turn-end sequence: the Stop hook publishes
-    // waiting(+count), then ~1s later the PTY-activity watcher publishes a
-    // bare `idle` once the pane quiesces. That trailing idle carries no
-    // count and must NOT wipe the "N background tasks still running" signal — only
-    // the status settles to idle.
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      sessionStatus: "waiting",
-      backgroundTaskCount: 2,
-      activeResponse: null,
-    });
-    handleSessionEvent({
-      type: "session_status",
-      conversationId: "conv_abc",
-      status: "idle",
-    });
-    const state = useChatStore.getState();
-    expect(state.sessionStatus).toBe("idle");
-    expect(state.backgroundTaskCount).toBe(2);
-  });
-
-  it("clears the shell count on a hard failure", () => {
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      sessionStatus: "waiting",
-      backgroundTaskCount: 2,
-      activeResponse: null,
-    });
-    handleSessionEvent({
-      type: "session_status",
-      conversationId: "conv_abc",
-      status: "failed",
-    });
-    expect(useChatStore.getState().backgroundTaskCount).toBe(0);
-  });
-
-  it("clears the shell count when a Stop hook reports zero remaining shells", () => {
-    // The shell finished: the next turn-end Stop hook carries an authoritative
-    // `background_task_count: 0` (an explicit count, not an absent field), which
-    // must drop the "N background tasks still running" indicator. The earlier
-    // sticky-on-idle behavior — which only existed to survive the countless
-    // trailing PTY idle — must NOT swallow this authoritative zero.
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      sessionStatus: "waiting",
-      backgroundTaskCount: 1,
-      activeResponse: null,
-    });
-    handleSessionEvent({
-      type: "session_status",
-      conversationId: "conv_abc",
-      status: "idle",
-      backgroundTaskCount: 0,
-    });
-    const state = useChatStore.getState();
-    expect(state.sessionStatus).toBe("idle");
-    expect(state.backgroundTaskCount).toBe(0);
-  });
-
-  it("adopts the per-shell detail alongside an authoritative count", () => {
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      backgroundTaskCount: 0,
-      backgroundTasks: [],
-    });
-    handleSessionEvent({
-      type: "session_status",
-      conversationId: "conv_abc",
-      status: "waiting",
-      backgroundTaskCount: 2,
-      backgroundTasks: [{ description: "Wait for CI" }, { description: "Build check" }],
-    });
-    expect(useChatStore.getState().backgroundTasks).toEqual([
-      { description: "Wait for CI" },
-      { description: "Build check" },
-    ]);
-  });
-
-  it("keeps the sticky detail when a trailing PTY idle (no count) lands", () => {
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      sessionStatus: "waiting",
-      backgroundTaskCount: 1,
-      backgroundTasks: [{ description: "Wait for CI" }],
-      activeResponse: null,
-    });
-    handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "idle" });
-    expect(useChatStore.getState().backgroundTasks).toEqual([{ description: "Wait for CI" }]);
-  });
-
-  it("clears the detail to [] when a count-only edge arrives (older runner)", () => {
-    // An authoritative count with no detail (an older runner) is authoritative
-    // for the detail too: it clears to [] so the expanded list never shows
-    // stale names beside a fresh count.
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      sessionStatus: "waiting",
-      backgroundTaskCount: 1,
-      backgroundTasks: [{ description: "stale" }],
-      activeResponse: null,
-    });
-    handleSessionEvent({
-      type: "session_status",
-      conversationId: "conv_abc",
-      status: "idle",
-      backgroundTaskCount: 2,
-    });
-    expect(useChatStore.getState().backgroundTasks).toEqual([]);
-  });
-
-  it("clears the detail on an authoritative zero and on a failure", () => {
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      sessionStatus: "waiting",
-      backgroundTaskCount: 1,
-      backgroundTasks: [{ description: "Wait for CI" }],
-      activeResponse: null,
-    });
-    handleSessionEvent({
-      type: "session_status",
-      conversationId: "conv_abc",
-      status: "idle",
-      backgroundTaskCount: 0,
-    });
-    expect(useChatStore.getState().backgroundTasks).toEqual([]);
-
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      backgroundTaskCount: 1,
-      backgroundTasks: [{ description: "Wait for CI" }],
-      activeResponse: null,
-    });
-    handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "failed" });
-    expect(useChatStore.getState().backgroundTasks).toEqual([]);
-  });
-
-  it("frees the local send lifecycle on a Stop-derived waiting edge (with responseId)", () => {
-    // Regression: the claude/cursor-native Stop hook posts the turn-end
-    // `waiting` edge WITH the ended turn's `response_id`. It must finalize the
-    // local `status` to idle (the turn is done) so the composer sends the next
-    // message instead of queuing it — while `sessionStatus` stays `waiting` and
-    // the shell count sticks, keeping the "Working…" spinner lit.
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      status: "streaming",
-      sessionStatus: "running",
-      backgroundTaskCount: 0,
-      activeResponse: { responseId: "resp_1", state: "streaming", error: null },
-    });
-    handleSessionEvent({
-      type: "session_status",
-      conversationId: "conv_abc",
-      status: "waiting",
-      responseId: "resp_1",
-      backgroundTaskCount: 1,
-    });
-    const state = useChatStore.getState();
-    expect(state.status).toBe("idle");
-    expect(state.activeResponse?.state).toBe("completed");
-    expect(state.sessionStatus).toBe("waiting");
-    expect(state.backgroundTaskCount).toBe(1);
-  });
-
-  it("frees the local send lifecycle on a waiting edge whose id doesn't match", () => {
-    // A `waiting` edge that carries no id (or a stale one) with no tracked
-    // response must still free the send lifecycle so a message isn't stranded.
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      status: "streaming",
-      sessionStatus: "running",
-      backgroundTaskCount: 0,
-      activeResponse: { responseId: "resp_1", state: "streaming", error: null },
-    });
-    handleSessionEvent({
-      type: "session_status",
-      conversationId: "conv_abc",
-      status: "waiting",
-      backgroundTaskCount: 1,
-    });
-    const state = useChatStore.getState();
-    expect(state.status).toBe("idle");
-    expect(state.sessionStatus).toBe("waiting");
-    // The stale streaming bubble is finalized so it doesn't linger spinning —
-    // no future edge names this id to close it.
-    expect(state.activeResponse?.state).toBe("completed");
-  });
-
-  it("keeps the sticky shell count when a new turn starts (running edge)", () => {
-    // A `running` edge with no count means a fresh turn began, but shells
-    // launched earlier keep running across the turn boundary — so the tally
-    // persists and the composer pill stays lit alongside the "Working…"
-    // shimmer. (The PTY `running` carries no count; the next Stop hook
-    // re-reports authoritatively.) Mirrors the server's `_publish_status`.
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      sessionStatus: "idle",
-      backgroundTaskCount: 2,
-      activeResponse: null,
-    });
-    handleSessionEvent({
-      type: "session_status",
-      conversationId: "conv_abc",
-      status: "running",
-    });
-    const state = useChatStore.getState();
-    expect(state.sessionStatus).toBe("running");
-    expect(state.backgroundTaskCount).toBe(2);
-  });
-
-  it("keeps the sticky shell count when the user sends a new turn", async () => {
-    // Asking another question while shells run must not blink the pill off: the
-    // shells keep running across the new turn, so the tally persists and the
-    // pill stays up alongside the "Working…" shimmer. The next Stop hook
-    // re-reports it authoritatively.
-    seedSession("conv_abc");
-    useChatStore.setState({ conversationId: "conv_abc", status: "idle" });
-    // Bind the stream first (a real, open session the user is looking at) so the
-    // follow-up send below takes the already-bound path and does NOT re-hydrate
-    // the count from the snapshot.
-    await useChatStore.getState().send("first question", "agent_xyz");
-    // A prior turn ended with a background shell still running.
-    useChatStore.setState({
-      sessionStatus: "waiting",
-      backgroundTaskCount: 2,
-      status: "idle",
-      activeResponse: null,
-    });
-    await useChatStore.getState().send("another question", "agent_xyz");
-    expect(useChatStore.getState().backgroundTaskCount).toBe(2);
-  });
-});
-
-describe("chatStore — send (cross-session routing)", () => {
-  it("delivers a queued send to the session it was composed in, not the now-active session", async () => {
-    // Repro for the cross-session message-routing leak.
-    //
-    // Session B's host is online but its runner is not started (daemon
-    // restart), so B's first message POST blocks server-side while the
-    // server relaunches a runner. A second message typed into B queues
-    // behind the first on the module-level send chain. While the chain is
-    // stalled the user navigates to a different, already-running session A.
-    //
-    // The queued second message MUST still be delivered to session B — the
-    // session it was composed in. The bug routed it to A because the POST
-    // target was re-resolved from the live `conversationId` only AFTER the
-    // chain unblocked, by which point the user had switched to A.
-    seedSession("conv_a"); // the running session the user switches to
-    useChatStore.setState({
-      conversationId: "conv_b",
-      abortController: new AbortController(),
-      status: "idle",
-    });
-
-    // Capture every /events POST (url + message text). Hold B's FIRST
-    // /events POST open to model the no-runner relaunch wait; that open
-    // POST is what keeps the send chain stalled while the user switches.
-    interface EventPost {
-      sessionId: string;
-      text: string;
-    }
-    const eventPosts: EventPost[] = [];
-    let releaseFirstPost: () => void = () => {};
-    let firstPostHeld = false;
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      const match = url.match(/^\/v1\/sessions\/([^/]+)\/events$/);
-      if (match && init?.method === "POST") {
-        const text = (JSON.parse(init.body as string).data.content[0] as { text: string }).text;
-        eventPosts.push({ sessionId: match[1]!, text });
-        if (!firstPostHeld) {
-          firstPostHeld = true;
-          return new Promise<Response>((resolve) => {
-            releaseFirstPost = () => resolve(mockResponse({ queued: true, item_id: "ci_b1" }));
-          });
-        }
-        return mockResponse({ queued: true, item_id: "ci_mock" });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    // Two messages typed into B, no await — msg2 queues behind msg1.
-    const p1 = useChatStore.getState().send("msg1", "agent_xyz");
-    const p2 = useChatStore.getState().send("msg2", "agent_xyz");
-    await tick();
-
-    // Only msg1 is in flight (held open); msg2 is parked on the chain. If
-    // both had fired, serialization is broken and the repro is invalid.
-    expect(eventPosts).toEqual([{ sessionId: "conv_b", text: "msg1" }]);
-
-    // User navigates to the running session while B's first POST is stalled.
-    await useChatStore.getState().switchTo("conv_a");
-    expect(useChatStore.getState().conversationId).toBe("conv_a");
-
-    // B's first message finally lands → the chain releases msg2.
-    releaseFirstPost();
-    await Promise.all([p1, p2]);
-
-    // msg2 was composed in B and must be delivered to B's events endpoint,
-    // never to the now-active session A. Failure here (sessionId "conv_a")
-    // is the cross-session leak: a message meant for B injected into A.
-    const msg2 = eventPosts.find((p) => p.text === "msg2");
-    expect(msg2).toBeDefined();
-    expect(msg2!.sessionId).toBe("conv_b");
-
-    // And A received nothing — no stray message leaked into the running session.
-    expect(eventPosts.filter((p) => p.sessionId === "conv_a")).toEqual([]);
-  });
-
-  it("an in-flight send that fails after a switch does not clobber the now-active session", async () => {
-    // Companion to the routing fix (Copilot review): a send to session B can
-    // still be in flight when the user switches to A. If B's POST then fails,
-    // its catch must NOT reset A's status/activeResponse. The vehicle is a
-    // *first* send (B idle → alreadyStreaming=false), so the catch's
-    // status-reset branch is live; a queued send would have alreadyStreaming
-    // =true and skip it, masking the bug.
-    seedSession("conv_a");
-    useChatStore.setState({
-      conversationId: "conv_b",
-      abortController: new AbortController(),
-      status: "idle",
-    });
-
-    // Hold B's POST open so it is still in flight across the switch, then
-    // resolve it as a 500 so postEvent throws into the catch.
-    let failPost: () => void = () => {};
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url === "/v1/sessions/conv_b/events" && init?.method === "POST") {
-        return new Promise<Response>((resolve) => {
-          failPost = () => resolve(mockResponse({}, { ok: false, status: 500 }));
-        });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    const p1 = useChatStore.getState().send("msg1", "agent_xyz");
-    await tick();
-
-    // Switch to A, then simulate A having its own in-flight streaming turn.
-    await useChatStore.getState().switchTo("conv_a");
-    const aResponse = { responseId: "resp_a", state: "streaming" as const, error: null };
-    useChatStore.setState({
-      status: "streaming",
-      sessionStatus: "running",
-      activeResponse: aResponse,
-    });
-
-    // B's POST fails (500) → postEvent throws → send's catch runs.
-    failPost();
-    await p1;
-
-    const state = useChatStore.getState();
-    // A's UI is untouched by B's failed send. Without the catch-block guard,
-    // finalizeActive("failed") + set({status:"idle"}) would run against the
-    // active store (A), flipping status to "idle" and activeResponse.state to
-    // "failed".
-    expect(state.conversationId).toBe("conv_a");
-    expect(state.status).toBe("streaming");
-    expect(state.sessionStatus).toBe("running");
-    expect(state.activeResponse).toEqual(aResponse);
-  });
-});
-
-describe("chatStore — send (file attachments)", () => {
-  it("refreshes the pending entry with real file_ids after upload", async () => {
-    // Claude-native's session.input.consumed is text-only, so the
-    // consumed handler merges pending file blocks with server text;
-    // pending must already carry real ids or the bubble renders the
-    // chip forever.
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-    });
-
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/resources/files")) {
-        return mockResponse({
-          id: "file_real_abc123",
-          name: "photo.png",
-          metadata: { filename: "photo.png", bytes: 10, created_at: 0 },
-        });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    const file = new File(["fake-bytes"], "photo.png", { type: "image/png" });
-    await useChatStore.getState().send("look at this", "agent_xyz", [file]);
-
-    const state = useChatStore.getState();
-    expect(state.pendingUserMessages).toHaveLength(1);
-    // Real upload id, not "pending:photo.png".
-    expect(state.pendingUserMessages[0]!.content).toEqual([
-      { type: "input_image", file_id: "file_real_abc123", filename: "photo.png" },
-      { type: "input_text", text: "look at this" },
-    ]);
-  });
-
-  it("gives same-named attachments distinct optimistic ids", async () => {
-    // Pasted screenshots all arrive named "image.png". The optimistic
-    // "pending:" placeholder must key on File identity, not the name, or the
-    // two blocks collide on one id — React dedupes on the shared render key
-    // and strands a ghost chip until a refresh swaps in the server ids.
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-    });
-
-    // Hold the upload open so we can inspect the optimistic bubble before
-    // real ids land.
-    let releaseUpload: () => void = () => {};
-    const uploadGate = new Promise<void>((resolve) => {
-      releaseUpload = resolve;
-    });
-    let uploadSeq = 0;
-    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/resources/files")) {
-        await uploadGate;
-        uploadSeq += 1;
-        return mockResponse({
-          id: `file_real_${uploadSeq}`,
-          name: "image.png",
-          metadata: { filename: "image.png", bytes: 10, created_at: 0 },
-        });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    const a = new File(["a"], "image.png", { type: "image/png" });
-    const b = new File(["b"], "image.png", { type: "image/png" });
-    const sendPromise = useChatStore.getState().send("two shots", "agent_xyz", [a, b]);
-
-    // Optimistic bubble, before the upload resolves: two image blocks with
-    // distinct placeholder ids so both chips render.
-    const optimistic = useChatStore.getState().pendingUserMessages[0]!.content;
-    const imageIds = optimistic
-      .filter((c) => c.type === "input_image")
-      .map((c) => (c as { file_id: string }).file_id);
-    expect(imageIds).toHaveLength(2);
-    expect(new Set(imageIds).size).toBe(2);
-
-    releaseUpload();
-    await sendPromise;
-  });
-
-  it("preserves the real file_id through a text-only consumed event", async () => {
-    // End-to-end claude-native: upload → text-only consumed event →
-    // promoted bubble must carry the real id so UserBubble takes the
-    // <img> branch instead of the chip.
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-    });
-
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/resources/files")) {
-        return mockResponse({
-          id: "file_real_xyz789",
-          name: "screenshot.png",
-          metadata: { filename: "screenshot.png", bytes: 10, created_at: 0 },
-        });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    const file = new File(["bytes"], "screenshot.png", { type: "image/png" });
-    await useChatStore.getState().send("whats going on", "agent_xyz", [file]);
-
-    handleSessionEvent({
-      type: "session_input_consumed",
-      itemId: "msg_persisted_1",
-      itemType: "message",
-      data: {
-        role: "user",
-        content: [
-          {
-            type: "input_text",
-            text: "[Attached: /tmp/uploads/screenshot.png]\n\nwhats going on",
-          },
-        ],
-      },
-    });
-
-    const state = useChatStore.getState();
-    expect(state.pendingUserMessages).toEqual([]);
-    const promoted = state.blocks[0] as UserMessageBlock;
-    expect(promoted.type).toBe("user_message");
-    expect(promoted.ctx.itemId).toBe("msg_persisted_1");
-    // input_text still carries "[Attached: ...]"; ChatPage strips it
-    // via ATTACHED_RE at render time.
-    expect(promoted.content).toEqual([
-      { type: "input_image", file_id: "file_real_xyz789", filename: "screenshot.png" },
-      {
-        type: "input_text",
-        text: "[Attached: /tmp/uploads/screenshot.png]\n\nwhats going on",
-      },
-    ]);
-  });
-
-  it("promotes real file_ids on the sending conversation when the upload outlives a switch", async () => {
-    // The upload can be slow, so the user may background the conversation while
-    // it is in flight. The refresh must target the conversation that SENT the
-    // attachment: resolving it late from the visible conversation left the
-    // sender's bubble on `pending:<filename>` ids, and claude-native's text-only
-    // `session.input.consumed` then falls back to those placeholders — committing
-    // an attachment the server never gave an id.
-    seedSession("conv_upload", []);
-    seedSession("conv_visible", []);
-    let releaseUpload: () => void = () => {};
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_upload/resources/files")) {
-        return new Promise<Response>((resolve) => {
-          releaseUpload = () =>
-            resolve(
-              mockResponse({
-                id: "file_real_bg",
-                name: "bg.png",
-                metadata: { filename: "bg.png", bytes: 10, created_at: 0 },
-              }),
-            );
-        });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    await useChatStore.getState().switchTo("conv_upload");
-    const file = new File(["bytes"], "bg.png", { type: "image/png" });
-    const sending = useChatStore.getState().send("with a picture", "agent_xyz", [file]);
-    await tick();
-
-    // Navigate away while the upload is still open.
-    await useChatStore.getState().switchTo("conv_visible");
-    releaseUpload();
-    await sending;
-
-    // The sender's bubble carries the real id...
-    const sender = conversationRegistry.peek("conv_upload")!.getState();
-    expect(sender.pendingUserMessages[0]!.content).toEqual([
-      { type: "input_image", file_id: "file_real_bg", filename: "bg.png" },
-      { type: "input_text", text: "with a picture" },
-    ]);
-    // ...and the conversation the user is looking at was never touched.
-    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
-  });
-
-  it("does not hand the upload to the interrupt marker that precedes it", async () => {
-    // Steering mid-tool-use makes Claude write its own "[Request interrupted
-    // by user...]" record BEFORE the steering message, and the forwarder
-    // mirrors both back as consumed events. The marker was never queued
-    // here, so the FIFO-head fallback must not pop the optimistic bubble for
-    // it — otherwise the marker renders as raw user text beside the
-    // screenshots and the real message lands as a blank bubble.
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-    });
-
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/resources/files")) {
-        return mockResponse({
-          id: "file_real_shot",
-          name: "shot.png",
-          metadata: { filename: "shot.png", bytes: 10, created_at: 0 },
-        });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    const file = new File(["bytes"], "shot.png", { type: "image/png" });
-    await useChatStore.getState().send("", "agent_xyz", [file]);
-
-    handleSessionEvent({
-      type: "session_input_consumed",
-      itemId: "msg_interrupt",
-      itemType: "message",
-      data: {
-        role: "user",
-        content: [{ type: "input_text", text: "[Request interrupted by user for tool use]" }],
-      },
-    });
-
-    // Marker committed bare, optimistic bubble untouched.
-    const afterMarker = useChatStore.getState();
-    expect(afterMarker.pendingUserMessages).toHaveLength(1);
-    const marker = afterMarker.blocks[0] as UserMessageBlock;
-    expect(marker.content).toEqual([
-      { type: "input_text", text: "[Request interrupted by user for tool use]" },
-    ]);
-
-    handleSessionEvent({
-      type: "session_input_consumed",
-      itemId: "msg_steer",
-      itemType: "message",
-      data: {
-        role: "user",
-        content: [{ type: "input_text", text: "[Attached: /tmp/uploads/shot.png]" }],
-      },
-    });
-
-    // The upload landed on the message that actually queued it.
-    const state = useChatStore.getState();
-    expect(state.pendingUserMessages).toEqual([]);
-    const steered = state.blocks[1] as UserMessageBlock;
-    expect(steered.ctx.itemId).toBe("msg_steer");
-    expect(steered.content).toEqual([
-      { type: "input_image", file_id: "file_real_shot", filename: "shot.png" },
-      { type: "input_text", text: "[Attached: /tmp/uploads/shot.png]" },
-    ]);
-  });
-
-  it("keeps the optimistic bubble's stable key on the native path (no pending_id adoption)", async () => {
-    // The native POST returns a pending_id, but the optimistic bubble
-    // must KEEP its client temp id as its React key — swapping to the
-    // server id mid-send remounts the bubble (a visible flink). The
-    // image (real upload id) stays on the entry regardless.
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-    });
-
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/resources/files")) {
-        return mockResponse({
-          id: "file_real_native",
-          name: "diagram.png",
-          metadata: { filename: "diagram.png", bytes: 10, created_at: 0 },
-        });
-      }
-      // Native message POST hands back a pending_id (no item_id).
-      if (url.endsWith("/v1/sessions/conv_existing/events")) {
-        return mockResponse({ queued: true, pending_id: "pending_native_1" });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    const file = new File(["bytes"], "diagram.png", { type: "image/png" });
-    await useChatStore.getState().send("draw this", "agent_xyz", [file]);
-
-    // The bubble keeps its client temp id (stable key) — NOT the server
-    // pending id — and carries the real-id image.
-    const afterSend = useChatStore.getState();
-    expect(afterSend.pendingUserMessages).toHaveLength(1);
-    expect(afterSend.pendingUserMessages[0]!.tempId).toMatch(/^pend_/);
-    expect(afterSend.pendingUserMessages[0]!.content).toEqual([
-      { type: "input_image", file_id: "file_real_native", filename: "diagram.png" },
-      { type: "input_text", text: "draw this" },
-    ]);
-
-    // Text-only consume (transcript round-trip). clearedPendingId names
-    // the server id, which the optimistic bubble does not carry, so the
-    // FIFO head path promotes it — and still merges the image.
-    handleSessionEvent({
-      type: "session_input_consumed",
-      itemId: "msg_native_1",
-      itemType: "message",
-      clearedPendingId: "pending_native_1",
-      data: {
-        role: "user",
-        content: [{ type: "input_text", text: "[Attached: /tmp/diagram.png]\n\ndraw this" }],
-      },
-    });
-
-    const state = useChatStore.getState();
-    expect(state.pendingUserMessages).toEqual([]);
-    const promoted = state.blocks[0] as UserMessageBlock;
-    // The image survived the promotion — merged ahead of the text-only
-    // transcript content.
-    expect(promoted.content).toEqual([
-      { type: "input_image", file_id: "file_real_native", filename: "diagram.png" },
-      { type: "input_text", text: "[Attached: /tmp/diagram.png]\n\ndraw this" },
-    ]);
-  });
-
-  it("reuses a prior upload when re-sending the same File after a failed post", async () => {
-    // send()'s first attempt uploads then fails at the post; the caller retries
-    // with the same File. The upload must not run twice (which would orphan the
-    // first blob) — the second send reuses the cached file_id.
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-    });
-    let uploads = 0;
-    let failPost = true;
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/resources/files")) {
-        uploads += 1;
-        return mockResponse({
-          id: "file_dedupe_send",
-          name: "photo.png",
-          metadata: { filename: "photo.png", bytes: 10, created_at: 0 },
-        });
-      }
-      if (url.endsWith("/v1/sessions/conv_existing/events") && init?.method === "POST") {
-        if (failPost) return mockResponse({}, { ok: false, status: 500 });
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    const file = new File(["fake-bytes"], "photo.png", { type: "image/png" });
-    await useChatStore.getState().send("look at this", "agent_xyz", [file]);
-    expect(uploads).toBe(1);
-
-    // Retry with the SAME File object → cached upload is reused.
-    failPost = false;
-    await useChatStore.getState().send("look at this", "agent_xyz", [file]);
-    expect(uploads).toBe(1);
-  });
-
-  it("hands the message back for retry when the upload is rejected", async () => {
-    // A 415 on an unsupported attachment must not swallow the typed text: the
-    // optimistic bubble rolls back, so `failedSendDraft` is the only thing
-    // left holding it. The banner carries the server's reason, not "415".
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-    });
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/resources/files")) {
-        return mockResponse(
-          {
-            detail:
-              "Unsupported attachment type 'application/zip'. Only images, " +
-              "PDF, and text/code files can be attached.",
-          },
-          { ok: false, status: 415 },
-        );
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    const zip = new File([new Uint8Array(4)], "photos.zip", { type: "application/zip" });
-    await useChatStore.getState().send("summarize these photos", "agent_xyz", [zip]);
-
-    const state = useChatStore.getState();
-    // Optimistic bubble rolled back — the send never reached the server.
-    expect(state.pendingUserMessages).toEqual([]);
-    expect(state.failedSendDraft).toEqual({
-      conversationId: "conv_existing",
-      text: "summarize these photos",
-      files: [zip],
-      stableId: expect.any(String),
-      // A 415 carries no Omnigent error code: the message was never sent.
-      serverRefused: false,
-    });
-    const error = state.blocks.at(-1) as { type: string; message: string };
-    expect(error.type).toBe("error");
-    expect(error.message).toContain("Unsupported attachment type 'application/zip'");
-  });
-
-  it("keeps quote provenance client-side and returns it with a failed send", async () => {
-    const replyDraft: StoredReplyDraft = {
-      version: 1,
-      quotes: [{ before: "intro\n> authored\ncontinued", text: "Actual Reply card" }],
-      text: "Answer\n\n",
-    };
-    const text = serializeReplyDraft(replyDraft);
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-    });
-    let posted: unknown;
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).endsWith("/v1/sessions/conv_existing/events") && init?.method === "POST") {
-        posted = JSON.parse(String(init.body));
-        return mockResponse({ detail: "temporarily unavailable" }, { ok: false, status: 503 });
-      }
-      return defaultFetchHandler(input, init);
-    });
-    await useChatStore.getState().send(text, "agent_xyz", undefined, { replyDraft });
-    expect(posted).toEqual({
-      type: "message",
-      data: {
-        role: "user",
-        content: [{ type: "input_text", text }],
-        stable_id: expect.any(String),
-      },
-    });
-    expect(useChatStore.getState().failedSendDraft).toMatchObject({ text, replyDraft, files: [] });
-  });
-});
-
-describe("chatStore — delivered-but-unacked send", () => {
-  // A network failure on the send POST only proves the acknowledgement was lost;
-  // the committed item arriving under the send's stable id proves delivery.
-
-  const errorCards = () =>
-    useChatStore.getState().blocks.filter((block): block is ErrorBlock => block.type === "error");
-
-  it.each([
-    ["message", () => useChatStore.getState().send("summarize the deploy status", "agent_xyz")],
-    [
-      "slash command",
-      () => useChatStore.getState().sendSlashCommand("grill-me", "review this", "agent_xyz"),
-    ],
-  ])("marks a %s as still sending while its POST goes unanswered", async (_kind, sendInput) => {
-    vi.useFakeTimers();
-    onTestFinished(() => {
-      vi.useRealTimers();
-    });
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-    });
-    let answerPost: () => void = () => {};
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).endsWith("/v1/sessions/conv_existing/events") && init?.method === "POST") {
-        // Rejects on abort like a real fetch, so the settled send shows it was never cancelled.
-        return new Promise<Response>((resolve, reject) => {
-          init.signal?.addEventListener("abort", () => reject(init.signal?.reason));
-          answerPost = () => resolve(mockResponse({ queued: true, item_id: "ci_mock" }));
-        });
-      }
-      return defaultFetchHandler(input, init);
-    });
-    const pending = () => useChatStore.getState().pendingUserMessages;
-
-    const sent = sendInput();
-    await vi.advanceTimersByTimeAsync(SEND_STILL_SENDING_AFTER_MS - 1);
-    expect(pending()).toHaveLength(1);
-    expect(pending()[0]!.stillSending).toBeUndefined();
-    await vi.advanceTimersByTimeAsync(1);
-    expect(pending()[0]!.stillSending).toBe(true);
-
-    answerPost();
-    await sent;
-    expect(pending()).toEqual([expect.objectContaining({ posted: true })]);
-  });
-
-  it("retracts the failed-send draft and card when its message commits under the send's stable id", async () => {
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-    });
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).endsWith("/v1/sessions/conv_existing/events") && init?.method === "POST") {
-        return Promise.reject(new TypeError("Failed to fetch"));
-      }
-      return defaultFetchHandler(input, init);
-    });
-    await useChatStore.getState().send("summarize the deploy status", "agent_xyz");
-    const draft = useChatStore.getState().failedSendDraft;
-    expect(draft).toMatchObject({ text: "summarize the deploy status", serverRefused: false });
-    const stableId = draft?.stableId;
-    expect(stableId).toBeTruthy();
-    expect(errorCards()).toEqual([
-      expect.objectContaining({ message: "Failed to fetch", unansweredSend: { stableId } }),
-    ]);
-
-    handleSessionEvent({
-      type: "session_input_consumed",
-      itemId: stableId!,
-      itemType: "message",
-      data: {
-        role: "user",
-        content: [{ type: "input_text", text: "summarize the deploy status" }],
-      },
-    });
-
-    expect(useChatStore.getState().failedSendDraft).toBeNull();
-    expect(errorCards()).toEqual([]);
-    const last = useChatStore.getState().blocks.at(-1) as UserMessageBlock;
-    expect(last.type).toBe("user_message");
-    expect(last.ctx.itemId).toBe(stableId);
-  });
-
-  /** Fail every events POST for conv_existing as a dropped connection does. */
-  function dropEventPosts(): void {
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).endsWith("/v1/sessions/conv_existing/events") && init?.method === "POST") {
-        return Promise.reject(new TypeError("Load failed"));
-      }
-      return defaultFetchHandler(input, init);
-    });
-  }
-
-  /** Commit a native transcript mirror, which carries its own item id. */
-  function commitMirror(itemId: string, text: string): void {
-    handleSessionEvent({
-      type: "session_input_consumed",
-      itemId,
-      itemType: "message",
-      data: { role: "user", content: [{ type: "input_text", text }] },
-      createdBy: "user@example.com",
-    });
-  }
-
-  it("retracts a native send's failure card once its transcript mirror commits", async () => {
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-      isNativeTerminalSession: true,
-    });
-    commitMirror("0".repeat(32), "file a single PR");
-    dropEventPosts();
-    await useChatStore.getState().send("file a single PR", "agent_xyz");
-    expect(errorCards()).toEqual([
-      expect.objectContaining({
-        message: "Load failed",
-        unansweredSend: { stableId: expect.any(String), text: "file a single PR" },
-      }),
-    ]);
-
-    // Only the send's own mirror counts: not other text, not text that merely
-    // ends the same way, and not a late copy of the earlier message.
-    commitMirror("1".repeat(32), "something else");
-    commitMirror("2".repeat(32), "please file a single PR");
-    commitMirror("0".repeat(32), "file a single PR");
-    expect(errorCards()).toHaveLength(1);
-    commitMirror("3".repeat(32), "[Attached: /tmp/notes.md]\n\nfile a single PR");
-    expect(errorCards()).toEqual([]);
-  });
-
-  it("lets one native mirror retract only one of two identical failure cards", async () => {
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-      isNativeTerminalSession: true,
-    });
-    dropEventPosts();
-    await useChatStore.getState().send("ship it", "agent_xyz");
-    await useChatStore.getState().send("ship it", "agent_xyz");
-    expect(errorCards()).toHaveLength(2);
-
-    commitMirror("1".repeat(32), "ship it");
-    expect(errorCards()).toHaveLength(1);
-    commitMirror("2".repeat(32), "ship it");
-    expect(errorCards()).toEqual([]);
-  });
-
-  it("flips a restored draft to delivered and stops the stable-id reuse", () => {
-    const stableId = "a".repeat(32);
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      restoredSendDraft: {
-        conversationId: "conv_existing",
-        stableId,
-        text: "resend me",
-        files: [],
-        delivered: false,
-      },
-      pendingRetryStableId: stableId,
-    });
-
-    handleSessionEvent({
-      type: "session_input_consumed",
-      itemId: stableId,
-      itemType: "message",
-      data: { role: "user", content: [{ type: "input_text", text: "resend me" }] },
-    });
-
-    expect(useChatStore.getState().restoredSendDraft).toMatchObject({ stableId, delivered: true });
-    expect(useChatStore.getState().pendingRetryStableId).toBeNull();
-  });
-
-  it("hands back no draft or card when the message committed before the send failure settled", async () => {
-    const stableId = "b".repeat(32);
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-    });
-    // The committed item beats the fetch rejection through (stream raced ahead).
-    handleSessionEvent({
-      type: "session_input_consumed",
-      itemId: stableId,
-      itemType: "message",
-      data: {
-        role: "user",
-        content: [{ type: "input_text", text: "summarize the deploy status" }],
-      },
-    });
-    // send() reuses this as the stable id, pinning the send to the committed item.
-    useChatStore.setState({ pendingRetryStableId: stableId });
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).endsWith("/v1/sessions/conv_existing/events") && init?.method === "POST") {
-        return Promise.reject(new TypeError("Failed to fetch"));
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    await useChatStore.getState().send("summarize the deploy status", "agent_xyz");
-
-    expect(useChatStore.getState().failedSendDraft).toBeNull();
-    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
-    expect(errorCards()).toEqual([]);
-  });
-
-  it("marks the draft server-refused when the POST is answered with an Omnigent error", async () => {
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-    });
-    // The server persisted the message, then the runner rejected the forward.
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).endsWith("/v1/sessions/conv_existing/events") && init?.method === "POST") {
-        return mockResponse(
-          { error: { code: "runner_unavailable", message: "Runner rejected the message: busy" } },
-          { ok: false, status: 503 },
-        );
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    await useChatStore.getState().send("summarize the deploy status", "agent_xyz");
-
-    expect(useChatStore.getState().failedSendDraft).toMatchObject({
-      text: "summarize the deploy status",
-      serverRefused: true,
-    });
-    // An answered refusal is a real failure: its card names no send to retract it.
-    expect(errorCards()).toHaveLength(1);
-    expect(errorCards()[0]).not.toHaveProperty("unansweredSend");
-  });
-
-  it("still hands back a server-refused draft whose persisted item is in the transcript", async () => {
-    const stableId = "e".repeat(32);
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-      // A snapshot merge already rendered the persisted item; the server then
-      // answers the retry POST with a refusal, so the message still never ran.
-      blocks: itemsToBlocks([{ ...userMessage("refused_retry", "resend me"), id: stableId }]),
-      pendingRetryStableId: stableId,
-    });
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).endsWith("/v1/sessions/conv_existing/events") && init?.method === "POST") {
-        return mockResponse(
-          { error: { code: "runner_unavailable", message: "Runner rejected the message: busy" } },
-          { ok: false, status: 503 },
-        );
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    await useChatStore.getState().send("resend me", "agent_xyz");
-
-    // Persistence is not delivery for a refused send: the draft comes back.
-    expect(useChatStore.getState().failedSendDraft).toMatchObject({
-      text: "resend me",
-      stableId,
-      serverRefused: true,
-    });
-  });
-
-  // The body of the events POST `send()` issued for conv_existing.
-  function postedEvent(): { data: { stable_id: string; content: { text?: string }[] } } {
-    const call = fetchMock.mock.calls.find(
-      ([input, init]) =>
-        String(input).endsWith("/v1/sessions/conv_existing/events") &&
-        (init as RequestInit | undefined)?.method === "POST",
-    );
-    expect(call).toBeDefined();
-    return JSON.parse((call![1] as RequestInit).body as string);
-  }
-
-  function armRestoredDraft(
-    stableId: string,
-    restored: { files?: File[]; replyDraft?: StoredReplyDraft; serverRefused?: boolean } = {},
-  ): void {
-    const { serverRefused } = restored;
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-      restoredSendDraft: {
-        conversationId: "conv_existing",
-        stableId,
-        text: "resend me",
-        files: restored.files ?? [],
-        ...(restored.replyDraft ? { replyDraft: restored.replyDraft } : {}),
-        ...(serverRefused !== undefined ? { serverRefused } : {}),
-        delivered: false,
-      },
-      pendingRetryStableId: stableId,
-    });
-  }
-
-  it("resends an untouched restored draft under its original stable id", async () => {
-    const stableId = "c".repeat(32);
-    armRestoredDraft(stableId);
-
-    await useChatStore.getState().send("resend me", "agent_xyz");
-
-    // Same body, same id: the server dedupes it to the item it already holds.
-    expect(postedEvent().data.stable_id).toBe(stableId);
-    expect(useChatStore.getState().pendingRetryStableId).toBeNull();
-  });
-
-  it("keeps a refused draft whose untouched retry fails before the server answers", async () => {
-    const stableId = "b".repeat(32);
-    armRestoredDraft(stableId, { serverRefused: true });
-    // The refused attempt's item is already in the transcript (the server
-    // persists before it forwards); the retry then dies on the network.
-    useChatStore.setState({
-      blocks: itemsToBlocks([{ ...userMessage("refused_first", "resend me"), id: stableId }]),
-    });
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).endsWith("/v1/sessions/conv_existing/events") && init?.method === "POST") {
-        return Promise.reject(new TypeError("Failed to fetch"));
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    await useChatStore.getState().send("resend me", "agent_xyz");
-
-    // That item is the first attempt's trace, not proof this retry was taken:
-    // the draft comes back, still refused, under the same id.
-    expect(postedEvent().data.stable_id).toBe(stableId);
-    expect(useChatStore.getState().failedSendDraft).toMatchObject({
-      text: "resend me",
-      stableId,
-      serverRefused: true,
-    });
-  });
-
-  it("hands back no draft when a refused retry is acknowledged before its POST dies", async () => {
-    const stableId = "f".repeat(32);
-    armRestoredDraft(stableId, { serverRefused: true });
-    useChatStore.setState({
-      blocks: itemsToBlocks([{ ...userMessage("refused_first", "resend me"), id: stableId }]),
-    });
-    // The retry's POST stays in flight until the test fails it.
-    let failPost!: (reason: Error) => void;
-    const pending = new Promise<Response>((_resolve, reject) => {
-      failPost = reject;
-    });
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).endsWith("/v1/sessions/conv_existing/events") && init?.method === "POST") {
-        return pending;
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    const sending = useChatStore.getState().send("resend me", "agent_xyz");
-    await vi.waitFor(() => expect(postedEvent().data.stable_id).toBe(stableId));
-    // The runner took the retry: its acknowledgement arrives over the stream
-    // before the POST settles, and then the POST's own answer is lost.
-    handleSessionEvent({
-      type: "session_input_consumed",
-      itemId: stableId,
-      itemType: "message",
-      data: { role: "user", content: [{ type: "input_text", text: "resend me" }] },
-    });
-    failPost(new TypeError("Failed to fetch"));
-    await sending;
-
-    // The live acknowledgement outranks the carried-over refusal: nothing is
-    // restored for a prompt the runner has confirmed taking.
-    const state = useChatStore.getState();
-    expect(state.failedSendDraft).toBeNull();
-    expect(state.restoredSendDraft).toBeNull();
-    expect(state.pendingRetryStableId).toBeNull();
-  });
-
-  /**
-   * Fail the events POST on the network while a reconnect snapshot has already
-   * put the send's item in the transcript, and answer the follow-up snapshot
-   * fetch with `verdict`.
-   */
-  function failPostWithItemInTranscript(
-    stableId: string,
-    verdict: () => Response | Promise<Response>,
-  ): void {
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-      blocks: itemsToBlocks([{ ...userMessage("persisted_mid_send", "resend me"), id: stableId }]),
-      pendingRetryStableId: stableId,
-    });
-    let posted = false;
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/events") && init?.method === "POST") {
-        posted = true;
-        return Promise.reject(new TypeError("Failed to fetch"));
-      }
-      // Only the snapshot fetched AFTER the failed POST carries the verdict.
-      if (
-        posted &&
-        url.split("?")[0] === "/v1/sessions/conv_existing" &&
-        (init?.method ?? "GET") === "GET"
-      ) {
-        return verdict();
-      }
-      return defaultFetchHandler(input, init);
-    });
-  }
-
-  it("restores a refused draft when the mid-send snapshot predates the rejection", async () => {
-    const stableId = "a".repeat(32);
-    // The snapshot merged mid-send saw the persisted item; the runner refused
-    // it afterwards and the 503 never arrived. A fresh snapshot knows.
-    failPostWithItemInTranscript(stableId, () =>
-      mockResponse({
-        id: "conv_existing",
-        agent_id: "agent_xyz",
-        status: "failed",
-        created_at: 0,
-        items: [],
-        last_task_error: {
-          code: "runner_rejected_event",
-          message: "Runner rejected the message: busy",
-          item_id: stableId,
-        },
-      }),
-    );
-
-    await useChatStore.getState().send("resend me", "agent_xyz");
-
-    expect(useChatStore.getState().failedSendDraft).toMatchObject({
-      text: "resend me",
-      stableId,
-      serverRefused: true,
-    });
-  });
-
-  it("hands back no draft when a fresh snapshot shows the send was taken", async () => {
-    const stableId = "b".repeat(32);
-    failPostWithItemInTranscript(stableId, () =>
-      mockResponse({
-        id: "conv_existing",
-        agent_id: "agent_xyz",
-        status: "running",
-        created_at: 0,
-        items: [],
-      }),
-    );
-
-    await useChatStore.getState().send("resend me", "agent_xyz");
-
-    expect(useChatStore.getState().failedSendDraft).toBeNull();
-  });
-
-  it("restores the draft unsettled when the verdict fetch fails too", async () => {
-    const stableId = "c".repeat(32);
-    failPostWithItemInTranscript(stableId, () => {
-      throw new TypeError("Failed to fetch");
-    });
-
-    await useChatStore.getState().send("resend me", "agent_xyz");
-
-    // Nothing affirmative either way: the text comes back, flagged so the
-    // composer does not drop it on the stale item, and the next live
-    // acknowledgement or snapshot settles it.
-    const draft = useChatStore.getState().failedSendDraft;
-    expect(draft).toMatchObject({
-      text: "resend me",
-      stableId,
-      serverRefused: false,
-      unsettled: true,
-    });
-    expect(committedItemProvesDelivery(useChatStore.getState().blocks, draft!)).toBe(false);
-  });
-
-  it("hands back no draft when the acknowledgement lands during the verdict fetch", async () => {
-    const stableId = "d".repeat(32);
-    let verdictRequested = false;
-    let failVerdict!: (reason: Error) => void;
-    const pendingVerdict = new Promise<Response>((_resolve, reject) => {
-      failVerdict = reject;
-    });
-    failPostWithItemInTranscript(stableId, () => {
-      verdictRequested = true;
-      return pendingVerdict;
-    });
-
-    const sending = useChatStore.getState().send("resend me", "agent_xyz");
-    await vi.waitFor(() => expect(verdictRequested).toBe(true));
-    // The runner took the send after all: its acknowledgement arrives over the
-    // stream while the verdict request is still out, which then fails too.
-    handleSessionEvent({
-      type: "session_input_consumed",
-      itemId: stableId,
-      itemType: "message",
-      data: { role: "user", content: [{ type: "input_text", text: "resend me" }] },
-    });
-    failVerdict(new TypeError("Failed to fetch"));
-    await sending;
-
-    const state = useChatStore.getState();
-    expect(state.failedSendDraft).toBeNull();
-    expect(state.restoredSendDraft).toBeNull();
-    expect(state.pendingRetryStableId).toBeNull();
-  });
-
-  it("mints a fresh stable id when the restored draft was edited before the resend", async () => {
-    const stableId = "d".repeat(32);
-    armRestoredDraft(stableId);
-
-    await useChatStore.getState().send("resend me, but edited", "agent_xyz");
-
-    // The server would dedupe the old id to the ORIGINAL text and run the edit
-    // without persisting it, so an edited resend must not reuse the id.
-    const posted = postedEvent();
-    expect(posted.data.content[0]?.text).toBe("resend me, but edited");
-    expect(posted.data.stable_id).toMatch(/^[0-9a-f]{32}$/);
-    expect(posted.data.stable_id).not.toBe(stableId);
-    expect(useChatStore.getState().pendingRetryStableId).toBeNull();
-  });
-
-  it("mints a fresh stable id when a restored attachment was dropped before the resend", async () => {
-    const stableId = "e".repeat(32);
-    armRestoredDraft(stableId, { files: [new File(["notes"], "notes.txt")] });
-
-    // Same text, but the restored attachment is gone: not the same message.
-    await useChatStore.getState().send("resend me", "agent_xyz");
-
-    expect(postedEvent().data.stable_id).not.toBe(stableId);
-  });
-
-  it("mints a fresh stable id when the reply metadata changed before the resend", async () => {
-    const stableId = "f".repeat(32);
-    armRestoredDraft(stableId);
-    const replyDraft: StoredReplyDraft = {
-      version: 1,
-      quotes: [{ before: "", text: "quoted card" }],
-      text: "resend me",
-    };
-
-    await useChatStore.getState().send("resend me", "agent_xyz", undefined, { replyDraft });
-
-    expect(postedEvent().data.stable_id).not.toBe(stableId);
-  });
-
-  it("drops the restoration tracker once the restored draft is submitted", async () => {
-    const stableId = "a".repeat(32);
-    armRestoredDraft(stableId);
-
-    await useChatStore.getState().send("resend me, but edited", "agent_xyz");
-
-    // The composer no longer holds the restored text, so delivery evidence for
-    // the old send must not arm a retraction against whatever comes next.
-    expect(useChatStore.getState().restoredSendDraft).toBeNull();
-    handleSessionEvent({
-      type: "session_input_consumed",
-      itemId: stableId,
-      itemType: "message",
-      data: { role: "user", content: [{ type: "input_text", text: "resend me" }] },
-    });
-    expect(useChatStore.getState().restoredSendDraft).toBeNull();
-    expect(useChatStore.getState().pendingRetryStableId).toBeNull();
-  });
-
-  it("drops the restoration tracker when the restored draft is queued instead", () => {
-    const stableId = "b".repeat(32);
-    armRestoredDraft(stableId);
-
-    useChatStore.getState().enqueueMessage("resend me, but edited");
-
-    expect(useChatStore.getState().restoredSendDraft).toBeNull();
-    expect(useChatStore.getState().pendingRetryStableId).toBeNull();
-  });
-});
-
-describe("chatStore — stop", () => {
-  it("posts {type: 'interrupt'} to the events endpoint without aborting the local stream", async () => {
-    const controller = new AbortController();
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      abortController: controller,
-    });
-
-    useChatStore.getState().stop();
-    await tick();
-
-    const events = fetchMock.mock.calls.filter(([u]) =>
-      String(u).endsWith("/v1/sessions/conv_abc/events"),
-    );
-    expect(events).toHaveLength(1);
-    const body = JSON.parse((events[0]![1] as RequestInit).body as string);
-    expect(body).toEqual({ type: "interrupt", data: {} });
-    // Local stream stays open after stop — only switchTo / unload
-    // tears it down.
-    expect(controller.signal.aborted).toBe(false);
-  });
-
-  it("clears local working state immediately while the interrupt ack is pending", () => {
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      pendingUserMessages: [
-        {
-          tempId: "pend_1",
-          content: [{ type: "input_text", text: "stop me" }],
-        },
-      ],
-      activeResponse: { responseId: "resp_1", state: "streaming", error: null },
-      status: "streaming",
-      sessionStatus: "running",
-    });
-    seedConversationsCache([conv("conv_abc", "running")]);
-
-    useChatStore.getState().stop();
-
-    const state = useChatStore.getState();
-    expect(state.pendingUserMessages).toEqual([]);
-    expect(state.status).toBe("idle");
-    expect(state.sessionStatus).toBe("idle");
-    expect(state.activeResponse).toEqual({
-      responseId: "resp_1",
-      state: "cancelled",
-      error: null,
-    });
-    expect(readConversationRows()[0]?.status).toBe("idle");
-  });
-
-  it("leaves a non-streaming activeResponse untouched on stop", () => {
-    // Pins the `state === "streaming"` guard: stop() still clears the working
-    // state, but must NOT overwrite a non-streaming activeResponse (dropping the
-    // guard would clobber a completed response with a cancelled decoration).
-    useChatStore.setState({
-      conversationId: "conv_abc",
-      pendingUserMessages: [
-        { tempId: "pend_1", content: [{ type: "input_text", text: "stop me" }] },
-      ],
-      activeResponse: { responseId: "resp_1", state: "completed", error: null },
-      status: "streaming",
-      sessionStatus: "running",
-    });
-    seedConversationsCache([conv("conv_abc", "running")]);
-
-    useChatStore.getState().stop();
-
-    const state = useChatStore.getState();
-    expect(state.pendingUserMessages).toEqual([]);
-    expect(state.status).toBe("idle");
-    expect(state.sessionStatus).toBe("idle");
-    // Untouched — the guard skipped the cancelled overwrite.
-    expect(state.activeResponse).toEqual({
-      responseId: "resp_1",
-      state: "completed",
-      error: null,
-    });
-    expect(readConversationRows()[0]?.status).toBe("idle");
-  });
-
-  it("no-op when no session is bound", () => {
-    useChatStore.getState().stop();
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
 });
 
 describe("chatStore — handleSessionEvent (session.* events)", () => {
@@ -7694,6 +328,194 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
 
       await useChatStore.getState().clearContext();
 
+      expect(useChatStore.getState().redirectToConversationId).toBeNull();
+    });
+  });
+
+  describe("rewindToPrompt", () => {
+    function answerRewind(response: Response): () => RequestInit | undefined {
+      let sent: RequestInit | undefined;
+      const base = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith("/v1/sessions/conv_old/rewind")) {
+          sent = init;
+          return Promise.resolve(response.clone());
+        }
+        return base(input, init);
+      });
+      return () => sent;
+    }
+
+    it.each([false, true])(
+      "restores the rewound prompt and warns if incomplete: %s",
+      async (incomplete) => {
+        onTestFinished(() => clearSessionDrafts());
+        useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
+        const sent = answerRewind(
+          Response.json({
+            session_id: "conv_new",
+            prompt: "Add parser tests",
+            attachments_incomplete: incomplete,
+          }),
+        );
+        const warning = vi.spyOn(toast, "warning");
+        onTestFinished(() => warning.mockRestore());
+
+        await useChatStore.getState().rewindToPrompt("msg_second");
+
+        if (incomplete) {
+          expect(warning).toHaveBeenCalledExactlyOnceWith(
+            "Some attachments couldn't be restored. Attach them again before sending.",
+          );
+        } else {
+          expect(warning).not.toHaveBeenCalled();
+        }
+        expect(JSON.parse(String(sent()?.body))).toEqual({ item_id: "msg_second" });
+        expect(getSessionDraft("conv_new")?.text).toBe("Add parser tests");
+        expect(useChatStore.getState().redirectToConversationId).toBe("conv_new");
+        expect(useChatStore.getState().rewindPrefill).toEqual({
+          conversationId: "conv_new",
+          text: "Add parser tests",
+          files: [],
+        });
+      },
+    );
+
+    it("stays put when the user switched away before the rewind was acknowledged", async () => {
+      onTestFinished(() => {
+        clearSessionDrafts();
+        useChatStore.setState({ rewindPrefill: null });
+      });
+      useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
+      let acknowledge = () => {};
+      const answered = new Promise<void>((resolve) => {
+        acknowledge = resolve;
+      });
+      const base = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith("/v1/sessions/conv_old/rewind")) {
+          await answered;
+          return Response.json({ session_id: "conv_new", prompt: "Add parser tests" });
+        }
+        return base(input, init);
+      });
+
+      const rewinding = useChatStore.getState().rewindToPrompt("msg_second");
+      useChatStore.setState({ conversationId: "conv_other" });
+      acknowledge();
+      await rewinding;
+
+      expect(useChatStore.getState().redirectToConversationId).toBeNull();
+      // The new session still opens with the prompt when the user goes there.
+      expect(getSessionDraft("conv_new")?.text).toBe("Add parser tests");
+    });
+
+    it("restores the prompt's attachments as the new session's own files", async () => {
+      onTestFinished(() => {
+        clearSessionDrafts();
+        useChatStore.setState({ rewindPrefill: null });
+      });
+      useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
+      answerRewind(
+        Response.json({
+          session_id: "conv_new",
+          prompt: "",
+          attachments: [
+            { type: "input_image", file_id: "file_fork_png", filename: "diagram.png" },
+            // Carried inline (e.g. imported), with no stored file to copy.
+            {
+              type: "input_image",
+              file_id: null,
+              image_url: "data:image/png;base64,cGFzdGVk",
+              filename: "pasted.png",
+            },
+            {
+              type: "input_file",
+              file_id: null,
+              file_data: "data:application/pdf;base64,JVBERi0=",
+              filename: "spec.pdf",
+            },
+            {
+              type: "input_file",
+              file_id: null,
+              file_data: "data:text/plain;charset=utf-8;base64,aW5saW5l",
+              filename: "inline.txt",
+            },
+            { type: "input_file", file_id: "file_fork_gone", filename: "gone.txt" },
+            { type: "input_file", file_id: "file_fork_txt", filename: "notes.txt" },
+          ],
+        }),
+      );
+      const contents: Record<string, Response> = {
+        file_fork_png: new Response("png", { headers: { "Content-Type": "image/png" } }),
+        file_fork_gone: Response.json({ error: { code: "not_found" } }, { status: 404 }),
+        file_fork_txt: new Response("notes", { headers: { "Content-Type": "text/plain" } }),
+      };
+      const uploads: string[] = [];
+      const posted: unknown[] = [];
+      const rewindFetch = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const fileId = url.match(
+          /\/v1\/sessions\/conv_new\/resources\/files\/(\w+)\/content$/,
+        )?.[1];
+        if (fileId) return Promise.resolve(contents[fileId]!);
+        if (url.endsWith("/resources/files")) {
+          uploads.push(url);
+          return mockResponse({
+            id: `file_uploaded_${uploads.length}`,
+            name: "inline",
+            metadata: { filename: "inline", bytes: 6, created_at: 0 },
+          });
+        }
+        if (url.endsWith("/v1/sessions/conv_new/events") && init?.method === "POST")
+          posted.push(JSON.parse(String(init.body)));
+        return rewindFetch(input, init);
+      });
+
+      const warning = vi.spyOn(toast, "warning");
+      onTestFinished(() => warning.mockRestore());
+
+      await useChatStore.getState().rewindToPrompt("msg_second");
+
+      expect(warning).toHaveBeenCalledExactlyOnceWith(
+        "Couldn't restore gone.txt to the composer. Attach again to send.",
+      );
+      const files = getSessionDraft("conv_new")?.files ?? [];
+      expect(files.map((file) => [file.name, file.type])).toEqual([
+        ["diagram.png", "image/png"],
+        ["pasted.png", "image/png"],
+        ["spec.pdf", "application/pdf"],
+        ["inline.txt", "text/plain"],
+        ["notes.txt", "text/plain"],
+      ]);
+      expect(await files[1]!.text()).toBe("pasted");
+      expect(await files[2]!.text()).toBe("%PDF-");
+      expect(await files[3]!.text()).toBe("inline");
+      expect(await files[4]!.text()).toBe("notes");
+      expect(useChatStore.getState().rewindPrefill?.files).toEqual(files);
+
+      // Sending them reuses the new session's copies instead of uploading
+      // again; only the inline image and documents, which had no copy, are uploaded.
+      useChatStore.setState({ conversationId: "conv_new", abortController: new AbortController() });
+      await useChatStore.getState().send("", "agent_xyz", files);
+      expect(uploads).toEqual(Array(3).fill("/v1/sessions/conv_new/resources/files"));
+      expect(JSON.stringify(posted)).toContain('"file_id":"file_fork_png"');
+      for (const uploaded of ["file_uploaded_1", "file_uploaded_2", "file_uploaded_3"])
+        expect(JSON.stringify(posted)).toContain(`"file_id":"${uploaded}"`);
+      expect(JSON.stringify(posted)).toContain('"file_id":"file_fork_txt"');
+    });
+
+    it("leaves the view in place when the server refuses", async () => {
+      useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
+      answerRewind(
+        Response.json(
+          { error: { code: "invalid_input", message: "Stop the current turn first." } },
+          { status: 400 },
+        ),
+      );
+
+      await expect(useChatStore.getState().rewindToPrompt("msg_second")).rejects.toThrow();
       expect(useChatStore.getState().redirectToConversationId).toBeNull();
     });
   });
@@ -8589,6 +1411,65 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
         expect(client.getQueryData(queryKey)).toEqual({ terminals: ["zsh", "bash"] });
       });
     });
+
+    it.each([
+      ["failed", false],
+      ["is still waiting", true],
+    ])(
+      "rereads the Files panel once the sandbox is ready, after a read that %s",
+      async (_case, pending) => {
+        // A still-waiting read is answered, with stale data, only after the reread lands.
+        const lateAnswers: (() => void)[] = [];
+        const readBeforeLaunch = () =>
+          pending
+            ? new Promise((resolve) => {
+                lateAnswers.push(() => resolve({ available: false }));
+              })
+            : Promise.reject(new Error("409 "));
+        const observe = (queryKey: string[]) => {
+          const read = vi
+            .fn()
+            .mockImplementationOnce(readBeforeLaunch)
+            .mockResolvedValue({ available: true });
+          const observer = new QueryObserver(client, {
+            queryKey,
+            queryFn: read,
+            staleTime: 60_000,
+          });
+          onTestFinished(observer.subscribe(() => {}));
+          return read;
+        };
+        const keys = [
+          ["workspace-environment", "conv_abc"],
+          ["workspace-changed-files", "conv_abc"],
+          ["workspace-all-files", "conv_abc", ""],
+        ];
+        const reads = keys.map(observe);
+        const otherSessionRead = observe(["workspace-environment", "other-session"]);
+        await tick();
+
+        handleSessionEvent({
+          type: "session_sandbox_status",
+          conversationId: "conv_abc",
+          stage: "ready",
+          error: null,
+        });
+
+        await vi.waitFor(() => {
+          for (const queryKey of keys) {
+            expect(client.getQueryData(queryKey)).toEqual({ available: true });
+          }
+        });
+        expect(lateAnswers).toHaveLength(pending ? keys.length + 1 : 0);
+        for (const answer of lateAnswers) answer();
+        await tick();
+        for (const queryKey of keys) {
+          expect(client.getQueryData(queryKey)).toEqual({ available: true });
+        }
+        for (const read of reads) expect(read).toHaveBeenCalledTimes(2);
+        expect(otherSessionRead).toHaveBeenCalledTimes(1);
+      },
+    );
 
     it.each([
       ["clears it when the launch moved on", "provisioning", null],
@@ -9953,33 +2834,37 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       expect(after.pendingUserMessages).toEqual([]);
     });
 
-    it("ignores meta input events without consuming pending user messages", () => {
-      const existingBlocks: AnyBlock[] = [];
-      useChatStore.setState({
-        blocks: existingBlocks,
-        pendingUserMessages: [
+    it.each([undefined, false, true])(
+      "ignores meta input (user_authored=%s) without consuming pending user messages",
+      (userAuthored) => {
+        const existingBlocks: AnyBlock[] = [];
+        useChatStore.setState({
+          blocks: existingBlocks,
+          pendingUserMessages: [
+            { tempId: "pend_1", content: [{ type: "input_text", text: "visible pending" }] },
+          ],
+        });
+
+        handleSessionEvent({
+          type: "session_input_consumed",
+          itemId: "msg_meta",
+          itemType: "message",
+          isMeta: true,
+          data: {
+            role: "user",
+            is_meta: true,
+            content: [{ type: "input_text", text: "<skill>hidden</skill>" }],
+            ...(userAuthored === undefined ? {} : { user_authored: userAuthored }),
+          },
+        });
+
+        const after = useChatStore.getState();
+        expect(after.blocks).toBe(existingBlocks);
+        expect(after.pendingUserMessages).toEqual([
           { tempId: "pend_1", content: [{ type: "input_text", text: "visible pending" }] },
-        ],
-      });
-
-      handleSessionEvent({
-        type: "session_input_consumed",
-        itemId: "msg_meta",
-        itemType: "message",
-        isMeta: true,
-        data: {
-          role: "user",
-          is_meta: true,
-          content: [{ type: "input_text", text: "<skill>hidden</skill>" }],
-        },
-      });
-
-      const after = useChatStore.getState();
-      expect(after.blocks).toBe(existingBlocks);
-      expect(after.pendingUserMessages).toEqual([
-        { tempId: "pend_1", content: [{ type: "input_text", text: "visible pending" }] },
-      ]);
-    });
+        ]);
+      },
+    );
 
     it("renders a meta background-task wake as a system marker without consuming pending", () => {
       // Claude Code resumes on a finished background task with no human
@@ -10299,6 +3184,71 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       ...bubble(`pend_${n}`, text),
       posted: true,
       pendingId: `pending_${n}`,
+    });
+
+    it.each([
+      { submission: { pendingId: "pending_2" }, stableId: undefined },
+      { submission: { pendingId: "pending_2", stableId: "submit_2" }, stableId: "submit_2" },
+    ])(
+      "settles the named submission among identical commands: $submission",
+      ({ submission, stableId }) => {
+        const first = sent(1, "!ls");
+        const second = {
+          ...sent(2, "!ls"),
+          pendingId: stableId ? undefined : "pending_2",
+          stableId,
+        };
+        useChatStore.setState({ pendingUserMessages: [first, second] });
+        const event = { ...shellEvent("input"), submission };
+        handleSessionEvent(event);
+        handleSessionEvent(event);
+        expect(useChatStore.getState().pendingUserMessages).toEqual([first]);
+        handleSessionEvent(receipt("legacy_second", "!ls", "pending_2"));
+        expect(useChatStore.getState().pendingUserMessages).toEqual([first]);
+      },
+    );
+
+    it.each([{}, { pendingId: "another_client" }])(
+      "does not guess from text when submission is %j",
+      (submission) => {
+        const pending = [sent(1, "!ls")];
+        useChatStore.setState({ pendingUserMessages: pending });
+        handleSessionEvent({ ...shellEvent("input"), submission });
+        expect(useChatStore.getState().pendingUserMessages).toEqual(pending);
+      },
+    );
+
+    it.each([true, false])(
+      "settles already-restored send drafts only by stable ID (match: %s)",
+      (matches) => {
+        const stableId = "a".repeat(32);
+        const failed = { conversationId: "conv_existing", stableId, text: "!ls", files: [] };
+        const restored = { ...failed, delivered: false };
+        useChatStore.setState({
+          failedSendDraft: failed,
+          restoredSendDraft: restored,
+          pendingRetryStableId: stableId,
+        });
+        handleSessionEvent({
+          ...shellEvent("input"),
+          submission: { pendingId: "pending_shell", stableId: matches ? stableId : "b".repeat(32) },
+        });
+        const state = useChatStore.getState();
+        expect(state.failedSendDraft).toEqual(matches ? null : failed);
+        expect(state.restoredSendDraft).toEqual({ ...restored, delivered: matches });
+        expect(state.pendingRetryStableId).toBe(matches ? null : stableId);
+      },
+    );
+
+    it("does not give a later same-text receipt credit for a modern shell", () => {
+      useChatStore.setState({ pendingUserMessages: [sent(1, "!ls")] });
+      handleSessionEvent({ ...shellEvent("input"), submission: { pendingId: "pending_1" } });
+      useChatStore.setState({
+        pendingUserMessages: [sent(2, "!ls"), sent(3, "thanks"), sent(4, "more")],
+      });
+      handleSessionEvent(receipt("skipped_second", "!ls", "pending_2"));
+      handleSessionEvent(receipt("thanks", "thanks", "pending_3"));
+      expect(useChatStore.getState().pendingUserMessages).toEqual([sent(4, "more")]);
     });
 
     it("pops the queued bubble whose command was mirrored", () => {
@@ -11485,48 +4435,6 @@ describe("chatStore — handleSessionEvent (resource events)", () => {
   });
 });
 
-const regionSignature = askUserQuestionSignature([
-  { question: "Pick a region", options: [], multiSelect: false },
-]);
-const savedRegionDrafts = new Set<string>();
-
-afterEach(() => {
-  for (const elicitationId of savedRegionDrafts) clearAskUserQuestionDraft(elicitationId);
-  savedRegionDrafts.clear();
-});
-
-function saveRegionDraft(elicitationId: string): void {
-  savedRegionDrafts.add(elicitationId);
-  saveAskUserQuestionDraft(elicitationId, regionSignature, {
-    currentIndex: 0,
-    selections: { "Pick a region": "" },
-    customSelected: { "Pick a region": true },
-    customInputs: { "Pick a region": "eu-west" },
-  });
-}
-
-function elicitationBlock(id: string): ElicitationBlock {
-  return {
-    type: "elicitation",
-    ctx: {
-      agent: null,
-      depth: 0,
-      turn: 0,
-      timestamp: 0,
-      responseId: "resp_1",
-      itemId: null,
-    },
-    elicitationId: id,
-    message: "Approve?",
-    phase: "tool_call",
-    policyName: "test_policy",
-    contentPreview: "",
-    requestedSchema: {},
-    status: "pending",
-    response: null,
-  };
-}
-
 describe("chatStore — submitApproval", () => {
   it("keeps Kiro pending, deduplicates clicks and ignores a late failed POST after receipt", async () => {
     bindConversationForTest("conv_kiro");
@@ -12103,6 +5011,100 @@ describe("chatStore — session configuration scope", () => {
       isDefault: false,
     },
   ];
+
+  // Both events and cache states, each mute direction and outcome once.
+  it.each([
+    { event: "session_agent_changed", muted: true, success: true, cached: false },
+    { event: "session_agent_changed", muted: false, success: false, cached: true },
+    { event: "session_model_options", muted: false, success: true, cached: false },
+    { event: "session_model_options", muted: true, success: false, cached: true },
+  ])(
+    "applies $event after mute=$muted settles with success=$success, cached=$cached",
+    async ({ event, muted, success, cached }) => {
+      const id = "conv_mute_refresh";
+      seedSession(id);
+      sessionLabels.set(id, muted ? {} : { [MUTED_LABEL_KEY]: "1" });
+      await useChatStore.getState().switchTo(id);
+      client.setQueryData(["conversation-backfill", id], {
+        id,
+        object: "conversation",
+        title: "Mute refresh",
+        created_at: 0,
+        updated_at: 0,
+        permission_level: null,
+        labels: sessionLabels.get(id) ?? {},
+      } satisfies Conversation);
+      if (!cached) client.removeQueries({ queryKey: ["session", id], exact: true });
+      expect(useChatStore.getState().codexModelOptions).toEqual([]);
+      expect(useChatStore.getState().isNativeTerminalSession).toBe(false);
+      let resolveSnapshot!: (response: Response) => void;
+      const snapshotRead = vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveSnapshot = resolve;
+          }),
+      );
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).split("?")[0] === `/v1/sessions/${id}`) {
+          if (init?.method === "PATCH")
+            return mockResponse(
+              { labels: muted ? { [MUTED_LABEL_KEY]: "1" } : {} },
+              { ok: success, status: success ? 200 : 500 },
+            );
+          return snapshotRead();
+        }
+        return defaultFetchHandler(input, init);
+      });
+      handleSessionEvent(
+        event === "session_agent_changed"
+          ? {
+              type: "session_agent_changed",
+              conversationId: id,
+              agentId: "ag_updated",
+              agentName: "Updated agent",
+            }
+          : { type: "session_model_options", conversationId: id },
+      );
+      await vi.waitFor(() => expect(snapshotRead).toHaveBeenCalledOnce());
+      const wrapper = ({ children }: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client }, children);
+      const { result, unmount } = renderHook(() => useSetConversationMuted(), { wrapper });
+      onTestFinished(() => {
+        unmount();
+        clearSessionMuteState();
+        client.clear();
+      });
+      await act(async () => {
+        await result.current.mutateAsync({ id, muted }).catch(() => {});
+      });
+      await waitFor(() => expect(result.current.status).toBe(success ? "success" : "error"));
+      expect(snapshotRead).toHaveBeenCalledOnce();
+      expect(client.getQueryState(["session", id])?.fetchStatus).toBe("fetching");
+      resolveSnapshot(
+        mockResponse({
+          id,
+          agent_id: "ag_updated",
+          status: "idle",
+          created_at: 0,
+          items: [],
+          labels: { ...sessionLabels.get(id), "omnigent.wrapper": "claude-code-native-ui" },
+          model_options: CLAUDE_MODEL_OPTIONS,
+        }),
+      );
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().codexModelOptions).toEqual(CLAUDE_MODEL_OPTIONS),
+      );
+      if (event === "session_agent_changed") {
+        expect(useChatStore.getState().isNativeTerminalSession).toBe(true);
+        expect(useChatStore.getState().boundAgentId).toBe("ag_updated");
+      }
+      expect(
+        !!client.getQueryData<{ labels: Record<string, string> }>(["session", id])?.labels[
+          MUTED_LABEL_KEY
+        ],
+      ).toBe(success ? muted : !muted);
+    },
+  );
 
   interface SnapshotOverrides {
     labels?: Record<string, string>;
@@ -13163,6 +6165,114 @@ describe("chatStore — session configuration scope", () => {
     );
   });
 
+  it.each([
+    {
+      wrapper: "codex-native-ui",
+      setter: "setCodexApprovalMode",
+      field: "codexApprovalMode",
+      key: "approval_mode",
+      mode: "approve-for-me",
+    },
+    {
+      wrapper: "claude-code-native-ui",
+      setter: "setClaudePermissionMode",
+      field: "claudePermissionMode",
+      key: "permission_mode",
+      mode: "auto",
+    },
+  ] as const)(
+    "switches a background session's $field without touching the active one",
+    async ({ wrapper, setter, field, key, mode }) => {
+      const cellId = `conv_${key}_cell`;
+      const activeId = `conv_${key}_active`;
+      for (const id of [cellId, activeId]) {
+        seedSession(id, []);
+        withSnapshot(id, { labels: { "omnigent.wrapper": wrapper } });
+      }
+      await useChatStore.getState().switchTo(cellId);
+      await useChatStore.getState().switchTo(activeId);
+      const cell = () => conversationRegistry.peek(cellId)!.getState();
+      fetchMock.mockClear();
+
+      await useChatStore.getState()[setter](mode, cellId);
+
+      expect(patchCallsFor(cellId)).toEqual([{ [key]: mode }]);
+      expect(patchCallsFor(activeId)).toEqual([]);
+      expect(cell()[field]).toBe(mode);
+      expect(useChatStore.getState()[field]).toBe("");
+
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const path = (typeof input === "string" ? input : input.toString()).split("?")[0]!;
+        if (path === `/v1/sessions/${cellId}` && init?.method === "PATCH")
+          return mockResponse(
+            { error: { code: "runner_unavailable" } },
+            { ok: false, status: 503 },
+          );
+        return defaultFetchHandler(input, init);
+      });
+      await expect(useChatStore.getState()[setter]("default", cellId)).rejects.toThrow();
+
+      // The rejected switch rolls back only the targeted session.
+      expect(cell()[field]).toBe(mode);
+      expect(useChatStore.getState()[field]).toBe("");
+    },
+  );
+
+  it("changes a background session's model, effort and routing, leaving the active one", async () => {
+    const cellId = "conv_settings_cell";
+    const activeId = "conv_settings_active";
+    for (const id of [cellId, activeId]) {
+      seedSession(id, []);
+      sessionLabels.set(id, { "omnigent.wrapper": "claude-code-native-ui" });
+    }
+    // Echo a model pick like the real server ("default" clears it), so turning
+    // routing on must clear the pinned model.
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = defaultFetchHandler(input, init);
+      const patch: Record<string, unknown> =
+        init?.method === "PATCH" ? JSON.parse(String(init.body)) : {};
+      if (!("model_override" in patch)) return response;
+      const model = patch.model_override === "default" ? null : patch.model_override;
+      return mockResponse({ ...(await response.json()), model_override: model });
+    });
+    await useChatStore.getState().switchTo(cellId);
+    await useChatStore.getState().switchTo(activeId);
+    useChatStore.setState({ sessionModelOverride: null, sessionReasoningEffort: "low" });
+    const cell = () => conversationRegistry.peek(cellId)!.getState();
+    fetchMock.mockClear();
+
+    await useChatStore.getState().setModel("sonnet", { sessionId: cellId });
+    expect(cell().sessionModelOverride).toBe("sonnet");
+    await useChatStore.getState().setEffort("high", cellId);
+    await useChatStore.getState().setCostControlMode("on", cellId);
+
+    expect(patchCallsFor(cellId)).toEqual([
+      { model_override: "sonnet" },
+      { reasoning_effort: "high" },
+      { cost_control_mode_override: "on", model_override: "default" },
+    ]);
+    expect(patchCallsFor(activeId)).toEqual([]);
+    expect(cell()).toMatchObject({
+      sessionModelOverride: null,
+      sessionReasoningEffort: "high",
+      costControlModeOverride: "on",
+    });
+    expect(useChatStore.getState()).toMatchObject({
+      conversationId: activeId,
+      sessionModelOverride: null,
+      sessionReasoningEffort: "low",
+      costControlModeOverride: null,
+    });
+  });
+
+  it("leaves a session that isn't loaded alone", async () => {
+    const store = useChatStore.getState();
+    await store.setModel("sonnet", { sessionId: "conv_not_loaded" });
+    await store.setEffort("high", "conv_not_loaded");
+    await store.setCostControlMode("on", "conv_not_loaded");
+    expect(patchCallsFor("conv_not_loaded")).toEqual([]);
+  });
+
   it("hydrates server-side model and effort without PATCHing", async () => {
     seedSession("conv_existing", []);
     withSnapshot("conv_existing", {
@@ -13227,824 +6337,6 @@ describe("chatStore — session configuration scope", () => {
 
     expect(patchCallsFor("conv_sticky_gpt").some((p) => "model_override" in p)).toBe(false);
     expect(useChatStore.getState().sessionModelOverride).toBeNull();
-  });
-});
-
-describe("chatStore — pumpStreamEvents frame batching", () => {
-  /** A 35-char delta (> the reducer's 30-char flush threshold) so each
-   * one flushes exactly one text_chunk; `marker` makes chunks orderable. */
-  function delta(marker: string): string {
-    return sse("response.output_text.delta", { delta: `${marker.repeat(34)} ` });
-  }
-
-  /** A FrameScheduler whose pending flush the test fires by hand. */
-  function manualScheduler(): {
-    scheduler: FrameScheduler;
-    fire: () => void;
-    pending: () => boolean;
-  } {
-    let cb: (() => void) | null = null;
-    return {
-      scheduler: {
-        schedule: (c) => {
-          cb = c;
-        },
-        cancel: () => {
-          cb = null;
-        },
-      },
-      fire: () => {
-        const c = cb;
-        cb = null;
-        if (c) c();
-      },
-      pending: () => cb !== null,
-    };
-  }
-
-  const setState = useChatStore.setState as unknown as Parameters<typeof pumpStreamEvents>[3];
-  const getState = useChatStore.getState as unknown as Parameters<typeof pumpStreamEvents>[4];
-
-  it("coalesces multiple buffered blocks into one in-order append per frame", async () => {
-    useChatStore.setState({ conversationId: "conv_batch", blocks: [] });
-    const sink = pushableStream();
-    const controller = new AbortController();
-    const manual = manualScheduler();
-    void pumpStreamEvents(
-      "conv_batch",
-      sink.stream,
-      controller,
-      setState,
-      getState,
-      manual.scheduler,
-    );
-
-    // Open the response and stream three chunks. The first content block
-    // flushes synchronously (snappy first paint); the next two buffer.
-    sink.push(sse("response.created", { id: "resp_b", status: "in_progress", output: [] }));
-    sink.push(delta("A"));
-    sink.push(delta("B"));
-    sink.push(delta("C"));
-    await tick();
-
-    // Only response_start + the first chunk have committed; B and C wait
-    // in the frame buffer (proves they were NOT flushed one-per-block).
-    const mid = useChatStore.getState().blocks;
-    const midChunks = mid.filter((b) => b.type === "text_chunk");
-    // 1 = first-content sync flush only. If 3, batching is broken (each
-    // chunk committed immediately); if 0, the first-paint flush is broken.
-    expect(midChunks).toHaveLength(1);
-    expect(manual.pending()).toBe(true);
-
-    // Fire one frame → B and C land together, after A, in arrival order.
-    manual.fire();
-    const after = useChatStore.getState().blocks;
-    const chunkText = (b: AnyBlock) => (b.type === "text_chunk" ? b.text.trim()[0] : null);
-    const order = after.map(chunkText).filter((c): c is string => c !== null);
-    // Exactly A,B,C in order — coalesced append preserved arrival order.
-    expect(order).toEqual(["A", "B", "C"]);
-
-    controller.abort();
-  });
-
-  it("settles an approval resolved before its buffered card reaches the store", async () => {
-    useChatStore.setState({ conversationId: "conv_fast_elicitation", blocks: [] });
-    const sink = pushableStream();
-    const controller = new AbortController();
-    const manual = manualScheduler();
-    void pumpStreamEvents(
-      "conv_fast_elicitation",
-      sink.stream,
-      controller,
-      setState,
-      getState,
-      manual.scheduler,
-    );
-
-    sink.push(sse("response.created", { id: "resp_fast", status: "in_progress", output: [] }));
-    sink.push(delta("A"));
-    await tick();
-
-    sink.push(
-      sse("response.elicitation_request", {
-        elicitation_id: "elic_fast",
-        params: {
-          mode: "form",
-          message: "Approve fast operation?",
-          phase: "codex_mcp_elicitation",
-          policy_name: "codex_native_mcp_elicitation",
-          content_preview: "",
-        },
-      }),
-    );
-    sink.push(
-      sse("response.elicitation_resolved", {
-        elicitation_id: "elic_fast",
-      }),
-    );
-    await tick();
-
-    expect(manual.pending()).toBe(true);
-    manual.fire();
-
-    const card = useChatStore
-      .getState()
-      .blocks.find(
-        (block): block is ElicitationBlock =>
-          block.type === "elicitation" && block.elicitationId === "elic_fast",
-      );
-    expect(card?.status).toBe("responded");
-    expect(card?.response).toEqual({ action: "auto_resolved" });
-
-    controller.abort();
-  });
-
-  it("appends live command output to the running tool card", async () => {
-    useChatStore.setState({ conversationId: "conv_tool_delta", blocks: [] });
-    const sink = pushableStream();
-    const controller = new AbortController();
-    void pumpStreamEvents("conv_tool_delta", sink.stream, controller, setState, getState);
-
-    sink.push(sse("response.created", { id: "resp_tool", status: "in_progress", output: [] }));
-    sink.push(
-      sse("response.output_item.done", {
-        item: {
-          id: "item_call",
-          type: "function_call",
-          response_id: "resp_tool",
-          call_id: "call_123",
-          name: "shell",
-          arguments: '{"command":"pytest"}',
-          status: "in_progress",
-        },
-      }),
-    );
-    sink.push(
-      sse("response.function_call_output.delta", {
-        call_id: "call_123",
-        delta: "collecting ",
-      }),
-    );
-    sink.push(
-      sse("response.function_call_output.delta", {
-        call_id: "call_123",
-        delta: "tests...",
-      }),
-    );
-    await tick();
-
-    const group = useChatStore
-      .getState()
-      .blocks.find((b): b is ToolGroup => b.type === "tool_group");
-    expect(group?.executions[0]?.output).toBe("collecting tests...");
-
-    controller.abort();
-  });
-
-  it("keeps response_start/response_end lifecycle intact through batching", async () => {
-    useChatStore.setState({
-      conversationId: "conv_life",
-      blocks: [],
-      activeResponse: null,
-      status: "idle",
-    });
-    const sink = pushableStream();
-    const controller = new AbortController();
-    const manual = manualScheduler();
-    void pumpStreamEvents(
-      "conv_life",
-      sink.stream,
-      controller,
-      setState,
-      getState,
-      manual.scheduler,
-    );
-
-    sink.push(sse("response.created", { id: "resp_life", status: "in_progress", output: [] }));
-    sink.push(delta("Z"));
-    await tick();
-    // response_start landed and flipped the store into the streaming
-    // lifecycle synchronously (not deferred to a frame).
-    expect(useChatStore.getState().activeResponse).toEqual({
-      responseId: "resp_life",
-      state: "streaming",
-      error: null,
-    });
-    expect(useChatStore.getState().status).toBe("streaming");
-
-    sink.push(
-      sse("response.completed", {
-        id: "resp_life",
-        status: "completed",
-        output: [
-          {
-            type: "message",
-            role: "assistant",
-            content: [{ type: "output_text", text: "Z done" }],
-          },
-        ],
-      }),
-    );
-    sink.close();
-    await tick();
-    await tick();
-
-    const blocks = useChatStore.getState().blocks;
-    // response_end is force-flushed before the terminal side effects, so
-    // the lifecycle markers bracket the content in order.
-    expect(blocks[0]!.type).toBe("response_start");
-    expect(blocks.at(-1)!.type).toBe("response_end");
-    // activeResponse settled to completed and the send flag cleared —
-    // the response_end branch ran after the buffer was flushed.
-    expect(useChatStore.getState().activeResponse?.state).toBe("completed");
-    expect(useChatStore.getState().status).toBe("idle");
-
-    controller.abort();
-  });
-
-  it("a stale wrapper response_end does NOT downgrade a newer turn's activeResponse", async () => {
-    // Hermes-native first-turn spinner bug: the runner opens an empty wrapper
-    // response that completes AFTER the forwarder's per-turn id (hermes_turn_1)
-    // has already taken over activeResponse. The wrapper's response_end must be
-    // ignored for lifecycle — otherwise it finalizes the LIVE turn to
-    // "completed", stopping its tool cards streaming (the "no spinner" bug).
-    useChatStore.setState({
-      conversationId: "conv_stale",
-      blocks: [],
-      activeResponse: null,
-      status: "idle",
-      sessionStatus: "idle",
-    });
-    const sink = pushableStream();
-    const controller = new AbortController();
-    const manual = manualScheduler();
-    void pumpStreamEvents(
-      "conv_stale",
-      sink.stream,
-      controller,
-      setState,
-      getState,
-      manual.scheduler,
-    );
-
-    // 1) The empty wrapper response opens → activeResponse adopts its id.
-    sink.push(sse("response.created", { id: "resp_wrap", status: "in_progress", output: [] }));
-    await tick();
-    expect(useChatStore.getState().activeResponse).toEqual({
-      responseId: "resp_wrap",
-      state: "streaming",
-      error: null,
-    });
-
-    // 2) The forwarder's per-turn running edge takes over activeResponse.
-    handleSessionEvent({
-      type: "session_status",
-      conversationId: "conv_stale",
-      status: "running",
-      responseId: "hermes_turn_1",
-    });
-    expect(useChatStore.getState().activeResponse).toEqual({
-      responseId: "hermes_turn_1",
-      state: "streaming",
-      error: null,
-    });
-
-    // 3) The stale wrapper completes (empty). Its response_end targets
-    //    resp_wrap, which is no longer the active response, so it must NOT
-    //    touch activeResponse.
-    sink.push(sse("response.completed", { id: "resp_wrap", status: "completed", output: [] }));
-    sink.close();
-    await tick();
-    await tick();
-
-    // The live turn is still streaming — its cards keep their spinner.
-    expect(useChatStore.getState().activeResponse).toEqual({
-      responseId: "hermes_turn_1",
-      state: "streaming",
-      error: null,
-    });
-
-    controller.abort();
-  });
-
-  it("dedupes a stream block whose itemId already exists (snapshot collision)", async () => {
-    // Seed a block as if the snapshot hydrated item "fc_dup" already.
-    const seeded: AnyBlock = {
-      type: "text_done",
-      ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "resp_d", itemId: "fc_dup" },
-      fullText: "seeded",
-      hasCodeBlocks: false,
-    };
-    useChatStore.setState({ conversationId: "conv_dup", blocks: [seeded] });
-    const sink = pushableStream();
-    const controller = new AbortController();
-    const manual = manualScheduler();
-    void pumpStreamEvents(
-      "conv_dup",
-      sink.stream,
-      controller,
-      setState,
-      getState,
-      manual.scheduler,
-    );
-
-    // Stream a function_call output item carrying the SAME item id.
-    sink.push(sse("response.created", { id: "resp_d", status: "in_progress", output: [] }));
-    sink.push(
-      sse("response.output_item.done", {
-        item: {
-          type: "function_call",
-          id: "fc_dup",
-          call_id: "call_1",
-          name: "DoThing",
-          arguments: "{}",
-          response_id: "resp_d",
-        },
-      }),
-    );
-    await tick();
-    manual.fire();
-
-    const withId = useChatStore.getState().blocks.filter((b) => b.ctx.itemId === "fc_dup");
-    // Still exactly one block for "fc_dup": the stream copy was skipped.
-    // If 2, the snapshot-collision dedup regressed and the tool would
-    // render twice.
-    expect(withId).toHaveLength(1);
-    expect(withId[0]!.type).toBe("text_done");
-
-    controller.abort();
-  });
-
-  it("stamps a persisted message's id onto the streamed text in the buffer instead of duplicating it", async () => {
-    // Regression: the relay persists each streamed text segment at a
-    // tool-call boundary and publishes it as output_item.done(message)
-    // so clients learn its store-assigned id (#3146). The tool_call has
-    // already closed the streamed text id-less by then, so the
-    // reducer's open-section dedupe can't catch the event — the pump
-    // must match it back to the streamed text_done by content and stamp
-    // the id in place, not append a second copy.
-    useChatStore.setState({ conversationId: "conv_stamp", blocks: [] });
-    const sink = pushableStream();
-    const controller = new AbortController();
-    const manual = manualScheduler();
-    void pumpStreamEvents(
-      "conv_stamp",
-      sink.stream,
-      controller,
-      setState,
-      getState,
-      manual.scheduler,
-    );
-
-    const segment = "Got it — dispatching to all three vendors now.";
-    sink.push(sse("response.created", { id: "resp_s", status: "in_progress", output: [] }));
-    sink.push(sse("response.output_text.delta", { delta: segment }));
-    // claude-sdk tool call: the reducer closes the streamed text
-    // (id-less text_done) and yields the tool group.
-    sink.push(
-      sse("response.output_item.done", {
-        item: {
-          type: "function_call",
-          id: "fc_s",
-          call_id: "call_s",
-          name: "sys_session_send",
-          arguments: "{}",
-          response_id: "resp_s",
-        },
-      }),
-    );
-    // The relay's mid-turn flush publish: the persisted copy of the
-    // exact text that just streamed.
-    sink.push(
-      sse("response.output_item.done", {
-        item: {
-          id: "msg_seg1",
-          response_id: "resp_s",
-          type: "message",
-          status: "completed",
-          role: "assistant",
-          content: [{ type: "output_text", text: segment }],
-          model: "polly",
-        },
-      }),
-    );
-    await tick();
-    manual.fire();
-
-    const blocks = useChatStore.getState().blocks;
-    const dones = blocks.filter((b) => b.type === "text_done");
-    // Exactly one rendered copy of the segment. If 2, the mid-turn
-    // duplication regressed: the persisted copy appended next to the
-    // streamed one ("◆ agent + same text" after the tool call).
-    expect(dones).toHaveLength(1);
-    expect(dones[0]!.type === "text_done" && dones[0]!.fullText).toBe(segment);
-    // The streamed block now carries the persisted item's id, so
-    // reconnect reconciliation (itemId-keyed) won't splice the
-    // persisted copy in as a duplicate — the original #3146 hole.
-    expect(dones[0]!.ctx.itemId).toBe("msg_seg1");
-    // The text keeps its streamed position ABOVE the tool call; an
-    // appended copy would render below it.
-    const types = blocks.map((b) => b.type);
-    expect(types.indexOf("text_done")).toBeLessThan(types.indexOf("tool_group"));
-
-    controller.abort();
-  });
-
-  it("stamps the persisted message's id onto streamed text already committed to the store", async () => {
-    // Same scenario as above, but the frame flush fires BETWEEN the
-    // tool call and the persisted-message publish, so the id-less
-    // streamed text_done is already in state.blocks (not the frame
-    // buffer) when the message event arrives. The pump must stamp it
-    // in place via the store path.
-    useChatStore.setState({ conversationId: "conv_stamp2", blocks: [] });
-    const sink = pushableStream();
-    const controller = new AbortController();
-    const manual = manualScheduler();
-    void pumpStreamEvents(
-      "conv_stamp2",
-      sink.stream,
-      controller,
-      setState,
-      getState,
-      manual.scheduler,
-    );
-
-    const segment = "All three workers are live. Dispatching now.";
-    sink.push(sse("response.created", { id: "resp_s2", status: "in_progress", output: [] }));
-    sink.push(sse("response.output_text.delta", { delta: segment }));
-    sink.push(
-      sse("response.output_item.done", {
-        item: {
-          type: "function_call",
-          id: "fc_s2",
-          call_id: "call_s2",
-          name: "sys_os_shell",
-          arguments: "{}",
-          response_id: "resp_s2",
-        },
-      }),
-    );
-    await tick();
-    // Commit the buffered id-less text_done + tool_group to the store
-    // before the persisted-message event arrives.
-    manual.fire();
-    const committedAt = useChatStore
-      .getState()
-      .blocks.findIndex((b) => b.type === "text_done" && !b.ctx.itemId);
-    // Setup check: the streamed text committed id-less (the state the
-    // relay's publish must reconcile against).
-    expect(committedAt).toBeGreaterThanOrEqual(0);
-
-    sink.push(
-      sse("response.output_item.done", {
-        item: {
-          id: "msg_seg2",
-          response_id: "resp_s2",
-          type: "message",
-          status: "completed",
-          role: "assistant",
-          content: [{ type: "output_text", text: segment }],
-          model: "polly",
-        },
-      }),
-    );
-    await tick();
-    manual.fire();
-
-    const blocks = useChatStore.getState().blocks;
-    const dones = blocks.filter((b) => b.type === "text_done");
-    // One copy, stamped in place at its original index — not appended.
-    expect(dones).toHaveLength(1);
-    expect(dones[0]!.ctx.itemId).toBe("msg_seg2");
-    expect(blocks.findIndex((b) => b.type === "text_done")).toBe(committedAt);
-
-    controller.abort();
-  });
-
-  it("appends a persisted message whose text never streamed (non-streamed harness)", async () => {
-    // The stamp path must not swallow real content: a message item
-    // whose text has no streamed counterpart (no matching id-less
-    // text_done) is new content and must render.
-    useChatStore.setState({ conversationId: "conv_nostream", blocks: [] });
-    const sink = pushableStream();
-    const controller = new AbortController();
-    const manual = manualScheduler();
-    void pumpStreamEvents(
-      "conv_nostream",
-      sink.stream,
-      controller,
-      setState,
-      getState,
-      manual.scheduler,
-    );
-
-    sink.push(sse("response.created", { id: "resp_ns", status: "in_progress", output: [] }));
-    sink.push(
-      sse("response.output_item.done", {
-        item: {
-          id: "msg_ns",
-          response_id: "resp_ns",
-          type: "message",
-          status: "completed",
-          role: "assistant",
-          content: [{ type: "output_text", text: "Non-streamed reply." }],
-          model: "polly",
-        },
-      }),
-    );
-    await tick();
-    manual.fire();
-
-    const dones = useChatStore.getState().blocks.filter((b) => b.type === "text_done");
-    // The message rendered (no streamed copy existed to stamp). If 0,
-    // the stamp branch wrongly consumed a message with no streamed
-    // counterpart and dropped real content.
-    expect(dones).toHaveLength(1);
-    expect(dones[0]!.type === "text_done" && dones[0]!.fullText).toBe("Non-streamed reply.");
-    expect(dones[0]!.ctx.itemId).toBe("msg_ns");
-
-    controller.abort();
-  });
-
-  it("drops a buffered block whose item a snapshot merge committed before the flush", async () => {
-    useChatStore.setState({ conversationId: "conv_bufdup", blocks: [] });
-    const sink = pushableStream();
-    const controller = new AbortController();
-    const manual = manualScheduler();
-    void pumpStreamEvents(
-      "conv_bufdup",
-      sink.stream,
-      controller,
-      setState,
-      getState,
-      manual.scheduler,
-    );
-
-    // First content flushes synchronously; the function_call lands in the
-    // frame buffer, where the push-time dedupe has already passed it
-    // (nothing was committed under "fc_buf" yet).
-    sink.push(sse("response.created", { id: "resp_bd", status: "in_progress", output: [] }));
-    sink.push(delta("A"));
-    sink.push(
-      sse("response.output_item.done", {
-        item: {
-          type: "function_call",
-          id: "fc_buf",
-          call_id: "call_b",
-          name: "DoThing",
-          arguments: "{}",
-          response_id: "resp_bd",
-        },
-      }),
-    );
-    await tick();
-    expect(manual.pending()).toBe(true);
-    expect(useChatStore.getState().blocks.some((b) => b.ctx.itemId === "fc_buf")).toBe(false);
-
-    // A snapshot merge (bind hydration / reconnect reconcile) commits the
-    // same item while it sits in the buffer — merges read only
-    // `state.blocks`, so they cannot see the buffered copy.
-    const merged: AnyBlock = {
-      type: "text_done",
-      ctx: {
-        agent: null,
-        depth: 0,
-        turn: 0,
-        timestamp: 0,
-        responseId: "resp_bd",
-        itemId: "fc_buf",
-      },
-      fullText: "merged copy",
-      hasCodeBlocks: false,
-    };
-    useChatStore.setState((s) => ({ blocks: [...s.blocks, merged] }));
-
-    // The flush must re-check at commit time and drop the buffered copy —
-    // without that, "fc_buf" renders twice (merge insert + buffer append).
-    manual.fire();
-    const withId = useChatStore.getState().blocks.filter((b) => b.ctx.itemId === "fc_buf");
-    expect(withId).toHaveLength(1);
-    // The committed copy is the merge's, proving the buffered one was dropped.
-    expect(withId[0]!.type).toBe("text_done");
-
-    controller.abort();
-  });
-
-  it("flushes the buffered tail on clean EOF without a response_end", async () => {
-    useChatStore.setState({ conversationId: "conv_eof", blocks: [] });
-    const sink = pushableStream();
-    const controller = new AbortController();
-    const manual = manualScheduler();
-    const done = pumpStreamEvents(
-      "conv_eof",
-      sink.stream,
-      controller,
-      setState,
-      getState,
-      manual.scheduler,
-    );
-
-    // Stream content, then close WITHOUT a response.completed — models an
-    // idle proxy disconnect mid-response. B and C are buffered (A flushed
-    // synchronously as first content) and no frame is ever fired.
-    sink.push(sse("response.created", { id: "resp_eof", status: "in_progress", output: [] }));
-    sink.push(delta("A"));
-    sink.push(delta("B"));
-    sink.push(delta("C"));
-    await tick();
-    expect(useChatStore.getState().blocks.filter((b) => b.type === "text_chunk")).toHaveLength(1);
-    sink.close();
-    await done;
-
-    // The clean-EOF flush committed the buffered tail — all three chunks
-    // present in order. If the buffer were just dropped in `finally`, B
-    // and C (the last tokens of the turn) would be silently lost.
-    const order = useChatStore
-      .getState()
-      .blocks.filter((b): b is Extract<AnyBlock, { type: "text_chunk" }> => b.type === "text_chunk")
-      .map((b) => b.text.trim()[0]);
-    expect(order).toEqual(["A", "B", "C"]);
-  });
-
-  it("lands a pending frame on its OWN conversation, never the visible one", async () => {
-    // A buffered frame that fires after the user switches away must not paint
-    // onto the newly-visible conversation. That used to be enforced by flush()
-    // bailing on a conversationId mismatch — and it dropped the blocks. Now the
-    // buffer belongs to conv_old's entry, so the blocks are kept AND the visible
-    // conversation is untouched.
-    const { set: setOld, get: getOld } = bindConversationForTest("conv_old");
-    const sink = pushableStream();
-    const controller = new AbortController();
-    const manual = manualScheduler();
-    void pumpStreamEvents("conv_old", sink.stream, controller, setOld, getOld, manual.scheduler);
-
-    sink.push(sse("response.created", { id: "resp_old", status: "in_progress", output: [] }));
-    sink.push(delta("A")); // first content → sync flush onto conv_old
-    sink.push(delta("B")); // buffered, frame pending
-    sink.push(delta("C")); // buffered, frame pending
-    await tick();
-    expect(manual.pending()).toBe(true);
-
-    // The user navigates to another conversation. conv_old keeps its stream.
-    bindConversationForTest("conv_new");
-
-    manual.fire();
-    expect(useChatStore.getState().conversationId).toBe("conv_new");
-    // conv_new is untouched...
-    expect(useChatStore.getState().blocks).toEqual([]);
-    // ...and conv_old kept its own buffered output rather than discarding it.
-    expect(getOld().blocks.length).toBeGreaterThan(0);
-  });
-});
-
-describe("chatStore — pumpStreamEvents end reasons", () => {
-  const setState = useChatStore.setState as unknown as Parameters<typeof pumpStreamEvents>[3];
-  const getState = useChatStore.getState as unknown as Parameters<typeof pumpStreamEvents>[4];
-  // Commit synchronously so each pushed frame lands without waiting a frame.
-  const immediate: FrameScheduler = { schedule: (cb) => cb(), cancel: () => {} };
-
-  it("returns 'server_closed' when the stream ends with the [DONE] sentinel", async () => {
-    useChatStore.setState({ conversationId: "conv_done", blocks: [] });
-    const sink = pushableStream();
-    const done = pumpStreamEvents(
-      "conv_done",
-      sink.stream,
-      new AbortController(),
-      setState,
-      getState,
-      immediate,
-    );
-    sink.push("data: [DONE]\n\n");
-    sink.close();
-    // [DONE] = deliberate server close → the loop must NOT reconnect.
-    expect(await done).toBe("server_closed");
-  });
-
-  it("returns 'dropped' when the byte stream closes without [DONE]", async () => {
-    useChatStore.setState({ conversationId: "conv_eof2", blocks: [] });
-    const sink = pushableStream();
-    const done = pumpStreamEvents(
-      "conv_eof2",
-      sink.stream,
-      new AbortController(),
-      setState,
-      getState,
-      immediate,
-    );
-    sink.close();
-    // Bare close (idle proxy FIN) reads as a transport drop → reconnectable.
-    expect(await done).toBe("dropped");
-  });
-
-  it("returns 'dropped' when the stream errors (e.g. net::ERR_HTTP2_PROTOCOL_ERROR)", async () => {
-    useChatStore.setState({ conversationId: "conv_err", blocks: [] });
-    const sink = pushableStream();
-    const done = pumpStreamEvents(
-      "conv_err",
-      sink.stream,
-      new AbortController(),
-      setState,
-      getState,
-      immediate,
-    );
-    sink.error(new Error("net::ERR_HTTP2_PROTOCOL_ERROR"));
-    expect(await done).toBe("dropped");
-  });
-
-  it("leaves session lifecycle untouched on a dropped connection", async () => {
-    // Model a turn in flight. The pump must NOT flip it to failed on a
-    // drop — the reconnect loop owns lifecycle, so a recycle stays silent.
-    useChatStore.setState({
-      conversationId: "conv_keep",
-      blocks: [],
-      status: "streaming",
-      sessionStatus: "running",
-      activeResponse: { responseId: "resp_k", state: "streaming", error: null },
-    });
-    const sink = pushableStream();
-    const done = pumpStreamEvents(
-      "conv_keep",
-      sink.stream,
-      new AbortController(),
-      setState,
-      getState,
-      immediate,
-    );
-    sink.error();
-    expect(await done).toBe("dropped");
-    const st = useChatStore.getState();
-    expect(st.sessionStatus).toBe("running");
-    expect(st.status).toBe("streaming");
-    expect(st.activeResponse).toEqual({ responseId: "resp_k", state: "streaming", error: null });
-  });
-
-  it("keeps pumping when the user switches to another conversation", async () => {
-    // Switching away used to end the pump ("switched"), because one shared
-    // `blocks` array meant a background pump would corrupt the visible
-    // transcript. Each conversation now owns its state, so backgrounding is not
-    // a reason to stop — it is the entire feature. Only disposal ends the pump.
-    const { set: setA, get: getA } = bindConversationForTest("conv_sw_a");
-    const sink = pushableStream();
-    const done = pumpStreamEvents(
-      "conv_sw_a",
-      sink.stream,
-      new AbortController(),
-      setA,
-      getA,
-      immediate,
-    );
-    sink.push(sse("response.created", { id: "resp_sw", status: "in_progress", output: [] }));
-    await tick();
-    bindConversationForTest("conv_sw_b");
-    // A 34-char + trailing-space delta flushes a chunk, so the next for-await
-    // iteration runs the pump's liveness guard — which conv_sw_a still passes.
-    sink.push(sse("response.output_text.delta", { delta: `${"z".repeat(34)} ` }));
-    await tick();
-    // Still running: the delta landed on conv_sw_a, not on the visible one.
-    expect(getA().blocks.length).toBeGreaterThan(0);
-    expect(useChatStore.getState().blocks).toEqual([]);
-    sink.push("data: [DONE]\n\n");
-    sink.close();
-    expect(await done).toBe("server_closed");
-  });
-
-  it("returns 'switched' once its conversation is evicted", async () => {
-    // The end reason survives for the case it now describes: the entry is gone
-    // (evicted or deleted), so there is nowhere to write and nothing to reopen.
-    const { set: setA, get: getA } = bindConversationForTest("conv_sw_gone");
-    const sink = pushableStream();
-    const done = pumpStreamEvents(
-      "conv_sw_gone",
-      sink.stream,
-      new AbortController(),
-      setA,
-      getA,
-      immediate,
-    );
-    sink.push(sse("response.created", { id: "resp_sw", status: "in_progress", output: [] }));
-    await tick();
-    releaseConversation("conv_sw_gone");
-    sink.push(sse("response.output_text.delta", { delta: `${"z".repeat(34)} ` }));
-    expect(await done).toBe("switched");
-  });
-
-  it("returns 'aborted' when the controller aborts mid-stream", async () => {
-    const controller = new AbortController();
-    useChatStore.setState({ conversationId: "conv_abrt2", blocks: [] });
-    const sink = pushableStream();
-    const done = pumpStreamEvents(
-      "conv_abrt2",
-      sink.stream,
-      controller,
-      setState,
-      getState,
-      immediate,
-    );
-    sink.push(sse("response.created", { id: "resp_abrt", status: "in_progress", output: [] }));
-    await tick();
-    controller.abort();
-    sink.push(sse("response.output_text.delta", { delta: `${"z".repeat(34)} ` }));
-    expect(await done).toBe("aborted");
   });
 });
 
@@ -17036,6 +9328,154 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     return userMessage(`${prefix}_${idx.toString().padStart(4, "0")}`, `${prefix} ${idx}`);
   }
 
+  it.each([
+    { fetched: "with a visible anchor", fetchedCount: 2 },
+    { fetched: "hidden only", fetchedCount: 1 },
+  ])(
+    "keeps fetched history before a reconnect page that overlaps only live items ($fetched)",
+    async ({ fetchedCount }) => {
+      const [hidden, anchor] = [{ ...gapUser("hidden", 0), is_meta: true }, gapUser("anchor", 0)];
+      // More than a page arrived over the live stream: rendered, but never fetched.
+      const live = Array.from({ length: SESSION_HISTORY_PAGE_SIZE + 5 }, (_, i) =>
+        gapUser("live", i),
+      );
+      const gap = gapUser("gap", 0);
+      // Streamed after the reconnect page was read, so the page doesn't have it.
+      const late = gapUser("late", 0);
+      seedSession("conv_live_gap", [hidden, anchor, ...live]);
+      const sinks = routeStreamOpens();
+      const controller = new AbortController();
+      useChatStore.setState({
+        conversationId: "conv_live_gap",
+        abortController: controller,
+        blocks: itemsToBlocks([hidden, anchor, ...live, late]),
+        loadedItemIds: [hidden.id, anchor.id].slice(0, fetchedCount),
+        hasMoreHistory: false,
+        oldestItemId: hidden.id,
+      });
+      const loop = startStreamPump("conv_live_gap", controller, setState, getState);
+      await drainAsync();
+      seedSessionItems("conv_live_gap", [hidden, anchor, ...live, gap]);
+      sinks[0]!.error();
+      await drainAsync();
+      expect(sinks).toHaveLength(2);
+
+      const state = useChatStore.getState();
+      expect(state.loadedItemIds).toEqual([hidden, anchor, ...live, gap].map((item) => item.id));
+      const placed = withUncommittedUserBubbles(
+        buildBubbles(state.blocks, state.activeResponse),
+        [],
+        [
+          {
+            pendingId: "pending_first",
+            content: [],
+            precedingItemIds: [hidden.id],
+            followingItemIds: [anchor.id],
+          },
+        ],
+        null,
+        [],
+        orderedTranscriptItemIds(state.loadedItemIds, state.blocks),
+      );
+      expect(
+        placed.slice(0, 2).map((bubble) => (bubble.kind === "user" ? bubble.itemId : null)),
+      ).toEqual(["pending_first", anchor.id]);
+
+      const last = sinks[1]!;
+      last.push("data: [DONE]\n\n");
+      last.close();
+      await drainAsync(2);
+      await loop;
+    },
+  );
+
+  it("keeps a streamed thought exactly once when its answer is still streaming across a reconnect", async () => {
+    const question = gapUser("question", 0);
+    const thought = {
+      id: "rs_gap",
+      type: "reasoning",
+      status: "completed",
+      response_id: "resp_gap",
+      content: [{ type: "reasoning_text", text: "plan the answer\n" }],
+      summary: [],
+    } as ConversationItem;
+    seedSession("conv_thought_gap", [question]);
+    const sinks = routeStreamOpens();
+    const controller = new AbortController();
+    useChatStore.setState({
+      conversationId: "conv_thought_gap",
+      abortController: controller,
+      blocks: itemsToBlocks([question]),
+    });
+    const loop = startStreamPump("conv_thought_gap", controller, setState, getState);
+    await drainAsync();
+    const first = sinks[0]!;
+    first.push(sse("response.created", { id: "resp_gap", status: "in_progress", output: [] }));
+    first.push(sse("response.reasoning.started", {}));
+    first.push(sse("response.reasoning_text.delta", { delta: "plan the answer\n" }));
+    first.push(sse("response.output_item.done", { item: thought }));
+    first.push(sse("response.output_text.delta", { delta: "Answer so far" }));
+    await drainAsync();
+    expect(useChatStore.getState().activeResponse?.state).toBe("streaming");
+
+    // The answer is still streaming when the connection drops; history now holds the thought.
+    seedSessionItems("conv_thought_gap", [question, thought]);
+    first.error();
+    await drainAsync();
+    expect(sinks).toHaveLength(2);
+    const thoughts = useChatStore
+      .getState()
+      .blocks.filter(
+        (block) =>
+          (block.type === "reasoning_chunk" && block.text.includes("plan the answer")) ||
+          (block.type === "reasoning_block" && block.reasoningText.includes("plan the answer")),
+      );
+    expect(thoughts).toHaveLength(1);
+
+    const last = sinks[1]!;
+    last.push("data: [DONE]\n\n");
+    last.close();
+    await drainAsync(2);
+    await loop;
+  });
+
+  it.each([5, 100])(
+    "retains hidden item ids after a reconnect gap of %i items",
+    async (gapLength) => {
+      const preGap = Array.from({ length: 30 }, (_, index) => gapUser("pre_hidden", index));
+      const windowItems = preGap.slice(-SESSION_HISTORY_PAGE_SIZE);
+      seedSession("conv_hidden_gap", preGap);
+      const sinks = routeStreamOpens();
+      const controller = new AbortController();
+      useChatStore.setState({
+        conversationId: "conv_hidden_gap",
+        abortController: controller,
+        blocks: itemsToBlocks(windowItems),
+        loadedItemIds: windowItems.map((item) => item.id),
+        hasMoreHistory: true,
+        oldestItemId: windowItems[0]!.id,
+      });
+      const loop = startStreamPump("conv_hidden_gap", controller, setState, getState);
+      await drainAsync();
+      const gap = Array.from({ length: gapLength }, (_, index) => ({
+        ...gapUser("gap_hidden", index),
+        ...(index === gapLength - 2 ? { is_meta: true } : {}),
+      }));
+      seedSessionItems("conv_hidden_gap", [...preGap, ...gap]);
+      sinks[0]!.error();
+      await drainAsync();
+      const expected = gapLength > 80 ? gap.slice(-INITIAL_WINDOW_ITEMS) : [...windowItems, ...gap];
+      expect(useChatStore.getState().loadedItemIds).toEqual(expected.map((item) => item.id));
+      expect(
+        useChatStore.getState().blocks.some((block) => block.ctx.itemId === gap.at(-2)!.id),
+      ).toBe(false);
+      sinks[1]!.push("data: [DONE]\n\n");
+      sinks[1]!.close();
+      await drainAsync(2);
+      await loop;
+    },
+  );
+
   it("backfills a multi-page disconnect gap until it reaches the rendered transcript", async () => {
     // 30 committed items; the rendered window is the newest 20.
     const preGap = Array.from({ length: 30 }, (_, i) => gapUser("pre", i));
@@ -17073,6 +9513,76 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     // Backfill is not a re-hydrate: the scroll-up cursor is untouched.
     expect(state.oldestItemId).toBe(windowItems[0]!.id);
     expect(state.hasMoreHistory).toBe(true);
+
+    const last = sinks[1]!;
+    last.push("data: [DONE]\n\n");
+    last.close();
+    await drainAsync(2);
+    await loop;
+  });
+
+  it("keeps one row per tool call when a backfill re-reads calls the stream showed", async () => {
+    // The stream names tool items by provisional ids; the saved items carry their own.
+    const before = userMessage("resp_tool_gap_pre", "brief the worker");
+    seedSession("conv_tool_gap", [before]);
+    const sinks = routeStreamOpens();
+    const controller = new AbortController();
+    useChatStore.setState({
+      conversationId: "conv_tool_gap",
+      abortController: controller,
+      blocks: itemsToBlocks([before]),
+    });
+
+    const loop = startStreamPump("conv_tool_gap", controller, setState, getState);
+    await drainAsync();
+    const name = "sys_session_message";
+    const args = '{"session_id":"s_worker","message":"Reproduce the bug."}';
+    const live = sinks[0]!;
+    live.push(sse("response.created", { id: "resp_tool_gap", status: "in_progress", output: [] }));
+    live.push(
+      sse("response.output_item.done", {
+        item: { id: "fc_live", type: "function_call", call_id: "call_send", name, arguments: args },
+      }),
+    );
+    live.push(
+      sse("response.output_item.done", {
+        item: {
+          id: "fco_live",
+          type: "function_call_output",
+          response_id: "resp_tool_gap",
+          call_id: "call_send",
+          output: '{"queued": true}',
+        },
+      }),
+    );
+    live.push(sse("response.completed", { id: "resp_tool_gap", status: "completed", output: [] }));
+    await drainAsync();
+
+    const savedCall: ConversationItem = {
+      id: "item_call",
+      response_id: "resp_tool_gap",
+      type: "function_call",
+      status: "completed",
+      name,
+      arguments: args,
+      call_id: "call_send",
+    };
+    const savedOutput: ConversationItem = {
+      id: "item_output",
+      response_id: "resp_tool_gap",
+      type: "function_call_output",
+      status: "completed",
+      call_id: "call_send",
+      output: '{"queued": true}',
+    };
+    seedSessionItems("conv_tool_gap", [before, savedCall, savedOutput]);
+    live.error();
+    await drainAsync();
+    expect(sinks).toHaveLength(2);
+
+    const blocks = useChatStore.getState().blocks;
+    expect(blocks.filter((b) => b.type === "tool_group")).toHaveLength(1);
+    expect(blocks.filter((b) => b.type === "tool_result")).toHaveLength(1);
 
     const last = sinks[1]!;
     last.push("data: [DONE]\n\n");
@@ -17123,7 +9633,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     // Scroll-up still pages from the window's top, one page at a time.
     await useChatStore.getState().loadMoreHistory();
     expect(useChatStore.getState().blocks.map((b) => b.ctx.itemId)).toEqual(
-      [...preGap.slice(-SESSION_HISTORY_PAGE_SIZE), ...gap].map((item) => item.id),
+      [...preGap.slice(-OLDER_HISTORY_PAGE_ITEMS), ...gap].map((item) => item.id),
     );
 
     const last = sinks[1]!;
@@ -17132,6 +9642,97 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     await drainAsync(2);
     await loop;
   });
+
+  it.each([
+    {
+      path: "ordinary backfill",
+      gapLength: 5,
+      submission: { pending_id: "pending_shell", stable_id: "a".repeat(32) },
+      clears: true,
+    },
+    {
+      path: "the fresh-window fallback",
+      gapLength: 100,
+      submission: { pending_id: "pending_shell" },
+      clears: true,
+    },
+    { path: "legacy history", gapLength: 5, submission: undefined, clears: false },
+    { path: "direct terminal history", gapLength: 100, submission: {}, clears: false },
+    {
+      path: "an input before the fresh history window",
+      gapLength: 101,
+      submission: { pending_id: "pending_shell" },
+      clears: false,
+      shellFirst: true,
+    },
+  ])(
+    "recovers a shell submission by identity through $path",
+    async ({ gapLength, submission, clears, ...placement }) => {
+      const id = `conv_shell_identity_${gapLength}`;
+      const preGap = Array.from({ length: 30 }, (_, i) => gapUser("pre", i));
+      const windowItems = preGap.slice(-SESSION_HISTORY_PAGE_SIZE);
+      seedSession(id, preGap);
+      const sinks = routeStreamOpens();
+      const controller = new AbortController();
+      const queued = (tempId: string) => ({
+        tempId,
+        content: [{ type: "input_text" as const, text: "!ls" }],
+      });
+      const later = queued("pending_later");
+      const pending = [queued("pending_shell"), later];
+      useChatStore.setState({
+        conversationId: id,
+        abortController: controller,
+        isNativeTerminalSession: true,
+        blocks: itemsToBlocks(windowItems),
+        pendingUserMessages: pending,
+        hasMoreHistory: true,
+        oldestItemId: windowItems[0]!.id,
+      });
+      const loop = startStreamPump(id, controller, setState, getState);
+      await drainAsync();
+      const shell: ConversationItem = {
+        id: "shell_gap",
+        response_id: "resp_shell",
+        status: "completed",
+        type: "terminal_command",
+        kind: "input",
+        input: "ls",
+        submission,
+      };
+      const gap = Array.from({ length: gapLength - 1 }, (_, i) => ({
+        ...gapUser("gap", i),
+        role: "assistant" as const,
+      }));
+      const shellFirst = "shellFirst" in placement && placement.shellFirst;
+      seedSessionItems(id, [...preGap, ...(shellFirst ? [shell, ...gap] : [...gap, shell])]);
+      sinks[0]!.error();
+      await drainAsync();
+      const expected = clears ? [later] : pending;
+      expect(useChatStore.getState().pendingUserMessages).toEqual(expected);
+      expect(useChatStore.getState().blocks.filter((b) => b.ctx.itemId === shell.id)).toHaveLength(
+        shellFirst ? 0 : 1,
+      );
+      if (shellFirst) {
+        await useChatStore.getState().loadMoreHistory();
+        expect(useChatStore.getState().blocks.some((b) => b.ctx.itemId === shell.id)).toBe(true);
+        expect(useChatStore.getState().pendingUserMessages).toEqual(pending);
+      }
+      if (clears)
+        handleSessionEvent({
+          type: "session_input_consumed",
+          itemId: "legacy_shell",
+          itemType: "message",
+          clearedPendingId: "pending_shell",
+          data: { role: "user", content: [{ type: "input_text", text: "!ls" }] },
+        });
+      expect(useChatStore.getState().pendingUserMessages).toEqual(expected);
+      sinks[1]!.push("data: [DONE]\n\n");
+      sinks[1]!.close();
+      await drainAsync(2);
+      await loop;
+    },
+  );
 
   it.each([
     { path: "ordinary backfill", gapLength: 5 },
@@ -17795,6 +10396,13 @@ describe("chatStore — startStreamPump reconnect loop", () => {
      * snapshot; `pendingFirstOpenFor` parks that session's first open pre-headers,
      * and `failFirstOpenFor` answers it with a 503.
      */
+    // A hostless open carries the client's own random key.
+    const CLIENT_KEY_RE = /^[0-9a-f]{32}$/;
+    function routeLabel(key: string | null): string {
+      if (key === null) return "none";
+      return CLIENT_KEY_RE.test(key) ? "client" : key;
+    }
+
     function routeKeyedStreamOpens(
       opts: {
         snapshotExtras?: Map<string, Record<string, unknown>>;
@@ -17814,7 +10422,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
         if (streamMatch) {
           const open: StreamOpen = { headers: new Headers(init?.headers), aborted: false };
           opens.push(open);
-          log.push(`open:${open.headers.get(SLICE_KEY) ?? "none"}`);
+          log.push(`open:${routeLabel(open.headers.get(SLICE_KEY))}`);
           if (opts.failFirstOpenFor === streamMatch[1] && !firstOpenFailed) {
             firstOpenFailed = true;
             return mockResponse({}, { ok: false, status: 503 });
@@ -17882,8 +10490,8 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       await loop;
     }
 
-    // `isDatabricksWorkspace()` gates slice-key routing. The standalone build
-    // never keys a request, so there the rebind has nothing to correct.
+    // Keyed routing is only enabled in workspace mode. Elsewhere no request is
+    // keyed, so the rebind has nothing to correct.
     function workspaceMode(): void {
       vi.stubEnv("VITE_DATABRICKS_WORKSPACE", "true");
     }
@@ -17904,8 +10512,8 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       const loop = startStreamPump(id, controller, setState, getState);
       await drainAsync();
       expect(route.opens).toHaveLength(1);
-      // Opened before the host was known: keyless, to the default replica.
-      expect(route.opens[0]!.headers.has(SLICE_KEY)).toBe(false);
+      // Opened before the host was known: on the client key.
+      expect(route.opens[0]!.headers.get(SLICE_KEY)).toMatch(CLIENT_KEY_RE);
 
       // Bytes are flowing, so no stale or stall path could explain a recycle.
       route.sinks[0]!.push(sse("session.heartbeat", {}));
@@ -17952,7 +10560,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
 
       const loop = startStreamPump(id, controller, setState, getState);
       await drainAsync();
-      expect(route.log).toEqual(["open:none"]);
+      expect(route.log).toEqual(["open:client"]);
 
       // The message was dispatched on the owning replica while this stream sat
       // on the wrong one: its commit and the reply never arrived here.
@@ -17964,7 +10572,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       await drainAsync(50);
 
       expect(route.log.filter((entry) => entry.startsWith("open:"))).toEqual([
-        "open:none",
+        "open:client",
         "open:host_b",
       ]);
       const reopenedAt = route.log.indexOf("open:host_b");
@@ -17996,7 +10604,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       const loop = startStreamPump(id, controller, setState, getState);
       await drainAsync();
       // The keyless open's headers never arrive: nothing has connected yet.
-      expect(route.log).toEqual(["open:none"]);
+      expect(route.log).toEqual(["open:client"]);
       expect(route.sinks).toHaveLength(0);
 
       const committed = userMessage("pend_gap", "only once");
@@ -18041,7 +10649,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       const loop = startStreamPump(id, controller, setState, getState);
       await drainAsync();
       // The keyless open failed; the first backoff (125-250 ms) is pending.
-      expect(route.log).toEqual(["open:none"]);
+      expect(route.log).toEqual(["open:client"]);
 
       const committed = userMessage("backoff_gap", "only once");
       const reply = assistantMessage("backoff_gap", "the reply");
@@ -18052,7 +10660,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       await drainAsync(50);
 
       expect(route.log.filter((entry) => entry.startsWith("open:"))).toEqual([
-        "open:none",
+        "open:client",
         "open:host_b",
       ]);
       // No attempt was live to recycle, but the host still changed after the
@@ -18084,7 +10692,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       const loop = startStreamPump(child, controller, setState, getState);
       await drainAsync();
       expect(route.opens).toHaveLength(1);
-      expect(route.opens[0]!.headers.has(SLICE_KEY)).toBe(false);
+      expect(route.opens[0]!.headers.get(SLICE_KEY)).toMatch(CLIENT_KEY_RE);
 
       // The child keys by its nearest host-bound ancestor.
       setSessionHost(parent, "host_p");
@@ -18117,7 +10725,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       await drainAsync();
       expect(route.opens).toHaveLength(1);
       // No parent link yet, so the child resolves no host of its own.
-      expect(route.opens[0]!.headers.has(SLICE_KEY)).toBe(false);
+      expect(route.opens[0]!.headers.get(SLICE_KEY)).toMatch(CLIENT_KEY_RE);
 
       // A cold /c/<child> open learns the parent from the child's own snapshot
       // after the parent's host is already on the map.
@@ -18217,7 +10825,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       setSessionHost(id, null);
     });
 
-    it("stays inert outside a Databricks workspace", async () => {
+    it("stays inert outside workspace mode", async () => {
       const id = "conv_rekey_standalone";
       seedSession(id, []);
       const route = routeKeyedStreamOpens();
@@ -18296,8 +10904,36 @@ describe("pending initial prompt transport", () => {
     expect(consumePendingInitialPrompt("conv_abc")).toBeNull();
   });
 
+  it("keeps stashed prompts in order, and a returned one goes back to the front", () => {
+    setPendingInitialPrompt("conv_order", { text: "one", skill: null });
+    setPendingInitialPrompt("conv_order", { text: "two", skill: null });
+    const one = consumePendingInitialPrompt("conv_order");
+    setPendingInitialPrompt("conv_order", { text: "three", skill: null });
+    returnPendingInitialPrompt("conv_order", one!);
+    expect(consumePendingInitialPrompt("conv_order")?.text).toBe("one");
+    expect(consumePendingInitialPrompt("conv_order")?.text).toBe("two");
+    expect(consumePendingInitialPrompt("conv_order")?.text).toBe("three");
+    expect(consumePendingInitialPrompt("conv_order")).toBeNull();
+  });
+
   it("returns null for a conversation with no pending prompt", () => {
     expect(consumePendingInitialPrompt("conv_never_set")).toBeNull();
+  });
+
+  it("tells a page's listener about prompts stashed for its conversation, until it unsubscribes", () => {
+    const heard: string[] = [];
+    const stop = onPendingInitialPrompt("conv_listened", () => heard.push("conv_listened"));
+    expect(isListeningForInitialPrompt("conv_listened")).toBe(true);
+    expect(isListeningForInitialPrompt("conv_other")).toBe(false);
+    setPendingInitialPrompt("conv_listened", { text: "first", skill: null });
+    setPendingInitialPrompt("conv_other", { text: "elsewhere", skill: null });
+    stop();
+    expect(isListeningForInitialPrompt("conv_listened")).toBe(false);
+    setPendingInitialPrompt("conv_listened", { text: "second", skill: null });
+    expect(heard).toEqual(["conv_listened"]);
+    expect(consumePendingInitialPrompt("conv_listened")?.text).toBe("first");
+    expect(consumePendingInitialPrompt("conv_listened")?.text).toBe("second");
+    expect(consumePendingInitialPrompt("conv_other")).toEqual({ text: "elsewhere", skill: null });
   });
 
   it("ignores a blank prompt so a blank message never auto-sends", () => {
@@ -18472,6 +11108,137 @@ describe("chatStore — live delta streaming (claude-native)", () => {
     expect(useChatStore.getState().blocks.filter((b) => b.type === "text_chunk")).toEqual([]);
 
     controller.abort();
+  });
+
+  it("keeps every chunk in order when a frame's chunks commit together", async () => {
+    useChatStore.setState({
+      conversationId: "conv_live_order",
+      blocks: [],
+      isNativeTerminalSession: true,
+    });
+    const { sink, controller, manual } = startPump("conv_live_order");
+    sink.push(sse("response.created", { id: "resp_o", status: "in_progress", output: [] }));
+    const chunks = ["# Title\n\n", "- one ", "- two ", "```py\n", "x = 1\n", "```\n"];
+    chunks.forEach((chunk, index) => sink.push(nativeDelta("m1", index, chunk, false)));
+    await tick();
+    manual.fire();
+
+    expect(provisional()).toMatchObject({
+      fullText: chunks.join(""),
+      streamIndex: chunks.length - 1,
+      hasCodeBlocks: true,
+    });
+    expect(provisional()?.previewInterrupted).toBeUndefined();
+
+    sink.push(nativeDelta("m1", chunks.length, "done", true));
+    await tick();
+    expect(provisional()?.fullText).toBe(`${chunks.join("")}done`);
+    controller.abort();
+  });
+
+  it("commits a frame's later chunks in one store update", async () => {
+    useChatStore.setState({
+      conversationId: "conv_live_frame",
+      blocks: [],
+      isNativeTerminalSession: true,
+    });
+    const { sink, controller, manual } = startPump("conv_live_frame");
+    sink.push(nativeDelta("m1", 0, "a ", false));
+    await tick();
+    // The first chunk paints without waiting for a frame.
+    expect(provisional()?.fullText).toBe("a ");
+
+    let commits = 0;
+    const unsubscribe = useChatStore.subscribe(() => {
+      commits += 1;
+    });
+    for (const [index, chunk] of ["b ", "c ", "d "].entries()) {
+      sink.push(nativeDelta("m1", index + 1, chunk, false));
+    }
+    await tick();
+    expect(commits).toBe(0);
+    manual.fire();
+    unsubscribe();
+    expect(commits).toBe(1);
+    expect(provisional()?.fullText).toBe("a b c d ");
+    controller.abort();
+  });
+
+  it("lands buffered chunks before the authoritative item replaces the preview", async () => {
+    useChatStore.setState({
+      conversationId: "conv_live_buffered_done",
+      blocks: [],
+      isNativeTerminalSession: true,
+    });
+    const { sink, controller, manual } = startPump("conv_live_buffered_done");
+    sink.push(sse("response.created", { id: "resp_d", status: "in_progress", output: [] }));
+    sink.push(nativeDelta("m1", 0, "one ", false));
+    sink.push(nativeDelta("m1", 1, "two ", false));
+    sink.push(nativeDelta("m1", 2, "three", false));
+    const seen: string[] = [];
+    const unsubscribe = useChatStore.subscribe(() => {
+      const text = provisional()?.fullText;
+      if (text !== undefined) seen.push(text);
+    });
+    sink.push(messageDone("ci_1", "resp_d", "one two three", "m1"));
+    await tick();
+    manual.fire();
+    unsubscribe();
+
+    // The buffered chunks land before the item, which replaces the preview
+    // without a later frame recreating it.
+    expect(seen).toContain("one two three");
+    expect(provisional()).toBeUndefined();
+    const text = useChatStore.getState().blocks.filter((b) => b.type === "text_done");
+    expect(text).toHaveLength(1);
+    expect(text[0]).toMatchObject({ ctx: { itemId: "ci_1" }, fullText: "one two three" });
+    controller.abort();
+  });
+
+  it("shows the text before an approval card without waiting for a frame", async () => {
+    useChatStore.setState({
+      conversationId: "conv_live_card",
+      blocks: [],
+      isNativeTerminalSession: true,
+    });
+    const { sink, controller } = startPump("conv_live_card");
+    sink.push(sse("response.created", { id: "resp_c", status: "in_progress", output: [] }));
+    sink.push(nativeDelta("m1", 0, "a ", false));
+    sink.push(nativeDelta("m1", 1, "b ", false));
+    sink.push(nativeDelta("m1", 2, "c ", false));
+    sink.push(elicitationReq("elicit_card"));
+    await tick();
+
+    // No frame has fired: the card's arrival alone must land the text before it.
+    const blocks = useChatStore.getState().blocks;
+    const textAt = blocks.findIndex((b) => b.ctx.itemId === "live:m1");
+    const cardAt = blocks.findIndex((b) => b.type === "elicitation");
+    expect(provisional()?.fullText).toBe("a b c ");
+    expect(cardAt).toBeGreaterThan(-1);
+    expect(textAt).toBeLessThan(cardAt);
+    controller.abort();
+  });
+
+  it("never lands a released conversation's chunks in the one bound after it", async () => {
+    useChatStore.setState({
+      conversationId: "conv_live_released",
+      blocks: [],
+      isNativeTerminalSession: true,
+    });
+    const { sink, controller, manual } = startPump("conv_live_released");
+    sink.push(sse("response.created", { id: "resp_r", status: "in_progress", output: [] }));
+    sink.push(nativeDelta("m1", 0, "a ", false));
+    sink.push(nativeDelta("m1", 1, "b ", false));
+    await tick();
+
+    conversationRegistry.release("conv_live_released");
+    useChatStore.setState({ conversationId: "conv_live_next", blocks: [] });
+    manual.fire();
+    controller.abort();
+    await tick();
+
+    expect(useChatStore.getState().conversationId).toBe("conv_live_next");
+    expect(provisional()).toBeUndefined();
   });
 
   it("marks a skipped native chunk until the authoritative message arrives", async () => {
@@ -19353,6 +12120,22 @@ describe("chatStore — elicitations across stream drops and re-publishes", () =
     });
   }
 
+  function codexCommandReqFrame(id: string, command: string, prefix: string[]): string {
+    return sse("response.elicitation_request", {
+      elicitation_id: id,
+      params: {
+        mode: "form",
+        message: `Codex wants to run ${command}`,
+        phase: "codex_command_approval",
+        policy_name: "codex_native_command_approval",
+        content_preview: "",
+        command,
+        execpolicy_amendment: prefix,
+        approval_request_fingerprint: command,
+      },
+    });
+  }
+
   function elicitationCards(): ElicitationBlock[] {
     return useChatStore
       .getState()
@@ -19679,6 +12462,37 @@ describe("chatStore — elicitations across stream drops and re-publishes", () =
 
     await abortLoop(sinks, controller, loop);
   });
+
+  it.each(["pending", "auto_resolved", "responded"] as const)(
+    "replaces a reused Codex command card with the current request (%s)",
+    async (priorStatus) => {
+      seedSession("conv_codex_reuse", []);
+      const { sinks, controller, loop } = await openLoop("conv_codex_reuse");
+
+      sinks[0]!.push(codexCommandReqFrame("elic_reused", "python -m pytest", ["python", "-m"]));
+      await drainAsync();
+      if (priorStatus === "auto_resolved") {
+        sinks[0]!.push(sse("response.elicitation_resolved", { elicitation_id: "elic_reused" }));
+        await drainAsync();
+      } else if (priorStatus === "responded") {
+        await useChatStore.getState().submitApproval("elic_reused", "accept");
+      }
+
+      sinks[0]!.push(codexCommandReqFrame("elic_reused", "sh -c new-command", ["sh", "-c"]));
+      await drainAsync();
+
+      const cards = elicitationCards();
+      expect(cards).toHaveLength(1);
+      expect(cards[0]!.status).toBe("pending");
+      expect(cards[0]!.codexCommand).toMatchObject({
+        command: "sh -c new-command",
+        execPolicyAmendment: ["sh", "-c"],
+        requestFingerprint: "sh -c new-command",
+      });
+
+      await abortLoop(sinks, controller, loop);
+    },
+  );
 
   it("does not clobber an in-flight user verdict with a re-publish", async () => {
     seedSession("conv_verdict", []);
@@ -23235,6 +16049,74 @@ describe("a send cut off by a reload", () => {
     expect(useChatStore.getState().queuedMessages).toHaveLength(1);
     expect(peekQueuedSends("conv_reload").map((send) => send.stableId)).toEqual(["stable_held"]);
   });
+
+  it.each([
+    { identified: true, remaining: "none" },
+    { identified: false, remaining: "none" },
+    { identified: true, remaining: "unsent" },
+    { identified: false, remaining: "unsent" },
+    { identified: true, remaining: "queued" },
+    { identified: false, remaining: "queued" },
+    { identified: false, remaining: "none", delivery: "event" },
+    { identified: false, remaining: "none", delivery: "history" },
+  ])(
+    "filters delivered shells before reload restoration ($identified, $remaining)",
+    async ({ identified, remaining, ...timing }) => {
+      const delivery = "delivery" in timing ? timing.delivery : "snapshot";
+      const stableId = "a".repeat(32);
+      const unresolvedId = "b".repeat(32);
+      const shell: ConversationItem = {
+        id: "terminal_mirror",
+        response_id: "resp_shell",
+        type: "terminal_command",
+        status: "completed",
+        kind: "input",
+        input: "echo hello",
+        submission: { pending_id: "pending_shell", stable_id: stableId },
+      };
+      seedSession("conv_reload", delivery === "snapshot" ? [shell] : []);
+      rememberUnsentSend("conv_reload", { stableId, text: "!echo hello", authorId: "user_a" });
+      const unresolved = { stableId: unresolvedId, text: "still unsent", authorId: "user_a" };
+      if (remaining === "unsent") rememberUnsentSend("conv_reload", unresolved);
+      if (remaining === "queued") rememberQueuedSends("conv_reload", [unresolved]);
+      let identityChanged: (() => void) | undefined;
+      if (!identified) {
+        vi.mocked(getCurrentUserId).mockReturnValue(null);
+        vi.mocked(subscribeIdentity).mockImplementationOnce((listener) => {
+          identityChanged = listener;
+          return () => {};
+        });
+      }
+      await useChatStore.getState().switchTo("conv_reload");
+      if (!identified) {
+        expect(useChatStore.getState().failedSendDraft).toBeNull();
+        if (delivery === "event") {
+          handleSessionEvent({
+            type: "terminal_command",
+            kind: "input",
+            itemId: "terminal_mirror",
+            responseId: "resp_shell",
+            input: "echo hello",
+            stdout: null,
+            stderr: null,
+            submission: { pendingId: "pending_shell", stableId },
+          });
+        } else if (delivery === "history") {
+          useChatStore.setState({ blocks: itemsToBlocks([shell]) });
+        }
+        vi.mocked(getCurrentUserId).mockReturnValue("user_a");
+        identityChanged!();
+      }
+      if (remaining === "none") expect(useChatStore.getState().failedSendDraft).toBeNull();
+      else
+        expect(useChatStore.getState().failedSendDraft).toMatchObject({
+          text: "still unsent",
+          stableId: unresolvedId,
+        });
+      expect(peekUnsentSends("conv_reload")).toEqual([]);
+      expect(peekQueuedSends("conv_reload")).toEqual([]);
+    },
+  );
 
   it("drops a send the snapshot shows persisted", async () => {
     seedSession("conv_reload", [
