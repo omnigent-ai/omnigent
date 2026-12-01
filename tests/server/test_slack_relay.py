@@ -298,6 +298,7 @@ def test_a_responder_is_told_to_answer_only_the_question_and_hand_work_to_the_le
     text = " ".join(turn.split())
     assert "Write the reply for the person who asked, in plain words" in text
     assert "don't mention other tickets, people, sign-offs or project work" in text
+    assert "may have nothing to do with the project's recent work" in text
     assert 'sys_session_message(session_id="lead"' in text
     assert "Don't describe your own process, instructions or tools" in text
     assert "Pass needs_response=true only when your reply asks the thread's author" in text
