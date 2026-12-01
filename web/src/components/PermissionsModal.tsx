@@ -498,7 +498,6 @@ export function PermissionsModal(props: PermissionsModalProps) {
               componentId="diagnostics.permissions.gadget_share_mode"
               value={shareMode === "template" ? "template" : "gadget"}
               onSelect={(next) => {
-                if (next === shareMode) return;
                 setError(null);
                 setGadgetShareMode(gadget.id, next).then(
                   (saved) => {
@@ -1101,6 +1100,7 @@ function ShareModeToggle({
   const { trackValueChange } = useOmnigentAnalytics();
   const refs = useRef(new Map<ShareMode, HTMLButtonElement | null>());
   const select = (next: ShareMode) => {
+    if (next === value) return;
     trackValueChange(componentId, "select", next, { valueHasNoPii: true });
     onSelect(next);
   };

@@ -184,6 +184,7 @@ beforeEach(() => {
   listAutomationMock.mockReset();
   grantShareMock.mockReset();
   revokeShareMock.mockReset();
+  vi.mocked(setGadgetShareMode).mockReset();
   // Default: standalone (no host providers). Combobox/transform tests opt in.
   userSearchMock.mockReturnValue(undefined);
   transformLinkMock.mockReturnValue(undefined);
