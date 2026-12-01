@@ -363,9 +363,9 @@ jobs:
           root = ElementTree.parse(Path("artifacts/seatbelt-containment.xml")).getroot()
           cases = root.findall(".//testcase")
           skipped = root.findall(".//skipped")
-          if len(cases) != 22 or skipped:
+          if len(cases) != 24 or skipped:
               raise SystemExit(
-                  f"Expected 22 Seatbelt containment/shell cases with no skips; "
+                  f"Expected 24 Seatbelt containment/shell cases with no skips; "
                   f"got {len(cases)} cases and {len(skipped)} skips"
               )
           PYTHON

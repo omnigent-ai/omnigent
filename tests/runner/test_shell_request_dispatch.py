@@ -213,41 +213,6 @@ async def test_claude_sdk_shell_applies_credential_isolation_before_the_reusable
         await registry.cleanup_session("sdk-shell")
 
 
-@pytest.mark.asyncio
-async def test_copy_on_write_shells_still_borrow_the_existing_primary_environment(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    from omnigent.entities import DEFAULT_ENVIRONMENT_ID
-    from omnigent.inner.datamodel import WritePathSpec
-
-    spec = _spec(tmp_path)
-    assert spec.os_env is not None and spec.os_env.sandbox is not None
-    spec.os_env.sandbox.write_paths = [WritePathSpec(".", copy_on_write=True)]
-    primary = Mock(spec=OSEnvironment)
-    primary.shell = AsyncMock(return_value={"stdout": "primary", "exit_code": 0})
-    registry = Mock(spec=SessionResourceRegistry)
-    registry.resolve_environment.return_value = primary
-    registry.lease_tool_environment = AsyncMock(side_effect=AssertionError("unexpected lease"))
-    create = Mock(side_effect=AssertionError("unexpected disposable environment"))
-    monkeypatch.setattr(os_env_module, "create_os_environment", create)
-    for _ in range(2):
-        assert json.loads(
-            await _execute_os_env_tool(
-                "sys_os_shell",
-                {"command": "true"},
-                agent_spec=spec,
-                conversation_id="cow-shell",
-                resource_registry=registry,
-            )
-        ) == {"stdout": "primary", "exit_code": 0}
-    assert primary.shell.await_count == 2
-    assert registry.resolve_environment.call_count == 2
-    registry.resolve_environment.assert_called_with("cow-shell", DEFAULT_ENVIRONMENT_ID, spec)
-    registry.lease_tool_environment.assert_not_awaited()
-    primary.close.assert_not_called()
-    create.assert_not_called()
-
-
 async def _helper_process(
     registry: SessionResourceRegistry, spec: AgentSpec
 ) -> subprocess.Popen[str]:
@@ -517,6 +482,8 @@ print(json.dumps({
     "raw_key_absent": "ANTHROPIC_API_KEY" not in os.environ,
     "source_unreadable": unreadable(sys.argv[1]),
     "runtime_alias_unreadable": unreadable(sys.argv[2]),
+    "source_absent": not Path(sys.argv[1]).exists(),
+    "runtime_alias_absent": not Path(sys.argv[2]).exists(),
     "status": status,
 }))
 """
@@ -546,7 +513,12 @@ print(json.dumps({
                 )
             )
             assert result["exit_code"] == 0, result
-            assert json.loads(result["stdout"]) == {
+            observed = json.loads(result["stdout"])
+            source_absent = observed.pop("source_absent")
+            alias_absent = observed.pop("runtime_alias_absent")
+            if backend == "linux_bwrap":
+                assert source_absent and alias_absent, (source_absent, alias_absent)
+            assert observed == {
                 "placeholder": True,
                 "raw_key_absent": True,
                 "source_unreadable": True,

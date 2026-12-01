@@ -3850,6 +3850,7 @@ async def test_runner_os_env_dispatch_preserves_shared_and_fork_ownership(
 
     primary = Mock(spec=OSEnvironment)
     primary.read = AsyncMock(return_value={"content": "primary"})
+    primary.shell = AsyncMock(return_value={"stdout": "primary", "exit_code": 0})
     disposable = [Mock(spec=OSEnvironment) for _ in range(2)]
     for index, environment in enumerate(disposable):
         environment.read = AsyncMock(return_value={"content": f"fork-{index}"})
@@ -3891,11 +3892,24 @@ async def test_runner_os_env_dispatch_preserves_shared_and_fork_ownership(
     primary.close.assert_not_called()
     if shared_copy_on_write:
         assert results == [{"content": "primary"}] * 2
+        for _ in range(2):
+            assert json.loads(
+                await _execute_os_env_tool(
+                    "sys_os_shell",
+                    {"command": "true"},
+                    agent_spec=spec,
+                    conversation_id=session_id,
+                    resource_registry=registry,
+                )
+            ) == {"stdout": "primary", "exit_code": 0}
         assert (
             registry.resolve_environment.call_args_list
-            == [call(session_id, DEFAULT_ENVIRONMENT_ID, spec)] * 2
+            == [call(session_id, DEFAULT_ENVIRONMENT_ID, spec)] * 4
         )
         assert primary.read.await_count == 2
+        assert primary.shell.await_count == 2
+        primary.close.assert_not_called()
+        registry.lease_tool_environment.assert_not_awaited()
         create_environment.assert_not_called()
         for environment in disposable:
             environment.read.assert_not_awaited()

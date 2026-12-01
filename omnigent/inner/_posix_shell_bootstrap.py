@@ -46,9 +46,23 @@ def _release_output(stdout: TextIO, stderr: TextIO) -> None:
         os.dup2(sink.fileno(), stderr.fileno())
 
 
+def _handle_command_signal(_signum: int, _frame: object) -> None:
+    pass
+
+
 def _run(control: socket.socket) -> None:
     if os.getpid() <= 1 or os.getpgrp() != os.getpid():
         raise ValueError("Shell bootstrap must own its process group")
+    # Caught handlers reset on exec; SIG_IGN would also change the command.
+    for signum in (
+        signal.SIGHUP,
+        signal.SIGINT,
+        signal.SIGQUIT,
+        signal.SIGTERM,
+        signal.SIGUSR1,
+        signal.SIGUSR2,
+    ):
+        signal.signal(signum, _handle_command_signal)
     control.set_inheritable(False)
     control.settimeout(_STARTUP_TIMEOUT_S)
     config = json.loads(_read_frame(control, _MAX_CONFIG_BYTES))

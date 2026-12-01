@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from pathlib import Path
 import psutil
 import pytest
 
+from omnigent.inner import _posix_shell_request as shell_request
 from omnigent.inner._posix_shell_request import StandaloneShellRequest
 from omnigent.inner._proc import process_alive
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
@@ -168,7 +170,7 @@ async def test_real_standalone_shells_preserve_a_single_file_helper(
 
 
 @pytest.mark.parametrize("backend", _BACKENDS)
-@pytest.mark.parametrize("ending", ["timeout", "cancel", "lost"])
+@pytest.mark.parametrize("ending", ["timeout", "cancel", "lost", "owner-lost"])
 async def test_real_standalone_failures_keep_the_file_helper_and_never_replay(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, backend: str, ending: str
 ) -> None:
@@ -194,7 +196,24 @@ async def test_real_standalone_failures_keep_the_file_helper_and_never_replay(
     lease = None
     child_pid = None
     reply_lost = threading.Event()
-    if ending == "lost":
+    cleanup_started = threading.Event()
+    allow_cleanup = threading.Event()
+    cleanup_ran = threading.Event()
+    if ending == "owner-lost":
+        stop_launcher = shell_request._stop_launcher
+
+        def hold_parent_cleanup(process: subprocess.Popen[bytes]) -> None:
+            cleanup_started.set()
+            try:
+                assert allow_cleanup.wait(10), (
+                    "Owner-loss assertions did not release parent cleanup"
+                )
+            finally:
+                cleanup_ran.set()
+                stop_launcher(process)
+
+        monkeypatch.setattr(shell_request, "_stop_launcher", hold_parent_cleanup)
+    if ending in {"lost", "owner-lost"}:
         read_frame = StandaloneShellRequest._read_frame
 
         def lose_reply(
@@ -205,6 +224,13 @@ async def test_real_standalone_failures_keep_the_file_helper_and_never_replay(
                 request.admitted
                 and marker.exists()
                 and marker.read_text() == "once"
+                and (
+                    ending != "owner-lost"
+                    or (
+                        (tmp_path / "child.pid").exists()
+                        and bool((tmp_path / "child.pid").read_text().strip())
+                    )
+                )
                 and not reply_lost.is_set()
             ):
                 reply_lost.set()
@@ -221,11 +247,11 @@ async def test_real_standalone_failures_keep_the_file_helper_and_never_replay(
             assert spec.os_env is not None
             lease = await registry.lease_tool_environment("standalone-shell", spec.os_env)
             assert lease is not None
-        command = (
-            "printf once >> once.txt; sleep 30"
-            if ending == "lost"
-            else "sleep 30 & echo $! > child.pid; printf started; wait"
-        )
+        command = "sleep 30 & echo $! > child.pid; printf started; wait"
+        if ending == "lost":
+            command = "printf once >> once.txt; sleep 30"
+        elif ending == "owner-lost":
+            command = "printf once >> once.txt; " + command
         task = asyncio.create_task(
             execute(
                 "sys_os_shell", {"command": command, "timeout": 2 if ending == "timeout" else 15}
@@ -239,6 +265,15 @@ async def test_real_standalone_failures_keep_the_file_helper_and_never_replay(
         assert ready.exists(), await task
         if ending != "lost":
             child_pid = int(ready.read_text())
+        if ending == "owner-lost":
+            assert child_pid is not None
+            await poll_until_async(cleanup_started.is_set, timeout_s=5)
+            await poll_until_async(
+                lambda: not process_alive(launchers[0].pid) and not process_alive(child_pid),
+                timeout_s=5,
+            )
+            assert not cleanup_ran.is_set()
+            allow_cleanup.set()
         if ending == "cancel":
             assert (
                 json.loads(await execute("sys_os_read", {"path": "note.txt"}))["content"]
@@ -256,7 +291,7 @@ async def test_real_standalone_failures_keep_the_file_helper_and_never_replay(
             else:
                 assert "may already have run" in result["error"], result
                 assert reply_lost.is_set()
-                assert ready.read_text() == "once"
+                assert (tmp_path / "once.txt").read_text() == "once"
         if child_pid is not None:
             await poll_until_async(lambda: not process_alive(child_pid), timeout_s=5)
         assert len(launchers) == 1 and launchers[0].returncode is not None
@@ -265,6 +300,7 @@ async def test_real_standalone_failures_keep_the_file_helper_and_never_replay(
         )
         assert await _helper(registry, spec) is original and original.poll() is None
     finally:
+        allow_cleanup.set()
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -325,6 +361,12 @@ async def test_real_standalone_shells_bound_decoded_output_and_keep_timeout_resu
 ) -> None:
     spec = _spec(tmp_path, backend)
     execute = partial(_execute_os_env_tool, agent_spec=spec)
+    signaled = json.loads(
+        await execute("sys_os_shell", {"command": "trap 'kill 0' EXIT; echo hi", "timeout": 10})
+    )
+    assert signaled["stdout"] == "hi\n", signaled
+    assert signaled["exit_code"] == -signal.SIGTERM and signaled["timed_out"] is False, signaled
+    assert "may already have run" not in signaled.get("error", ""), signaled
     code = "import os; os.write(1, b'x' * 100100); os.write(2, b'detail'); raise SystemExit(7)"
     result = json.loads(
         await execute(
