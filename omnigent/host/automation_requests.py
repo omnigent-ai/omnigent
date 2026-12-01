@@ -38,7 +38,9 @@ _TIMEOUT_S = 30.0
 # The login lookup can hang on a workspace the owner never signed in to; answer
 # well inside the server's wait with the sign-in hint instead.
 LOGIN_TIMEOUT_S = 20.0
-_BODY_MAX_CHARS = 64 * 1024
+# An owner's full task listing, Slack watcher instructions included, easily passes
+# 64 KB; a cut answer is broken JSON, so a too-large one is refused instead.
+_BODY_MAX_CHARS = 4 * 1024 * 1024
 
 
 def _refuse(frame: HostAutomationRequestFrame, reason: str) -> HostAutomationResultFrame:
@@ -121,8 +123,14 @@ def run_automation_request(
             )
     except httpx.HTTPError as exc:
         return _refuse(frame, f"the automation service is unreachable from the host: {exc}")
+    if len(response.text) > _BODY_MAX_CHARS:
+        return _refuse(
+            frame,
+            f"the automation service's answer is too large for the host to pass on "
+            f"({len(response.text)} characters)",
+        )
     return HostAutomationResultFrame(
         request_id=frame.request_id,
         status_code=response.status_code,
-        body=response.text[:_BODY_MAX_CHARS],
+        body=response.text,
     )
