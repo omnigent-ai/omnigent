@@ -24,7 +24,7 @@ import { getSessionHost, setSessionHost } from "@/lib/sessionHost";
 import { SLICE_KEY_HEADER } from "@/lib/routingKey";
 import { terminalsQueryKey, type TerminalInfo } from "@/lib/terminals";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
-import { handleSessionEvent } from "@/store/chatStore";
+import { handleSessionEvent, useChatStore } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
 
 // Heavy children have their own suites; stub them so this one stays on the
@@ -815,56 +815,113 @@ describe("SwitchHostDialog", () => {
       expect(screen.getByTestId("mock-host-select")).toHaveValue("host_new");
     });
 
-    it("reconnects a hostless session on a chosen machine without offering a new sandbox", async () => {
-      // The server only moves a session off a host it still has, e.g. not after
-      // an earlier switch failed partway and left it unbound.
-      vi.mocked(useSession).mockReturnValue({
-        session: {
-          id: "conv_1",
-          agentId: "agent_1",
-          agentName: null,
-          status: "idle",
-          title: null,
-          createdAt: 0,
-          items: [],
-          permissionLevel: null,
-          parentSessionId: null,
-          subAgentName: null,
-          kind: "default",
+    describe("session with no host", () => {
+      function hostlessSession(): void {
+        vi.mocked(useSession).mockReturnValue({
+          session: {
+            id: "conv_1",
+            agentId: "agent_1",
+            agentName: null,
+            status: "idle",
+            title: null,
+            createdAt: 0,
+            items: [],
+            permissionLevel: null,
+            parentSessionId: null,
+            subAgentName: null,
+            kind: "default",
+            hostId: null,
+            runnerId: null,
+            workspace: null,
+            labels: {},
+          },
+          isLoading: false,
+          error: null,
+        });
+        getSessionSlimMock.mockResolvedValue({
           hostId: null,
           runnerId: null,
           workspace: null,
-          labels: {},
-        },
-        isLoading: false,
-        error: null,
-      });
-      getSessionSlimMock.mockResolvedValue({
-        hostId: null,
-        runnerId: null,
-        workspace: null,
-      } as Awaited<ReturnType<typeof getSessionSlim>>);
-      renderDialog(SANDBOX_SERVER, { currentHostId: null });
-      expect(screen.queryByTestId("switch-host-sandbox-option-modal")).toBeNull();
-      expect(screen.getByTestId("mock-host-select")).toHaveValue("host_old");
-      fireEvent.change(screen.getByTestId("mock-host-select"), {
-        target: { value: "host_new" },
-      });
-      expect(screen.getByTestId("mock-host-select")).toHaveValue("host_new");
-      fireEvent.change(screen.getByTestId("mock-workspace-input"), {
-        target: { value: "/Users/alice/recovered-worktree" },
-      });
-      fireEvent.click(screen.getByTestId("switch-host-button"));
+        } as Awaited<ReturnType<typeof getSessionSlim>>);
+      }
 
-      await waitFor(() =>
-        expect(launchRunnerMock).toHaveBeenCalledWith(
-          "host_new",
-          "conv_1",
-          "/Users/alice/recovered-worktree",
-        ),
-      );
-      expect(getSessionSlimMock).toHaveBeenCalledWith("conv_1");
-      expect(launchManagedHostMock).not.toHaveBeenCalled();
+      afterEach(() => useChatStore.setState({ conversationId: null, sandboxStatus: null }));
+
+      it("reconnects on a chosen machine and also offers a new sandbox", async () => {
+        hostlessSession();
+        renderDialog(SANDBOX_SERVER, { currentHostId: null });
+        expect(screen.getByTestId("switch-host-sandbox-option-modal")).toBeInTheDocument();
+        expect(screen.getByTestId("mock-host-select")).toHaveValue("host_old");
+        fireEvent.change(screen.getByTestId("mock-host-select"), {
+          target: { value: "host_new" },
+        });
+        expect(screen.getByTestId("mock-host-select")).toHaveValue("host_new");
+        fireEvent.change(screen.getByTestId("mock-workspace-input"), {
+          target: { value: "/Users/alice/recovered-worktree" },
+        });
+        fireEvent.click(screen.getByTestId("switch-host-button"));
+
+        await waitFor(() =>
+          expect(launchRunnerMock).toHaveBeenCalledWith(
+            "host_new",
+            "conv_1",
+            "/Users/alice/recovered-worktree",
+          ),
+        );
+        expect(getSessionSlimMock).toHaveBeenCalledWith("conv_1");
+        expect(launchManagedHostMock).not.toHaveBeenCalled();
+      });
+
+      it("offers every provider, including one that can't take a moved session", () => {
+        hostlessSession();
+        renderDialog(
+          {
+            ...SANDBOX_SERVER,
+            sandbox_providers: ["modal", "profiled"],
+            sandbox_provider_capabilities: {
+              modal: { accepts_session_move: true },
+              profiled: { accepts_session_move: false },
+            },
+          },
+          { currentHostId: null },
+        );
+        expect(screen.getByTestId("switch-host-sandbox-option-modal")).toBeInTheDocument();
+        expect(screen.getByTestId("switch-host-sandbox-option-profiled")).toBeInTheDocument();
+      });
+
+      it("attaches a sandbox without stopping or releasing a runner", async () => {
+        hostlessSession();
+        renderDialog(SANDBOX_SERVER, { currentHostId: null });
+        fireEvent.change(screen.getByTestId("mock-host-select"), {
+          target: { value: "__sandbox__:modal" },
+        });
+        expect(screen.getByTestId("switch-host-warning")).toHaveTextContent(
+          "The conversation carries over, but files don't",
+        );
+        fireEvent.click(screen.getByTestId("switch-host-button"));
+
+        await waitFor(() => expect(launchManagedHostMock).toHaveBeenCalledTimes(1));
+        expect(launchManagedHostMock.mock.calls[0][0]).toBe("conv_1");
+        expect(launchManagedHostMock.mock.calls[0][1]).toMatchObject({ provider: "modal" });
+        expect(stopSessionMock).not.toHaveBeenCalled();
+        // The model override is host-bound, so it is cleared, but no runner is released.
+        expect(updateSessionMock).toHaveBeenCalledTimes(1);
+        expect(updateSessionMock).toHaveBeenCalledWith("conv_1", {
+          modelOverride: null,
+          silent: true,
+        });
+        expect(launchRunnerMock).not.toHaveBeenCalled();
+      });
+
+      it("hides the sandbox while the session is provisioning one", () => {
+        hostlessSession();
+        useChatStore.setState({
+          conversationId: "conv_1",
+          sandboxStatus: { stage: "provisioning", error: null, provider: "modal" },
+        });
+        renderDialog(SANDBOX_SERVER, { currentHostId: null });
+        expect(screen.queryByTestId("switch-host-sandbox-option-modal")).toBeNull();
+      });
     });
 
     it.each([false, true])(

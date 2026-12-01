@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { AlertTriangleIcon, GitBranchIcon, MonitorCloudIcon } from "lucide-react";
+import { AlertTriangleIcon, MonitorCloudIcon } from "lucide-react";
 import {
   Dialog,
   DialogContent,
@@ -25,6 +25,7 @@ import { parentOf, resolveWorkspacePath } from "./WorkspacePicker";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
 import { WorkspacePathField } from "./WorkspacePathField";
 import { HostLabel } from "./HostLabel";
+import { SandboxRepositoryFields } from "./SandboxRepositoryFields";
 import { normalizeWorkspacePath } from "./NewChatDialog";
 import { fetchHosts, useHosts } from "@/hooks/useHosts";
 import { useSession } from "@/hooks/useSession";
@@ -117,12 +118,17 @@ function SupportedSwitchHostDialog({
   const info = useServerInfo();
   const moveSupported =
     info !== "loading" && info.managed_sandboxes_enabled && info.move_to_managed_sandbox;
-  // A half-finished switch can leave the session with no host, and the server
-  // only moves a session off a host it still has.
+  // A session with no host (a half-finished switch, an import) has nothing to move
+  // from, so any launchable sandbox attaches to it.
   const { session } = useSession(sessionId);
   const sessionHostless = session != null && session.hostId === null;
+  // A launch the server already reports owns the session's binding.
+  const sandboxProvisioning = useChatStore(
+    (s) => s.conversationId === sessionId && s.sandboxStatus?.stage === "provisioning",
+  );
   const sandboxProviderRows = useMemo(() => {
-    if (info === "loading" || !moveSupported || sessionHostless) return [];
+    if (info === "loading" || !moveSupported || sandboxProvisioning) return [];
+    if (sessionHostless) return sandboxProviderOptions(info);
     // Only providers the server says take a moved session (not one that manages
     // sandbox profiles): picking another would release the runner for a move it
     // refuses.
@@ -131,7 +137,7 @@ function SupportedSwitchHostDialog({
         info.sandbox_provider_capabilities?.[provider ?? info.sandbox_provider ?? ""]
           ?.accepts_session_move === true,
     );
-  }, [info, moveSupported, sessionHostless]);
+  }, [info, moveSupported, sessionHostless, sandboxProvisioning]);
 
   const { recent, addRecent } = useRecentWorkspaces(selectedHostId);
 
@@ -279,6 +285,8 @@ function SupportedSwitchHostDialog({
           { cause: e },
         );
       }
+      // Nothing to stop or release on a session that has no host: attach the sandbox directly.
+      const attachesSandbox = sandboxSelected && boundHostId === null;
       const currentHost = hosts?.find((host) => host.host_id === boundHostId);
       let confirmedOffline = false;
       if (currentHost?.status === "offline") {
@@ -296,7 +304,7 @@ function SupportedSwitchHostDialog({
           void queryClient.invalidateQueries({ queryKey: ["hosts"] });
         }
       }
-      if (!confirmedOffline) {
+      if (!confirmedOffline && !attachesSandbox) {
         try {
           await stopSession(sessionId);
         } catch (e) {
@@ -316,11 +324,16 @@ function SupportedSwitchHostDialog({
       // may not have access to it". Cleared, the new runner resolves the
       // harness default, which is by definition available there. `silent`
       // keeps this off the transcript: it's part of the move, not a /model.
-      await updateSession(sessionId, { runnerId: "", modelOverride: null, silent: true });
-      // From here the session is unbound until the launch lands.
-      released = true;
-      setOriginAvailable(true);
-      setMoveState("released");
+      if (attachesSandbox) {
+        // No runner to release, but the override came from an earlier machine's catalog.
+        await updateSession(sessionId, { modelOverride: null, silent: true });
+      } else {
+        await updateSession(sessionId, { runnerId: "", modelOverride: null, silent: true });
+        // From here the session is unbound until the launch lands.
+        released = true;
+        setOriginAvailable(true);
+        setMoveState("released");
+      }
       if (sandboxSelected) {
         // The launch's own events report progress from here, but its first ones
         // may go to another replica's stream; the response shows where it is.
@@ -376,7 +389,9 @@ function SupportedSwitchHostDialog({
           <DialogTitle>Switch host</DialogTitle>
           <DialogDescription>
             {sandboxProviderRows.length > 0
-              ? "Move this session to another connected machine or a new sandbox."
+              ? sessionHostless
+                ? "Run this session on a connected machine or a new sandbox."
+                : "Move this session to another connected machine or a new sandbox."
               : "Move this session to another connected machine."}
           </DialogDescription>
         </DialogHeader>
@@ -432,74 +447,25 @@ function SupportedSwitchHostDialog({
 
             {sandboxSelected ? (
               <div className="flex flex-col gap-3">
-                <div className="flex flex-col gap-1">
-                  <label
-                    htmlFor="switch-host-sandbox-repo"
-                    className="text-xs font-medium text-muted-foreground"
-                  >
-                    Repository (optional)
-                  </label>
-                  <input
-                    id="switch-host-sandbox-repo"
-                    type="text"
-                    value={sandboxRepoUrl}
-                    onChange={(e) => setSandboxRepoUrl(e.target.value)}
-                    placeholder="https://github.com/org/repo"
-                    data-testid="switch-host-sandbox-repo-input"
-                    aria-invalid={repositoryError !== null || undefined}
-                    className="rounded-md border border-input aria-invalid:border-destructive bg-background px-3 py-2 font-mono text-xs outline-none transition-colors focus-visible:border-ring"
-                  />
-                  {repositoryError !== null ? (
-                    <p
-                      role="alert"
-                      className="text-xs text-destructive"
-                      data-testid="switch-host-sandbox-repo-error"
-                    >
-                      {repositoryError}
-                    </p>
-                  ) : (
-                    <p className="text-xs text-muted-foreground">
-                      Cloned into the sandbox as the session's working directory. Leave blank to
-                      start in an empty sandbox.
-                    </p>
-                  )}
-                </div>
-                <div className="flex flex-col gap-1">
-                  <label
-                    htmlFor="switch-host-sandbox-branch"
-                    className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground"
-                  >
-                    <GitBranchIcon className="size-3.5" />
-                    Branch (optional)
-                  </label>
-                  <input
-                    id="switch-host-sandbox-branch"
-                    type="text"
-                    value={sandboxRepoBranch}
-                    onChange={(e) => setSandboxRepoBranch(e.target.value)}
-                    placeholder="main"
-                    data-testid="switch-host-sandbox-branch-input"
-                    aria-invalid={branchError !== null || undefined}
-                    className="rounded-md border border-input aria-invalid:border-destructive bg-background px-3 py-2 font-mono text-xs outline-none transition-colors focus-visible:border-ring"
-                  />
-                  {branchError !== null && (
-                    <p
-                      role="alert"
-                      className="text-xs text-destructive"
-                      data-testid="switch-host-sandbox-branch-error"
-                    >
-                      {branchError}
-                    </p>
-                  )}
-                </div>
+                <SandboxRepositoryFields
+                  testIdPrefix="switch-host"
+                  textSize="text-xs"
+                  repoUrl={sandboxRepoUrl}
+                  onRepoUrlChange={setSandboxRepoUrl}
+                  repoBranch={sandboxRepoBranch}
+                  onRepoBranchChange={setSandboxRepoBranch}
+                  repositoryError={repositoryError}
+                  branchError={branchError}
+                />
                 <p
                   className="flex items-start gap-1.5 text-xs text-warning"
                   data-testid="switch-host-warning"
                 >
                   <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0" />
                   <span>
-                    Files don't move into the sandbox. Anything uncommitted stays on the old
-                    machine, and the agent picks up in the new sandbox instead.
+                    {sessionHostless
+                      ? "The conversation carries over, but files don't. The sandbox starts with a fresh filesystem, so the agent can't see files from any earlier machine."
+                      : "Files don't move into the sandbox. Anything uncommitted stays on the old machine, and the agent picks up in the new sandbox instead."}
                   </span>
                 </p>
               </div>
