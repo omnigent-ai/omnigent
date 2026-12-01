@@ -12,7 +12,7 @@ from __future__ import annotations
 import heapq
 import uuid
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
 from sqlalchemy import delete, select
@@ -20,6 +20,7 @@ from sqlalchemy.exc import StatementError
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import (
+    SqlProject,
     SqlProjectTicket,
     SqlProjectTicketEvent,
     SqlProjectTicketSession,
@@ -32,6 +33,8 @@ from omnigent.db.utils import (
     now_epoch,
     run_write_transaction,
 )
+from omnigent.entities import Project
+from omnigent.stores.project_store.sqlalchemy_store import project_entity
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 #: Stored event kind codes. Codes are stable; add new kinds at the end.
@@ -138,6 +141,37 @@ class TicketEvent:
     payload: dict[str, Any]
     created_at: int
     notification_state: int
+
+
+@dataclass(frozen=True)
+class TicketChange:
+    """What one ticket write does, chosen from the ticket as locked.
+
+    A field left ``None`` keeps its value. When any field changes, an ``updated``
+    event records *payload*; *comment* is a ``comment`` event's payload, appended
+    after it. *latest_update* replaces the ticket's summary when either is recorded.
+    *comment_with_move* marks a comment that belongs to a lone stage move, such as a
+    final update posted with the move into the completed stage, so it may use the
+    events kept for moves too.
+    """
+
+    title: str | None = None
+    description: str | None = None
+    stage_id: str | None = None
+    labels: list[dict[str, str]] | None = None
+    related_ids: Sequence[str] | None = None
+    latest_update: str | None = None
+    payload: dict[str, Any] = field(default_factory=dict)
+    comment: dict[str, Any] | None = None
+    comment_with_move: bool = False
+
+
+#: Picks a new ticket's stage from its project, locked in the create's transaction
+#: (``None`` when it's gone): returns the stage id and what the ``created`` event
+#: records about it, or raises to refuse the create.
+StageChoice = Callable[[Project | None], tuple[str, dict[str, Any]]]
+#: Chooses a :class:`TicketChange` from the project (when locked) and the locked ticket.
+TicketEdit = Callable[[Project | None, Ticket], TicketChange]
 
 
 @dataclass(frozen=True)
@@ -248,11 +282,22 @@ def _sized(write: Callable[[], _T]) -> _T:
         raise
 
 
+def ticket_cursor(ticket: Ticket) -> str:
+    """The :meth:`SqlAlchemyProjectTicketStore.list_tickets` cursor that resumes after *ticket*."""
+    return f"{ticket.created_at}:{ticket.id}"
+
+
 def _split_cursor(cursor: str, parts: int) -> list[str]:
     values = cursor.split(":")
     if len(values) != parts:
         raise TicketStoreError("malformed cursor")
     return values
+
+
+def _cursor_number(value: str) -> int:
+    if not value.isdigit():
+        raise TicketStoreError("malformed cursor")
+    return int(value)
 
 
 class SqlAlchemyProjectTicketStore:
@@ -282,15 +327,23 @@ class SqlAlchemyProjectTicketStore:
         *,
         title: str,
         description: str,
-        stage_id: str,
         actor: EventActor,
+        stage_id: str | None = None,
+        choose_stage: StageChoice | None = None,
         labels: Iterable[dict[str, str]] = (),
         related_ids: Sequence[str] = (),
         requested_by: str | None = None,
         payload: dict[str, Any] | None = None,
     ) -> Ticket:
-        """Create a ticket with its ``created`` event at position 0, in one transaction."""
+        """Create a ticket with its ``created`` event at position 0, in one transaction.
+
+        Give its stage as *stage_id*, or *choose_stage* to pick it with the project row
+        locked first, the order a stage edit locks in, so the stage can't be removed
+        before the ticket commits.
+        """
         project_id = _require_id(project_id, "project")
+        if (stage_id is None) == (choose_stage is None):
+            raise TicketStoreError("give stage_id or choose_stage")
         ticket_id = uuid.uuid4().hex
         checked_labels = _labels(labels)
         packed_related = _pack_related(related_ids)
@@ -298,13 +351,18 @@ class SqlAlchemyProjectTicketStore:
 
         # Rows are built per attempt: a retried transaction must add fresh objects.
         def write(session: Session) -> Ticket:
+            stage, recorded = (
+                choose_stage(_lock_project(session, project_id))
+                if choose_stage is not None
+                else (stage_id or "", {})
+            )
             now = now_epoch()
             row = SqlProjectTicket(
                 project_id=project_id,
                 id=ticket_id,
                 title=title,
                 description=description,
-                stage_id=stage_id,
+                stage_id=stage,
                 labels=checked_labels,
                 related_ids=packed_related,
                 latest_update="",
@@ -315,7 +373,8 @@ class SqlAlchemyProjectTicketStore:
                 updated_at=now,
             )
             session.add(row)
-            session.add(_event_row(row, 0, "created", payload or {}, actor, now))
+            created = {**(payload or {}), **recorded}
+            session.add(_event_row(row, 0, "created", created, actor, now))
             session.flush()
             return _ticket(row)
 
@@ -358,7 +417,7 @@ class SqlAlchemyProjectTicketStore:
                 keyset_after(
                     self._dialect,
                     (SqlProjectTicket.created_at, SqlProjectTicket.id),
-                    (int(created_at), _require_id(last_id, "cursor")),
+                    (_cursor_number(created_at), _require_id(last_id, "cursor")),
                     descending=True,
                 )
             )
@@ -367,11 +426,9 @@ class SqlAlchemyProjectTicketStore:
         )
         with self._session("list_tickets") as session:
             rows = list(session.execute(stmt).scalars())
-        page = rows[:limit]
-        next_cursor = (
-            f"{page[-1].created_at}:{page[-1].id}" if len(rows) > limit and page else None
-        )
-        return Page([_ticket(row) for row in page], next_cursor)
+        tickets = [_ticket(row) for row in rows[:limit]]
+        next_cursor = ticket_cursor(tickets[-1]) if len(rows) > limit and tickets else None
+        return Page(tickets, next_cursor)
 
     def update_ticket(
         self,
@@ -411,8 +468,8 @@ class SqlAlchemyProjectTicketStore:
             if row is None:
                 return None
             moves = set(changes) == {"stage_id"} and stage_id != row.stage_id
-            for field, value in changes.items():
-                setattr(row, field, value)
+            for name, value in changes.items():
+                setattr(row, name, value)
             _append(session, row, "updated", payload or {}, actor, stage_move=moves)
             session.flush()
             return _ticket(row)
@@ -420,6 +477,60 @@ class SqlAlchemyProjectTicketStore:
         return _sized(
             lambda: run_write_transaction(self._session_immediate, "update_ticket", write)
         )
+
+    def edit_ticket(
+        self,
+        project_id: str,
+        ticket_id: str,
+        *,
+        actor: EventActor,
+        edit: TicketEdit,
+        lock_project: bool = False,
+    ) -> tuple[Ticket, list[TicketEvent]] | None:
+        """Apply the change *edit* chooses from the locked ticket, with its events, at once.
+
+        With *lock_project*, the project row is locked first and passed to *edit*, the
+        order a stage edit locks in, so what *edit* checks against the project holds
+        until this commits. A stage move on its own, and a comment that belongs to it,
+        may use the events :data:`STAGE_MOVE_RESERVE` keeps.
+
+        :returns: The ticket and the events recorded, or ``None`` when the ticket (or,
+            with *lock_project*, its project) is missing.
+        :raises TicketEventCapError: When the ticket has no room for the events.
+        """
+        key = self._ticket_key(project_id, ticket_id)
+        if key is None:
+            return None
+        _check_actor(actor)
+
+        def write(session: Session) -> tuple[Ticket, list[TicketEvent]] | None:
+            project = _lock_project(session, key[1]) if lock_project else None
+            if lock_project and project is None:
+                return None
+            row = session.get(SqlProjectTicket, key, with_for_update=True)
+            if row is None:
+                return None
+            change = edit(project, _ticket(row))
+            changed = _changed_fields(row, change)
+            events: list[SqlProjectTicketEvent] = []
+            stage_move = set(changed) == {"stage_id"}
+            if changed:
+                for name, value in changed.items():
+                    setattr(row, name, value)
+                events.append(
+                    _append(session, row, "updated", change.payload, actor, stage_move=stage_move)
+                )
+            if change.comment is not None:
+                with_move = stage_move and change.comment_with_move
+                events.append(
+                    _append(session, row, "comment", change.comment, actor, stage_move=with_move)
+                )
+            if events and change.latest_update is not None:
+                row.latest_update = change.latest_update
+            session.flush()
+            return _ticket(row), [_event(event) for event in events]
+
+        return _sized(lambda: run_write_transaction(self._session_immediate, "edit_ticket", write))
 
     # ── Events ──────────────────────────────────────────────────────────────
 
@@ -487,7 +598,7 @@ class SqlAlchemyProjectTicketStore:
                 keyset_after(
                     self._dialect,
                     (SqlProjectTicketEvent.position, SqlProjectTicketEvent.id),
-                    (int(position), _require_id(last_id, "cursor")),
+                    (_cursor_number(position), _require_id(last_id, "cursor")),
                 )
             )
         stmt = stmt.order_by(SqlProjectTicketEvent.position, SqlProjectTicketEvent.id).limit(
@@ -778,6 +889,27 @@ def _child_filter(model: Any, key: tuple[int, str, str]) -> tuple[Any, ...]:
         model.project_id == project,
         model.ticket_id == ticket,
     )
+
+
+def _lock_project(session: Session, project_id: str) -> Project | None:
+    row = session.get(SqlProject, (current_workspace_id(), project_id), with_for_update=True)
+    return project_entity(row) if row is not None else None
+
+
+def _changed_fields(row: SqlProjectTicket, change: TicketChange) -> dict[str, Any]:
+    """The columns *change* sets to a new value, in their stored form."""
+    changed: dict[str, Any] = {}
+    for name in ("title", "description", "stage_id"):
+        value = getattr(change, name)
+        if value is not None and value != getattr(row, name):
+            changed[name] = value
+    if change.labels is not None and (labels := _labels(change.labels)) != row.labels:
+        changed["labels"] = labels
+    if change.related_ids is not None:
+        related = _pack_related(change.related_ids)
+        if related != row.related_ids:
+            changed["related_ids"] = related
+    return changed
 
 
 def _check_actor(actor: EventActor) -> None:

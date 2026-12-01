@@ -48,7 +48,6 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.stages import (
     STAGE_EDIT_TICKET_MAX,
     STAGES_SETTING,
-    Stage,
     Stages,
     project_stages,
     stage_change,
@@ -228,10 +227,6 @@ def _require_allowed(
             f"You don't have access to change {', '.join(sorted(keys))}",
             code=ErrorCode.FORBIDDEN,
         )
-
-
-def _stage_snapshot(stage: Stage) -> dict[str, Any]:
-    return stage.model_dump(mode="json", exclude={"instructions"}, exclude_none=True)
 
 
 class SqlAlchemyFactorySettingsStore:
@@ -452,8 +447,8 @@ class SqlAlchemyFactorySettingsStore:
                     latest_update=f"Moved to {target.name} (stage removed)",
                     payload={
                         "changes": {"stage_id": target.id},
-                        "stage": _stage_snapshot(target),
-                        "previous_stage": _stage_snapshot(previous[stage_id]),
+                        "stage": target.snapshot(),
+                        "previous_stage": previous[stage_id].snapshot(),
                         "reason": "stage_removed",
                     },
                     actor=actor,

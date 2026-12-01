@@ -88,6 +88,10 @@ class Stage(BaseModel):
             raise ValueError("a stage name must not be empty")
         return self
 
+    def snapshot(self) -> dict[str, Any]:
+        """The stage as ticket activity records it, without its instructions."""
+        return self.model_dump(mode="json", exclude={"instructions"}, exclude_none=True)
+
 
 class Stages(BaseModel):
     """A project's stage document, format version 1."""
