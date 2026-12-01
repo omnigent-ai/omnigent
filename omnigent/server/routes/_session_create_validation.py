@@ -12,7 +12,7 @@ import asyncio
 import logging
 from collections.abc import Collection
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
@@ -27,6 +27,9 @@ from omnigent.stores.host_store import host_is_live
 from omnigent.stores.project_store import ProjectStore
 from omnigent.util.reasoning_effort import EFFORT_VALUES, validate_effort
 
+if TYPE_CHECKING:
+    from omnigent.factory.runtime import FactoryRuntime
+
 _logger = logging.getLogger(__name__)
 
 
@@ -36,6 +39,7 @@ class ProjectCreateResolution:
 
     body: Any
     project_id: str | None = None
+    project_identity_id: str | None = None
 
 
 def server_sandbox_providers(request: Any) -> tuple[str, ...]:
@@ -54,6 +58,7 @@ async def resolve_project_session_create(
     user_id: str | None,
     project_store: ProjectStore | None,
     launchable_sandbox_providers: Collection[str] = (),
+    factory: FactoryRuntime | None = None,
 ) -> ProjectCreateResolution:
     """Apply opt-in project defaults before any create-side validation.
 
@@ -62,6 +67,10 @@ async def resolve_project_session_create(
     hint.  Unknown and foreign projects deliberately share one 404 response.
     A saved sandbox provider is inherited only when it is in
     ``launchable_sandbox_providers``; an unconfigured one is ignored.
+
+    With *factory* given and Factory on for the caller, a requested
+    ``project_identity_id`` layers that identity's overrides between the request
+    and the project's defaults. Elsewhere the field is ignored, as before.
     """
     fields_set = set(body.model_fields_set)
     project_id = getattr(body, "project_id", None)
@@ -86,11 +95,24 @@ async def resolve_project_session_create(
         and getattr(body, "parent_session_id", None) is None
     )
     repository = _saved_managed_repository(config) if managed else None
-    updates: dict[str, Any] = {}
+    identity_id = getattr(body, "project_identity_id", None)
+    identity_updates: dict[str, Any] = {}
+    if identity_id is not None and factory is not None and factory.enabled_for(user_id):
+        identity_id, identity_updates = await asyncio.to_thread(
+            factory.identity_session_fields, project, identity_id, explicit=fields_set
+        )
+    else:
+        identity_id = None
+    updates: dict[str, Any] = dict(identity_updates)
     for field in ("agent_id", "workspace", "git"):
         if repository is not None and field in ("workspace", "git"):
             continue
-        if field not in fields_set and field in config and field in body.__class__.model_fields:
+        if (
+            field not in fields_set
+            and field not in updates
+            and field in config
+            and field in body.__class__.model_fields
+        ):
             updates[field] = config[field]
     if repository is not None and not {"workspace", "workspaces"} & fields_set:
         updates["workspaces"] = [repository]
@@ -128,7 +150,9 @@ async def resolve_project_session_create(
             code=ErrorCode.INVALID_INPUT,
         )
 
-    return ProjectCreateResolution(body=resolved, project_id=project_id)
+    return ProjectCreateResolution(
+        body=resolved, project_id=project_id, project_identity_id=identity_id
+    )
 
 
 def _saved_managed_repository(config: dict[str, Any]) -> str | None:

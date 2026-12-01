@@ -18,15 +18,17 @@ import os
 import socket
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 from omnigent.db.db_models import SqlProject, current_workspace_id
 from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker
 from omnigent.entities import Conversation, Project
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import factory_turned_on
+from omnigent.factory.session_overlay import identity_create_fields
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
 from omnigent.server.session_hooks import register_session_hooks
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY
@@ -261,6 +263,25 @@ class FactoryRuntime:
                 callback(event)
             except Exception:
                 _logger.exception("A Factory session hook failed")
+
+    def identity_session_fields(
+        self, project: Project, identity_id: str, *, explicit: Collection[str]
+    ) -> tuple[str, dict[str, Any]]:
+        """The identity to start a session as in *project*, and the create fields it sets.
+
+        The caller has already loaded *project* as its owner.
+
+        :raises OmnigentError: ``INVALID_INPUT`` when the project hasn't turned Factory
+            on or the overrides can't apply; ``NOT_FOUND`` without the identity.
+        """
+        if not self.project_active(project):
+            raise OmnigentError(
+                "This project hasn't turned Factory on", code=ErrorCode.INVALID_INPUT
+            )
+        identity = self.identities.get_identity(project.id, identity_id)
+        if identity is None:
+            raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
+        return identity.id, identity_create_fields(identity.session_overrides, explicit=explicit)
 
     def _store(self, name: str, build: Callable[[], Any]) -> Any:
         store = self._stores.get(name)
