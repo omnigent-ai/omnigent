@@ -266,7 +266,7 @@ def test_transcript_and_agents_tab_reuse_one_tab_and_close_keeps_child_running(
 
     rail.get_by_role("button", name=f"Close {_CHILD_NAME}", exact=True).click()
     expect(child_tab).to_have_count(0)
-    # Closing the last open tab hides the rail; reopen it to check the child.
+    # Closing the last tab hides the rail if that tab brought it on screen.
     open_right_rail(page)
     agents_tab.click()
     expect(row.get_by_test_id("subagent-status-avatar")).to_have_attribute(

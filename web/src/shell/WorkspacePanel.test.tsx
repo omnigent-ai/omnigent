@@ -377,11 +377,17 @@ function renderWorkspace(
     </QueryClientProvider>
   );
   const view = render(tree(), { wrapper: Providers });
+  const rerender = (next: typeof overrides) => {
+    overrides = { ...overrides, ...next };
+    view.rerender(tree());
+  };
   return {
     queryClient,
-    rerender: (next: typeof overrides) => {
-      overrides = { ...overrides, ...next };
-      view.rerender(tree());
+    rerender,
+    /** Shows the rail with `next`'s tabs arriving in that render, as a chat link's file does. */
+    revealWith: (next: typeof overrides) => {
+      rerender({ open: false });
+      rerender({ ...next, open: true });
     },
     openFileViewer,
     onCloseFile,
@@ -574,9 +580,9 @@ describe("WorkspacePanel surface presentation", () => {
     ]);
   });
 
-  it("hides the rail when the user closes the last open tab", () => {
+  it("hides the rail when the user closes the last tab, which brought it on screen", () => {
     writePinnedWorkspaceTabs(["files", "subagents"]);
-    const { rerender, onHide } = renderWorkspace({
+    const { rerender, revealWith, onHide } = renderWorkspace({
       selectedFilePath: "README.md",
       openFiles: ["README.md"],
     });
@@ -585,7 +591,7 @@ describe("WorkspacePanel surface presentation", () => {
     rerender({ conversationId: "conv_other", openFiles: [], selectedFilePath: null });
     expect(onHide).not.toHaveBeenCalled();
 
-    rerender({ openFiles: ["README.md", "notes.md"], selectedFilePath: "README.md" });
+    revealWith({ openFiles: ["README.md", "notes.md"], selectedFilePath: "README.md" });
     fireEvent.click(screen.getByRole("button", { name: "Close README.md" }));
     rerender({ openFiles: ["notes.md"], selectedFilePath: "notes.md" });
     expect(onHide).not.toHaveBeenCalled();
@@ -594,14 +600,32 @@ describe("WorkspacePanel surface presentation", () => {
     expect(onHide).toHaveBeenCalledOnce();
   });
 
+  it("keeps the rail on its page when the last tab closed didn't bring it on screen", () => {
+    writePinnedWorkspaceTabs(["files", "subagents"]);
+    const { rerender, revealWith, onHide } = renderWorkspace({ open: false });
+
+    // Shown on Files, then a file picked from it: closing the file goes back to Files.
+    rerender({ open: true });
+    fireEvent.pointerDown(screen.getByRole("complementary", { name: "Workspace" }));
+    rerender({ openFiles: ["README.md"], selectedFilePath: "README.md" });
+    fireEvent.click(screen.getByRole("button", { name: "Close README.md" }));
+    rerender({ openFiles: [], selectedFilePath: null });
+    expect(onHide).not.toHaveBeenCalled();
+
+    // A link showed the rail with its file, but the user hid and reopened it since.
+    revealWith({ openFiles: ["README.md"], selectedFilePath: "README.md" });
+    revealWith({});
+    fireEvent.click(screen.getByRole("button", { name: "Close README.md" }));
+    rerender({ openFiles: [], selectedFilePath: null });
+    expect(onHide).not.toHaveBeenCalled();
+  });
+
   it("keeps the rail when the user closes the last file but a gadget is still open", () => {
     writePinnedWorkspaceTabs(["files", "subagents"]);
     gadgetRailTabs.value = [{ key: "gadget:g1", label: "Board" }];
     try {
-      const { rerender, onHide } = renderWorkspace({
-        selectedFilePath: "README.md",
-        openFiles: ["README.md"],
-      });
+      const { rerender, revealWith, onHide } = renderWorkspace({ open: false });
+      revealWith({ selectedFilePath: "README.md", openFiles: ["README.md"] });
       fireEvent.click(screen.getByRole("button", { name: "Close README.md" }));
       rerender({ openFiles: [], selectedFilePath: null });
       expect(onHide).not.toHaveBeenCalled();
@@ -616,10 +640,8 @@ describe("WorkspacePanel surface presentation", () => {
     const tabs = [{ key: "gadget:g1", label: "Board" }];
     gadgetRailTabs.state = { tabs, canClose: true, close };
     try {
-      const { rerender, onHide } = renderWorkspace({
-        selectedFilePath: "README.md",
-        openFiles: ["README.md"],
-      });
+      const { rerender, revealWith, onHide } = renderWorkspace({ open: false });
+      revealWith({ selectedFilePath: "README.md", openFiles: ["README.md"] });
       fireEvent.contextMenu(screen.getByTitle("README.md"));
       fireEvent.click(await screen.findByRole("menuitem", { name: "Close all tabs" }));
       expect(close).toHaveBeenCalledWith("gadget:g1");
@@ -630,8 +652,9 @@ describe("WorkspacePanel surface presentation", () => {
       // A lone gadget closed with its X hides the rail too.
       onHide.mockClear();
       close.mockClear();
+      rerender({ open: false });
       gadgetRailTabs.state = { tabs, canClose: true, close, selected: "gadget:g1" };
-      rerender({ rightRailTab: "gadget" });
+      rerender({ open: true, rightRailTab: "gadget" });
       fireEvent.click(screen.getByRole("button", { name: "Close Board" }));
       expect(close).toHaveBeenCalledWith("gadget:g1");
       gadgetRailTabs.state = { tabs: [], canClose: true, close, selected: null };
@@ -691,10 +714,11 @@ describe("WorkspacePanel surface presentation", () => {
 
   it("keeps the rail when Close other tabs keeps a pinned page", async () => {
     writePinnedWorkspaceTabs(["files", "subagents"]);
-    const { rerender, onCloseFile, onHide } = renderWorkspace({
+    const { rerender, revealWith, onCloseFile, onHide } = renderWorkspace({
       rightRailTab: "files",
-      openFiles: ["README.md"],
+      open: false,
     });
+    revealWith({ openFiles: ["README.md"] });
 
     fireEvent.pointerDown(screen.getByRole("button", { name: "Select panel" }), { button: 0 });
     fireEvent.click(await screen.findByRole("menuitem", { name: "Close other tabs" }));
@@ -705,9 +729,10 @@ describe("WorkspacePanel surface presentation", () => {
 
   it("hides the rail only for shells the user confirmed closing", async () => {
     writePinnedWorkspaceTabs(["files", "subagents"]);
-    const { rerender, onCloseTerminal, onCloseTerminals, onHide } = renderWorkspace({
-      openTerminals: ["terminal:zsh"],
+    const { rerender, revealWith, onCloseTerminal, onCloseTerminals, onHide } = renderWorkspace({
+      open: false,
     });
+    revealWith({ openTerminals: ["terminal:zsh"] });
 
     // Cancelled: the shell's later removal by the agent keeps the rail.
     fireEvent.click(screen.getByRole("button", { name: "Close zsh" }));
@@ -717,7 +742,7 @@ describe("WorkspacePanel surface presentation", () => {
 
     // Confirmed but its kill failed: a bulk close may try it again, and its later
     // removal by the agent still keeps the rail.
-    rerender({ openTerminals: ["terminal:zsh"] });
+    revealWith({ openTerminals: ["terminal:zsh"] });
     fireEvent.click(screen.getByRole("button", { name: "Close zsh" }));
     const failed = onCloseTerminal.mock.calls[1][1] as ShellCloseCallbacks;
     failed.onConfirmed?.();
@@ -728,6 +753,8 @@ describe("WorkspacePanel surface presentation", () => {
     rerender({ openTerminals: [] });
     expect(onHide).not.toHaveBeenCalled();
 
+    // A shell started from a shortcut arrives just after the rail shows for it.
+    revealWith({});
     rerender({ openTerminals: ["terminal:zsh"] });
     fireEvent.click(screen.getByRole("button", { name: "Close zsh" }));
     const confirmed = onCloseTerminal.mock.calls[2][1] as ShellCloseCallbacks;
@@ -738,10 +765,8 @@ describe("WorkspacePanel surface presentation", () => {
 
   it("keeps the rail when the last tab leaves after an earlier tab was closed", () => {
     writePinnedWorkspaceTabs(["files", "subagents"]);
-    const { rerender, onHide } = renderWorkspace({
-      openFiles: ["README.md"],
-      openTerminals: ["terminal:zsh"],
-    });
+    const { rerender, revealWith, onHide } = renderWorkspace({ open: false });
+    revealWith({ openFiles: ["README.md"], openTerminals: ["terminal:zsh"] });
 
     fireEvent.click(screen.getByRole("button", { name: "Close README.md" }));
     rerender({ openFiles: [] });
@@ -2015,10 +2040,11 @@ describe("WorkspacePanel bulk close with browser tabs", () => {
 
   it("keeps the rail and the browser tab when its close fails during Close all tabs", async () => {
     writePinnedWorkspaceTabs(["files", "subagents"]);
-    const { rerender, onCloseFile, onHide } = renderWorkspace({
+    const { rerender, revealWith, onCloseFile, onHide } = renderWorkspace({
       showBrowserTab: true,
-      openFiles: ["README.md"],
+      open: false,
     });
+    revealWith({ openFiles: ["README.md"] });
     fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), {
       button: 0,
       ctrlKey: false,
@@ -2862,10 +2888,8 @@ describe("WorkspacePanel desktop menu commands", () => {
 
   it("closes an unpinned page tab, hiding the rail once it was the last tab", () => {
     writePinnedWorkspaceTabs(["files", "subagents"]);
-    const { onClosePanel, onHide, rerender } = renderWorkspace({
-      rightRailTab: "changes",
-      openPanels: ["changes"],
-    });
+    const { onClosePanel, onHide, rerender, revealWith } = renderWorkspace({ open: false });
+    revealWith({ rightRailTab: "changes", openPanels: ["changes"] });
     focusRail();
     close();
     expect(onClosePanel).toHaveBeenCalledWith("changes");

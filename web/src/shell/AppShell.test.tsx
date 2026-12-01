@@ -2584,7 +2584,7 @@ describe("Chat-mode terminal panel layout", () => {
 
   it("shows the rail again when a shell closed while launching is still running", async () => {
     writeSessionWorkspaceState("conv_abc", {
-      open: true,
+      open: false,
       selectedTerminalKey: "terminal:terminal_main",
     });
     useEnvironmentMock.mockReturnValue({
@@ -2595,7 +2595,7 @@ describe("Chat-mode terminal panel layout", () => {
     const shell = { id: "terminal_main", name: "main", session: "u-1", running: true };
     const listShells = (terminals: (typeof shell)[]) =>
       useTerminalsMock.mockReturnValue({ terminals, isLoading: false, error: null });
-    listShells([shell]);
+    listShells([]);
     // A shell still launching has nothing to kill yet: the close resolves at once and the
     // shell leaves the list, with its kill deferred until the launch returns.
     deleteTerminalMutate.mockImplementation(() => {
@@ -2603,6 +2603,10 @@ describe("Chat-mode terminal panel layout", () => {
       return Promise.resolve();
     });
     renderShell("/c/conv_abc", undefined, { rerenderable: true });
+    // The rail shows and the launching shell's tab arrives just after.
+    fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
+    listShells([shell]);
+    fireEvent.click(screen.getByTestId("rerender-shell"));
 
     fireEvent.click(screen.getByRole("button", { name: "Close main · u-1" }));
     fireEvent.click(await screen.findByRole("button", { name: "Close shell" }));
