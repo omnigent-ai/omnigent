@@ -206,6 +206,8 @@ describe("data story template", () => {
     await waitFor(() => expect(byId("empty").hidden).toBe(false));
     expect(byId("content").hidden).toBe(true);
     expect(byId("ideas").hidden).toBe(true);
+    expect(byId("guide").hidden).toBe(false);
+    expect(byId("weekly").hidden).toBe(true);
     expect(writes).toHaveLength(0);
 
     byId("find-empty").click();
@@ -359,9 +361,11 @@ describe("data story template", () => {
     expect(view.querySelector("#section-trend .note-text")?.textContent).toBe("Launch");
     expect(byId("about").textContent).toContain("one row per signup");
     expect(byId("about").textContent).toContain("Caveats: October is incomplete.");
-    // A built story is the whole page: its ideas are gone.
+    // A built story is the whole page: its ideas and the guide are gone.
     expect(byId("ideas").hidden).toBe(true);
+    expect(byId("guide").hidden).toBe(true);
     expect(byId("refresh").hidden).toBe(false);
+    expect(byId("weekly").hidden).toBe(false);
   });
 
   it("draws a chart named like a built-in as missing until its series arrives", async () => {
@@ -521,6 +525,8 @@ describe("data story template", () => {
     expect(byId("look").textContent).toContain("An example");
     expect(byId("refresh").hidden).toBe(true);
     expect(byId("empty").hidden).toBe(true);
+    // An example isn't the viewer's story yet, so the guide stays.
+    expect(byId("guide").hidden).toBe(false);
   });
 
   it("tells a viewer without edit access that building stories is the owner's", async () => {
@@ -529,7 +535,9 @@ describe("data story template", () => {
     load({ story: STORY });
 
     await waitFor(() => expect(byId("notice").textContent).toContain("owner’s gadget session"));
+    await waitFor(() => expect(byId("content").hidden).toBe(false));
     expect(byId("refresh").hidden).toBe(true);
+    expect(byId("weekly").hidden).toBe(true);
   });
 });
 
@@ -640,6 +648,43 @@ describe("data story revision", () => {
     expect(DATA_STORY_GUIDE).toContain("`base_revision_id` the published revision and one edit");
     expect(DATA_STORY_GUIDE).toContain(`start: "${DATA_STORY_VIEW_START}"`);
     expect(DATA_STORY_GUIDE).toContain("Never read whole transcripts");
+  });
+
+  it("asks for one clear visual style and scroll-driven motion that degrades to readable", () => {
+    expect(DATA_STORY_GUIDE).toContain("one clear visual style");
+    for (const style of ["Pixel art", "Japandi", "Bauhaus", "Utilitarian", "Neo-brutalism"]) {
+      expect(DATA_STORY_GUIDE).toContain(style);
+    }
+    expect(DATA_STORY_GUIDE).toContain("animation-timeline: view()");
+    expect(DATA_STORY_GUIDE).toContain("prefers-reduced-motion: no-preference");
+    expect(DATA_STORY_GUIDE).toContain("never `opacity: 0`");
+    // The plain view's own scroll motion sits inside both guards, and every range ends within
+    // "entry", which scrolling to the bottom always reaches.
+    const guarded = DATA_STORY_HTML.match(
+      /@supports \(animation-timeline: view\(\)\) \{\s*@media \(prefers-reduced-motion: no-preference\) \{([^}]*\}[^}]*\}[^}]*\})/,
+    );
+    expect(guarded).not.toBeNull();
+    const rules = guarded![1];
+    // Zero-specificity selectors, so a design's own rules replace the kit's motion.
+    expect(rules).toContain(":where(.view .section) {");
+    expect(rules).toContain(":where(.view .chart-box .chart .draw) {");
+    const ranges = [...rules.matchAll(/animation-range: ([^;]+);/g)].map((match) => match[1]);
+    expect(ranges).toEqual(["entry 0% entry 60%", "entry 0% entry 100%"]);
+    const unguarded = DATA_STORY_HTML.replace(guarded![0], "");
+    expect(unguarded).not.toContain("animation-timeline:");
+    // Without scroll-driven support, lines still draw on a timer.
+    expect(unguarded).toContain(
+      ":where(.chart .draw) { animation: draw 900ms ease-out forwards; }",
+    );
+    // With its animation turned off, a line is fully drawn: the hidden offset is only in the keyframes.
+    expect(DATA_STORY_HTML).toContain(".chart .draw { stroke-dasharray: var(--len); }");
+    expect(DATA_STORY_HTML).toMatch(
+      /@keyframes draw \{ from \{ stroke-dashoffset: var\(--len\); \} to \{ stroke-dashoffset: 0; \} \}/,
+    );
+    expect(DATA_STORY_HTML.match(/stroke-dashoffset: var\(--len\)/g)).toHaveLength(1);
+    // The reveal starts from a readable state, never fully transparent.
+    const reveal = DATA_STORY_HTML.match(/@keyframes story-reveal \{ from \{ opacity: ([\d.]+);/);
+    expect(Number(reveal?.[1])).toBeGreaterThanOrEqual(0.3);
   });
 
   it("fits the server's limits", () => {

@@ -1678,6 +1678,9 @@ its discoverability.
   actions to the gadget's session the same way: Data story's **Find stories in my
   work** (before a story exists) and **Refresh data**, and the agent-designed views'
   **Back to the previous look**; `web/src/gadgets/templates/*.test.ts` drive them.
+  Once a story is built, Data story drops its "How this works" guide and shows
+  **Refresh every Monday** (a weekly automation) beside **Refresh data**, to viewers
+  who can run actions.
 
 ## Gotchas
 
