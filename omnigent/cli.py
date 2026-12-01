@@ -12921,7 +12921,8 @@ def debug_db_upgrade(url: str) -> None:
 
 @debug.command("dogfood-converge")
 @click.argument("url")
-def debug_dogfood_converge(url: str) -> None:
+@click.option("--yes", is_flag=True, help="Skip the confirmation; the change is irreversible.")
+def debug_dogfood_converge(url: str, yes: bool) -> None:
     """
     Converge a ticket-board dogfood database onto the upstream Factory schema, once.
 
@@ -12940,6 +12941,12 @@ def debug_dogfood_converge(url: str) -> None:
     from omnigent.db.dogfood_converge import run_converge
 
     _require_existing_sqlite_db(url)
+    if not yes:
+        click.confirm(
+            f"This rewrites {url} in place and can't be undone. Is it backed up, and are "
+            "its servers stopped?",
+            abort=True,
+        )
     try:
         run_converge(url, echo=click.echo)
     except RuntimeError as exc:

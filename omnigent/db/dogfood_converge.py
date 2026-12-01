@@ -657,7 +657,14 @@ def _approvers(config: dict[str, Any], owner: str | None) -> list[str]:
     return [user for user in dict.fromkeys(users) if user and user != owner and len(user) <= 128]
 
 
-def _grant_manage(project: dict[str, Any], user_id: str) -> None:
+def _grant_manage(project: dict[str, Any], user_id: str) -> bool:
+    """Raise a product approver's existing share to MANAGE, in any letter case.
+
+    An approver with no share is left out, so the converge never gives anyone access
+    to a project they couldn't open before.
+
+    :returns: Whether the approver had a share.
+    """
     shares = _table(
         "project_shares",
         "workspace_id",
@@ -670,22 +677,14 @@ def _grant_manage(project: dict[str, Any], user_id: str) -> None:
     where = (
         shares.c.workspace_id == project["workspace_id"],
         shares.c.project_id == project["id"],
-        shares.c.user_id == user_id,
+        sa.func.lower(shares.c.user_id) == user_id.lower(),
     )
-    level = _bind().execute(sa.select(shares.c.level).where(*where)).scalar()
-    if level is None:
-        _bind().execute(
-            sa.insert(shares).values(
-                workspace_id=project["workspace_id"],
-                project_id=project["id"],
-                user_id=user_id,
-                level=LEVEL_MANAGE,
-                created_at=project["created_at"],
-                created_by=project["user_id"],
-            )
-        )
-    elif level != LEVEL_MANAGE:
+    levels = _bind().execute(sa.select(shares.c.level).where(*where)).scalars().all()
+    if not levels:
+        return False
+    if any(level != LEVEL_MANAGE for level in levels):
         _bind().execute(sa.update(shares).where(*where).values(level=LEVEL_MANAGE))
+    return True
 
 
 def _identities_table() -> sa.TableClause:
@@ -1110,7 +1109,7 @@ def _marked(step: str) -> bool:
 
 
 def _converge_project(project: dict[str, Any]) -> None:
-    """Create the Lead, grant approvers MANAGE, and rewrite the config, in one transaction.
+    """Create the Lead, raise approvers' shares to MANAGE, and rewrite the config, at once.
 
     A project marked done is skipped: redoing it would bring back a Lead its owner
     removed, whose flag the first pass took out of the config.
@@ -1139,7 +1138,12 @@ def _converge_project(project: dict[str, Any]) -> None:
     converged = converged_config(project, config, factory, retired=retired, router=router)
     _report_config(project_hex, config, [role for role, _ in planned])
     for user_id in _approvers(config, project["user_id"]):
-        _grant_manage(project, user_id)
+        if not _grant_manage(project, user_id):
+            _logger.warning(
+                "Project %s: product approver %s has no share, so none is added",
+                project_hex,
+                user_id,
+            )
     if converged != config:
         stored = (
             compression.encode(json.dumps(converged, separators=(",", ":"))) if converged else None

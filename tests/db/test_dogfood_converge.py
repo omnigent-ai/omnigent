@@ -204,7 +204,8 @@ def _seed(
 
     board_config = _config(
         model="m-default",
-        product_approvers=[MEMBER, f" {APPROVER} ", OWNER, " "],
+        # The member is listed in other capitals; the approver has no share at all.
+        product_approvers=[MEMBER.upper(), f" {APPROVER} ", OWNER, " "],
         _omnigent_lead_charter=CHARTER,
         **BRANCH_SETTINGS,
     )
@@ -576,7 +577,6 @@ def _assert_converged(uri: str) -> None:
             assert {(s["project_id"].hex(), s["user_id"], s["level"]) for s in shares} == {
                 (BOARD, MEMBER, 3),
                 (BOARD, MANAGER, 3),
-                (BOARD, APPROVER, 3),
                 (PLAIN, READER, 2),
             }
             configs = {
@@ -643,6 +643,7 @@ def test_converge_reaches_the_upstream_shapes_and_reruns_as_a_no_op(
         " characters",
         f"{board}: retired role {OLD_ROLE}'s last session isn't carried",
         f"{board}: retired_by isn't carried (1 retired roles)",
+        f"{board}: product approver {APPROVER} has no share, so none is added",
         f"{removed}: dropped the router identity 'orchestrator', which names no identity",
     ]
     _assert_converged(database_uri)
@@ -812,7 +813,10 @@ def test_the_command_refuses_a_database_at_another_revision(database_uri: str) -
     from omnigent.cli import cli
 
     _migrate(database_uri, "c9e5a3b7d2f4")
-    result = CliRunner().invoke(cli, ["debug", "dogfood-converge", database_uri])
+    # Without --yes it asks first; declining changes nothing.
+    declined = CliRunner().invoke(cli, ["debug", "dogfood-converge", database_uri], input="n\n")
+    assert declined.exit_code == 1 and "can't be undone" in declined.output
+    result = CliRunner().invoke(cli, ["debug", "dogfood-converge", database_uri, "--yes"])
 
     assert result.exit_code == 1
     assert f"expected the branch head {converge.BRANCH_HEAD}" in result.output
