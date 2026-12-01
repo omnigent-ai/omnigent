@@ -39,7 +39,9 @@ from omnigent.process_logging import redact_log_text
 from omnigent.spec.types import RetryPolicy
 from omnigent.util.json_types import JsonObject as _JsonObject
 from omnigent.util.reasoning_effort import OPENAI_AGENTS_EFFORTS, validate_effort
+from omnigent.util.threaded_auth import ThreadedAuth
 
+from ._proc import run_isolated
 from .async_utils import run_sync_on_thread
 from .executor import (
     Executor,
@@ -73,6 +75,7 @@ logger = logging.getLogger(__name__)
 # risk wedging long e2e turns under the shard timeout, and the
 # transient is rare.
 _EMPTY_TURN_MAX_ATTEMPTS = 2
+_GATEWAY_AUTH_TIMEOUT_SECONDS = 30.0
 
 # SDK ``RunItem.type`` values that are bookkeeping, not user-visible
 # output. A turn whose only new items are these (and which produced no
@@ -758,7 +761,7 @@ def _expose_google_thought_signatures(
             )
 
 
-class _ShellCommandBearerAuth(httpx.Auth):
+class _ShellCommandBearerAuth(ThreadedAuth):
     """httpx Auth that refreshes a bearer token through a shell command.
 
     :param command: Shell command that prints the access token to stdout,
@@ -780,8 +783,8 @@ class _ShellCommandBearerAuth(httpx.Auth):
 
         :param request: The outgoing httpx request.
         :yields: The request with the auth header set.
-        :raises DatabricksAuthError: When ``sh`` is not on PATH or the command
-            fails or prints no token. Any other exception raised here is
+        :raises DatabricksAuthError: When ``sh`` is missing or the command cannot
+            start, fails, times out or prints no token. Other exceptions are
             collapsed by the OpenAI SDK into an opaque ``APIConnectionError``.
         """
         from .databricks_executor import DatabricksAuthError
@@ -792,12 +795,23 @@ class _ShellCommandBearerAuth(httpx.Auth):
                 "Databricks gateway auth command needs `sh` on PATH to mint a gateway "
                 "token, but no `sh` was found. Install a POSIX shell or add it to PATH."
             )
-        result = subprocess.run(
-            [sh, "-c", self._command],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
+        try:
+            result = run_isolated(
+                [sh, "-c", self._command],
+                timeout=_GATEWAY_AUTH_TIMEOUT_SECONDS,
+                capture_output=True,
+                text=True,
+            )
+        except subprocess.TimeoutExpired:
+            raise DatabricksAuthError(
+                "Databricks gateway auth command timed out. "
+                "Check the token command and sign in again, then retry."
+            ) from None
+        except OSError as exc:
+            raise DatabricksAuthError(
+                "Databricks gateway auth command could not start "
+                f"({type(exc).__name__}). Check the token command, then retry."
+            ) from None
         token = result.stdout.strip()
         if result.returncode != 0 or not token:
             logger.error(
