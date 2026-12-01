@@ -510,6 +510,119 @@ def test_the_workspace_sidebar_resizes_from_the_gutter_beside_the_chat(
     assert abs(_workspace_width(page) - narrowed) <= 1
 
 
+def _center(locator: Locator) -> tuple[float, float]:
+    box = locator.bounding_box()
+    assert box is not None
+    return box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+
+
+def test_one_collapse_right_icon_in_the_corner_opens_and_closes_the_workspace_sidebar(
+    page: Page, seeded_session: tuple[str, str]
+) -> None:
+    """The open sidebar collapses from its own collapse-right icon, the header shows no second
+    toggle, and the header's Expand right panel takes the same corner while it's collapsed."""
+    base_url, session_id = seeded_session
+    _open(page, base_url, session_id, scheme="light", floating=True)
+    open_right_rail(page)
+    header_toggles = page.locator(
+        'header.chat-header button[aria-label="Collapse right panel"], '
+        'header.chat-header button[aria-label="Expand right panel"]'
+    )
+    collapse = page.locator(_WORKSPACE).get_by_role("button", name="Collapse right panel")
+    expect(collapse).to_be_visible()
+    expect(header_toggles).to_have_count(0)
+    expect(collapse.locator("svg.lucide-panel-right-close")).to_have_count(1)
+    expect(collapse.locator("svg.lucide-x")).to_have_count(0)
+    if target := os.environ.get("OMNIGENT_E2E_CAPTURES"):
+        clip = {"x": _VIEWPORT["width"] - 420, "y": 0, "width": 420, "height": 90}
+        for scheme in ("light", "dark"):
+            page.emulate_media(color_scheme=scheme)
+            page.wait_for_timeout(200)  # custom-lint: disable=sleep-then-assert -- theme repaint
+            page.screenshot(
+                path=str(Path(target, f"sidebar-collapse-open-{scheme}.png")),
+                clip=clip,
+                animations="disabled",
+            )
+        page.emulate_media(color_scheme="light")
+    open_at = _center(collapse)
+
+    collapse.click()
+    expand = page.locator("header.chat-header").get_by_role("button", name="Expand right panel")
+    expect(expand).to_be_visible()
+    expect(header_toggles).to_have_count(1)
+    expect(collapse).not_to_be_visible()
+    page.wait_for_timeout(600)  # custom-lint: disable=sleep-then-assert -- the slide's length
+    closed_at = _center(expand)
+    if target := os.environ.get("OMNIGENT_E2E_CAPTURES"):
+        clip = {"x": _VIEWPORT["width"] - 420, "y": 0, "width": 420, "height": 90}
+        page.screenshot(
+            path=str(Path(target, "sidebar-collapse-closed-light.png")),
+            clip=clip,
+            animations="disabled",
+        )
+    print(f"corner toggle open={open_at} closed={closed_at}")
+    # Both take one spot in the window's top-right corner, so the pointer opens what it closed.
+    assert abs(open_at[0] - closed_at[0]) <= 1, (open_at, closed_at)
+    assert abs(open_at[1] - closed_at[1]) <= 1, (open_at, closed_at)
+
+    expand.click()
+    expect(collapse).to_be_visible()
+    expect(header_toggles).to_have_count(0)
+
+
+_CORNER_CONTROLS_JS = """(sidebar) => {
+  const header = document.querySelectorAll(
+    'header.chat-header button[aria-label$="right panel"]');
+  const collapse = document.querySelector(
+    `${sidebar} button[aria-label="Collapse right panel"]`);
+  const rail = document.querySelector(sidebar)?.getBoundingClientRect();
+  let shown = false;
+  if (collapse && rail) {
+    const box = collapse.getBoundingClientRect();
+    const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+    shown = box.width > 0 && box.left >= rail.left && box.right <= rail.right + 0.5
+      && box.right <= window.innerWidth && !!hit && collapse.contains(hit);
+  }
+  return { header: header.length, collapseShown: shown, rail: rail ? rail.width : 0 };
+}"""
+
+
+def test_a_narrow_desktop_window_always_shows_one_way_to_collapse_the_sidebar(
+    page: Page, seeded_session: tuple[str, str]
+) -> None:
+    """The desktop app keeps both sidebars open in a narrow window, which squeezes the workspace
+    sidebar. At every width either its own Collapse shows whole or the header keeps its toggle."""
+    base_url, session_id = seeded_session
+    page.add_init_script(MAC_SHELL_INIT_SCRIPT)
+    _open(page, base_url, session_id, scheme="light", floating=True)
+    open_right_rail(page)
+    _workspace_width(page)
+    readings: dict[int, dict[str, Any]] = {}
+
+    def read(width: int) -> dict[str, Any]:
+        page.set_viewport_size({"width": width, "height": 900})
+        page.wait_for_timeout(120)  # custom-lint: disable=sleep-then-assert -- a resize's layout
+        reading = page.evaluate(_CORNER_CONTROLS_JS, _WORKSPACE)
+        readings[width] = reading
+        # At least one: the sidebar's own button whole, or the header's toggle.
+        assert reading["header"] == 1 or reading["collapseShown"], (width, reading)
+        return reading
+
+    handed_off = [width for width in range(800, 1201, 4) if read(width)["header"] == 0]
+    assert handed_off, readings
+    # The narrowest windows squeeze the sidebar past its button, so the header's toggle is needed.
+    assert readings[800]["header"] == 1, readings[800]
+    # Around the first width the sidebar takes over, pixel by pixel.
+    for width in range(handed_off[0] - 6, handed_off[0] + 2):
+        read(width)
+    # Tolerated: up to 4px below the handoff both may show, as the measured need runs 1px high.
+    band = range(handed_off[0] - 4, handed_off[0])
+    for width, reading in readings.items():
+        if width not in band:
+            assert (reading["header"] == 1) != reading["collapseShown"], (width, reading)
+    print("narrow corner readings", {w: readings[w] for w in sorted(readings) if w < 1000})
+
+
 def _open_terminal_first(page: Page, base_url: str, session_id: str, **open_args: Any) -> None:
     """Open the session as ``omnigent claude`` sessions are: terminal-first, with the agent's
     terminal listed (no live PTY is needed to place the switch)."""
@@ -574,7 +687,16 @@ def test_a_terminal_first_chat_switches_views_from_its_own_row(
     )
     expect(terminal_view).to_be_visible()
     expect(message_composer(page)).to_have_count(0)
-    if floating:
+    if floating and tabs_sidebar:
+        # A lone pane's row takes the switch, where its split buttons are, so the card has one
+        # toolbar: the chat's own row steps aside. ``test_panes_view.py`` checks the buttons.
+        expect(strip).to_be_hidden()
+        pane_row = terminal_view.locator("[data-pane-strip]")
+        expect(pane_row).to_have_count(1)
+        expect(
+            pane_row.get_by_role("group", name="Switch between chat and terminal")
+        ).to_be_visible()
+    elif floating:
         # The row stays over the terminal, which starts below it.
         expect(strip).to_be_visible()
         strip_box, terminal_box = strip.bounding_box(), terminal_view.bounding_box()
@@ -587,8 +709,12 @@ def test_a_terminal_first_chat_switches_views_from_its_own_row(
         assert strip_bottom - 0.5 <= content_top <= strip_bottom + 1.5, (strip_box, content_top)
     _capture(page, f"{name}-terminal")
 
-    view_switch.get_by_role("button", name="Chat view").click()
+    page.get_by_role("group", name="Switch between chat and terminal").get_by_role(
+        "button", name="Chat view"
+    ).click()
     expect(message_composer(page)).to_be_visible()
+    if floating:
+        expect(strip.get_by_role("group", name="Switch between chat and terminal")).to_be_visible()
 
 
 _TOP_ROW_JS = """() => {
@@ -654,3 +780,125 @@ def test_the_mac_top_row_is_the_title_bar_beside_the_window_buttons(
             and strip["y"] < box["y"] + box["height"]
         )
         assert not overlaps, (box, strip)
+
+
+# The Workspace sidebar's body, each shown shell pane's card, and the chat's card, in CSS pixels.
+_SIDEBAR_SPLIT_JS = """() => {
+  const workspace = document.querySelector('aside[aria-label="Workspace"]');
+  const body = workspace.querySelector("[data-workspace-panel-content]");
+  const style = getComputedStyle(body);
+  const edges = (node) => {
+    const box = node.getBoundingClientRect();
+    return { left: box.left, top: box.top, right: box.right, bottom: box.bottom };
+  };
+  const cards = [...workspace.querySelectorAll("[data-terminal-pane]:not([data-pane-hidden])")]
+    .map((pane) => [pane, ...pane.querySelectorAll("*")].find((node) => {
+      const card = getComputedStyle(node);
+      return (
+        parseFloat(card.borderLeftWidth) > 0 &&
+        parseFloat(card.borderTopLeftRadius) > 0 &&
+        node.getBoundingClientRect().width > 100
+      );
+    }))
+    .filter(Boolean)
+    .map(edges);
+  const chat = document.querySelector('[data-main-view="chat"] > main[data-session-id]');
+  return {
+    floats: body.hasAttribute("data-panes-float"),
+    bodyBorder: style.borderTopWidth,
+    bodyBackground: style.backgroundColor,
+    bodyImage: style.backgroundImage,
+    body: edges(body),
+    window: { right: window.innerWidth, bottom: window.innerHeight },
+    cards,
+    chat: edges(chat),
+  };
+}"""
+
+
+def _sidebar_shell(page: Page) -> Locator:
+    """A shell opened from the Workspace sidebar's "+", once it shows; its shown panes."""
+    open_right_rail(page)
+    workspace = page.get_by_role("complementary", name="Workspace")
+    workspace.get_by_role("button", name="New tab", exact=True).click()
+    expect(workspace.get_by_role("combobox", name="Open an app in this tab")).to_be_focused(
+        timeout=10_000
+    )
+    workspace.get_by_role("option", name=re.compile(r"^Terminal")).click()
+    panes = workspace.locator("[data-terminal-pane]:not([data-pane-hidden])")
+    expect(panes).to_have_count(1, timeout=30_000)
+    expect(panes.first.get_by_test_id("terminal-view")).to_have_attribute(
+        "data-state", "connected", timeout=30_000
+    )
+    return panes
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_a_sidebar_shell_split_floats_as_pane_cards_on_the_backdrop(
+    page: Page, terminal_session: tuple[str, str], scheme: str
+) -> None:
+    """⌘D in the Workspace sidebar's shell → its two panes are rounded cards, and the sidebar's
+    body drops its own card, so the gap between them is the backdrop beside the chat's card."""
+    base_url, session_id = terminal_session
+    page.add_init_script(MAC_SHELL_INIT_SCRIPT)
+    _open(
+        page,
+        base_url,
+        session_id,
+        scheme=scheme,
+        floating=True,
+        viewport={"width": 1500, "height": 900},
+        extra_features={"splittable_terminal_view_ui": True},
+    )
+    panes = _sidebar_shell(page)
+    # A lone shell stays flush in the sidebar's card.
+    lone = page.evaluate(_SIDEBAR_SPLIT_JS)
+    assert not lone["floats"], lone
+    assert lone["bodyBorder"] == "1px", lone
+    assert lone["cards"] == [], lone
+
+    keyboard = panes.first.locator("textarea.xterm-helper-textarea")
+    keyboard.focus()
+    # ⌘D splits once the pane has the keyboard and its shells have loaded; Split Right shows then.
+    expect(keyboard).to_be_focused()
+    workspace = page.get_by_role("complementary", name="Workspace")
+    expect(workspace.get_by_test_id("pane-strip-split-right").first).to_be_attached(timeout=60_000)
+    page.keyboard.press("Meta+d")
+    expect(panes).to_have_count(2, timeout=30_000)
+    for pane in panes.all():
+        expect(pane.get_by_test_id("terminal-view")).to_have_attribute(
+            "data-state", "connected", timeout=30_000
+        )
+    expect(page.locator("[data-workspace-panel-content][data-panes-float]")).to_have_count(1)
+    _settle(page)
+    image = _capture(page, f"sidebar-split-{scheme}")
+    split = page.evaluate(_SIDEBAR_SPLIT_JS)
+    assert split["floats"], split
+    assert split["bodyBorder"] == "0px", split
+    assert split["bodyBackground"] == "rgba(0, 0, 0, 0)", split
+    assert split["bodyImage"] == "none", split
+    first, second = sorted(split["cards"], key=lambda card: (card["left"], card["top"]))
+    chat = split["chat"]
+    # The cards line up with the chat's card, and sit as far from it as from each other.
+    for card in (first, second):
+        assert (card["top"], card["bottom"]) == (chat["top"], chat["bottom"]), split
+    assert abs((first["left"] - chat["right"]) - (second["left"] - first["right"])) <= 0.5, split
+    # The gap between the cards paints as the backdrop beside the chat's card.
+    middle = round((first["top"] + first["bottom"]) / 2)
+    between = image.getpixel((round((first["right"] + second["left"]) / 2), middle))
+    beside = image.getpixel((round((chat["right"] + first["left"]) / 2), middle))
+    step = max(abs(a - b) for a, b in zip(between, beside, strict=True))
+    assert step <= _MAX_STEP, (between, beside)
+
+    # Full screen, the cards span the box the chat's card has under it, beside the left sidebar.
+    workspace.get_by_role("button", name="Full screen").click()
+    expect(workspace).to_have_attribute("data-maximized", "true")
+    _settle(page)
+    _capture(page, f"sidebar-split-full-screen-{scheme}")
+    full = page.evaluate(_SIDEBAR_SPLIT_JS)
+    assert full["floats"], full
+    first, second = sorted(full["cards"], key=lambda card: (card["left"], card["top"]))
+    chat = full["chat"]
+    assert (first["left"], second["right"]) == (chat["left"], chat["right"]), full
+    for card in (first, second):
+        assert (card["top"], card["bottom"]) == (chat["top"], chat["bottom"]), full

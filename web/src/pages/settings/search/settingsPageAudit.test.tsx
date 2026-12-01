@@ -925,6 +925,20 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
   },
   {
     section: "archived",
+    scenario: "web › list failed",
+    // A 400 isn't retried, so the failure shows at once.
+    routes: [
+      {
+        url: "/v1/sessions?order=desc&sort_by=updated_at&limit=30&visibility=archived&expand_families=true&include_archived=true",
+        status: 400,
+        body: { detail: "Bad request" },
+      },
+    ],
+    ready: ["Couldn't load archived sessions."],
+    states: { "archived-sessions": ["load failed"] },
+  },
+  {
+    section: "archived",
     scenario: "web › expired, in a project, with more pages",
     // Kept 7 days, so the old session is expired; filed in a project; and a page follows.
     setup: () => writeRetentionDays(7),

@@ -9,11 +9,12 @@ import functools
 import json
 import mimetypes
 import ntpath
+import posixpath
 import re
 import time
 import urllib.parse
 import weakref
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
@@ -36,7 +37,10 @@ from omnigent.entities import (
     Conversation,
     StoredFile,
 )
-from omnigent.entities.session_resources import session_resource_view_to_dict
+from omnigent.entities.session_resources import (
+    DEFAULT_ENVIRONMENT_ID,
+    session_resource_view_to_dict,
+)
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.host.frames import PullRequestVouch
 from omnigent.host.workspace_tokens import mint_token
@@ -68,6 +72,17 @@ from omnigent.server.pull_request_viewers import (
     OWNER_ONLY_CHANGES_MESSAGE,
     PullRequestViewer,
     info_for_viewer,
+    review_comments_for_viewer,
+    review_read_params,
+    review_threads_for_viewer,
+)
+from omnigent.server.read_only_code_hosts import (
+    READ_ONLY_CODE_HOST_MESSAGE,
+    is_read_only_pull_request,
+    mark_read_only,
+    parse_patterns,
+    refuses_change,
+    selected_pull_request,
 )
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
@@ -212,10 +227,16 @@ _PR_ATTACHMENT_PROXY_TIMEOUT_S = 120.0
 # The largest PR attachment, a video; the runner checks each type's limit. Both
 # the runner and host tunnels carry it base64-encoded (a third larger) in one frame.
 _MAX_PR_ATTACHMENT_BYTES = 70 * 1024 * 1024
+# Room in a workspace API upload's body for its URL, name and protobuf framing.
+_UPLOAD_FIELDS_MARGIN_BYTES = 64 * 1024
 
 # Automatic previews can require this acknowledgement when talking to older servers.
 _WORKSPACE_FILE_SCOPE_HEADERS = {
     "X-Omnigent-File-Scope": "workspace",
+    "Access-Control-Expose-Headers": "X-Omnigent-File-Scope",
+}
+_FAMILY_FILE_SCOPE_HEADERS = {
+    "X-Omnigent-File-Scope": "family",
     "Access-Control-Expose-Headers": "X-Omnigent-File-Scope",
 }
 
@@ -263,7 +284,7 @@ def _unsupported_attachment_detail(content_type: str, policy: FilesystemAttachme
     if policy == DEFAULT_FILESYSTEM_ATTACHMENT_POLICY:
         return (
             f"{detail}, or use a supported native coding agent for archives, "
-            "Office documents, databases, and MP4 videos."
+            "Office documents, databases, and MP4, MOV, and WebM videos."
         )
     if policy.extensions:
         extensions = ", ".join(sorted(policy.extensions))
@@ -284,9 +305,30 @@ def register_resources_routes(
     host_registry: HostRegistry | None = None,
     register_initial_file_upload: Callable[..., None] | None = None,
     pull_request_refresher: server_prs.PullRequestRefresher | None = None,
+    read_only_code_hosts: Sequence[str] = (),
 ) -> None:
-    """Register the resources routes on router."""
+    """Register the resources routes on router.
+
+    :param read_only_code_hosts: Host patterns whose pull requests are served read-only,
+        from the server config's ``read_only_code_hosts``.
+    """
     pull_request_store = server_prs.open_store(conversation_store)
+    read_only_patterns = parse_patterns(list(read_only_code_hosts))
+
+    def _refuse_read_only_write(params: dict[str, Any]) -> None:
+        """Refuse a write to a pull request on a read-only host before it reaches the host.
+
+        :param params: The write's parameters: the PR it names, else the server's first.
+        """
+        target = params.get("pr_url") or params.get("default_pr_url")
+        if refuses_change(target, read_only_patterns):
+            raise OmnigentError(READ_ONLY_CODE_HOST_MESSAGE, code=ErrorCode.FORBIDDEN)
+
+    def _marked_read_only(info: dict[str, Any]) -> dict[str, Any]:
+        """An overview whose selected PR is on a read-only host, with its writes turned off."""
+        if is_read_only_pull_request(selected_pull_request(info), read_only_patterns):
+            return mark_read_only(info)
+        return info
 
     async def _require_filesystem_attachment_support(
         request: Request, conv: Conversation, filename: str, capability: str
@@ -1055,6 +1097,88 @@ def register_resources_routes(
             return True, "/" + client_path.lstrip("/")
         return False, client_path
 
+    def _family_workspace_match(
+        source: Conversation, absolute_path: str
+    ) -> tuple[str, str] | None:
+        """Pick the same-host family member whose workspace holds *absolute_path*.
+
+        :param source: The displayed session.
+        :param absolute_path: Canonical host-absolute path.
+        :returns: ``(member_session_id, path_relative_to_its_workspace)``, or
+            ``None`` when no other member qualifies.
+        """
+        try:
+            family = conversation_store.get_session_family(source.id)
+        except NotImplementedError:
+            return None
+        host_owner = routing_host_session(source, conversation_store)
+        # Without a known host nothing shows that a member's files share this
+        # session's filesystem, and without a known workspace the own-workspace
+        # exclusion below cannot be applied.
+        source_workspace = source.workspace or (host_owner.workspace if host_owner else None)
+        if host_owner is None or host_owner.host_id is None or not source_workspace:
+            return None
+        source_host_id = host_owner.host_id
+        # The displayed session reads its own workspace with ``scope=workspace``,
+        # so a member rooted at the same or an enclosing directory never serves it.
+        # A "/" workspace holds every path.
+        source_root = source_workspace.rstrip("/")
+        if not source_root.startswith("/") or absolute_path.startswith(f"{source_root}/"):
+            return None
+        match: tuple[str, str] | None = None
+        matched_root_length = -1
+        for member in family:
+            # A "/" workspace would hold every host path, so it never matches.
+            root = (member.workspace or "").rstrip("/")
+            if member.id == source.id or not root.startswith("/"):
+                continue
+            if not absolute_path.startswith(f"{root}/") or len(root) <= matched_root_length:
+                continue
+            # The reply cites a path on the displayed session's host; a member on
+            # another host may record the same path for different files, and its
+            # reads route through another host's tunnel.
+            if routing_host_id(member, conversation_store) != source_host_id:
+                continue
+            match = (member.id, absolute_path[len(root) + 1 :])
+            matched_root_length = len(root)
+        return match
+
+    async def _family_workspace_target(
+        source: Conversation, absolute_path: str
+    ) -> tuple[str, str]:
+        """Find the family session whose recorded workspace holds an absolute path.
+
+        Lets a reply show a file a nested worker saved in its own workspace
+        (e.g. a sibling git worktree) without reading anywhere that is not some
+        session's workspace. Only members on the displayed session's host count,
+        and the deepest matching workspace wins, so a worktree nested inside
+        another member's workspace resolves to its own session.
+
+        :param source: The displayed session, already authorized for browsing.
+        :param absolute_path: Canonical host-absolute path, e.g.
+            ``"/home/u/repo-worktrees/fix/shot.png"``.
+        :returns: ``(member_session_id, path_relative_to_its_workspace)``.
+        :raises HTTPException: 400 for a non-canonical path, 404 when no other
+            same-host family member's workspace contains it.
+        """
+        if posixpath.normpath(absolute_path) != absolute_path or absolute_path.startswith("//"):
+            raise HTTPException(status_code=400, detail="Family scope requires a canonical path")
+        match = await asyncio.to_thread(_family_workspace_match, source, absolute_path)
+        if match is None:
+            raise _family_path_not_found()
+        return match
+
+    def _family_path_not_found() -> HTTPException:
+        """The one answer for a family path with no readable member workspace.
+
+        A matching member the caller cannot browse gets this same answer, so it
+        does not reveal where an unshared sibling's workspace is.
+        """
+        return HTTPException(
+            status_code=404,
+            detail="No session in this family has a readable workspace holding that path",
+        )
+
     async def _authorize_absolute_browse(
         conversation: Conversation,
         absolute_path: str,
@@ -1256,6 +1380,7 @@ def register_resources_routes(
         :raises HTTPException: With the runner's status and ``detail`` when it refuses.
         """
         params = await _github_params(session_id, params)
+        _refuse_read_only_write(params)
         try:
             status, result = await _proxy_post_to_runner(
                 session_id, runner_path, params, conv, timeout=_PR_EDIT_PROXY_TIMEOUT_S
@@ -2984,14 +3109,17 @@ def register_resources_routes(
                 status_code=501, detail="The workspace API needs `omnigent[workspace-api]`"
             ) from None
         from connectrpc.errors import ConnectError
+        from connectrpc.server import DEFAULT_READ_MAX_BYTES
 
         from omnigent.api.workspace.v1alpha1.workspace_connect import (
             WorkspaceServiceASGIApplication,
         )
         from omnigent.host.frames import CAP_WORKSPACE_API
         from omnigent.host.workspace_methods import WORKSPACE_METHODS
+        from omnigent.host.workspace_pull_request_input import MAX_ATTACHMENT_BYTES
         from omnigent.server.workspace_access import WorkspaceGate, callable_methods, gate_for
         from omnigent.server.workspace_api import (
+            VIEWER_SHAPED_METHODS,
             ConnectCallResponse,
             HostTarget,
             HostWorkspaceService,
@@ -3011,15 +3139,15 @@ def register_resources_routes(
             conv = await _validate_session(session_id, request, LEVEL_READ)
         # The owner grant itself, with no admin pass: only the owner acts as the host's account.
         # Only an owner-gated method and GetCapabilities, which lists them, need it.
-        session_owner = (
-            gate is WorkspaceGate.SESSION_OWNER or method == "GetCapabilities"
-        ) and await asyncio.to_thread(
-            _is_session_owner,
-            _get_user_id(request, auth_provider),
-            conv,
-            auth_provider=auth_provider,
-            permission_store=permission_store,
-        )
+        if gate is WorkspaceGate.SESSION_OWNER or method == "GetCapabilities":
+            session_owner = await _caller_is_session_owner(conv, request)
+        elif method in VIEWER_SHAPED_METHODS:
+            # The thread reads show the host account's rights to the owner alone; as on REST,
+            # a failed lookup reads them as anyone else would rather than failing the read.
+            viewer = await _pull_request_viewer(conv, request)
+            session_owner = viewer is PullRequestViewer.OWNER
+        else:
+            session_owner = False
         if gate is WorkspaceGate.SESSION_OWNER and not session_owner:
             raise OmnigentError(
                 "Only the session's owner can use this through the workspace API",
@@ -3048,13 +3176,22 @@ def register_resources_routes(
                 overview=lambda payload, sent_at: _with_server_pull_requests(
                     session_id, payload, sent_at
                 ),
+                viewer=PullRequestViewer.OWNER if session_owner else PullRequestViewer.VIEWER,
+                read_only_code_hosts=read_only_patterns,
             ),
             # Only GetCapabilities lists methods, and it needs the browse gate.
             callable_methods=callable_methods(
                 browse=gate is WorkspaceGate.BROWSE, session_owner=session_owner
             ),
         )
-        app = WorkspaceServiceASGIApplication(forwarder)
+        # An upload may be as large as an attachment, but only once the owner gate has passed;
+        # every other call, and anyone else's, keeps connectrpc's default read limit.
+        read_max_bytes = (
+            MAX_ATTACHMENT_BYTES + _UPLOAD_FIELDS_MARGIN_BYTES
+            if method == "UploadAttachment" and session_owner
+            else DEFAULT_READ_MAX_BYTES
+        )
+        app = WorkspaceServiceASGIApplication(forwarder, read_max_bytes=read_max_bytes)
         # connectrpc types ASGI with asgiref's TypedDicts; Starlette's are plain mappings.
         return ConnectCallResponse(cast("ASGIApp", app), f"/{service}/{method}")
 
@@ -3469,7 +3606,7 @@ def register_resources_routes(
         # A plain default, not ``Query(...)``: the root listing calls this
         # function directly, and a ``Query`` object is truthy.
         download: bool = False,
-        scope: Literal["workspace"] | None = None,
+        scope: Literal["workspace", "family"] | None = None,
     ) -> Any:
         """
         Read a file or list a directory in an environment.
@@ -3488,6 +3625,8 @@ def register_resources_routes(
             attachment with no size cap instead of the capped JSON
             envelope. A directory rejects it with 400.
         :param scope: ``workspace`` also confines owner reads, including symlinks.
+            ``family`` takes a host-absolute path and reads it from the family
+            session whose workspace holds it, confined like ``workspace``.
         :returns: File content or directory listing, or the raw file.
         """
         params: dict[str, str] = {"limit": str(limit), "order": order}
@@ -3501,8 +3640,38 @@ def register_resources_routes(
         # shared context, everything past it is the owner's own machine. See
         # `_mutating_level` for why anything weaker would make this route a
         # way around the owner-scoped host filesystem endpoint.
+        requested_path = relative_path
         absolute, relative_path = _resolve_browse_path(request, relative_path)
-        conv, owner = await _authorize_browse_read_with_owner(session_id, request, relative_path)
+        family_scope = scope == "family"
+        if family_scope:
+            # ``base=host`` with the path's leading slash dropped, as the client sends
+            # it; checked before browse normalization collapses extra leading slashes.
+            # Matching uses recorded workspaces, which root the primary environment;
+            # a terminal environment may be rooted elsewhere.
+            if (
+                not absolute
+                or download
+                or requested_path.startswith("/")
+                or environment_id != DEFAULT_ENVIRONMENT_ID
+            ):
+                raise HTTPException(
+                    status_code=400, detail="Family scope reads an absolute file path"
+                )
+            source = await _authorize_browse_read(session_id, request)
+            # From here on this is an ordinary workspace-scoped read of the member
+            # session, under that session's own browse authorization.
+            session_id, relative_path = await _family_workspace_target(source, relative_path)
+            absolute, scope = False, "workspace"
+            try:
+                conv, owner = await _authorize_browse_read_with_owner(
+                    session_id, request, relative_path
+                )
+            except OmnigentError as exc:
+                raise _family_path_not_found() from exc
+        else:
+            conv, owner = await _authorize_browse_read_with_owner(
+                session_id, request, relative_path
+            )
         if scope == "workspace" and (absolute or ntpath.isabs(relative_path)):
             raise HTTPException(status_code=400, detail="Workspace scope requires a relative path")
 
@@ -3540,7 +3709,9 @@ def register_resources_routes(
             else None
         )
         if scope == "workspace":
-            response.headers.update(_WORKSPACE_FILE_SCOPE_HEADERS)
+            response.headers.update(
+                _FAMILY_FILE_SCOPE_HEADERS if family_scope else _WORKSPACE_FILE_SCOPE_HEADERS
+            )
         # The session is already validated above at the browse level, which is
         # stricter than main's plain LEVEL_READ for an absolute path.
         return _skip_gzip_for_binary(
@@ -3761,7 +3932,7 @@ def register_resources_routes(
         :param requested_at: Epoch seconds the server sent the request ``info`` answers.
         """
         if pull_request_store is None:
-            return info
+            return _marked_read_only(info)
         try:
             stored = await asyncio.to_thread(
                 server_prs.ingest_info,
@@ -3776,10 +3947,10 @@ def register_resources_routes(
                 exc_info=True,
                 extra={"session_id": session_id},
             )
-            return info
+            return _marked_read_only(info)
         if pull_request_refresher is not None:
             pull_request_refresher.note_read(session_id, requested_at)
-        return server_prs.answer(info, stored)
+        return _marked_read_only(server_prs.answer(info, stored))
 
     async def _record_attached(session_id: str, info: dict[str, Any]) -> None:
         """Link the PR a successful attach selected, clearing an earlier unlink.
@@ -3825,11 +3996,14 @@ def register_resources_routes(
         pr_url: str | None = None,
         *,
         allow_cached: bool = False,
+        viewer: PullRequestViewer | None = None,
     ) -> dict[str, Any]:
         """Read PR context through the runner or host and store what it reports.
 
         :param allow_cached: The client polls again soon, so the runner may answer
             from its previous read.
+        :param viewer: Who reads it; only the owner's read asks for the host account's rights,
+            and a background refresh, with no reader, never does.
         """
         params = await _github_params(
             session_id,
@@ -3838,6 +4012,8 @@ def register_resources_routes(
                 **({"allow_cached": True} if allow_cached else {}),
             },
         )
+        if viewer is not None:
+            params = review_read_params(params, viewer)
         requested_at = time.time()
         info = await _fs_get_with_host_fallback(
             session_id,
@@ -4109,9 +4285,12 @@ def register_resources_routes(
         :returns: The ``session.github.info`` object.
         """
         conv = await _validate_session(session_id, request, LEVEL_READ)
-        info = await _github_info(session_id, conv, pr_url, allow_cached=allow_cached)
+        viewer = await _pull_request_viewer(conv, request)
+        info = await _github_info(
+            session_id, conv, pr_url, allow_cached=allow_cached, viewer=viewer
+        )
         # Applied here, not in _github_info: background refreshes have no caller.
-        return info_for_viewer(info, await _pull_request_viewer(conv, request))
+        return info_for_viewer(info, viewer)
 
     @router.get(
         "/sessions/{session_id}/resources/github/changes",
@@ -4573,7 +4752,10 @@ def register_resources_routes(
                 "base_sha": base_sha,
             },
         )
-        return await _fs_get_with_host_fallback(
+        # The host account's rights in each conversation are the owner's to see.
+        viewer = await _pull_request_viewer(conv, request)
+        params = review_read_params(params, viewer)
+        threads = await _fs_get_with_host_fallback(
             session_id,
             conv,
             op="github_review_threads",
@@ -4581,6 +4763,7 @@ def register_resources_routes(
             runner_params=params,
             runner_path=f"/v1/sessions/{session_id}/resources/github/review-threads",
         )
+        return review_threads_for_viewer(threads, viewer)
 
     @router.get(
         "/sessions/{session_id}/resources/github/review-threads/{thread_id}/comments",
@@ -4596,7 +4779,9 @@ def register_resources_routes(
         """Load additional replies in a published PR review conversation."""
         conv = await _validate_session(session_id, request, LEVEL_READ)
         params = await _github_params(session_id, {"pr_url": pr_url, "after": after})
-        return await _fs_get_with_host_fallback(
+        viewer = await _pull_request_viewer(conv, request)
+        params = review_read_params(params, viewer)
+        comments = await _fs_get_with_host_fallback(
             session_id,
             conv,
             op="github_review_thread_comments",
@@ -4607,6 +4792,7 @@ def register_resources_routes(
                 f"{urllib.parse.quote(thread_id, safe='')}/comments"
             ),
         )
+        return review_comments_for_viewer(comments, viewer)
 
     @router.post(
         "/sessions/{session_id}/resources/github/review-threads",
@@ -4748,6 +4934,7 @@ def register_resources_routes(
         """
         conv = await _validate_session(session_id, request, LEVEL_EDIT)
         await _require_pull_request_owner(conv, request)
+        _refuse_read_only_write({"pr_url": pr_url})
         content = await _read_upload_capped(file, _MAX_PR_ATTACHMENT_BYTES)
         name = file.filename or ""
         tracking = await _github_params(session_id, {"pr_url": pr_url})

@@ -90,6 +90,12 @@ stores into ``create_app``):
            env: [OPENAI_API_KEY, GIT_TOKEN]  # SERVER env var NAMES whose
                                              # values are injected as
                                              # sandbox env
+           cpu: 4                 # optional; default: 2
+           memory: 8              # optional; GiB, default: 4
+           disk: 20               # optional; GiB, default: Daytona's
+           auto_delete_interval: 60  # optional; minutes a STOPPED sandbox
+                                     # lingers before Daytona deletes it
+                                     # (default: never)
          blaxel:                  # optional block (provider: blaxel)
            image: blaxel/omnigent-host:TAG  # optional fixed tag override
            env: [OPENAI_API_KEY, GIT_TOKEN]  # SERVER env var NAMES
@@ -148,7 +154,8 @@ stores into ``create_app``):
    (12-factor): the Modal launcher reads ``MODAL_TOKEN_ID`` /
    ``MODAL_TOKEN_SECRET`` (or ``~/.modal.toml``) and the Daytona
    launcher reads ``DAYTONA_API_KEY`` (plus optional
-   ``DAYTONA_API_URL`` / ``DAYTONA_TARGET``), and the Islo launcher
+   ``DAYTONA_API_URL`` / ``DAYTONA_TARGET`` /
+   ``DAYTONA_OUTBOUND_PROXY_URL``), and the Islo launcher
    reads ``ISLO_API_KEY`` (plus optional ``ISLO_BASE_URL``) from the
    server process environment. Gensee reads the environment variable named by
    ``sandbox.gensee.api_token_env`` (``GENSEE_CONTROLLER_API_TOKEN`` by
@@ -666,6 +673,43 @@ class ManagedLaunch:
     host_online_failure_hint: Callable[[], str | None] | None = None
 
 
+# An unattended caller (an automation run) does not wake a session's sandbox again
+# for this long after its launches failed once, doubling per further failure up to
+# the cap, so a sandbox whose host never comes back is not woken around the clock.
+UNATTENDED_RELAUNCH_BACKOFF_BASE_S = 15 * 60
+UNATTENDED_RELAUNCH_BACKOFF_CAP_S = 4 * 60 * 60
+
+
+@dataclass(frozen=True)
+class LaunchFailureStreak:
+    """
+    A session's managed launches that failed in a row, since the last success.
+
+    :param failures: Consecutive failed launches, e.g. ``3``.
+    :param error: The most recent failure's detail.
+    :param retry_after: ``time.monotonic()`` deadline before which unattended
+        callers do not start another launch.
+    """
+
+    failures: int
+    error: str
+    retry_after: float
+
+
+def unattended_relaunch_backoff_s(failures: int) -> float:
+    """
+    How long unattended callers wait after *failures* consecutive failed launches.
+
+    :param failures: Consecutive failed launches, at least ``1``.
+    :returns: The base delay doubled per failure after the first, capped,
+        e.g. ``1800`` for ``2``.
+    """
+    exponent = min(max(failures, 1) - 1, 16)
+    return float(
+        min(UNATTENDED_RELAUNCH_BACKOFF_BASE_S * 2**exponent, UNATTENDED_RELAUNCH_BACKOFF_CAP_S)
+    )
+
+
 class ManagedLaunchTracker:
     """
     In-memory index of managed-host launches keyed by session id.
@@ -681,12 +725,20 @@ class ManagedLaunchTracker:
     session looks like any host-bound session. Failed launches are
     retained (the session row never got a host, so the recorded error
     is the only trace of why) until the process restarts or a new
-    launch for the same session begins.
+    launch for the same session begins. Consecutive failures are also
+    counted per session until a launch succeeds, so unattended callers
+    can back off (:meth:`unattended_backoff`).
     """
 
-    def __init__(self) -> None:
-        """Initialize the empty session-id → launch index."""
+    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+        """
+        Initialize the empty session-id → launch index.
+
+        :param clock: Monotonic clock for failure backoff deadlines; tests pass a fake.
+        """
         self._by_session: dict[str, ManagedLaunch] = {}
+        self._failure_streaks: dict[str, LaunchFailureStreak] = {}
+        self._clock = clock
 
     def begin(self, session_id: str) -> None:
         """
@@ -720,6 +772,7 @@ class ManagedLaunchTracker:
 
         :param session_id: Session/conversation identifier.
         """
+        self._failure_streaks.pop(session_id, None)
         entry = self._by_session.pop(session_id, None)
         if entry is not None:
             entry.settled.set()
@@ -728,6 +781,8 @@ class ManagedLaunchTracker:
         """
         Settle *session_id*'s launch as failed, retaining the reason.
 
+        The first settle of an entry also extends the session's failure streak.
+
         :param session_id: Session/conversation identifier.
         :param error: Human-readable failure detail, e.g.
             ``"managed sandbox launch failed: spend limit reached"``.
@@ -735,8 +790,32 @@ class ManagedLaunchTracker:
         entry = self._by_session.get(session_id)
         if entry is None:
             return
+        if not entry.settled.is_set():
+            previous = self._failure_streaks.get(session_id)
+            failures = (previous.failures if previous is not None else 0) + 1
+            self._failure_streaks[session_id] = LaunchFailureStreak(
+                failures=failures,
+                error=error,
+                retry_after=self._clock() + unattended_relaunch_backoff_s(failures),
+            )
         entry.error = error
         entry.settled.set()
+
+    def unattended_backoff(self, session_id: str) -> tuple[LaunchFailureStreak, float] | None:
+        """
+        The failure streak an unattended caller must wait out before relaunching.
+
+        :param session_id: Session/conversation identifier.
+        :returns: ``(streak, seconds_left)`` while the streak's backoff runs, or
+            ``None`` when the session has no recent failures to wait out.
+        """
+        streak = self._failure_streaks.get(session_id)
+        if streak is None:
+            return None
+        seconds_left = streak.retry_after - self._clock()
+        if seconds_left <= 0:
+            return None
+        return streak, seconds_left
 
 
 @dataclass
@@ -1865,8 +1944,22 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
         )
         token_ttl_s = MODAL_MANAGED_TOKEN_TTL_S
     elif provider == "daytona":
+        section = _parse_provider_section(raw, "daytona")
+        if section is not None:
+            _reject_unknown_keys(
+                section,
+                {"image", "env", "cpu", "memory", "disk", "auto_delete_interval"},
+                "sandbox.daytona",
+            )
         launcher_factory = _daytona_launcher_factory(
-            _parse_daytona_image(raw), _parse_daytona_env(raw)
+            image=_parse_provider_image(raw, "daytona"),
+            env=_parse_provider_env(raw, "daytona"),
+            cpu=_parse_provider_positive_int(raw, "daytona", "cpu"),
+            memory=_parse_provider_positive_int(raw, "daytona", "memory"),
+            disk=_parse_provider_positive_int(raw, "daytona", "disk"),
+            auto_delete_interval=_parse_provider_nonnegative_int(
+                raw, "daytona", "auto_delete_interval"
+            ),
         )
         token_ttl_s = DAYTONA_MANAGED_TOKEN_TTL_S
     elif provider == "blaxel":
@@ -2282,8 +2375,13 @@ def _parse_modal_secrets(raw: dict[str, object]) -> list[str] | None:
 
 
 def _daytona_launcher_factory(
+    *,
     image: str | None,
     env: list[str] | None,
+    cpu: int | None,
+    memory: int | None,
+    disk: int | None,
+    auto_delete_interval: int | None,
 ) -> Callable[[], SandboxHostLauncher]:
     """
     Build the launcher factory for the YAML ``provider: daytona`` path.
@@ -2297,6 +2395,14 @@ def _daytona_launcher_factory(
         every sandbox, e.g. ``["OPENAI_API_KEY", "GIT_TOKEN"]``, or
         ``None`` to resolve from the launcher's env-var fallback /
         inject nothing.
+    :param cpu: vCPUs per sandbox, or ``None`` for the launcher default.
+    :param memory: Memory in GiB per sandbox, or ``None`` for the
+        launcher default.
+    :param disk: Disk in GiB per sandbox, or ``None`` for Daytona's own
+        default.
+    :param auto_delete_interval: Minutes a STOPPED sandbox lingers
+        before Daytona deletes it server-side, or ``None`` to leave
+        auto-delete disabled.
     :returns: A factory producing parameterized Daytona launchers.
     """
 
@@ -2304,7 +2410,14 @@ def _daytona_launcher_factory(
         """Construct the Daytona launcher (lazy SDK import inside)."""
         from omnigent.onboarding.sandboxes.daytona import DaytonaSandboxLauncher
 
-        return DaytonaSandboxLauncher(image=image, env=env)
+        return DaytonaSandboxLauncher(
+            image=image,
+            env=env,
+            cpu=cpu,
+            memory=memory,
+            disk=disk,
+            auto_delete_interval=auto_delete_interval,
+        )
 
     return _build
 
@@ -2349,82 +2462,6 @@ def _parse_blaxel_image(raw: dict[str, object]) -> str | None:
             "public image or OMNIGENT_BLAXEL_HOST_IMAGE override)"
         )
     return image.strip()
-
-
-def _parse_daytona_image(raw: dict[str, object]) -> str | None:
-    """
-    Extract and validate the daytona image from the ``sandbox`` dict.
-
-    The ``daytona`` section and its ``image`` field are OPTIONAL —
-    when absent, sandboxes boot from the official prebaked host image
-    (env-overridable; see
-    :mod:`omnigent.onboarding.sandboxes.daytona`). A
-    present-but-malformed value still fails loud.
-
-    :param raw: The raw ``sandbox`` mapping (provider already known to
-        be ``"daytona"``).
-    :returns: The validated image reference, or ``None`` to use the
-        official default.
-    :raises ValueError: When ``sandbox.daytona`` is present but not a
-        mapping, or ``sandbox.daytona.image`` is present but not a
-        non-empty string.
-    """
-    daytona_raw = raw.get("daytona")
-    if daytona_raw is None:
-        return None
-    if not isinstance(daytona_raw, dict):
-        raise ValueError("server config 'sandbox.daytona' must be a mapping")
-    image = daytona_raw.get("image")
-    if image is None:
-        return None
-    if not isinstance(image, str) or not image.strip():
-        raise ValueError(
-            "server config 'sandbox.daytona.image' must be a registry image "
-            "reference with omnigent pre-installed, e.g. "
-            "'docker.io/me/omnigent-host:latest' (omit it to use the "
-            "official image)"
-        )
-    return image.strip()
-
-
-def _parse_daytona_env(raw: dict[str, object]) -> list[str] | None:
-    """
-    Extract and validate the daytona env names from the ``sandbox`` dict.
-
-    ``sandbox.daytona.env`` names the SERVER-process environment
-    variables whose values (harness LLM credentials, gateway base
-    URLs, ``GIT_TOKEN``) are injected into every managed sandbox —
-    names only, so secret values never live in the config file.
-    OPTIONAL — absent means the launcher's env-var fallback applies
-    (or nothing is injected). A present-but-malformed value fails
-    loud.
-
-    :param raw: The raw ``sandbox`` mapping (provider already known to
-        be ``"daytona"``).
-    :returns: The validated env var names, e.g.
-        ``["OPENAI_API_KEY", "GIT_TOKEN"]``, or ``None`` when not
-        configured.
-    :raises ValueError: When ``sandbox.daytona`` is present but not a
-        mapping, or ``sandbox.daytona.env`` is present but not a list
-        of non-empty strings.
-    """
-    daytona_raw = raw.get("daytona")
-    if daytona_raw is None:
-        return None
-    if not isinstance(daytona_raw, dict):
-        raise ValueError("server config 'sandbox.daytona' must be a mapping")
-    env = daytona_raw.get("env")
-    if env is None:
-        return None
-    if not isinstance(env, list) or not all(
-        isinstance(name, str) and name.strip() for name in env
-    ):
-        raise ValueError(
-            "server config 'sandbox.daytona.env' must be a list of server "
-            "environment variable NAMES to inject, e.g. ['OPENAI_API_KEY', "
-            "'GIT_TOKEN']"
-        )
-    return [name.strip() for name in env]
 
 
 def _boxlite_launcher_factory(

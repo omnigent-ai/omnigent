@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { currentVisit } from "./workspaceHistory";
-import type { WorkspacePlace } from "./workspacePlace";
+import { placeIdentity, type WorkspacePlace } from "./workspacePlace";
 import type { WorkspaceTab } from "./workspaceTab";
 import {
   MAX_WORKSPACE_TABS,
@@ -97,7 +97,7 @@ describe("opening", () => {
     expect(store.landing("P")).toBeUndefined();
     await store.open({ place: { kind: "pulls" } }, { opener: "user" });
     const opened = store.landing("P");
-    expect(opened).toEqual({ settled: false, choices: 0 });
+    expect(opened).toEqual({ settled: false, choices: 0, folders: 0 });
     store.select("F");
     expect(store.landing("F")).toBeUndefined();
     // Each landing keeps the session's choice count as it lands.
@@ -105,7 +105,47 @@ describe("opening", () => {
     await store.go("back");
     expect(store.selectedTabId()).toBe("P");
     expect(store.landing("P")).not.toBe(opened);
-    expect(store.landing("P")).toEqual({ settled: false, choices: 3 });
+    expect(store.landing("P")).toEqual({ settled: false, choices: 3, folders: 0 });
+  });
+
+  it("stamps each landing with the session's folder moves, so a folder chosen since wins", async () => {
+    let folders = 2;
+    const { store } = makeStore({ folderCount: () => folders });
+    await store.open({ place: { kind: "pulls" } }, { opener: "user" });
+    expect(store.landing("P")).toMatchObject({ folders: 2 });
+    folders = 5;
+    store.select("F");
+    await store.go("back");
+    expect(store.landing("P")).toMatchObject({ folders: 5 });
+    folders = 6;
+    await store.go("forward");
+    expect(store.landing(store.selectedTabId()!)).toMatchObject({ settled: false, folders: 6 });
+  });
+
+  it("lands a page load on the saved Diffs tab, so its folder and comparison come back", () => {
+    const diffs: WorkspaceTab = {
+      id: "D",
+      place: {
+        kind: "changes",
+        comparison: { kind: "saved", intent: "branch-point" },
+        comparisonRoot: "/repo/.worktrees/feature",
+      },
+      openedBy: "restore",
+    };
+    const { store } = makeStore({
+      initial: initial([files, diffs], "D"),
+      choiceCount: () => 4,
+      folderCount: () => 1,
+    });
+    expect(store.landing("D")).toEqual({ settled: false, choices: 4, folders: 1 });
+    // Selecting it later is a click, not a landing.
+    expect(store.landing("F")).toBeUndefined();
+  });
+
+  it("lands a page load only on a Diffs tab, so other saved pages keep their place", () => {
+    const { store } = makeStore({ initial: initial([files, pulls], "P") });
+    expect(store.landing("P")).toBeUndefined();
+    expect(store.landing("F")).toBeUndefined();
   });
 
   it("brings a Diffs tab forward without the comparison it showed before, for the session's own", async () => {
@@ -123,7 +163,11 @@ describe("opening", () => {
     );
     expect(store.selectedTab()).toMatchObject({ id: opened.ok && opened.tabId });
     expect(store.selectedTab()?.place).toEqual(diffFile);
-    expect(store.landing(store.selectedTabId()!)).toEqual({ settled: false, choices: 0 });
+    expect(store.landing(store.selectedTabId()!)).toEqual({
+      settled: false,
+      choices: 0,
+      folders: 0,
+    });
     expectInvariant(store);
   });
 
@@ -744,6 +788,73 @@ describe("side chat drafts", () => {
 describe("the new-tab page", () => {
   const blank: WorkspaceTab = { id: "N", place: { kind: "new" }, openedBy: "user" };
 
+  it("is the sidebar's placeholder beside tabs shown elsewhere: the next tab takes its place", async () => {
+    const { store } = makeStore({ initial: initial([pulls, blank], "N") });
+    store.setShownElsewhere((tabId) => tabId === "P");
+    expect(store.showsOnlyEmptyNewTab()).toBe(true);
+    // It can't close while it's all the sidebar shows.
+    expect(await store.close("N")).toMatchObject({ ok: false, reason: LAST_NEW_TAB_REASON });
+    await store.open({ place: { kind: "files" } }, { opener: "user" });
+    expect(store.tabs().map((tab) => ("place" in tab ? tab.place.kind : "unknown"))).toEqual([
+      "pulls",
+      "files",
+    ]);
+    expectInvariant(store);
+  });
+
+  it.each([
+    ["the first host goes first", "first"],
+    ["the later host goes first", "later"],
+  ] as const)("keeps another host's tabs shown elsewhere when %s", (_case, goes) => {
+    const { store } = makeStore({ initial: initial([pulls, blank], "N") });
+    const first = store.setShownElsewhere((tabId) => tabId === "P");
+    const later = store.setShownElsewhere((tabId) => tabId === "P");
+    (goes === "first" ? first : later)();
+    // The host still mounted still shows the pull request elsewhere.
+    expect(store.showsOnlyEmptyNewTab()).toBe(true);
+    (goes === "first" ? later : first)();
+    expect(store.showsOnlyEmptyNewTab()).toBe(false);
+  });
+
+  it("says which tab took its place, so a pane showing it can follow", () => {
+    const onTabReplaced = vi.fn();
+    const { store } = makeStore({ initial: initial([files, pulls, blank], "N"), onTabReplaced });
+    store.fillNewTab("N", { kind: "files" });
+    expect(onTabReplaced).toHaveBeenLastCalledWith("N", "F");
+
+    const second = makeStore({ initial: initial([pulls, blank], "N"), onTabReplaced });
+    const shellTab = second.store.fillNewTab("N", { kind: "terminal", key: "k" });
+    expect(onTabReplaced).toHaveBeenLastCalledWith("N", shellTab);
+
+    // Filled in place, the tab keeps its id: nothing to follow.
+    onTabReplaced.mockClear();
+    const third = makeStore({ initial: initial([pulls, blank], "N"), onTabReplaced });
+    third.store.fillNewTab("N", { kind: "changes" });
+    expect(onTabReplaced).not.toHaveBeenCalled();
+  });
+
+  it("says which tab took its place when a Recent row opens one, open or recently closed", async () => {
+    const onTabReplaced = vi.fn();
+    // Already open: the page gives way to the open Files tab.
+    const open = makeStore({ initial: initial([files, pulls, blank], "N"), onTabReplaced });
+    expect(open.store.openRecent("N", placeIdentity(files.place)!)).toEqual({
+      ok: true,
+      tabId: "F",
+    });
+    expect(onTabReplaced).toHaveBeenLastCalledWith("N", "F");
+
+    // Recently closed: the page gives way to the reopened tab.
+    const reopen = makeStore({ initial: initial([files, pulls], "F"), onTabReplaced });
+    await reopen.store.close("P");
+    const page = await reopen.store.open({ place: { kind: "new" } }, { opener: "user" });
+    expect(page.ok).toBe(true);
+    const pageId = page.ok ? page.tabId : "";
+    const result = reopen.store.openRecent(pageId, placeIdentity(pulls.place)!);
+    expect(result.ok).toBe(true);
+    expect(onTabReplaced).toHaveBeenLastCalledWith(pageId, result.ok ? result.tabId : "");
+    expectInvariant(reopen.store);
+  });
+
   it("turns into an unbound app in place, and Back never returns to it", () => {
     const { store } = makeStore({ initial: initial([pulls, blank], "N") });
     expect(store.fillNewTab("N", { kind: "changes" })).toBe("N");
@@ -1048,6 +1159,18 @@ describe("closing races", () => {
     const { store } = makeStore({ initial: initial([files, a, shell, pulls], "A") });
     await store.closeOthers("A", () => undefined);
     expect(store.tabs().map((tab) => tab.id)).toEqual(["A", "T"]);
+    expectInvariant(store);
+  });
+
+  it("keeps the tabs the caller spares, such as one shown as a pane", async () => {
+    const a: WorkspaceTab = { id: "A", place: file("a.ts"), openedBy: "user" };
+    const { store } = makeStore({ initial: initial([files, a, shell, pulls], "A") });
+    await store.closeOthers(
+      "A",
+      () => undefined,
+      (tabId) => tabId === "P",
+    );
+    expect(store.tabs().map((tab) => tab.id)).toEqual(["A", "T", "P"]);
     expectInvariant(store);
   });
 });
@@ -1464,5 +1587,46 @@ describe("a sidebar that rests empty", () => {
     const { store } = makeStore({ initial: initial([pulls], "P") });
     await store.close("P");
     expect(isOnlyEmptyNewTab(store.tabs())).toBe(true);
+  });
+});
+
+describe("telling of opened files", () => {
+  const blank: WorkspaceTab = { id: "N", place: { kind: "new" }, openedBy: "user" };
+
+  it("tells each file an open, a navigation or a new tab lands on", async () => {
+    const onFileOpened = vi.fn();
+    const { store } = makeStore({ initial: initial([files, pulls, blank], "F"), onFileOpened });
+
+    // Opened from the Files tree, shown in the Files tab itself.
+    await store.open({ place: file("src/tree.ts") }, { opener: "user", origin: "files-tree" });
+    // Opened in a tab of its own, as a Search result does.
+    await store.open({ place: file("src/found.ts", 4) }, { opener: "user", disposition: "new" });
+    const fileTab = store.selectedTabId()!;
+    // Stepped to from a file tab's breadcrumbs.
+    await store.navigate(fileTab, file("src/next.ts"));
+    expect(store.fillNewTab("N", file("src/picked.ts"))).toBe("N");
+
+    expect(onFileOpened.mock.calls.map(([path]) => path)).toEqual([
+      "src/tree.ts",
+      "src/found.ts",
+      "src/next.ts",
+      "src/picked.ts",
+    ]);
+  });
+
+  it("tells nothing for a place without a file, or an open that didn't happen", async () => {
+    const onFileOpened = vi.fn();
+    const { store, dirty, requestLeave } = makeStore({
+      initial: initial([files, { id: "E", place: file("src/edited.ts"), openedBy: "user" }], "E"),
+      onFileOpened,
+    });
+    await store.open({ place: { kind: "files" } }, { opener: "user" });
+    await store.open({ place: { kind: "changes" } }, { opener: "user" });
+    // Keeping unsaved edits cancels the navigation, so no file opened.
+    dirty.add("E");
+    requestLeave.mockResolvedValueOnce("cancel");
+    await store.navigate("E", file("src/other.ts"));
+
+    expect(onFileOpened).not.toHaveBeenCalled();
   });
 });
