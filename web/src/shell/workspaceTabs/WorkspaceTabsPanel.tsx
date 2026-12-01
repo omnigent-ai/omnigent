@@ -552,6 +552,8 @@ function WorkspaceTabsPanelImpl({
   const shellTabsSignature = shellTabKeys.join("\n");
   const liveShellTabsSignature = liveShellTabKeys.join("\n");
   const [attachedShells, setAttachedShells] = useState<ReadonlySet<string>>(() => new Set());
+  // The shown shell split into floating pane cards: the body drops its own card around them.
+  const [shellCardsShown, setShellCardsShown] = useState(false);
   useEffect(() => {
     const openShells = new Set(shellTabsSignature ? shellTabsSignature.split("\n") : []);
     const live = liveShellTabsSignature ? liveShellTabsSignature.split("\n") : [];
@@ -1886,6 +1888,7 @@ function WorkspaceTabsPanelImpl({
             )
           }
           contentRef={contentRef}
+          panesFloat={shellCardsShown && selectedShellKey !== null}
         >
           {pending ? (
             <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 text-muted-foreground">
@@ -1910,7 +1913,8 @@ function WorkspaceTabsPanelImpl({
                 <div
                   data-workspace-terminal-host=""
                   className={cn(
-                    "absolute inset-0 flex min-h-0 flex-col bg-card",
+                    "absolute inset-0 flex min-h-0 flex-col",
+                    !shellCardsShown && "bg-card",
                     selectedShellKey === null && "invisible",
                   )}
                 >
@@ -1922,6 +1926,8 @@ function WorkspaceTabsPanelImpl({
                     visible={selectedShellKey !== null && open && !inert}
                     autoFocusKey={autoFocusTerminalKey}
                     onFocusShell={selectFocusedShell}
+                    floatingCards={floatingPanes}
+                    onCardsChange={setShellCardsShown}
                   />
                 </div>
               )}
