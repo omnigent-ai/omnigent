@@ -14791,7 +14791,7 @@ def test_wait_for_claude_prompt_ready_preserves_a_panel_that_will_not_close(
         if timeout_s
         else claude_native_bridge.ClaudePromptTimeout
     )
-    with pytest.raises(expected_error):
+    with pytest.raises(expected_error) as refusal:
         claude_native_bridge._wait_for_claude_prompt_ready(
             "/tmp/example/tmux.sock",
             "claude:0.0",
@@ -14799,6 +14799,9 @@ def test_wait_for_claude_prompt_ready_preserves_a_panel_that_will_not_close(
             bridge_dir=tmp_path,
             extend_for_slow_boot=False,
         )
+    if timeout_s and pane != _TASK_DETAILS_PANE:
+        assert isinstance(refusal.value, claude_native_bridge.ClaudeInputBoxOccupied)
+        assert refusal.value.surface == _occupying_surface(pane)
     assert (
         clock.monotonic()
         <= min(timeout_s, claude_native_bridge._OCCUPIED_INPUT_DISMISS_TIMEOUT_S)

@@ -8255,6 +8255,12 @@ def _wait_for_claude_prompt_ready(
                 timeout_s=min(_OCCUPIED_INPUT_DISMISS_TIMEOUT_S, remaining),
             )
             if surface is not None:
+                if surface != _OVERLAY_SURFACE:
+                    raise ClaudeInputBoxOccupied(
+                        f"Claude Code's input box is occupied by {surface}, so nothing was sent. "
+                        "Open the terminal, dismiss it, then retry.",
+                        surface=surface,
+                    )
                 raise ClaudeTerminalDialog(
                     f"Claude Code's input box is occupied by {surface}, so nothing was sent. "
                     "Open the terminal, dismiss it, then retry."
