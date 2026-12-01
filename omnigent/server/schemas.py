@@ -2728,7 +2728,9 @@ class SessionResponse(BaseModel):
     project_router: bool = False
     # When this side chat was forked from the project's Lead or an identity's
     # active session: that role's ``{"id", "name"}``, plus ``instructions``
-    # (the charter or persona) for runner requests. The fork never holds the role.
+    # (the charter or persona) for runner requests, and ``lead_session_id``. The fork
+    # never holds the role, except that ``scheduled_run`` marks an in-progress run of
+    # the role's own automation, which acts as the role.
     project_side_chat_role: dict[str, str] | None = None
 
 

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -32,6 +33,8 @@ from omnigent.server.routes.sessions import routes_core
 from omnigent.server.sharing_settings import DefaultPublicSessions
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+    SCHEDULED_TASK_RUN_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
     SessionActivity,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -2257,3 +2260,90 @@ async def test_a_member_sees_only_approvals_they_can_answer(multi_user_client, d
     finally:
         pending_elicitations.resolve(personal.id, "elicit_personal")
         pending_elicitations.resolve(worker.id, "elicit_worker")
+
+
+async def test_a_roles_scheduled_run_acts_as_the_role_on_the_board(
+    project_client, project_app, db_uri
+):
+    """While its automation runs, the role's run files and moves tickets; nothing else does.
+
+    A person's side chat of the role stays refused, a Reviewer's run still can't approve,
+    and once the run finishes its chat is an ordinary side chat again.
+    """
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
+        SqlAlchemyScheduledTaskStore,
+    )
+
+    scheduled = project_app.state.scheduled_task_store = SqlAlchemyScheduledTaskStore(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    project = (await project_client.post("/v1/projects", json={"name": "Role runs"})).json()
+    identities = f"/v1/projects/{project['id']}/identities"
+    base = f"/v1/projects/{project['id']}/tickets"
+
+    def role_run(role: dict) -> tuple[str, str]:
+        """A running run of an automation bound to *role*, in a side chat of its session."""
+        session = role["active_session_id"]
+        task = scheduled.create(
+            scheduled_task_id=uuid4().hex,
+            name=f"{role['name']} nightly",
+            prompt="Do the nightly job.",
+            rrule="FREQ=DAILY",
+            user_id=None,
+            agent_id=conversations.get_conversation(session).agent_id,
+            timezone="UTC",
+            project_id=project["id"],
+            project_identity_id=role["id"],
+            session_mode="continue",
+            session_id=session,
+        )
+        run_id = uuid4().hex
+        chat = conversations.create_conversation(
+            project_id=project["id"],
+            side_chat_parent_id=session,
+            labels={SIDE_CHAT_SOURCE_LABEL_KEY: session, SCHEDULED_TASK_RUN_LABEL_KEY: run_id},
+        ).id
+        scheduled.create_run(
+            run_id, task.id, "running", scheduled_at=int(time.time()), conversation_id=chat
+        )
+        return chat, run_id
+
+    comms = (
+        await project_client.post(identities, json={"name": "Comms", "instructions": "x"})
+    ).json()
+    run_chat, run_id = role_run(comms)
+    side_chat = conversations.create_conversation(
+        project_id=project["id"],
+        side_chat_parent_id=comms["active_session_id"],
+        labels={SIDE_CHAT_SOURCE_LABEL_KEY: comms["active_session_id"]},
+    ).id
+    as_run, as_side_chat = ({ORCHESTRATION_SOURCE_HEADER: chat} for chat in (run_chat, side_chat))
+
+    refused = await project_client.post(base, json={"title": "Ad hoc"}, headers=as_side_chat)
+    assert refused.status_code == 403 and "side chat of the project's Comms" in refused.text
+    filed = await project_client.post(base, json={"title": "What's New"}, headers=as_run)
+    assert filed.status_code in (200, 201), filed.text
+    ticket = f"{base}/{filed.json()['id']}"
+    moved = await project_client.patch(
+        ticket, json={"stage_id": "in_progress", "comment": "Drafting."}, headers=as_run
+    )
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["stage_id"] == "in_progress"
+    refused = await project_client.patch(ticket, json={"stage_id": "open"}, headers=as_side_chat)
+    assert refused.status_code == 403
+
+    # Approval stays with the Reviewer's own session, not its scheduled runs.
+    reviewer = (
+        await project_client.post(identities, json={"name": "Reviewer", "instructions": "y"})
+    ).json()
+    reviewer_run, _ = role_run(reviewer)
+    approve = await project_client.patch(
+        ticket,
+        json={"labels": [{"key": "approved", "value": "a" * 40}]},
+        headers={ORCHESTRATION_SOURCE_HEADER: reviewer_run},
+    )
+    assert approve.status_code == 403 and "Reviewer persona's session" in approve.text
+
+    # Once the run has finished, its chat no longer holds the role.
+    scheduled.update_run(run_id, status="succeeded", finished_at=int(time.time()))
+    refused = await project_client.post(base, json={"title": "After"}, headers=as_run)
+    assert refused.status_code == 403 and "side chat of the project's Comms" in refused.text

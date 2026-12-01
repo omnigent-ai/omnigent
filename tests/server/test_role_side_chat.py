@@ -18,6 +18,7 @@ from omnigent.server.role_side_chat import (
 )
 from omnigent.server.slack_responder import calling_responder_lineage
 from omnigent.stores.conversation_store import (
+    SCHEDULED_TASK_RUN_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     SLACK_RESPONDER_LABEL_KEY,
 )
@@ -133,3 +134,82 @@ def test_a_slack_responder_reads_and_asks_the_lead_but_writes_nothing(caller: st
     # Sessions outside a responder's lineage are untouched.
     assert calling_responder_lineage(_request(OTHER), RESPONDER_SESSIONS) is None
     refuse_role_side_chat(_request(OTHER), action="Creating tickets", **stores)
+
+
+RUN = "9" * 32
+
+
+class _ScheduledTasks:
+    """Runs and tasks keyed by ID, as the scheduled-task store returns them."""
+
+    def __init__(self, *, status: str = "running", bound: str = "pm", recorded: str | None = RUN):
+        self.run = SimpleNamespace(
+            id="run-1", scheduled_task_id="task-1", status=status, conversation_id=recorded
+        )
+        self.task = SimpleNamespace(id="task-1", project_identity_id=bound)
+
+    def get_run(self, run_id: str) -> SimpleNamespace | None:
+        return self.run if run_id == self.run.id else None
+
+    def get(self, task_id: str) -> SimpleNamespace | None:
+        return self.task if task_id == self.task.id else None
+
+
+def _run_request(source: str, scheduled_tasks: _ScheduledTasks | None) -> Request:
+    header = (ORCHESTRATION_SOURCE_HEADER.lower().encode(), source.encode())
+    app = SimpleNamespace(state=SimpleNamespace(scheduled_task_store=scheduled_tasks))
+    return Request({"type": "http", "headers": [header], "app": app})
+
+
+RUN_SESSIONS = _Conversations(
+    *SESSIONS.rows.values(),
+    _session(RUN, labels={SIDE_CHAT_SOURCE_LABEL_KEY: PM, SCHEDULED_TASK_RUN_LABEL_KEY: "run-1"}),
+    _session("a" * 31 + "b", parent_conversation_id=RUN),  # sub-agent of the run
+)
+
+
+@pytest.mark.parametrize("caller", [RUN, "a" * 31 + "b"])
+def test_a_running_run_of_the_roles_automation_holds_the_role(caller: str) -> None:
+    """It files tickets, moves stages and messages anyone, like the role's main session."""
+    stores = {"user_id": None, "conversations": RUN_SESSIONS, "projects": _Projects()}
+    for status in ("starting", "running"):
+        request = _run_request(caller, _ScheduledTasks(status=status))
+        assert role_side_chat_of(request, **stores) is None
+        refuse_role_side_chat(request, action="Creating tickets", **stores)
+        refuse_role_side_chat_message(request, OTHER, **stores)
+    # Before dispatch records the session, the run label alone ties the run to it.
+    refuse_role_side_chat(
+        _run_request(caller, _ScheduledTasks(status="starting", recorded=None)),
+        action="Creating tickets",
+        **stores,
+    )
+
+
+@pytest.mark.parametrize(
+    "scheduled_tasks",
+    [
+        pytest.param(_ScheduledTasks(status="succeeded"), id="finished run"),
+        pytest.param(_ScheduledTasks(status="failed"), id="failed run"),
+        pytest.param(_ScheduledTasks(bound="another-role"), id="another role's automation"),
+        pytest.param(_ScheduledTasks(recorded="c" * 32), id="run recorded another session"),
+        pytest.param(None, id="server without a scheduler"),
+    ],
+)
+def test_anything_else_in_a_role_side_chat_is_still_refused(
+    scheduled_tasks: _ScheduledTasks | None,
+) -> None:
+    stores = {"user_id": None, "conversations": RUN_SESSIONS, "projects": _Projects()}
+    request = _run_request(RUN, scheduled_tasks)
+    with pytest.raises(OmnigentError, match="side chat of the project's PM"):
+        refuse_role_side_chat(request, action="Creating tickets", **stores)
+    with pytest.raises(OmnigentError, match="may message only"):
+        refuse_role_side_chat_message(request, OTHER, **stores)
+
+
+def test_a_persons_side_chat_of_the_role_is_refused_even_while_a_run_is_going() -> None:
+    """An ad-hoc side chat carries no run label, so a running automation lends it nothing."""
+    stores = {"user_id": None, "conversations": RUN_SESSIONS, "projects": _Projects()}
+    with pytest.raises(OmnigentError, match="side chat of the project's PM"):
+        refuse_role_side_chat(
+            _run_request("5" * 32, _ScheduledTasks()), action="Creating tickets", **stores
+        )

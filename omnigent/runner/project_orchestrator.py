@@ -5,7 +5,7 @@ from __future__ import annotations
 import httpx
 
 from omnigent.harness_aliases import is_native_harness
-from omnigent.runner.side_chat_guard import record_session_snapshot
+from omnigent.runner.side_chat_guard import is_scheduled_role_run, record_session_snapshot
 from omnigent.runtime.project_instructions_notice import session_nonce, update_channel_note
 from omnigent.runtime.project_ticket_instructions import (
     PROJECT_CONVERSATION_INSTRUCTION,
@@ -228,11 +228,16 @@ async def project_instructions(
         project_mandate_instruction(snapshot.get("project_mandate")),
         project_identity_instruction(snapshot.get("project_identity")),
         project_lead_charter_instruction(snapshot.get("project_lead_charter")),
-        side_chat_role_instruction(snapshot.get("project_side_chat_role")),
+        side_chat_role_instruction(
+            snapshot.get("project_side_chat_role"), snapshot.get("side_chat_parent_id")
+        ),
         PROJECT_CONVERSATION_INSTRUCTION if in_ticket_project else None,
         PROJECT_TICKET_WORK_INSTRUCTION if in_ticket_project else None,
         PROJECT_ORCHESTRATOR_INSTRUCTION if has_project_tools and designated is True else None,
-        side_chat_instruction(snapshot.get("side_chat_parent_id")),
+        # A scheduled run isn't a chat its owner opened, so it skips the side-chat note.
+        None
+        if is_scheduled_role_run(snapshot.get("project_side_chat_role"))
+        else side_chat_instruction(snapshot.get("side_chat_parent_id")),
     )
     text = "\n\n".join(block for block in blocks if block) or None
     _remember_given_text(session_id, spec, text)

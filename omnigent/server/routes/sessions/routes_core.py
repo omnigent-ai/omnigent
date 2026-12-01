@@ -2818,9 +2818,28 @@ def register_core_routes(
                         # A role's stored scope stays in the API but no longer steers it.
                         snapshot.project_identity["instructions"] = identity.instructions
             if project is not None and conv.side_chat_parent_id and not conv.archived:
-                snapshot.project_side_chat_role = await _side_chat_project_role(
+                side_role = await _side_chat_project_role(
                     project, conv.side_chat_parent_id, include_project_mandate
                 )
+                if side_role is not None:
+                    from omnigent.server.role_side_chat import (
+                        role_run_holds_role,
+                        scheduled_task_store_of,
+                    )
+
+                    # A scheduled run of the role's own automation acts as the role.
+                    if await asyncio.to_thread(
+                        role_run_holds_role,
+                        conv,
+                        side_role["id"],
+                        scheduled_task_store_of(request),
+                    ):
+                        side_role["scheduled_run"] = "1"
+                    if project.main_session_id:
+                        side_role["lead_session_id"] = (
+                            normalize_uuid(project.main_session_id) or project.main_session_id
+                        )
+                snapshot.project_side_chat_role = side_role
             if project is not None and (
                 snapshot.project_main_session or snapshot.project_identity
             ):

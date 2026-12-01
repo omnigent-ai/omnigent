@@ -1,4 +1,8 @@
-"""Keep a side chat of a project role (the Lead or an identity) from acting as that role."""
+"""Keep a side chat of a project role (the Lead or an identity) from acting as that role.
+
+A scheduled run of the role's own automation is the exception: the server marks it
+``scheduled_run`` in the snapshot, and it acts as the role.
+"""
 
 from __future__ import annotations
 
@@ -43,8 +47,9 @@ _TICKET_COMMENT_FIELDS = frozenset({"ticket_id", "comment", "audience"})
 # Aliases sys_session_message resolves to the project's Lead.
 _LEAD_ALIASES = frozenset({"lead", "orchestrator"})
 _GUARDED_TOOLS = ROLE_SIDE_CHAT_BLOCKED_TOOLS | {"sys_ticket_update", "sys_session_message"}
-# Role side chats this runner composed instructions for: session id -> (parent id, role name).
-_ROLE_SIDE_CHATS: dict[str, tuple[str, str]] = {}
+# Role side chats this runner composed instructions for:
+# session id -> (parent id, role name, the project's Lead session or "").
+_ROLE_SIDE_CHATS: dict[str, tuple[str, str, str]] = {}
 _ROLE_SIDE_CHATS_MAX = 4096
 
 
@@ -56,12 +61,27 @@ def record_session_snapshot(session_id: str, snapshot: dict[str, Any]) -> None:
     """
     parent_id = snapshot.get("side_chat_parent_id")
     role = snapshot.get("project_side_chat_role")
-    if not isinstance(parent_id, str) or not parent_id or not isinstance(role, dict):
+    if (
+        not isinstance(parent_id, str)
+        or not parent_id
+        or not isinstance(role, dict)
+        or is_scheduled_role_run(role)
+    ):
         _ROLE_SIDE_CHATS.pop(session_id, None)
         return
     if len(_ROLE_SIDE_CHATS) >= _ROLE_SIDE_CHATS_MAX and session_id not in _ROLE_SIDE_CHATS:
         _ROLE_SIDE_CHATS.pop(next(iter(_ROLE_SIDE_CHATS)))
-    _ROLE_SIDE_CHATS[session_id] = (parent_id, str(role.get("name") or "role"))
+    lead = role.get("lead_session_id")
+    _ROLE_SIDE_CHATS[session_id] = (
+        parent_id,
+        str(role.get("name") or "role"),
+        lead if isinstance(lead, str) else "",
+    )
+
+
+def is_scheduled_role_run(role: object) -> bool:
+    """Whether a snapshot's ``project_side_chat_role`` marks a run of the role's automation."""
+    return isinstance(role, dict) and bool(role.get("scheduled_run"))
 
 
 def _same_session(left: str, right: str) -> bool:
@@ -69,20 +89,30 @@ def _same_session(left: str, right: str) -> bool:
 
 
 def role_side_chat_refusal(
-    tool_name: str, args: dict[str, Any], parent_id: str, role_name: str
+    tool_name: str,
+    args: dict[str, Any],
+    parent_id: str,
+    role_name: str,
+    lead_session_id: str = "",
 ) -> str | None:
     """Why a role side chat may not make this call, or ``None`` when it may.
 
     :param parent_id: The side chat's main session, the only peer it may message
         besides the Lead.
     :param role_name: The role the main session holds, e.g. ``"Lead"``.
+    :param lead_session_id: The project's Lead session, which it may name by ID
+        as well as by alias; ``""`` when unknown.
     """
     refused = tool_name in ROLE_SIDE_CHAT_BLOCKED_TOOLS
     if tool_name == "sys_ticket_update":
         refused = not set(args) <= _TICKET_COMMENT_FIELDS
     elif tool_name == "sys_session_message":
         target = str(args.get("session_id") or "").strip()
-        refused = not (target.lower() in _LEAD_ALIASES or _same_session(target, parent_id))
+        refused = not (
+            target.lower() in _LEAD_ALIASES
+            or _same_session(target, parent_id)
+            or (bool(lead_session_id) and _same_session(target, lead_session_id))
+        )
     if not refused:
         return None
     return (
@@ -99,5 +129,5 @@ def guard_role_side_chat_tool(
     known = _ROLE_SIDE_CHATS.get(conversation_id) if conversation_id else None
     if known is None or tool_name not in _GUARDED_TOOLS:
         return None
-    parent_id, role_name = known
-    return role_side_chat_refusal(tool_name, args, parent_id, role_name)
+    parent_id, role_name, lead_session_id = known
+    return role_side_chat_refusal(tool_name, args, parent_id, role_name, lead_session_id)

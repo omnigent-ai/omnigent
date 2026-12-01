@@ -84,3 +84,53 @@ async def test_composing_instructions_records_the_role_side_chat():
     assert "## Side chat of the project's Lead" in prompt
     assert prompt.index("## Side chat of the project's Lead") < prompt.index("## Side chat\n")
     assert guard_role_side_chat_tool("sys_ticket_create", {"title": "T"}, "composed")
+
+
+LEAD_SESSION = "fedcba9876543210fedcba9876543210"
+
+
+def test_a_role_side_chat_may_name_the_lead_by_its_session_id():
+    """The Lead is reachable by alias or by ID, as the server allows; others stay refused."""
+    record_session_snapshot(
+        "by-id",
+        {
+            "side_chat_parent_id": PARENT,
+            "project_side_chat_role": {"name": "Comms", "lead_session_id": LEAD_SESSION},
+        },
+    )
+    for target in ("lead", PARENT, LEAD_SESSION, LEAD_SESSION.upper()):
+        message = {"session_id": target, "message": "m"}
+        assert guard_role_side_chat_tool("sys_session_message", message, "by-id") is None
+    worker = {"session_id": "1" * 32, "message": "m"}
+    assert guard_role_side_chat_tool("sys_session_message", worker, "by-id") is not None
+    # Without a known Lead session the ID is refused, as before.
+    assert role_side_chat_refusal(
+        "sys_session_message", {"session_id": LEAD_SESSION}, PARENT, "Comms"
+    )
+
+
+async def test_a_scheduled_run_of_the_roles_automation_acts_as_the_role():
+    """The server marks the run; it is told it acts as the role and nothing is refused."""
+    spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(projects=True))
+    role = {"name": "Comms", "instructions": "Write What's New.", "scheduled_run": "1"}
+    snapshot = {"side_chat_parent_id": PARENT, "project_side_chat_role": role, "project_id": "p"}
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json=snapshot)),
+        base_url="http://server.test",
+    ) as client:
+        prompt = await append_project_instructions("Author", client, "role-run", spec)
+    assert "## Scheduled run of the project's Comms" in prompt
+    assert "you act as the Comms" in prompt and PARENT in prompt
+    assert "Write What's New." in prompt
+    assert "refused here" not in prompt and "## Side chat" not in prompt
+    for tool_name, args in (
+        ("sys_ticket_create", {"title": "T"}),
+        ("sys_ticket_update", {"ticket_id": "t", "stage_id": "code_review"}),
+        ("sys_session_message", {"session_id": LEAD_SESSION, "message": "m"}),
+    ):
+        assert guard_role_side_chat_tool(tool_name, args, "role-run") is None
+    # Once the server stops marking it, the next snapshot restores the guard.
+    record_session_snapshot(
+        "role-run", {"side_chat_parent_id": PARENT, "project_side_chat_role": {"name": "Comms"}}
+    )
+    assert guard_role_side_chat_tool("sys_ticket_create", {"title": "T"}, "role-run") is not None

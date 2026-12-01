@@ -1616,9 +1616,14 @@ async def test_side_chats_of_the_lead_and_a_persona_carry_the_role_but_not_hold_
         )
     ).json()
     params = {"include_project_mandate": "true"}
+    # Each side chat also learns the Lead's session, which it may message by ID.
+    lead = {"lead_session_id": created["main_session_id"]}
     for source, role in (
-        (created["main_session_id"], {"id": "orchestrator", "name": "Lead", "instructions": "C."}),
-        (pm["active_session_id"], {"id": pm["id"], "name": "PM", "instructions": "Plan."}),
+        (
+            created["main_session_id"],
+            {"id": "orchestrator", "name": "Lead", "instructions": "C.", **lead},
+        ),
+        (pm["active_session_id"], {"id": pm["id"], "name": "PM", "instructions": "Plan.", **lead}),
     ):
         fork = await project_client.post(f"/v1/sessions/{source}/fork", json={"side_chat": True})
         assert fork.status_code == 201, fork.text

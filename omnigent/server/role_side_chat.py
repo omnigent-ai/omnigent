@@ -4,11 +4,16 @@ A side chat forked from the project's Lead session, or from an identity's active
 session, keeps the role's persona but not its authority: the main session holds
 the role. The runner refuses those tool calls too; this is the server's check,
 so a runner that skips its own guard still can't coordinate.
+
+The exception is a scheduled run of an automation bound to that role: the scheduler
+starts each run in a fresh side chat of the role's session, and while it runs it acts
+as the role, so it can file tickets, move stages and message the Lead.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from fastapi import Request
 
@@ -23,7 +28,10 @@ from omnigent.server.slack_responder import (
     refuse_slack_responder,
 )
 from omnigent.stores import ConversationStore
-from omnigent.stores.conversation_store import SIDE_CHAT_SOURCE_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    SCHEDULED_TASK_RUN_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+)
 from omnigent.stores.project_store import ProjectStore
 from omnigent.util.uuid import normalize_uuid
 
@@ -78,6 +86,38 @@ def project_role_of_session(
 # How far up a caller's parents and side-chat sources the check looks for a role.
 _MAX_LINEAGE_DEPTH = 32
 
+# A run is in progress from dispatch until it finishes; it records its session only once running.
+_RUN_IN_PROGRESS = frozenset({"starting", "running"})
+
+
+def scheduled_task_store_of(request: Request) -> Any | None:
+    """The app's scheduled-task store, or ``None`` on a server without one."""
+    app = request.scope.get("app")
+    return getattr(getattr(app, "state", None), "scheduled_task_store", None)
+
+
+def role_run_holds_role(conversation: Conversation, role_id: str, scheduled_tasks: Any) -> bool:
+    """Whether *conversation* is an in-progress run of an automation bound to *role_id*.
+
+    The run label is server-owned, forks drop it and a person writing in the chat clears
+    it, so an ad-hoc side chat, or a run that has finished, never holds the role.
+    """
+    run_id = (conversation.labels or {}).get(SCHEDULED_TASK_RUN_LABEL_KEY)
+    if not run_id or scheduled_tasks is None:
+        return False
+    run = scheduled_tasks.get_run(run_id)
+    if run is None or run.status not in _RUN_IN_PROGRESS:
+        return False
+    if run.conversation_id is not None and not _same_id(run.conversation_id, conversation.id):
+        return False
+    task = scheduled_tasks.get(run.scheduled_task_id)
+    bound = task.project_identity_id if task is not None else None
+    return bound is not None and _same_id(bound, role_id)
+
+
+def _same_id(left: str, right: str) -> bool:
+    return (normalize_uuid(left) or left) == (normalize_uuid(right) or right)
+
 
 def role_side_chat_of(
     request: Request,
@@ -92,7 +132,8 @@ def role_side_chat_of(
     without it (people using the UI or API) never are. The walk follows
     sub-agent parents and side-chat sources, so a sub-agent of a role's side chat,
     or a side chat of one, is held to the same limit. Lineages deeper than the
-    bound are refused, as for archive.
+    bound are refused, as for archive. A scheduled run of the role's own automation,
+    and its sub-agents, hold the role while it runs.
     """
     raw_source = (request.headers.get(ORCHESTRATION_SOURCE_HEADER) or "").strip()
     current_id = normalize_uuid(raw_source) if raw_source else None
@@ -118,6 +159,8 @@ def role_side_chat_of(
                 else None
             )
             if role is not None and project is not None:
+                if role_run_holds_role(current, role["id"], scheduled_task_store_of(request)):
+                    return None
                 lead = normalize_uuid(project.main_session_id) if project.main_session_id else None
                 return RoleSideChat(source_id, role["name"], lead)
             current_id = source_id
