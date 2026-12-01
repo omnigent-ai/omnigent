@@ -76,7 +76,14 @@ def test_bootstrap_releases_nonowning_output_descriptors_before_waiting_for_comp
 @pytest.mark.parametrize("observer", ["linux", "darwin"])
 @pytest.mark.parametrize(
     "exit_code,ending",
-    [(0, "complete"), (7, "complete"), (-9, "complete"), (-9, "abort"), (None, "reject")],
+    [
+        (0, "complete"),
+        (7, "complete"),
+        (-9, "complete"),
+        (-9, "abort"),
+        (None, "reject"),
+        (-9, "blocked-admission"),
+    ],
 )
 def test_command_group_observes_exit_without_reaping_until_the_owner_decides(
     monkeypatch: pytest.MonkeyPatch,
@@ -158,13 +165,44 @@ def test_command_group_observes_exit_without_reaping_until_the_owner_decides(
             queue.control.assert_called_once()
         if ending == "reject":
             command.abort()
-        command.start()
+        if ending == "blocked-admission":
+            writing, release, aborted = threading.Event(), threading.Event(), threading.Event()
+
+            def stalled_write(payload):
+                writing.set()
+                assert release.wait(5)
+                return len(payload)
+
+            def abort():
+                command.abort()
+                aborted.set()
+
+            gate = Mock(wraps=command.gate)
+            gate.write.side_effect = stalled_write
+            monkeypatch.setattr(command, "gate", gate)
+            writer = threading.Thread(target=command.start, daemon=True)
+            stopper = threading.Thread(target=abort, daemon=True)
+            try:
+                writer.start()
+                assert writing.wait(2)
+                stopper.start()
+                assert aborted.wait(2), "Cleanup waited for the blocked admission writer"
+                signal_group.assert_called_once()
+            finally:
+                release.set()
+                writer.join(timeout=2)
+                if stopper.ident is not None:
+                    stopper.join(timeout=2)
+                assert not writer.is_alive() and not stopper.is_alive()
+        else:
+            command.start()
         if ending == "reject":
             with pytest.raises(BlockingIOError):
                 os.read(reader, 16)
         else:
-            admitted = json.loads(os.read(reader, 4096))
-            assert admitted == {"argv": ["/bin/sh", "-c", "echo result"], "env": command_env}
+            if ending != "blocked-admission":
+                admitted = json.loads(os.read(reader, 4096))
+                assert admitted == {"argv": ["/bin/sh", "-c", "echo result"], "env": command_env}
             assert command.wait_status() == exit_code
             if observer == "linux":
                 waitid.assert_called_once_with(1, 713260, 4 | 0x1000000)
@@ -335,6 +373,41 @@ def test_owner_loss_retires_bootstrap_even_when_group_signals_are_denied(
     with pytest.raises(PermissionError, match="group signaling denied"):
         bootstrap._abort_group()
     terminate.assert_called_once_with(713260, signal.SIGKILL)
+
+
+def test_shared_group_owner_loss_does_not_wait_for_a_stalled_command_start(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    entering, release, aborted = threading.Event(), threading.Event(), threading.Event()
+    process = Mock()
+
+    def spawn(*args, **kwargs):
+        entering.set()
+        assert release.wait(5)
+        return process
+
+    monkeypatch.setattr(bootstrap, "subprocess", SimpleNamespace(Popen=spawn, DEVNULL=-3))
+    command = bootstrap._CommandGroup(["/bin/sh", "-c", "true"], str(tmp_path), {}, False)
+
+    def abort():
+        command.abort()
+        aborted.set()
+
+    starter = threading.Thread(target=command.start, daemon=True)
+    stopper = threading.Thread(target=abort, daemon=True)
+    try:
+        starter.start()
+        assert entering.wait(2)
+        stopper.start()
+        assert aborted.wait(2), "Owner-loss cleanup waited for command startup"
+        process.wait.assert_not_called()
+    finally:
+        release.set()
+        starter.join(timeout=2)
+        if stopper.ident is not None:
+            stopper.join(timeout=2)
+        assert not starter.is_alive() and not stopper.is_alive()
+        command.close(normal=True)
 
 
 def _launch(case: SimpleNamespace, cwd: Path) -> ShellRequestResult:

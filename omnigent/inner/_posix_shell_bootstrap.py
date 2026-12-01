@@ -115,13 +115,15 @@ class _CommandGroup:
         with self.lock:
             if self.aborted:
                 return
-            if self.gate is not None:
-                self.gate.write(json.dumps({"argv": self.argv, "env": self.env}).encode("utf-8"))
-                self.gate.close()
-            else:
+            gate = self.gate
+            if gate is None:
                 self.process = subprocess.Popen(
                     self.argv, cwd=self.cwd, env=self.env, stdin=subprocess.DEVNULL, close_fds=True
                 )
+                return
+        # Aborting must be able to signal the pinned child while a pipe write stalls.
+        gate.write(json.dumps({"argv": self.argv, "env": self.env}).encode("utf-8"))
+        gate.close()
 
     def wait_status(self) -> int:
         assert self.process is not None
@@ -143,9 +145,12 @@ class _CommandGroup:
         return status.si_status if status.si_code == os.CLD_EXITED else -status.si_status
 
     def abort(self) -> None:
+        if not self.separate:
+            self.aborted = True
+            return
         with self.lock:
             self.aborted = True
-            if self.separate and self.process is not None and not self.retired:
+            if self.process is not None and not self.retired:
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(self.process.pid, signal.SIGKILL)
 
