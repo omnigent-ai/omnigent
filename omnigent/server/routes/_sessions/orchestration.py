@@ -429,6 +429,7 @@ from omnigent.server.schemas import (
     SessionStatusEvent,
     SessionUsageEvent,
 )
+from omnigent.server.session_hooks import notify_turn_end
 from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_mcp_selection import (
     mcp_selection_for,
@@ -11315,6 +11316,7 @@ async def _relay_runner_stream_once(
                         )
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
                         _turn_status = evt_type.split(".", 1)[1]  # "completed" etc.
+                        notify_turn_end(session_id, _turn_status)
                         _latency_ms: float | None = None
                         if _turn_start_s is not None:
                             _latency_ms = (time.monotonic() - _turn_start_s) * 1000

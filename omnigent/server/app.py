@@ -13,6 +13,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
+from functools import partial
 from importlib import import_module
 from itertools import batched, groupby
 from pathlib import Path
@@ -137,6 +138,7 @@ from omnigent.server.performance_metrics import (
     set_request_session_id_for_access_log,
     set_request_user_agent_for_access_log,
 )
+from omnigent.server.permissions import session_owner_id
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
 from omnigent.server.routes._host_launch import routed_slice_key
@@ -2901,6 +2903,8 @@ def create_app(
             project_store.storage_location,
             enabled_for=factory_enabled_for,
             access_provider=app.state.project_access_provider,
+            conversation_store=conversation_store,
+            session_owner=partial(session_owner_id, conversation_store, permission_store),
         )
         if project_store is not None
         else None

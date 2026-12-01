@@ -15,6 +15,18 @@ from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 
 
+def session_owner_id(
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+    conversation: Conversation,
+) -> str | None:
+    """Whose session this is, as projects record their owner: its root session's owner,
+    or ``None`` on a server without permissions. Runs no query on such a server."""
+    if permission_store is None:
+        return None
+    return conversation_store.get_session_owner(conversation.root_conversation_id, owner_only=True)
+
+
 def check_session_access(
     user_id: str | None,
     conversation_id: str,

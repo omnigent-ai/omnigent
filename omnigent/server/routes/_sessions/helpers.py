@@ -2528,6 +2528,10 @@ def _record_daily_cost(
         # Sub-agent: no direct owner grant — fall back to the root session's
         # owner so sub-agent spend is attributed rather than silently dropped.
         owner = conversation_store.get_session_owner_authority(conv.root_conversation_id)
+    from omnigent.server.session_hooks import notify_cost_delta
+
+    # Also for sessions without an owner grant, such as a single-user server's.
+    notify_cost_delta(conv, owner.user_id if owner is not None else None, delta_usd)
     if owner is None:
         return
     from omnigent.db.account_authority import target_account_scope
