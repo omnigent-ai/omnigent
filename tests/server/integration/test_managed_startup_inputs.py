@@ -19,7 +19,7 @@ import pytest_asyncio
 from fastapi import FastAPI
 from starlette.datastructures import Headers
 
-from omnigent.entities.conversation import ErrorData
+from omnigent.entities.conversation import ErrorData, MessageData, NewConversationItem
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT, CODEX_NATIVE_CODING_AGENT
 from omnigent.host.frames import HostHelloFrame
@@ -363,9 +363,142 @@ async def test_refused_delivery_retains_input_until_explicit_retry(
         await runner.aclose()
 
 
-@pytest.mark.parametrize("bundled", [False, True])
+@pytest.mark.parametrize("child", [False, True], ids=["managed", "child"])
+async def test_cancelled_bundled_create_finishes_only_without_parent(
+    startup_env: _Env,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    child: bool,
+) -> None:
+    env = startup_env
+    observer = SqlAlchemyConversationStore(db_uri)
+    metadata = {"host_type": "managed", "initial_input": _INPUT}
+    runner = None
+    if child:
+        agent = await create_test_agent(env.client)
+        parent = await env.client.post("/v1/sessions", json={"agent_id": agent["id"]})
+        assert parent.status_code == 201, parent.text
+        parent_id = parent.json()["id"]
+        observer.set_runner_id(parent_id, "parent-runner")
+        metadata["parent_session_id"] = parent_id
+        runner = _stub_runner(monkeypatch, [])
+
+    launched = asyncio.Event()
+    launch = routes_core._run_managed_launch
+
+    async def capture_launch(**kwargs: Any) -> None:
+        launched.set()
+        await launch(**kwargs)
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", capture_launch)
+    startup = env.app.state.startup_inputs
+    enqueue = startup.enqueue
+    saving: asyncio.Queue[str] = asyncio.Queue()
+    release_save = asyncio.Event()
+    interrupted = []
+
+    async def held_enqueue(session_id: str, *args: Any, **kwargs: Any) -> Any:
+        assert observer.get_conversation(session_id) is not None
+        assert observer.list_pending_inputs(session_id) == []
+        saving.put_nowait(session_id)
+        try:
+            await release_save.wait()
+        except asyncio.CancelledError:
+            interrupted.append(session_id)
+            raise
+        return await enqueue(session_id, *args, **kwargs)
+
+    monkeypatch.setattr(startup, "enqueue", held_enqueue)
+    unattended_before = routes_core._unattended_work.copy()
+    request = asyncio.create_task(
+        env.client.post(
+            "/v1/sessions",
+            data={"metadata": json.dumps(metadata)},
+            files={"bundle": ("agent.tar.gz", build_agent_bundle("bundled"), "application/gzip")},
+        )
+    )
+    try:
+        session_id = await asyncio.wait_for(saving.get(), timeout=5)
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        release_save.set()
+        if child:
+            assert interrupted == [session_id]
+            conv = observer.get_conversation(session_id)
+            assert conv.parent_conversation_id == parent_id and conv.runner_id == "parent-runner"
+            assert observer.list_pending_inputs(session_id) == []
+            assert not launched.is_set()
+            assert env.app.state.managed_launches.get(session_id) is None
+        else:
+            assert interrupted == []
+            await asyncio.wait_for(launched.wait(), timeout=5)
+            [pending] = observer.list_pending_inputs(session_id)
+            assert pending.data.content == _INPUT["data"]["content"]
+            monkeypatch.setattr(startup, "enqueue", enqueue)
+            followup = await env.client.post(f"/v1/sessions/{session_id}/events", json=_INPUT)
+            assert followup.status_code == 202, followup.text
+            assert len(observer.list_pending_inputs(session_id)) == 2
+    finally:
+        release_save.set()
+        request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
+        await poll_until_async(
+            lambda: not routes_core._unattended_work.difference(unattended_before), timeout_s=5
+        )
+        if runner is not None:
+            await runner.aclose()
+    if not child:
+        assert "failed after its request was cancelled" not in caplog.text
+
+
+async def test_cancelled_bundled_validation_leaves_no_session(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.routes import sandbox_inference
+
+    env = startup_env
+    before = {conv.id for conv in env.conv_store.list_conversations().data}
+    validating = asyncio.Event()
+    prepare = sandbox_inference.prepare_create_inference
+
+    async def held_validation(*args: Any, **kwargs: Any) -> Any:
+        validating.set()
+        await asyncio.Future()
+        return await prepare(*args, **kwargs)
+
+    monkeypatch.setattr(sandbox_inference, "prepare_create_inference", held_validation)
+    unattended_before = routes_core._unattended_work.copy()
+    request = asyncio.create_task(
+        env.client.post(
+            "/v1/sessions",
+            data={"metadata": json.dumps({"host_type": "managed", "initial_input": _INPUT})},
+            files={"bundle": ("agent.tar.gz", build_agent_bundle("bundled"), "application/gzip")},
+        )
+    )
+    try:
+        await asyncio.wait_for(validating.wait(), timeout=5)
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        assert not routes_core._unattended_work.difference(unattended_before)
+        assert {conv.id for conv in env.conv_store.list_conversations().data} == before
+    finally:
+        request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    ("bundled", "cancelled"), [(False, False), (True, False), (False, True), (True, True)]
+)
 async def test_multipart_input_keeps_attachment_in_session_namespace(
-    startup_env: _Env, db_uri: str, monkeypatch: pytest.MonkeyPatch, bundled: bool
+    startup_env: _Env,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    bundled: bool,
+    cancelled: bool,
 ) -> None:
     env = startup_env
     agent = await create_test_agent(env.client)
@@ -391,17 +524,51 @@ async def test_multipart_input_keeps_attachment_in_session_namespace(
         )
     else:
         metadata["agent_id"] = agent["id"]
-    response = await env.client.post(
+    create = env.client.post(
         "/v1/sessions",
         data={"metadata": json.dumps(metadata)},
         files=files,
     )
-    assert response.status_code == 201, response.text
+    if cancelled:
+        uploading: list[str] = []
+        release_upload = asyncio.Event()
+        upload = env.app.state.initial_file_upload
+
+        async def held_upload(request: Any, session_id: str, file: Any) -> dict[str, Any]:
+            assert SqlAlchemyConversationStore(db_uri).get_conversation(session_id) is not None
+            assert not file.file.closed
+            uploading.append(session_id)
+            await release_upload.wait()
+            assert not file.file.closed
+            return await upload(request, session_id, file)
+
+        monkeypatch.setattr(env.app.state, "initial_file_upload", held_upload)
+        unattended_before = routes_core._unattended_work.copy()
+        request = asyncio.create_task(create)
+        try:
+            await poll_until_async(lambda: uploading, timeout_s=5)
+            # The client gives up before the parsed upload is stored.
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+            [session_id] = uploading
+        finally:
+            release_upload.set()
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+            await poll_until_async(
+                lambda: not routes_core._unattended_work.difference(unattended_before), timeout_s=5
+            )
+        assert "failed after its request was cancelled" not in caplog.text
+    else:
+        response = await create
+        assert response.status_code == 201, response.text
+        session_id = response.json()["session_id" if bundled else "id"]
     await poll_until_async(lambda: bool(launches), timeout_s=5)
     assert [repo.url for repo in launches[0]["repos"]] == repositories
-    session_id = response.json()["session_id" if bundled else "id"]
     snapshot = (await env.client.get(f"/v1/sessions/{session_id}")).json()
     blocks = snapshot["pending_inputs"][0]["content"]
+    assert blocks[1:] == _INPUT["data"]["content"]
     assert blocks[0]["type"] == "input_file" and blocks[0]["filename"] == "context.txt"
     stored = SqlAlchemyFileStore(db_uri).get(blocks[0]["file_id"], session_id=session_id)
     assert stored is not None and stored.session_id == session_id
@@ -1090,6 +1257,74 @@ async def test_failed_create_launch_is_visible_to_every_replica(
     assert (
         await startup._recover_session(env.app, session_id, _connect_host(env, host_id)) is False
     )
+
+
+async def test_undelivered_inputs_name_the_transcript_items_around_them(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Clients place each undelivered message next to the items saved around it, not last."""
+    env = startup_env
+    session_id = await _create(env)
+    startup = env.app.state.startup_inputs
+
+    def append_replies(response_id: str) -> list[str]:
+        saved = env.conv_store.append(
+            session_id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=response_id,
+                    data=MessageData(
+                        role="assistant",
+                        agent="startup-probe",
+                        content=[{"type": "output_text", "text": f"Reply {index}"}],
+                    ),
+                )
+                for index in range(21)
+            ],
+        )
+        return [item.id for item in saved]
+
+    earlier = append_replies("resp_earlier")
+    follow_up = {
+        "type": "message",
+        "data": {"role": "user", "content": [{"type": "input_text", "text": "Second input"}]},
+    }
+    await startup.enqueue(
+        session_id,
+        SessionEventInput.model_validate(follow_up),
+        user_id=None,
+        headers=Headers(),
+        first=False,
+    )
+    later = append_replies("resp_later")
+    await startup.record_launch_failure(session_id, "spend limit reached")
+    snapshot = (await env.client.get(f"/v1/sessions/{session_id}")).json()
+    first, second = snapshot["failed_inputs"]
+    # Each side names the nearest 20 items, skipping the other undelivered input.
+    assert first["preceding_item_ids"] == []
+    assert first["following_item_ids"] == earlier[:20]
+    assert second["preceding_item_ids"] == earlier[::-1][:20]
+    assert second["following_item_ids"] == later[:20]
+
+    # An input resolved while its neighbors are read drops out; the read still succeeds.
+    first_input, _ = env.conv_store.list_pending_inputs(session_id)
+    list_items = env.conv_store.list_items
+    resolved: list[str] = []
+
+    def resolve_before_neighbor_lookup(conversation_id: str, *args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("after") == first_input.id and not resolved:
+            assert env.conv_store.transition_pending_input(
+                conversation_id, first_input.id, expected="failed", status=None
+            )
+            resolved.append(first_input.id)
+        return list_items(conversation_id, *args, **kwargs)
+
+    monkeypatch.setattr(env.conv_store, "list_items", resolve_before_neighbor_lookup)
+    response = await env.client.get(f"/v1/sessions/{session_id}")
+    assert response.status_code == 200, response.text
+    assert resolved == [first_input.id]
+    assert response.json()["failed_inputs"] == [second]
 
 
 async def test_registration_timeout_fences_prompt_before_provider_hint(

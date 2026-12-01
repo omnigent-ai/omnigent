@@ -9,7 +9,7 @@ import { lazy, Suspense, useCallback, useMemo } from "react";
 import { Button } from "@/components/ui/button";
 import { CompactShortcutKeys } from "@/components/ui/kbd";
 import { cn } from "@/lib/utils";
-import { shortcutKeys } from "@/shell/workspaceTabs/workspaceSidebarShortcuts";
+import { shortcutKeys } from "@/lib/shortcuts/registry";
 import { requestFileFinder, useFileFinderAvailable } from "@/store/fileFinder";
 import { useShowIgnoredFiles, writeShowIgnoredFiles } from "@/lib/filesTreeIgnoredPreferences";
 import type { ChangedSort } from "@/lib/changedSort";
@@ -20,6 +20,7 @@ import { isFilePositionPending } from "@/shell/filePositionState";
 import type { FilePosition } from "@/shell/FileViewerContext";
 import { PullRequestPanel } from "@/shell/PullRequestPanel";
 import { PullRequestPageBody } from "@/pullRequestPage/PullRequestPageBody";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 
 import type { OpenOptions } from "../planOpen";
 import type { TabLanding } from "../workspaceTabsStore";
@@ -53,13 +54,16 @@ import {
 } from "./placeViewActions";
 import { FILES_TREE_WIDTH } from "./filesTreeWidth";
 import { FilesPageTree } from "./FilesPageTree";
-import { FilesTreeOptionsMenu, useFilesTreeOptionCommands } from "./filesTreeOptions";
+import { useFilesTreeOptionCommands } from "./filesTreeOptions";
 import { type FilesPageLeaveGuard, FilesPageViewer } from "./FilesPageViewer";
 import {
   HIDE_FILES_TREE_LABEL,
   SHOW_FILES_TREE_LABEL,
   useFilesTreeToggleCommand,
 } from "./useFilesTreeToggleCommand";
+
+// Loaded only with Pull Requests v2 on, so the new page's code never reaches a client without it.
+const RoutedPullRequestPlaceView = lazy(() => import("./RoutedPullRequestPlaceView"));
 
 // Loaded only where the Diffs tab setting picks Changes review, with the review it shares.
 const ChangesReview = lazy(() =>
@@ -157,6 +161,26 @@ export function WorkspacePlaceView(props: WorkspacePlaceViewProps) {
   }
 }
 
+/**
+ * The new PR page with Pull Requests v2 on, where the session's route serves the PR methods;
+ * else the classic one. Neither shows while the route is asked, so nothing flashes.
+ */
+function PullRequestPlaceView(props: WorkspacePlaceViewProps & { place: PullRequestPlace }) {
+  if (!usePullRequestsV2()) return <ClassicPullRequestPlaceView {...props} />;
+  const pending = (
+    <div className="flex min-h-0 flex-1" data-testid="workspace-pull-request-place" />
+  );
+  return (
+    <Suspense fallback={pending}>
+      <RoutedPullRequestPlaceView
+        {...props}
+        classic={ClassicPullRequestPlaceView}
+        pending={pending}
+      />
+    </Suspense>
+  );
+}
+
 function FilesPlaceView({
   conversationId,
   place,
@@ -194,17 +218,14 @@ function FilesPlaceView({
   const showIgnored = useShowIgnoredFiles();
   const treeOptions = { ...files, showIgnored, onShowIgnoredChange: writeShowIgnoredFiles };
   useFilesTreeOptionCommands(treeOptions, commandsActive);
-  // Every Files place, the Files tab or a file tab, shows the same tree beside its file; a
-  // docked tree's options sit beside its toggle.
+  // Every Files place, the Files tab or a file tab, shows the same tree beside its file; the
+  // tree's options sit in its own header.
   const treeToggle = (
-    <>
-      <WorkspaceSidebarToggle
-        state={tree}
-        showLabel={SHOW_FILES_TREE_LABEL}
-        hideLabel={HIDE_FILES_TREE_LABEL}
-      />
-      {tree.wide && tree.shown ? <FilesTreeOptionsMenu {...treeOptions} /> : null}
-    </>
+    <WorkspaceSidebarToggle
+      state={tree}
+      showLabel={SHOW_FILES_TREE_LABEL}
+      hideLabel={HIDE_FILES_TREE_LABEL}
+    />
   );
   // A file picked in the tree or the breadcrumbs: a file tab steps to it, the Files tab opens it.
   const openPickedFile = (path: string, options?: { newTab?: boolean }) =>
@@ -226,10 +247,11 @@ function FilesPlaceView({
           commandsActive={commandsActive}
           activePath={place.path}
           sort={files.sort}
+          onSortChange={files.onSortChange}
           showHidden={files.showHidden}
-          onShowHidden={() => files.onShowHiddenChange(true)}
+          onShowHiddenChange={files.onShowHiddenChange}
           showIgnored={showIgnored}
-          onShowIgnored={() => writeShowIgnoredFiles(true)}
+          onShowIgnoredChange={writeShowIgnoredFiles}
           onFileSelect={(path, options) => {
             tree.dismissPopover();
             openPickedFile(path, options);
@@ -239,7 +261,9 @@ function FilesPlaceView({
     >
       {place.path === undefined ? (
         <div className={cn("flex flex-col bg-background", WORKSPACE_SIDEBAR_LAYOUT.page)}>
-          <div className={cn(WORKSPACE_TOOLBAR_CLASS, WORKSPACE_SIDEBAR_LAYOUT.toolbar)}>
+          <div
+            className={cn(WORKSPACE_TOOLBAR_CLASS, "justify-end", WORKSPACE_SIDEBAR_LAYOUT.toolbar)}
+          >
             {treeToggle}
           </div>
           <div
@@ -273,10 +297,13 @@ function FilesPlaceView({
           path={place.path}
           position={shownPosition}
           active={active}
-          toolbarLeading={treeToggle}
+          toolbarTrailing={treeToggle}
           registerLeaveGuard={registerLeaveGuard}
           permissionLevel={files.permissionLevel}
           commentId={place.comment}
+          onOpenComment={(comment) =>
+            onNavigate({ kind: "files", path: place.path, comment }, { replace: false })
+          }
           onOpenFile={(path) => openPickedFile(path)}
           // The Files tab closes its file back to the tree; another file tab goes to the Files tab.
           onClose={() =>
@@ -331,7 +358,8 @@ function ChangesPlaceView({
             place.comparison ??
             (range ? { kind: "typed", base: range.base, head: range.head ?? "" } : undefined)
           }
-          onComparisonShown={(shown, { step }) => run(changesComparisonShown(place, shown, step))}
+          comparisonRoot={place.comparisonRoot ?? null}
+          onComparisonShown={(shown, options) => run(changesComparisonShown(place, shown, options))}
           landing={landing}
           active={active}
           sort={files.sort}
@@ -346,7 +374,7 @@ function ChangesPlaceView({
   );
 }
 
-function PullRequestPlaceView({
+function ClassicPullRequestPlaceView({
   conversationId,
   place,
   active,
