@@ -92,6 +92,7 @@ vi.mock("@/components/blocks/ApprovalCard", async (importActual) => {
 vi.mock("@/hooks/useConversations", async (importActual) => ({
   ...(await importActual<typeof conversationsHook>()),
   useConversations: vi.fn(),
+  useProjects: vi.fn(),
 }));
 vi.mock("@/hooks/useAutomationInbox", () => ({ useAutomationInbox: vi.fn() }));
 // Counts renders of the Inbox's ⌘K commands, which render nothing themselves.
@@ -273,6 +274,9 @@ beforeEach(() => {
   vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(proactiveInboxStub());
   vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([]));
   vi.mocked(commentInboxHook.useCommentInbox).mockReturnValue(commentInboxStub());
+  vi.mocked(conversationsHook.useProjects).mockReturnValue({
+    data: [],
+  } as unknown as ReturnType<typeof conversationsHook.useProjects>);
   vi.mocked(sessionsApi.getSession).mockResolvedValue({
     pendingElicitations: [],
   } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
@@ -776,7 +780,7 @@ describe("InboxPage unread sessions", () => {
 
     const item = await screen.findByTestId("inbox-unread");
     expect(item).toHaveAttribute("data-expanded", "false");
-    fireEvent.click(within(item).getByRole("button", { name: /Unread Session/ }));
+    fireEvent.click(within(item).getByRole("button", { name: /^[^:]+: Unread Session$/ }));
     expect(item).toHaveAttribute("data-expanded", "true");
     expect(within(item).getByRole("link", { name: /Open session/ })).toHaveAttribute(
       "href",
@@ -802,7 +806,7 @@ describe("InboxPage unread sessions", () => {
     renderPage();
 
     const item = await screen.findByTestId("inbox-unread");
-    fireEvent.click(within(item).getByRole("button", { name: /Flagged Session/ }));
+    fireEvent.click(within(item).getByRole("button", { name: /^[^:]+: Flagged Session$/ }));
     fireEvent.click(within(item).getByRole("link", { name: /Open session/ }));
 
     await waitFor(() => expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument());
@@ -827,7 +831,7 @@ describe("InboxPage unread sessions", () => {
     const { rerender } = render(tree());
 
     const item = await screen.findByTestId("inbox-unread");
-    fireEvent.click(within(item).getByRole("button", { name: /Unread Session/ }));
+    fireEvent.click(within(item).getByRole("button", { name: /^[^:]+: Unread Session$/ }));
     fireEvent.click(within(item).getByRole("button", { name: /Mark as read/ }));
     await waitFor(() => expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument());
 
@@ -852,7 +856,7 @@ describe("InboxPage unread sessions", () => {
     renderPage();
 
     const item = await screen.findByTestId("inbox-unread");
-    fireEvent.click(within(item).getByRole("button", { name: /Unread Session/ }));
+    fireEvent.click(within(item).getByRole("button", { name: /^[^:]+: Unread Session$/ }));
     const preview = await within(item).findByText(/Third line\./);
     expect(preview).toHaveAttribute("tabindex", "0");
     expect(screen.queryByText(/has the verdict/)).not.toBeInTheDocument();
@@ -875,7 +879,7 @@ describe("InboxPage unread sessions", () => {
     renderPage();
 
     const item = await screen.findByTestId("inbox-unread");
-    fireEvent.click(within(item).getByRole("button", { name: /Unread Session/ }));
+    fireEvent.click(within(item).getByRole("button", { name: /^[^:]+: Unread Session$/ }));
     const preview = await within(item).findByText(/Nothing else to report\./);
     expect(preview).not.toHaveAttribute("data-slot", "hover-card-trigger");
     expect(preview).not.toHaveAttribute("tabindex");
@@ -898,7 +902,7 @@ describe("InboxPage unread sessions", () => {
     expect(item).not.toHaveTextContent("—");
     expect(screen.queryByTestId("inbox-load-error")).not.toBeInTheDocument();
 
-    fireEvent.click(within(item).getByRole("button", { name: /Unread Session/ }));
+    fireEvent.click(within(item).getByRole("button", { name: /^[^:]+: Unread Session$/ }));
     fireEvent.click(within(item).getByRole("button", { name: /Mark as read/ }));
     await waitFor(() => expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument());
   });
@@ -907,7 +911,7 @@ describe("InboxPage unread sessions", () => {
 describe("InboxPage replies", () => {
   function expandUnread(): HTMLElement {
     const item = screen.getByTestId("inbox-unread");
-    fireEvent.click(within(item).getByRole("button", { name: /Unread Session/ }));
+    fireEvent.click(within(item).getByRole("button", { name: /^[^:]+: Unread Session$/ }));
     return item;
   }
 
@@ -1092,7 +1096,7 @@ describe("InboxPage replies", () => {
     const item = await screen.findByTestId("inbox-unread");
     expect(item).toHaveAttribute("data-kind", "error");
     await within(item).findByText(/Model overloaded/);
-    fireEvent.click(within(item).getByRole("button", { name: /Unread Session/ }));
+    fireEvent.click(within(item).getByRole("button", { name: /^[^:]+: Unread Session$/ }));
     await typeAndSend(item, "Try a smaller model");
 
     // The row is still failed until the new turn runs; that alone settles nothing.
@@ -1485,7 +1489,7 @@ describe("InboxPage replies", () => {
     fireEvent.change(within(item).getByRole("textbox", { name: /Reply to/ }), {
       target: { value: "Half-written" },
     });
-    const toggle = within(item).getByRole("button", { name: /Unread Session/ });
+    const toggle = within(item).getByRole("button", { name: /^[^:]+: Unread Session$/ });
     fireEvent.click(toggle);
     expect(within(item).queryByRole("textbox")).not.toBeInTheDocument();
     fireEvent.click(toggle);
@@ -1527,7 +1531,7 @@ describe("InboxPage replies", () => {
     renderPage();
 
     const item = await screen.findByTestId("inbox-unread");
-    fireEvent.click(within(item).getByRole("button", { name: /Flagged Session/ }));
+    fireEvent.click(within(item).getByRole("button", { name: /^[^:]+: Flagged Session$/ }));
     await typeAndSend(item, "Ship it");
 
     await within(item).findByRole("status");
@@ -2555,5 +2559,267 @@ describe("the Inbox in ⌘K", () => {
     await screen.findByTestId("inbox-unread");
     expect(command("Open “Unread Session”")).toBeDefined();
     expect(command("Reply to “Unread Session”…")).toBeUndefined();
+  });
+});
+
+describe("quick resolve from the card tile", () => {
+  it("marks an unread session read in place without opening or expanding it", async () => {
+    const row = unreadConversation();
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    renderPage();
+
+    const item = await screen.findByTestId("inbox-unread");
+    fireEvent.click(within(item).getByRole("button", { name: "Mark Unread Session as read" }));
+
+    await waitFor(() => expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument());
+    expect(isConversationUnseen(row.id, row.updated_at, row.status)).toBe(false);
+    expect(lastLocation.pathname).toBe("/");
+  });
+
+  it("does not toggle the card when the tile is clicked", async () => {
+    // WHY: the tile sits beside the row's toggle button, so a click must not reach it.
+    const row = unreadConversation();
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    vi.mocked(sessionsApi.postEvent).mockImplementation(() => new Promise(() => {}));
+    renderPage();
+
+    const item = await screen.findByTestId("inbox-unread");
+    const resolve = within(item).getByRole("button", { name: "Mark Unread Session as read" });
+    expect(resolve).toHaveAttribute("type", "button");
+    expect(item).toHaveAttribute("data-expanded", "false");
+    fireEvent.click(resolve);
+    expect(item).toHaveAttribute("data-expanded", "false");
+  });
+
+  it("marks a comment seen", async () => {
+    vi.mocked(commentInboxHook.useCommentInbox).mockReturnValue(
+      commentInboxStub({
+        items: [
+          {
+            row: conversation({ id: "sess_c", title: "Commented", pending_elicitations_count: 0 }),
+            comment: {
+              id: "cmt_1",
+              path: "a.md",
+              body: "Please check",
+              status: "draft",
+              created_by: "alice",
+              created_at: 1_700_000_000,
+            },
+          },
+        ] as unknown as CommentInbox["items"],
+      }),
+    );
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Mark Commented as read" }));
+    expect(getSeenCommentIds().has("cmt_1")).toBe(true);
+  });
+
+  it("marks an automation failure read", () => {
+    const markRead = vi.fn();
+    vi.mocked(automationInboxHook.useAutomationInbox).mockReturnValue(
+      automationInboxStub({
+        markRead,
+        items: [
+          {
+            taskId: "task",
+            taskName: "Daily report",
+            runId: "run",
+            scheduledAt: 1_700_000_000,
+            finishedAt: 1_700_000_010,
+            errorCode: "host_offline",
+          },
+        ],
+      }),
+    );
+    renderPage();
+    fireEvent.click(screen.getByRole("button", { name: "Mark Daily report as read" }));
+    expect(markRead).toHaveBeenCalledWith("run");
+    expect(screen.getByTestId("inbox-automation-item")).toHaveAttribute("data-expanded", "false");
+  });
+
+  it("marks only unread suggestions read", () => {
+    const update = vi.fn().mockResolvedValue(true);
+    const base = {
+      kind: "followup",
+      bodyMd: "Body",
+      links: [],
+      actions: [],
+      media: [],
+      sourceSessionId: "sess_src",
+      agentId: "agent_other",
+      resolution: "none",
+      createdAt: 1_700_000_000,
+    };
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({
+        update,
+        items: [
+          { ...base, id: "sug_new", title: "New idea", status: "unread" },
+          { ...base, id: "sug_old", title: "Old idea", status: "read" },
+        ],
+      }),
+    );
+    renderPage();
+    expect(screen.queryByRole("button", { name: "Mark Old idea as read" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Mark New idea as read" }));
+    expect(update).toHaveBeenCalledWith("sug_new", { status: "read" });
+  });
+
+  it("offers no quick resolve on approvals, which only an answer clears", async () => {
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([conversation()]),
+    );
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_1", "Run it?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    renderPage();
+    await screen.findByTestId("inbox-item");
+    expect(screen.queryByRole("button", { name: /^Mark .* as read$/ })).toBeNull();
+  });
+});
+
+describe("project filter", () => {
+  const projects = [
+    { id: "proj_noisy", name: "Noisy bots" },
+    { id: "proj_mine", name: "Mine" },
+  ];
+
+  function seedRows() {
+    const noisy = unreadConversation({
+      id: "sess_noisy",
+      title: "Bot run",
+      project_id: "proj_noisy",
+    });
+    const mine = unreadConversation({ id: "sess_mine", title: "My work", project_id: "proj_mine" });
+    const loose = unreadConversation({ id: "sess_loose", title: "Loose chat" });
+    vi.mocked(conversationsHook.useProjects).mockReturnValue({
+      data: projects,
+    } as unknown as ReturnType<typeof conversationsHook.useProjects>);
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([noisy, mine, loose]),
+    );
+  }
+
+  function toggleProject(name: string) {
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Filter by project" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name }));
+  }
+
+  it("hides the chosen projects and persists the choice", async () => {
+    seedRows();
+    renderPage();
+    expect(await screen.findAllByTestId("inbox-unread")).toHaveLength(3);
+
+    toggleProject("Noisy bots");
+
+    await waitFor(() => expect(screen.getAllByTestId("inbox-unread")).toHaveLength(2));
+    expect(screen.queryByRole("button", { name: "Mark Bot run as read" })).toBeNull();
+    expect(JSON.parse(localStorage.getItem("omnigent:inbox-project-filter")!)).toEqual({
+      mode: "exclude",
+      projects: ["Noisy bots"],
+    });
+  });
+
+  it("restores a persisted include-only filter, with unfiled sessions as their own choice", async () => {
+    seedRows();
+    localStorage.setItem(
+      "omnigent:inbox-project-filter",
+      JSON.stringify({ mode: "include", projects: ["Mine", ""] }),
+    );
+    renderPage();
+
+    await screen.findByRole("button", { name: "Mark My work as read" });
+    expect(screen.getByRole("button", { name: "Mark Loose chat as read" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Mark Bot run as read" })).toBeNull();
+  });
+
+  it("combines with the tab filter and limits Mark all as read to what is listed", async () => {
+    seedRows();
+    localStorage.setItem(
+      "omnigent:inbox-project-filter",
+      JSON.stringify({ mode: "exclude", projects: ["Noisy bots"] }),
+    );
+    renderPage();
+    await screen.findAllByTestId("inbox-unread");
+
+    selectTab("Awaiting response");
+    expect(screen.queryByTestId("inbox-unread")).toBeNull();
+    selectTab("Unread");
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    await waitFor(() => expect(screen.queryByTestId("inbox-unread")).toBeNull());
+    expect(isConversationUnseen("sess_mine", 1_700_000_100, "idle")).toBe(false);
+    expect(isConversationUnseen("sess_noisy", 1_700_000_100, "idle")).toBe(true);
+  });
+
+  it("filters suggestions by their source session's project and never uses the server-wide mark-all", async () => {
+    seedRows();
+    localStorage.setItem(
+      "omnigent:inbox-project-filter",
+      JSON.stringify({ mode: "exclude", projects: ["Noisy bots"] }),
+    );
+    const update = vi.fn().mockResolvedValue(true);
+    const markAllRead = vi.fn();
+    const base = {
+      kind: "followup",
+      bodyMd: "Body",
+      links: [],
+      actions: [],
+      media: [],
+      agentId: "agent_other",
+      status: "unread",
+      resolution: "none",
+      createdAt: 1_700_000_000,
+    };
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({
+        update,
+        markAllRead,
+        canMarkAllRead: true,
+        items: [
+          { ...base, id: "sug_noisy", title: "Noisy idea", sourceSessionId: "sess_noisy" },
+          { ...base, id: "sug_mine", title: "Mine idea", sourceSessionId: "sess_mine" },
+        ],
+      }),
+    );
+    renderPage();
+    await screen.findByRole("button", { name: "Mark Mine idea as read" });
+    expect(screen.queryByRole("button", { name: "Mark Noisy idea as read" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+    await waitFor(() =>
+      expect(update).toHaveBeenCalledWith("sug_mine", { status: "read" }, expect.anything()),
+    );
+    expect(update).not.toHaveBeenCalledWith("sug_noisy", expect.anything());
+    expect(markAllRead).not.toHaveBeenCalled();
+  });
+
+  it("treats automation failures as unfiled and offers to clear a filter that hides everything", async () => {
+    vi.mocked(automationInboxHook.useAutomationInbox).mockReturnValue(
+      automationInboxStub({
+        items: [
+          {
+            taskId: "task",
+            taskName: "Daily report",
+            runId: "run",
+            scheduledAt: 1_700_000_000,
+            finishedAt: 1_700_000_010,
+            errorCode: "host_offline",
+          },
+        ],
+      }),
+    );
+    localStorage.setItem(
+      "omnigent:inbox-project-filter",
+      JSON.stringify({ mode: "exclude", projects: [""] }),
+    );
+    renderPage();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Clear project filter" }));
+    expect(await screen.findByTestId("inbox-automation-item")).toBeInTheDocument();
+    expect(JSON.parse(localStorage.getItem("omnigent:inbox-project-filter")!).projects).toEqual([]);
   });
 });

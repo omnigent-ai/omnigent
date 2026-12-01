@@ -131,6 +131,16 @@ the header menu), and each place is a separate entry point.
   sleeps or failed to wake (`web/src/pages/InboxPage.test.tsx`,
   `web/src/shell/markAllReadPaletteCommand.test.tsx`,
   `web/src/shell/resumeSandboxCommand.test.tsx`).
+- `inbox-quick-resolve-project-filter`: on the Inbox, the kind tile at the left of
+  each unread session, comment, automation failure and unread suggestion row is a
+  button named "Mark <title> as read" (check on hover/focus) that clears the item
+  in place without expanding it; approvals have none, since only an answer clears
+  them. A **Projects** dropdown beside the tabs hides the chosen projects or shows
+  only them, with "No project" as its own choice; it combines with the tabs, scopes
+  the header count and **Mark all as read** to what is listed, and persists in
+  `omnigent:inbox-project-filter`. Failed automations carry no session, so they
+  count as unfiled (`web/src/pages/InboxPage.test.tsx`,
+  `web/src/lib/inboxFilterPreferences.test.ts`).
 - `palette-pane-corners`: where floating panes can show (`workspace_sidebar_v2` or
   `floating_panes` on, and not a touch device), the QuickPick palette lists the
   **Pane corners** setting. **Automatic** follows the server's `floating_panes`

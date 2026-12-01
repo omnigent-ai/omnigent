@@ -63,14 +63,20 @@ import {
   Loader2Icon,
   SquarePenIcon,
   ChevronDownIcon,
+  FilterIcon,
   type LucideIcon,
 } from "lucide-react";
 import { ApprovalCard, type SubmitApprovalFn } from "@/components/blocks/ApprovalCard";
 import { SuggestionMedia } from "@/components/inbox/SuggestionMedia";
 import {
   DropdownMenu,
+  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useProactiveInbox } from "@/hooks/useProactiveInbox";
@@ -87,6 +93,7 @@ import { showToast } from "@/components/ui/toast";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { markCommentsSeen } from "@/hooks/useSeenComments";
 import { useSidebarData } from "@/hooks/useSidebarData";
+import { useViewerId } from "@/hooks/useViewerId";
 import {
   clearUnreadOverride,
   isConversationUnseen,
@@ -105,9 +112,15 @@ import {
 import { useMutedProjects } from "@/lib/sessionMute";
 import {
   isInboxFilter,
+  isProjectFilterActive,
+  NO_PROJECT_KEY,
+  passesProjectFilter,
   readInboxFilter,
+  readInboxProjectFilter,
   writeInboxFilter,
+  writeInboxProjectFilter,
   type InboxFilter,
+  type InboxProjectFilter,
 } from "@/lib/inboxFilterPreferences";
 import { clearAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
 import {
@@ -154,8 +167,12 @@ import {
 import { userColor, userInitials } from "@/lib/userBadge";
 import { cn } from "@/lib/utils";
 import { FileViewerContext } from "@/shell/FileViewerContext";
-import type { Conversation } from "@/hooks/useConversations";
-import { conversationDisplayLabel, getConversationAgentType } from "@/shell/sidebarNav";
+import { useProjects, type Conversation } from "@/hooks/useConversations";
+import {
+  conversationDisplayLabel,
+  getConversationAgentType,
+  sessionBelongsToProject,
+} from "@/shell/sidebarNav";
 import { InboxPaletteCommands } from "./inboxPaletteCommands";
 
 /** Optimistic verdicts keyed by elicitation id, mirroring the chat store's flip. */
@@ -263,6 +280,9 @@ export function InboxPage() {
   const serverInfo = useServerInfo();
   const taskDetailsEnabled = isFeatureEnabled(serverInfo, "automations_v2");
   const [storedFilter, setFilter] = useState<InboxFilter>(readInboxFilter);
+  const [projectFilter, setProjectFilter] = useState<InboxProjectFilter>(readInboxProjectFilter);
+  const { data: projects = [] } = useProjects();
+  const viewerId = useViewerId();
   const {
     available: advisorAvailable,
     settings: advisorSettings,
@@ -406,10 +426,23 @@ export function InboxPage() {
     );
   }, [settledReplyKey, queryClient]);
 
-  const visibleApprovals = showApprovals ? items : [];
-  const visibleComments = showUnread ? commentInbox.items : [];
-  const visibleUnread = showUnread ? unreadItems : [];
-  const visibleAutomations = showUnread ? automationInbox.items : [];
+  // A session's project name, or "" when unfiled (or filed by someone else).
+  const projectNameOf = (row: Conversation | undefined) =>
+    (row && projects.find((project) => sessionBelongsToProject(row, project, viewerId))?.name) ||
+    NO_PROJECT_KEY;
+  const projectFilterActive = isProjectFilterActive(projectFilter);
+  const inProjectScope = (row: Conversation | undefined) =>
+    passesProjectFilter(projectFilter, projectNameOf(row));
+  // Failed automation runs carry no session, so they count as unfiled.
+  const automationsInScope = passesProjectFilter(projectFilter, NO_PROJECT_KEY);
+  const scopedApprovals = items.filter(({ row }) => inProjectScope(row));
+  const scopedComments = commentInbox.items.filter(({ row }) => inProjectScope(row));
+  const scopedUnread = unreadItems.filter(({ row }) => inProjectScope(row));
+  const scopedAutomations = automationsInScope ? automationInbox.items : [];
+  const visibleApprovals = showApprovals ? scopedApprovals : [];
+  const visibleComments = showUnread ? scopedComments : [];
+  const visibleUnread = showUnread ? scopedUnread : [];
+  const visibleAutomations = showUnread ? scopedAutomations : [];
   const listedSuggestionIds = new Set(proactiveInbox.items.map((item) => item.id));
   // Only the Unread list drops a suggestion once it is read; elsewhere a
   // dismissal or action hides the card at once.
@@ -418,11 +451,14 @@ export function InboxPage() {
       ? Object.values(pinnedSuggestions).filter((item) => !listedSuggestionIds.has(item.id))
       : [];
   const listedSuggestions = [...proactiveInbox.items, ...pinned];
+  const scopedSuggestions = listedSuggestions.filter((item) =>
+    inProjectScope(allRows.find((row) => row.id === item.sourceSessionId)),
+  );
   const visibleSuggestions =
     showSuggestions && proactiveInbox.enabled
       ? advisorOnly
-        ? listedSuggestions.filter(isAdvisorItem)
-        : listedSuggestions
+        ? scopedSuggestions.filter(isAdvisorItem)
+        : scopedSuggestions
       : [];
   const visibleCount =
     visibleApprovals.length +
@@ -430,26 +466,28 @@ export function InboxPage() {
     visibleUnread.length +
     visibleAutomations.length +
     visibleSuggestions.length;
+  const countedSuggestions = scopedSuggestions.filter((item) => listedSuggestionIds.has(item.id));
   const totalCount =
-    items.length +
-    commentInbox.items.length +
-    unreadItems.length +
-    automationInbox.items.length +
-    proactiveInbox.items.length;
+    scopedApprovals.length +
+    scopedComments.length +
+    scopedUnread.length +
+    scopedAutomations.length +
+    countedSuggestions.length;
   const summary = [
-    items.length > 0 && (items.length === 1 ? "1 approval" : `${items.length} approvals`),
-    commentInbox.items.length > 0 &&
-      (commentInbox.items.length === 1 ? "1 comment" : `${commentInbox.items.length} comments`),
-    unreadItems.length > 0 && `${unreadItems.length} unread`,
-    automationInbox.items.length > 0 &&
-      (automationInbox.items.length === 1
+    scopedApprovals.length > 0 &&
+      (scopedApprovals.length === 1 ? "1 approval" : `${scopedApprovals.length} approvals`),
+    scopedComments.length > 0 &&
+      (scopedComments.length === 1 ? "1 comment" : `${scopedComments.length} comments`),
+    scopedUnread.length > 0 && `${scopedUnread.length} unread`,
+    scopedAutomations.length > 0 &&
+      (scopedAutomations.length === 1
         ? "1 failed automation"
-        : `${automationInbox.items.length} failed automations`),
+        : `${scopedAutomations.length} failed automations`),
     // Count what is listed, like the other entries; the unread total is the
-    // server's and can reach past the loaded pages.
-    proactiveInbox.items.length > 0 &&
-      `${proactiveInbox.items.length === 1 ? "1 suggestion" : `${proactiveInbox.items.length} suggestions`}${
-        proactiveInbox.unreadCount > 0
+    // server's, can reach past the loaded pages, and ignores the project filter.
+    countedSuggestions.length > 0 &&
+      `${countedSuggestions.length === 1 ? "1 suggestion" : `${countedSuggestions.length} suggestions`}${
+        proactiveInbox.unreadCount > 0 && !projectFilterActive
           ? ` (${unreadCountText(proactiveInbox.unreadCount, proactiveInbox.unreadCountCapped)} unread)`
           : ""
       }`,
@@ -468,7 +506,7 @@ export function InboxPage() {
   // Outside the advisor tab the server's unread total covers what the tab
   // lists, so it also counts unread suggestions past the loaded pages.
   const unloadedUnreadSuggestions =
-    showSuggestions && proactiveInbox.hasNextPage && !advisorOnly
+    showSuggestions && proactiveInbox.hasNextPage && !advisorOnly && !projectFilterActive
       ? Math.max(0, proactiveInbox.unreadCount - unreadSuggestions.length)
       : 0;
   const markAllReadCount =
@@ -482,7 +520,8 @@ export function InboxPage() {
   const showMarkAllRead = filter !== "awaiting" && (markAllReadCount > 0 || markingAll);
   const markSuggestionsRead = async () => {
     // The server marks across every page; on the advisor tab, only that agent's items.
-    if (proactiveInbox.canMarkAllRead) {
+    // It can't scope to projects, so a project filter marks just the listed ones.
+    if (proactiveInbox.canMarkAllRead && !projectFilterActive) {
       if (advisorOnly && advisorSettings === undefined) return;
       const outcome = await proactiveInbox.markAllRead(
         advisorOnly && advisorSettings ? advisorSettings.agent_id : null,
@@ -497,7 +536,7 @@ export function InboxPage() {
     const targets = new Set(unreadSuggestions.map((item) => item.id));
     let listingFailed = false;
     let listingCapped = false;
-    if (showSuggestions && proactiveInbox.hasNextPage) {
+    if (showSuggestions && proactiveInbox.hasNextPage && !projectFilterActive) {
       try {
         let cursor: string | null = null;
         for (let pages = 0; pages < MARK_ALL_SUGGESTION_PAGES; pages += 1) {
@@ -542,7 +581,10 @@ export function InboxPage() {
     for (const { row } of unreadSessionsToClear) markConversationRead(row.id, row.updated_at);
     markCommentsSeen(visibleComments.map(({ comment }) => comment.id));
     for (const item of visibleAutomations) automationInbox.markRead(item.runId);
-    if (unreadSuggestions.length > 0 || (showSuggestions && proactiveInbox.hasNextPage)) {
+    if (
+      unreadSuggestions.length > 0 ||
+      (showSuggestions && proactiveInbox.hasNextPage && !projectFilterActive)
+    ) {
       setMarkingAll(true);
       void markSuggestionsRead().finally(() => setMarkingAll(false));
     }
@@ -580,7 +622,8 @@ export function InboxPage() {
       item,
     })),
   ]);
-  const defaultExpandedKey = items[0] && `approval:${items[0].elicitation.elicitationId}`;
+  const defaultExpandedKey =
+    visibleApprovals[0] && `approval:${visibleApprovals[0].elicitation.elicitationId}`;
 
   // A newer delivery attempt supersedes optimistic sending, even if the
   // old POST is still in flight. Other prompts retain their refresh behavior.
@@ -694,6 +737,17 @@ export function InboxPage() {
     setFilter(value);
     writeInboxFilter(value);
   };
+  const chooseProjectFilter = (next: InboxProjectFilter) => {
+    setProjectFilter(next);
+    writeInboxProjectFilter(next);
+  };
+  const toggleFilteredProject = (name: string) =>
+    chooseProjectFilter({
+      ...projectFilter,
+      projects: projectFilter.projects.includes(name)
+        ? projectFilter.projects.filter((chosen) => chosen !== name)
+        : [...projectFilter.projects, name],
+    });
   const markUnreadRead = (entry: Extract<InboxEntry, { kind: "unread" }>) => {
     const sessionId = entry.item.row.id;
     // Drop the toggle so a later reply re-surfaces the row collapsed, and
@@ -743,6 +797,7 @@ export function InboxPage() {
         if (expanded) unpin();
         onToggle();
       };
+      const markSuggestionRead = () => void proactiveInbox.update(item.id, { status: "read" });
       const takeAction = (index: number) => {
         const action = item.actions[index];
         if (!action) return;
@@ -768,6 +823,7 @@ export function InboxPage() {
           unread={item.status === "unread"}
           expanded={expanded}
           onToggle={onToggleSuggestion}
+          onResolve={item.status === "unread" ? markSuggestionRead : undefined}
         >
           <p className="text-ui font-medium">{item.title}</p>
           {/* No session is open here, so file paths stay plain text. */}
@@ -843,6 +899,7 @@ export function InboxPage() {
           unread
           expanded={expanded}
           onToggle={onToggle}
+          onResolve={() => automationInbox.markRead(item.runId)}
         >
           <p className="text-ui font-medium">{item.taskName}</p>
           <p className="mt-2 text-ui text-muted-foreground">{reason}</p>
@@ -975,6 +1032,7 @@ export function InboxPage() {
           unread
           expanded={expanded}
           onToggle={onToggle}
+          onResolve={() => markCommentsSeen([comment.id])}
         >
           <div>
             <SessionLine title={title} />
@@ -1113,6 +1171,8 @@ export function InboxPage() {
         unread
         expanded={expanded}
         onToggle={onToggle}
+        onResolve={markRead}
+        resolveDisabled={replySending}
       >
         <div>
           <SessionLine title={title} />
@@ -1207,6 +1267,20 @@ export function InboxPage() {
     );
   };
 
+  // Chosen names stay listed even after their project disappears, so they can be unticked.
+  const projectFilterOptions = [
+    ...projects.map(({ name }) => ({ key: name, label: name })),
+    ...projectFilter.projects
+      .filter(
+        (name) => name !== NO_PROJECT_KEY && !projects.some((project) => project.name === name),
+      )
+      .map((name) => ({ key: name, label: name })),
+    { key: NO_PROJECT_KEY, label: "No project" },
+  ];
+  const projectFilterLabel = projectFilterActive
+    ? `${projectFilter.mode === "include" ? "Only" : "Hiding"} ${projectFilter.projects.length}`
+    : "Projects";
+
   return (
     <PageScroll maxWidthClassName="max-w-[960px]" contentClassName="px-4 md:px-10">
       <div className="mb-4 flex items-center gap-3">
@@ -1235,32 +1309,87 @@ export function InboxPage() {
         )}
       </div>
 
-      <Tabs
-        value={filter}
-        onValueChange={(value) => {
-          if (isInboxFilter(value)) chooseFilter(value);
-        }}
-        componentId="inbox.filter"
-        className="mb-4"
-      >
-        <TabsList
-          variant="pill"
-          aria-label="Inbox filter"
-          className="gap-1 mobile-app:max-w-full mobile-app:flex-wrap mobile-app:justify-start"
+      <div className="mb-4 flex flex-wrap items-center gap-2">
+        <Tabs
+          value={filter}
+          onValueChange={(value) => {
+            if (isInboxFilter(value)) chooseFilter(value);
+          }}
+          componentId="inbox.filter"
+          className="mb-0"
         >
-          {INBOX_TABS.filter(({ value }) => value !== "advisor" || advisorTab).map(
-            ({ value, label }) => (
-              <TabsTrigger
-                key={value}
-                value={value}
-                className="h-7 mobile-touch-target mobile-app:h-auto flex-none mobile-app:whitespace-normal px-3"
+          <TabsList
+            variant="pill"
+            aria-label="Inbox filter"
+            className="gap-1 mobile-app:max-w-full mobile-app:flex-wrap mobile-app:justify-start"
+          >
+            {INBOX_TABS.filter(({ value }) => value !== "advisor" || advisorTab).map(
+              ({ value, label }) => (
+                <TabsTrigger
+                  key={value}
+                  value={value}
+                  className="h-7 mobile-touch-target mobile-app:h-auto flex-none mobile-app:whitespace-normal px-3"
+                >
+                  {label}
+                </TabsTrigger>
+              ),
+            )}
+          </TabsList>
+        </Tabs>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button
+              variant="outline"
+              size="xs"
+              className={OUTLINE_ACTION}
+              aria-label="Filter by project"
+              componentId="inbox.project_filter"
+            >
+              <FilterIcon className="size-3.5" />
+              {projectFilterLabel}
+              <ChevronDownIcon className="size-3.5" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="start" className="max-h-80 min-w-56 overflow-y-auto">
+            <DropdownMenuRadioGroup
+              value={projectFilter.mode}
+              onValueChange={(mode) =>
+                chooseProjectFilter({ ...projectFilter, mode: mode as InboxProjectFilter["mode"] })
+              }
+            >
+              <DropdownMenuRadioItem value="exclude">Hide selected projects</DropdownMenuRadioItem>
+              <DropdownMenuRadioItem value="include">
+                Only show selected projects
+              </DropdownMenuRadioItem>
+            </DropdownMenuRadioGroup>
+            <DropdownMenuSeparator />
+            <DropdownMenuLabel>Projects</DropdownMenuLabel>
+            {projectFilterOptions.map(({ key, label }) => (
+              <DropdownMenuCheckboxItem
+                key={key}
+                checked={projectFilter.projects.includes(key)}
+                // Keep the menu open so several projects can be toggled in one visit.
+                onSelect={(event) => {
+                  event.preventDefault();
+                  toggleFilteredProject(key);
+                }}
               >
                 {label}
-              </TabsTrigger>
-            ),
-          )}
-        </TabsList>
-      </Tabs>
+              </DropdownMenuCheckboxItem>
+            ))}
+            {projectFilterActive && (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  onSelect={() => chooseProjectFilter({ ...projectFilter, projects: [] })}
+                >
+                  Clear project filter
+                </DropdownMenuItem>
+              </>
+            )}
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </div>
 
       {failedSessionCount > 0 && (
         <div
@@ -1352,6 +1481,17 @@ export function InboxPage() {
                 : emptyState.title}
             </p>
             <p className="text-sm text-muted-foreground">{emptyState.body}</p>
+            {projectFilterActive && (
+              <Button
+                variant="outline"
+                size="xs"
+                className={OUTLINE_ACTION}
+                onClick={() => chooseProjectFilter({ ...projectFilter, projects: [] })}
+                componentId="inbox.project_filter.clear"
+              >
+                Clear project filter
+              </Button>
+            )}
           </div>
         )}
 
@@ -1439,6 +1579,8 @@ function InboxCard({
   unread,
   expanded,
   onToggle,
+  onResolve,
+  resolveDisabled,
   children,
 }: {
   testId: string;
@@ -1452,6 +1594,9 @@ function InboxCard({
   unread: boolean;
   expanded: boolean;
   onToggle: () => void;
+  /** Quick "Mark as read" from the tile, without opening the card. */
+  onResolve?: () => void;
+  resolveDisabled?: boolean;
   children: ReactNode;
 }) {
   return (
@@ -1464,46 +1609,69 @@ function InboxCard({
         expanded ? "rounded-2xl bg-card shadow-lg" : "rounded-xl bg-transparent",
       )}
     >
-      <button
-        type="button"
-        aria-expanded={expanded}
-        aria-label={`${kindLabel}: ${title}`}
-        onClick={onToggle}
-        className="flex w-full cursor-pointer items-center gap-3.5 p-2 text-left"
-      >
-        <span className="shrink-0">{tile}</span>
-        <span
-          className={cn(
-            // The tile already signals the kind, so narrow screens drop the
-            // label column to keep room for the title.
-            "hidden w-[140px] shrink-0 truncate text-ui sm:block",
-            expanded ? "text-foreground" : "text-muted-foreground",
-          )}
+      <div className="flex items-center gap-3.5 p-2">
+        {onResolve && (
+          <button
+            type="button"
+            aria-label={`Mark ${title} as read`}
+            title="Mark as read"
+            disabled={resolveDisabled}
+            onClick={(event) => {
+              event.stopPropagation();
+              onResolve();
+            }}
+            className="group/resolve relative shrink-0 cursor-pointer rounded-lg focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {tile}
+            <span
+              aria-hidden
+              className="absolute inset-0 flex items-center justify-center rounded-lg bg-foreground text-card opacity-0 group-hover/resolve:opacity-100 group-focus-visible/resolve:opacity-100 group-disabled/resolve:opacity-0"
+            >
+              <CheckIcon className="size-4" />
+            </span>
+          </button>
+        )}
+        <button
+          type="button"
+          aria-expanded={expanded}
+          aria-label={`${kindLabel}: ${title}`}
+          onClick={onToggle}
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-3.5 text-left"
         >
-          {kindLabel}
-        </span>
-        {expanded ? (
-          <span className="flex-1" />
-        ) : (
-          <span className="min-w-0 flex-1 truncate text-ui">
-            <span className="font-medium">{title}</span>
-            {preview && <span className="text-muted-foreground"> — {preview}</span>}
-          </span>
-        )}
-        <span className="min-w-8 shrink-0 text-right text-sm text-muted-foreground">
-          {/* Server timestamps are epoch seconds; relativeTime takes ms. */}
-          {relativeTime(at * 1000)}
-        </span>
-        {unread ? (
+          {!onResolve && <span className="shrink-0">{tile}</span>}
           <span
-            role="img"
-            aria-label="Unread"
-            className="size-1.5 shrink-0 rounded-full bg-foreground"
-          />
-        ) : (
-          <span aria-hidden className="w-1.5 shrink-0" />
-        )}
-      </button>
+            className={cn(
+              // The tile already signals the kind, so narrow screens drop the
+              // label column to keep room for the title.
+              "hidden w-[140px] shrink-0 truncate text-ui sm:block",
+              expanded ? "text-foreground" : "text-muted-foreground",
+            )}
+          >
+            {kindLabel}
+          </span>
+          {expanded ? (
+            <span className="flex-1" />
+          ) : (
+            <span className="min-w-0 flex-1 truncate text-ui">
+              <span className="font-medium">{title}</span>
+              {preview && <span className="text-muted-foreground"> — {preview}</span>}
+            </span>
+          )}
+          <span className="min-w-8 shrink-0 text-right text-sm text-muted-foreground">
+            {/* Server timestamps are epoch seconds; relativeTime takes ms. */}
+            {relativeTime(at * 1000)}
+          </span>
+          {unread ? (
+            <span
+              role="img"
+              aria-label="Unread"
+              className="size-1.5 shrink-0 rounded-full bg-foreground"
+            />
+          ) : (
+            <span aria-hidden className="w-1.5 shrink-0" />
+          )}
+        </button>
+      </div>
       {expanded && <div className="flex flex-col gap-3 pr-4 pb-4 pl-[58px]">{children}</div>}
     </div>
   );
