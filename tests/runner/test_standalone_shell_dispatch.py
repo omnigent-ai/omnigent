@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -29,6 +30,23 @@ _BACKENDS = [
         marks=pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS Seatbelt"),
     ),
 ]
+
+
+@pytest.fixture(autouse=True)
+def _record_group_signal_errors(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest):
+    signal_group = os.killpg
+    errors: list[int | None] = []
+
+    def observe(pid: int, signum: int) -> None:
+        try:
+            signal_group(pid, signum)
+        except OSError as exc:
+            errors.append(exc.errno)
+            raise
+
+    monkeypatch.setattr("omnigent.inner._posix_shell_request.os.killpg", observe)
+    yield
+    request.node.user_properties.append(("group_signal_errnos", json.dumps(errors)))
 
 
 def _spec(cwd: Path, backend: str) -> AgentSpec:
@@ -90,7 +108,7 @@ async def test_real_standalone_shells_preserve_a_single_file_helper(
     monkeypatch.setattr(_HelperProcessClient, "_spawn_standalone_shell", record_spawn)
     try:
         first = json.loads(await execute("sys_os_shell", {"command": "printf first"}))
-        assert first["stdout"] == "first" and first["exit_code"] == 0, first
+        assert first.get("stdout") == "first" and first.get("exit_code") == 0, first
         assert not helpers
         assert (
             json.loads(await execute("sys_os_read", {"path": "note.txt"}))["content"] == "before\n"
@@ -179,7 +197,10 @@ async def test_real_standalone_failures_keep_the_file_helper_and_never_replay(
             )
         )
         ready = tmp_path / ("once.txt" if ending == "lost" else "child.pid")
-        await poll_until_async(lambda: ready.exists() or task.done(), timeout_s=10)
+        await poll_until_async(
+            lambda: (ready.exists() and bool(ready.read_text().strip())) or task.done(),
+            timeout_s=10,
+        )
         assert ready.exists(), await task
         if ending != "lost":
             child_pid = int(ready.read_text())
@@ -196,7 +217,7 @@ async def test_real_standalone_failures_keep_the_file_helper_and_never_replay(
         else:
             result = json.loads(await task)
             if ending == "timeout":
-                assert result["timed_out"] is True and "started" in result["stdout"], result
+                assert result.get("timed_out") is True and "started" in result["stdout"], result
             else:
                 assert "may already have run" in result["error"], result
                 assert ready.read_text() == "once"
@@ -268,7 +289,7 @@ async def test_real_standalone_shells_bound_decoded_output_and_keep_timeout_resu
     result = json.loads(
         await execute("sys_os_shell", {"command": shlex.join([sys.executable, "-c", code])})
     )
-    assert result["exit_code"] == 7 and result["stderr"] == "detail", result
+    assert result.get("exit_code") == 7 and result["stderr"] == "detail", result
     assert result["stdout"].startswith(
         "x" * 100000 + "\n[stdout truncated: 100 characters omitted."
     )
@@ -280,6 +301,6 @@ async def test_real_standalone_shells_bound_decoded_output_and_keep_timeout_resu
             )
         )
         if timeout:
-            assert result["timed_out"] is True and result["stdout"] == "", result
+            assert result.get("timed_out") is True and result["stdout"] == "", result
         else:
             assert "helper exception" in result["error"], result

@@ -211,10 +211,17 @@ class StandaloneShellRequest:
                         try:
                             kill_tree(process)
                         finally:
-                            if process.pid > 1 and process.pid != os.getpgrp():
-                                with contextlib.suppress(ProcessLookupError):
-                                    os.killpg(process.pid, signal.SIGKILL)
-                            process.wait(timeout=_DRAIN_TIMEOUT_S)
+                            try:
+                                if process.pid > 1 and process.pid != os.getpgrp():
+                                    try:
+                                        os.killpg(process.pid, signal.SIGKILL)
+                                    except ProcessLookupError:
+                                        pass
+                                    except PermissionError:
+                                        # Darwin may reject signaling a group of zombies.
+                                        process.kill()
+                            finally:
+                                process.wait(timeout=_DRAIN_TIMEOUT_S)
                         if capture is not None:
                             drain_deadline = time.monotonic() + _DRAIN_TIMEOUT_S
                             while time.monotonic() < drain_deadline and not capture.poll(_POLL_S):

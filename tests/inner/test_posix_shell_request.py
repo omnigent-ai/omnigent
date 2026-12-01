@@ -211,6 +211,33 @@ def test_standalone_faults_never_replay_and_always_retire_the_owned_launcher(
     assert not case.thread.is_alive()
 
 
+@pytest.mark.parametrize("failure", ["gone", "permission", "other"])
+def test_group_signal_races_cannot_skip_reaping_the_pinned_launcher(
+    monkeypatch: pytest.MonkeyPatch, launch_case: SimpleNamespace, tmp_path: Path, failure: str
+) -> None:
+    case = launch_case
+    error = {
+        "gone": ProcessLookupError(3, "group exited"),
+        "permission": PermissionError(1, "group contains only exited processes"),
+        "other": OSError(5, "unexpected group failure"),
+    }[failure]
+
+    def signal_group(pid: int, _signal: int) -> None:
+        case.events.append(("group", pid))
+        raise error
+
+    monkeypatch.setattr(shell_request.os, "killpg", signal_group)
+    if failure == "other":
+        with pytest.raises(OSError, match="unexpected group failure"):
+            _launch(case, tmp_path)
+    else:
+        assert _launch(case, tmp_path).exit_code == 0
+    case.process.wait.assert_called_once()
+    assert case.events == [("tree", 713260), ("group", 713260), ("wait", 713260)]
+    if failure == "permission":
+        case.process.kill.assert_called_once_with()
+
+
 @pytest.mark.parametrize("ending", ["complete", "not-admitted", "uncertain"])
 def test_disposable_shell_resources_do_not_borrow_the_warm_helper_state(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ending: str

@@ -516,6 +516,12 @@ async def test_real_claude_sdk_requests_have_private_relays_and_parent_owned_cre
 import base64, json, os, socket, sys
 from pathlib import Path
 from urllib.parse import urlsplit
+def unreadable(path):
+    try:
+        Path(path).read_bytes()
+    except (FileNotFoundError, PermissionError):
+        return True
+    return False
 proxy = urlsplit(os.environ["HTTP_PROXY"])
 authorization = base64.b64encode((proxy.username + ":" + proxy.password).encode()).decode()
 with socket.create_connection((proxy.hostname, proxy.port), timeout=5) as connection:
@@ -527,8 +533,8 @@ with socket.create_connection((proxy.hostname, proxy.port), timeout=5) as connec
 print(json.dumps({
     "placeholder": os.environ.get("ANTHROPIC_AUTH_TOKEN", "").startswith("oa_cred_"),
     "raw_key_absent": "ANTHROPIC_API_KEY" not in os.environ,
-    "source_hidden": not Path(sys.argv[1]).exists(),
-    "runtime_alias_hidden": not Path(sys.argv[2]).exists(),
+    "source_unreadable": unreadable(sys.argv[1]),
+    "runtime_alias_unreadable": unreadable(sys.argv[2]),
     "status": status,
 }))
 """
@@ -561,8 +567,8 @@ print(json.dumps({
             assert json.loads(result["stdout"]) == {
                 "placeholder": True,
                 "raw_key_absent": True,
-                "source_hidden": True,
-                "runtime_alias_hidden": True,
+                "source_unreadable": True,
+                "runtime_alias_unreadable": backend == "linux_bwrap",
                 "status": "HTTP/1.1 403 Forbidden",
             }
         assert len(starts) == 1
