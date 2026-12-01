@@ -9838,6 +9838,83 @@ async def test_sys_session_create_requires_exactly_one_mode(
     assert "exactly one of 'agent_id'" in info["error"]
 
 
+@pytest.mark.parametrize("source_kind", ["yaml", "directory", "archive"])
+def test_local_agent_bundle_preserves_supported_sources(tmp_path: Path, source_kind: str) -> None:
+    """File, directory, and archive inputs retain their authored config bytes."""
+    import io
+    import tarfile
+
+    from omnigent.runner.tool_dispatch import (
+        _BUNDLE_WALK_BENEATH_SUPPORTED,
+        _bundle_local_agent_source,
+    )
+    from omnigent.server.bundles import validate_agent_bundle
+    from tests._helpers.session import bundle_files
+
+    if not _BUNDLE_WALK_BENEATH_SUPPORTED:
+        pytest.skip("descriptor-relative traversal is unavailable")
+    config = b"name: helper\nprompt: do helpful things\nexecutor:\n  harness: claude-sdk\n"
+    source = tmp_path / "helper.yaml"
+    if source_kind == "directory":
+        source = tmp_path / "bundle"
+        source.mkdir()
+        (source / "helper.yaml").write_bytes(config)
+        (source / "notes.txt").write_text("reference notes")
+    elif source_kind == "archive":
+        source = tmp_path / "bundle.tar.gz"
+        source.write_bytes(bundle_files({"helper.yaml": config}))
+    else:
+        source.write_bytes(config)
+
+    payload = _bundle_local_agent_source(tmp_path, source)
+    assert validate_agent_bundle(payload).name == "helper"
+    with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
+        member = archive.extractfile("helper.yaml")
+        assert member is not None
+        assert member.read() == config
+        if source_kind == "directory":
+            notes = archive.extractfile("notes.txt")
+            assert notes is not None
+            assert notes.read() == b"reference notes"
+    if source_kind == "archive":
+        assert payload == source.read_bytes()
+
+
+def test_local_agent_bundle_keeps_link_members(tmp_path: Path) -> None:
+    """Links remain links so the existing server bundle validator rejects them."""
+    import io
+    import tarfile
+
+    from omnigent.errors import OmnigentError
+    from omnigent.runner import tool_dispatch
+    from omnigent.server.bundles import validate_agent_bundle
+
+    if not tool_dispatch._BUNDLE_WALK_BENEATH_SUPPORTED:
+        pytest.skip("descriptor-relative traversal is unavailable")
+    source = tmp_path / "bundle"
+    source.mkdir()
+    (source / "helper.yaml").write_text("name: helper\n")
+    (source / "notes.txt").write_text("reference notes")
+    (source / "linked.txt").symlink_to("notes.txt")
+
+    payload = tool_dispatch._bundle_local_agent_source(tmp_path, source)
+    with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
+        assert archive.getmember("linked.txt").issym()
+    with pytest.raises(OmnigentError, match="link"):
+        validate_agent_bundle(payload)
+
+
+def test_local_agent_bundle_refuses_unsupported_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bundling fails closed when safe directory traversal is unavailable."""
+    from omnigent.runner import tool_dispatch
+
+    monkeypatch.setattr(tool_dispatch, "_BUNDLE_WALK_BENEATH_SUPPORTED", False)
+    with pytest.raises(OSError, match="safe directory traversal is unavailable"):
+        tool_dispatch._bundle_local_agent_source(tmp_path, tmp_path / "helper.yaml")
+
+
 def _parse_multipart_create(request: httpx.Request) -> dict[str, Any]:
     """
     Decode a captured multipart ``POST /v1/sessions`` request body.
