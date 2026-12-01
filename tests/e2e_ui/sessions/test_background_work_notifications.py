@@ -8,15 +8,18 @@ import httpx
 import pytest
 from playwright.sync_api import Page, expect
 
+from tests._helpers.polling import poll_until
+from tests.e2e_ui.conftest import configure_mock_llm
 from tests.e2e_ui.sessions._sidebar_helpers import sidebar_row, unread_dot
 from tests.e2e_ui.sessions.test_idle_notifications import (
     _HARNESS_INIT_SCRIPT,
     _reset_session_status_probe,
-    _send_prompt,
     _wait_for_observed_session_status,
 )
 
 _TOGGLE = "hold-notifications-for-background-work-toggle"
+_PROMPT = "Reply with a one-sentence greeting. (background-work-hold)"
+_TITLES_OFF = "localStorage.setItem('omnigent:background-session-titles', 'off')"
 _VIEWPORT = {"width": 1280, "height": 720}
 
 
@@ -42,12 +45,20 @@ def _open_general_settings(page: Page, base_url: str):
 def test_turn_end_waits_for_background_work(
     request: pytest.FixtureRequest,
     seeded_session: tuple[str, str],
+    mock_llm_server_url: str,
 ) -> None:
     """A turn that ends with background work running notifies only once that work ends."""
     base_url, session_id = seeded_session
+    # The reply waits on the mock's gate so the turn can't end before the test leaves it.
+    configure_mock_llm(
+        mock_llm_server_url,
+        [{"text": "Hello there.", "block": True}],
+        match="background-work-hold",
+    )
     _report_background_work(base_url, session_id, True)
     page: Page = request.getfixturevalue("page")
     page.add_init_script(_HARNESS_INIT_SCRIPT)
+    page.add_init_script(_TITLES_OFF)
 
     toggle = _open_general_settings(page, base_url)
     toggle.click()
@@ -60,11 +71,24 @@ def test_turn_end_waits_for_background_work(
     expect(background_icon).to_be_visible(timeout=30_000)
 
     _reset_session_status_probe(page)
-    _send_prompt(page)
-    _wait_for_observed_session_status(page, session_id, "running", timeout=30_000)
-    # Leave the session so its turn end is eligible to notify.
-    page.get_by_test_id("new-chat-button").click()
-    page.wait_for_url(lambda url: f"/c/{session_id}" not in url, timeout=10_000)
+    composer = page.get_by_placeholder("Send a message…")
+    expect(composer).to_be_visible()
+    composer.fill(_PROMPT)
+    page.get_by_role("button", name="Send", exact=True).click()
+    try:
+        _wait_for_observed_session_status(page, session_id, "running", timeout=30_000)
+        poll_until(
+            lambda: httpx.get(f"{mock_llm_server_url}/gate/pending", timeout=5.0).json()[
+                "pending"
+            ],
+            timeout_s=30.0,
+            interval_s=0.25,
+        )
+        # Leave the session so its turn end is eligible to notify.
+        page.get_by_test_id("new-chat-button").click()
+        page.wait_for_url(lambda url: f"/c/{session_id}" not in url, timeout=10_000)
+    finally:
+        httpx.post(f"{mock_llm_server_url}/gate/release", timeout=5.0)
 
     _wait_for_observed_session_status(page, session_id, "idle", timeout=90_000)
     expect(background_icon).to_be_visible(timeout=30_000)
