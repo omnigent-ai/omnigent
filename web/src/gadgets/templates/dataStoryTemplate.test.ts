@@ -535,6 +535,7 @@ describe("data story template", () => {
     load({ story: STORY });
 
     await waitFor(() => expect(byId("notice").textContent).toContain("owner’s gadget session"));
+    await waitFor(() => expect(byId("content").hidden).toBe(false));
     expect(byId("refresh").hidden).toBe(true);
     expect(byId("weekly").hidden).toBe(true);
   });
@@ -657,10 +658,18 @@ describe("data story revision", () => {
     expect(DATA_STORY_GUIDE).toContain("animation-timeline: view()");
     expect(DATA_STORY_GUIDE).toContain("prefers-reduced-motion: no-preference");
     expect(DATA_STORY_GUIDE).toContain("never `opacity: 0`");
-    // The plain view's own scroll reveal is guarded the same way.
-    expect(DATA_STORY_HTML).toMatch(
-      /@supports \(animation-timeline: view\(\)\) \{\s*@media \(prefers-reduced-motion: no-preference\)/,
+    // The plain view's own scroll motion sits inside both guards, and every range ends within
+    // "entry", which scrolling to the bottom always reaches.
+    const guarded = DATA_STORY_HTML.match(
+      /@supports \(animation-timeline: view\(\)\) \{\s*@media \(prefers-reduced-motion: no-preference\) \{([^}]*\}[^}]*\}[^}]*\})/,
     );
+    expect(guarded).not.toBeNull();
+    const rules = guarded![1];
+    expect(rules).toContain(".view .section {");
+    expect(rules).toContain(".view .chart-box .chart .draw {");
+    const ranges = [...rules.matchAll(/animation-range: ([^;]+);/g)].map((match) => match[1]);
+    expect(ranges).toEqual(["entry 0% entry 60%", "entry 0% entry 100%"]);
+    expect(DATA_STORY_HTML.replace(guarded![0], "")).not.toContain("animation-timeline:");
   });
 
   it("fits the server's limits", () => {
