@@ -108,6 +108,12 @@ enum Command {
         /// Remembered with the server; pass "" to clear it.
         #[arg(long)]
         databricks_profile: Option<String>,
+        /// Build the production bundle and serve it with `vite preview` instead of HMR.
+        #[arg(long)]
+        prod: bool,
+        /// Serve the UI over HTTPS (and so HTTP/2) with a self-signed localhost certificate.
+        #[arg(long)]
+        https: bool,
     },
 }
 
@@ -191,7 +197,9 @@ fn main() -> Result<()> {
         Some(Command::Ui {
             server,
             databricks_profile,
-        }) => remote_ui::run(server, databricks_profile),
+            prod,
+            https,
+        }) => remote_ui::run(server, databricks_profile, prod, https),
         None => run_supervisor(args.run),
     }
 }

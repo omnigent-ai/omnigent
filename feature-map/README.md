@@ -131,6 +131,10 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
   GitHub threads and replies through Workspace, composer, mobile and Canvas, and
   PR reference links in chat messages.
 
+- [Pull request page](./pull-request-page.md) covers the new pull request page
+  behind `pull_requests_v2`: host recovery, comment recovery, Finish and Discard
+  for a pending review, and the commit history.
+
 - [Pull request review navigation](./pull-request-review-navigation.md) covers the
   Changes tab's path filter, find in the fetched patch, copy and open actions, and
   browser-local viewed marks with progress and hide-viewed.

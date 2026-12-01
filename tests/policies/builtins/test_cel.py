@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 
 import pytest
 
@@ -15,6 +16,7 @@ import celpy
 from omnigent.policies.builtins.cel import (
     _PROGRAM_CACHE_SIZE,
     _compile,
+    _validation_duration,
     _warn_non_decision,
     cel_policy,
 )
@@ -28,6 +30,36 @@ from omnigent.spec.types import (
     PolicyAction,
     StateUpdateAction,
 )
+
+pytestmark = pytest.mark.usefixtures("restore_recursion_limit")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "0s",
+        ".5s",
+        "1.s",
+        "-1h30m",
+        "+2d4h5m6.25s",
+        "1ms2us3ns",
+        "315576000000s",
+        "-315576000000s",
+        5,
+        timedelta(seconds=2),
+    ],
+)
+def test_validation_duration_preserves_values(value: str | int | timedelta) -> None:
+    """Validation retains CEL's units, fractions, sign, rounding and range boundaries."""
+    assert _validation_duration(value) == celpy.celtypes.DurationType(value)
+
+
+@pytest.mark.parametrize("value", ["", "+", "-", ".s", "1q", "1s!", "315576000001s"])
+def test_validation_duration_rejects_invalid_values(value: str) -> None:
+    """Malformed and out-of-range durations fail without the unsafe parser."""
+    with pytest.raises(ValueError):
+        _validation_duration(value)
+
 
 # ── Map return: DENY ────────────────────────────────────────────
 
