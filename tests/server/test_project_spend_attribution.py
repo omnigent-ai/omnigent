@@ -140,7 +140,7 @@ async def test_telemetry_splits_spend_and_filters_to_one_role(
 
 
 def test_helpers_count_for_the_nearest_creator_with_a_role() -> None:
-    from omnigent.server.project_spend_attribution import inherit_creator_roles
+    from omnigent.server.project_spend_attribution import SessionParents, credit_roles
 
     creators = {
         "helper": "sub-helper-parent",
@@ -164,9 +164,9 @@ def test_helpers_count_for_the_nearest_creator_with_a_role() -> None:
         ("loop-a", DAY, 4, WORKERS_MEMBER_KEY),
         ("pm-session", DAY, 5, "identity:pm"),
     ]
-    resolved = inherit_creator_roles(
+    resolved, parts = credit_roles(
         rows,
-        lambda ids: {i: creators[i] for i in ids if i in creators},
+        lambda ids: {i: SessionParents(creator=creators[i]) for i in ids if i in creators},
         lambda ids: {i: members[i] for i in ids if i in members},
     )
     assert [member for *_, member in resolved] == [
@@ -177,6 +177,105 @@ def test_helpers_count_for_the_nearest_creator_with_a_role() -> None:
         "identity:pm",
     ]
     assert sum(micros for _, _, micros, _ in resolved) == sum(micros for _, _, micros, _ in rows)
+    assert parts == {
+        "helper": "helpers",
+        "lead-helper": "helpers",
+        "orphan": "helpers",
+        "loop-a": "helpers",
+        "pm-session": "own",
+    }
+
+
+def test_side_chats_count_for_the_session_they_were_opened_from() -> None:
+    from omnigent.server.project_spend_attribution import SessionParents, credit_roles
+
+    owner = "user:owner@example.com"
+    parents = {
+        # A person's side chat beside the Lead, and one beside a Lead helper.
+        "lead-side": SessionParents(side_chat_source="lead"),
+        "helper-side": SessionParents(creator="lead", side_chat_source="helper"),
+        "helper": SessionParents(creator="lead"),
+        # A role's scheduled run is a side chat of the role's session.
+        "pm-run": SessionParents(side_chat_source="pm"),
+        # A helper started from a Lead side chat counts for the Lead too.
+        "side-helper": SessionParents(creator="lead-side"),
+        "lost-side": SessionParents(side_chat_source="deleted"),
+        "ann-side": SessionParents(side_chat_source="ann"),
+    }
+    members = {
+        "lead": LEAD_MEMBER_KEY,
+        "helper": WORKERS_MEMBER_KEY,
+        "pm": "identity:pm",
+        "lead-side": owner,
+        "ann": "user:ann@example.com",
+    }
+    rows = [
+        ("lead-side", DAY, 1, owner),
+        ("helper-side", DAY, 2, owner),
+        ("pm-run", DAY, 3, owner),
+        ("side-helper", DAY, 4, WORKERS_MEMBER_KEY),
+        ("lost-side", DAY, 5, owner),
+        ("ann-side", DAY, 6, "user:bob@example.com"),
+        ("lead", DAY, 7, LEAD_MEMBER_KEY),
+    ]
+    resolved, parts = credit_roles(
+        rows,
+        lambda ids: {i: parents[i] for i in ids if i in parents},
+        lambda ids: {i: members[i] for i in ids if i in members},
+    )
+    assert [(root, member, parts[root]) for root, _, _, member in resolved] == [
+        ("lead-side", LEAD_MEMBER_KEY, "side_chats"),
+        ("helper-side", LEAD_MEMBER_KEY, "side_chats"),
+        ("pm-run", "identity:pm", "side_chats"),
+        ("side-helper", LEAD_MEMBER_KEY, "helpers"),
+        ("lost-side", owner, "side_chats"),  # Its source is gone: it stays its owner's.
+        ("ann-side", "user:ann@example.com", "side_chats"),
+        ("lead", LEAD_MEMBER_KEY, "own"),
+    ]
+
+
+def test_a_roles_parts_sum_to_its_total_to_the_cent() -> None:
+    rows = [
+        ("lead", DAY, 1_234_567, LEAD_MEMBER_KEY),
+        ("old-lead", "2026-06-09", 3_335_000, LEAD_MEMBER_KEY),
+        ("helper", DAY, 2_005_000, LEAD_MEMBER_KEY),
+        ("helper", "2026-06-09", 5_000, LEAD_MEMBER_KEY),
+        ("side", DAY, 1_004_999, LEAD_MEMBER_KEY),
+        ("pm", DAY, 2_500_000, "identity:pm"),
+    ]
+    part_of = {"lead": "own", "old-lead": "own", "helper": "helpers", "side": "side_chats"}
+    by_role = {row["name"]: row for row in spend_by_role(rows, {"identity:pm": "PM"}, part_of)}
+    lead = by_role["Lead"]
+    parts = {part["key"]: round(part["spend_usd"] * 100) for part in lead["parts"]}
+    # 456.9567 + 201 + 100.4999 cents total 758.4566: the floors sum to 757, and the
+    # missing cent goes to the largest remainder, so the parts add up to the role's 758.
+    assert sum(parts.values()) == round(lead["spend_usd"] * 100) == micros_to_cents(7_584_566)
+    assert parts == {"own": 457, "helpers": 201, "side_chats": 100}
+    assert [part["name"] for part in lead["parts"]] == [
+        "Coordination",
+        "Helper sessions",
+        "Side chats",
+    ]
+    assert by_role["PM"]["parts"] == [
+        {"key": "own", "name": "Own sessions", "spend_usd": 2.5},
+        {"key": "helpers", "name": "Helper sessions", "spend_usd": 0.0},
+        {"key": "side_chats", "name": "Side chats", "spend_usd": 0.0},
+    ]
+
+
+def test_part_rounding_never_loses_or_invents_a_cent() -> None:
+    from omnigent.server.project_spend_attribution import _split_cents
+
+    for parts in (
+        {"own": 9_000, "helpers": 9_000, "side_chats": 9_000},  # 2.7 cents -> 3
+        {"own": 4_999, "helpers": 4_999, "side_chats": 0},  # 0.9998 cents -> 1
+        {"own": 15_000, "helpers": 5_000, "side_chats": 5_000},  # 2.5 cents -> 3
+        {"own": 1, "helpers": 0, "side_chats": 0},
+    ):
+        cents = _split_cents(sum(parts.values()), parts)
+        assert sum(cents.values()) == micros_to_cents(sum(parts.values())), parts
+        assert all(cents[part] >= 0 for part in cents)
+        assert all(cents[part] == 0 for part, micros in parts.items() if micros == 0), parts
 
 
 async def test_telemetry_credits_a_helper_to_the_role_that_started_it(
@@ -214,6 +313,98 @@ async def test_telemetry_credits_a_helper_to_the_role_that_started_it(
     assert spend["total_usd"] == 3.0
     role = (await project_client.get(f"{path}/telemetry", params={"identity_id": pm["id"]})).json()
     assert role["throughput"]["spend_usd"] == 3.0
+
+
+async def test_telemetry_splits_the_leads_spend_into_coordination_helpers_and_side_chats(
+    project_client: httpx.AsyncClient,  # noqa: F811 - imported fixture
+    db_uri: str,
+) -> None:
+    import sqlalchemy as sa
+
+    from omnigent.db.db_models import SqlConversationMetadata
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.stores.conversation_store import (
+        CREATED_BY_SESSION_LABEL_KEY,
+        SIDE_CHAT_LABEL_KEY,
+        SIDE_CHAT_SOURCE_LABEL_KEY,
+    )
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    created = (await project_client.post("/v1/projects", json={"name": "zz-lead-split"})).json()
+    path = f"/v1/projects/{created['id']}"
+    pm = (
+        await project_client.post(f"{path}/identities", json={"name": "PM", "instructions": "x"})
+    ).json()
+    conversations = SqlAlchemyConversationStore(db_uri)
+    old_lead = created["main_session_id"]
+    # The Lead rolls over: its first session is retired and a new one takes over.
+    new_lead = conversations.create_conversation(project_id=created["id"]).id
+    projects = SqlAlchemyProjectStore(db_uri)
+    owner = projects.get(created["id"], user_id=None).user_id
+    projects.set_main_session(
+        created["id"], new_lead, user_id=owner, expected_main_session_id=old_lead
+    )
+
+    def helper_of(creator: str) -> str:
+        helper = conversations.create_conversation(
+            project_id=created["id"], labels={CREATED_BY_SESSION_LABEL_KEY: creator}
+        )
+        with get_or_create_engine(db_uri).begin() as connection:
+            connection.execute(
+                sa.update(SqlConversationMetadata)
+                .where(SqlConversationMetadata.id == helper.id)
+                .values(family_id=old_lead)
+            )
+        return helper.id
+
+    def side_chat_of(source: str) -> str:
+        return conversations.create_conversation(
+            project_id=created["id"],
+            labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: source},
+            side_chat_parent_id=source,
+        ).id
+
+    old_helper = helper_of(old_lead)
+    sub_agent = conversations.create_conversation(
+        kind="sub_agent", parent_conversation_id=old_helper
+    ).id
+    new_helper = helper_of(new_lead)
+    lead_side = side_chat_of(new_lead)
+    pm_run = side_chat_of(pm["active_session_id"])
+    own_chat = conversations.create_conversation(project_id=created["id"]).id
+    today = datetime.now(UTC).date().isoformat()
+    for session_id, usd in (
+        (old_lead, 1.0),
+        (new_lead, 2.0),
+        (old_helper, 4.0),
+        (sub_agent, 0.5),
+        (new_helper, 8.0),
+        (lead_side, 16.0),
+        (pm["active_session_id"], 32.0),
+        (pm_run, 0.25),
+        (own_chat, 64.0),
+    ):
+        conversations.add_session_daily_cost(session_id, today, usd)
+
+    spend = (await project_client.get(f"{path}/telemetry")).json()["spend"]
+    by_role = {row["name"]: row for row in spend["by_role"]}
+    assert {name: row["spend_usd"] for name, row in by_role.items()} == {
+        "People's own chats": 64.0,
+        "PM": 32.25,
+        "Lead": 31.5,
+    }
+    lead_parts = {part["name"]: part["spend_usd"] for part in by_role["Lead"]["parts"]}
+    # Both Lead sessions' own turns; both Lead sessions' helpers, with the sub-agent.
+    assert lead_parts == {"Coordination": 3.0, "Helper sessions": 12.5, "Side chats": 16.0}
+    assert sum(lead_parts.values()) == by_role["Lead"]["spend_usd"]
+    assert [(part["key"], part["spend_usd"]) for part in by_role["PM"]["parts"]] == [
+        ("own", 32.0),
+        ("helpers", 0.0),
+        ("side_chats", 0.25),
+    ]
+    assert spend["total_usd"] == sum(row["spend_usd"] for row in spend["by_role"]) == 127.75
+    role = (await project_client.get(f"{path}/telemetry", params={"identity_id": pm["id"]})).json()
+    assert role["throughput"]["spend_usd"] == 32.25
 
 
 def test_a_turn_keeps_its_ticket_when_the_session_later_works_on_another() -> None:

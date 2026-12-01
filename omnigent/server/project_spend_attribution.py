@@ -6,8 +6,14 @@ Spend is recorded per root session and UTC day (see ``ProjectSpend.root_days``).
 an identity is that role, the Lead is the Lead, and every person's own chats are pooled
 as "People's own chats". A helper session with no role of its own counts for whoever
 created it, walking ``created_by_session_id`` up to the first session that has one; only
-helpers whose chain ends without one stay "Other agents". The rows sum to the window's
-spend.
+helpers whose chain ends without one stay "Other agents". A side chat counts for the
+session it was opened from (``omnigent.side_chat.source_id``), so a role's scheduled runs
+and the side chats people open beside the Lead count for that role or the Lead. The rows
+sum to the window's spend.
+
+Each role's spend is split into its own sessions' turns (for the Lead, coordination,
+across every Lead session since rollovers), helper sessions they started (sub-agents
+count for their root), and side chats; the parts sum to the role's total to the cent.
 
 **By ticket:** each turn's cost recorded in the usage log (``cost.recorded``) goes, as of
 that moment, to:
@@ -36,7 +42,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from omnigent.server.project_kpis import DAY, StageHistories
 from omnigent.server.project_status import LEAD_MEMBER_KEY, WORKERS_MEMBER_KEY, MemberKey
@@ -48,6 +54,15 @@ TOP_TICKETS = 10
 FINISHED_GRACE_S = 30 * 60
 PEOPLE_ROLE = "people"
 SpendRow = tuple[str, str, int, MemberKey]
+#: Where a role's spend came from: its own sessions, the helpers they started, side chats.
+OWN_PART, HELPERS_PART, SIDE_CHATS_PART = "own", "helpers", "side_chats"
+SPEND_PARTS = (OWN_PART, HELPERS_PART, SIDE_CHATS_PART)
+_PART_NAMES = {
+    OWN_PART: "Own sessions",
+    HELPERS_PART: "Helper sessions",
+    SIDE_CHATS_PART: "Side chats",
+}
+_MICROS_PER_CENT = 10_000
 
 
 def _usd(micros: int) -> float:
@@ -70,11 +85,23 @@ def role_key(member: MemberKey) -> str:
     return member
 
 
-def spend_by_role(rows: Iterable[SpendRow], role_names: Mapping[str, str]) -> list[dict[str, Any]]:
-    """Spend per role, largest first; *role_names* maps identity member keys to names."""
+def spend_by_role(
+    rows: Iterable[SpendRow],
+    role_names: Mapping[str, str],
+    part_of: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Spend per role, largest first, each split into its parts.
+
+    :param role_names: Identity member keys to names.
+    :param part_of: Root session IDs to their :data:`SPEND_PARTS` entry, from
+        :func:`credit_roles`; a root not in it counts as the role's own.
+    """
     micros: dict[str, int] = defaultdict(int)
-    for _root, _day, amount, member in rows:
-        micros[role_key(member)] += amount
+    parts: dict[str, dict[str, int]] = defaultdict(lambda: dict.fromkeys(SPEND_PARTS, 0))
+    for root, _day, amount, member in rows:
+        key = role_key(member)
+        micros[key] += amount
+        parts[key][(part_of or {}).get(root, OWN_PART)] += amount
     labels = {
         LEAD_MEMBER_KEY: "Lead",
         WORKERS_MEMBER_KEY: "Other agents",
@@ -86,54 +113,104 @@ def spend_by_role(rows: Iterable[SpendRow], role_names: Mapping[str, str]) -> li
             "name": labels.get(key) or role_names.get(key) or "Removed role",
             "identity_id": key.removeprefix("identity:") if key.startswith("identity:") else None,
             "spend_usd": _usd(amount),
+            "parts": [
+                {
+                    "key": part,
+                    "name": "Coordination"
+                    if part == OWN_PART and key == LEAD_MEMBER_KEY
+                    else _PART_NAMES[part],
+                    "spend_usd": cents / 100,
+                }
+                for part, cents in _split_cents(amount, parts[key]).items()
+            ],
         }
         for key, amount in micros.items()
     ]
     return sorted(result, key=lambda row: (-row["spend_usd"], row["name"]))
 
 
+def _split_cents(total_micros: int, parts: Mapping[str, int]) -> dict[str, int]:
+    """Round *parts* to cents so they sum to the rounded total, largest remainders first."""
+    cents = {part: micros // _MICROS_PER_CENT for part, micros in parts.items()}
+    short = micros_to_cents(total_micros) - sum(cents.values())
+    by_remainder = sorted(parts, key=lambda part: -(parts[part] % _MICROS_PER_CENT))
+    for part in by_remainder[:short]:
+        cents[part] += 1
+    return cents
+
+
 #: Longest creator chain followed; deeper (or cyclic) chains stay "Other agents".
 MAX_CREATOR_DEPTH = 10
 
 
-def inherit_creator_roles(
-    rows: list[SpendRow],
-    creator_of: Callable[[list[str]], dict[str, str]],
-    member_of: Callable[[list[str]], dict[str, MemberKey]],
-) -> list[SpendRow]:
-    """Re-credit "Other agents" rows to the member of the nearest creator that has one.
+class SessionParents(NamedTuple):
+    """The sessions a session's spend can count for: who created it, where it was opened."""
 
-    :param creator_of: Session IDs to the session that created each, for those that know.
+    creator: str | None = None
+    side_chat_source: str | None = None
+
+
+def credit_roles(
+    rows: list[SpendRow],
+    parents_of: Callable[[list[str]], dict[str, SessionParents]],
+    member_of: Callable[[list[str]], dict[str, MemberKey]],
+) -> tuple[list[SpendRow], dict[str, str]]:
+    """Re-credit helpers and side chats to their role, and say which part each root is.
+
+    A side chat counts for the session it was opened from; an "Other agents" helper for
+    its creator. Either way the walk goes on through further side chats and helpers up to
+    the first session with a role of its own (``MAX_CREATOR_DEPTH`` hops); a chain that
+    ends without one keeps the row's own member.
+
+    :param parents_of: Session IDs to their :class:`SessionParents`, for those with any.
     :param member_of: Session IDs to their member keys.
+    :returns: The re-credited rows, and each root's part: ``side_chats`` for a side chat,
+        ``helpers`` for an "Other agents" session, ``own`` otherwise.
     """
-    pending = {root for root, _, _, member in rows if member == WORKERS_MEMBER_KEY}
+    roots = sorted({root for root, _, _, _ in rows})
+    own = {root: member for root, _, _, member in rows}
+    parents = parents_of(roots) if roots else {}
+    part_of: dict[str, str] = {}
+    current: dict[str, str] = {}
+    for root in roots:
+        found = parents.get(root, SessionParents())
+        if found.side_chat_source and own[root] != LEAD_MEMBER_KEY:
+            part_of[root] = SIDE_CHATS_PART
+            current[root] = found.side_chat_source
+        elif own[root] == WORKERS_MEMBER_KEY:
+            part_of[root] = HELPERS_PART
+            if found.creator:
+                current[root] = found.creator
+        else:
+            part_of[root] = OWN_PART
     resolved: dict[str, MemberKey] = {}
-    current = {root: root for root in pending}
-    seen: dict[str, set[str]] = {root: {root} for root in pending}
+    seen: dict[str, set[str]] = {root: {root} for root in current}
     for _ in range(MAX_CREATOR_DEPTH):
+        current = {root: at for root, at in current.items() if at not in seen[root]}
         if not current:
             break
-        creators = creator_of(sorted(set(current.values())))
-        nxt = {
-            root: creators[at]
-            for root, at in current.items()
-            if at in creators and creators[at] not in seen[root]
-        }
-        members = member_of(sorted(set(nxt.values()))) if nxt else {}
-        current = {}
-        for root, creator in nxt.items():
-            seen[root].add(creator)
-            member = members.get(creator)
+        ids = sorted(set(current.values()))
+        members = member_of(ids)
+        links = parents_of(ids)
+        nxt: dict[str, str] = {}
+        for root, at in current.items():
+            seen[root].add(at)
+            found = links.get(at, SessionParents())
+            member = members.get(at)
             if member is None:
                 continue
-            if member == WORKERS_MEMBER_KEY:
-                current[root] = creator
+            if found.side_chat_source:
+                nxt[root] = found.side_chat_source
+            elif member == WORKERS_MEMBER_KEY:
+                if found.creator:
+                    nxt[root] = found.creator
             else:
                 resolved[root] = member
-    return [
-        (root, day, micros, resolved.get(root, member) if member == WORKERS_MEMBER_KEY else member)
-        for root, day, micros, member in rows
+        current = nxt
+    credited = [
+        (root, day, micros, resolved.get(root, member)) for root, day, micros, member in rows
     ]
+    return credited, part_of
 
 
 def finished_at(histories: StageHistories) -> dict[str, int]:

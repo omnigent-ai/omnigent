@@ -26,9 +26,10 @@ from omnigent.server.project_kpis import (
     window_value,
 )
 from omnigent.server.project_spend_attribution import (
+    SessionParents,
+    credit_roles,
     finished_at,
     finished_spans,
-    inherit_creator_roles,
     spend_by_role,
     spend_by_ticket,
 )
@@ -61,7 +62,11 @@ from omnigent.server.routes.project_kpis import (
 )
 from omnigent.server.routes.project_status import _measure, move_member_resolver
 from omnigent.server.usage_events import COST_EVENT, usage_event_store
-from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    CREATED_BY_SESSION_LABEL_KEY,
+    SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+)
 
 if TYPE_CHECKING:
     from omnigent.entities import Project
@@ -186,6 +191,24 @@ class Throughput(BaseModel):
     )
 
 
+class RoleSpendPart(BaseModel):
+    """One part of a role's spend."""
+
+    key: Literal["own", "helpers", "side_chats"] = Field(
+        description=(
+            "`own`: the role's own sessions' turns (the Lead's coordination, across its "
+            "rollovers). `helpers`: sessions they started that aren't a role, with their "
+            "sub-agents. `side_chats`: side chats opened from any of those, including the "
+            "role's scheduled runs."
+        )
+    )
+    name: str = Field(
+        description="Coordination (the Lead's own turns), Own sessions, Helper sessions or "
+        "Side chats."
+    )
+    spend_usd: float
+
+
 class RoleSpend(BaseModel):
     """One role's spend: an agent role, the Lead, other agents, or people's own chats pooled."""
 
@@ -193,6 +216,9 @@ class RoleSpend(BaseModel):
     name: str
     identity_id: str | None
     spend_usd: float
+    parts: list[RoleSpendPart] = Field(
+        description="Own, helpers and side chats, always in that order; they sum to spend_usd."
+    )
 
 
 class TicketSpend(BaseModel):
@@ -215,6 +241,9 @@ class TicketSpendSplit(BaseModel):
 
 class SpendSplit(BaseModel):
     """How the window's spend splits by role and by ticket.
+
+    A helper session without a role counts for the role whose session started it, and a
+    side chat for the session it was opened from; ``by_role`` parts say which.
 
     A session-day's spend goes to the tickets that session (or its sub-agents) acted on
     that day, weighted by its events on each. Without any, it's split evenly over the
@@ -450,14 +479,24 @@ def create_project_telemetry_router(
             return daily_trends(inputs, filed)
         return daily_trends(inputs, filed, role.ticket_ids, role.session_ids)
 
-    def creators(session_ids: list[str]) -> dict[str, str]:
-        """Each session's creator, from its ``created_by_session_id`` label."""
-        labels = conversation_store.get_labels(session_ids, (CREATED_BY_SESSION_LABEL_KEY,))
-        return {
-            session_id: found[CREATED_BY_SESSION_LABEL_KEY]
-            for session_id, found in labels.items()
-            if found.get(CREATED_BY_SESSION_LABEL_KEY)
+    def parents(session_ids: list[str]) -> dict[str, SessionParents]:
+        """Each session's creator and side-chat source, from its labels."""
+        labels = conversation_store.get_labels(
+            session_ids,
+            (CREATED_BY_SESSION_LABEL_KEY, SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY),
+        )
+        found = {
+            session_id: SessionParents(
+                creator=values.get(CREATED_BY_SESSION_LABEL_KEY) or None,
+                side_chat_source=(
+                    values.get(SIDE_CHAT_SOURCE_LABEL_KEY) or None
+                    if values.get(SIDE_CHAT_LABEL_KEY) == "1"
+                    else None
+                ),
+            )
+            for session_id, values in labels.items()
         }
+        return {session_id: item for session_id, item in found.items() if any(item)}
 
     def members(project: Project, session_ids: list[str]) -> dict[str, MemberKey]:
         """Each session's member, through its root, as the spend source credits it."""
@@ -483,6 +522,7 @@ def create_project_telemetry_router(
         rows: list[Any] | None,
         identities: list[Any],
         usage: Any = None,
+        part_of: dict[str, str] | None = None,
     ) -> dict[str, Any] | None:
         """Spend by role and by ticket over *rows* (see :class:`SpendSplit`)."""
         if rows is None:
@@ -529,7 +569,7 @@ def create_project_telemetry_router(
         names = {identity_member_key(identity.id): identity.name for identity in identities}
         return {
             "total_usd": micros_to_cents(sum(micros for _, _, micros, _ in rows)) / 100,
-            "by_role": spend_by_role(rows, names),
+            "by_role": spend_by_role(rows, names, part_of),
             "by_ticket": by_ticket,
         }
 
@@ -554,9 +594,10 @@ def create_project_telemetry_router(
             if spend_source is not None and hasattr(spend_source, "root_days")
             else None
         )
+        spend_parts: dict[str, str] = {}
         if spend_rows is not None:
-            spend_rows = inherit_creator_roles(
-                spend_rows, lambda ids: creators(ids), lambda ids: members(project, ids)
+            spend_rows, spend_parts = credit_roles(
+                spend_rows, parents, lambda ids: members(project, ids)
             )
         role = None
         if identity is not None:
@@ -624,7 +665,9 @@ def create_project_telemetry_router(
             "today_utc": period.today_utc,
             **result,
             "throughput": throughput(request, project, period, user_id, histories, stages, role),
-            "spend": spend_split(project, period, user_id, spend_rows, identities, usage),
+            "spend": spend_split(
+                project, period, user_id, spend_rows, identities, usage, spend_parts
+            ),
             "daily": None
             if series != "daily"
             else daily_series(request, project, period, user_id, role),

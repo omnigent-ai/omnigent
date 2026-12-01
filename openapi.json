@@ -10575,6 +10575,14 @@
             "title": "Name",
             "type": "string"
           },
+          "parts": {
+            "description": "Own, helpers and side chats, always in that order; they sum to spend_usd.",
+            "items": {
+              "$ref": "#/components/schemas/RoleSpendPart"
+            },
+            "title": "Parts",
+            "type": "array"
+          },
           "spend_usd": {
             "format": "double",
             "title": "Spend Usd",
@@ -10585,9 +10593,42 @@
           "key",
           "name",
           "identity_id",
-          "spend_usd"
+          "spend_usd",
+          "parts"
         ],
         "title": "RoleSpend",
+        "type": "object"
+      },
+      "RoleSpendPart": {
+        "description": "One part of a role's spend.",
+        "properties": {
+          "key": {
+            "description": "`own`: the role's own sessions' turns (the Lead's coordination, across its rollovers). `helpers`: sessions they started that aren't a role, with their sub-agents. `side_chats`: side chats opened from any of those, including the role's scheduled runs.",
+            "enum": [
+              "own",
+              "helpers",
+              "side_chats"
+            ],
+            "title": "Key",
+            "type": "string"
+          },
+          "name": {
+            "description": "Coordination (the Lead's own turns), Own sessions, Helper sessions or Side chats.",
+            "title": "Name",
+            "type": "string"
+          },
+          "spend_usd": {
+            "format": "double",
+            "title": "Spend Usd",
+            "type": "number"
+          }
+        },
+        "required": [
+          "key",
+          "name",
+          "spend_usd"
+        ],
+        "title": "RoleSpendPart",
         "type": "object"
       },
       "RoutingDecisionData": {
@@ -18502,7 +18543,7 @@
         "type": "object"
       },
       "SpendSplit": {
-        "description": "How the window's spend splits by role and by ticket.\n\nA session-day's spend goes to the tickets that session (or its sub-agents) acted on\nthat day, weighted by its events on each. Without any, it's split evenly over the\ntickets linked to the session that weren't finished before that day; otherwise it's\nunattributed. Each row is rounded to cents once, so sums may differ from\n`total_usd` by a cent per row.",
+        "description": "How the window's spend splits by role and by ticket.\n\nA helper session without a role counts for the role whose session started it, and a\nside chat for the session it was opened from; `by_role` parts say which.\n\nA session-day's spend goes to the tickets that session (or its sub-agents) acted on\nthat day, weighted by its events on each. Without any, it's split evenly over the\ntickets linked to the session that weren't finished before that day; otherwise it's\nunattributed. Each row is rounded to cents once, so sums may differ from\n`total_usd` by a cent per row.",
         "properties": {
           "by_role": {
             "items": {
