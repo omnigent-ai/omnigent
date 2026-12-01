@@ -881,6 +881,9 @@ async def test_board_api_lifecycle_and_no_deletion(project_client):
         "product_approvers": [],
         # A person's read lists the sign-offs they may give an open ask; none here.
         "sign_offs": [],
+        # It also carries their own latest answer and the sign-offs still owed; none here.
+        "my_answer": None,
+        "pending_sign_offs": [],
         **NOTHING_NEW,
     }
     assert (await project_client.get(path + "/events")).json() == events_before
@@ -966,6 +969,9 @@ async def test_custom_stage_api_and_ticket_tools_share_real_project_definitions(
         "product_approvers": [],
         # A person's read lists the sign-offs they may give an open ask; none here.
         "sign_offs": [],
+        # It also carries their own latest answer and the sign-offs still owed; none here.
+        "my_answer": None,
+        "pending_sign_offs": [],
         **NOTHING_NEW,
     }
     assert (await project_client.get(f"{base}/{ticket['id']}/events")).json() == events_before
