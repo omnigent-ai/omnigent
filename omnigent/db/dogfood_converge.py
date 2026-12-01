@@ -679,11 +679,22 @@ def _grant_manage(project: dict[str, Any], user_id: str) -> bool:
         shares.c.project_id == project["id"],
         sa.func.lower(shares.c.user_id) == user_id.lower(),
     )
-    levels = _bind().execute(sa.select(shares.c.level).where(*where)).scalars().all()
-    if not levels:
+    matched = _bind().execute(sa.select(shares.c.user_id, shares.c.level).where(*where)).all()
+    if not matched:
         return False
-    if any(level != LEVEL_MANAGE for level in levels):
+    raised = [row.user_id for row in matched if row.level != LEVEL_MANAGE]
+    if raised:
         _bind().execute(sa.update(shares).where(*where).values(level=LEVEL_MANAGE))
+    for stored in raised:
+        if stored != user_id:
+            # Only case folding tied this share to the approver, so the owner should see it.
+            _logger.warning(
+                "Project %s: product approver %s matches %s's share only by letter case;"
+                " raised to MANAGE",
+                bytes(project["id"]).hex(),
+                user_id,
+                stored,
+            )
     return True
 
 

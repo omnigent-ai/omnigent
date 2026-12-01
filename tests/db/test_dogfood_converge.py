@@ -643,6 +643,8 @@ def test_converge_reaches_the_upstream_shapes_and_reruns_as_a_no_op(
         " characters",
         f"{board}: retired role {OLD_ROLE}'s last session isn't carried",
         f"{board}: retired_by isn't carried (1 retired roles)",
+        f"{board}: product approver {MEMBER.upper()} matches {MEMBER}'s share only by letter"
+        " case; raised to MANAGE",
         f"{board}: product approver {APPROVER} has no share, so none is added",
         f"{removed}: dropped the router identity 'orchestrator', which names no identity",
     ]
