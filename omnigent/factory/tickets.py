@@ -23,6 +23,7 @@ from typing import Any
 
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory import inbox
 from omnigent.factory.access import LEVEL_NAMES, FactoryCaller
 from omnigent.factory.asks import (
     ASK_EVENT,
@@ -426,11 +427,17 @@ def _reads(
 
 @dataclass(frozen=True)
 class _Settled:
-    """The labels a write leaves, the ask it raises, and what answered an open ask."""
+    """The labels a write leaves, the ask it raises, and what answered an open ask.
+
+    :param previous: The ask that was open before the write.
+    :param acted: Someone who may answer *previous* made this write.
+    """
 
     labels: list[dict[str, str]]
     raised: Ask | None = None
     cleared_by: str | None = None
+    previous: Ask | None = None
+    acted: bool = False
 
 
 def _settle(
@@ -457,6 +464,7 @@ def _settle(
         from_reviewer=reads.from_reviewer,
         from_router=reads.from_router,
     )
+    current = open_ask(before, latest_ask, requested_by=requested_by, owner=owner)
     if raises_ask(before, after):
         ask = route_ask(
             after,
@@ -467,18 +475,49 @@ def _settle(
             question=comment if comment is not None else needs_human(after),
             roles=reads.role_names,
         )
-        return _Settled(after, raised=ask)
-    current = open_ask(before, latest_ask, requested_by=requested_by, owner=owner)
-    if explicit or current is None or not answers(caller, current):
-        return _Settled(after)
+        return _Settled(after, raised=ask, previous=current)
+    acted = current is not None and answers(caller, current)
+    if explicit or not acted:
+        return _Settled(after, previous=current, acted=acted)
     signed = [key for key in given if key in GATE_LABELS]
     if comment is not None:
         cleared_by = "comment"
     elif signed and not pending_sign_offs(after, requested_by=requested_by, owner=owner):
         cleared_by = signed[-1]
     else:
-        return _Settled(after)
-    return _Settled(without_needs_human(after), cleared_by=cleared_by)
+        return _Settled(after, previous=current, acted=True)
+    return _Settled(
+        without_needs_human(after), cleared_by=cleared_by, previous=current, acted=True
+    )
+
+
+def _with_cc(payload: dict[str, Any] | None, cc: Sequence[str]) -> Any:
+    return {**payload, "cc": list(cc)} if payload is not None and cc else payload
+
+
+def _fan_out(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    ticket: Ticket,
+    settled: _Settled | None,
+    *,
+    cc: Sequence[str] = (),
+    cc_position: int | None = None,
+    ask_position: int | None = None,
+) -> None:
+    """After a write commits, put its cc's and raised ask in people's Inbox, and take
+    out the ask it answered or that lost its ``needs-human``."""
+    if cc and cc_position is not None:
+        inbox.fan_out_cc(factory, caller, ticket, cc_position, cc)
+    if settled is None:
+        return
+    previous = settled.previous.responders if settled.previous is not None else ()
+    if settled.raised is not None and ask_position is not None:
+        inbox.fan_out_ask(
+            factory, ticket, ask_position, settled.raised.responders, replaced=previous
+        )
+    elif settled.acted or needs_human(ticket.labels) is None:
+        inbox.withdraw_ask(factory, ticket.project_id, ticket.id, previous)
 
 
 def _marked(comment: dict[str, Any] | None, settled: _Settled, audience: str | None) -> Any:
@@ -528,6 +567,7 @@ def create_ticket(
         comment=None,
         explicit=True,
     )
+    cc = inbox.cc_recipients(factory, caller, description)
 
     def choose(project: Project | None) -> tuple[str, dict[str, Any]]:
         stages = _stages(project)
@@ -546,9 +586,10 @@ def create_ticket(
             labels=stored,
             related_ids=related,
             requested_by=caller.user_id,
-            payload={"title": title, "description": description, "labels": stored},
+            payload=_with_cc({"title": title, "description": description, "labels": stored}, cc),
             events=_ask_events(settled),
         )
+    _fan_out(factory, caller, ticket, settled, cc=cc, cc_position=0, ask_position=1)
     return _with_ask(factory, caller, ticket)
 
 
@@ -599,7 +640,8 @@ def update_ticket(
         return get_ticket(factory, caller, ticket_key)
     reads = _reads(factory, caller, added, removed)
     explicit = NEEDS_HUMAN_LABEL in removed | {label["key"] for label in added}
-    raised: list[Ask] = []
+    cc = inbox.cc_recipients(factory, caller, posted["text"]) if posted is not None else []
+    outcome: list[_Settled] = []
 
     def edit(project: Project | None, ticket: Ticket, latest: TicketEvent | None) -> TicketChange:
         stages = _stages(project) if project is not None else None
@@ -618,8 +660,8 @@ def update_ticket(
             comment=posted["text"] if posted is not None else None,
             explicit=explicit,
         )
-        raised[:] = [settled.raised] if settled.raised is not None else []
-        comment_payload = _marked(posted, settled, audience)
+        outcome[:] = [settled]
+        comment_payload = _with_cc(_marked(posted, settled, audience), cc)
         labels = settled.labels if settled.labels != ticket.labels else None
         changes: dict[str, Any] = {
             name: value
@@ -662,12 +704,22 @@ def update_ticket(
             actor=caller.actor,
             edit=edit,
             lock_project=stage_id is not None or final,
-            latest_kind=_answerable(caller),
+            latest_kind=ASK_EVENT if explicit else _answerable(caller),
         )
     if written is None:
         raise _ticket_not_found()
     ticket, events = written
     asked = next((event for event in events if event.kind == ASK_EVENT), None)
+    commented = next((event for event in events if event.kind == "comment"), None)
+    _fan_out(
+        factory,
+        caller,
+        ticket,
+        outcome[0] if outcome else None,
+        cc=cc,
+        cc_position=commented.position if commented is not None else None,
+        ask_position=asked.position if asked is not None else None,
+    )
     return _with_ask(factory, caller, ticket, asked)
 
 
@@ -686,6 +738,8 @@ def comment_on_ticket(
     """
     require_level(caller, LEVEL_EDIT)
     posted = _comment(caller, _text(text, "comment", COMMENT_MAX_CHARS), audience, final)
+    cc = inbox.cc_recipients(factory, caller, posted["text"])
+    outcome: list[_Settled] = []
 
     def edit(project: Project | None, ticket: Ticket, latest: TicketEvent | None) -> TicketChange:
         if final:
@@ -700,7 +754,8 @@ def comment_on_ticket(
             comment=posted["text"],
             explicit=False,
         )
-        comment_payload = _marked(posted, settled, audience)
+        outcome[:] = [settled]
+        comment_payload = _with_cc(_marked(posted, settled, audience), cc)
         if settled.cleared_by is None:
             return TicketChange(latest_update=_summary(comment_payload), comment=comment_payload)
         return TicketChange(
@@ -724,6 +779,7 @@ def comment_on_ticket(
         raise _ticket_not_found()
     ticket, events = written
     [event] = [event for event in events if event.kind == "comment"]
+    _fan_out(factory, caller, ticket, outcome[0], cc=cc, cc_position=event.position)
     roles = _roles_for(factory, caller.project, [ticket.labels])
     return {"ticket": _with_ask(factory, caller, ticket), "comment": event_view(event, roles)}
 
