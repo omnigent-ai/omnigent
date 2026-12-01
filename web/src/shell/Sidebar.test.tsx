@@ -1,4 +1,5 @@
 // Guard sidebar navigation, ownership filters, shared-project recovery and session actions.
+import genieCodeLogo from "@/assets/genie-code-logo.svg";
 import {
   addNestedSessionDraft,
   updateNestedSessionDraft,
@@ -6181,6 +6182,19 @@ describe("Sidebar view options", () => {
       }
     },
   );
+
+  it("draws Genie's gradient mark in the session tooltip", async () => {
+    mockConversations([conv("conv_genie", "genie", { harness: "genie" })]);
+    renderGroupingSidebar();
+
+    fireEvent.pointerMove(screen.getByRole("link", { name: "conv_genie" }), {
+      pointerType: "mouse",
+    });
+    const tooltip = await screen.findByTestId("session-tooltip-content");
+    expect(
+      within(tooltip).getByTestId("session-tooltip-harness").querySelector("img"),
+    ).toHaveAttribute("src", genieCodeLogo);
+  });
 
   it.each([
     {
