@@ -219,10 +219,12 @@ async def test_opted_out_runner_still_reaches_a_keyed_host_on_another_replica(
     else:
         replicas = Replicas(TARGET_HOST, {CHILD: snapshot(TARGET_HOST)})
     async with make_unkeyed_client(replicas) as client:
-        response = await client.post(EVENTS, json=PAYLOAD)
-    assert response.status_code == 202
-    assert replicas.sends == [None, TARGET_HOST]
-    assert len(replicas.lookups) == (0 if refusal_names_the_key else 1)
+        # The second message starts with the target's host already cached.
+        first = await client.post(EVENTS, json=PAYLOAD)
+        second = await client.post(EVENTS, json=PAYLOAD)
+    assert first.status_code == second.status_code == 202
+    assert replicas.sends == [None, TARGET_HOST, None, TARGET_HOST]
+    assert len(replicas.lookups) == (0 if refusal_names_the_key else 2)
 
 
 @pytest.mark.asyncio

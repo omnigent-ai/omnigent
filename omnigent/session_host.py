@@ -261,6 +261,10 @@ class SessionRoutingTransport(httpx.AsyncBaseTransport):
         cached = get_session_host(session_id)
         if cached is not None:
             address_request(request, base_url, cached)
+        # The key ingress routed by (header, then query parameter); unkeyed when opted out.
+        refused_key = request.headers.get(OMNIGENT_SLICE_KEY_HEADER) or request.url.params.get(
+            _SLICE_KEY_QUERY_PARAM
+        )
         response = await self._send(request)
         refusal = await _wrong_replica_refusal(response)
         if refusal is None:
@@ -281,7 +285,7 @@ class SessionRoutingTransport(httpx.AsyncBaseTransport):
             resolved, current = await self._resolve_after_refusal(
                 base_url, caller_headers, session_id
             )
-            if resolved and current is not None and current != cached:
+            if resolved and current is not None and current != refused_key:
                 _readdress_to_refused_host(request, base_url, current)
                 response = await self._send(request)
                 if await _wrong_replica_refusal(response) is None:
