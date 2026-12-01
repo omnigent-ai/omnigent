@@ -5900,10 +5900,8 @@ def create_runner_app(
 
     def _interrupt_running_subagents(parent_session_id: str) -> None:
         child_session_ids = suppress_running_subagent_wakes(parent_session_id)
-        if not child_session_ids:
-            return
         task = asyncio.create_task(
-            interrupt_subagent_sessions(server_client, child_session_ids),
+            interrupt_subagent_sessions(server_client, parent_session_id, child_session_ids),
             name=f"interrupt-subagents-{parent_session_id}",
         )
         task.add_done_callback(_background_tasks.discard)

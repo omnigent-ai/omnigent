@@ -15462,6 +15462,60 @@ async def test_send_by_session_id_reuses_running_child_without_restamp() -> None
     assert event_posts[0]["data"]["content"][0]["text"] == "please stop and report"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("post_status", [200, 503], ids=["steered", "steer-failed"])
+async def test_steering_a_silenced_child_lets_its_result_wake_the_parent(
+    post_status: int,
+) -> None:
+    """Steering lifts an interrupt's wake suppression before posting, restoring it on failure.
+
+    The steered turn can complete while the post is still in flight; its result must
+    wake the parent then too.
+    """
+    from omnigent.runner.tool_dispatch import _send_to_in_flight_child
+
+    suppressed_during_post: list[bool] = []
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/sessions/conv_silenced/events":
+            work = subagent_work.get_subagent_work("conv_silenced")
+            assert work is not None
+            suppressed_during_post.append(work.wake_suppressed)
+            return httpx.Response(post_status, json={"ok": post_status == 200})
+        return httpx.Response(404, json={"error": str(request.url)})
+
+    entry = subagent_work.register_subagent_work(
+        parent_session_id="conv_parent_silenced",
+        child_session_id="conv_silenced",
+        agent="claude",
+        title="merge-task",
+    )
+    entry.status = "running"
+    entry.wake_suppressed = True
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler),
+        base_url="http://server",
+    ) as server_client:
+        try:
+            output = await _send_to_in_flight_child(
+                "conv_silenced",
+                "please report back",
+                server_client=server_client,
+                conversation_id="conv_parent_silenced",
+                agent="claude",
+                title="merge-task",
+                child_display_title="claude:merge-task",
+                wrapper_label=None,
+            )
+        finally:
+            subagent_work.unregister_subagent_work("conv_silenced")
+
+    assert suppressed_during_post == [False]
+    assert output.startswith("Error: failed to steer") is (post_status != 200)
+    assert entry.wake_suppressed is (post_status != 200)
+
+
 _SSE_RESPONSE_FAILED_SIGN_IN = (
     "event: response.failed\ndata: "
     '{"type":"response.failed","response":{"status":"failed"},'

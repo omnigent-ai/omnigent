@@ -143,6 +143,7 @@ def test_parent_interrupt_stops_running_subagent_and_its_wake(
         child_id = child_ids[0]
         assert _session_status(http_client, child_id) == "running"
 
+        parent_requests_before = _agent_turn_requests(mock_llm_server_url, parent_model)
         interrupt = http_client.post(
             f"/v1/sessions/{parent_id}/events", json={"type": "interrupt", "data": {}}
         )
@@ -154,7 +155,6 @@ def test_parent_interrupt_stops_running_subagent_and_its_wake(
             time.sleep(0.5)
             child_status = _session_status(http_client, child_id)
 
-        parent_requests_before = _agent_turn_requests(mock_llm_server_url, parent_model)
         _release_gate(mock_llm_server_url, child_gate)
         deadline = time.monotonic() + _WAKE_WINDOW_S
         parent_requests_after = parent_requests_before

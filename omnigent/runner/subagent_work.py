@@ -718,18 +718,45 @@ def suppress_running_subagent_wakes(parent_session_id: str) -> list[str]:
 
 
 async def interrupt_subagent_sessions(
-    server_client: httpx.AsyncClient, child_session_ids: list[str]
+    server_client: httpx.AsyncClient, parent_session_id: str, child_session_ids: list[str]
 ) -> None:
     """
-    Interrupt each child session through the server, logging any that fail.
+    Interrupt a parent's sub-agents through the server, logging any that fail.
 
-    The server forwards each interrupt to the child's runner, which interrupts
-    that child's own running sub-agents in turn.
+    Besides the running dispatches, this interrupts every child the server reports
+    busy: a child whose own turn ended can still be waiting on sub-agents of its
+    own. The server forwards each interrupt to the child's runner, which
+    interrupts that child's sub-agents in turn.
 
     :param server_client: Omnigent HTTP client for the runner subprocess.
-    :param child_session_ids: Child sessions to interrupt, e.g.
+    :param parent_session_id: Interrupted parent session id, e.g.
+        ``"conv_parent123"``.
+    :param child_session_ids: Children with running dispatches, e.g.
         ``["conv_child456"]``.
     """
+
+    async def _interrupt_other_busy_children() -> None:
+        try:
+            children = await _list_child_sessions(server_client, parent_session_id)
+        except (_SubagentRecoveryReadError, TimeoutError, httpx.HTTPError, ValueError) as exc:
+            _logger.warning(
+                "Could not list the sub-agents of interrupted session %s: %r",
+                parent_session_id,
+                exc,
+                extra={"session_id": runner_primary_session_id()},
+            )
+            return
+        busy_child_ids = [
+            child_id
+            for child in children
+            if isinstance(child_id := child.get("id"), str)
+            and child.get("busy") is True
+            and child_id not in child_session_ids
+            and not is_codex_native_subagent_wrapper(
+                wrapper_label_from_labels(child.get("labels"))
+            )
+        ]
+        await asyncio.gather(*(_interrupt(child_id) for child_id in busy_child_ids))
 
     async def _interrupt(child_session_id: str) -> None:
         try:
@@ -747,7 +774,10 @@ async def interrupt_subagent_sessions(
                 extra={"session_id": runner_primary_session_id()},
             )
 
-    await asyncio.gather(*(_interrupt(child_id) for child_id in child_session_ids))
+    await asyncio.gather(
+        *(_interrupt(child_id) for child_id in child_session_ids),
+        _interrupt_other_busy_children(),
+    )
 
 
 # Harness whose sub-agents live as threads inside the parent's own app-server.

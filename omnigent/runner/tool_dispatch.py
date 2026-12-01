@@ -1918,8 +1918,15 @@ async def _send_to_in_flight_child(
     """
     from omnigent.runner import subagent_work as _subagent_work
 
+    # A steered turn's result must wake the parent even if it completes during
+    # the post, so lift an interrupt's wake suppression first.
+    steered = _subagent_work.get_subagent_work(child_session_id)
+    restore_suppression = steered is not None and steered.wake_suppressed
+    if steered is not None:
+        steered.wake_suppressed = False
     # Post first — before any register/stamp — so a failure leaves the live
     # turn's tracking untouched (nothing to roll back, never a teardown).
+    failure: str | None = None
     try:
         msg_resp = await _post_child_message_event(
             server_client,
@@ -1928,15 +1935,14 @@ async def _send_to_in_flight_child(
             created_by=created_by,
         )
     except httpx.HTTPError as exc:
-        return (
-            f"Error: failed to steer in-flight sub-agent {agent!r} title {title!r}: "
-            f"{type(exc).__name__}: {exc}"
-        )
-    if msg_resp.status_code >= 400:
-        return (
-            f"Error: failed to steer in-flight sub-agent {agent!r} title {title!r}: "
-            f"{msg_resp.status_code} {msg_resp.text[:200]}"
-        )
+        failure = f"{type(exc).__name__}: {exc}"
+    else:
+        if msg_resp.status_code >= 400:
+            failure = f"{msg_resp.status_code} {msg_resp.text[:200]}"
+    if failure is not None:
+        if steered is not None and restore_suppression:
+            steered.wake_suppressed = True
+        return f"Error: failed to steer in-flight sub-agent {agent!r} title {title!r}: {failure}"
     async with _subagent_work.in_flight_send_lock(child_session_id):
         entry = _subagent_work.get_subagent_work(child_session_id)
         if entry is not None and entry.status in ("running", "waiting"):
@@ -1944,7 +1950,6 @@ async def _send_to_in_flight_child(
             # Reuse the one entry so its single completion delivers under it;
             # re-stamping/replacing here is what would orphan that completion.
             work_id = entry.work_id
-            entry.wake_suppressed = False
         else:
             # No active tracked turn: the old turn ended and a fresh one started,
             # or the in-flight turn was untracked locally (post-restart). Track
