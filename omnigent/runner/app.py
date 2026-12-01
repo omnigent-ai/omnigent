@@ -1775,6 +1775,9 @@ def create_runner_app(
     _session_histories = _session_histories_ref
     _last_server_item_id: dict[str, str] = {}
     _session_event_queues = _session_event_queues_ref
+    # An event a closed stream had taken but may not have delivered. It goes out
+    # first on the session's next stream, ahead of anything queued after it.
+    _session_stream_redelivery: dict[str, list[_JsonObject]] = {}
     app.state.session_event_queues = _session_event_queues
     _session_inboxes = _session_inboxes_ref
     _session_async_tasks: dict[str, dict[str, tuple[asyncio.Task[str], asyncio.Event]]] = {}
@@ -4115,13 +4118,19 @@ def create_runner_app(
                         reports.pop(0)
                     if not reports:
                         _undelivered_input_reports.pop(session_id, None)
-                try:
-                    event = await asyncio.wait_for(
-                        queue.get(), timeout=_SESSION_STREAM_HEARTBEAT_S
-                    )
-                except TimeoutError:
-                    yield heartbeat_frame
-                    continue
+                redelivery = _session_stream_redelivery.get(session_id)
+                if redelivery:
+                    event = redelivery.pop(0)
+                    if not redelivery:
+                        _session_stream_redelivery.pop(session_id, None)
+                else:
+                    try:
+                        event = await asyncio.wait_for(
+                            queue.get(), timeout=_SESSION_STREAM_HEARTBEAT_S
+                        )
+                    except TimeoutError:
+                        yield heartbeat_frame
+                        continue
                 if event is None:
                     break
                 if event is _INPUT_REPORTS_READY:
@@ -4133,7 +4142,9 @@ def create_runner_app(
                 try:
                     yield frame.encode("utf-8")
                 except (GeneratorExit, asyncio.CancelledError):
-                    queue.put_nowait(event)
+                    _session_stream_redelivery.setdefault(session_id, []).insert(0, event)
+                    # Wake a newer stream already parked on the queue.
+                    queue.put_nowait(_INPUT_REPORTS_READY)
                     return
             yield b"data: [DONE]\n\n"
 
@@ -4171,9 +4182,11 @@ def create_runner_app(
             )
         has_turn = session_id in _active_turns or process_manager.has_active_turn(session_id)
         status = "running" if has_turn else "idle"
-        # A failed setup has no active turn; retain its failure in server status probes.
-        if not has_turn and _native_pane_status.get(session_id) == "failed":
-            status = "failed"
+        native_status = _native_pane_status.get(session_id)
+        # Native delivery returns once the prompt is typed, so the terminal's own
+        # status edges show a native turn in flight; a failed setup has no turn.
+        if not has_turn and native_status in (*_IN_FLIGHT_SESSION_STATUSES, "failed"):
+            status = native_status
         agent_id = _session_agent_ids.get(session_id)
         if agent_id is None:
             # An agent-cache reset retires the binding while the session
@@ -4365,6 +4378,7 @@ def create_runner_app(
         _session_histories.pop(session_id, None)
         _last_server_item_id.pop(session_id, None)
         _session_event_queues.pop(session_id, None)
+        _session_stream_redelivery.pop(session_id, None)
         _session_inboxes.pop(session_id, None)
         _subagent_recovery_done.discard(session_id)
         _subagent_recovery_locks.pop(session_id, None)

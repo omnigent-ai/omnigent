@@ -44,6 +44,7 @@ from omnigent.server.routes._errors import (
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._sessions.common import (
     _session_status_cache,
+    _settled_status_sessions,
     get_server_runner_router,
     set_server_runner_router,
 )
@@ -86,7 +87,7 @@ def _is_settle_candidate(conv: Conversation) -> bool:
         conv.agent_id is not None
         and conv.runner_id is not None
         and conv.live_status in ("running", "waiting")
-        and _session_status_cache.get(conv.id) is None
+        and (_session_status_cache.get(conv.id) is None or conv.id in _settled_status_sessions)
         and not runner_seen_is_fresh(conv.runner_last_seen)
     )
 

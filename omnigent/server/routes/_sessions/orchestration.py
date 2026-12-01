@@ -228,6 +228,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _SUBAGENT_FORWARD_RECONNECT_WAIT_S,
     _TERMINAL_RESPONSE_EVENT_TYPES,
     _TURN_ACTOR_LABEL,
+    _cached_live_status,
     _deferred_elicitation_clear_tasks,
     _intentional_runner_stop_locks,
     _intentional_stop_sessions,
@@ -261,6 +262,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_sandbox_status_cache,
     _session_status_cache,
     _session_terminal_pending_cache,
+    _settled_status_sessions,
     _unbound_managed_launch_tasks,
     get_caps,
     get_server_runner_router,
@@ -935,7 +937,7 @@ async def _stop_host_runner_intentionally(
             handle = _runner_relay_tasks.get(related_id)
             if handle is not None and handle.runner_id != runner_id:
                 continue
-            live_status = _session_status_cache.get(related_id, persisted_status)
+            live_status = _cached_live_status(related_id, persisted_status)
             # Earlier task failures keep their outcome. An idle session without a
             # relay is covered too: the exiting runner can still publish its activity.
             if related_id != session_id and live_status not in (*_MID_TURN_STATUSES, None):
@@ -982,10 +984,7 @@ async def _stop_host_runner_intentionally(
             # Native forwarders can publish activity after the relay closes.
             # The host acknowledgement confirms those publishers have exited.
             for related_id in stop_targets:
-                if (
-                    _session_status_cache.get(related_id, statuses[related_id])
-                    not in _MID_TURN_STATUSES
-                ):
+                if _cached_live_status(related_id, statuses[related_id]) not in _MID_TURN_STATUSES:
                     continue
                 handle = _runner_relay_tasks.get(related_id)
                 if handle is not None and handle.runner_id != runner_id:
@@ -5046,7 +5045,7 @@ async def _mark_runner_sessions_offline_once(
         # a local relay so they cannot remain running after an expected exit.
         if stopped_runner_id is not None and stopped_runner_id == conv.runner_id:
             if handle is None or handle.task.done():
-                if _session_status_cache.get(conv.id, conv.live_status) in _MID_TURN_STATUSES:
+                if _cached_live_status(conv.id, conv.live_status) in _MID_TURN_STATUSES:
                     # Order the conditional settlement after earlier live-state writes.
                     # The database binding guards sessions rebound before a relay exists.
                     settled = await asyncio.wrap_future(
@@ -9918,7 +9917,7 @@ async def _settle_orphaned_running_rows(
         if conv.agent_id is not None
         and conv.runner_id is not None
         and conv.live_status in ("running", "waiting")
-        and _session_status_cache.get(conv.id) is None
+        and (_session_status_cache.get(conv.id) is None or conv.id in _settled_status_sessions)
         and not runner_seen_is_fresh(conv.runner_last_seen)
         and may_settle(conv)
     ]
@@ -9948,13 +9947,17 @@ async def _settle_orphaned_running_rows(
                 )
             if offline_hosts[host_id] is not False:
                 continue
-        await asyncio.to_thread(
+        settled = await asyncio.to_thread(
             reconcile_orphaned_running_status,
             conv.id,
             conversation_store,
             now - RUNNER_LIVENESS_TTL_S,
             host_session_recoverer=host_session_recoverer,
         )
+        if settled:
+            # Callers serialize this row next, and a settle-written cache entry
+            # defers to the row's status.
+            conv.live_status = "idle"
 
 
 class _RelayTransportLost(Exception):
@@ -9973,9 +9976,17 @@ class _RelayTransportLost(Exception):
         self.stream_ready = stream_ready
 
 
+def _defer_session_live_state(session_id: str) -> None:
+    """Serve a session's persisted row here while another replica relays its status."""
+    if session_id in _session_status_cache:
+        _settled_status_sessions[session_id] = True
+    session_live_state.forget_live_status(session_id)
+
+
 def _relinquish_session_live_state(session_id: str) -> None:
     """Drop local live state for a session now owned by another replica."""
     _session_status_cache.pop(session_id, None)
+    _settled_status_sessions.pop(session_id, None)
     _session_active_response_cache.pop(session_id, None)
     _session_blocked_on_cache.pop(session_id, None)
     session_live_state.forget_live_status(session_id)

@@ -5522,6 +5522,39 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         return run_write_transaction(self._session_immediate, "settle_orphaned_live_status", write)
 
+    def restore_live_status(
+        self, conversation_ids: list[str], status: str, runner_id: str, stale_before: int
+    ) -> int:
+        """Undo an orphan settle of the holder's in-flight status with one conditional update."""
+        if not conversation_ids:
+            return 0
+        encoded_status = encode_session_live_status(status)
+
+        def write(session: Session) -> int:
+            result = cast(
+                _RowCountResult,
+                session.execute(
+                    update(SqlConversationMetadata)
+                    .where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id.in_(conversation_ids),
+                        SqlConversationMetadata.runner_id == runner_id,
+                        or_(
+                            SqlConversationMetadata.live_status.is_(None),
+                            SqlConversationMetadata.live_status != encoded_status,
+                        ),
+                        or_(
+                            SqlConversationMetadata.runner_last_seen.is_(None),
+                            SqlConversationMetadata.runner_last_seen < stale_before,
+                        ),
+                    )
+                    .values(live_status=encoded_status)
+                ),
+            )
+            return result.rowcount
+
+        return run_write_transaction(self._session_immediate, "restore_live_status", write)
+
     def set_pending_elicitation_count(self, conversation_id: str, count: int) -> None:
         """
         Persist the outstanding elicitation count for one session.

@@ -57,7 +57,9 @@ from omnigent.server import managed_host_keepalive, session_live_state, shutdown
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.host_registry import RunnerExitReports
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes._sessions.common import _runner_relay_tasks
 from omnigent.server.tunnel_handshake import receive_tunnel_hello
+from omnigent.stores.conversation_store import RUNNER_LIVENESS_TTL_S
 
 _logger = logging.getLogger(__name__)
 
@@ -607,6 +609,11 @@ def create_runner_tunnel_router(
             # this runner's running sessions as orphaned once it is accepted here.
             await session_live_state.stamp_runner_liveness(runner_id)
             session = registry.register(runner_id, ws, frame, owner=tunnel_owner)
+            # Before any await: a relay that rode out the drop can reopen its
+            # stream at once, and the runner's status replay must not be deduped.
+            session_live_state.reset_live_status_dedupe(
+                _relayed_session_ids(runner_id), before=session.connected_at
+            )
             session.diagnostics.settings.update(
                 tunnel_side="server",
                 app_ping_interval_s=PING_INTERVAL_S,
@@ -1073,6 +1080,15 @@ def _touch_keepalive(runner_id: str) -> bool:
         return False
 
 
+def _relayed_session_ids(runner_id: str) -> list[str]:
+    """Return the sessions this replica relays from *runner_id*."""
+    return [
+        session_id
+        for session_id, handle in _runner_relay_tasks.items()
+        if handle.runner_id == runner_id and not handle.task.done()
+    ]
+
+
 async def _ping_loop(
     ws: WebSocket,
     session: RunnerSession,
@@ -1150,7 +1166,19 @@ async def _ping_loop(
         # freshness gate keeps the runner in the online set cross-replica.
         # Best-effort and deduplicated inside the chokepoint; the enqueue
         # inherits this handler's workspace scope via copy_context.
-        session_live_state.touch_runner_liveness([runner_id])
+        # Re-assert statuses only while the runner answered the last ping: a
+        # tunnel that silently dropped may already have been replaced elsewhere.
+        if elapsed < PING_INTERVAL_S * 1.5:
+            session_live_state.refresh_runner_liveness(
+                runner_id,
+                _relayed_session_ids(runner_id),
+                since=session.connected_at,
+                # A settle needs a stamp older than the TTL; the margin covers
+                # clock skew between the settling replica and this one.
+                stale_before=int(time.time() - (RUNNER_LIVENESS_TTL_S - PING_INTERVAL_S)),
+            )
+        else:
+            session_live_state.touch_runner_liveness([runner_id])
         try:
             ping_ts = int(time.time() * 1000)
             await registry.send_text(

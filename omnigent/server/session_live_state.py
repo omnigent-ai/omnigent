@@ -84,6 +84,9 @@ _executor: ThreadPoolExecutor | None = None
 # already logged, so repeats of either are suppressed. Unbounded like the
 # in-memory caches these writes mirror; entries live for the process.
 _last_status: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
+# When each encodable ``_last_status`` write was enqueued (epoch seconds), so a
+# runner tunnel re-asserts only statuses persisted while it was connected.
+_last_status_at: WorkspaceScopedCache[str, float] = WorkspaceScopedCache()
 # Last count persisted per session, for dedupe.
 _last_pending: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
 # Children read before lowering a stored pending count; a full page leaves it as is.
@@ -127,6 +130,7 @@ def configure(
     _host_session_recoverer = host_session_recoverer
     _scheduled_task_store = scheduled_task_store
     _last_status.clear()
+    _last_status_at.clear()
     _last_pending.clear()
     _last_blocked_on.clear()
     _handoffs.clear()
@@ -273,6 +277,7 @@ def persist_live_status(session_id: str, status: str) -> None:
     if _last_status.get(session_id) == status:
         return
     _last_status[session_id] = status
+    _last_status_at[session_id] = time.time()
 
     def _evict() -> None:
         # A dropped write must not leave the dedupe cache asserting this
@@ -282,6 +287,7 @@ def persist_live_status(session_id: str, status: str) -> None:
         # may have overwritten it, and its write is the live one).
         if _last_status.get(session_id) == status:
             _last_status.pop(session_id, None)
+            _last_status_at.pop(session_id, None)
 
     submit("live_status", _store.set_session_live_status, session_id, status, on_failure=_evict)
 
@@ -324,12 +330,32 @@ def _submit_while_owned(
     return submit(description, _write, on_failure=on_failure)
 
 
+def reset_live_status_dedupe(session_ids: list[str], *, before: float) -> None:
+    """
+    Drop dedupe entries persisted before a runner's tunnel (re)connected.
+
+    While the runner was away, another replica may have settled these rows, so a
+    value persisted earlier says nothing about the row now. A runner replays its
+    current status after a reconnect, and the dedupe must let that replay through.
+    Entries persisted on this connection are kept, so their writes are not repeated.
+
+    :param session_ids: Sessions bound to the runner.
+    :param before: Epoch seconds the runner's current tunnel connected.
+    """
+    for session_id in session_ids:
+        if _last_status_at.get(session_id, 0.0) < before:
+            _last_status.pop(session_id, None)
+            _last_status_at.pop(session_id, None)
+            _last_blocked_on.pop(session_id, None)
+
+
 def forget_live_status(session_id: str) -> None:
     """Drop this process's dedupe state and queued writes for a session handed off."""
     with _child_activity_lock:
         _handoffs[session_id] = _handoffs.get(session_id, 0) + 1
         _remove_active_child(session_id)
     _last_status.pop(session_id, None)
+    _last_status_at.pop(session_id, None)
     _last_blocked_on.pop(session_id, None)
 
 
@@ -737,6 +763,83 @@ def touch_runner_liveness(runner_ids: list[str]) -> None:
     for runner_id in runner_ids:
         _last_liveness_stamp[runner_id] = now
     submit("runner_liveness", _store.touch_runner_liveness, list(runner_ids), now)
+
+
+def refresh_runner_liveness(
+    runner_id: str, session_ids: list[str], *, since: float, stale_before: int
+) -> Future[Any] | None:
+    """
+    Stamp a live runner and undo any orphan settle of a turn it is running.
+
+    Called on the tunnel-holding replica from the runner's ping loop, while the
+    runner answers pings. Another replica settles a running session to idle when
+    the runner's liveness stamp lapses (a dropped tunnel clears it, and failed or
+    delayed stamps let it expire), and this replica's dedupe would otherwise
+    swallow every later identical publish until the turn ends.
+
+    The re-assert undoes only what a settle writes. It restores running or
+    waiting, and only on rows whose stamp is older than *stale_before*, which a
+    settle requires. Status writes can also reach the row through other replicas
+    (a runner's or user's request routed elsewhere) without this replica seeing
+    them; while the stamp is fresh those writes are never overwritten. Only
+    statuses persisted since *since* are re-asserted: a relay outlives a brief
+    tunnel drop, and a status from before the drop can be stale if the runner
+    meanwhile served the session through another replica.
+
+    The re-assert and the stamp share one queued task, so a ping costs one slot
+    on the ordered worker; a newer publish still lands after it, and each status
+    is re-read when the task runs. The re-assert reads the stamp before this
+    task refreshes it. A failed stamp is retried once with the same value, so one
+    dropped write cannot start the liveness TTL running down.
+
+    :param runner_id: The live runner, e.g. ``"runner_abc123"``.
+    :param session_ids: Sessions this replica relays from that runner.
+    :param since: Epoch seconds the runner's current tunnel connected.
+    :param stale_before: Epoch seconds; rows stamped at or after this are left
+        alone, e.g. ``int(time.time()) - 60``.
+    :returns: The queued task, or ``None`` without a store.
+    """
+    store = _store
+    if store is None:
+        return None
+    now = int(time.time())
+    _last_liveness_stamp[runner_id] = now
+
+    def _reassertable() -> dict[str, list[str]]:
+        by_status: dict[str, list[str]] = {}
+        for session_id in session_ids:
+            status = _last_status.get(session_id)
+            if status in ("running", "waiting") and _last_status_at.get(session_id, 0.0) >= since:
+                by_status.setdefault(status, []).append(session_id)
+        return by_status
+
+    def _restore() -> None:
+        for status, ids in _reassertable().items():
+            restored = store.restore_live_status(ids, status, runner_id, stale_before)
+            if restored:
+                _logger.info(
+                    "Restored live status %s for %d session(s) on runner %s; "
+                    "the persisted status had been settled",
+                    status,
+                    restored,
+                    runner_id,
+                )
+
+    def _refresh() -> None:
+        try:
+            _restore()
+        except Exception:  # best-effort, like every live-state write; the stamp still lands
+            _logger.warning("live status restore failed for %s", runner_id, exc_info=True)
+        try:
+            store.touch_runner_liveness([runner_id], now)
+        except Exception:  # best-effort, like every live-state write
+            # Retry inside this task so the retry keeps its lease.
+            _logger.warning(
+                "liveness stamp failed for %s; retrying once", runner_id, exc_info=True
+            )
+            store.touch_runner_liveness([runner_id], now)
+
+    return submit("runner_liveness", _refresh)
 
 
 async def stamp_runner_liveness(runner_id: str) -> None:

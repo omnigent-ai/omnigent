@@ -1959,6 +1959,31 @@ class ConversationStore(ABC):
         """
         ...
 
+    def restore_live_status(
+        self, conversation_ids: list[str], status: str, runner_id: str, stale_before: int
+    ) -> int:
+        """Undo an orphan settle of the tunnel holder's in-flight status.
+
+        Another replica can settle a running session as orphaned when the
+        runner's liveness stamp lapses. The holder never observes that write and
+        its own dedupe skips republishing an unchanged status, so it re-asserts
+        the status with this conditional update. The update must match only
+        sessions still bound to *runner_id* whose persisted status differs and
+        whose ``runner_last_seen`` is missing or older than *stale_before*, as a
+        settle requires, and must not bump ``updated_at``. A fresh stamp means
+        the row was not settled, so a status another replica wrote is kept.
+        Stores without this hook keep the settled value.
+
+        :param conversation_ids: Session/conversation identifiers.
+        :param status: ``"running"`` or ``"waiting"``.
+        :param runner_id: The holder's live runner, e.g. ``"runner_abc123"``.
+        :param stale_before: Epoch seconds; rows stamped at or after this keep
+            their status.
+        :returns: How many persisted statuses changed.
+        """
+        del conversation_ids, status, runner_id, stale_before
+        return 0
+
     @abstractmethod
     def set_pending_elicitation_count(self, conversation_id: str, count: int) -> None:
         """

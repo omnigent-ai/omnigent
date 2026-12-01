@@ -188,6 +188,7 @@ from omnigent.server.routes._sessions.common import (
     _SNAPSHOT_RUNNER_TIMEOUT_S,
     _STOP_SESSION_TYPE,
     _SUBAGENT_STATUS_TYPE,
+    _cached_live_status,
     _intentional_stop_sessions,
     _interrupt_fenced_sessions,
     _logger,
@@ -2216,7 +2217,7 @@ def register_events_routes(
                     session_id
                 )
                 if response_id is None:
-                    status = _session_status_cache.get(session_id, conv.live_status)
+                    status = _cached_live_status(session_id, conv.live_status)
                     if status in ("running", "waiting"):
                         raise OmnigentError(
                             "The side chat's active turn is not available yet. Try interrupting again.",

@@ -6401,6 +6401,50 @@ async def _runner_online_or_none(
     return online if isinstance(online, bool) else None
 
 
+# Best-effort confirmation of an "offline" answer; a stalled snapshot keeps the
+# replica-local answer instead of delaying the tool call.
+_SNAPSHOT_LIVENESS_TIMEOUT_S = 5.0
+
+
+async def _session_runner_online_or_none(
+    session_id: str,
+    runner_id: str | None,
+    server_client: httpx.AsyncClient,
+) -> bool | None:
+    """
+    Resolve a session's runner connectivity from any server replica.
+
+    ``GET /v1/runners/{id}/status`` sees only the tunnels of the replica
+    serving it, so a runner whose tunnel another replica holds reads
+    offline there. The session snapshot's liveness also honours the fresh
+    ``runner_last_seen`` stamp the holder persists, so it settles a
+    negative answer.
+
+    :param session_id: Session bound to *runner_id*, e.g. ``"conv_abc123"``.
+    :param runner_id: The session's bound runner id, or ``None``.
+    :param server_client: HTTP client pointed at the Omnigent server.
+    :returns: ``True``/``False``, or ``None`` when unbound or inconclusive.
+    """
+    online = await _runner_online_or_none(runner_id, server_client)
+    if online is not False:
+        return online
+    try:
+        resp = await _get_session_metadata(
+            server_client,
+            session_id,
+            timeout=_SNAPSHOT_LIVENESS_TIMEOUT_S,
+            include_liveness=True,
+        )
+        snapshot = resp.json() if resp.status_code == 200 else {}
+    except Exception:  # noqa: BLE001
+        return online
+    snapshot_online = snapshot.get("runner_online")
+    # A session rebound meanwhile reports its new runner's liveness.
+    if snapshot.get("runner_id") != runner_id or not isinstance(snapshot_online, bool):
+        return online
+    return snapshot_online
+
+
 async def _host_harnesses_or_none(
     host_id: str | None,
     server_client: httpx.AsyncClient,
@@ -6554,7 +6598,7 @@ async def _session_get_info_via_rest(
     snap_runner_id = _optional_string(snap.get("runner_id"))
     snap_host_id = _optional_string(snap.get("host_id"))
     runner_online, configured_harnesses, project_name = await asyncio.gather(
-        _runner_online_or_none(snap_runner_id, server_client),
+        _session_runner_online_or_none(raw_target, snap_runner_id, server_client),
         _host_harnesses_or_none(snap_host_id, server_client),
         _project_name_or_none(_optional_string(snap.get("project_id")), server_client),
     )
@@ -7787,25 +7831,28 @@ async def _resolve_runner_online_map(
     :returns: Map of ``runner_id`` → online bool (or ``None`` if the
         lookup was inconclusive).
     """
-    unique_ids: list[str] = []
-    seen: set[str] = set()
+    # One session per unique runner settles a replica-local "offline" answer.
+    session_by_runner: dict[str, str] = {}
     for r in rows:
         rid = r.get("runner_id")
-        if isinstance(rid, str) and rid and rid not in seen:
-            seen.add(rid)
-            unique_ids.append(rid)
+        if isinstance(rid, str) and rid and rid not in session_by_runner:
+            sid = r.get("session_id")
+            session_by_runner[rid] = sid if isinstance(sid, str) else ""
     # Spread the lookups so one tool call can't burst the server (and the
     # caller's per-user rate limit) with a status call per runner at once.
     concurrency = asyncio.Semaphore(_RUNNER_STATUS_CONCURRENCY)
 
     async def _bounded_lookup(runner_id: str) -> bool | None:
         async with concurrency:
-            return await _runner_online_or_none(runner_id, server_client)
+            session_id = session_by_runner[runner_id]
+            if not session_id:
+                return await _runner_online_or_none(runner_id, server_client)
+            return await _session_runner_online_or_none(session_id, runner_id, server_client)
 
-    results = await asyncio.gather(*(_bounded_lookup(rid) for rid in unique_ids))
-    # strict=True: results is gathered in unique_ids order, so lengths
+    results = await asyncio.gather(*(_bounded_lookup(rid) for rid in session_by_runner))
+    # strict=True: results is gathered in session_by_runner order, so lengths
     # match by construction — assert it rather than silently truncating.
-    return dict(zip(unique_ids, results, strict=True))
+    return dict(zip(session_by_runner, results, strict=True))
 
 
 async def _collect_global_sessions(
