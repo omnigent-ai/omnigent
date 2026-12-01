@@ -650,8 +650,8 @@ describe("createChartTooltip", () => {
     tooltip.handler(null, event, {} as never, null);
     expect(document.querySelector('[data-testid="chart-tooltip"]')).toBeNull();
 
-    tooltip.handler(null, event, {} as never, ["a", 1]);
-    expect(document.querySelector('[data-testid="chart-tooltip"]')?.textContent).toBe("a, 1");
+    tooltip.handler(null, event, {} as never, ["a", undefined, 1]);
+    expect(document.querySelector('[data-testid="chart-tooltip"]')?.textContent).toBe("a, null, 1");
     tooltip.remove();
     expect(document.querySelector('[data-testid="chart-tooltip"]')).toBeNull();
   });
