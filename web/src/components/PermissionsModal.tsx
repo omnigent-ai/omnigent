@@ -1135,7 +1135,7 @@ function ShareModeToggle({
               refs.current.get(next)?.focus();
             }}
             className={cn(
-              "h-9 rounded-md text-sm font-medium transition-colors focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none",
+              "h-9 cursor-pointer rounded-md text-sm font-medium transition-colors focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none",
               selected
                 ? "bg-background text-foreground shadow-sm ring-1 ring-border"
                 : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
