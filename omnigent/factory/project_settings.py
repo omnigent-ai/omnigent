@@ -241,6 +241,20 @@ def _require_allowed(
         )
 
 
+def _encode_within_room(config: dict[str, Any], saving: str, shorten: str) -> str | None:
+    """*config* encoded, or a refusal that says how to make room for *saving*.
+
+    :param shorten: What to shorten first, e.g. ``"the mandate"``.
+    """
+    try:
+        return encode_config(config)
+    except OmnigentError as exc:
+        raise _invalid(
+            f"Not enough room to save {saving}: shorten {shorten}, "
+            "or delete an old retired identity"
+        ) from exc
+
+
 def _stage_snapshot(stage: Stage) -> dict[str, Any]:
     return stage.model_dump(mode="json", exclude={"instructions"}, exclude_none=True)
 
@@ -315,7 +329,11 @@ class SqlAlchemyFactorySettingsStore:
             if {ROUTER_SETTING, RETIRED_SETTING} & checked.keys():
                 _check_identity_settings(session, project_id, settings)
             config[FACTORY_CONFIG_KEY] = settings
-            encoded = encode_config(config)
+            encoded = (
+                _encode_within_room(config, "the mandate", "it or the stages")
+                if checked.get("mandate") is not None
+                else encode_config(config)
+            )
             if encoded != row.config:
                 row.config = encoded
                 row.updated_at = now_epoch()
@@ -415,7 +433,8 @@ class SqlAlchemyFactorySettingsStore:
         :returns: The new stages, or ``None`` when the project doesn't exist.
         :raises OmnigentError: ``FORBIDDEN`` when the actor may not edit stages;
             ``INVALID_INPUT`` for an invalid document or move, a removed stage that
-            holds tickets but has no move, or an edit that moves too many tickets.
+            holds tickets but has no move, an edit that moves too many tickets, or a
+            config with no room left for the stages.
         """
         parsed = parse_id(project_id)
         if parsed is None:
@@ -472,7 +491,7 @@ class SqlAlchemyFactorySettingsStore:
                 )
             settings[STAGES_SETTING] = change.stages.document()
             config[FACTORY_CONFIG_KEY] = settings
-            encoded = encode_config(config)
+            encoded = _encode_within_room(config, "these stages", "them or the mandate")
             if encoded != row.config:
                 row.config = encoded
                 row.updated_at = now_epoch()

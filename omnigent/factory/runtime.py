@@ -30,6 +30,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.agent_rules import find_agent, require_agent_keeps_approval
 from omnigent.factory.identity_store import (
     SqlAlchemyProjectIdentityStore,
+    api_identity_id,
     parse_id,
     retired_identities,
 )
@@ -76,13 +77,6 @@ _SESSION_LEVELS = frozenset({LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE})
 
 
 _EventT = TypeVar("_EventT")
-
-
-#: Create fields that choose what runs with the owner's credentials; an agent that starts
-#: an identity's session leaves them to the identity.
-_RUN_AS_OWNER_FIELDS = frozenset(
-    {"agent_id", "harness_override", "permission_mode", "sub_agent_name", "terminal_launch_args"}
-)
 
 
 class IdentitySessionLive(OmnigentError):
@@ -372,9 +366,10 @@ class FactoryRuntime:
     ) -> None:
         """Refuse a start the caller may not make. The caller is the project's owner:
         in person, any identity that isn't retired; as a verified agent session in the
-        project, any of those but the Lead.
+        project, any of those but the Lead, and only through the identity's start route.
 
-        :param source_session_id: The verified agent session the request came from.
+        :param source_session_id: The verified agent session the start route passes
+            for the agent that called it.
         :param from_agent: Whether a runner sent the request, verified or not.
         :raises OmnigentError: ``INVALID_INPUT`` for a retired identity; ``FORBIDDEN``
             otherwise.
@@ -386,8 +381,12 @@ class FactoryRuntime:
             )
         if source_session_id is None:
             if from_agent:
+                # Session create places an agent's session on the agent's own host,
+                # while the route keeps the identity's placement.
+                route = f"/v1/projects/{project.id}/identities/{api_identity_id(identity.id)}"
                 raise OmnigentError(
-                    "An agent must name its own session to start an identity's",
+                    f"An agent starts {identity.name}'s session from its own session, "
+                    f"with POST {route}/session",
                     code=ErrorCode.FORBIDDEN,
                 )
             return
@@ -415,12 +414,14 @@ class FactoryRuntime:
         """The identity to start a session as in *project*, and the create fields it sets.
 
         The caller has already loaded *project* as its owner. Nobody starts an identity
-        that has a live session, and an agent leaves the run-as-owner fields to the
-        identity. The session's agent, the identity's or else the project's, must keep
-        approval.
+        that has a live session, and an agent starts one only through the identity's
+        start route, which sets nothing but the identity. The session's agent, the
+        identity's or else the project's, must keep approval.
 
-        :param explicit: The create fields the request sets itself.
-        :param source_session_id: The verified agent session the request came from.
+        :param explicit: The create fields the request sets; the identity's overrides
+            apply to the rest.
+        :param source_session_id: The verified agent session the start route passes
+            for the agent that called it.
         :param from_agent: Whether a runner sent the request, verified or not.
         :raises OmnigentError: ``INVALID_INPUT`` when the project hasn't turned Factory
             on, the identity is retired, the overrides can't apply, or the agent opts
@@ -438,13 +439,6 @@ class FactoryRuntime:
         self.check_identity_start(
             project, identity, source_session_id=source_session_id, from_agent=from_agent
         )
-        if source_session_id is not None and (
-            chosen := sorted(_RUN_AS_OWNER_FIELDS & set(explicit))
-        ):
-            raise OmnigentError(
-                f"An agent can't choose {', '.join(chosen)} for an identity's session",
-                code=ErrorCode.FORBIDDEN,
-            )
         # Whoever asks, the owner in person too: session create never replaces a live one.
         if (live := self.live_identity_session(project, identity)) is not None:
             raise IdentitySessionLive(identity.name, live.id)

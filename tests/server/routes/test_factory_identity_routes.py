@@ -12,7 +12,14 @@ import pytest
 import pytest_asyncio
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
+from omnigent.factory import project_settings
+from omnigent.factory.identity_store import (
+    OWNER_ONLY_OVERRIDE_KEYS,
+    REVIEWER_SETTING,
+    SESSION_OVERRIDE_KEYS,
+    SqlAlchemyProjectIdentityStore,
+)
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -199,10 +206,108 @@ async def test_agents_edit_only_what_an_agent_made_and_never_act_for_the_owner_i
         ):
             refused = await client.request(method, url, json=payload, headers=headers)
             assert refused.status_code == 403, (url, refused.text)
-    deleted = await client.delete(_url(project_id, f"/{owners}"), headers=agent)
-    assert deleted.status_code == 403
-    deleted = await client.delete(_url(project_id, f"/{helper['id']}"), headers=agent)
+    # Deleting does too, even an identity an agent made.
+    for headers in (agent, token_only, spoofed):
+        for identity_id in (owners, helper["id"]):
+            deleted = await client.delete(_url(project_id, f"/{identity_id}"), headers=headers)
+            assert deleted.status_code == 403, (identity_id, deleted.text)
+    deleted = await client.delete(_url(project_id, f"/{helper['id']}"), headers=AS_ALICE)
     assert deleted.status_code == 200 and deleted.json()["deleted"] is True
+
+
+def _choose_reviewer(
+    db_uri: str, project_id: str, identity_id: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Name the project's Reviewer, or none, as a server that has one stores it."""
+    with monkeypatch.context() as patch:
+        known = project_settings.SETTINGS_KEYS | {REVIEWER_SETTING}
+        patch.setattr(project_settings, "SETTINGS_KEYS", known)
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id=ALICE, changes={REVIEWER_SETTING: identity_id}
+        )
+
+
+#: A value for each override a Manager may set, so every one is tried.
+MANAGER_OVERRIDES: dict[str, Any] = {
+    "base_branch": "main",
+    "cost_control": {"mode": "auto"},
+    "effort": "high",
+    "host_id": "0123456789abcdef0123456789abcdef",
+    "mcp_services": ["docs"],
+    "model": "m1",
+    "subagent_routing": {"mode": "auto"},
+    "use_worktree": True,
+    "workspace": "/work/x",
+}
+
+
+def _edits(name: str) -> list[dict[str, Any]]:
+    """One edit of each field an identity has, renaming it to *name*."""
+    overrides = [{"session_overrides": {key: value}} for key, value in MANAGER_OVERRIDES.items()]
+    return [{"name": name}, {"instructions": f"{name}'s job."}, *overrides]
+
+
+async def test_only_the_owner_in_person_edits_the_lead_router_and_reviewer(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _, project_id = board
+    assert set(MANAGER_OVERRIDES) == SESSION_OVERRIDE_KEYS - OWNER_ONLY_OVERRIDE_KEYS
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    agent = _from_agent(db_uri, ALICE)
+    # Agent-made, so without the protection an agent could edit them too.
+    router, reviewer, plain = [
+        (await client.post(_url(project_id), json={"name": name}, headers=agent)).json()["id"]
+        for name in ("Router", "Reviewer", "Plain")
+    ]
+    chosen = await client.put(
+        _router_url(project_id), json={"identity_id": router}, headers=AS_ALICE
+    )
+    assert chosen.status_code == 200, chosen.text
+    _choose_reviewer(db_uri, project_id, reviewer, monkeypatch)
+
+    for identity_id in (LEAD, router, reviewer):
+        for edit in _edits(f"Renamed {identity_id[:8]}"):
+            for headers in (AS_BOB, agent):
+                refused = await client.patch(
+                    _url(project_id, f"/{identity_id}"), json=edit, headers=headers
+                )
+                assert refused.status_code == 403, (identity_id, edit, refused.text)
+                assert "in person" in refused.text
+            if identity_id == LEAD and "name" in edit:
+                continue  # The Lead keeps its name.
+            owned = await client.patch(
+                _url(project_id, f"/{identity_id}"), json=edit, headers=AS_ALICE
+            )
+            assert owned.status_code == 200, (identity_id, edit, owned.text)
+
+    # Any other identity keeps the usual levels: a Manager edits every field, an agent
+    # the identities agents made, and owner-only overrides stay the owner's.
+    for headers, name in ((AS_BOB, "Plain by Bob"), (agent, "Plain by an agent")):
+        for edit in _edits(name):
+            edited = await client.patch(_url(project_id, f"/{plain}"), json=edit, headers=headers)
+            assert edited.status_code == 200, (edit, edited.text)
+        owner_only = {"session_overrides": {"permission_mode": "plan"}}
+        refused = await client.patch(
+            _url(project_id, f"/{plain}"), json=owner_only, headers=headers
+        )
+        assert refused.status_code == 403, refused.text
+
+    # Protection follows the settings: once no longer chosen, a Manager edits them again.
+    unset = await client.put(_router_url(project_id), json={"identity_id": None}, headers=AS_ALICE)
+    assert unset.status_code == 200, unset.text
+    _choose_reviewer(db_uri, project_id, None, monkeypatch)
+    for identity_id in (router, reviewer):
+        edited = await client.patch(
+            _url(project_id, f"/{identity_id}"), json={"instructions": "Again."}, headers=AS_BOB
+        )
+        assert edited.status_code == 200, edited.text
+
+    # Deleting takes the owner in person.
+    for headers in (AS_BOB, agent):
+        refused = await client.delete(_url(project_id, f"/{plain}"), headers=headers)
+        assert refused.status_code == 403, refused.text
+    deleted = await client.delete(_url(project_id, f"/{plain}"), headers=AS_ALICE)
+    assert deleted.status_code == 200, deleted.text
 
 
 async def test_retired_identities_start_no_sessions_and_the_router_has_a_default(
