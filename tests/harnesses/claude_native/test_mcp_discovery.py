@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import json
 import shlex
-import stat
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
@@ -69,13 +69,12 @@ async def test_finalization_uses_target_discovery_or_preserves_the_launch(
     original_args, original_settings = list(instance.args), baseline.read_bytes()
     observed = []
 
-    async def probe(command, *, timeout, max_output):
+    async def probe(command, input_data, *, timeout, max_output):
         argv = shlex.split(command)
         assert argv[:5] == [sys.executable, "-I", "-B", "-m", mcp_discovery.__name__]
         assert "private-value" not in command
-        path = Path(argv[5])
-        raw = path.read_bytes()
-        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert argv[5:] == ["--stdin"]
+        raw = input_data.encode("utf-8")
         request = json.loads(raw)
         assert request["cwd"] == str(instance.os_env.cwd)
         assert request["env"]["CLAUDE_CONFIG_DIR"] == "relative-config"
@@ -84,7 +83,7 @@ async def test_finalization_uses_target_discovery_or_preserves_the_launch(
         assert "ANTHROPIC_AUTH_TOKEN" not in request["env"]
         assert request["allow"] == ["kept"]
         assert timeout == 15 and max_output == mcp_discovery._MAX_BYTES
-        observed.append(path)
+        observed.append(request)
         document = {
             "version": 1,
             "request_sha256": hashlib.sha256(raw).hexdigest(),
@@ -105,7 +104,7 @@ async def test_finalization_uses_target_discovery_or_preserves_the_launch(
             **({"error": "private-value"} if outcome == "error" else {}),
         }
 
-    instance.os_env.shell = AsyncMock(side_effect=probe)
+    instance.os_env.shell_with_input = AsyncMock(side_effect=probe)
     host_read = Mock(side_effect=AssertionError("inherited discovery escaped to the host"))
     monkeypatch.setattr(disabled, "_claude_inherited_denials", host_read)
     generation = bridge.record_claude_settings_boundary(
@@ -128,27 +127,27 @@ async def test_finalization_uses_target_discovery_or_preserves_the_launch(
         assert "private-value" not in str(failure.value)
         assert instance.args == original_args
     assert baseline.read_bytes() == original_settings
-    assert len(observed) == 1 and not observed[0].exists()
+    assert len(observed) == 1 and not list(instance.private_dir.iterdir())
     assert "private-value" not in caplog.text
     host_read.assert_not_called()
     instance.os_env.close.assert_not_called()
 
 
-async def test_cancelled_discovery_drains_before_removing_its_request(tmp_path, target_launch):
+async def test_cancelled_discovery_drains_before_returning(tmp_path, target_launch):
     instance, baseline = target_launch
     original_args, original_settings = list(instance.args), baseline.read_bytes()
     started, release = asyncio.Event(), asyncio.Event()
-    observed = []
+    finished = []
 
-    async def probe(command, **kwargs):
-        path = Path(shlex.split(command)[-1])
-        observed.append(path)
+    async def probe(command, input_data, **kwargs):
+        assert shlex.split(command)[-1] == "--stdin"
+        assert json.loads(input_data)["version"] == 1
         started.set()
         await release.wait()
-        assert path.is_file()
+        finished.append(True)
         return {"exit_code": 1}
 
-    instance.os_env.shell = AsyncMock(side_effect=probe)
+    instance.os_env.shell_with_input = AsyncMock(side_effect=probe)
     generation = bridge.record_claude_settings_boundary(
         tmp_path, instance.args, claude_args_start=0
     )
@@ -161,12 +160,12 @@ async def test_cancelled_discovery_drains_before_removing_its_request(tmp_path, 
         await asyncio.wait_for(started.wait(), 2)
         task.cancel()
         await asyncio.sleep(0)
-        assert observed[0].exists() and not task.done()
+        assert not finished and not task.done()
     finally:
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-    assert not observed[0].exists()
+    assert finished == [True] and not list(instance.private_dir.iterdir())
     assert instance.args == original_args and baseline.read_bytes() == original_settings
 
 
@@ -189,7 +188,7 @@ async def test_newly_strict_policy_cannot_fall_back_to_the_host(
         await bridge.finalize_claude_caller_settings(
             instance, bridge_dir=tmp_path, generation=generation
         )
-    instance.os_env.shell.assert_not_called()
+    instance.os_env.shell_with_input.assert_not_called()
     host_read.assert_not_called()
     assert instance.args == original_args and baseline.read_bytes() == original_settings
 
@@ -216,10 +215,9 @@ async def test_readonly_scanner_uses_the_selected_config_and_returns_no_credenti
         "setting_sources": ["user"],
         "claude_args": [],
     }
-    path = tmp_path / "scan.json"
     raw = json.dumps(request).encode()
-    path.write_bytes(raw)
-    monkeypatch.setattr(sys, "argv", [mcp_discovery.__name__, str(path)])
+    monkeypatch.setattr(sys, "argv", [mcp_discovery.__name__, "--stdin"])
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8"))
     assert mcp_discovery.main() == 0
     output = capsys.readouterr().out
     assert "private-value" not in output

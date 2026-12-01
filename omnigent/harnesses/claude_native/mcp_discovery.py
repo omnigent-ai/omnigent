@@ -6,10 +6,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
-import os
-import secrets
 import shlex
-import stat
 import sys
 from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
@@ -28,16 +25,6 @@ if TYPE_CHECKING:
     from omnigent.inner.terminal import TerminalInstance
 
 _MAX_BYTES = 1024 * 1024
-
-
-def _request_file(path: Path, data: bytes) -> None:
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(data)
-    except BaseException:
-        path.unlink(missing_ok=True)
-        raise
 
 
 async def discover_terminal_mcp(
@@ -74,16 +61,12 @@ async def discover_terminal_mcp(
     source = Path("inherited MCP configuration")
     if len(encoded) > _MAX_BYTES:
         raise McpStrictModeError("claude-native", source, "discovery request too large")
-    path = instance.private_dir / f"claude-mcp-discovery-{secrets.token_hex(16)}.json"
-    owned = False
     try:
-        await _run_claude_settings_step(
-            lambda: _request_file(path, encoded), dispose=lambda _: path.unlink(missing_ok=True)
-        )
-        owned = True
-        command = shlex.join([sys.executable, "-I", "-B", "-m", __name__, str(path)])
+        command = shlex.join([sys.executable, "-I", "-B", "-m", __name__, "--stdin"])
         task = asyncio.create_task(
-            instance.os_env.shell(command, timeout=15, max_output=_MAX_BYTES)
+            instance.os_env.shell_with_input(
+                command, encoded.decode("utf-8"), timeout=15, max_output=_MAX_BYTES
+            )
         )
         try:
             result = await asyncio.shield(task)
@@ -124,10 +107,6 @@ async def discover_terminal_mcp(
         return ClaudeMcpDiscovery(inheritance, context, tuple(denials))
     except (OSError, ValueError, RecursionError) as error:
         raise McpStrictModeError("claude-native", source, "terminal discovery failed") from error
-    finally:
-        if owned:
-            with contextlib.suppress(OSError, asyncio.CancelledError):
-                await _run_claude_settings_step(lambda: path.unlink(missing_ok=True))
 
 
 def _scan(request: object) -> list[dict[str, object]]:
@@ -164,16 +143,10 @@ def _scan(request: object) -> list[dict[str, object]]:
 
 def main() -> int:
     """The sandboxed child reads JSON only; it never starts a CLI, hook or MCP server."""
-    if len(sys.argv) != 2:
-        return 2
-    if not all(hasattr(os, flag) for flag in ("O_NONBLOCK", "O_NOFOLLOW")):
+    if sys.argv[1:] != ["--stdin"]:
         return 2
     try:
-        descriptor = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-        with os.fdopen(descriptor, "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                return 2
-            raw = stream.read(_MAX_BYTES + 1)
+        raw = sys.stdin.buffer.read(_MAX_BYTES + 1)
         if len(raw) > _MAX_BYTES:
             return 2
         response: dict[str, object] = {

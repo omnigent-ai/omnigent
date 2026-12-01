@@ -172,6 +172,108 @@ def test_build_helper_env_desktop_session_policy(active: bool, explicit: bool) -
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    "input_data", [None, "", "private-input α\nsecond line"], ids=["absent", "empty", "utf8"]
+)
+@pytest.mark.parametrize("outcome", ["success", "timeout", "error"])
+def test_shell_input_uses_a_private_descriptor_and_closes_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, input_data: str | None, outcome: str
+) -> None:
+    from omnigent.inner import os_env as module
+
+    sources = []
+
+    def run(argv, **kwargs):
+        assert "private-input" not in str(argv)
+        assert "private-input" not in str(kwargs["env"])
+        if input_data is None:
+            assert "stdin" not in kwargs
+        else:
+            source = kwargs["stdin"]
+            sources.append(source)
+            assert source.read() == input_data.encode("utf-8")
+            assert not os.get_inheritable(source.fileno())
+            if os.name == "posix":
+                assert os.fstat(source.fileno()).st_mode & 0o077 == 0
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired(argv, 1)
+        if outcome == "error":
+            raise OSError("unavailable")
+        return subprocess.CompletedProcess(argv, 0, "ok", "")
+
+    monkeypatch.setattr(module, "run_isolated", run)
+    result = _shell_impl(
+        command="owned-program --stdin",
+        timeout=1,
+        shell_path="/bin/sh",
+        cwd=tmp_path,
+        input_data=input_data,
+    )
+    assert all(source.closed for source in sources)
+    assert len(sources) == int(input_data is not None)
+    if outcome == "success":
+        assert result["exit_code"] == 0 and result["stdout"] == "ok"
+    elif outcome == "timeout":
+        assert result["timed_out"] is True and result["exit_code"] is None
+    else:
+        assert "error" in result
+    assert "private-input" not in str(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("input_data", ["", "private-input α\nsecond line"], ids=["empty", "utf8"])
+async def test_shell_input_transport_uses_the_existing_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, input_data: str
+) -> None:
+    environment = _helper_env(tmp_path, "none")
+    requests = []
+
+    def request(payload):
+        requests.append(payload)
+        return {"stdout": "ok", "stderr": "", "exit_code": 0}
+
+    monkeypatch.setattr(environment._helper, "request", request)
+    try:
+        result = await environment.shell_with_input(
+            "owned-program --stdin", input_data, timeout=4, max_output=256
+        )
+        assert result["stdout"] == "ok"
+        assert requests == [
+            {
+                "op": "shell_with_input",
+                "command": "owned-program --stdin",
+                "input_data": input_data,
+                "timeout": 4,
+                "max_output": 256,
+            }
+        ]
+        assert environment._helper._proc is None
+    finally:
+        environment.close()
+
+
+@pytest.mark.parametrize(
+    "input_data",
+    [None, 42, "a" * (1024 * 1024 + 1), "\ud800"],
+    ids=["missing", "non-text", "too-large", "invalid-utf8"],
+)
+def test_invalid_shell_input_refuses_before_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, input_data: object
+) -> None:
+    from omnigent.inner import os_env as module
+
+    execute = Mock(side_effect=AssertionError("invalid input must not execute"))
+    monkeypatch.setattr(module, "_shell_impl", execute)
+    result = _handle_helper_request(
+        request={"op": "shell_with_input", "command": "owned-program", "input_data": input_data},
+        cwd=tmp_path,
+        shell_path="/bin/sh",
+        sandbox=_inactive_policy(),
+    )
+    assert "error" in result
+    execute.assert_not_called()
+
+
 def test_shell_impl_timeout_includes_exit_code(tmp_path: Path) -> None:
     """Timed-out shell commands still return the documented result fields."""
     shell_path = shutil.which("bash") or shutil.which("sh")
@@ -890,6 +992,15 @@ class _UnreadReply:
         ),
         pytest.param({"op": "delete", "path": "notes.txt"}, id="delete"),
         pytest.param({"op": "shell", "command": "true", "timeout": 1}, id="shell"),
+        pytest.param(
+            {
+                "op": "shell_with_input",
+                "command": "true",
+                "input_data": "private-input",
+                "timeout": 1,
+            },
+            id="shell-input",
+        ),
     ],
 )
 def test_helper_send_failure_does_not_prove_the_request_was_undelivered(

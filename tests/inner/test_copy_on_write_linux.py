@@ -287,15 +287,23 @@ async def test_claude_settings_prepare_reads_shared_terminal_overlay(
     cow_spec, tmp_path, monkeypatch, wrapped
 ):
     import json
+    import shlex
+    import tempfile
     from textwrap import dedent
     from unittest.mock import AsyncMock
 
     from omnigent.harnesses.claude_native import bridge, settings_validation
     from omnigent.inner.terminal import TerminalInstance
     from omnigent.runner.resource_registry import CLAUDE_NATIVE_TERMINAL_ROLE
+    from tests._helpers.mcp_disabled_servers import write_mcp_inheritance
 
     monkeypatch.setattr(bridge, "_TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr(bridge, "_BRIDGE_ROOT", tmp_path)
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "host-config"))
+    write_mcp_inheritance({"inherit": False})
+    scratch = tmp_path.parent / (tmp_path.name + "-terminal-scratch")
+    scratch.mkdir(mode=0o700)
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
     if not wrapped:
         monkeypatch.setattr(settings_validation, "validate_caller_settings", AsyncMock())
     cow_spec.sandbox.read_paths.append(str(Path(sys.prefix).resolve()))
@@ -303,9 +311,14 @@ async def test_claude_settings_prepare_reads_shared_terminal_overlay(
     bridge_dir.mkdir()
     settings_file = tmp_path / "dependencies/settings.json"
     settings_file.write_text('{"env":{"SETTINGS_VIEW":"host"}}')
+    mcp_file = tmp_path / "dependencies/claude-config/settings.json"
+    mcp_file.parent.mkdir()
+    host_mcp = '{"allowedMcpServers":[{"serverName":"host-only"}]}'
+    mcp_file.write_text(host_mcp)
     args = bridge.augment_claude_args(
         ("--settings", "dependencies/settings.json"),
         bridge_dir=bridge_dir,
+        defer_inherited_mcp_discovery=True,
     )
     prefix = ["PATH=dependencies", "claude"] if wrapped else []
     args = [*prefix, *args]
@@ -317,6 +330,10 @@ async def test_claude_settings_prepare_reads_shared_terminal_overlay(
     environment = resources._resolve_primary("settings", None, os_env_spec=cow_spec)
     assert "error" not in await environment.write(
         "dependencies/settings.json", '{"env":{"SETTINGS_VIEW":"overlay"}}'
+    )
+    assert "error" not in await environment.write(
+        "dependencies/claude-config/settings.json",
+        '{"allowedMcpServers":[{"serverName":"overlay-only"}]}',
     )
     if wrapped:
         validator = "dependencies/claude"
@@ -349,6 +366,7 @@ async def test_claude_settings_prepare_reads_shared_terminal_overlay(
     async def prepare(instance):
         assert instance.os_env.copy_on_write_environment is environment.copy_on_write_environment
         assert not instance.running
+        await assert_shell(instance.os_env, f"test ! -e {shlex.quote(str(instance.private_dir))}")
         await bridge.finalize_claude_caller_settings(
             instance, bridge_dir=bridge_dir, generation=generation
         )
@@ -365,7 +383,16 @@ async def test_claude_settings_prepare_reads_shared_terminal_overlay(
             "settings",
             "claude",
             "main",
-            TerminalEnvSpec(command="env" if wrapped else "claude", args=args, os_env="inherit"),
+            TerminalEnvSpec(
+                command="env" if wrapped else "claude",
+                args=args,
+                os_env="inherit",
+                env={
+                    "CLAUDE_CONFIG_DIR": "dependencies/claude-config",
+                    "CLAUDE_CODE_USE_COWORK_PLUGINS": "",
+                    "CLAUDE_CODE_CUSTOM_OAUTH_URL": "",
+                },
+            ),
             parent_os_env=cow_spec,
             resource_role=CLAUDE_NATIVE_TERMINAL_ROLE,
             prepare_terminal=prepare,
@@ -383,7 +410,10 @@ async def test_claude_settings_prepare_reads_shared_terminal_overlay(
         assert result.get("encoding") == "utf-8"
         settings = json.loads(result["content"])
         assert settings["env"]["SETTINGS_VIEW"] == "overlay"
+        assert settings["deniedMcpServers"] == [{"serverName": "overlay-only"}]
+        assert settings["allowedMcpServers"] == [{"serverName": "omnigent"}]
         assert json.loads(settings_file.read_text())["env"]["SETTINGS_VIEW"] == "host"
+        assert mcp_file.read_text() == host_mcp
         if wrapped:
             assert not (tmp_path / validator).exists()
     finally:
