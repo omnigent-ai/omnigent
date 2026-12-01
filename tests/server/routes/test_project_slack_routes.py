@@ -38,6 +38,34 @@ async def test_agents_cannot_change_the_link_and_only_the_lead_replies(
         assert refused.status_code == 403, (method, path, refused.text)
     # A member who isn't a product approver can't either.
     assert (await client.post(base + "/disable", headers=_as_user(BOB))).status_code == 403
+    # A Manager can, though only the owner chooses where the watcher runs.
+    promoted = await client.patch(
+        f"/v1/projects/{project['id']}/shares/{BOB}",
+        json={"role": "manager"},
+        headers=_as_user(ALICE),
+    )
+    assert promoted.status_code == 200, promoted.text
+    assert (await client.get(base, headers=_as_user(BOB))).json()["can_manage"] is True
+    refused = await client.put(
+        base, json={**LINK, "destination": {"agent": "polly"}}, headers=_as_user(BOB)
+    )
+    assert refused.status_code == 403, refused.text
+    changed = await client.put(
+        base, json={**LINK, "channel_name": "zz-renamed"}, headers=_as_user(BOB)
+    )
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["destination"]["relay_url"].endswith("://factory.example.com")
+    paused = await client.post(base + "/disable", headers=_as_user(BOB))
+    assert paused.status_code == 200, paused.text
+    assert paused.json()["state"] == "disabled"
+    resumed = await client.post(base + "/enable", headers=_as_user(BOB))
+    assert resumed.status_code == 200, resumed.text
+    await client.patch(
+        f"/v1/projects/{project['id']}/shares/{BOB}",
+        json={"role": "member"},
+        headers=_as_user(ALICE),
+    )
+    assert (await client.post(base + "/disable", headers=_as_user(BOB))).status_code == 403
 
     slack = multi_user_app.state.project_slack_store
     binding = slack.set_state(project["id"], "active", actor_user_id=ALICE)

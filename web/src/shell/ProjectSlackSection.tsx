@@ -1,7 +1,7 @@
 /**
  * The project's Slack channel bridge, opened from Sources → Slack channel: an
  * `@omni` mention in the channel reaches the project's Lead. Members see the
- * link; the owner and product approvers change it.
+ * link; the owner, Managers and product approvers change it.
  */
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ExternalLinkIcon } from "lucide-react";
@@ -26,7 +26,11 @@ export const SLACK_STATE_TEXT: Record<ProjectSlackState, string> = {
 };
 
 // States where the watcher isn't running and retrying sets it up.
-const RETRY_STATES: ReadonlySet<ProjectSlackState> = new Set(["claimed", "error", "needs_reconnect"]);
+const RETRY_STATES: ReadonlySet<ProjectSlackState> = new Set([
+  "claimed",
+  "error",
+  "needs_reconnect",
+]);
 
 export function projectSlackQueryKey(projectId: string) {
   return ["project-slack", projectId];
@@ -74,13 +78,15 @@ export function ProjectSlackSection({ projectId }: { projectId: string }) {
     mutationFn: (enabled: boolean) => setProjectSlackEnabled(projectId, enabled),
     onSuccess: onDone,
   });
-  const unlink = useMutation({ mutationFn: () => unlinkProjectSlack(projectId), onSuccess: onDone });
+  const unlink = useMutation({
+    mutationFn: () => unlinkProjectSlack(projectId),
+    onSuccess: onDone,
+  });
   const data = link.data;
   const canManage = data?.can_manage === true;
   const busy = save.isPending || toggle.isPending || unlink.isPending;
   const failure = [save, toggle, unlink].find((mutation) => mutation.isError)?.error as
-    | Error
-    | undefined;
+    Error | undefined;
   const retry = data?.state !== undefined && RETRY_STATES.has(data.state);
   const onSubmit = (event: FormEvent) => {
     event.preventDefault();
@@ -115,8 +121,8 @@ export function ProjectSlackSection({ projectId }: { projectId: string }) {
           )}
           {(data.overlaps ?? []).length > 0 && (
             <p className="text-amber-600 dark:text-amber-400" data-testid="project-slack-overlap">
-              Another automation also watches this channel ({data.overlaps?.join(", ")}). Turn
-              it off so messages aren&apos;t answered twice.
+              Another automation also watches this channel ({data.overlaps?.join(", ")}). Turn it
+              off so messages aren&apos;t answered twice.
             </p>
           )}
           {data.automation_link && (
@@ -161,7 +167,8 @@ export function ProjectSlackSection({ projectId }: { projectId: string }) {
       )}
       {link.isSuccess && !data?.linked && !canManage && (
         <p className="text-muted-foreground text-sm">
-          Not linked to a Slack channel. The project owner or a product approver can link one.
+          Not linked to a Slack channel. The project owner, a Manager or a product approver can link
+          one.
         </p>
       )}
       {canManage && (
