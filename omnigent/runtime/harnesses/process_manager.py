@@ -45,6 +45,8 @@ from omnigent.harness_plugins import missing_install_packages
 from omnigent.inner import _proc
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task, close_subprocess_transport
 from omnigent.inner.agent_env import strip_desktop_session_env
+from omnigent.launch_pricing import HarnessInvocation, LaunchEnvironment, LaunchPricingIdentity
+from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.native.owner_claim import owner_is_gone, read_owner_claim, write_owner_claim
 from omnigent.runner.identity import strip_runner_auth_secrets
 from omnigent.runtime.harnesses import _HARNESS_MODULES
@@ -64,6 +66,8 @@ _UNCONDITIONAL_RELEASE = object()
 
 class _HarnessHttpClient(httpx.AsyncClient):
     """Keep retained surrogate text encodable at the harness HTTP boundary."""
+
+    launch_pricing_invocation: HarnessInvocation | None = None
 
     def build_request(self, method: str, url: httpx.URL | str, **kwargs: Any) -> httpx.Request:
         try:
@@ -652,6 +656,7 @@ class HarnessProcessManager:
         # instead of respawning after teardown, while a fresh ``get_client``
         # started after release samples the new generation and may respawn.
         self._release_generations: dict[str, int] = {}
+        self._launch_sequences: dict[str, int] = {}
         # Top-level lock for ``_entries`` / ``_spawn_locks`` dict
         # mutations themselves (the entries within are guarded by
         # their per-conv locks).
@@ -1456,6 +1461,18 @@ class HarnessProcessManager:
                 # liveness to the heartbeat path.
                 timeout=httpx.Timeout(5.0, read=None),
             )
+            if native_coding_agent_for_harness(harness) is None:
+                sequence = self._launch_sequences.get(conversation_id, 0) + 1
+                self._launch_sequences[conversation_id] = sequence
+                client.launch_pricing_invocation = HarnessInvocation(
+                    id=uuid.uuid4().hex,
+                    sequence=sequence,
+                    identity=(
+                        env.pricing_identity
+                        if isinstance(env, LaunchEnvironment)
+                        else LaunchPricingIdentity(harness=harness)
+                    ),
+                )
             return _SubprocessEntry(
                 process=process,
                 client=client,

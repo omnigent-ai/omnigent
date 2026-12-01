@@ -1465,6 +1465,11 @@ def create_runner_app(
 
     app = FastAPI(title="omnigent-runner")
 
+    from omnigent.runner.launch_pricing import RunnerLaunchPricing
+
+    launch_pricing = RunnerLaunchPricing(server_client)
+    app.state.launch_pricing = launch_pricing
+
     from omnigent.runner.logging_context import RunnerLogContextMiddleware
 
     app.add_middleware(RunnerLogContextMiddleware)
@@ -2868,6 +2873,7 @@ def create_runner_app(
         if envelope.session_id != session_id or envelope.agent_id != agent_id:
             raise ValueError("session initialization envelope identity mismatch")
         validate_runner_inference_config(envelope.snapshot.inference_config)
+        launch_pricing.bind_admission(session_id, envelope.launch_pricing_admission_id)
 
         global _server_version, _server_accepts_inferred_status
         global _server_accepts_input_only_failures
@@ -2931,6 +2937,7 @@ def create_runner_app(
     ) -> _SessionInitContext:
         envelope = parse_runner_session_init_envelope(body)
         if envelope is None:
+            launch_pricing.bind_admission(session_id, None)
             if os.environ.get("OMNIGENT_INFERENCE_CONFIG"):
                 from omnigent.runner.session_init_protocol import validate_runner_inference_config
 
@@ -3434,11 +3441,12 @@ def create_runner_app(
             spawn_env = None
 
         try:
-            await process_manager.get_client(
+            initialized_client = await process_manager.get_client(
                 session_id,
                 harness_name,
                 env=spawn_env,
             )
+            await launch_pricing.context_for(session_id, initialized_client)
         except RuntimeError as exc:
             _logger.error(
                 "Runner session initialization failed",
@@ -4352,6 +4360,7 @@ def create_runner_app(
         _session_snapshot_cache.pop(session_id, None)
         _session_snapshot_locks.pop(session_id, None)
         _session_init_envelopes.pop(session_id, None)
+        launch_pricing.forget_session(session_id)
         _session_reasoning_effort.pop(session_id, None)
         _session_spec_locks.pop(session_id, None)
         _session_fs_registries.pop(session_id, None)
@@ -7134,6 +7143,7 @@ def create_runner_app(
                 },
             )
 
+        launch_pricing_context_id = await launch_pricing.context_for(conv_id, client)
         _turn_agent_id = dispatch.agent_id if dispatch else cast(str | None, body.get("agent_id"))
         _has_mcp_hint = dispatch.has_mcp_servers if dispatch else body.get("has_mcp_servers")
         _turn_spec: object | None = _unwrap_resolved_spec(selected_spec_entry)
@@ -7543,6 +7553,18 @@ def create_runner_app(
 
                             _defer_publish = False
                             if event is not None:
+                                response = event.get("response")
+                                if launch_pricing_context_id and isinstance(response, dict):
+                                    usage = response.get("usage")
+                                    if isinstance(usage, dict):
+                                        usage["launch_pricing_context_id"] = (
+                                            launch_pricing_context_id
+                                        )
+                                        if data_index is not None:
+                                            frame_lines[data_index] = f"data: {_json.dumps(event)}"
+                                            raw_sse_bytes = (
+                                                "\n".join(frame_lines) + "\n\n"
+                                            ).encode()
                                 has_native_acceptance = "native_acceptance" in event
                                 raw_native_acceptance = event.pop("native_acceptance", None)
                                 if has_native_acceptance and data_index is not None:
@@ -10406,6 +10428,7 @@ def _build_spawn_env_from_spec(
     except ImportError:
         return None
 
+    pricing_environment = env
     if env is not None:
         from omnigent.inner.agent_env import desktop_session_passthrough, strip_desktop_session_env
 
@@ -10486,7 +10509,11 @@ def _build_spawn_env_from_spec(
             env.get(_HARNESS_MODEL_ENV_KEY.get(harness, f"{prefix}_MODEL")),
             extra={"session_id": session_id},
         )
-    return env
+    if env is not None:
+        from omnigent.launch_pricing import preserve_launch_environment
+
+        return preserve_launch_environment(pricing_environment, env)
+    return None
 
 
 # ── Agent-start policy gate ────────────────────────────────────────────

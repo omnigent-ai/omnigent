@@ -48,6 +48,7 @@ from omnigent.inner.datamodel import (
     OSEnvSandboxSpec,
     OSEnvSpec,
 )
+from omnigent.launch_pricing import LaunchEnvironment
 from omnigent.onboarding import ambient, harness_install
 from omnigent.runtime.harnesses.process_manager import _build_harness_spawn_env
 from omnigent.runtime.workflow import (
@@ -1249,7 +1250,13 @@ def test_pi_threads_generic_openai_wire_api(config_home: Path) -> None:
 # ── Named ProviderAuth selection ───────────────────────────────────────────
 
 
-def test_named_provider_auth_selects_provider_over_global_default(config_home: Path) -> None:
+@pytest.mark.parametrize(
+    "provider_name",
+    ["vendor-named", pytest.param("provider-" + "界" * 20_000, id="long-provider-name")],
+)
+def test_named_provider_auth_selects_provider_over_global_default(
+    config_home: Path, provider_name: str
+) -> None:
     """
     ``executor.auth: {type: provider, name: X}`` selects X over the default.
 
@@ -1268,16 +1275,17 @@ def test_named_provider_auth_selects_provider_over_global_default(config_home: P
                     "https://default.example.com/v1", "sk-default", "default-model"
                 ),
             },
-            "vendor-named": {
+            provider_name: {
                 "kind": "key",
-                "anthropic": _key_family(
-                    "https://named.example.com/v1", "sk-named", "named-model"
-                ),
+                "anthropic": {
+                    **_key_family("https://named.example.com/v1", "sk-named", "named-model"),
+                    "pricing": {"input_per_million": 7, "output_per_million": 11},
+                },
             },
         }
     }
     _write_config(config_home, config)
-    spec = _make_spec(harness="claude-sdk", auth=ProviderAuth(name="vendor-named"))
+    spec = _make_spec(harness="claude-sdk", auth=ProviderAuth(name=provider_name))
 
     env = _build_claude_sdk_spawn_env(spec, workdir=None)
 
@@ -1285,6 +1293,15 @@ def test_named_provider_auth_selects_provider_over_global_default(config_home: P
     assert env["HARNESS_CLAUDE_SDK_GATEWAY_BASE_URL"] == "https://named.example.com/v1"
     assert env["HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND"] == "printf %s sk-named"
     assert env["HARNESS_CLAUDE_SDK_MODEL"] == "named-model"
+    assert isinstance(env, LaunchEnvironment)
+    identity = env.pricing_identity
+    assert identity.provider_name == provider_name
+    assert identity.harness == "claude-sdk"
+    assert identity.rates is not None and identity.rates.input_per_million == 7
+    serialized_identity = identity.model_dump_json()
+    assert "sk-named" not in serialized_identity
+    assert "named.example.com" not in serialized_identity
+    assert provider_name not in env.values()
 
 
 def test_named_provider_auth_missing_provider_fails_loud(config_home: Path) -> None:

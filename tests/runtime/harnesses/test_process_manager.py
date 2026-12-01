@@ -44,6 +44,7 @@ import httpx
 import pytest
 
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
+from omnigent.launch_pricing import LaunchEnvironment, LaunchPricingIdentity
 from omnigent.native.owner_claim import current_pid_namespace, read_owner_claim, write_owner_claim
 from omnigent.runtime.harnesses import _HARNESS_MODULES
 from omnigent.runtime.harnesses.paths import resolve_harness_tmp_parent
@@ -427,15 +428,30 @@ async def test_get_client_caches_subprocess(
     """
     await manager.start()
     try:
-        client_a = await manager.get_client("conv_a", _TEST_HARNESS_NAME)
+        client_a = await manager.get_client(
+            "conv_a",
+            _TEST_HARNESS_NAME,
+            env=LaunchEnvironment(
+                {}, LaunchPricingIdentity(harness="test", provider_name="first")
+            ),
+        )
         pid_first = (await client_a.get("/pid")).json()["pid"]
         # Same conv_id again — should hit the cached client.
-        client_a_again = await manager.get_client("conv_a", _TEST_HARNESS_NAME)
+        client_a_again = await manager.get_client(
+            "conv_a",
+            _TEST_HARNESS_NAME,
+            env=LaunchEnvironment(
+                {}, LaunchPricingIdentity(harness="test", provider_name="second")
+            ),
+        )
         assert client_a_again is client_a
         pid_second = (await client_a_again.get("/pid")).json()["pid"]
         # Same subprocess proves no respawn happened on the
         # second call.
         assert pid_first == pid_second
+        assert client_a.launch_pricing_invocation is client_a_again.launch_pricing_invocation
+        assert client_a.launch_pricing_invocation is not None
+        assert client_a.launch_pricing_invocation.identity.provider_name == "first"
     finally:
         await manager.shutdown()
 
@@ -978,6 +994,16 @@ async def test_get_client_respawns_on_harness_change(
         # Same conversation, DIFFERENT harness → must respawn.
         client_second = await manager.get_client("conv_a", "test2")
         pid_second = (await client_second.get("/pid")).json()["pid"]
+
+        assert client_first.launch_pricing_invocation is not None
+        assert client_second.launch_pricing_invocation is not None
+        assert (
+            client_first.launch_pricing_invocation.id != client_second.launch_pricing_invocation.id
+        )
+        assert (
+            client_first.launch_pricing_invocation.sequence
+            < client_second.launch_pricing_invocation.sequence
+        )
 
         # Different PID proves the harness-change branch tore down the old
         # subprocess and spawned a new one. Same PID would mean the switch

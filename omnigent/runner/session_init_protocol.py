@@ -88,6 +88,8 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # Whether the server can route. The runner holds no routing backends of
     # its own, so this is how it learns to advertise ``sys_advise_models``.
     smart_routing_available: bool = False
+    # Optional pricing reports remain fenced to this server-owned initialization.
+    launch_pricing_admission_id: str | None = None
 
 
 def build_runner_session_init_payload(

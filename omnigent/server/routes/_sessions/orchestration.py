@@ -469,6 +469,10 @@ from omnigent.stores.conversation_store import (
     pinned_label_key,
     runner_seen_is_fresh,
 )
+from omnigent.stores.conversation_store.launch_usage import (
+    MAX_SUBAGENT_COSTS as _MAX_SUBAGENT_COSTS,
+)
+from omnigent.stores.conversation_store.launch_usage import LaunchUsage, LaunchUsageResult
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.host_store import Host, HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore
@@ -2044,6 +2048,33 @@ def _sane_relay_token_count(value: object) -> int:
     return int(value)
 
 
+def _account_launch_report(
+    session_id: str,
+    usage: dict[str, Any],
+    conversation_store: ConversationStore,
+    report: LaunchUsage,
+) -> LaunchUsageResult | None:
+    """Use an explicitly acknowledged invocation, with no current-pointer substitution."""
+    from uuid import UUID
+
+    from omnigent.runtime import get_artifact_store
+    from omnigent.server.launch_pricing import LaunchPricingService
+
+    context_id = usage.get("launch_pricing_context_id")
+    store = conversation_store.launch_pricing
+    if not isinstance(context_id, str) or store is None:
+        return None
+    try:
+        context_id = UUID(context_id).hex
+    except ValueError:
+        _logger.warning("Invalid launch pricing usage reference", extra={"session_id": session_id})
+        return None
+    artifacts = get_artifact_store()
+    if artifacts is None:
+        return store.account_usage(session_id, context_id, report, None)
+    return LaunchPricingService(store, artifacts).account_usage(session_id, context_id, report)
+
+
 def _accumulate_session_usage(
     resp_obj: dict[str, Any],
     session_id: str,
@@ -2092,7 +2123,16 @@ def _accumulate_session_usage(
     input_tokens = _sane_relay_token_count(usage_obj.get("input_tokens", 0))
     output_tokens = _sane_relay_token_count(usage_obj.get("output_tokens", 0))
     total_tokens = _sane_relay_token_count(usage_obj.get("total_tokens", 0))
-    if not any((input_tokens, output_tokens, total_tokens)):
+    provider_cost = usage_obj.get("cost_usd")
+    valid_provider_cost = (
+        not isinstance(provider_cost, bool)
+        and isinstance(provider_cost, (int, float))
+        and math.isfinite(provider_cost)
+        and provider_cost >= 0
+    )
+    if not any((input_tokens, output_tokens, total_tokens)) and not (
+        usage_obj.get("launch_pricing_context_id") and valid_provider_cost
+    ):
         return None
 
     cache_read_input_tokens = _sane_relay_token_count(usage_obj.get("cache_read_input_tokens", 0))
@@ -2133,6 +2173,33 @@ def _accumulate_session_usage(
             )
         )
     )
+    response_id = resp_obj.get("id")
+    if usage_obj.get("launch_pricing_context_id") and isinstance(response_id, str) and response_id:
+        captured = _account_launch_report(
+            session_id,
+            usage_obj,
+            conversation_store,
+            LaunchUsage(
+                mode="delta",
+                report_id=response_id,
+                model=llm_model,
+                counts={
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "total_tokens": total_tokens,
+                    "cache_read_input_tokens": cache_read_input_tokens,
+                    "cache_creation_input_tokens": cache_creation_input_tokens,
+                },
+                reported_cost_usd=(
+                    float(provider_cost)
+                    if valid_provider_cost and provider_cost is not None
+                    else None
+                ),
+            ),
+        )
+        if captured is not None:
+            _record_daily_cost(conv, captured.cost_delta_usd, conversation_store)
+            return _priced_cost_for_display(captured.usage)
     if llm_model:
         if (
             isinstance(provider_cost, (int, float))
@@ -2241,9 +2308,6 @@ async def _persist_relay_reported_model(
     )
 
 
-# Estimates kept per session. 200 × (32-hex id + 6-decimal float) stays near 12 KB of
-# JSON, far below the 64 KB usage column, so they never fail the authoritative write.
-_MAX_SUBAGENT_COSTS = 200
 _CONVERSATION_ID_RE = re.compile(r"[0-9a-f]{32}")
 
 
@@ -2365,6 +2429,41 @@ def _persist_native_cumulative_usage(
     # in the request would widen the forged-low-report race window and could
     # overwrite a concurrent report's growth with stale state.
     conv = conversation_store.get_conversation(session_id)
+    if data.get("launch_pricing_context_id"):
+        if "cost_complete" in data and type(data["cost_complete"]) is not bool:
+            raise OmnigentError("cost_complete must be a bool", code=ErrorCode.INVALID_INPUT)
+        model = (
+            data.get("model")
+            or (conv.model_override if conv else None)
+            or _resolve_llm_model(conv)
+        )
+        counts = {
+            key: int(value)
+            for key, value in (
+                ("input_tokens", cin),
+                ("output_tokens", cout),
+                ("cache_read_input_tokens", ccache),
+            )
+            if value is not None
+        }
+        captured = _account_launch_report(
+            session_id,
+            data,
+            conversation_store,
+            LaunchUsage(
+                mode="cumulative",
+                counts=counts,
+                model=model if isinstance(model, str) else None,
+                inclusive_input=True,
+                reported_cost_usd=float(cost) if cost is not None else None,
+                policy_cost_usd=float(policy_cost) if policy_cost is not None else None,
+                cost_complete=data.get("cost_complete"),
+                subagent_costs=subagent_costs,
+            ),
+        )
+        if captured is not None:
+            _record_daily_cost(conv, captured.cost_delta_usd, conversation_store)
+            return _priced_cost_for_display(captured.usage)
     current: dict[str, Any] = dict(conv.session_usage) if conv and conv.session_usage else {}
     # Native usage is cumulative (SET semantics), so the per-turn delta
     # for the daily rollup is new_total - old_total. Capture the old

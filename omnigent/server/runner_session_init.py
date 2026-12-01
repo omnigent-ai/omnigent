@@ -272,6 +272,21 @@ class RunnerSessionInitializer:
             )
 
             async def post_session_init() -> httpx.Response:
+                from omnigent.launch_pricing import launch_pricing_enabled
+
+                if (
+                    launch_pricing_enabled()
+                    and self._conversation_store is not None
+                    and self._conversation_store.launch_pricing is not None
+                ):
+                    admission_id = await asyncio.to_thread(
+                        self._conversation_store.launch_pricing.begin_admission,
+                        conversation.id,
+                        runner_id,
+                    )
+                    envelope = payload.get("session_init")
+                    if isinstance(envelope, dict):
+                        envelope["launch_pricing_admission_id"] = admission_id
                 if self._conversation_store is not None and self._file_store is not None:
                     from omnigent.server.routes._sessions.helpers import (
                         _filesystem_attachment_in_history,

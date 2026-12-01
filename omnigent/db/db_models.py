@@ -792,6 +792,73 @@ class SqlMemory(OmnigentBase):
     )
 
 
+class SqlLaunchPricingAdmission(OmnigentBase):
+    """Fence launch reports independently of the lifetime of a runner tunnel."""
+
+    __tablename__ = "omnigent_launch_pricing_admissions"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id
+    )
+    conversation_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    id: Mapped[str] = mapped_column(Uuid16(), nullable=False)
+    runner_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    sequence: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    current_context_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    closed: Mapped[bool] = mapped_column(Boolean, nullable=False)
+
+
+class SqlLaunchPricingContext(OmnigentBase):
+    """Own an immutable artifact and the accounting checkpoint for one invocation."""
+
+    __tablename__ = "omnigent_launch_pricing_contexts"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id
+    )
+    conversation_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    invocation_id: Mapped[str] = mapped_column(Uuid16(), nullable=False)
+    admission_id: Mapped[str] = mapped_column(Uuid16(), nullable=False)
+    runner_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    sequence: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    identity_digest: Mapped[bytes] = mapped_column(BoundedBinary(32), nullable=False)
+    state: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    write_finished: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    checkpoint: Mapped[bytes] = mapped_column(BoundedBinary(8192), nullable=False)
+    cleanup_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+    __table_args__ = (
+        Index(
+            "uq_launch_pricing_invocation",
+            "workspace_id",
+            "conversation_id",
+            "invocation_id",
+            unique=True,
+        ),
+        Index(
+            "ix_launch_pricing_cleanup",
+            "cleanup_at",
+            "workspace_id",
+            "conversation_id",
+            "id",
+        ),
+    )
+
+
+class SqlLaunchUsageReceipt(OmnigentBase):
+    """Deduplicate terminal relay responses without an unbounded checkpoint blob."""
+
+    __tablename__ = "omnigent_launch_usage_receipts"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id
+    )
+    conversation_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    context_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    report_key: Mapped[bytes] = mapped_column(BoundedBinary(32), primary_key=True)
+
+
 class SqlConversationMetadata(OmnigentBase):
     """
     SQLAlchemy model for the ``omnigent_conversation_metadata`` table.
@@ -824,6 +891,10 @@ class SqlConversationMetadata(OmnigentBase):
     session_usage: Mapped[str | None] = mapped_column(_MYSQL_BLOB_TEXT, nullable=True)
     # JSON-encoded provider binding and model catalog captured at session creation.
     inference_snapshot: Mapped[str | None] = mapped_column(CompressedText, nullable=True)
+    # Keep the optional launch-pricing artifact reference out of ordinary reads.
+    launch_pricing_context_id: Mapped[str | None] = mapped_column(
+        Uuid16(), nullable=True, deferred=True
+    )
     # JSON-encoded list of strings. NULL for non-native sessions.
     terminal_launch_args: Mapped[str | None] = mapped_column(_MYSQL_BLOB_TEXT, nullable=True)
     # Required when host_id is set; enforced by check constraint below.

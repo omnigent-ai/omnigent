@@ -1,0 +1,73 @@
+"""Optional acknowledgement of the immutable identity on a real harness client."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from uuid import UUID
+
+import httpx
+
+from omnigent.launch_pricing import HarnessInvocation
+
+_logger = logging.getLogger(__name__)
+
+
+class RunnerLaunchPricing:
+    """Keep tunnel admissions separate from the lifetime of surviving subprocesses."""
+
+    def __init__(self, server_client: httpx.AsyncClient | None) -> None:
+        self._server_client = server_client
+        self._admissions: dict[str, str] = {}
+        self._accepted: dict[tuple[str, str], str] = {}
+        self._locks: dict[tuple[str, str], asyncio.Lock] = {}
+
+    def bind_admission(self, session_id: str, admission_id: str | None) -> None:
+        """Older envelopes disable reporting; a reconnect retains prior acknowledgements."""
+        if admission_id is None:
+            self._admissions.pop(session_id, None)
+        else:
+            self._admissions[session_id] = admission_id
+
+    async def context_for(self, session_id: str, client: httpx.AsyncClient) -> str | None:
+        """Report this client's process, never the provider a newer spawn would select."""
+        invocation = getattr(client, "launch_pricing_invocation", None)
+        if not isinstance(invocation, HarnessInvocation):
+            return None
+        admission = self._admissions.get(session_id)
+        if admission is None or self._server_client is None:
+            return None
+        key = (session_id, invocation.id)
+        async with self._locks.setdefault(key, asyncio.Lock()):
+            if key in self._accepted:
+                return self._accepted[key]
+            try:
+                response = await self._server_client.post(
+                    f"/v1/sessions/{session_id}/launch-pricing",
+                    json={
+                        "admission_id": admission,
+                        "invocation_id": invocation.id,
+                        "sequence": invocation.sequence,
+                        "identity": invocation.identity.model_dump(mode="json"),
+                        "baseline": {},
+                    },
+                    timeout=3.0,
+                )
+                response.raise_for_status()
+                context_id = UUID(response.json()["context_id"]).hex
+            except (httpx.HTTPError, KeyError, TypeError, ValueError):
+                _logger.warning(
+                    "Launch pricing acknowledgement unavailable; retaining legacy accounting",
+                    extra={"session_id": session_id},
+                )
+                return None
+            self._accepted[key] = context_id
+            return context_id
+
+    def forget_session(self, session_id: str) -> None:
+        """Release session-local bookkeeping after its streams have been closed."""
+        self._admissions.pop(session_id, None)
+        for key in [key for key in self._accepted if key[0] == session_id]:
+            self._accepted.pop(key, None)
+        for key in [key for key in self._locks if key[0] == session_id]:
+            self._locks.pop(key, None)
