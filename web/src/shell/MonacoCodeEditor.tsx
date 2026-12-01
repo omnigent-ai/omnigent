@@ -260,9 +260,8 @@ function MonacoCodeEditorInner({
 }: InnerProps) {
   const path = useRef(incomingPath).current;
   const locked = path !== incomingPath;
-  const ownerContentRef = useRef(incomingContent);
-  if (!locked) ownerContentRef.current = incomingContent;
-  const content = ownerContentRef.current;
+  const serverBaselineRef = useRef(incomingContent);
+  const content = locked ? serverBaselineRef.current : incomingContent;
   const canEdit = editAccess && !locked;
   const lang = detectLang(path);
   const monacoTheme = resolvedThemeToMonaco(useResolvedThemeMode());
@@ -307,7 +306,6 @@ function MonacoCodeEditorInner({
   });
   // The last-saved content; edits are dirty when the buffer differs from it.
   const baselineRef = useRef<string | null>(content);
-  const serverBaselineRef = useRef(content);
   // The live buffer content, tracked via onChange. Auto-save reads this rather
   // than editor.getValue() so a flush-on-unmount can run after Monaco has
   // already disposed the editor instance (the child <Editor> unmounts first).
@@ -327,6 +325,7 @@ function MonacoCodeEditorInner({
     conversationId,
     path: incomingPath,
     canEdit: editAccess,
+    isDirty,
     setDirty,
     hasExternalUpdate,
     markSaved,

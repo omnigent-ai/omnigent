@@ -41,6 +41,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   editor?.destroy();
   editor = null;
 });
@@ -85,7 +86,7 @@ interface RenderOpts {
 
 function renderPlugin(opts: RenderOpts = {}) {
   const onSetActiveSelection = opts.onSetActiveSelection ?? vi.fn();
-  const utils = render(
+  const element = (canEdit = opts.canEdit) => (
     <MarkdownCommentPlugin
       editor={editor}
       content={CONTENT}
@@ -95,10 +96,15 @@ function renderPlugin(opts: RenderOpts = {}) {
       activeSelection={opts.activeSelection ?? null}
       onSetActiveSelection={onSetActiveSelection}
       pendingBodyRef={opts.pendingBodyRef}
-      canEdit={opts.canEdit}
-    />,
+      canEdit={canEdit}
+    />
   );
-  return { ...utils, onSetActiveSelection };
+  const utils = render(element());
+  return {
+    ...utils,
+    onSetActiveSelection,
+    setCanEdit: (canEdit: boolean) => utils.rerender(element(canEdit)),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -114,34 +120,19 @@ describe("MarkdownCommentPlugin render", () => {
   });
 
   // WHY: in jsdom getClientRects is empty so the button never positions itself.
-  it("renders no floating button by default even with an editor", () => {
+  it("hides the comment button when the editor becomes read-only", () => {
     editor = makeEditor();
-    renderPlugin();
+    const { setCanEdit } = renderPlugin();
     expect(document.querySelector("[data-add-comment-btn]")).toBeNull();
-  });
-
-  it("removes an open comment button when the editor becomes read-only", () => {
-    editor = makeEditor();
-    const props = {
-      editor,
-      content: CONTENT,
-      commentStateRef,
-      comments: [],
-      isDirty: false,
-      activeSelection: null,
-      onSetActiveSelection: vi.fn(),
-    };
-    const { rerender } = render(<MarkdownCommentPlugin {...props} canEdit />);
     act(() => editor!.commands.setTextSelection({ from: 1, to: 5 }));
-    const selection = vi.spyOn(window, "getSelection").mockReturnValue({
+    vi.spyOn(window, "getSelection").mockReturnValue({
       rangeCount: 1,
       getRangeAt: () => ({ getClientRects: () => [{ top: 50, left: 10, width: 20, height: 10 }] }),
     } as unknown as Selection);
     act(() => editor!.emit("selectionUpdate", { editor: editor!, transaction: editor!.state.tr }));
     expect(document.querySelector("[data-add-comment-btn]")).not.toBeNull();
-    rerender(<MarkdownCommentPlugin {...props} canEdit={false} />);
+    setCanEdit(false);
     expect(document.querySelector("[data-add-comment-btn]")).toBeNull();
-    selection.mockRestore();
   });
 });
 

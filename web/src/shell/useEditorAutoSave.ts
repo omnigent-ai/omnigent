@@ -29,6 +29,8 @@ interface UseEditorAutoSaveOptions {
   /** Editing permitted (edit permission and not truncated). Gates auto-save. */
   canEdit: boolean;
   // ── From useMarkdownEditorSync (the shared sync / dirty / conflict hook) ──
+  /** React dirty flag; drives the flush-on-reconnect effect. */
+  isDirty: boolean;
   setDirty: (dirty: boolean) => void;
   /** True while an unresolved external-edit conflict suppresses auto-save. */
   hasExternalUpdate: boolean;
@@ -77,6 +79,7 @@ export function useEditorAutoSave({
   conversationId,
   path,
   canEdit,
+  isDirty,
   setDirty,
   hasExternalUpdate,
   markSaved,
@@ -88,24 +91,25 @@ export function useEditorAutoSave({
   getContent,
   isEditorDirty,
 }: UseEditorAutoSaveOptions): UseEditorAutoSaveResult {
-  const owner = useRef({ conversationId, path }).current;
-  const ownsSync = owner.conversationId === conversationId && owner.path === path;
+  const owner = useRef({ sessionId: conversationId, path }).current;
+  const ownsSync = owner.sessionId === conversationId && owner.path === path;
   const ownsSyncRef = useRef(true);
   useLayoutEffect(() => {
     ownsSyncRef.current = ownsSync;
   }, [ownsSync]);
+  // Incoming-file access and conflicts must not change the owner's save eligibility.
   const ownerSaveAccessRef = useRef({ canEdit, hasExternalUpdate });
   if (ownsSync) ownerSaveAccessRef.current = { canEdit, hasExternalUpdate };
   const keepMine = useCallback(() => {
     const serverContent = dismissExternalUpdate();
     if (serverContent != null) serverBaselineRef.current = serverContent;
   }, [dismissExternalUpdate, serverBaselineRef]);
-  const writeFile = useWriteFileContent(owner.conversationId);
+  const writeFile = useWriteFileContent(owner.sessionId);
   const writeFileRef = useRef(writeFile);
   writeFileRef.current = writeFile;
   // A reachable host lets the save endpoint reconnect a sleeping runner.
   // Only buffer edits when neither the runner nor its host is reachable.
-  const saveDisabled = useWorkspaceServeable(owner.conversationId) === false;
+  const saveDisabled = useWorkspaceServeable(owner.sessionId) === false;
 
   // False once this editor instance unmounts (path switch / key remount / panel
   // close). A save in flight can resolve after teardown: the network write still
@@ -143,11 +147,7 @@ export function useEditorAutoSave({
         const timer = window.setTimeout(() => checkTimeout.abort(), CONFLICT_CHECK_TIMEOUT_MS);
         let serverContent: string | null = null;
         try {
-          const fresh = await fetchFileContent(
-            owner.conversationId,
-            owner.path,
-            checkTimeout.signal,
-          );
+          const fresh = await fetchFileContent(owner.sessionId, owner.path, checkTimeout.signal);
           if (fresh.encoding === "utf-8") serverContent = fresh.content;
         } catch {
           // Best-effort: a failed or timed-out conflict-check GET must not block saving.
@@ -157,7 +157,7 @@ export function useEditorAutoSave({
         // After a file switch the outer sync state is no longer ours; compare
         // against this editor's baseline before writing without that state.
         if (!mountedRef.current || !ownsSyncRef.current) {
-          if (!isEditorDirty()) return;
+          if (mountedRef.current && !isEditorDirty()) return;
           if (serverContent !== null && serverContent !== serverBaselineRef.current) {
             detachedConflictRef.current = true;
             return;
@@ -243,8 +243,8 @@ export function useEditorAutoSave({
   useEffect(() => {
     const wasEnabled = prevAutoSaveEnabledRef.current;
     prevAutoSaveEnabledRef.current = autoSaveEnabled;
-    if (!wasEnabled && autoSaveEnabled) autoSave.flush();
-  }, [autoSaveEnabled, autoSave]);
+    if (!wasEnabled && autoSaveEnabled && isDirty) autoSave.flush();
+  }, [autoSaveEnabled, isDirty, autoSave]);
 
   return { autoSave, ownsSyncRef, keepMine, saveDisabled, writeFile };
 }

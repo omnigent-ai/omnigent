@@ -236,9 +236,8 @@ function MarkdownRichTextViewerInner({
 }: InnerProps) {
   const path = useRef(incomingPath).current;
   const locked = path !== incomingPath;
-  const ownerContentRef = useRef(incomingContent);
-  if (!locked) ownerContentRef.current = incomingContent;
-  const content = ownerContentRef.current;
+  const serverBaselineRef = useRef(incomingContent);
+  const content = locked ? serverBaselineRef.current : incomingContent;
   const canEdit = editAccess && !locked;
   const openFile = useFileViewer();
   const [isCopied, setIsCopied] = useState(false);
@@ -264,16 +263,27 @@ function MarkdownRichTextViewerInner({
   const fallbackSearchInputRef = useRef<HTMLInputElement>(null);
   const localSearchInputRef = searchInputRef ?? fallbackSearchInputRef;
 
+  const handleCopyContent = useCallback(() => {
+    if (!navigator?.clipboard?.writeText) return;
+    navigator.clipboard
+      .writeText(content)
+      .then(() => {
+        setIsCopied(true);
+        window.clearTimeout(copyTimeoutRef.current);
+        copyTimeoutRef.current = window.setTimeout(() => setIsCopied(false), 2000);
+      })
+      .catch(() => {
+        // ignore clipboard errors
+      });
+  }, [content]);
+
   // Baseline used to detect actual edits vs TipTap normalisation.
   const baselineRef = useRef<string | null>(null);
-  const serverBaselineRef = useRef(content);
   const endsWithNewlineRef = useRef(content.endsWith("\n"));
   // Immutable snapshots share unchanged subtrees, so dirty checks need no
   // Markdown serialization and undo can still restore a clean document.
   const baselineDocRef = useRef<Node | null>(null);
-  const documentRef = useRef<Node | null>(null);
   const savingDocRef = useRef<Node | null>(null);
-  const detachedContentRef = useRef<string | null>(null);
 
   // Gates every save path: true only after a focused editor update (a real user
   // edit). TipTap's markdown round-trip isn't byte-stable, so getMarkdown() can
@@ -285,46 +295,26 @@ function MarkdownRichTextViewerInner({
   // Lets the auto-save / dirty accessors read the live editor without
   // re-creating callbacks. Assigned after useEditor returns.
   const editorRef = useRef<ReturnType<typeof useEditor>>(null);
-  const handleCopyContent = useCallback(() => {
-    if (!navigator?.clipboard?.writeText) return;
-    const ed = editorRef.current;
-    const text =
-      locked && hasUserEditedRef.current && ed && !ed.isDestroyed
-        ? savedMarkdown(ed, endsWithNewlineRef.current)
-        : content;
-    navigator.clipboard
-      .writeText(text)
-      .then(() => {
-        setIsCopied(true);
-        window.clearTimeout(copyTimeoutRef.current);
-        copyTimeoutRef.current = window.setTimeout(() => setIsCopied(false), 2000);
-      })
-      .catch(() => {
-        // ignore clipboard errors
-      });
-  }, [content, locked]);
 
   // Live dirty check (editor vs baseline, not React state) — used by auto-save
   // to decide whether there's anything to persist. Requires a real user edit so
   // a load-time normalisation drift can never be flushed to disk.
   const isEditorDirty = useCallback(() => {
+    const ed = editorRef.current;
     return (
       hasUserEditedRef.current &&
-      ((editorRef.current && !editorRef.current.isDestroyed) ||
-        detachedContentRef.current !== null) &&
-      documentRef.current !== null &&
+      ed != null &&
+      !ed.isDestroyed &&
       baselineDocRef.current !== null &&
-      !documentRef.current.eq(baselineDocRef.current)
+      !ed.state.doc.eq(baselineDocRef.current)
     );
   }, []);
 
   const getContent = useCallback(() => {
     const ed = editorRef.current;
-    savingDocRef.current = documentRef.current;
-    const markdown =
-      ed && !ed.isDestroyed
-        ? savedMarkdown(ed, endsWithNewlineRef.current)
-        : (detachedContentRef.current ?? "");
+    if (!ed) return "";
+    savingDocRef.current = ed.state.doc;
+    const markdown = savedMarkdown(ed, endsWithNewlineRef.current);
     // Document attributes can change without changing the saved Markdown.
     // The shared save hook skips the write (and markSaved) in that case.
     if (markdown === baselineRef.current) baselineDocRef.current = savingDocRef.current;
@@ -343,6 +333,7 @@ function MarkdownRichTextViewerInner({
     conversationId,
     path: incomingPath,
     canEdit: editAccess,
+    isDirty,
     setDirty,
     hasExternalUpdate,
     markSaved,
@@ -382,7 +373,6 @@ function MarkdownRichTextViewerInner({
       // setEditable's synthetic update). It can't have altered the markdown, so
       // re-baselining on it would only clobber an unsaved edit — skip entirely.
       if (transaction && !transaction.docChanged) return;
-      documentRef.current = ed.state.doc;
       // Only a genuine user edit should flag dirty. The first update, or any
       // update before the user focuses, is TipTap re-serialising the freshly
       // loaded doc — its markdown round-trip isn't byte-stable, so getMarkdown()
@@ -405,20 +395,9 @@ function MarkdownRichTextViewerInner({
       // Capture baseline after the initial content has been parsed.
       baselineRef.current = savedMarkdown(ed, endsWithNewlineRef.current);
       baselineDocRef.current = ed.state.doc;
-      documentRef.current = ed.state.doc;
     },
   });
   editorRef.current = editor;
-  // A trailing save can run after TipTap destroys its editor.
-  useLayoutEffect(() => {
-    detachedContentRef.current = null;
-    return () => {
-      const ed = editorRef.current;
-      if (ed && !ed.isDestroyed && isEditorDirty()) {
-        detachedContentRef.current = savedMarkdown(ed, endsWithNewlineRef.current);
-      }
-    };
-  }, [isEditorDirty]);
 
   // Auto-save wiring: debounce on edit, flush on blur. A programmatic
   // setContentRef (emitUpdate=false) emits no "update", so we never re-save
@@ -458,7 +437,6 @@ function MarkdownRichTextViewerInner({
       endsWithNewlineRef.current = newContent.endsWith("\n");
       baselineRef.current = savedMarkdown(editor, endsWithNewlineRef.current);
       baselineDocRef.current = editor.state.doc;
-      documentRef.current = editor.state.doc;
       // Programmatic replace establishes a fresh baseline — no user edits relative to it.
       hasUserEditedRef.current = false;
       setDirty(false);

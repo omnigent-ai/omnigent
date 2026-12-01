@@ -25,16 +25,7 @@ import {
 } from "@codemirror/view";
 import { reestimateWrappedHeightsOnSettledWidth } from "./wrappedHeightEstimate";
 import { HashIcon, ReplaceIcon, TextSelectIcon } from "lucide-react";
-import {
-  type ReactNode,
-  type RefObject,
-  useEffect,
-  useId,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { FindBar } from "@/components/FindBar";
 import { OWNS_COMMAND_ENTER_ATTRIBUTE } from "@/hooks/useApproveHotkey";
@@ -173,7 +164,7 @@ export interface CodeMirrorFileViewerProps {
    */
   editing?: CodeMirrorEditing;
   /** Shown under the viewer's own banners, such as an editor's save conflict. */
-  banner?: ReactNode;
+  banner?: React.ReactNode;
 }
 
 export interface CodeMirrorEditing extends CodeMirrorEditingCallbacks {
@@ -181,7 +172,7 @@ export interface CodeMirrorEditing extends CodeMirrorEditingCallbacks {
   editable: boolean;
   /** Why the file can't be edited, shown on its greyed-out edit commands in ⌘K. */
   readOnlyReason?: string;
-  editorRef: RefObject<CodeMirrorEditorHandle | null>;
+  editorRef: React.RefObject<CodeMirrorEditorHandle | null>;
 }
 
 const NO_COMMENTS: Omit<CodeMirrorCommentOptions, "path"> = {

@@ -29,6 +29,7 @@ function renderAutoSave() {
       conversationId: CONV,
       path: PATH,
       canEdit: true,
+      isDirty: true,
       setDirty: () => {},
       hasExternalUpdate: false,
       markSaved: () => {},

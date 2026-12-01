@@ -83,9 +83,8 @@ function CodeMirrorFileEditorSession({
 }: SessionProps) {
   const path = useRef(incomingPath).current;
   const locked = path !== incomingPath;
-  const ownerContentRef = useRef(incomingContent);
-  if (!locked) ownerContentRef.current = incomingContent;
-  const content = ownerContentRef.current;
+  const serverBaselineRef = useRef(incomingContent);
+  const content = locked ? serverBaselineRef.current : incomingContent;
   const { isDirty, setDirty, hasExternalUpdate, markSaved, beginServerCheck } = sync;
   // A truncated buffer is never editable: saving it would cut off the rest of the file.
   const hasEditAccess = useCanEdit(conversationId);
@@ -101,7 +100,6 @@ function CodeMirrorFileEditorSession({
   const lineBreak = useMemo(() => preferredLineBreak(content), [content]);
   // The saved text, and its lines: edits are dirty when the document differs from them.
   const baselineRef = useRef<string | null>(content);
-  const serverBaselineRef = useRef(content);
   const baselineDocumentRef = useRef<Text>(documentOf(content));
   const documentRef = useRef<Text>(baselineDocumentRef.current);
 
@@ -115,6 +113,7 @@ function CodeMirrorFileEditorSession({
     conversationId,
     path: incomingPath,
     canEdit: editAccess,
+    isDirty,
     setDirty,
     hasExternalUpdate,
     markSaved,
