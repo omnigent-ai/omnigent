@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.exc import StatementError
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache, WorkspaceScopedSet
@@ -95,6 +95,7 @@ from omnigent.server.routes._sessions.helpers import (
     _resolve_harness,
 )
 from omnigent.server.session_orchestration import require_named_source_private
+from omnigent.server.slack_responder import responder_write_guard
 from omnigent.server.ticket_review import (
     APPROVED_LABEL,
     REVIEW_STAGE_ID,
@@ -412,7 +413,11 @@ def create_project_tickets_router(
     agent_cache: AgentCache | None = None,
     projects: ProjectStore | None = None,
 ) -> APIRouter:
-    router = APIRouter(prefix="/projects/{project_id}/tickets")
+    # A Slack thread's responder reads tickets but writes nothing, comments included.
+    router = APIRouter(
+        prefix="/projects/{project_id}/tickets",
+        dependencies=[Depends(responder_write_guard(conversations, "Changing tickets"))],
+    )
 
     async def actor(
         request: Request, project_id: str, coordination: str | None = None

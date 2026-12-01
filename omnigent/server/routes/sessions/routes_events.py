@@ -1647,8 +1647,16 @@ def register_events_routes(
                 projects=project_store,
             )
             from omnigent.server.session_orchestration import orchestration_message
+            from omnigent.server.slack_responder import calling_responder_lineage
 
-            body = orchestration_message(source.id, body.data.get("message"))
+            responder = await asyncio.to_thread(
+                calling_responder_lineage, cast(Request, request), conversation_store
+            )
+            body = orchestration_message(
+                source.id,
+                body.data.get("message"),
+                slack_thread=responder.thread_ts if responder is not None else None,
+            )
         if human_input and conv.project_id:
             await record_usage_event(
                 request.app,

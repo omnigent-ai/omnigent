@@ -15,7 +15,7 @@ import json
 from dataclasses import asdict
 from typing import Any, Literal
 
-from fastapi import APIRouter, Form, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, Form, Request, Response, UploadFile
 from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.db.enum_codecs import COMMENT_STATUS
@@ -30,6 +30,7 @@ from omnigent.server.routes._auth_helpers import attribution_user, require_user
 from omnigent.server.routes.comments import AddCommentRequest, UpdateCommentRequest
 from omnigent.server.routes.project_ticket_attachments import PROJECT_METADATA_KEY
 from omnigent.server.session_orchestration import require_private_bound_source
+from omnigent.server.slack_responder import responder_write_guard
 from omnigent.server.system_turns import system_turn
 from omnigent.stores import ConversationStore, ProjectStore
 from omnigent.stores.artifact_store import ArtifactStore
@@ -212,7 +213,13 @@ def create_project_files_router(
     project_store: ProjectStore | None = None,
 ) -> APIRouter:
     """Project file routes. A file's review comments use the file ID as their conversation key."""
-    router = APIRouter(prefix="/projects/{project_id}/files")
+    # A Slack thread's responder reads project files but saves or comments on none.
+    router = APIRouter(
+        prefix="/projects/{project_id}/files",
+        dependencies=[
+            Depends(responder_write_guard(conversation_store, "Changing project files"))
+        ],
+    )
 
     async def require_project(request: Request, project_id: str) -> str:
         user_id = require_user(request, auth_provider)

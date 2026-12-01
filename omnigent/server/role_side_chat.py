@@ -17,7 +17,11 @@ from omnigent.entities.project import PROJECT_IDENTITY_LABEL_KEY, Project
 from omnigent.entities.project_routing import LEAD_IDENTITY_ID, LEAD_NAME
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
-from omnigent.server.slack_responder import SlackResponder, calling_responder_lineage
+from omnigent.server.slack_responder import (
+    SlackResponder,
+    calling_responder_lineage,
+    refuse_slack_responder,
+)
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import SIDE_CHAT_SOURCE_LABEL_KEY
 from omnigent.stores.project_store import ProjectStore
@@ -138,12 +142,7 @@ def refuse_role_side_chat(
     """
     if projects is None or ORCHESTRATION_SOURCE_HEADER not in request.headers:
         return
-    if calling_responder_lineage(request, conversations) is not None:
-        raise OmnigentError(
-            f"{action} is refused for a Slack thread's responder. Ask the project's Lead "
-            'with sys_session_message(session_id="lead") and say what the person wants.',
-            code=ErrorCode.FORBIDDEN,
-        )
+    refuse_slack_responder(request, conversations, action)
     found = role_side_chat_of(
         request, user_id=user_id, conversations=conversations, projects=projects
     )

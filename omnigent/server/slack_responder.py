@@ -23,7 +23,7 @@ from omnigent.stores.conversation_store import (
 from omnigent.util.uuid import normalize_uuid
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
     from omnigent.entities import Conversation, Project
     from omnigent.stores import ConversationStore
@@ -91,6 +91,36 @@ def calling_responder_lineage(
         parent = source or current.parent_conversation_id
         current_id = normalize_uuid(parent) if parent else None
     return None
+
+
+def refuse_slack_responder(
+    request: Request, conversations: ConversationStore, action: str
+) -> None:
+    """Raise 403 when the caller runs under a Slack thread's responder.
+
+    :param action: What was attempted, for the message, e.g. ``"Commenting"``.
+    """
+    if ORCHESTRATION_SOURCE_HEADER not in request.headers:
+        return
+    if calling_responder_lineage(request, conversations) is not None:
+        raise OmnigentError(
+            f"{action} is refused for a Slack thread's responder. Ask the project's Lead "
+            'with sys_session_message(session_id="lead") and say what the person wants.',
+            code=ErrorCode.FORBIDDEN,
+        )
+
+
+def responder_write_guard(
+    conversations: ConversationStore | None, action: str
+) -> Callable[[Request], Awaitable[None]]:
+    """A router dependency refusing every write a responder lineage makes; reads pass."""
+
+    async def guard(request: Request) -> None:
+        if conversations is None or request.method in ("GET", "HEAD", "OPTIONS"):
+            return
+        await asyncio.to_thread(refuse_slack_responder, request, conversations, action)
+
+    return guard
 
 
 async def find_responder(
