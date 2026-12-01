@@ -165,16 +165,11 @@ async def test_real_standalone_shells_preserve_a_single_file_helper(
         assert all(process.returncode is not None for process in launchers)
         assert all(not directory.exists() for directory in scratch)
         assert changes.get_baseline("note.txt") == "before\n"
+        assert (tmp_path / "shell-created.txt").read_text() == "shell"
         assert {
-            item["status"] for item in changes.list_changed_files("standalone-shell", limit=10)
-        } == {"created", "modified"}
-        await poll_until_async(
-            lambda: any(
-                item["path"] == "shell-created.txt" and item["status"] == "created"
-                for item in changes.list_changed_files("standalone-shell", limit=10)
-            ),
-            timeout_s=5,
-        )
+            item["path"]: item["status"]
+            for item in changes.list_changed_files("standalone-shell", limit=10)
+        } == {"created.txt": "created", "note.txt": "modified"}
     finally:
         try:
             for child in backgrounds:
@@ -300,7 +295,8 @@ async def test_real_standalone_failures_keep_the_file_helper_and_never_replay(
             ), "The captured tree must include a non-direct child that owns a separate session"
         elif ending != "lost":
             child_pid = int(ready.read_text())
-            ordinary_child = psutil.Process(child_pid)
+            with contextlib.suppress(psutil.NoSuchProcess):
+                ordinary_child = psutil.Process(child_pid)
         if ending == "owner-lost":
             assert child_pid is not None
             await poll_until_async(cleanup_started.is_set, timeout_s=5)
