@@ -83,7 +83,7 @@ def _load_effective_config() -> dict[str, Any]:  # type: ignore[explicit-any]
 # Node it surfaces as the opaque
 # ``TypeError: webidl.util.markAsUncloneable is not a function``.
 _NODE_MIN_VERSION_HINT = "Node.js 22 LTS or newer (a 22.10+ API is required)"
-_GENIE_SIGN_IN_HINT = "Run `genie` once in a terminal and finish its sign-in."
+_GENIE_SIGN_IN_HINT = "Select Genie to sign in."
 
 
 def _node_version(node_path: str) -> str | None:
@@ -2718,20 +2718,23 @@ def _manage_kiro_harness() -> None:
 
 
 def _manage_genie_harness() -> None:
-    """Show how to install or sign in to Genie Code CLI.
+    """Install hint, sign-in, and workspace status for Genie Code CLI.
 
-    Genie signs in through its own interactive onboarding (``genie``), which
-    Omnigent cannot drive or store, so this names the next step and returns.
+    Genie signs in through its own onboarding (bare ``genie``), which writes the
+    chosen Databricks profile to ``$GENIE_HOME/config.toml``; Omnigent stores no
+    Genie credential.
 
-    :returns: None. Side effects: prints the install or sign-in step.
+    :returns: None. Side effects: may run ``genie`` in the foreground.
     """
     from omnigent.onboarding.harness_install import (
         GENIE_KEY,
         genie_onboarded,
+        genie_workspace,
         harness_cli_installed,
         harness_install_spec,
+        harness_login,
     )
-    from omnigent.onboarding.interactive import console
+    from omnigent.onboarding.interactive import console, select
 
     if not harness_cli_installed(GENIE_KEY):
         spec = harness_install_spec(GENIE_KEY)
@@ -2740,10 +2743,37 @@ def _manage_genie_harness() -> None:
             "\n  [bold]Genie CLI not found.[/bold] Install it, then re-open this menu:\n"
             f"    {hint}\n"
         )
-    elif genie_onboarded():
-        console.print("\n  Genie is signed in. Run `genie` to change its workspace.\n")
-    else:
-        console.print(f"\n  {_GENIE_SIGN_IN_HINT}\n")
+        return
+
+    status = ""
+    while True:
+        if genie_onboarded():
+            host, profile = genie_workspace()
+            console.print(
+                f"\n  Genie is signed in to {host or 'a Databricks workspace'}"
+                + (f" with Databricks CLI profile [bold]{profile}[/bold]" if profile else "")
+                + ".\n  To use another workspace, change that profile in "
+                "$GENIE_HOME/config.toml (default ~/.genie/config.toml).\n"
+            )
+            return
+        rows = [
+            _HarnessMenuRow("Sign in with `genie`", action="login"),
+            _HarnessMenuRow("← Back", action="back"),
+        ]
+        idx = select(
+            "Genie",
+            [r.label for r in rows],
+            clear_on_exit=True,
+            status=status or "✗ Not signed in",
+        )
+        if idx < 0 or rows[idx].action == "back":
+            return
+        console.print(
+            "\n  Genie will ask you to pick a Databricks CLI profile. When its chat screen "
+            "opens, type [bold]/quit[/bold] to come back here.\n"
+        )
+        if not harness_login(GENIE_KEY):
+            status = "✗ Genie sign-in did not complete"
 
 
 def _manage_devin_harness() -> None:
@@ -4002,6 +4032,7 @@ def _run_configure_harnesses_interactive() -> None:
         OPENCODE_KEY,
         QWEN_KEY,
         genie_onboarded,
+        genie_workspace,
         harness_cli_installed,
         harness_cli_logged_in,
         harness_install_command,
@@ -4547,7 +4578,9 @@ def _run_configure_harnesses_interactive() -> None:
                 )
             )
         elif genie_onboarded():
-            rows.append((_GENIE, "Genie", "Signed in", "ready", ""))
+            _, genie_profile = genie_workspace()
+            genie_label = f"Signed in ({genie_profile})" if genie_profile else "Signed in"
+            rows.append((_GENIE, "Genie", genie_label, "ready", ""))
         else:
             rows.append((_GENIE, "Genie", "Not signed in", "warn", _GENIE_SIGN_IN_HINT))
 
