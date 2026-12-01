@@ -921,6 +921,11 @@ Cross-harness journeys:
   Known budget models override native Pi's existing adaptive default; unlisted
   models keep that default. Run `tests/e2e/test_pi_native_model_scope_e2e.py`
   for real TUI picker and effort/tool-turn regression checks with a mock provider.
+  Native Pi routes `system.ai.gemini-*` through Gemini when the model-service
+  listing advertises its Gemini wire, using per-model overrides under
+  `omnigent-mlflow`. If discovery is unavailable, workspace and profile providers
+  fall back to native Gemini, or MLflow chat without a native surface; inline chat
+  gateways and inference-bound sessions keep their configured route.
   These prove process behavior, not browser controls or live serving compatibility.
 - **`model-and-effort`:**
   `tests/e2e_ui/start_session/test_native_picker_cli_parity.py::test_claude_picker_omits_aliases_the_cli_picker_does_not_offer`,
