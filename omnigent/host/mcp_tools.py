@@ -257,6 +257,9 @@ def _failure_status(exc: BaseException) -> str:
 
     if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 401:
         return "needs_auth"
+    # Signed in, but the server refuses this account; signing in again cannot help.
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 403:
+        return "forbidden"
     if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
         return "timeout"
     if isinstance(exc, BaseExceptionGroup):

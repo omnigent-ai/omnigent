@@ -378,7 +378,8 @@ select its namespaced suggestion. See the
 
 **MCP tools:** Settings → Harnesses → configured harness card (or gear),
 then MCP servers → expand a server, or Plugins → plugin → MCPs → expand.
-Probes run only on expansion.
+Probes run only on expansion. A server answering the probe with HTTP 403 shows
+**No access** (an older server shows it as **Failed to connect**).
 
 **MCP enablement:** the switch on configured Claude/Codex servers and plugin MCP
 rows applies only to Omnigent launches, including new sessions and cold resumes.

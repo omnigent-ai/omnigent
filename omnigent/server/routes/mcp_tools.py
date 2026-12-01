@@ -40,7 +40,9 @@ class McpToolSummary(BaseModel):
 class McpToolsResponse(BaseModel):
     model_config = ConfigDict(strict=True)
     tools: list[McpToolSummary] = Field(max_length=500)
-    connection: Literal["connected", "needs_auth", "unreachable", "timeout", "unsupported"]
+    connection: Literal[
+        "connected", "needs_auth", "forbidden", "unreachable", "timeout", "unsupported"
+    ]
     truncated: bool
 
 

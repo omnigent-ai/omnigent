@@ -142,7 +142,10 @@ SERVER_CAPABILITIES_HEADER = "X-Omnigent-Server-Capabilities"
 # The server accepts ``"tmux-unavailable"`` readiness. An older server's live
 # readiness decoder rejects the whole frame for it, so hosts down-map it to True.
 SERVER_CAP_TMUX_READINESS = "tmux_readiness"
-SERVER_CAPABILITIES: list[str] = [SERVER_CAP_TMUX_READINESS]
+# The server accepts a ``"forbidden"`` MCP probe connection. An older server's reply
+# schema rejects it, so hosts report it as ``"unreachable"``, as they did before.
+SERVER_CAP_MCP_FORBIDDEN = "mcp_forbidden"
+SERVER_CAPABILITIES: list[str] = [SERVER_CAP_TMUX_READINESS, SERVER_CAP_MCP_FORBIDDEN]
 
 
 def parse_server_capabilities(header_value: str | None) -> frozenset[str]:
@@ -157,7 +160,7 @@ def parse_server_capabilities(header_value: str | None) -> frozenset[str]:
 
 
 def frame_for_server(frame: HostFrame, server_capabilities: frozenset[str]) -> HostFrame:
-    """Down-map readiness states the connected server can't decode.
+    """Down-map readiness and MCP probe states the connected server can't decode.
 
     ``"tmux-unavailable"`` only replaces ``True``, so the older server gets the
     readiness it saw before tmux was checked. ``False`` would make it offer the
@@ -167,8 +170,14 @@ def frame_for_server(frame: HostFrame, server_capabilities: frozenset[str]) -> H
     :param frame: Any host frame; only frames with a readiness map change.
     :param server_capabilities: Tokens from :func:`parse_server_capabilities`.
     :returns: *frame*, or a copy whose ``"tmux-unavailable"`` entries read
-        ``True`` for a server without :data:`SERVER_CAP_TMUX_READINESS`.
+        ``True`` for a server without :data:`SERVER_CAP_TMUX_READINESS`, or whose
+        ``"forbidden"`` MCP connection reads ``"unreachable"`` for a server without
+        :data:`SERVER_CAP_MCP_FORBIDDEN`.
     """
+    if isinstance(frame, HostMcpToolsResultFrame):
+        if frame.connection == "forbidden" and SERVER_CAP_MCP_FORBIDDEN not in server_capabilities:
+            return replace(frame, connection="unreachable")
+        return frame
     if not isinstance(
         frame,
         HostHelloFrame

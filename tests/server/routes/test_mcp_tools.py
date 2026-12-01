@@ -79,6 +79,8 @@ def _client(app: FastAPI) -> httpx.AsyncClient:
     "result,status",
     [
         (HostMcpToolsResultFrame("", "ok", **_TOOLS), 200),
+        # Signed in, but the server refuses this account.
+        (HostMcpToolsResultFrame("", "ok", connection="forbidden"), 200),
         (HostMcpToolsResultFrame("", "failed", error="lookup failed"), 502),
         (HostMcpToolsResultFrame("", "busy"), 503),
         # A malformed connection enum is a host failure.
@@ -108,7 +110,11 @@ async def test_owner_gets_mcp_tools(
         response = await task
     assert response.status_code == status
     if status == 200:
-        assert response.json() == _TOOLS
+        assert response.json() == {
+            "tools": result.tools,
+            "connection": result.connection,
+            "truncated": result.truncated,
+        }
     assert not conn.pending_mcp_tools
 
 

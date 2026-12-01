@@ -643,6 +643,38 @@ describe("/mcp panel connection state", () => {
     );
   });
 
+  it("shows a server that refuses this account as signed in without access", () => {
+    renderPanel({
+      mcpServers: [
+        {
+          name: "crm",
+          description: "crm.example.com",
+          connection: "connected",
+          live: { status: "forbidden", error: "Caller lacks the sales role" },
+          liveName: "crm",
+        },
+        { name: "wiki", live: { status: "forbidden" }, liveName: "wiki" },
+      ],
+      onMcpSignIn: vi.fn(),
+      onMcpReconnect: vi.fn(),
+    });
+    const row = screen.getByTestId("mcp-server-row-crm");
+    expect(row).toHaveTextContent("Account: Connected");
+    expect(screen.getByTestId("mcp-live-status-crm")).toHaveTextContent(
+      "In this session: Signed in, no access: Caller lacks the sales role",
+    );
+    expect(screen.getByTestId("mcp-forbidden-hint-crm")).toHaveTextContent(
+      "Ask the server’s admins for access, or sign in with a different account.",
+    );
+    expect(screen.getByTestId("mcp-live-status-wiki")).toHaveTextContent(
+      "In this session: Signed in, no access",
+    );
+    // The server accepts the connection and refuses calls, so neither sign-in nor Reconnect helps.
+    expect(screen.queryByRole("button", { name: /Sign in/ })).toBeNull();
+    expect(screen.queryByRole("link", { name: /Sign in/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
+  });
+
   it("offers no Reconnect to a read-only viewer", () => {
     renderPanel({ mcpServers: [{ name: "wiki", live: { status: "failed" }, liveName: "wiki" }] });
     expect(screen.getByTestId("mcp-live-status-wiki")).toHaveTextContent("Failed");

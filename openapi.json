@@ -4799,7 +4799,7 @@
                 "type": "null"
               }
             ],
-            "description": "The harness's reason for a failed connection, or `None`.",
+            "description": "The reason for a failed or refused connection, or `None`.",
             "title": "Error"
           },
           "name": {
@@ -4820,7 +4820,7 @@
             "title": "Scope"
           },
           "status": {
-            "description": "`\"connected\"`, `\"failed\"`, `\"needs-auth\"`, `\"pending\"`, or `\"disabled\"`; other harness values pass through.",
+            "description": "`\"connected\"`, `\"failed\"`, `\"needs-auth\"`, `\"pending\"`, `\"disabled\"`, or `\"forbidden\"` (signed in, but the server refuses this account); other harness values pass through.",
             "title": "Status",
             "type": "string"
           }
@@ -5469,6 +5469,7 @@
             "enum": [
               "connected",
               "needs_auth",
+              "forbidden",
               "unreachable",
               "timeout",
               "unsupported"

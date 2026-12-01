@@ -278,7 +278,11 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   A claude-sdk session whose agent is running also shows each host server's
   live connection in that session (connected, failed with its error, needs
   sign-in, connecting, disabled, or not loaded when the CLI omits it),
-  including servers only the CLI loaded; a failed or needs-sign-in row whose
+  including servers only the CLI loaded. A connected server whose tool call the
+  server refused with HTTP 403 (or an MCP error saying forbidden) shows **Signed
+  in, no access** with the server's reason and a hint to request access or use
+  another account, and neither Sign in nor Reconnect, until a later call to it
+  succeeds or its account state changes; a failed or needs-sign-in row whose
   account needs no sign-in offers **Reconnect**, which shows reconnecting,
   then the refreshed state or the reconnect error. Before the first turn the
   panel says live status appears once the agent is running. Read-only viewers
@@ -1019,7 +1023,12 @@ composer with its prompt`).
   finish the sign-in, click Reconnect and expect **Connected**. Covered by
   `test_claude_sdk_host_mcp_servers.py::test_claude_sdk_mcp_panel_shows_live_state_and_reconnects`,
   with the row and merge cases in `SlashCommandMenu.test.tsx` and
-  `ChatPage.composer.test.tsx`.
+  `ChatPage.composer.test.tsx`. For **Signed in, no access**, point a Claude
+  HTTP MCP server at an endpoint that initializes but answers `tools/call` with
+  403, ask the agent to use it, and expect the agent to say the account lacks
+  access and `/mcp` to show the row with the server's reason; the executor
+  path is covered by
+  `tests/inner/test_claude_sdk_executor.py::test_mcp_panel_reports_a_server_that_refuses_this_account_as_forbidden`.
   Under an enterprise `managed-mcp.json` carrying the `omnigent` relay entry,
   `tests/e2e_ui/chat/test_claude_sdk_host_mcp_servers.py::test_claude_sdk_session_under_managed_mcp_config_keeps_omnigent_tools`
   starts a claude-sdk session, expects only the managed row in `/mcp`, flips it

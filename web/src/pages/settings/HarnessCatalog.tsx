@@ -748,6 +748,8 @@ const CONNECTION_DETAILS: Record<McpServerTools["connection"], string> = {
   connected: "Connected",
   needs_auth:
     "Authentication required. Harness sign-in credentials cannot be reused for this probe.",
+  forbidden:
+    "This MCP server refused access (HTTP 403). Ask its admins for access, or use a different account.",
   unreachable: "Couldn't reach this MCP server.",
   timeout: "MCP probe timed out.",
   unsupported: "This MCP configuration cannot be probed from the host.",
@@ -756,6 +758,7 @@ const CONNECTION_DETAILS: Record<McpServerTools["connection"], string> = {
 const CONNECTION_STATUS: Record<McpServerTools["connection"], { label: string; color: string }> = {
   connected: { label: "Connected", color: "bg-success" },
   needs_auth: { label: "Needs auth", color: "bg-warning" },
+  forbidden: { label: "No access", color: "bg-warning" },
   unreachable: { label: "Failed to connect", color: "bg-destructive" },
   timeout: { label: "Failed to connect", color: "bg-destructive" },
   unsupported: { label: "Failed to connect", color: "bg-destructive" },
@@ -793,7 +796,8 @@ function McpRow({
     if (missingRoute) onUnavailable();
   }, [missingRoute, onUnavailable]);
   const data = query.data;
-  const status = data && CONNECTION_STATUS[data.connection];
+  // A newer host may report a state this page doesn't know; show it as a failure.
+  const status = data && (CONNECTION_STATUS[data.connection] ?? CONNECTION_STATUS.unreachable);
   return (
     <AccordionPrimitive.Item value={server.id} disabled={off}>
       <AccordionPrimitive.Header className="flex">
@@ -846,7 +850,9 @@ function McpRow({
             </Notice>
           ) : data ? (
             data.connection !== "connected" ? (
-              <Notice>{CONNECTION_DETAILS[data.connection]}</Notice>
+              <Notice>
+                {CONNECTION_DETAILS[data.connection] ?? CONNECTION_DETAILS.unreachable}
+              </Notice>
             ) : (
               <>
                 {data.tools.length === 0 && <Notice>No tools reported.</Notice>}

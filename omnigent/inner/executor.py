@@ -726,9 +726,10 @@ class LiveMcpServerStatus:
     """One MCP server's connection as a running harness reports it.
 
     :param name: The harness's name for the server, e.g. ``"plugin:notes:notes"``.
-    :param status: ``"connected"``, ``"failed"``, ``"needs-auth"``, ``"pending"``
-        or ``"disabled"``.
-    :param error: Why the server failed, when the harness says.
+    :param status: ``"connected"``, ``"failed"``, ``"needs-auth"``, ``"pending"``,
+        ``"disabled"``, or ``"forbidden"`` when the server accepted the sign-in but
+        refuses this account's calls.
+    :param error: Why the server failed or refused, when known.
     :param scope: Where the server is configured, e.g. ``"user"`` or ``"managed"``.
     """
 

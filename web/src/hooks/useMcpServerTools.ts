@@ -4,7 +4,7 @@ import { ApiError } from "@/lib/sessionsApi";
 
 export interface McpServerTools {
   tools: { name: string; description: string | null }[];
-  connection: "connected" | "needs_auth" | "unreachable" | "timeout" | "unsupported";
+  connection: "connected" | "needs_auth" | "forbidden" | "unreachable" | "timeout" | "unsupported";
   truncated: boolean;
 }
 

@@ -22,6 +22,7 @@ from omnigent.db.utils import get_or_create_engine, now_epoch
 from omnigent.host.frames import (
     CAP_MCP_TOOLS,
     CAP_SKILL_CONTENT,
+    SERVER_CAP_MCP_FORBIDDEN,
     SERVER_CAP_TMUX_READINESS,
     SERVER_CAPABILITIES_HEADER,
     HostConnectionErrorFrame,
@@ -909,7 +910,9 @@ async def test_host_tunnel_upgrade_advertises_server_capabilities(
     assert accepted["type"] == "websocket.accept"
     headers = dict(accepted.get("headers") or [])
     advertised = headers[SERVER_CAPABILITIES_HEADER.lower().encode("ascii")].decode("ascii")
-    assert SERVER_CAP_TMUX_READINESS in parse_server_capabilities(advertised)
+    assert {SERVER_CAP_TMUX_READINESS, SERVER_CAP_MCP_FORBIDDEN} <= parse_server_capabilities(
+        advertised
+    )
     await communicator.send_input({"type": "websocket.disconnect", "code": 1000})
 
 
