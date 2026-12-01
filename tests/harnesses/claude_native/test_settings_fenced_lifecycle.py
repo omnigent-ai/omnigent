@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import errno
 import inspect
 import io
 import json
@@ -27,6 +28,7 @@ from click import ClickException
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harnesses.claude_native import bridge, main
+from omnigent.harnesses.claude_native.bridge import augment_claude_args, prepare_bridge_dir
 from omnigent.harnesses.claude_native.settings_generation import (
     ClaudeSettingsRequest,
     acquire_claude_settings_request,
@@ -1628,45 +1630,590 @@ async def test_unknown_private_manifest_cannot_authorize_file_deletion(
         await instance.close()
 
 
-@pytest.mark.parametrize("protocol", [1, 2])
 @pytest.mark.parametrize(
-    "fault",
+    ("protocol", "fault"),
     [
-        "claim-metadata",
-        "request-metadata",
-        "lease-replaced",
-        "claim-replaced",
-        "claim-symlink",
-        "bridge-replaced",
+        pytest.param(protocol, fault, id=f"{fault}-{protocol}")
+        for protocol in (1, 2)
+        for fault in (
+            "claim-metadata",
+            "request-metadata",
+            "lease-replaced",
+            "claim-replaced",
+            "claim-symlink",
+            "bridge-replaced",
+        )
+    ]
+    + [
+        pytest.param(1, fault, id=f"{fault}-1")
+        for fault in (
+            "legacy-lifecycle",
+            "empty-dispatch",
+            "malformed-dispatch",
+            "future-dispatch",
+            "nonempty-lease-replaced",
+            "request-replaced",
+            "new-session",
+        )
     ],
 )
 def test_unknown_or_replaced_claims_remain_protected(
     bridge_dir: Path, tmp_path: Path, protocol: int, fault: str
 ) -> None:
-    request = ClaudeSettingsRequest.create(bridge_dir, protocol=protocol)
-    baseline = _populate(request)
-    request.mark_dispatched()
-    claim = baseline.with_suffix(".dispatch.owner")
-    if fault == "claim-metadata":
-        claim.write_text('{"schema":"unknown"}')
-    elif fault == "request-metadata":
-        baseline.with_suffix(".request.lock").write_text('{"schema":3}')
-    elif fault == "lease-replaced":
-        baseline.with_suffix(".lease.lock").rename(tmp_path / "original-lease")
-        baseline.with_suffix(".lease.lock").touch(mode=0o600)
-    elif fault in {"claim-replaced", "claim-symlink"}:
-        original = tmp_path / "original-claim"
-        claim.rename(original)
-        if fault == "claim-replaced":
-            claim.write_bytes(original.read_bytes())
+    with ClaudeSettingsRequest.create(bridge_dir, protocol=protocol) as request:
+        baseline = _populate(request)
+        request.mark_dispatched()
+        claim = baseline.with_suffix(".dispatch.owner")
+        if fault == "claim-metadata":
+            claim.write_text('{"schema":"unknown"}')
+        elif fault == "request-metadata":
+            baseline.with_suffix(".request.lock").write_text('{"schema":3}')
+        elif fault in {"lease-replaced", "nonempty-lease-replaced", "request-replaced"}:
+            lock = baseline.with_suffix(
+                ".request.lock" if fault == "request-replaced" else ".lease.lock"
+            )
+            lock.rename(tmp_path / "original-lock")
+            if fault == "lease-replaced":
+                lock.touch(mode=0o600)
+            else:
+                lock.write_bytes(b"replacement-owned")
+        elif fault in {"claim-replaced", "claim-symlink"}:
+            original = tmp_path / "original-claim"
+            claim.rename(original)
+            if fault == "claim-replaced":
+                claim.write_bytes(original.read_bytes())
+            else:
+                claim.symlink_to(original)
+        elif fault == "legacy-lifecycle":
+            lifecycle = bridge_dir / ".claude-settings-lifecycle.json"
+            incarnation = json.loads(lifecycle.read_bytes())["incarnation"]
+            lifecycle.write_text(json.dumps({"schema": 1, "incarnation": incarnation}))
+        elif fault in {"empty-dispatch", "malformed-dispatch"}:
+            claim.write_bytes(b"" if fault == "empty-dispatch" else b'{"schema":')
+        elif fault == "future-dispatch":
+            binding = json.loads(claim.read_bytes())
+            binding["schema"] = 2
+            claim.write_text(json.dumps(binding, sort_keys=True, ensure_ascii=True))
+        elif fault == "new-session":
+            bridge.prepare_bridge_dir("conv_other", bridge_id="conv_fenced", workspace=tmp_path)
         else:
-            claim.symlink_to(original)
-    else:
-        original = tmp_path / "original-bridge"
-        bridge_dir.rename(original)
-        shutil.copytree(original, bridge_dir)
-    request.close()
-    snapshot = {path.name: path.read_bytes() for path in bridge_dir.iterdir()}
-    assert prune_unused_claude_settings(bridge_dir) == 0
-    assert has_live_claude_settings_owners(bridge_dir)
+            original = tmp_path / "original-bridge"
+            bridge_dir.rename(original)
+            shutil.copytree(original, bridge_dir)
+        request.close()
+        snapshot = {
+            path.name: (path.lstat().st_ino, path.read_bytes()) for path in bridge_dir.iterdir()
+        }
+        assert prune_unused_claude_settings(bridge_dir) == 0
+        with pytest.raises(ValueError, match="expired"):
+            acquire_claude_settings_request(bridge_dir, request.generation, protocol=protocol)
+        assert has_live_claude_settings_owners(bridge_dir)
+        assert {
+            path.name: (path.lstat().st_ino, path.read_bytes()) for path in bridge_dir.iterdir()
+        } == snapshot
+
+
+@pytest.mark.usefixtures("_trust_tmp_bridge_parent")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", [1, 2])
+@pytest.mark.parametrize(
+    ("last_owner", "reactivation", "delete_again", "malformed_lifecycle"),
+    [
+        pytest.param("request", None, False, False, id="request-current"),
+        pytest.param("terminal", None, False, False, id="terminal-current"),
+        pytest.param("request", "same-session", True, False, id="request-reactivated"),
+        pytest.param("terminal", "same-session", True, False, id="terminal-reactivated"),
+        pytest.param("request", "same-session", False, False, id="request-reactivated-active"),
+        pytest.param("terminal", "same-session", False, False, id="terminal-reactivated-active"),
+        pytest.param("terminal", "same-session", False, True, id="terminal-malformed"),
+        pytest.param("request", "new-session", True, False, id="request-rotated"),
+        pytest.param("terminal", "new-session", True, False, id="terminal-rotated"),
+        pytest.param("request", "new-session", False, False, id="request-rotated-active"),
+        pytest.param("terminal", "new-session", False, False, id="terminal-rotated-active"),
+        pytest.param("request", "rotation", False, False, id="request-direct-rotation"),
+        pytest.param("terminal", "rotation", False, False, id="terminal-direct-rotation"),
+    ],
+)
+async def test_claude_bridge_deletion_waits_for_every_settings_owner(
+    tmp_path: Path,
+    last_owner: str,
+    reactivation: str | None,
+    delete_again: bool,
+    malformed_lifecycle: bool,
+    protocol: int,
+) -> None:
+    from omnigent.harnesses.claude_native.settings_generation import (
+        ClaudeSettingsRequest,
+        acquire_claude_settings_request,
+        prune_unused_claude_settings,
+        request_claude_bridge_deletion,
+    )
+    from omnigent.inner.terminal import TerminalInstance
+
+    bridge_dir = prepare_bridge_dir("conv_owned", workspace=tmp_path)
+    lifecycle_path = bridge_dir / ".claude-settings-lifecycle.json"
+    initial_lifecycle = lifecycle_path.read_bytes()
+    assert lifecycle_path.stat().st_mode & 0o777 == 0o600
+    prepare_bridge_dir("conv_owned", workspace=tmp_path)
+    assert lifecycle_path.read_bytes() == initial_lifecycle
+    first = ClaudeSettingsRequest.create(bridge_dir, protocol=protocol)
+    second = ClaudeSettingsRequest.create(bridge_dir, protocol=protocol)
+    for request in (first, second):
+        augment_claude_args((), bridge_dir=bridge_dir, settings_request=request)
+    baselines = [request.settings_path(bridge_dir) for request in (first, second)]
+    baseline_bytes = [path.read_bytes() for path in baselines]
+    instances = []
+    lease = acquire_claude_settings_request(bridge_dir, first.generation, protocol=protocol)
+    for index in range(2):
+        private_dir = tmp_path / f"terminal-{index}"
+        private_dir.mkdir()
+        instance = TerminalInstance(
+            name="claude",
+            session_key=str(index),
+            private_dir=private_dir,
+            socket_path=private_dir / "tmux.sock",
+        )
+        lease.attach(instance)
+        instances.append(instance)
+    claims = list(bridge_dir.glob(f"claude-settings-{first.generation}.terminal-*.owner"))
+    assert len(claims) == 2
+    bridge_inode = bridge_dir.stat().st_ino
+    claim_inodes = [claim.stat().st_ino for claim in claims]
+    lease_path = baselines[0].with_suffix(".lease.lock")
+    lease_inode = lease_path.stat().st_ino
+    original_lifecycle = json.loads(lifecycle_path.read_text())
+    config_bytes = (bridge_dir / "bridge.json").read_bytes()
+    original_token = json.loads(config_bytes)["token"]
+    current_session = (
+        "conv_rotated" if reactivation in {"new-session", "rotation"} else "conv_owned"
+    )
+    current = None
+    try:
+        if reactivation != "rotation":
+            request_claude_bridge_deletion(bridge_dir, "conv_owned")
+            config_bytes = (bridge_dir / "bridge.json").read_bytes()
+            assert "token" not in json.loads(config_bytes)
+            pending = json.loads(lifecycle_path.read_text())
+            assert pending["incarnation"] == original_lifecycle["incarnation"]
+            assert pending["delete_for_session"] == "conv_owned"
+        if reactivation:
+            assert first._request_fd is not None
+            binding = os.pread(first._request_fd, 4096, 0)
+            binding_epoch = (
+                json.loads(binding)["admission_epoch"] if protocol == 2 else binding.decode()
+            )
+            assert binding_epoch == original_lifecycle["admission_epoch"]
+            if malformed_lifecycle:
+                lifecycle_path.write_text("{")
+            prepare_bridge_dir(current_session, bridge_id="conv_owned", workspace=tmp_path)
+            reactivated = json.loads(lifecycle_path.read_text())
+            assert "delete_for_session" not in reactivated
+            if reactivation != "rotation":
+                assert (
+                    json.loads((bridge_dir / "bridge.json").read_text())["token"] != original_token
+                )
+            assert bridge_dir.stat().st_ino == bridge_inode
+            assert [claim.stat().st_ino for claim in claims] == claim_inodes
+            assert lease_path.stat().st_ino == lease_inode
+            assert os.pread(first._request_fd, 4096, 0) == binding
+            with pytest.raises(ValueError, match="expired"):
+                acquire_claude_settings_request(bridge_dir, first.generation, protocol=protocol)
+            with pytest.raises(ValueError, match="expired"):
+                first.mark_dispatched()
+            before_ack = {
+                path.name: path.read_bytes() for path in bridge_dir.iterdir() if path.is_file()
+            }
+            with pytest.raises(ValueError, match="expired"):
+                first.cancel_undelivered_dispatch()
+            assert first.acknowledge(first.generation)
+            assert {
+                path.name: path.read_bytes() for path in bridge_dir.iterdir() if path.is_file()
+            } == before_ack
+            with pytest.raises(ValueError, match="expired"):
+                lease.attach(instances[0])
+            current = ClaudeSettingsRequest.create(bridge_dir, protocol=protocol)
+            augment_claude_args((), bridge_dir=bridge_dir, settings_request=current)
+            current_baseline = current.settings_path(bridge_dir)
+            current_bytes = current_baseline.read_bytes()
+            assert current._request_fd is not None
+            current_binding = os.pread(current._request_fd, 4096, 0)
+            current_epoch = (
+                json.loads(current_binding)["admission_epoch"]
+                if protocol == 2
+                else current_binding.decode()
+            )
+            assert current_epoch == reactivated["admission_epoch"]
+            current.mark_dispatched()
+            with acquire_claude_settings_request(
+                bridge_dir, current.generation, protocol=protocol
+            ):
+                pass
+            assert current.acknowledge(current.generation)
+            if delete_again:
+                request_claude_bridge_deletion(bridge_dir, current_session)
+            config_bytes = (bridge_dir / "bridge.json").read_bytes()
+        lifecycle_bytes = lifecycle_path.read_bytes()
+        assert [path.read_bytes() for path in baselines] == baseline_bytes
+        lease.close()
+        assert [path.read_bytes() for path in baselines] == baseline_bytes
+        second.close()
+        assert baselines[0].read_bytes() == baseline_bytes[0]
+        assert not baselines[1].exists()
+        if last_owner == "terminal":
+            first.close()
+        await instances[0].close()
+        assert baselines[0].read_bytes() == baseline_bytes[0]
+        assert sum(claim.exists() for claim in claims) == 1
+        assert (bridge_dir / "bridge.json").read_bytes() == config_bytes
+        await instances[1].close()
+        if last_owner == "request":
+            assert baselines[0].read_bytes() == baseline_bytes[0]
+            first.close()
+        assert not any(claim.exists() for claim in claims)
+        for request in (first, second):
+            assert not list(bridge_dir.glob(f"claude-settings-{request.generation}*"))
+        if current is not None:
+            assert current_baseline.read_bytes() == current_bytes
+            assert lifecycle_path.read_bytes() == lifecycle_bytes
+            assert (bridge_dir / "bridge.json").read_bytes() == config_bytes
+            current.close()
+        if reactivation and not delete_again:
+            assert not any(path.exists() for path in baselines)
+            assert prune_unused_claude_settings(bridge_dir) == 0
+            request_claude_bridge_deletion(bridge_dir, current_session)
+        assert not bridge_dir.exists()
+        if reactivation:
+            assert (reactivated["incarnation"] == original_lifecycle["incarnation"]) is (
+                not malformed_lifecycle and reactivation == "same-session"
+            )
+            assert reactivated["admission_epoch"] != binding_epoch
+        assert (bridge_dir.parent / ".locks" / f"{bridge_dir.name}.lock").exists()
+        request_claude_bridge_deletion(bridge_dir, current_session)
+        assert not bridge_dir.exists()
+    finally:
+        first.close()
+        second.close()
+        lease.close()
+        for instance in instances:
+            await instance.close()
+        if current is not None:
+            current.close()
+
+
+@pytest.mark.usefixtures("_trust_tmp_bridge_parent")
+@pytest.mark.parametrize(
+    "binding",
+    [
+        None,
+        b"",
+        b"g" * 32,
+        b"0" * 31,
+        b"0" * 33,
+        b"0" * 32,
+        "legacy-bound",
+        "old-epoch-legacy-dispatch",
+        "old-epoch-dispatch-replaced",
+        "old-epoch-dispatch-symlink",
+        "old-epoch-lease-replaced",
+        "old-epoch-request-replaced",
+        "old-epoch-new-session",
+        "old-epoch-recreated-bridge",
+        "old-epoch-coerced-schema",
+        "old-epoch-coerced-identity",
+        "old-epoch-malformed-dispatch",
+        "old-epoch-deep-dispatch",
+    ],
+    ids=[
+        "legacy-no-lifecycle",
+        "legacy-empty",
+        "invalid-nonce",
+        "short",
+        "long",
+        "different-incarnation",
+        "legacy-bound",
+        "old-epoch-legacy-dispatch",
+        "old-epoch-dispatch-replaced",
+        "old-epoch-dispatch-symlink",
+        "old-epoch-lease-replaced",
+        "old-epoch-request-replaced",
+        "old-epoch-new-session",
+        "old-epoch-recreated-bridge",
+        "old-epoch-coerced-schema",
+        "old-epoch-coerced-identity",
+        "old-epoch-malformed-dispatch",
+        "old-epoch-deep-dispatch",
+    ],
+)
+def test_claude_settings_admission_preserves_unbound_live_requests(
+    tmp_path: Path, binding: bytes | str | None
+) -> None:
+    from omnigent.harnesses.claude_native.settings_generation import (
+        ClaudeSettingsRequest,
+        acquire_claude_settings_request,
+        request_claude_bridge_deletion,
+    )
+
+    bridge_dir = prepare_bridge_dir("conv_live", workspace=tmp_path)
+    with ClaudeSettingsRequest.create(bridge_dir) as request:
+        augment_claude_args((), bridge_dir=bridge_dir, settings_request=request)
+        if binding == "legacy-bound":
+            lifecycle_path = bridge_dir / ".claude-settings-lifecycle.json"
+            incarnation = json.loads(lifecycle_path.read_text())["incarnation"]
+            lifecycle_path.write_text(json.dumps({"schema": 1, "incarnation": incarnation}))
+            snapshot = {path.name: path.read_bytes() for path in bridge_dir.iterdir()}
+            with acquire_claude_settings_request(bridge_dir, request.generation):
+                pass
+            assert {path.name: path.read_bytes() for path in bridge_dir.iterdir()} == snapshot
+            return
+        request.mark_dispatched()
+        if isinstance(binding, str) and binding.startswith("old-epoch-"):
+            baseline = request.settings_path(bridge_dir)
+            dispatch = baseline.with_suffix(".dispatch.owner")
+            request_claude_bridge_deletion(bridge_dir, "conv_live")
+            prepare_bridge_dir("conv_live", workspace=tmp_path)
+            if binding == "old-epoch-legacy-dispatch":
+                dispatch.write_bytes(b"")
+            elif binding in {"old-epoch-coerced-schema", "old-epoch-coerced-identity"}:
+                claim = json.loads(dispatch.read_bytes())
+                if binding == "old-epoch-coerced-schema":
+                    claim["schema"] = True
+                else:
+                    inode = claim["owner_identities"]["request"][1]
+                    assert float(inode) == inode
+                    claim["owner_identities"]["request"][1] = float(inode)
+                dispatch.write_text(json.dumps(claim, sort_keys=True, ensure_ascii=True))
+            elif binding == "old-epoch-malformed-dispatch":
+                dispatch.write_bytes(b'{"schema":')
+            elif binding == "old-epoch-deep-dispatch":
+                dispatch.write_bytes(b"[" * 1500 + b"0" + b"]" * 1500)
+            elif binding in {"old-epoch-dispatch-replaced", "old-epoch-dispatch-symlink"}:
+                original_claim = tmp_path / "original-dispatch"
+                dispatch.rename(original_claim)
+                if binding == "old-epoch-dispatch-symlink":
+                    dispatch.symlink_to(original_claim)
+                else:
+                    dispatch.write_bytes(original_claim.read_bytes())
+            elif binding in {"old-epoch-lease-replaced", "old-epoch-request-replaced"}:
+                lock = baseline.with_suffix(
+                    ".lease.lock" if binding == "old-epoch-lease-replaced" else ".request.lock"
+                )
+                lock.rename(tmp_path / "original-lock")
+                lock.write_bytes(b"replacement-owned")
+            elif binding == "old-epoch-new-session":
+                prepare_bridge_dir("conv_other", bridge_id="conv_live", workspace=tmp_path)
+            elif binding == "old-epoch-recreated-bridge":
+                files = {path.name: path.read_bytes() for path in bridge_dir.iterdir()}
+                bridge_dir.rename(tmp_path / "original-bridge")
+                prepare_bridge_dir("conv_live", workspace=tmp_path)
+                for name, content in files.items():
+                    if name.startswith(f"claude-settings-{request.generation}"):
+                        (bridge_dir / name).write_bytes(content)
+            snapshot = {path.name: path.read_bytes() for path in bridge_dir.iterdir()}
+            with pytest.raises(ValueError, match="expired"):
+                acquire_claude_settings_request(bridge_dir, request.generation)
+            assert {path.name: path.read_bytes() for path in bridge_dir.iterdir()} == snapshot
+            return
+        assert request._request_fd is not None
+        os.ftruncate(request._request_fd, 0)
+        if binding is None:
+            (bridge_dir / ".claude-settings-lifecycle.json").unlink()
+        else:
+            assert isinstance(binding, bytes)
+            os.pwrite(request._request_fd, binding, 0)
+        snapshot = {path.name: path.read_bytes() for path in bridge_dir.iterdir()}
+        with pytest.raises(ValueError, match="expired"):
+            acquire_claude_settings_request(bridge_dir, request.generation)
+        os.fstat(request._request_fd)
+        assert {path.name: path.read_bytes() for path in bridge_dir.iterdir()} == snapshot
     assert {path.name: path.read_bytes() for path in bridge_dir.iterdir()} == snapshot
+
+
+@pytest.mark.usefixtures("_trust_tmp_bridge_parent")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "state",
+    [
+        "missing",
+        "malformed",
+        "different-incarnation",
+        "removed-bridge",
+        "claim-unlink-failure",
+        "changed-session",
+        "claim-replaced",
+        "claim-symlink",
+        "lease-replaced",
+        "changed-bridge-identity",
+        "legacy-reactivated",
+        "unknown-session-reactivated",
+        "new-session-reactivated",
+        "new-session-claim-replaced",
+        "new-session-claim-symlink",
+        "new-session-lease-replaced",
+        "new-session-request-replaced",
+    ],
+)
+async def test_claude_settings_close_preserves_uncertain_bridge_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    from omnigent.harnesses.claude_native.settings_generation import (
+        ClaudeSettingsRequest,
+        acquire_claude_settings_request,
+        request_claude_bridge_deletion,
+        settings_generation_path,
+    )
+    from omnigent.inner.terminal import TerminalInstance
+
+    bridge_dir = prepare_bridge_dir("conv_state", workspace=tmp_path)
+    request = ClaudeSettingsRequest.create(bridge_dir)
+    augment_claude_args((), bridge_dir=bridge_dir, settings_request=request)
+    private_dir = tmp_path / "terminal"
+    private_dir.mkdir()
+    instance = TerminalInstance(
+        name="claude",
+        session_key="main",
+        private_dir=private_dir,
+        socket_path=private_dir / "tmux.sock",
+    )
+    cleanup = Mock(wraps=instance.add_resource_cleanup)
+    monkeypatch.setattr(instance, "add_resource_cleanup", cleanup)
+    with acquire_claude_settings_request(bridge_dir, request.generation) as lease:
+        lease.attach(instance)
+    retained = cleanup.call_args.args[0].__self__
+    saved_fd = retained._fd
+    assert saved_fd is not None
+    saved_fds = [saved_fd, retained._bridge_fd, retained._claim_fd]
+    assert all(fd is not None for fd in saved_fds)
+    claim = retained._terminal_claim
+    assert claim is not None
+    request.close()
+    request_claude_bridge_deletion(bridge_dir, "conv_state")
+    lifecycle_path = bridge_dir / ".claude-settings-lifecycle.json"
+    lifecycle = json.loads(lifecycle_path.read_text())
+    if state == "missing":
+        lifecycle_path.unlink()
+    elif state == "malformed":
+        lifecycle_path.write_text("{")
+    elif state == "removed-bridge":
+        shutil.rmtree(bridge_dir)
+    elif state == "changed-session":
+        config_path = bridge_dir / "bridge.json"
+        config = json.loads(config_path.read_text())
+        config["active_session_id"] = "conv_other"
+        config["conversation_id"] = "conv_other"
+        config_path.write_text(json.dumps(config))
+    elif state in {
+        "legacy-reactivated",
+        "unknown-session-reactivated",
+        "new-session-reactivated",
+        "new-session-claim-replaced",
+        "new-session-claim-symlink",
+        "new-session-lease-replaced",
+        "new-session-request-replaced",
+    }:
+        if state == "legacy-reactivated":
+            lifecycle_path.write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "incarnation": lifecycle["incarnation"],
+                        "delete_for_session": "conv_state",
+                    }
+                )
+            )
+        elif state == "unknown-session-reactivated":
+            (bridge_dir / "bridge.json").unlink()
+        assert (
+            prepare_bridge_dir(
+                "conv_other" if state.startswith("new-session-") else "conv_state",
+                bridge_id="conv_state",
+                workspace=tmp_path,
+            )
+            == bridge_dir
+        )
+        assert json.loads(lifecycle_path.read_text())["incarnation"] != lifecycle["incarnation"]
+    elif state in {"claim-replaced", "claim-symlink"}:
+        claim.rename(tmp_path / "original-claim")
+        if state == "claim-replaced":
+            claim.write_text("replacement-owned")
+        else:
+            claim.symlink_to(tmp_path / "original-claim")
+    elif state == "claim-unlink-failure":
+        unlink = Path.unlink
+
+        def fail_claim_unlink(path: Path, *args, **kwargs):
+            if path == retained._terminal_claim:
+                raise OSError("claim unlink failed")
+            return unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", fail_claim_unlink)
+    elif state in {"different-incarnation", "changed-bridge-identity"}:
+        if state == "different-incarnation":
+            lifecycle["incarnation"] = "0" * 32
+        else:
+            lifecycle["bridge_identity"] = [0, 1]
+        lifecycle_path.write_text(json.dumps(lifecycle))
+    if state in {"lease-replaced", "new-session-lease-replaced"}:
+        lock_path = settings_generation_path(bridge_dir, request.generation).with_suffix(
+            ".lease.lock"
+        )
+        lock_path.rename(tmp_path / "original-lease")
+        lock_path.write_text("replacement-owned")
+        if state == "new-session-lease-replaced":
+            request_claude_bridge_deletion(bridge_dir, "conv_other")
+    elif state == "new-session-request-replaced":
+        request_path = settings_generation_path(bridge_dir, request.generation).with_suffix(
+            ".request.lock"
+        )
+        binding = request_path.read_bytes()
+        request_path.rename(tmp_path / "original-request")
+        request_path.write_bytes(binding)
+    if state in {"new-session-claim-replaced", "new-session-claim-symlink"}:
+        claim.rename(tmp_path / "original-claim")
+        if state == "new-session-claim-replaced":
+            claim.write_text("replacement-owned")
+        else:
+            claim.symlink_to(tmp_path / "original-claim")
+    snapshot = (
+        {path.name: path.read_bytes() for path in bridge_dir.iterdir()}
+        if bridge_dir.exists()
+        else None
+    )
+    if snapshot is not None and state not in {
+        "claim-unlink-failure",
+        "claim-replaced",
+        "claim-symlink",
+        "new-session-claim-replaced",
+        "new-session-claim-symlink",
+    }:
+        del snapshot[claim.name]
+    if snapshot is not None and state in {
+        "legacy-reactivated",
+        "unknown-session-reactivated",
+        "new-session-reactivated",
+    }:
+        snapshot = {
+            name: contents
+            for name, contents in snapshot.items()
+            if not name.startswith(f"claude-settings-{request.generation}")
+        }
+    try:
+        if state != "claim-unlink-failure":
+            with pytest.raises(ValueError):
+                retained.attach(instance)
+        await instance.close()
+        for fd in saved_fds:
+            assert fd is not None
+            with pytest.raises(OSError) as closed:
+                os.fstat(fd)
+            assert closed.value.errno == errno.EBADF
+        await instance.close()
+        if snapshot is None:
+            assert not bridge_dir.exists()
+        else:
+            assert {path.name: path.read_bytes() for path in bridge_dir.iterdir()} == snapshot
+        if state == "new-session-reactivated":
+            request_claude_bridge_deletion(bridge_dir, "conv_other")
+            assert not bridge_dir.exists()
+    finally:
+        request.close()
+        await instance.close()
