@@ -1435,6 +1435,7 @@ function SideChatComposer({
         outgoing,
         gridCell ? composed.replyDraft : snapshotReplyDraft({ quotes, text: trimmed }),
         childId,
+        { drainInStore: true },
       );
       return;
     }

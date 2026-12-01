@@ -1413,13 +1413,14 @@ export interface ChatActions {
    * `conversationId` targets a live conversation beside the visible one (a side chat).
    * `waitingForHost` holds it until `releaseHostHeldMessages`, for a send made
    * while the session's host is offline.
+   * `drainInStore` keeps an embedded composer's queue draining after unmount, even if active.
    */
   enqueueMessage: (
     text: string,
     files?: File[],
     replyDraft?: StoredReplyDraft,
     conversationId?: string,
-    opts?: { waitingForHost?: boolean },
+    opts?: { waitingForHost?: boolean; drainInStore?: boolean },
   ) => void;
   /** Let a conversation's messages held for an offline host flush again. */
   releaseHostHeldMessages: (conversationId: string) => void;
@@ -2625,6 +2626,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         },
       ],
     }));
+    if (opts?.drainInStore) watchEntryQueue(conversationId);
     // A message queued while the agent is idle (a race where the send routed
     // to the queue but the turn had already ended) would otherwise wait for an
     // idle edge that never comes — flush now, unless it waits for the host.
@@ -2762,8 +2764,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     const target = queueTarget(get, targetId);
     if (target === null) return;
     const s = target.state;
-    // Explicit targets may be active, but their composers can still unmount.
-    if (targetId !== undefined) {
+    if (targetId !== undefined && targetId !== get().conversationId) {
       watchEntryQueue(targetId);
     }
     // Flush once the agent loop is free to take a turn. `waiting` is NOT busy:
