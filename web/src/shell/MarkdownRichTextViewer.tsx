@@ -14,7 +14,7 @@
 //   • Comment anchors use the validated Markdown source map, with a
 //     text-offset fallback for documents the map cannot verify.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangleIcon, Check, Copy, MessageSquareOffIcon } from "lucide-react";
 import { useEditor, EditorContent } from "@tiptap/react";
 import type { Transaction } from "@tiptap/pm/state";
@@ -132,6 +132,7 @@ export function MarkdownRichTextViewer({
     beginServerCheck,
   } = useMarkdownEditorSync({
     content,
+    conversationId,
     path,
     isSettled,
     onDirtyChange,
@@ -209,10 +210,10 @@ interface InnerProps {
 }
 
 function MarkdownRichTextViewerInner({
-  content,
+  content: incomingContent,
   conversationId,
-  path,
-  canEdit,
+  path: incomingPath,
+  canEdit: editAccess,
   sessionActive,
   truncated,
   isDirty,
@@ -233,6 +234,12 @@ function MarkdownRichTextViewerInner({
   searchInputRef,
   setContentRef,
 }: InnerProps) {
+  const path = useRef(incomingPath).current;
+  const locked = path !== incomingPath;
+  const ownerContentRef = useRef(incomingContent);
+  if (!locked) ownerContentRef.current = incomingContent;
+  const content = ownerContentRef.current;
+  const canEdit = editAccess && !locked;
   const openFile = useFileViewer();
   const [isCopied, setIsCopied] = useState(false);
   const copyTimeoutRef = useRef<number>(0);
@@ -257,27 +264,16 @@ function MarkdownRichTextViewerInner({
   const fallbackSearchInputRef = useRef<HTMLInputElement>(null);
   const localSearchInputRef = searchInputRef ?? fallbackSearchInputRef;
 
-  const handleCopyContent = useCallback(() => {
-    if (!navigator?.clipboard?.writeText) return;
-    navigator.clipboard
-      .writeText(content)
-      .then(() => {
-        setIsCopied(true);
-        window.clearTimeout(copyTimeoutRef.current);
-        copyTimeoutRef.current = window.setTimeout(() => setIsCopied(false), 2000);
-      })
-      .catch(() => {
-        // ignore clipboard errors
-      });
-  }, [content]);
-
   // Baseline used to detect actual edits vs TipTap normalisation.
   const baselineRef = useRef<string | null>(null);
+  const serverBaselineRef = useRef(content);
   const endsWithNewlineRef = useRef(content.endsWith("\n"));
   // Immutable snapshots share unchanged subtrees, so dirty checks need no
   // Markdown serialization and undo can still restore a clean document.
   const baselineDocRef = useRef<Node | null>(null);
+  const documentRef = useRef<Node | null>(null);
   const savingDocRef = useRef<Node | null>(null);
+  const detachedContentRef = useRef<string | null>(null);
 
   // Gates every save path: true only after a focused editor update (a real user
   // edit). TipTap's markdown round-trip isn't byte-stable, so getMarkdown() can
@@ -289,56 +285,72 @@ function MarkdownRichTextViewerInner({
   // Lets the auto-save / dirty accessors read the live editor without
   // re-creating callbacks. Assigned after useEditor returns.
   const editorRef = useRef<ReturnType<typeof useEditor>>(null);
+  const handleCopyContent = useCallback(() => {
+    if (!navigator?.clipboard?.writeText) return;
+    const ed = editorRef.current;
+    const text =
+      locked && hasUserEditedRef.current && ed && !ed.isDestroyed
+        ? savedMarkdown(ed, endsWithNewlineRef.current)
+        : content;
+    navigator.clipboard
+      .writeText(text)
+      .then(() => {
+        setIsCopied(true);
+        window.clearTimeout(copyTimeoutRef.current);
+        copyTimeoutRef.current = window.setTimeout(() => setIsCopied(false), 2000);
+      })
+      .catch(() => {
+        // ignore clipboard errors
+      });
+  }, [content, locked]);
 
   // Live dirty check (editor vs baseline, not React state) — used by auto-save
   // to decide whether there's anything to persist. Requires a real user edit so
   // a load-time normalisation drift can never be flushed to disk.
   const isEditorDirty = useCallback(() => {
-    const ed = editorRef.current;
     return (
       hasUserEditedRef.current &&
-      ed != null &&
-      !ed.isDestroyed &&
+      ((editorRef.current && !editorRef.current.isDestroyed) ||
+        detachedContentRef.current !== null) &&
+      documentRef.current !== null &&
       baselineDocRef.current !== null &&
-      !ed.state.doc.eq(baselineDocRef.current)
+      !documentRef.current.eq(baselineDocRef.current)
     );
   }, []);
 
   const getContent = useCallback(() => {
     const ed = editorRef.current;
-    if (!ed) return "";
-    savingDocRef.current = ed.state.doc;
-    const markdown = savedMarkdown(ed, endsWithNewlineRef.current);
+    savingDocRef.current = documentRef.current;
+    const markdown =
+      ed && !ed.isDestroyed
+        ? savedMarkdown(ed, endsWithNewlineRef.current)
+        : (detachedContentRef.current ?? "");
     // Document attributes can change without changing the saved Markdown.
     // The shared save hook skips the write (and markSaved) in that case.
     if (markdown === baselineRef.current) baselineDocRef.current = savingDocRef.current;
     return markdown;
   }, []);
 
-  const markDocumentSaved = useCallback(
-    (markdown: string) => {
-      // Single-flight saves capture one snapshot; newer typing must not become
-      // the baseline when an older write finishes.
-      baselineDocRef.current = savingDocRef.current;
-      markSaved(markdown);
-    },
-    [markSaved],
-  );
+  const markDocumentSaved = useCallback(() => {
+    // Single-flight saves capture the document from the start of the write.
+    baselineDocRef.current = savingDocRef.current;
+  }, []);
 
   // All save orchestration — write mutation, pre-write conflict check, teardown
   // guard, and debounce/flush wiring — lives in the shared hook, identical to
   // the Monaco editor. This surface only supplies its own content access.
-  const { autoSave, saveDisabled, writeFile } = useEditorAutoSave({
+  const { autoSave, keepMine, ownsSyncRef, saveDisabled, writeFile } = useEditorAutoSave({
     conversationId,
-    path,
-    canEdit,
-    isDirty,
+    path: incomingPath,
+    canEdit: editAccess,
     setDirty,
     hasExternalUpdate,
-    markSaved: markDocumentSaved,
+    markSaved,
+    markLocalSaved: markDocumentSaved,
     beginServerCheck,
     dismissExternalUpdate,
     baselineRef,
+    serverBaselineRef,
     getContent,
     isEditorDirty,
   });
@@ -370,6 +382,7 @@ function MarkdownRichTextViewerInner({
       // setEditable's synthetic update). It can't have altered the markdown, so
       // re-baselining on it would only clobber an unsaved edit — skip entirely.
       if (transaction && !transaction.docChanged) return;
+      documentRef.current = ed.state.doc;
       // Only a genuine user edit should flag dirty. The first update, or any
       // update before the user focuses, is TipTap re-serialising the freshly
       // loaded doc — its markdown round-trip isn't byte-stable, so getMarkdown()
@@ -380,21 +393,32 @@ function MarkdownRichTextViewerInner({
       if (baselineDocRef.current === null || !isUserEditUpdate(ed.isFocused, transaction)) {
         baselineRef.current = savedMarkdown(ed, endsWithNewlineRef.current);
         baselineDocRef.current = ed.state.doc;
-        setDirty(false);
+        if (ownsSyncRef.current) setDirty(false);
         return;
       }
       // A focused update is a real user edit — from here a save may write.
       hasUserEditedRef.current = true;
-      setDirty(!ed.state.doc.eq(baselineDocRef.current));
+      if (ownsSyncRef.current) setDirty(!ed.state.doc.eq(baselineDocRef.current));
     },
     onCreate: ({ editor: ed }) => {
       rememberSourceBlocks(ed, content);
       // Capture baseline after the initial content has been parsed.
       baselineRef.current = savedMarkdown(ed, endsWithNewlineRef.current);
       baselineDocRef.current = ed.state.doc;
+      documentRef.current = ed.state.doc;
     },
   });
   editorRef.current = editor;
+  // A trailing save can run after TipTap destroys its editor.
+  useLayoutEffect(() => {
+    detachedContentRef.current = null;
+    return () => {
+      const ed = editorRef.current;
+      if (ed && !ed.isDestroyed && isEditorDirty()) {
+        detachedContentRef.current = savedMarkdown(ed, endsWithNewlineRef.current);
+      }
+    };
+  }, [isEditorDirty]);
 
   // Auto-save wiring: debounce on edit, flush on blur. A programmatic
   // setContentRef (emitUpdate=false) emits no "update", so we never re-save
@@ -426,13 +450,15 @@ function MarkdownRichTextViewerInner({
   useEffect(() => {
     if (!editor) return;
     setContentRef.current = (newContent: string) => {
-      if (editor.isDestroyed) return;
+      if (editor.isDestroyed || !ownsSyncRef.current) return;
       const savedScroll = scrollContainerRef.current?.scrollTop ?? 0;
+      serverBaselineRef.current = newContent;
       applyExternalMarkdown(editor, newContent);
       rememberSourceBlocks(editor, newContent);
       endsWithNewlineRef.current = newContent.endsWith("\n");
       baselineRef.current = savedMarkdown(editor, endsWithNewlineRef.current);
       baselineDocRef.current = editor.state.doc;
+      documentRef.current = editor.state.doc;
       // Programmatic replace establishes a fresh baseline — no user edits relative to it.
       hasUserEditedRef.current = false;
       setDirty(false);
@@ -445,12 +471,12 @@ function MarkdownRichTextViewerInner({
     return () => {
       setContentRef.current = null;
     };
-  }, [editor, setContentRef, setDirty, path]);
+  }, [editor, ownsSyncRef, serverBaselineRef, setContentRef, setDirty, path]);
 
   // Keep editor editable flag in sync with canEdit changes. Pass emitUpdate:
   // false so toggling editability doesn't fire a doc-less "update" (which the
   // onUpdate guard also ignores, but there's no reason to emit it at all).
-  useEffect(() => {
+  useLayoutEffect(() => {
     editor?.setEditable(canEdit, false);
   }, [editor, canEdit]);
 
@@ -563,7 +589,7 @@ function MarkdownRichTextViewerInner({
           <button
             type="button"
             className="rounded px-2 py-0.5 font-medium hover:bg-muted transition-colors"
-            onClick={dismissExternalUpdate}
+            onClick={keepMine}
           >
             Keep mine
           </button>
@@ -593,9 +619,9 @@ function MarkdownRichTextViewerInner({
         editor={editor}
         content={content}
         commentStateRef={commentStateRef}
-        comments={comments}
+        comments={locked ? [] : comments}
         isDirty={isDirty}
-        activeSelection={activeSelection}
+        activeSelection={locked ? null : activeSelection}
         onSetActiveSelection={onSetActiveSelection}
         pendingBodyRef={pendingBodyRef}
         canEdit={canEdit}

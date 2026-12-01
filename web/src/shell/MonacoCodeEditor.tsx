@@ -17,7 +17,7 @@
 
 import type { FilePosition } from "./FileViewerContext";
 import { isFilePositionPending } from "./filePositionState";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Editor, type EditorProps, type OnChange, type OnMount } from "@monaco-editor/react";
 import { AlertTriangleIcon, MessageSquareOffIcon } from "lucide-react";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
@@ -159,11 +159,18 @@ export function MonacoCodeEditor({
     dismissExternalUpdate,
     markSaved,
     beginServerCheck,
-  } = useMarkdownEditorSync({ content, path, isSettled, onDirtyChange, setContentRef });
+  } = useMarkdownEditorSync({
+    content,
+    conversationId,
+    path,
+    isSettled,
+    onDirtyChange,
+    setContentRef,
+  });
 
   return (
     <MonacoCodeEditorInner
-      key={editorKey}
+      key={`${conversationId}:${editorKey}`}
       position={position}
       content={content}
       conversationId={conversationId}
@@ -226,10 +233,10 @@ interface InnerProps extends CommentProps {
  */
 function MonacoCodeEditorInner({
   position,
-  content,
+  content: incomingContent,
   conversationId,
-  path,
-  canEdit,
+  path: incomingPath,
+  canEdit: editAccess,
   truncated,
   largeMarkdown,
   wrapLines,
@@ -251,6 +258,12 @@ function MonacoCodeEditorInner({
   pendingBodyRef,
   attachToAgent,
 }: InnerProps) {
+  const path = useRef(incomingPath).current;
+  const locked = path !== incomingPath;
+  const ownerContentRef = useRef(incomingContent);
+  if (!locked) ownerContentRef.current = incomingContent;
+  const content = ownerContentRef.current;
+  const canEdit = editAccess && !locked;
   const lang = detectLang(path);
   const monacoTheme = resolvedThemeToMonaco(useResolvedThemeMode());
 
@@ -280,17 +293,21 @@ function MonacoCodeEditorInner({
   }, [lang]);
 
   const editorInstanceRef = useRef<CodeEditorInstance | null>(null);
+  useLayoutEffect(() => {
+    editorInstanceRef.current?.updateOptions?.({ readOnly: !canEdit });
+  }, [canEdit]);
   // True once the editor instance exists; gates the comment-layer wiring.
   const [mounted, setMounted] = useState(false);
   const cancelScrollRestoreRef = useRef<(() => void) | null>(null);
   useMonacoFilePosition({
     editorRef: editorInstanceRef,
     mounted,
-    position,
+    position: locked ? undefined : position,
     cancelScrollRestoreRef,
   });
   // The last-saved content; edits are dirty when the buffer differs from it.
   const baselineRef = useRef<string | null>(content);
+  const serverBaselineRef = useRef(content);
   // The live buffer content, tracked via onChange. Auto-save reads this rather
   // than editor.getValue() so a flush-on-unmount can run after Monaco has
   // already disposed the editor instance (the child <Editor> unmounts first).
@@ -306,17 +323,17 @@ function MonacoCodeEditorInner({
   // All save orchestration — write mutation, pre-write conflict check, teardown
   // guard, and debounce/flush wiring — lives in the shared hook, identical to
   // the markdown editor. This surface only supplies its own content access.
-  const { autoSave, saveDisabled, writeFile } = useEditorAutoSave({
+  const { autoSave, keepMine, ownsSyncRef, saveDisabled, writeFile } = useEditorAutoSave({
     conversationId,
-    path,
-    canEdit,
-    isDirty,
+    path: incomingPath,
+    canEdit: editAccess,
     setDirty,
     hasExternalUpdate,
     markSaved,
     beginServerCheck,
     dismissExternalUpdate,
     baselineRef,
+    serverBaselineRef,
     getContent: () => latestContentRef.current,
     isEditorDirty,
   });
@@ -329,7 +346,7 @@ function MonacoCodeEditorInner({
   // rather than via the DOM scroll-restore hook. Held in a ref so the mount-time
   // onDidScrollChange subscription always writes the current file's key.
   const positionRef = useRef(position);
-  positionRef.current = position;
+  positionRef.current = locked ? undefined : position;
   const scrollKeyRef = useRef("");
   scrollKeyRef.current = `viewer:${conversationId}:${path}`;
 
@@ -344,7 +361,7 @@ function MonacoCodeEditorInner({
       editor
         .getModel()
         ?.setEOL(
-          content.includes("\r\n")
+          serverBaselineRef.current.includes("\r\n")
             ? monaco.editor.EndOfLineSequence.CRLF
             : monaco.editor.EndOfLineSequence.LF,
         );
@@ -363,8 +380,9 @@ function MonacoCodeEditorInner({
       // Push same-file external updates in place (preserves scroll/cursor).
       setContentRef.current = (newContent: string) => {
         const ed = editorInstanceRef.current;
-        if (!ed) return;
+        if (!ed || !ownsSyncRef.current) return;
         const viewState = ed.saveViewState();
+        serverBaselineRef.current = newContent;
         // Set the baseline before setValue so the onChange it triggers sees a
         // clean buffer and doesn't briefly flag the editor dirty.
         baselineRef.current = newContent;
@@ -383,7 +401,7 @@ function MonacoCodeEditorInner({
       );
       setMounted(true);
     },
-    [setContentRef, setDirty, content],
+    [ownsSyncRef, serverBaselineRef, setContentRef, setDirty],
   );
 
   useEffect(
@@ -427,12 +445,12 @@ function MonacoCodeEditorInner({
       const next = value ?? "";
       latestContentRef.current = next;
       const dirty = next !== baselineRef.current;
-      setDirty(dirty);
+      if (ownsSyncRef.current) setDirty(dirty);
       // Debounce an auto-save only on a real edit. A programmatic setValue (external
       // sync) re-baselines first, so this sees a clean buffer and won't schedule.
       if (dirty) autoSave.schedule();
     },
-    [setDirty, autoSave],
+    [ownsSyncRef, setDirty, autoSave],
   );
 
   // Surface the auto-save lifecycle to the FileViewer toolbar chip (this editor
@@ -478,8 +496,8 @@ function MonacoCodeEditorInner({
   const commentButton = useMonacoCommentLayer({
     editorRef: editorInstanceRef,
     mounted,
-    comments,
-    activeSelection,
+    comments: locked ? [] : comments,
+    activeSelection: locked ? null : activeSelection,
     onSetActiveSelection,
     canComment: canEdit && !isDirty,
     pendingBodyRef,
@@ -543,7 +561,7 @@ function MonacoCodeEditorInner({
             <button
               type="button"
               className="rounded px-2 py-0.5 font-medium hover:bg-muted transition-colors"
-              onClick={dismissExternalUpdate}
+              onClick={keepMine}
             >
               Keep mine
             </button>

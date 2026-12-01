@@ -28,21 +28,30 @@ export interface CodeMirrorFileEditorProps extends Omit<
 
 export function CodeMirrorFileEditor({
   content,
+  conversationId,
   path,
   isSettled,
   onDirtyChange,
   ...props
 }: CodeMirrorFileEditorProps) {
   const setContentRef = useRef<((content: string) => void) | null>(null);
-  const sync = useMarkdownEditorSync({ content, path, isSettled, onDirtyChange, setContentRef });
+  const sync = useMarkdownEditorSync({
+    content,
+    conversationId,
+    path,
+    isSettled,
+    onDirtyChange,
+    setContentRef,
+  });
   // A file switch remounts the editor; report it clean so nothing keeps waiting on its edits.
   const onDirtyChangeRef = useRef(onDirtyChange);
   onDirtyChangeRef.current = onDirtyChange;
   useEffect(() => () => onDirtyChangeRef.current?.(false), []);
   return (
     <CodeMirrorFileEditorSession
-      key={sync.editorKey}
+      key={`${conversationId}:${sync.editorKey}`}
       {...props}
+      conversationId={conversationId}
       content={content}
       path={path}
       sync={sync}
@@ -62,9 +71,9 @@ export const NO_EDIT_ACCESS_REASON = "You can view this session, but not edit it
 
 /** One editing session over one copy of the file; remounted when the file is switched. */
 function CodeMirrorFileEditorSession({
-  content,
+  content: incomingContent,
   conversationId,
-  path,
+  path: incomingPath,
   truncated,
   sync,
   setContentRef,
@@ -72,10 +81,16 @@ function CodeMirrorFileEditorSession({
   commentOptions,
   ...props
 }: SessionProps) {
+  const path = useRef(incomingPath).current;
+  const locked = path !== incomingPath;
+  const ownerContentRef = useRef(incomingContent);
+  if (!locked) ownerContentRef.current = incomingContent;
+  const content = ownerContentRef.current;
   const { isDirty, setDirty, hasExternalUpdate, markSaved, beginServerCheck } = sync;
   // A truncated buffer is never editable: saving it would cut off the rest of the file.
   const hasEditAccess = useCanEdit(conversationId);
-  const canEdit = hasEditAccess && !truncated;
+  const editAccess = hasEditAccess && !truncated;
+  const canEdit = editAccess && !locked;
   const readOnlyReason = truncated
     ? TRUNCATED_READ_ONLY_REASON
     : hasEditAccess
@@ -86,30 +101,28 @@ function CodeMirrorFileEditorSession({
   const lineBreak = useMemo(() => preferredLineBreak(content), [content]);
   // The saved text, and its lines: edits are dirty when the document differs from them.
   const baselineRef = useRef<string | null>(content);
+  const serverBaselineRef = useRef(content);
   const baselineDocumentRef = useRef<Text>(documentOf(content));
   const documentRef = useRef<Text>(baselineDocumentRef.current);
 
   const isEditorDirty = useCallback(() => !documentRef.current.eq(baselineDocumentRef.current), []);
   const getContent = useCallback(() => savedTextOf(documentRef.current, lineBreak), [lineBreak]);
-  const markSavedText = useCallback(
-    (saved: string) => {
-      baselineDocumentRef.current = documentOf(saved);
-      editorRef.current?.markSaved(saved);
-      markSaved(saved);
-    },
-    [markSaved],
-  );
-  const { autoSave, saveDisabled, writeFile } = useEditorAutoSave({
+  const markSavedText = useCallback((saved: string) => {
+    baselineDocumentRef.current = documentOf(saved);
+    editorRef.current?.markSaved(saved);
+  }, []);
+  const { autoSave, keepMine, ownsSyncRef, saveDisabled, writeFile } = useEditorAutoSave({
     conversationId,
-    path,
-    canEdit,
-    isDirty,
+    path: incomingPath,
+    canEdit: editAccess,
     setDirty,
     hasExternalUpdate,
-    markSaved: markSavedText,
+    markSaved,
+    markLocalSaved: markSavedText,
     beginServerCheck,
     dismissExternalUpdate: sync.dismissExternalUpdate,
     baselineRef,
+    serverBaselineRef,
     getContent,
     isEditorDirty,
   });
@@ -119,6 +132,8 @@ function CodeMirrorFileEditorSession({
   // A newer copy of the file, from a refresh or "Load latest", replaces a clean buffer in place.
   useEffect(() => {
     setContentRef.current = (next: string) => {
+      if (!ownsSyncRef.current) return;
+      serverBaselineRef.current = next;
       baselineRef.current = next;
       baselineDocumentRef.current = documentOf(next);
       documentRef.current = baselineDocumentRef.current;
@@ -128,7 +143,7 @@ function CodeMirrorFileEditorSession({
     return () => {
       setContentRef.current = null;
     };
-  }, [setContentRef, setDirty]);
+  }, [ownsSyncRef, setContentRef, setDirty]);
 
   const { isPending: writePending, isError: writeError, isSuccess: writeSuccess } = writeFile;
   useSaveStatusReport(
@@ -144,13 +159,13 @@ function CodeMirrorFileEditorSession({
       onChange: (doc: Text) => {
         documentRef.current = doc;
         const dirty = isEditorDirty();
-        setDirty(dirty);
+        if (ownsSyncRef.current) setDirty(dirty);
         if (dirty) autoSaveRef.current.schedule();
       },
       onSave: () => autoSaveRef.current.flush(),
       onBlur: () => autoSaveRef.current.flush(),
     }),
-    [canEdit, readOnlyReason, isEditorDirty, setDirty],
+    [canEdit, readOnlyReason, isEditorDirty, ownsSyncRef, setDirty],
   );
 
   return (
@@ -159,21 +174,24 @@ function CodeMirrorFileEditorSession({
       content={content}
       conversationId={conversationId}
       path={path}
+      position={locked ? undefined : props.position}
       truncated={truncated}
       editing={editing}
       // Offsets only match the saved file while the buffer is clean.
       commentOptions={
-        commentOptions && {
-          ...commentOptions,
-          canComment: commentOptions.canComment && !isDirty,
-        }
+        !locked && commentOptions
+          ? {
+              ...commentOptions,
+              canComment: commentOptions.canComment && !isDirty,
+            }
+          : undefined
       }
       banner={
         canEdit &&
         isDirty && (
           <EditorSyncBanner
             hasExternalUpdate={hasExternalUpdate}
-            onKeepMine={sync.dismissExternalUpdate}
+            onKeepMine={keepMine}
             onLoadLatest={sync.discardAndApplyExternal}
           />
         )

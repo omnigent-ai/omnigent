@@ -25,7 +25,16 @@ import {
 } from "@codemirror/view";
 import { reestimateWrappedHeightsOnSettledWidth } from "./wrappedHeightEstimate";
 import { HashIcon, ReplaceIcon, TextSelectIcon } from "lucide-react";
-import { type ReactNode, type RefObject, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  type ReactNode,
+  type RefObject,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
 import { FindBar } from "@/components/FindBar";
 import { OWNS_COMMAND_ENTER_ATTRIBUTE } from "@/hooks/useApproveHotkey";
@@ -498,7 +507,7 @@ export function CodeMirrorFileViewer({
     view.dispatch(documentRefresh(view, content));
   }, [content]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     viewRef.current?.dispatch({
       effects: editableCompartment.reconfigure(
         editability(editable, () => editingRef.current, path),

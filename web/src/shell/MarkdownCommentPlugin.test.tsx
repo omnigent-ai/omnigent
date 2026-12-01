@@ -1,10 +1,6 @@
 // Tests for MarkdownCommentPlugin — the comment interaction layer.
 //
-// The floating "Add comment" button is positioned from
-// window.getSelection().getRangeAt(0).getClientRects(), which jsdom returns as
-// zero-sized rects, so the button never mounts under test (the source bails on
-// a 0×0 rect). These tests therefore cover the parts that ARE deterministic in
-// jsdom:
+// The floating button needs mocked selection geometry in jsdom. Other tests cover:
 //   - the component renders no button (returns null) by default;
 //   - the state-sync effect populates commentStateRef and drives the decoration
 //     extension to render comment highlights in a real editor;
@@ -122,6 +118,30 @@ describe("MarkdownCommentPlugin render", () => {
     editor = makeEditor();
     renderPlugin();
     expect(document.querySelector("[data-add-comment-btn]")).toBeNull();
+  });
+
+  it("removes an open comment button when the editor becomes read-only", () => {
+    editor = makeEditor();
+    const props = {
+      editor,
+      content: CONTENT,
+      commentStateRef,
+      comments: [],
+      isDirty: false,
+      activeSelection: null,
+      onSetActiveSelection: vi.fn(),
+    };
+    const { rerender } = render(<MarkdownCommentPlugin {...props} canEdit />);
+    act(() => editor!.commands.setTextSelection({ from: 1, to: 5 }));
+    const selection = vi.spyOn(window, "getSelection").mockReturnValue({
+      rangeCount: 1,
+      getRangeAt: () => ({ getClientRects: () => [{ top: 50, left: 10, width: 20, height: 10 }] }),
+    } as unknown as Selection);
+    act(() => editor!.emit("selectionUpdate", { editor: editor!, transaction: editor!.state.tr }));
+    expect(document.querySelector("[data-add-comment-btn]")).not.toBeNull();
+    rerender(<MarkdownCommentPlugin {...props} canEdit={false} />);
+    expect(document.querySelector("[data-add-comment-btn]")).toBeNull();
+    selection.mockRestore();
   });
 });
 

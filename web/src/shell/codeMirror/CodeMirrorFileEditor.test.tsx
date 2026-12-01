@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { undo } from "@codemirror/commands";
+import { redo, undo } from "@codemirror/commands";
 import { EditorView } from "@codemirror/view";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as FileContentModule from "@/hooks/useFileContent";
@@ -126,6 +126,112 @@ afterEach(() => {
 });
 
 describe("CodeMirrorFileEditor saving", () => {
+  it("saves a pending edit to its owner and mounts the next session clean", async () => {
+    const saveA = vi.fn().mockResolvedValue(undefined);
+    const saveB = vi.fn().mockResolvedValue(undefined);
+    const onDirtyChange = vi.fn();
+    vi.mocked(writeHook.useWriteFileContent).mockImplementation(
+      (session) =>
+        ({
+          isPending: false,
+          isError: false,
+          isSuccess: false,
+          reset: vi.fn(),
+          mutateAsync: session === "session-a" ? saveA : saveB,
+        }) as unknown as ReturnType<typeof writeHook.useWriteFileContent>,
+    );
+    const { view, rerender } = renderEditor({ conversationId: "session-a", onDirtyChange });
+    const editorA = view();
+    type(editorA, 0, "mine ");
+    rerender({ conversationId: "session-b" });
+    await advance(1000);
+
+    expect(saveB).not.toHaveBeenCalled();
+    expect(saveA).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: `mine ${SOURCE}` });
+    expect(view()).not.toBe(editorA);
+    expect(view().state.doc.toString()).toBe(SOURCE);
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it.each([false, true])(
+    "locks the owner snapshot while the next path loads (dirty=%s)",
+    async (dirty) => {
+      const onDirtyChange = vi.fn();
+      vi.mocked(fetchFileContent).mockImplementation(async () => serverFile(CRLF_SOURCE));
+      const { view, rerender, container } = renderEditor({ content: CRLF_SOURCE, onDirtyChange });
+      const owner = view();
+      if (dirty) type(owner, 0, "// note\n");
+      const incomingComment = {
+        id: "next-comment",
+        start_index: 0,
+        end_index: 5,
+        status: "draft",
+      } as NonNullable<CodeMirrorFileEditorProps["commentOptions"]>["comments"][number];
+      rerender({
+        path: "src/next.py",
+        content: "",
+        isSettled: false,
+        commentOptions: {
+          comments: [incomingComment],
+          activeSelection: null,
+          onSetActiveSelection: vi.fn(),
+          canComment: true,
+        },
+      });
+      const dirtyCalls = onDirtyChange.mock.calls.length;
+      expect(view()).toBe(owner);
+      expect(view().contentDOM).toHaveAttribute("aria-label", `Contents of ${PATH}`);
+      expect(view().state.readOnly).toBe(true);
+      expect(container.querySelector(".cm-comment")).toBeNull();
+      act(() => {
+        undo(view());
+        redo(view());
+        fireEvent.keyDown(view().contentDOM, { key: "x" });
+        view().dispatch({ selection: { anchor: 0, head: 5 } });
+      });
+      expect(view().state.doc.toString()).toBe(
+        `${dirty ? "// note\n" : ""}${CRLF_SOURCE.replaceAll("\r\n", "\n")}`,
+      );
+      expect(onDirtyChange).toHaveBeenCalledTimes(dirtyCalls);
+      expect(
+        Object.values(usePaletteCommandsStore.getState().groups).some(
+          (group) => group.heading === "Selection",
+        ),
+      ).toBe(false);
+      await advance(1000);
+      if (dirty)
+        expect(mutateAsync).toHaveBeenCalledExactlyOnceWith({
+          path: PATH,
+          content: `// note\r\n${CRLF_SOURCE}`,
+        });
+      else expect(mutateAsync).not.toHaveBeenCalled();
+    },
+  );
+
+  it("advances the local document baseline when a write finishes while locked", async () => {
+    let finishWrite!: () => void;
+    mutateAsync.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finishWrite = resolve;
+        }),
+    );
+    vi.mocked(fetchFileContent)
+      .mockResolvedValueOnce(serverFile(SOURCE))
+      .mockResolvedValue(serverFile(`mine ${SOURCE}`));
+    const onDirtyChange = vi.fn();
+    const { view, rerender } = renderEditor({ onDirtyChange });
+    type(view(), 0, "mine ");
+    await advance(1000);
+    rerender({ path: "src/next.ts", content: "", isSettled: false });
+    await act(async () => finishWrite());
+    rerender({ path: PATH, content: `mine ${SOURCE}`, isSettled: false });
+    act(() => view().dispatch({ changes: { from: 0, to: 5 }, userEvent: "input.type" }));
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    await advance(1000);
+    expect(mutateAsync).toHaveBeenLastCalledWith({ path: PATH, content: SOURCE });
+  });
+
   it("saves an edit after a pause", async () => {
     const { view } = renderEditor();
     expect(view().contentDOM).not.toHaveAttribute("aria-readonly", "true");

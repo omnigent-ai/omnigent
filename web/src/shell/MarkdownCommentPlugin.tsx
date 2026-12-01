@@ -235,7 +235,7 @@ export function MarkdownCommentPlugin({
     setButtonPos(null);
   }, [editor, contentRef, commentStateRef]);
 
-  if (!buttonPos) return null;
+  if (!canEdit || !buttonPos) return null;
 
   return createPortal(
     <button
