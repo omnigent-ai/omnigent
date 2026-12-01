@@ -7181,6 +7181,50 @@ describe("pull request list", () => {
     expect(screen.queryByRole("list", { name: "Pull requests" })).toBeNull();
   });
 
+  describe("a row's reads in flight as it opens its PR", () => {
+    /** `session`'s read of `url`'s overview still in flight, and how many observers keep it alive. */
+    function readInFlight(client: QueryClient, url: string, session = "conv_1") {
+      const queryKey = ["pr-page-github-info", session, url];
+      void client.prefetchQuery({ queryKey, queryFn: () => new Promise<never>(() => {}) });
+      return {
+        observers: () => client.getQueryCache().find({ queryKey })!.getObserversCount(),
+        cancel: () => client.cancelQueries({ queryKey }),
+      };
+    }
+
+    it("on the new list, carry over to the page that opens for the row", async () => {
+      pageV2.set(true);
+      linkThree();
+      const onOpenPullRequest = vi.fn();
+      const { client } = renderControlled(
+        { selected: undefined, showingDetails: false, subtab: "summary" },
+        { kind: "overview", onOpenPullRequest },
+      );
+      const read = readInFlight(client, OPEN);
+      const other = readInFlight(client, MERGED);
+      const elsewhere = readInFlight(client, OPEN, "conv_2");
+      const grid = await screen.findByRole("grid", { name: "Linked pull requests" });
+      fireEvent.click(within(grid).getByText("Retry uploads"));
+      expect(onOpenPullRequest).toHaveBeenCalledWith(OPEN, expect.anything());
+      expect(read.observers()).toBe(1);
+      // Only this session's reads of the opened PR are held.
+      expect(other.observers()).toBe(0);
+      expect(elsewhere.observers()).toBe(0);
+      await Promise.all([read.cancel(), other.cancel(), elsewhere.cancel()]);
+    });
+
+    it("on the classic list, are left as they are", async () => {
+      const user = userEvent.setup();
+      linkThree();
+      const { client } = renderPanel();
+      const read = readInFlight(client, OPEN);
+      await user.click(screen.getByRole("button", { name: /^acme\/app #1/ }));
+      expect(screen.getByRole("tab", { name: "Summary" })).toBeVisible();
+      expect(read.observers()).toBe(0);
+      await read.cancel();
+    });
+  });
+
   it("says when a copy fails", async () => {
     const user = userEvent.setup();
     linkThree();
