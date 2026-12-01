@@ -416,7 +416,8 @@ def test_parse_valid_daytona_config_builds_parameterized_factory(
     The documented daytona YAML shape parses into a config whose
     factory constructs Daytona launchers carrying the configured image
     and env-passthrough names, sizing, auto-delete and named secrets,
-    with the daytona token TTL (no platform lifetime cap; 7-day policy bound).
+    with the daytona token TTL (a 7-day policy bound, since the launcher
+    sets no Daytona ttl_minutes).
     """
     cfg = parse_sandbox_config(
         {

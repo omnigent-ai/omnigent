@@ -87,9 +87,9 @@ Running multiple sandboxes against one server? Pass a unique
 (owner, name), and sandboxes that share a hostname collide.
 
 Sandboxes are disposable. When your code changes, create a new one —
-and delete the old one (Daytona sandboxes have no lifetime cap, and
-the CLI flow disables idle auto-stop, so abandoned sandboxes keep
-billing until removed via the
+and delete the old one (Omnigent creates Daytona sandboxes without a
+`ttl_minutes` lifetime, and the CLI flow disables idle auto-stop, so
+abandoned sandboxes keep billing until removed via the
 [dashboard](https://app.daytona.io) or `daytona-v0 delete <id>`).
 
 > [!NOTE]
@@ -281,7 +281,9 @@ the Modal guide.
 
 ## Lifecycle notes
 
-- **No platform lifetime cap.** Unlike Modal's 24-hour limit, Daytona
+- **No lifetime cap by default.** Unlike Modal's fixed 24-hour limit,
+  Daytona destroys a sandbox on a timer only when it is created with
+  the optional `ttl_minutes`, which Omnigent never sets, so its
   sandboxes run until deleted. Omnigent disables Daytona's 15-minute
   idle auto-stop at provision time (a session host must survive gaps
   between turns) unless [`auto_stop_minutes`](#server-managed-sandboxes)

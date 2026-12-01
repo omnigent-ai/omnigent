@@ -319,8 +319,11 @@ _ONLINE_POLL_INTERVAL_S = 1.0
 # Modal's 24h sandbox cap plus an hour of slack.
 MODAL_MANAGED_TOKEN_TTL_S = 25 * 3600
 
-# Daytona has no platform lifetime cap. Seven days bounds disconnected
-# credentials while authenticated heartbeats keep active sandboxes usable.
+# Daytona supports an optional ttl_minutes hard-destroy timer, but this
+# launcher never sets it, so Daytona does not enforce a lifetime cap on
+# sandboxes it creates (unlike Modal's hard 24h cap or Blaxel's 24h
+# default). Seven days bounds disconnected credentials while authenticated
+# heartbeats keep active sandboxes usable.
 DAYTONA_MANAGED_TOKEN_TTL_S = 7 * 24 * 3600
 
 # The blaxel launch-token TTL is NOT a constant: Blaxel reaps a sandbox at its

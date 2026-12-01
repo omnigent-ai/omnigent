@@ -20,7 +20,9 @@ before ``stream_exec`` would ever run.
 
 Platform notes that shape this launcher:
 
-- **No hard lifetime cap, but idle auto-stop.** Daytona stops sandboxes
+- **No lifetime cap by default, but idle auto-stop.** Daytona destroys a
+  sandbox on a timer only when it is created with the optional
+  ``ttl_minutes``, which this launcher never sets. It does stop sandboxes
   after 15 idle minutes BY DEFAULT — fatal for a session host that may
   sit between turns — so :meth:`DaytonaSandboxLauncher.provision`
   disables auto-stop unless ``sandbox.daytona.auto_stop_minutes`` opts in
