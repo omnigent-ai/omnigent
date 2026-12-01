@@ -321,9 +321,12 @@ async def test_supervisor_closes_gateway_when_real_child_exits(monkeypatch, tmp_
         workspace_id="1234567890123456",
         resolve=lambda: "token",
     )
+    discovery_kwargs: dict = {}
     monkeypatch.setattr(gateway_module, "databricks_token_source", lambda _: source)
     monkeypatch.setattr(
-        gateway_module, "discover_databricks_gemini_models", lambda *a, **k: ("model",)
+        gateway_module,
+        "discover_databricks_gemini_models",
+        lambda *args, **kwargs: discovery_kwargs.update(kwargs) or ("model",),
     )
     monkeypatch.setenv("DATABRICKS_TOKEN", "private-ambient-token")
     monkeypatch.setenv("DATABRICKS_CLIENT_SECRET", "private-ambient-secret")
@@ -347,6 +350,7 @@ else:
 sys.exit(7)
 """
     assert await run("test", [sys.executable, "-c", child_code, str(endpoint_file)]) == 7
+    assert discovery_kwargs == {"workspace_id": "1234567890123456"}
     async with httpx.AsyncClient(trust_env=False, timeout=1) as client:
         with pytest.raises(httpx.ConnectError):
             await client.get(endpoint_file.read_text())
@@ -531,10 +535,15 @@ async def test_gateway_failure_is_sanitized(failure, caplog):
             raise ValueError("private-auth-marker")
         return "fake-token"
 
+    transport_calls: list[httpx.Request] = []
+
     def upstream_request(request):
+        transport_calls.append(request)
         raise httpx.ConnectError("private-transport-marker", request=request)
 
-    source = SimpleNamespace(workspace_url="https://workspace.example", resolve=token)
+    source = SimpleNamespace(
+        workspace_url="https://workspace.example", workspace_id=None, resolve=token
+    )
     async with httpx.AsyncClient(transport=httpx.MockTransport(upstream_request)) as upstream:
         gateway = GeminiDatabricksGateway(source, ("system.ai.gemini-3-1-pro",), upstream)
         async with httpx.AsyncClient(
@@ -550,6 +559,7 @@ async def test_gateway_failure_is_sanitized(failure, caplog):
     assert "databricks auth login" in caplog.text
     assert "private-" not in caplog.text + response.text
     assert not any(record.exc_info for record in caplog.records)
+    assert len(transport_calls) == (0 if failure == "token" else 1)
 
 
 @pytest.mark.parametrize("expected_error", [False, True])
