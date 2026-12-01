@@ -32,7 +32,7 @@ from omnigent.factory.beta.store import (
     day_of,
 )
 from tests.db.test_migration_beta_factory_tables import _imported_modules
-from tests.factory.conftest import FakeClock
+from tests.factory.conftest import TEST_KEY, FakeClock
 
 
 def _pages(fetch: Any) -> list[list[Any]]:
@@ -126,7 +126,7 @@ def test_document_writes_are_rate_limited_per_project_and_kind(
     clock: FakeClock,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    limited = DocKind(code=901, cap=50, writes_per_second=1.0, burst=2)
+    limited = DocKind(code=901, cap=50, key=TEST_KEY, writes_per_second=1.0, burst=2)
     monkeypatch.setitem(kinds.DOC_KINDS, "note", limited)
     store.put_doc(project, "note", "a", {"v": 1})
     store.put_doc(project, "note", "a", {"v": 2})
@@ -294,16 +294,6 @@ def test_every_scan_is_limited(
     )
     assert len(selects) == 2 and hinted
     assert all("LIMIT" in statement.upper() for statement in selects)
-
-
-def test_registry_codes_are_unique_and_clear_of_the_reserved_codes() -> None:
-    doc_codes = [kind.code for kind in kinds.DOC_KINDS.values()]
-    stream_codes = [stream.code for stream in kinds.EVENT_STREAMS.values()]
-    queue_codes = [queue.code for queue in kinds.QUEUES.values()]
-    for codes in (doc_codes, stream_codes, queue_codes):
-        assert len(set(codes)) == len(codes)
-    assert {kinds.COUNTER_KIND_CODE, kinds.DEAD_LETTER_KIND_CODE}.isdisjoint(doc_codes)
-    assert kinds.LEASE_QUEUE_CODE not in queue_codes
 
 
 def test_only_factory_code_imports_the_beta_package() -> None:

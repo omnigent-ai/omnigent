@@ -57,11 +57,14 @@ from omnigent.factory.beta.kinds import (
     DEAD_LETTER_KIND_CODE,
     DOC_KINDS,
     EVENT_STREAMS,
+    ID,
     LEASE_QUEUE_CODE,
     QUEUES,
+    REVISION,
     DocKind,
     EventStream,
     WorkQueue,
+    key_format,
 )
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
@@ -103,8 +106,12 @@ _HINT = "/*+ MAX_EXECUTION_TIME(1000) */"
 _TOTAL_KEY = b"total"
 _DAY_SECONDS = 86_400
 
+# Keyed by the item's queue code, then its id.
 _DEAD_LETTERS = DocKind(
-    code=DEAD_LETTER_KIND_CODE, cap=DEAD_LETTER_CAP, ttl_days=DEAD_LETTER_TTL_DAYS
+    code=DEAD_LETTER_KIND_CODE,
+    cap=DEAD_LETTER_CAP,
+    key=key_format(REVISION, ID),
+    ttl_days=DEAD_LETTER_TTL_DAYS,
 )
 
 _ItemT = TypeVar("_ItemT")

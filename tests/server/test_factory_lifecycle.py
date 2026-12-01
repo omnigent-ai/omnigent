@@ -42,6 +42,7 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.access import LEVEL_MANAGE, DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests.factory.conftest import TEST_KEY
 
 OWNER = "owner@example.com"
 MANAGER = "manager@example.com"
@@ -83,7 +84,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
 
 @pytest.fixture
 def beta_doc_kind(monkeypatch: pytest.MonkeyPatch) -> str:
-    monkeypatch.setitem(kinds.DOC_KINDS, TEST_KIND, DocKind(code=250, cap=10))
+    monkeypatch.setitem(kinds.DOC_KINDS, TEST_KIND, DocKind(code=250, cap=10, key=TEST_KEY))
     return TEST_KIND
 
 
