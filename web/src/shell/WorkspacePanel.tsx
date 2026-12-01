@@ -928,6 +928,7 @@ export function RailTerminalView({
  * shell keeps single-source-of-truth over file/terminal/panel state.
  */
 interface WorkspacePanelProps {
+  browserActive?: boolean;
   /** Keep the panel and its viewers inside an independently scoped grid workspace. */
   contained?: boolean;
   /** Whether app-wide workspace hotkeys act here; a grid sets it on its selected cell. */
@@ -1147,6 +1148,7 @@ interface ReturnPoint {
  */
 function WorkspacePanelImpl({
   conversationId,
+  browserActive = true,
   contained = false,
   keyboardTarget = !contained,
   sessionHarness,
@@ -2616,7 +2618,7 @@ function WorkspacePanelImpl({
                 key={browsers.viewId}
                 conversationId={browsers.viewId!}
                 agentBrowser={browsers.agentBrowser}
-                active={open}
+                active={open && browserActive}
                 focus={browserFocus?.viewId === browsers.viewId ? browserFocus.target : null}
                 onFocused={clearBrowserFocus}
                 className="min-h-0 flex-1"

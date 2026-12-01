@@ -4128,6 +4128,22 @@ describe("Right workspace card visibility", () => {
   );
 
   it("restores each Canvas card's saved Workspace choice", async () => {
+    const browserSetActive = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal("omnigentDesktop", {
+      kind: "electron",
+      browserSetActive,
+      browserOpenOrNavigate: vi.fn(),
+      browserHasView: vi.fn().mockResolvedValue({ exists: true }),
+    });
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+    writeSessionWorkspaceState("conv_first", {
+      open: false,
+      rightRailTab: "browser",
+      openBrowsers: ["docs"],
+      selectedBrowserId: "docs",
+    });
     useEnvironmentMock.mockReturnValue({
       data: { available: true, root: null, home: null },
       isLoading: false,
@@ -4158,10 +4174,17 @@ describe("Right workspace card visibility", () => {
     expect(screen.queryByRole("complementary", { name: "Workspace" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
     expect(screen.getByRole("complementary", { name: "Workspace" })).toBeInTheDocument();
+    await waitFor(() =>
+      expect(browserSetActive).toHaveBeenCalledWith(browserViewId("conv_first", "docs")),
+    );
+    browserSetActive.mockClear();
     fireEvent.click(screen.getByRole("link", { name: "Second card" }));
     expect(screen.queryByRole("complementary", { name: "Workspace" })).toBeNull();
     fireEvent.click(screen.getByRole("link", { name: "First card" }));
     expect(screen.getByRole("complementary", { name: "Workspace" })).toBeInTheDocument();
+    await waitFor(() =>
+      expect(browserSetActive).toHaveBeenLastCalledWith(browserViewId("conv_first", "docs")),
+    );
     expect(screen.getByText("canvas board")).toBe(board);
 
     fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));

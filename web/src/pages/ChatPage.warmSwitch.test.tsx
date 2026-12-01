@@ -1309,6 +1309,32 @@ describe("warm switch panel mask", () => {
     expect(screen.getByText("Loading workspace…")).toBeInTheDocument();
   });
 
+  it("deactivates the outgoing browser behind an open warm-switch mask", async () => {
+    writeSessionWorkspaceState("conv_a", {
+      open: true,
+      rightRailTab: "browser",
+      openBrowsers: ["docs"],
+      selectedBrowserId: "docs",
+    });
+    writeSessionWorkspaceState("conv_b", { open: true });
+    const browserSetActive = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal("omnigentDesktop", {
+      kind: "electron",
+      browserSetActive,
+      browserOpenOrNavigate: vi.fn(),
+      browserHasView: vi.fn().mockResolvedValue({ exists: true }),
+    });
+    renderHeaderPage(false, []);
+    await waitFor(() => expect(browserSetActive).toHaveBeenCalledWith("browser-tab:conv_a:docs"));
+    expect(
+      document.querySelector('[data-native-browser-view="browser-tab:conv_a:docs"]'),
+    ).not.toBeNull();
+    browserSetActive.mockClear();
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    expect(browserSetActive).toHaveBeenCalledWith(null);
+    expect(document.querySelector("[data-native-browser-view]")).toBeNull();
+  });
+
   it("suppresses the native browser view while masked and restores it after", async () => {
     const browserSetSuppressed = vi.fn().mockResolvedValue({ ok: true });
     vi.stubGlobal("omnigentDesktop", { browserSetSuppressed });
