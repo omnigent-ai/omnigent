@@ -46,6 +46,7 @@ export interface SessionCommandFacts {
   nestable: boolean;
   /** Its runner may still be running. */
   stoppable: boolean;
+  resumable: boolean;
   /** A new window can show it: windows open here, and this one doesn't show it on its own. */
   canOpenWindow: boolean;
   /** Why Fork can't run here, if it can't. */
@@ -99,6 +100,7 @@ export const OWNER_ONLY_REASONS = {
   share: "Only the session owner can share this session",
   rename: "Only the session owner can rename this session",
   stop: "Only the session owner can stop this session",
+  resume: "Only the session owner can resume this session",
   archive: "Only the session owner can archive this session",
   unarchive: "Only the session owner can unarchive this session",
 } as const;
@@ -125,6 +127,7 @@ const KEYWORDS: Record<SessionCommandId, readonly string[]> = {
   "move-to-project": ["project", "folder", "file", "move"],
   "move-to-nest": ["nest", "family", "group", "unnest", "remove from nest"],
   stop: ["terminate", "kill", "runner", "halt"],
+  resume: ["start", "relaunch", "wake", "runner"],
   archive: ["hide", "done"],
   unarchive: ["restore", "unhide"],
   delete: ["remove", "trash"],
@@ -204,6 +207,7 @@ const LABELS: Record<SessionCommandId, string> = {
   "move-to-project": "Add to project",
   "move-to-nest": "Move to nest",
   stop: "Stop session",
+  resume: "Resume session",
   archive: "Archive",
   unarchive: "Unarchive",
   delete: "Delete",
@@ -253,6 +257,8 @@ function availabilityOf(id: SessionCommandId, facts: SessionCommandFacts): Comma
       return when(owner && facts.nestable, AVAILABLE);
     case "stop":
       return when(facts.stoppable, ownerOnly(facts, OWNER_ONLY_REASONS.stop));
+    case "resume":
+      return when(facts.resumable, ownerOnly(facts, OWNER_ONLY_REASONS.resume));
     case "archive":
       return when(!facts.archived, ownerOnly(facts, OWNER_ONLY_REASONS.archive));
     case "unarchive":
@@ -354,6 +360,7 @@ export const SESSION_COMMAND_PICKS: Partial<Record<SessionCommandId, SessionComm
     "Move to nest",
   ),
   stop: pick("Stop a Session…", "Stop which session?", "Stop"),
+  resume: pick("Resume a Session…", "Resume which session?", "Resume"),
   archive: pick("Archive a Session…", "Archive which session?", "Archive"),
   unarchive: pick("Unarchive a Session…", "Unarchive which session?", "Unarchive", {
     includesArchived: true,

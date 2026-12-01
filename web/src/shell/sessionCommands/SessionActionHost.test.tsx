@@ -55,6 +55,7 @@ vi.mock("@/hooks/useConversations", async (importOriginal) => {
 // The server's answers to Stop, Leave and an automation's delete, which each test settles.
 const server = vi.hoisted(() => ({
   stopSession: vi.fn(),
+  retrySession: vi.fn(),
   revokePermission: vi.fn(),
   deleteScheduledTask: vi.fn(),
 }));
@@ -65,6 +66,7 @@ vi.mock("@/lib/scheduledTasksApi", async (importOriginal) => ({
 vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SessionsApiModule>()),
   stopSession: server.stopSession,
+  retrySession: server.retrySession,
 }));
 vi.mock("@/lib/permissionsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof PermissionsApiModule>()),
@@ -167,6 +169,23 @@ function deferred() {
 }
 
 describe("SessionActionHost", () => {
+  it.each([true, false])(
+    "resumes from the palette only if the host is online: %s",
+    async (online) => {
+      if (online) server.retrySession.mockResolvedValueOnce({ queued: false, recovered: true });
+      renderHost();
+      act(() =>
+        requestSessionAction(
+          { ...SESSION, host_id: "h1", runner_id: "r1", runner_online: false, host_online: online },
+          "resume",
+        ),
+      );
+      if (online)
+        await waitFor(() => expect(server.retrySession).toHaveBeenCalledExactlyOnceWith("c1"));
+      else expect(server.retrySession).not.toHaveBeenCalled();
+    },
+  );
+
   it("pins through the row menu's write", () => {
     renderHost();
     act(() => requestSessionAction(SESSION, "pin"));

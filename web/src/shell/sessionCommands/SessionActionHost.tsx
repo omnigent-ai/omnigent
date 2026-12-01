@@ -152,6 +152,9 @@ function SessionActionRunner({
       case "stop":
         run.setStopOpen(true);
         return;
+      case "resume":
+        run.runResume();
+        return;
       case "archive":
         run.runArchive();
         return;

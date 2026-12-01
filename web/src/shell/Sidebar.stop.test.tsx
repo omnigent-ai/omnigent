@@ -12,8 +12,10 @@ vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
 // ConversationRow in Sidebar.tsx.
 
 import type * as RunnerHealthProviderModule from "@/hooks/RunnerHealthProvider";
+import type * as SessionsApiModule from "@/lib/sessionsApi";
+import type * as ToastModule from "@/components/ui/toast";
 
-import { cleanup, fireEvent, screen } from "@testing-library/react";
+import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 
 // Controllable stop mutation + runner-liveness lookup, declared via
 // vi.hoisted so the vi.mock factories can reference them. The dialog reads
@@ -22,6 +24,9 @@ import { cleanup, fireEvent, screen } from "@testing-library/react";
 const mocks = vi.hoisted(() => ({
   stop: { mutate: vi.fn(), reset: vi.fn(), isPending: false, isError: false },
   runnerOnline: vi.fn<(id: string | undefined) => boolean | undefined>(() => undefined),
+  hostOnline: vi.fn<() => boolean | undefined>(() => true),
+  retrySession: vi.fn(),
+  showToast: vi.fn(),
 }));
 
 vi.mock("@/hooks/useConversations", async () => {
@@ -35,6 +40,17 @@ vi.mock("@/hooks/useConversations", async () => {
 vi.mock("@/hooks/RunnerHealthProvider", async (importOriginal) => ({
   ...(await importOriginal<typeof RunnerHealthProviderModule>()),
   useSessionRunnerOnline: (id: string | undefined) => mocks.runnerOnline(id),
+  useSessionHostOnline: mocks.hostOnline,
+  useRunnerHealthRegistration: () => new Map(),
+}));
+
+vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof SessionsApiModule>()),
+  retrySession: mocks.retrySession,
+}));
+vi.mock("@/components/ui/toast", async (importOriginal) => ({
+  ...(await importOriginal<typeof ToastModule>()),
+  showToast: mocks.showToast,
 }));
 
 vi.mock("@/components/PermissionsModal", () => ({ PermissionsModal: () => null }));
@@ -44,6 +60,7 @@ vi.mock("@/components/PermissionsModal", () => ({ PermissionsModal: () => null }
 vi.mock("@/lib/serverOrigin", () => ({ isCurrentServerLocal: () => false }));
 
 import { type Conversation, useConversations } from "@/hooks/useConversations";
+import { writeSessionFilter } from "@/lib/sessionFilterPreferences";
 
 const useConvMock = vi.mocked(useConversations);
 
@@ -72,15 +89,116 @@ function openKebab() {
 }
 
 beforeEach(() => {
+  writeSessionFilter("mine");
   mocks.stop.mutate.mockReset();
   mocks.stop.reset.mockReset();
   mocks.stop.isPending = false;
   mocks.runnerOnline.mockReset();
   mocks.runnerOnline.mockReturnValue(undefined);
+  mocks.hostOnline.mockReset().mockReturnValue(true);
+  mocks.retrySession.mockReset().mockResolvedValue({ queued: false, recovered: true });
+  mocks.showToast.mockReset();
 });
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
+});
+
+describe("sidebar Resume session item", () => {
+  it.each([
+    ["stopped", false, true, false, true],
+    ["running", true, true, false, false],
+    ["host offline", false, false, false, false],
+    ["archived", false, true, true, false],
+  ])("gates Resume for %s", (_name, runner, host, archived, visible) => {
+    mocks.runnerOnline.mockReturnValue(runner);
+    mocks.hostOnline.mockReturnValue(host);
+    mockConversations([{ ...HOST_SPAWNED, archived }]);
+    if (archived) writeSessionFilter("archived");
+    renderSidebar();
+    openKebab();
+    expect(!!screen.queryByTestId("resume-conversation")).toBe(visible);
+    if (visible) expect(screen.queryByTestId("stop-conversation")).toBeNull();
+  });
+
+  it("sends only a retry event, not a message", async () => {
+    const actual = await vi.importActual<typeof SessionsApiModule>("@/lib/sessionsApi");
+    mocks.retrySession.mockImplementationOnce(actual.retrySession);
+    mocks.runnerOnline.mockReturnValue(false);
+    mockConversations([HOST_SPAWNED]);
+    renderSidebar();
+    openKebab();
+    const fetchMock = vi.fn(
+      async (_url: RequestInfo | URL, _init?: RequestInit) =>
+        new Response(JSON.stringify({ queued: false, recovered: true }), { status: 202 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    fireEvent.click(screen.getByTestId("resume-conversation"));
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.some(([url]) => String(url).includes("/v1/sessions/conv_1/events")),
+      ).toBe(true),
+    );
+    const events = fetchMock.mock.calls
+      .filter(([url]) => String(url).includes("/v1/sessions/conv_1/events"))
+      .map(([, init]) => JSON.parse(String(init?.body)));
+    expect(events).toEqual([{ type: "retry_session", data: {} }]);
+  });
+
+  it("prevents a second resume while the first is pending", async () => {
+    let finish!: (result: { queued: boolean; recovered: boolean }) => void;
+    mocks.retrySession.mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    mocks.runnerOnline.mockReturnValue(false);
+    mockConversations([HOST_SPAWNED]);
+    renderSidebar();
+    openKebab();
+    fireEvent.click(screen.getByTestId("resume-conversation"));
+    openKebab();
+    const item = screen.getByTestId("resume-conversation");
+    expect(item).toHaveAttribute("data-disabled");
+    fireEvent.click(item);
+    expect(mocks.retrySession).toHaveBeenCalledOnce();
+    finish({ queued: false, recovered: true });
+    await waitFor(() => expect(item).not.toHaveAttribute("data-disabled"));
+  });
+
+  it.each([
+    ["failed", new Error("host offline"), "Couldn't resume the session: host offline"],
+    ["already connected", null, "The session is already connected."],
+  ])("reports %s", async (_name, error, message) => {
+    if (error) mocks.retrySession.mockRejectedValueOnce(error);
+    else mocks.retrySession.mockResolvedValueOnce({ queued: false, recovered: false });
+    mocks.runnerOnline.mockReturnValue(false);
+    mockConversations([HOST_SPAWNED]);
+    renderSidebar();
+    openKebab();
+    fireEvent.click(screen.getByTestId("resume-conversation"));
+    await waitFor(() => expect(mocks.showToast).toHaveBeenCalledWith(message));
+  });
+
+  it("disables Resume and explains why for a non-owner", async () => {
+    mocks.runnerOnline.mockReturnValue(false);
+    mockConversations([{ ...HOST_SPAWNED, owner: "other@example.com" }]);
+    renderSidebar();
+    fireEvent.pointerDown(screen.getByTestId("session-filter"), {
+      button: 0,
+      ctrlKey: false,
+      pointerType: "mouse",
+    });
+    fireEvent.click(screen.getByTestId("session-filter-shared"));
+    openKebab();
+    const item = screen.getByTestId("resume-conversation");
+    expect(item).toHaveAttribute("data-disabled");
+    fireEvent.focus(item.parentElement!);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      "Only the session owner can resume this session",
+    );
+  });
 });
 
 describe("sidebar Stop session item", () => {

@@ -4,7 +4,11 @@
 import { useContext, useMemo } from "react";
 import { useIsMutating } from "@tanstack/react-query";
 
-import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
+import {
+  useRunnerHealthRegistration,
+  useSessionHostOnline,
+  useSessionRunnerOnline,
+} from "@/hooks/RunnerHealthProvider";
 import { type Conversation, useProjects } from "@/hooks/useConversations";
 import { useActiveRootSessionId } from "@/hooks/useSession";
 import { useSessionActionRestrictions } from "@/hooks/useSessionActionRestrictions";
@@ -19,7 +23,7 @@ import { isIndentedSibling, isSessionPinned } from "@/lib/sessionFamilies";
 import { PIN_WRITE_MUTATION_KEY, PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
 import { isInMutedProject, isSessionMuted, useMutedProjects } from "@/lib/sessionMute";
 import { isOwnSessionWindow } from "@/lib/sessionWindow";
-import { isSessionStoppable } from "@/lib/sessionStop";
+import { isSessionResumable, isSessionStoppable } from "@/lib/sessionStop";
 import { PinCapacityContext } from "@/lib/sidebarConfig";
 
 import { useCommandContext } from "../commandContext";
@@ -36,7 +40,14 @@ export function useSessionCommandFacts(
   const atPinCapacity = useContext(PinCapacityContext);
   const pinnedRows = useContext(SidebarDataContext)?.pinned.data?.conversations;
   const pinSaving = useIsMutating({ mutationKey: PIN_WRITE_MUTATION_KEY }) > 0;
-  const runnerOnline = useSessionRunnerOnline(sessionId ?? undefined);
+  const runnerOnline =
+    useSessionRunnerOnline(sessionId ?? undefined) ?? conversation?.runner_online ?? undefined;
+  const hostOnline = useSessionHostOnline(sessionId ?? undefined) ?? conversation?.host_online;
+  const healthSessions = useMemo(
+    () => (conversation?.host_id && !conversation.provisional ? [{ id: conversation.id }] : []),
+    [conversation?.id, conversation?.host_id, conversation?.provisional],
+  );
+  useRunnerHealthRegistration(healthSessions);
   const { forkDisabledReason } = useSessionActionRestrictions(sessionId, conversation);
   const routedSessionId = useCommandContext().session?.id ?? null;
   const routedRoot = useActiveRootSessionId(routedSessionId);
@@ -61,6 +72,14 @@ export function useSessionCommandFacts(
       null;
     // The open session's dot shows only once it's explicitly marked unread, as on its row.
     const active = routedRoot === conversation.id;
+    const lifecycle = {
+      labels: conversation.labels,
+      hostId: conversation.host_id,
+      runnerId: conversation.runner_id,
+      archived: conversation.archived === true,
+      runnerOnline,
+      hostOnline,
+    };
     return {
       provisional: conversation.provisional === true,
       owner,
@@ -86,12 +105,8 @@ export function useSessionCommandFacts(
         serverInfo.session_nest_moves === true &&
         conversation.archived !== true &&
         conversation.parent_session_id == null,
-      stoppable:
-        isSessionStoppable({
-          labels: conversation.labels,
-          hostId: conversation.host_id,
-          runnerId: conversation.runner_id,
-        }) && runnerOnline !== false,
+      stoppable: isSessionStoppable(lifecycle) && runnerOnline !== false,
+      resumable: isSessionResumable(lifecycle),
       // As the row menu offers it: not in the window that shows this session by itself.
       canOpenWindow:
         windowsOpen && !isOwnSessionWindow(conversation.id, routedSessionId ?? undefined),
@@ -115,6 +130,7 @@ export function useSessionCommandFacts(
     readState.explicitlyUnread,
     serverInfo,
     runnerOnline,
+    hostOnline,
     forkDisabledReason,
     windowsOpen,
     routedSessionId,

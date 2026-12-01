@@ -71,6 +71,7 @@ import {
   ClockIcon,
   ClockPlusIcon,
   CircleAlertIcon,
+  CirclePlayIcon,
   CircleStopIcon,
   CornerDownRightIcon,
   FolderGit2Icon,
@@ -274,10 +275,14 @@ import { consumeProjectRename, useProjectActionStore } from "./projectCommands/p
 import { ProjectRowIcon } from "./ProjectPicker";
 import { EmojiPicker } from "@/components/ProjectIconPicker";
 import { SessionStateBadge } from "@/components/SessionStateBadge";
-import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
+import {
+  useRunnerHealthRegistration,
+  useSessionHostOnline,
+  useSessionRunnerOnline,
+} from "@/hooks/RunnerHealthProvider";
 import { useActiveRootSessionId } from "@/hooks/useSession";
 import { stateAsOf } from "@/hooks/useSessionPullRequests";
-import { isSessionStoppable } from "@/lib/sessionStop";
+import { isSessionResumable, isSessionStoppable } from "@/lib/sessionStop";
 import { SidebarEditRow } from "./SidebarEditRow";
 import { USER_SESSION_TITLE_MAX_CHARS } from "@/lib/sessionTitles";
 import { isInClosedSidebar, registerSidebarRename } from "./sidebarRename";
@@ -5570,6 +5575,9 @@ export function ConversationMenuItems({
   sharingOff,
   isSingleUser,
   canStop,
+  canResume,
+  resumePending = false,
+  runResume,
   canMarkUnread,
   currentProject,
   onTogglePinned,
@@ -5607,6 +5615,9 @@ export function ConversationMenuItems({
   // with), rather than disabling it like sharingOff does.
   isSingleUser: boolean;
   canStop: boolean;
+  canResume: boolean;
+  resumePending?: boolean;
+  runResume: () => void;
   // Whether "Mark as unread" applies: any row not already showing the
   // unread dot (the active thread and running sessions included).
   canMarkUnread: boolean;
@@ -5632,6 +5643,21 @@ export function ConversationMenuItems({
   /** The neighbours Move up/down swap with in the Custom order. */
   reorder?: { previousId?: string; nextId?: string };
 }) {
+  // A background row's stream liveness can be stale after its runner stops.
+  const healthSessions = useMemo(
+    () =>
+      !isArchived && !conversation.provisional && conversation.host_id && conversation.runner_id
+        ? [{ id: conversation.id }]
+        : [],
+    [
+      conversation.id,
+      conversation.provisional,
+      conversation.host_id,
+      conversation.runner_id,
+      isArchived,
+    ],
+  );
+  useRunnerHealthRegistration(healthSessions);
   const info = useServerInfo();
   useMutedProjects();
   const isMuted = isSessionMuted(conversation);
@@ -5985,9 +6011,6 @@ export function ConversationMenuItems({
             </C.SubContent>
           </C.Sub>
         ))}
-      {/* Stop / Archive / Delete are grouped at the bottom, below a
-          divider: lifecycle-ending actions separated from the everyday
-          ones above. */}
       <C.Separator />
       {/* Stop session — only on stoppable sessions whose runner isn't
         already known-offline (canStop). Owner-gated like Delete:
@@ -6015,6 +6038,32 @@ export function ConversationMenuItems({
             </TooltipTrigger>
             <TooltipContent side="left">
               Only the session owner can stop this session
+            </TooltipContent>
+          </Tooltip>
+        ))}
+      {canResume &&
+        (isOwner ? (
+          <C.Item
+            className="mobile-touch-target"
+            data-testid="resume-conversation"
+            disabled={resumePending}
+            onSelect={runResume}
+          >
+            <CirclePlayIcon className="size-3.5" />
+            Resume session
+          </C.Item>
+        ) : (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <div>
+                <C.Item className="mobile-touch-target" data-testid="resume-conversation" disabled>
+                  <CirclePlayIcon className="size-3.5" />
+                  Resume session
+                </C.Item>
+              </div>
+            </TooltipTrigger>
+            <TooltipContent side="left">
+              Only the session owner can resume this session
             </TooltipContent>
           </Tooltip>
         ))}
@@ -6594,17 +6643,18 @@ function ConversationRowImpl({
   // Single-user mode has no other users to share with, so the Share item is
   // hidden entirely (not just disabled) — mirrors the header Share button.
   const isSingleUser = isSingleUserMode(serverInfo);
-  // Gates the kebab's "Stop session" item. `false` = runner known-offline
-  // (already stopped — hide the destructive control); `undefined` = not yet
-  // observed, don't block. Non-sticky Stop: no "Resume" affordance — the
-  // next message relaunches the runner on a live host.
   const runnerOnline = useSessionRunnerOnline(conversation.id);
-  const canStop =
-    isSessionStoppable({
-      labels: conversation.labels,
-      hostId: conversation.host_id,
-      runnerId: conversation.runner_id,
-    }) && runnerOnline !== false;
+  const hostOnline = useSessionHostOnline(conversation.id);
+  const lifecycle = {
+    labels: conversation.labels,
+    hostId: conversation.host_id,
+    runnerId: conversation.runner_id,
+    archived: isArchived,
+    runnerOnline,
+    hostOnline,
+  };
+  const canStop = isSessionStoppable(lifecycle) && runnerOnline !== false;
+  const canResume = isSessionResumable(lifecycle);
 
   // The session's current project NAME, or null when unfiled — drives the
   // kebab submenu label ("Add to project" vs "Move session") and the pinned
@@ -6652,6 +6702,8 @@ function ConversationRowImpl({
     setForkOpen,
     setAutomationOpen,
     setStopOpen,
+    runResume,
+    resumePending,
     setDeleteOpen,
     setLeaveOpen,
     runArchive,
@@ -6886,6 +6938,7 @@ function ConversationRowImpl({
     sharingOff,
     isSingleUser,
     canStop,
+    canResume,
     canMarkUnread,
     currentProject,
     onTogglePinned,
@@ -6899,6 +6952,8 @@ function ConversationRowImpl({
     setAutomationOpen,
     setIsEditing,
     setStopOpen,
+    runResume,
+    resumePending,
     setDeleteOpen,
     setLeaveOpen,
     runArchive,
