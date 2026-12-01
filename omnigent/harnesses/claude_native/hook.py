@@ -229,8 +229,8 @@ def main(argv: list[str] | None = None) -> int:
         return _main_evaluate_policy(raw_argv[1:])
     if raw_argv and raw_argv[0] == "route-turn":
         return _main_route_turn(raw_argv[1:])
-    if raw_argv and raw_argv[0] in _CONTEXT_HOOKS:
-        return _main_framework_context(raw_argv[1:], subcommand=raw_argv[0])
+    if raw_argv and raw_argv[0] in ("framework-context", "startup-context"):
+        return _main_framework_context(raw_argv[1:], startup=raw_argv[0] == "startup-context")
     # Backwards compat: older bridge dirs may still reference the
     # pre-tool-use subcommand before the terminal is restarted.
     if raw_argv and raw_argv[0] == "pre-tool-use":
@@ -1373,22 +1373,15 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-# Context hook subcommand -> (hook event, bridge file, whether one read consumes it).
-_CONTEXT_HOOKS = {
-    "framework-context": ("UserPromptSubmit", CLAUDE_FRAMEWORK_CONTEXT_FILE, True),
-    "startup-context": ("SessionStart", CLAUDE_STARTUP_CONTEXT_FILE, False),
-}
-
-
-def _main_framework_context(argv: list[str], *, subcommand: str) -> int:
-    """Return persistent startup context, or consume a pending framework context file."""
+def _main_framework_context(argv: list[str], *, startup: bool = False) -> int:
+    """Return persistent startup context or consume one pending prompt notice."""
     args = _parse_evaluate_policy_args(argv)
     sys.stdin.read()
-    event_name, filename, consume = _CONTEXT_HOOKS[subcommand]
+    filename = CLAUDE_STARTUP_CONTEXT_FILE if startup else CLAUDE_FRAMEWORK_CONTEXT_FILE
     path = Path(args.bridge_dir) / filename
     try:
         text = path.read_text(encoding="utf-8")
-        if consume:
+        if not startup:
             path.unlink(missing_ok=True)
     except OSError:
         return 0
@@ -1397,7 +1390,7 @@ def _main_framework_context(argv: list[str], *, subcommand: str) -> int:
             json.dumps(
                 {
                     "hookSpecificOutput": {
-                        "hookEventName": event_name,
+                        "hookEventName": "SessionStart" if startup else "UserPromptSubmit",
                         "additionalContext": text,
                     }
                 }

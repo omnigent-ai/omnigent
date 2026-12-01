@@ -8583,6 +8583,47 @@ def test_clone_boundary_honors_checkpoint_after_rewind(
     assert _boundary_record_of(cloned)["parentUuid"] == "u2"
 
 
+def test_clone_boundary_pins_explicit_end_of_file_checkpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    An explicit checkpoint that ends the file pins the resume leaf.
+
+    Claude Code's checkpoint agreement only resets on a live record, so a
+    ``last-prompt`` row with ``explicit: true`` and no record after it still
+    selects its leaf on resume — everything later in the file, including
+    records on the chain past that point, is discarded. Verified against
+    real Claude Code 2.1.325: resuming ``u1, a2, u3,
+    last-prompt{leafUuid: u1, explicit: true}`` chains the new turn onto
+    ``u1``, dropping ``a2`` and ``u3``. The boundary must chain onto ``u1``
+    with them, or the side chat restores the discarded turns.
+    """
+    cloned, _ = _clone_side_chat_source_with_boundary(
+        monkeypatch,
+        tmp_path,
+        source_lines=[
+            json.dumps(_chain_row("user", "u1", None, 1)),
+            json.dumps(_chain_row("assistant", "a2", "u1", 2)),
+            json.dumps(_chain_row("user", "u3", "a2", 3)),
+            # Polly's scenario: an explicit checkpoint selecting u1, and
+            # nothing after it.
+            json.dumps(
+                {
+                    "type": "last-prompt",
+                    "lastPrompt": "Draft the plan.",
+                    "leafUuid": "u1",
+                    "explicit": True,
+                    "sessionId": "11111111-1111-1111-1111-111111111111",
+                }
+            ),
+        ],
+    )
+
+    assert cloned is not None
+    assert _boundary_record_of(cloned)["parentUuid"] == "u1"
+
+
 def test_clone_boundary_prefers_newest_record_for_mid_turn_checkpoint(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -8654,16 +8695,17 @@ def test_clone_boundary_ignores_checkpoint_before_compaction(
     assert _boundary_record_of(cloned)["parentUuid"] == "s2"
 
 
-def test_clone_boundary_after_dangling_tool_use(
+def test_clone_boundary_chains_after_dangling_tool_use(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     """
     A parent interrupted mid-turn gets the boundary right after its dangling tool_use.
 
-    Claude Code's request builder drops a trailing tool_use that no later
-    tool_result resolves, so a user record after it resumes cleanly — the same
-    tail the rebuilt-transcript path produces for an interrupted parent.
+    Both transcripts place the boundary between the interrupted call and the
+    side chat's own first turn; how Claude Code treats an unresolved trailing
+    call when it builds the request is its own behavior, not something these
+    record shapes assert.
     """
     cloned, clone_workspace = _clone_side_chat_source_with_boundary(
         monkeypatch,
@@ -8687,7 +8729,7 @@ def test_clone_boundary_after_dangling_tool_use(
     assert cloned is not None
     boundary = _boundary_record_of(cloned)
     assert boundary["parentUuid"] == "u2"
-    # The rebuilt path emits the same ordering for an interrupted parent: the
+    # The rebuilt path orders its records the same way for the same tail: the
     # dangling call, then the boundary, then the side chat's own first turn.
     rebuilt = claude_native._claude_transcript_records_from_session_items(
         [

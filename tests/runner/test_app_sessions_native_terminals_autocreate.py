@@ -4128,16 +4128,13 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
 
     copied = [("Remember the recovery context.", False)]
     boundary = [(SIDE_REFERENCE_ONLY_INSTRUCTIONS, True)] if side_chat else []
-    # The boundary rides inside the transcript on every path; the notice file
-    # that used to carry it on the clone path no longer exists anywhere.
-    notice = bridge_dir_for_bridge_id(session_id) / "pending_session_start_notice.txt"
-    assert not notice.exists()
     assert transcript_texts() == copied + boundary
     if source_transcript == "available":
         # The clone is the parent's records plus exactly one appended boundary
         # record, chained onto the parent's leaf ("source-message") so a
         # resumed conversation walks parent history, then boundary, then the
-        # side chat's own turns — and the stable uuid makes a retry detect it.
+        # side chat's own turns. The record carries the stable uuid both
+        # transcript paths derive for this side chat.
         expected_boundary_uuid = claude_native._synthetic_claude_transcript_uuid(
             session_id=session_id,
             external_session_id=resume_id,
@@ -4170,7 +4167,6 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
     history_unavailable = False
     assert spec.args[spec.args.index("--resume") + 1] == resume_id
     assert transcript_texts() == local_texts
-    assert not notice.exists()
 
     history_items.append(
         {
@@ -4183,7 +4179,6 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
     spec = await launch(resume_id)
     assert spec.args[spec.args.index("--resume") + 1] == resume_id
     assert transcript_texts() == [*copied, *boundary, ("Hi", False)]
-    assert not notice.exists()
 
     summary = "Summary of the conversation so far."
     history_items += [
@@ -4209,7 +4204,6 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
     spec = await launch(resume_id)
     assert spec.args[spec.args.index("--resume") + 1] == resume_id
     assert transcript_texts() == [(summary, False), ("Now list the files.", False)]
-    assert not notice.exists()
 
 
 @pytest.mark.asyncio

@@ -3077,12 +3077,13 @@ class _SideChatCloneBoundaryScan:
 
     Watches each record as the clone copies it (a single pass) and mirrors the
     leaf choice Claude Code's ``--resume`` makes: the newest chained record
-    when it descends from the latest ``last-prompt`` checkpoint, the
-    checkpoint's own record after a rewind cut the tail off (an abandoned
-    branch can sit later in the file), and the newest chained record when no
-    usable checkpoint exists. ``compact_boundary`` rows and checkpoint
-    withdrawals reset the checkpoint, as the loader does. ``progress`` rows
-    and fork briefings never become the leaf.
+    when it descends from the latest ``last-prompt`` checkpoint; the
+    checkpoint's own record when the checkpoint row ends the file or rewound
+    mid-file (an explicit end-of-file checkpoint still agrees at load time,
+    and a rewind's abandoned branch can sit later in the file); and the newest
+    chained record when no usable checkpoint exists. ``compact_boundary`` rows
+    and checkpoint withdrawals reset the checkpoint, as the loader does.
+    ``progress`` rows and fork briefings never become the leaf.
 
     :param spec: The boundary the side chat's clone must carry.
     :param clone_session_id: The clone's Claude session id, for the record
@@ -3105,6 +3106,7 @@ class _SideChatCloneBoundaryScan:
         self._last_candidate_row: int = -1
         self._checkpoint_leaf: str | None = None
         self._checkpoint_rewound = False
+        self._checkpoint_explicit = False
         self._checkpoint_row: int = -1
         self._newest_timestamp: str | None = None
         self._newest_timestamp_at: datetime | None = None
@@ -3116,11 +3118,13 @@ class _SideChatCloneBoundaryScan:
             if isinstance(leaf, str) and leaf:
                 self._checkpoint_leaf = leaf
                 self._checkpoint_rewound = record.get("rewound") is True
+                self._checkpoint_explicit = record.get("explicit") is True
                 self._checkpoint_row = row_index
             elif leaf is None and record.get("explicit") is True:
                 # A withdrawal clears Claude Code's checkpoint entirely.
                 self._checkpoint_leaf = None
                 self._checkpoint_rewound = False
+                self._checkpoint_explicit = False
                 self._checkpoint_row = -1
             return
         uuid = record.get("uuid")
@@ -3147,6 +3151,7 @@ class _SideChatCloneBoundaryScan:
             # The post-compaction segment starts its own chain and checkpoints.
             self._checkpoint_leaf = None
             self._checkpoint_rewound = False
+            self._checkpoint_explicit = False
             self._checkpoint_row = -1
 
     def _ancestry(self, leaf_uuid: str | None) -> list[_JsonObject]:
@@ -3169,8 +3174,13 @@ class _SideChatCloneBoundaryScan:
         """The record Claude resumes from once the boundary chains onto it."""
         checkpoint = self._checkpoint_leaf
         if checkpoint is not None and checkpoint in self._leaf_candidates:
-            if self._checkpoint_rewound and self._last_candidate_row < self._checkpoint_row:
-                # The rewind cut this tail off; the checkpoint names the live leaf.
+            if self._last_candidate_row < self._checkpoint_row and (
+                self._checkpoint_rewound or self._checkpoint_explicit
+            ):
+                # The checkpoint row ends the file or cut its tail off, and an
+                # explicit or rewound checkpoint still agrees at load time
+                # (no live row follows to reset that), so Claude resumes the
+                # checkpoint's record and drops whatever sits past it.
                 return checkpoint
             if self._last_candidate is not None and self._descends_from(
                 self._last_candidate, checkpoint
