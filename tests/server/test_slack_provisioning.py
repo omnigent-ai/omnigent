@@ -507,12 +507,13 @@ def test_the_watcher_is_shared_with_exactly_the_projects_members(db_uri: str) ->
     members = ["bo@example.com", "cy+ops@example.com", "admins", ".."]
     store, service, provisioner, project, binding = _setup(db_uri, members=members)
 
-    async def provision_then_sync() -> str:
+    async def provision() -> str:
         active = await provisioner.provision(project, binding, actor_user_id=None)
-        await provisioner.sync_sharing(project)
+        # Provisioning starts the sharing sync on its own.
+        await provisioner._share_tasks[project.id]
         return active.automation_id
 
-    task_id = _run(provision_then_sync())
+    task_id = _run(provision())
     # Only personal accounts are shared: never a group name or a path segment.
     assert service.grants[task_id] == {"bo@example.com", "cy+ops@example.com"}
 
@@ -531,7 +532,7 @@ def test_the_watcher_is_shared_with_exactly_the_projects_members(db_uri: str) ->
     failed = [
         entry for entry in store.audit(project.id) if entry.action == "watcher_sharing_failed"
     ]
-    assert "ed@example.com" in {failure["user_id"] for failure in failed[0].detail["failures"]}
+    assert "ed@example.com" in failed[0].detail["user_ids"]
 
 
 async def _sync(provisioner: SlackProvisioner, project) -> None:
@@ -542,9 +543,13 @@ def test_ids_the_managed_server_respells_stay_shared_on_every_pass(db_uri: str) 
     _, service, provisioner, project, binding = _setup(db_uri, members=["Bo@Example.com"])
     service.canonical = str.lower
     active = _run(provisioner.provision(project, binding, actor_user_id=None))
-    for _ in range(3):
+    _run(_sync(provisioner, project))
+    changes = len([call for call in service.calls if call[0] in ("PUT", "DELETE")])
+    for _ in range(2):
         _run(_sync(provisioner, project))
         assert service.grants[active.automation_id] == {"bo@example.com"}
+    # Later passes see the respelled grant and change nothing.
+    assert len([call for call in service.calls if call[0] in ("PUT", "DELETE")]) == changes
 
 
 def test_every_page_of_grants_is_read() -> None:
@@ -559,6 +564,22 @@ def test_every_page_of_grants_is_read() -> None:
 
     client = AutomationClient(API, transport=httpx.MockTransport(handler))
     assert _run(client.grants("owner-token", "t1")) == {"a@example.com", "b@example.com"}
+
+
+def test_a_large_project_is_shared_in_bounded_passes(db_uri: str) -> None:
+    members = [f"member{index:03}@example.com" for index in range(120)]
+    _, service, provisioner, project, binding = _setup(db_uri, members=members)
+    active = _run(provisioner.provision(project, binding, actor_user_id=None))
+    _run(_sync(provisioner, project))
+    assert service.grants[active.automation_id] == set(members)
+    # Each pass re-reads the grants, then makes at most 50 changes.
+    per_pass: list[int] = []
+    for method, path, _ in service.calls:
+        if method == "GET" and path.endswith("/permissions"):
+            per_pass.append(0)
+        elif method in ("PUT", "DELETE") and per_pass:
+            per_pass[-1] += 1
+    assert max(per_pass) <= 50 and sum(per_pass) == len(members)
 
 
 def test_a_failed_sharing_sync_is_retried(db_uri: str, monkeypatch: pytest.MonkeyPatch) -> None:

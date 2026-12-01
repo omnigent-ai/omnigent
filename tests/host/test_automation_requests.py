@@ -56,6 +56,8 @@ def test_refuses_anything_but_scheduled_task_calls_without_resolving_a_login() -
         _frame(url=API + "/../permissions", method="PUT"),
         _frame(url=API + "/t1/permissions/..", method="DELETE"),
         _frame(url=API + "/t1/permissions/%2E%2E", method="DELETE"),
+        _frame(url=API + "/t1/permissions/..%2F..%2F..%2Fclusters%2Fdelete", method="DELETE"),
+        _frame(url=API + "/t1/permissions/a%5Cb", method="DELETE"),
         _frame(
             url="https://automation.example.com/api/2.0/clusters/delete/a/scheduled-tasks/../.."
         ),

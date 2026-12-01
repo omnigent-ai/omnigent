@@ -28,7 +28,7 @@ import logging
 import os
 import re
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlsplit
 
@@ -363,20 +363,43 @@ class AutomationClient:
         await self._call("DELETE", f"/{task_id}/permissions/{quote(user_id, safe='@')}", token)
 
     async def grants(self, token: str | ViaHost, task_id: str) -> set[str]:
-        """Everyone the task is shared with; its owner holds no grant and isn't listed."""
+        """Everyone the task is shared with, from at most ``_GRANT_PAGES_MAX`` pages.
+
+        Its owner holds no grant and isn't listed.
+        """
         people: set[str] = set()
         after = ""
-        while True:
+        for _ in range(_GRANT_PAGES_MAX):
             query = f"?limit=1000&after={quote(after, safe='@')}" if after else "?limit=1000"
             page = await self._call("GET", f"/{task_id}/permissions{query}", token)
             people.update(str(grant["user_id"]) for grant in page.get("permissions") or [])
             after = str(page.get("next_cursor") or "")
             if not after:
-                return people
+                break
+        return people
 
 
 # How long to wait before retrying a sharing sync that failed, per attempt.
 _SHARING_RETRY_S = (60.0, 600.0, 3600.0)
+# Bounds on one sharing pass: grant pages read, changes made, failures audited.
+_GRANT_PAGES_MAX = 10
+_SHARING_CHANGES_PER_PASS = 50
+_AUDITED_FAILURES_MAX = 20
+
+
+@dataclass
+class _SharingOutcome:
+    """What one sharing pass did: who it couldn't change, and whether more remains."""
+
+    revokes_failed: list[str] = field(default_factory=list)
+    grants_failed: list[str] = field(default_factory=list)
+    reason: str = ""
+    more: bool = False
+
+    @property
+    def ok(self) -> bool:
+        return not (self.revokes_failed or self.grants_failed or self.reason)
+
 
 # A person's account, e.g. ``ann@example.com``; never a group name or a path segment.
 _PERSONAL_ACCOUNT = re.compile(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+")
@@ -650,25 +673,27 @@ class SlackProvisioner:
             return running
 
         async def run() -> None:
-            clean = True
+            outcome = _SharingOutcome()
             while project.id in self._resync:
                 self._resync.discard(project.id)
                 try:
-                    clean = await self._reconcile_sharing(project)
+                    outcome = await self._reconcile_sharing(project)
                 except Exception as exc:  # a background share must not crash the server
-                    clean = False
+                    outcome = _SharingOutcome(reason=str(exc)[:300] or type(exc).__name__)
                     _logger.warning("Couldn't update the Slack watcher's sharing", exc_info=True)
                     with contextlib.suppress(Exception):
                         await asyncio.to_thread(
                             self._store.record,
                             project.id,
                             "watcher_sharing_failed",
-                            detail={"error": str(exc)[:500]},
+                            detail={"error": outcome.reason},
                         )
+                if outcome.more:
+                    self._resync.add(project.id)
             # A failed pass, such as a revoke while the owner's host is offline, is
             # retried a few times so a removed member doesn't keep access.
             retries = self._sharing_retries.pop(project.id, 0)
-            if not clean and retries < len(_SHARING_RETRY_S):
+            if not outcome.ok and retries < len(_SHARING_RETRY_S):
                 self._sharing_retries[project.id] = retries + 1
                 asyncio.get_running_loop().call_later(
                     _SHARING_RETRY_S[retries], self.sync_sharing, project
@@ -685,17 +710,19 @@ class SlackProvisioner:
         )
         return task
 
-    async def _reconcile_sharing(self, project: Project) -> bool:
-        """Grant Read to members the watcher isn't shared with; revoke anyone who left.
+    async def _reconcile_sharing(self, project: Project) -> _SharingOutcome:
+        """One bounded pass: revoke anyone who left, then grant Read to missing members.
 
         The watcher belongs to the link, so grants for people outside the project
-        are removed too. Only personal accounts (``name@domain``) are shared.
+        are removed too. Only personal accounts (``name@domain``) are shared. A pass
+        makes at most ``_SHARING_CHANGES_PER_PASS`` changes and asks for another when
+        more remain.
         """
         if self._projects is None:
-            return True
+            return _SharingOutcome()
         binding = await asyncio.to_thread(self._store.get, project.id)
         if binding is None or not binding.automation_id:
-            return True
+            return _SharingOutcome()
         shares = await asyncio.to_thread(
             self._projects.list_shares, project.id, user_id=project.user_id
         )
@@ -705,7 +732,6 @@ class SlackProvisioner:
         client, task_id = self._client(binding), _task_id(binding.automation_id)
         token = await self._credential(project, binding)
         granted = await client.grants(token, task_id)
-        failures: list[dict[str, str]] = []
         # The managed server may store an ID in another case, so IDs compare casefolded.
         # Revokes go first, so a slow grant never delays removing someone who left.
         wanted = {member.casefold() for member in members}
@@ -716,23 +742,31 @@ class SlackProvisioner:
         changes += [
             (user_id, True) for user_id in sorted(members) if user_id.casefold() not in has
         ]
-        for user_id, grant in changes:
+        outcome = _SharingOutcome()
+        for user_id, grant in changes[:_SHARING_CHANGES_PER_PASS]:
             try:
                 if grant:
                     await client.share(token, task_id, user_id)
                 else:
                     await client.unshare(token, task_id, user_id)
             except (AutomationAuthError, AutomationError) as exc:
-                failures.append({"user_id": user_id, "error": str(exc)[:300]})
-        if failures:
+                (outcome.grants_failed if grant else outcome.revokes_failed).append(user_id)
+                outcome.reason = str(exc)[:300]
+        outcome.more = len(changes) > _SHARING_CHANGES_PER_PASS and outcome.ok
+        failed = outcome.revokes_failed + outcome.grants_failed
+        if failed:
             await asyncio.to_thread(
                 self._store.record,
                 project.id,
                 "watcher_sharing_failed",
                 binding_id=binding.id,
-                detail={"failures": failures},
+                detail={
+                    "failed": len(failed),
+                    "user_ids": failed[:_AUDITED_FAILURES_MAX],
+                    "reason": outcome.reason,
+                },
             )
-        return not failures
+        return outcome
 
     async def pause(
         self, project: Project, binding: SlackBinding, *, actor_user_id: str | None

@@ -57,9 +57,12 @@ def check_automation_request(frame: HostAutomationRequestFrame) -> str | None:
         return "only https URLs are allowed"
     if parts.username or parts.password or parts.fragment:
         return "the URL may not carry credentials or a fragment"
-    # The client resolves dot segments before sending, which would reach other APIs.
-    if any(unquote(segment) in (".", "..") for segment in parts.path.split("/")):
-        return "the URL path may not contain . or .. segments"
+    # Dot segments are resolved before sending, and a front end may decode an encoded
+    # separator before routing; either could reach other APIs.
+    for segment in parts.path.split("/"):
+        decoded = unquote(segment)
+        if decoded in (".", "..") or "/" in decoded or "\\" in decoded:
+            return "the URL path may not contain . or .. segments or encoded separators"
     if not sharing and not _TASK_PATH.match(parts.path):
         return "only scheduled-task automation calls are allowed"
     if parts.query and frame.method != "GET":
