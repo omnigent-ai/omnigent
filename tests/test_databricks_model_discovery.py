@@ -559,9 +559,14 @@ def test_discovery_sends_workspace_selector_only_when_known() -> None:
         discover_databricks_codex_models,
         discover_databricks_claude_catalog,
     )
-    for discover in discovery:
+    expected = (
+        ("system.ai.gemini-3-1-pro",),
+        ("system.ai.gpt-5-6-sol",),
+        None,
+    )
+    for discover, wanted in zip(discovery, expected, strict=True):
         headers_seen.clear()
-        discover(
+        result = discover(
             "https://workspace.example.com",
             "token",
             transport=transport,
@@ -571,22 +576,13 @@ def test_discovery_sends_workspace_selector_only_when_known() -> None:
         assert all(
             headers.get("x-databricks-org-id") == "1234567890123456" for headers in headers_seen
         )
+        if wanted is not None:
+            assert result == wanted
+        else:
+            assert result.families == {} and result.model_ids == ()
         headers_seen.clear()
         discover("https://workspace.example.com", "token", transport=transport)
         assert all(
             "x-databricks-org-id" not in headers and headers.get("authorization") == "Bearer token"
             for headers in headers_seen
         )
-
-    gemini = discover_databricks_gemini_models(
-        "https://workspace.example.com", "token", transport=transport, workspace_id="1"
-    )
-    codex = discover_databricks_codex_models(
-        "https://workspace.example.com", "token", transport=transport, workspace_id="1"
-    )
-    catalog = discover_databricks_claude_catalog(
-        "https://workspace.example.com", "token", transport=transport, workspace_id="1"
-    )
-    assert gemini == ("system.ai.gemini-3-1-pro",)
-    assert codex == ("system.ai.gpt-5-6-sol",)
-    assert catalog.families == {} and catalog.model_ids == ()

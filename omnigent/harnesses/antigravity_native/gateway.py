@@ -211,8 +211,15 @@ def _gateway_failure_reason(exc: BaseException) -> str:
         if isinstance(current, httpx.HTTPStatusError):
             response = current.response
             reason = f"HTTP {response.status_code} for {current.request.url.path}"
-            location = response.headers.get("location", "")
-            if 300 <= response.status_code < 400 and urlsplit(location).path == "/login":
+            try:
+                login_redirect = (
+                    300 <= response.status_code < 400
+                    and urlsplit(response.headers.get("location", "")).path == "/login"
+                )
+            except ValueError:
+                # A malformed redirect header must not break the error report.
+                login_redirect = False
+            if login_redirect:
                 reason += (
                     " (the host redirected to its login page: set workspace_id in "
                     "the profile or refresh its login)"

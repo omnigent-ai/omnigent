@@ -357,13 +357,20 @@ sys.exit(7)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("upstream_status", [200, 401, 429])
-async def test_proxy_preserves_tool_payload_stream_and_refreshes_token(upstream_status) -> None:
+@pytest.mark.parametrize(
+    ("upstream_status", "workspace_id"),
+    [(200, None), (200, "1234567890123456"), (401, None), (429, None)],
+)
+async def test_proxy_preserves_tool_payload_stream_and_refreshes_token(
+    upstream_status, workspace_id
+) -> None:
     now = [0.0]
     tokens = iter(["first-token", "refreshed-token"])
     source = DatabricksProfileTokenProvider(
         "test",
-        config_factory=lambda _: SimpleNamespace(host="https://workspace.example"),
+        config_factory=lambda _: SimpleNamespace(
+            host="https://workspace.example", workspace_id=workspace_id
+        ),
         authenticate=lambda _: next(tokens),
         clock=lambda: now[0],
         refresh_interval=10,
@@ -446,43 +453,12 @@ async def test_proxy_preserves_tool_payload_stream_and_refreshes_token(upstream_
             "system.ai.gemini-3-1-pro:streamGenerateContent?alt=sse"
         )
         assert "x-goog-api-key" not in request.headers
-        # The config carries no workspace id, so no selector is sent.
-        assert "x-databricks-org-id" not in request.headers
+        # The selector routes to the profile's workspace only when it has one.
+        if workspace_id is None:
+            assert "x-databricks-org-id" not in request.headers
+        else:
+            assert request.headers["x-databricks-org-id"] == workspace_id
         assert request.content == payload
-
-
-@pytest.mark.asyncio
-async def test_proxy_sends_workspace_selector_for_unified_host() -> None:
-    """A profile with a workspace id routes forwarded requests to its workspace."""
-    source = SimpleNamespace(
-        workspace_url="https://unified.example.com",
-        workspace_id="1234567890123456",
-        resolve=lambda: "token",
-    )
-    requests: list[httpx.Request] = []
-
-    class Chunks(httpx.AsyncByteStream):
-        async def __aiter__(self):
-            yield b"ok"
-
-    async def handle(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        return httpx.Response(200, stream=Chunks())
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as upstream:
-        gateway = GeminiDatabricksGateway(source, ("system.ai.gemini-3-1-pro",), upstream)
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=gateway.app), base_url="http://gateway"
-        ) as client:
-            response = await client.post(
-                "/v1beta/models/gemini-3.1-pro:generateContent",
-                headers={"x-goog-api-key": gateway.key},
-                json={"contents": []},
-            )
-    assert response.status_code == 200
-    assert [request.headers.get("x-databricks-org-id") for request in requests] == [
-        "1234567890123456"
-    ]
 
 
 @pytest.mark.parametrize(
@@ -591,8 +567,9 @@ def test_gateway_startup_failure_is_sanitized(monkeypatch, capsys, expected_erro
         (303, "/login?next_url=%2F", True),
         (302, "/login", True),
         (503, "", False),
+        (303, "https://[", False),
     ],
-    ids=["login-redirect", "bare-login-redirect", "outage"],
+    ids=["login-redirect", "bare-login-redirect", "outage", "malformed-location"],
 )
 def test_gateway_startup_failure_names_http_cause(monkeypatch, capsys, status, location, hint):
     from omnigent.harnesses.antigravity_native import gateway
