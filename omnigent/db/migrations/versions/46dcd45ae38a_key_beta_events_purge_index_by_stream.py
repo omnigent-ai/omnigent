@@ -1,7 +1,7 @@
 """Stage a stream-led beta events purge index.
 
 Revision ID: 46dcd45ae38a
-Revises: 130b0e8d0e13
+Revises: b6331f2646e7
 
 Add ix_beta_factory_events_purge_by_stream for bounded per-stream purges. Keep
 ix_beta_factory_events_purge with its original day-led columns. Schema and
@@ -37,7 +37,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "46dcd45ae38a"
-down_revision: str | None = "130b0e8d0e13"
+down_revision: str | None = "b6331f2646e7"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

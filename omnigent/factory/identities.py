@@ -21,6 +21,7 @@ from omnigent.db.utils import now_epoch
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import LEVEL_NAMES, FactoryCaller, not_found
+from omnigent.factory.agent_rules import require_identity_agent
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
     LEAD_IDENTITY_UUID,
@@ -50,9 +51,13 @@ def _require_level(caller: FactoryCaller, level: int, action: str) -> None:
         )
 
 
-def _require_owner_in_person(caller: FactoryCaller, action: str) -> None:
+def _owner_in_person(caller: FactoryCaller) -> bool:
     # The owner is the project's user, whatever level sharing gives anyone else.
-    if caller.project.user_id != caller.user_id or caller.source_session_id is not None:
+    return caller.project.user_id == caller.user_id and caller.source_session_id is None
+
+
+def _require_owner_in_person(caller: FactoryCaller, action: str) -> None:
+    if not _owner_in_person(caller):
         raise OmnigentError(
             f"Only the project owner, in person, can {action}", code=ErrorCode.FORBIDDEN
         )
@@ -142,6 +147,10 @@ def create_identity(
 ) -> dict[str, Any]:
     """Add an identity (Manager or more); an agent's is marked as agent-created."""
     _require_level(caller, LEVEL_MANAGE, "Adding an identity")
+    agent_id = (session_overrides or {}).get("agent_id")
+    # Anyone else is refused the key itself by the store.
+    if isinstance(agent_id, str) and _owner_in_person(caller):
+        require_identity_agent(factory, caller.project, agent_id, name)
     identity = factory.identities.create_identity(
         caller.project.id,
         actor_user_id=caller.user_id,
@@ -168,6 +177,13 @@ def update_identity(
     A rename keeps the identity's id, so whatever refers to it by id follows.
     """
     _require_level(caller, LEVEL_MANAGE, "Editing an identity")
+    agent_id = (session_overrides or {}).get("agent_id")
+    if isinstance(agent_id, str) and _owner_in_person(caller):
+        current = factory.identities.get_identity(caller.project.id, identity_id)
+        if current is None:
+            raise _identity_not_found()
+        if current.session_overrides.get("agent_id") != agent_id:
+            require_identity_agent(factory, caller.project, agent_id, current.name)
     identity = factory.identities.update_identity(
         caller.project.id,
         identity_id,

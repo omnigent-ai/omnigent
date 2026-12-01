@@ -186,8 +186,21 @@ class SqlAlchemyAgentStore(AgentStore):
             e.g. ``"agent_abc123"``.
         :returns: The :class:`Agent` if found, otherwise ``None``.
         """
+        return self._get_agent(agent_id, include_project=False)
+
+    def get_for_factory(self, agent_id: str) -> Agent | None:
+        """Read the deferred project reference after the Factory gate."""
+        return self._get_agent(agent_id, include_project=True)
+
+    def _get_agent(self, agent_id: str, *, include_project: bool) -> Agent | None:
+        from sqlalchemy.orm import undefer
+
         with self._session("select_agent_by_id") as session:
-            row = session.get(SqlAgent, (current_workspace_id(), agent_id))
+            row = session.get(
+                SqlAgent,
+                (current_workspace_id(), agent_id),
+                options=[undefer(SqlAgent.project_id)] if include_project else [],
+            )
             if row is None:
                 return None
         # For session-scoped agents, derive the owning conversation id
@@ -491,6 +504,8 @@ class SqlAlchemyAgentStore(AgentStore):
         bundle_location: str,
         owner: str | None,
         description: str | None = None,
+        *,
+        project_id: str | None = None,
     ) -> Agent:
         """
         Insert a user agent owned by *owner*.
@@ -500,6 +515,7 @@ class SqlAlchemyAgentStore(AgentStore):
         :param bundle_location: Artifact key, ``"<agent_id>/<sha256>"``.
         :param owner: Owning user id, or ``None`` on an auth-less server.
         :param description: Optional description.
+        :param project_id: The project it belongs to, or ``None`` for a personal agent.
         :returns: The created :class:`Agent`.
         :raises IntegrityError: When a row with *agent_id* already exists.
         """
@@ -516,10 +532,64 @@ class SqlAlchemyAgentStore(AgentStore):
                 description=description,
                 created_by=owner,
             )
+            if project_id is not None:
+                row.project_id = project_id
             session.add(row)
             return sql_agent_to_entity(row)
 
         return run_write_transaction(self._session_immediate, "create_user_agent", write)
+
+    def create_project_agent(
+        self,
+        agent_id: str,
+        name: str,
+        bundle_location: str,
+        *,
+        owner: str | None,
+        project_id: str,
+        description: str | None = None,
+    ) -> Agent:
+        """Insert *owner*'s agent in *project_id* (see :meth:`AgentStore.create_project_agent`)."""
+        return self.create_user_agent(
+            agent_id, name, bundle_location, owner, description, project_id=project_id
+        )
+
+    def list_project_agents(
+        self,
+        owner: str | None,
+        project_id: str,
+        limit: int = 50,
+        after: str | None = None,
+    ) -> PagedList[Agent]:
+        """*owner*'s agents in *project_id*, newest first, paged like personal ones."""
+        return self._list_owned(owner, project_id, limit, after, "list_project_agents")
+
+    def promote_project_agent(
+        self, agent_id: str, *, owner: str | None, project_id: str
+    ) -> Agent | None:
+        """Clear the agent's project (see :meth:`AgentStore.promote_project_agent`)."""
+
+        from sqlalchemy.orm import undefer
+
+        def write(session: Session) -> Agent | None:
+            row = session.get(
+                SqlAgent,
+                (current_workspace_id(), agent_id),
+                with_for_update=True,
+                options=[undefer(SqlAgent.project_id)],
+            )
+            if (
+                row is None
+                or row.kind != encode_agent_kind("user")
+                or row.created_by != owner
+                or row.project_id != project_id
+            ):
+                return None
+            row.project_id = None
+            row.updated_at = now_epoch()
+            return sql_agent_to_entity(row)
+
+        return run_write_transaction(self._session_immediate, "promote_project_agent", write)
 
     def list_user_agents(
         self,
@@ -539,13 +609,30 @@ class SqlAlchemyAgentStore(AgentStore):
         :returns: The page; ``last_id`` is the last row read.
         :raises StaleCursorError: When the *after* row no longer exists.
         """
+        return self._list_owned(owner, None, limit, after, "list_user_agents")
+
+    def _list_owned(
+        self,
+        owner: str | None,
+        project_id: str | None,
+        limit: int,
+        after: str | None,
+        query_name: str,
+    ) -> PagedList[Agent]:
+        """List owned originals; only a gated project listing reads the project column."""
         mine = (
             SqlAgent.workspace_id == current_workspace_id(),
             SqlAgent.kind == encode_agent_kind("user"),
             SqlAgent.created_by == owner,
         )
-        with self._session("list_user_agents") as session:
+        from sqlalchemy.orm import undefer
+
+        if project_id is not None:
+            mine = (*mine, SqlAgent.project_id == project_id)
+        with self._session(query_name) as session:
             stmt = select(SqlAgent).where(*mine)
+            if project_id is not None:
+                stmt = stmt.options(undefer(SqlAgent.project_id))
             if after:
                 cursor_at = session.execute(
                     select(SqlAgent.created_at).where(*mine, SqlAgent.id == after)

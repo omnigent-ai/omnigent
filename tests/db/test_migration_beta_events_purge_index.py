@@ -21,7 +21,7 @@ from omnigent.db.utils import (
     get_or_create_engine,
 )
 
-_PREVIOUS = "130b0e8d0e13"
+_PREVIOUS = "b6331f2646e7"
 _REVISION = "46dcd45ae38a"
 _TABLE = "beta_factory_events"
 _OLD_INDEX = "ix_beta_factory_events_purge"
