@@ -51,6 +51,7 @@ import {
   unmarkRecentlyCreated,
 } from "@/lib/sessionListCache";
 import { createListReconcileScheduler } from "@/lib/listReconcileScheduler";
+import { applyStreamedSuccessor } from "@/lib/leadSuccessor";
 import {
   type CachedList,
   listReconcileTargets,
@@ -609,6 +610,8 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           // must not re-inject the row over it.
           const active = activeIdRef.current;
           const activeItem = active ? frame.items.find((item) => item.id === active) : undefined;
+          // A Lead rolled over while open learns its successor from this frame alone.
+          if (activeItem) applyStreamedSuccessor(queryClient, activeItem);
           let activePermissionChanged = false;
           if (active && activeItem) {
             const level = activeItem.permission_level ?? null;

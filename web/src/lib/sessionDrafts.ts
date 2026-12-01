@@ -166,6 +166,27 @@ export function recoverFailedSessionDraft<
   };
 }
 
+/**
+ * Move a session's unsent draft to *toId*, after any draft already there, and
+ * retire *fromId* so its composer's late cleanup can't write the draft back.
+ */
+export function carrySessionDraft(fromId: string, toId: string): void {
+  const carried = retireSessionDraft(fromId);
+  if (carried === undefined) return;
+  const existing = sessionDrafts.get(toId);
+  if (existing === undefined) {
+    setSessionDraft(toId, carried);
+    return;
+  }
+  const merged = mergeTaggedDrafts(existing.mentions, carried);
+  setSessionDraft(toId, {
+    ...existing,
+    text: [existing.text, merged.text].filter((part) => part.trim() !== "").join("\n\n"),
+    files: [...existing.files, ...carried.files],
+    mentions: merged.mentions,
+  });
+}
+
 /** Move an unsent draft when a temporary conversation receives its real id. */
 export function promoteSessionDraft(
   temporaryConversationId: string,

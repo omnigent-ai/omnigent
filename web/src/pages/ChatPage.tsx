@@ -1,5 +1,6 @@
 import { clearLocalReviewContexts, usePendingLocalReviewContexts } from "@/lib/localReviewContext";
 import { buildOutgoingMessage, carriesMessageContext } from "@/lib/outgoingComposerMessage";
+import { RolledOverLeadNotice } from "@/components/chat/RolledOverLeadNotice";
 import { SelectionPopup } from "@/components/chat/SelectionPopup";
 import {
   EditSentMessageContext,
@@ -284,6 +285,7 @@ import { canAutoWakeSandbox, useSandboxAutoWake } from "@/hooks/useSandboxAutoWa
 import { isSandboxLaunchStopped } from "@/lib/sandboxStatus";
 import { ReconnectSessionDialog } from "@/shell/ReconnectSessionDialog";
 import { useTerminalFirst } from "@/shell/TerminalFirstContext";
+import { ROLLED_OVER_REASON, useCurrentLead } from "@/lib/leadSuccessor";
 import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
 import { modelPickerKindForConv, type NativeModelPickerKind } from "@/lib/composerCapabilities";
 
@@ -720,6 +722,8 @@ export function ChatPage() {
   // the hook is skipped on renders that hit the loading/error branches,
   // tripping React's "rendered fewer hooks than expected".
   const { session: activeSession, isLoading: sessionLoading } = useSession(sessionConvId ?? null);
+  // A rolled-over Lead stays readable here, but its turns no longer reach anyone.
+  const currentLeadId = useCurrentLead(activeSession);
 
   // Orchestrator-only: polly's children inherit its agentName, so the gate
   // needs the session predicate (parent linkage), not a bare name check. An
@@ -1096,7 +1100,10 @@ export function ChatPage() {
   // composer editable so the user can draft the next message during creation,
   // but gate submission until the temp id is promoted below.
   const sendDisabledReason = isTempConvId(urlConvId) ? "Starting the session…" : null;
-  const readOnlyReason = readOnlyReasonForSessionLabels(activeSession, activeConv);
+  const readOnlyReason =
+    currentLeadId !== null
+      ? ROLLED_OVER_REASON
+      : readOnlyReasonForSessionLabels(activeSession, activeConv);
   // Opening an asleep sandbox's session presses Reconnect host for the user. The
   // snapshot's launch stage counts too: the chat store may not have loaded it yet.
   const autoWakeLaunch = sandboxStatus ?? activeSession?.sandboxStatus ?? null;
@@ -1245,6 +1252,7 @@ export function ChatPage() {
       loadingMoreHistory={loadingMoreHistory}
       permissionLevel={permissionLevel}
       readOnlyReason={readOnlyReason}
+      currentLeadId={currentLeadId}
       sendDisabledReason={sendDisabledReason}
       effortLevels={effortLevels}
       showEffort={showEffort}
@@ -1405,6 +1413,8 @@ interface MainAgentSurfaceProps {
   permissionLevel: number | null;
   /** Forces composer read-only with the given placeholder when non-null. See ``ComposerProps.readOnlyReason``. */
   readOnlyReason: string | null;
+  /** The Lead that replaced this one in a rollover, or `null`; shows a notice linking to it. */
+  currentLeadId: string | null;
   /** Keeps drafting enabled while temporarily blocking submission. */
   sendDisabledReason: string | null;
   effortLevels: readonly string[];
@@ -1579,6 +1589,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   loadingMoreHistory,
   permissionLevel,
   readOnlyReason,
+  currentLeadId,
   sendDisabledReason,
   effortLevels,
   showEffort,
@@ -1908,6 +1919,9 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
             />
           )}
 
+          {currentLeadId !== null && conversationId !== null && (
+            <RolledOverLeadNotice sessionId={conversationId} currentLeadId={currentLeadId} />
+          )}
           <Composer
             ref={composerRef}
             disabled={disabled}
