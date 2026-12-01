@@ -518,6 +518,10 @@ describe("composerHarnessLabel", () => {
     expect(composerHarnessLabel(null, "polly", "pi")).toBe("Polly (Pi)");
   });
 
+  it("reads a harness agent named after its harness once", () => {
+    expect(composerHarnessLabel(null, "genie", "genie", { genie: "Genie" })).toBe("Genie");
+  });
+
   // A Claude Code sub-agent's sub_agent_name is the Task tool's
   // `subagent_type` ("general-purpose"), and the child reuses the parent's
   // claude-native agent row — so without the wrapper the label reads
