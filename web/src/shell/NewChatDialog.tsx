@@ -2610,6 +2610,8 @@ function NewChatLandingContent({
       ),
     [agents, agentsLoading, cachedPickerOptions, curation.restrictToAgentNames],
   );
+  // Entries hidden in Settings › Appearance; the ready-Genie default skips them.
+  const hiddenPickerAgents = useHiddenPickerAgents();
 
   // Split the picker into "Harnesses" (harness-backed picks — the native
   // terminal CLIs plus generic-ACP harness agents like Grok / Devin / Kilocode)
@@ -2909,6 +2911,9 @@ function NewChatLandingContent({
     () => restoredDraft?.pickedAgentId ?? (projectParam !== "" ? null : readLastAgentId()),
   );
   const agentExplicitlySelectedRef = useRef(false);
+  // Whether a ready Genie stays the default for this draft: undefined until
+  // drafting starts, then Genie's id or null (see lockGenieDefault below).
+  const [lockedGenieId, setLockedGenieId] = useState<string | null | undefined>(undefined);
   const [selectedHostId, setSelectedHostId] = useState<string | null>(
     () => restoredDraft?.selectedHostId ?? siblingSource?.hostId ?? null,
   );
@@ -3394,6 +3399,7 @@ function NewChatLandingContent({
     setSelectedHostId(null);
     setPickedAgentId(projectParam !== "" ? null : readLastAgentId());
     agentExplicitlySelectedRef.current = false;
+    setLockedGenieId(undefined);
     setWorkspace("");
     setBranchName("");
     setAutoSeededBranch("");
@@ -3696,6 +3702,22 @@ function NewChatLandingContent({
       ? rememberedHarnessResolution
       : null;
   const pendingAgentAllowedOnTarget = !sandboxSelected || bundleWorkspacesSupported;
+  // Genie Code CLI starts a fresh New Chat once the host reports it ready. A
+  // remembered pick and a curated picker's default (configured, else its first
+  // entry) still win, and a Genie hidden in Settings › Appearance stays hidden.
+  const readyGenieId =
+    curation.restrictToAgentNames.size > 0
+      ? undefined
+      : harnessEntries.find(
+          (agent) =>
+            isBuiltInGenie(agent) &&
+            !hiddenPickerAgents.has(agent.name) &&
+            harnessReadinessOnHost(agent.harness, harnessWarningHost).reason === "ready",
+        )?.id;
+  const genieDefaultId =
+    lockedGenieId === undefined
+      ? readyGenieId
+      : harnessEntries.find((agent) => agent.id === lockedGenieId)?.id;
   const defaultEffectiveAgentId =
     pickedAgentId === PENDING_AGENT_ID && pendingAgent !== null && pendingAgentAllowedOnTarget
       ? PENDING_AGENT_ID
@@ -3706,11 +3728,26 @@ function NewChatLandingContent({
           : (agentsLoading || prefillConfig === undefined) &&
               agentList.some((agent) => agent.id === cachedPickerOptions?.agent.id)
             ? cachedPickerOptions!.agent.id
-            : // No remembered pick: use the configured default, else the first agent.
+            : // No remembered pick: use the configured default, then a ready Genie,
+              // else the first agent.
               (agentList.find((agent) => agent.name === curation.defaultAgentName)?.id ??
+              genieDefaultId ??
               agentList[0]?.id ??
               null);
   const effectiveAgentId = automaticHarnessFallback?.candidate?.value.id ?? defaultEffectiveAgentId;
+  // The first key press or click, or a draft that arrives with content, locks the
+  // Genie default to what's on screen, so a readiness change mid-draft can't swap
+  // the harness and reset its settings. Changing host, sandbox or project unlocks.
+  const lockGenieDefault = () => {
+    if (lockedGenieId !== undefined) return;
+    setLockedGenieId(
+      readyGenieId !== undefined && effectiveAgentId === readyGenieId ? readyGenieId : null,
+    );
+  };
+  const draftHasContent = message.trim() !== "" || files.length > 0;
+  useEffect(() => {
+    if (draftHasContent && lockedGenieId === undefined) lockGenieDefault();
+  });
   // The remembered agent is not one this deployment offers, so the configured
   // default runs in its place. Drives the harness re-seed below: an override
   // belongs to the agent it was stored under, not to whatever runs instead.
@@ -6149,6 +6186,7 @@ function NewChatLandingContent({
     if (hostId === selectedHostId) return;
     setSandboxSelected(false);
     setSelectedHostId(hostId);
+    setLockedGenieId(undefined);
     // Returning to the source host restores its checkout, not an unrelated recent path.
     setWorkspace(hostId === siblingSource?.hostId ? (siblingSource.workspace ?? "") : "");
     if (siblingSourceId) setBranchName("");
@@ -6171,6 +6209,7 @@ function NewChatLandingContent({
     // server-chosen, so clear any prior host pick and its workspace.
     setSandboxSelected(true);
     setSelectedHostId(null);
+    setLockedGenieId(undefined);
     setWorkspace("");
     workspaceFromConfigRef.current = false;
     seededHostRef.current = null;
@@ -7617,6 +7656,8 @@ function NewChatLandingContent({
       )}
       data-testid="new-chat-landing"
       data-presentation={presentation.kind}
+      onPointerDownCapture={lockGenieDefault}
+      onKeyDownCapture={lockGenieDefault}
     >
       {/* Padding lives inside the 800px cap, so the composer surface reaches
           its shared 48rem column (800 − 32 = 768px) on desktop. px-4 (16px
