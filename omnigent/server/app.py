@@ -334,6 +334,8 @@ class ServerInfoResponse(BaseModel):
     dictation_available: bool
     # Scheduled tasks accept the optional random-worktree base ref.
     scheduled_task_worktrees: bool = True
+    # Scheduled tasks accept ``notifications``; older servers reject the field.
+    scheduled_task_notifications: bool = True
     # The archive PATCH accepts ``delete_worktree``; older servers reject it.
     archive_worktree_cleanup: bool = True
     # GET /v1/sessions accepts ``search_scope``; older servers ignore it.
@@ -341,6 +343,9 @@ class ServerInfoResponse(BaseModel):
     # PATCH stores the ``omnigent.muted`` label per viewer; older servers would
     # store it as an ordinary label every collaborator sees.
     session_mute: bool = True
+    # POST /v1/sessions stores an ``omnigent.muted`` label the same way; older
+    # servers would create the session unmuted, with a stray label.
+    session_create_mute: bool = True
     # GET /v1/sessions/projects reports ``config.muted``; older servers drop it,
     # so a saved project mute would never read back.
     project_mute: bool = True
@@ -4248,9 +4253,11 @@ def create_app(
                 "installable_harnesses": installable_harnesses,
                 "dictation_available": dictation_available,
                 "scheduled_task_worktrees": True,
+                "scheduled_task_notifications": True,
                 "archive_worktree_cleanup": True,
                 "session_search_scope": True,
                 "session_mute": True,
+                "session_create_mute": True,
                 "project_mute": True,
                 "session_list_scoped_archives": True,
                 "scripted_sessions": app.state.feature_flags.enabled(Feature.SCRIPTED_SESSIONS),

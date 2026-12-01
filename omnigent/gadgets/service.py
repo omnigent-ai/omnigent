@@ -5,20 +5,26 @@ every operation against :class:`~omnigent.gadgets.access.GadgetAccess` and
 keeps everything a gadget holds in that gadget's
 :class:`~omnigent.stores.gadget_store.GadgetFiles`, laid out as::
 
-    code/revisions/<revision>.json   # published revisions, copied from drafts/ on publish
+    code/revisions/<revision>.json   # published revisions, copied from a draft on publish
     code/state/publication/current/  # which revision is published (a document)
     code/state/settings/current/     # share mode, name and owner
     code/state/template/source/      # the template a gadget was made from, if any
-    drafts/<revision>.json           # uploaded revisions; only publishers read them
     data/<collection>/<id>/          # the gadget's records (documents)
     data/_guard/                     # rule state for collections with constraints
     data/_comments/                  # comments
-    data/_sessions/                  # each viewer's gadget session and open actions
-    data/_actions/                   # the action ledger
+    data/_sessions/meta/             # the secret behind the user IDs gadget code sees
+    data/_actions/                   # the action ledger, which everyone it is shared with reads
 
 Collection names cannot start with ``_``, so the gadget's records never share a
-namespace with the others. Each viewer's shelf (pins, and the gadgets shown
-beside each of their sessions) lives in their own user files.
+namespace with the others. What each user keeps for themselves lives in their own
+user files, never a gadget's::
+
+    shelf/                           # pins, the gadgets shown beside each session, and the
+                                     # gadgets and templates they opened
+    gadgets.json                     # written before their first per-gadget folder
+    gadgets/<gadget id>/drafts/      # the revisions they uploaded and haven't published
+    gadgets/<gadget id>/viewer-data/ # their records of the gadget's viewer collections
+    gadgets/<gadget id>/session/     # their gadget session and the actions it has open
 """
 
 from __future__ import annotations
@@ -77,6 +83,7 @@ from omnigent.stores.gadget_store import (
     Gadget,
     GadgetFiles,
     GadgetStore,
+    PrefixedFiles,
     StoreError,
     is_gadget_id,
 )
@@ -99,8 +106,12 @@ _OPERATION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _REVISION = re.compile(r"^[0-9a-f]{32}$")
 # The viewer's pins and session links, in their own files.
 SHELF_ROOT = "shelf"
-# Uploaded revisions, outside code/ so a template grant never reaches them.
+# What one user keeps for one gadget, in their own files: ``gadgets/<gadget id>/``.
+USER_GADGETS_ROOT = "gadgets"
+# Within it: the revisions they uploaded, which no one else reads until one is published.
 DRAFTS_ROOT = "drafts"
+# Their gadget session and its open actions.
+USER_SESSION_ROOT = "session"
 SHARE_MODES = ("gadget", "template")
 MAX_PINNED_GADGETS = 50
 # Other people's gadgets the viewer opened, newest first: "Shared with you" where the store
@@ -344,7 +355,7 @@ def _frontend_input(
 
 
 COLLECTION_SCOPES = ("shared", "viewer")
-# Where a viewer's records of ``viewer`` collections live, in their own files.
+# Where a viewer's records of ``viewer`` collections live, in their folder for the gadget.
 VIEWER_DATA_ROOT = "viewer-data"
 
 
@@ -378,20 +389,22 @@ def _collection_scopes(value: Any, collections: dict, constraints: list[dict]) -
     return scopes
 
 
-# Written, once, before a viewer's first viewer record: lets identity migration tell they have
-# some in one read instead of listing a directory of every gadget they wrote in.
-VIEWER_DATA_MARKER = "viewer-data.json"
+# Written, once, before a user's first folder for someone else's gadget (a draft, a viewer
+# record, a gadget session): lets identity migration tell they keep some in one read instead
+# of listing a directory of every gadget they worked on.
+GADGET_FOLDERS_MARKER = "gadgets.json"
 
 
-def _mark_viewer_data(files: GadgetFiles) -> None:
-    """Note that the viewer keeps viewer records; never removed, so it can only over-report."""
+def _mark_gadget_folders(files: GadgetFiles) -> None:
+    """Note that the user keeps folders for other people's gadgets in *files*, their own
+    scope; never removed, so it can only over-report."""
     try:
-        files.read_json(VIEWER_DATA_MARKER)
+        files.read_json(GADGET_FOLDERS_MARKER)
     except NotFound:
-        # Also makes the viewer's file scope, which a viewer without a shelf has not got yet.
-        files.mkdirs(VIEWER_DATA_ROOT)
+        # Also makes the user's file scope, which a user without a shelf has not got yet.
+        files.mkdirs(USER_GADGETS_ROOT)
         with contextlib.suppress(Conflict):  # Another write made it first.
-            files.create_json(VIEWER_DATA_MARKER, {"viewer_data": True})
+            files.create_json(GADGET_FOLDERS_MARKER, {"gadget_folders": True})
 
 
 # Stored in the capabilities of a revision with viewer collections; never granted or shown.
@@ -726,6 +739,9 @@ class GadgetService:
             raise NotFound("Gadget not found")
         gadget = self.store.get(app_id)
         if gadget is None:
+            # Deleting a gadget can't reach the folders other users keep for it; each goes
+            # the next time its user asks for the gadget.
+            self._forget_own(app_id)
             raise NotFound("Gadget not found")
         permissions = self.access.permissions(self.viewer.user_id, gadget)
         if not permissions.read:
@@ -741,6 +757,47 @@ class GadgetService:
 
     def _files(self, gadget: Gadget) -> GadgetFiles:
         return self.store.gadget_files(gadget.id)
+
+    # -- what the viewer keeps for one gadget, in their own files ----------------------
+
+    def _user_files(self) -> GadgetFiles:
+        return self.store.user_files(
+            self.viewer.user_id, owner_registration=self.viewer.registration
+        )
+
+    def _own(self, gadget: Gadget, *, writing: bool = False) -> GadgetFiles:
+        """The viewer's folder for the gadget, ``gadgets/<gadget id>/`` in their own files:
+        their drafts, viewer records and gadget session. No one else reads it, the gadget's
+        owner included, so a store backed by folder permissions grants nothing on it.
+
+        :param writing: The caller is about to write in it. For someone else's gadget the
+            marker identity migration reads is written first; what a user keeps for their
+            own gadgets is counted with the gadgets, and strands nothing once they're gone.
+        """
+        files = self._user_files()
+        if writing and not owned_by(gadget, self.viewer.user_id, self.viewer.registration):
+            _mark_gadget_folders(files)
+        return PrefixedFiles(files, f"{USER_GADGETS_ROOT}/{gadget.id}")
+
+    def _forget_own(self, gadget_id: str) -> None:
+        """Remove the viewer's folder for a gadget that no longer exists; best effort, and
+        nothing on a store that can't delete."""
+        files = self._user_files()
+        if not files.supports_delete:
+            return
+        try:
+            files.delete_tree(f"{USER_GADGETS_ROOT}/{gadget_id}")
+        except (StoreError, OSError):
+            _log.warning("could not remove a deleted gadget's per-user folder", exc_info=True)
+
+    def _own_session(self, gadget: Gadget, *, writing: bool = False) -> ImmutableDocumentStore:
+        """The viewer's gadget session and open actions for *gadget*, one document."""
+        return ImmutableDocumentStore(
+            self._own(gadget, writing=writing), USER_SESSION_ROOT, limits=_STATE_STORE_LIMITS
+        )
+
+    def _viewer_record(self, gadget: Gadget) -> Document | None:
+        return self._own_session(gadget).get("session", "current")
 
     def _state(self, gadget: Gadget) -> ImmutableDocumentStore:
         return ImmutableDocumentStore(
@@ -795,16 +852,18 @@ class GadgetService:
             )
         return value
 
-    def _frontend(self, gadget: Gadget, revision_id: Any) -> dict:
-        """A revision: a published one from ``code/revisions/``, else a draft from
-        ``drafts/`` (callers check who may read drafts)."""
+    def _frontend(self, gadget: Gadget, revision_id: Any, *, drafts: bool = True) -> dict:
+        """A revision: a published one from ``code/revisions/``, else, with *drafts*, one of
+        the viewer's own drafts (callers check who may read drafts). Another editor's drafts
+        are in their own files, so they are never found here."""
         name = f"{_revision_id(revision_id)}.json"
-        files = self._files(gadget)
         try:
-            value = files.read_json(f"code/revisions/{name}")
+            value = self._files(gadget).read_json(f"code/revisions/{name}")
         except NotFound:
+            if not drafts:
+                raise NotFound("Revision not found") from None
             try:
-                value = files.read_json(f"{DRAFTS_ROOT}/{name}")
+                value = self._own(gadget).read_json(f"{DRAFTS_ROOT}/{name}")
             except NotFound:
                 raise NotFound("Revision not found") from None
         if value.get("id") != revision_id:
@@ -850,6 +909,20 @@ class GadgetService:
         DeletedAccountGadgets.after_registration_write(
             self.store, self.viewer.user_id, self.viewer.registration
         )
+
+    @contextlib.contextmanager
+    def _writing_own_files(self) -> Iterator[None]:
+        """Around a write to the viewer's own files (their folder for a gadget, its marker):
+        their account's deletion removes them, so a write that lands after it, even one that
+        then fails part-way, queues that cleanup again. A failure there doesn't hide the
+        write's own."""
+        try:
+            yield
+        finally:
+            try:
+                self._after_owned_write()
+            except Exception:  # noqa: BLE001 - logged; the write's outcome stands
+                _log.warning("could not queue a deleted account's cleanup", exc_info=True)
 
     def list_owned(self, limit: Any = 100, cursor: Any = None) -> dict:
         """One page of the viewer's own gadgets, in the store's order.
@@ -964,6 +1037,9 @@ class GadgetService:
                 self._save_shelf("opened", "all", current, {"items": readable})
             except (StoreError, OSError):
                 _log.warning("could not prune the opened gadgets", exc_info=True)
+            for item in opened:
+                if item["gadget_id"] not in found:
+                    self._forget_own(item["gadget_id"])
         # Newest first, then by ID; a cursor names the last entry returned, so entries pruned
         # between pages never shift the next page past one the viewer can open.
         readable.sort(key=lambda item: (-item["opened_at"], item["gadget_id"]))
@@ -1026,13 +1102,28 @@ class GadgetService:
             raise InvalidInput("mode must be gadget or template")
         # Under the lock every grant takes, so no grant of the old mode lands meanwhile.
         with self._lifecycle(gadget):
-            if mode != self._settings(gadget)["mode"]:
+            previous = self._settings(gadget)["mode"]
+            if mode != previous:
                 if self.access.has_grants(gadget.id):
                     raise Conflict(
                         "Remove everyone it is shared with before changing how it is shared",
                         reason="grants_exist",
                     )
                 self._save_settings(gadget, mode=mode)
+                # A store whose grants don't take this lock (one backed by folder permissions)
+                # can land a grant of the old mode between the check and the save: checked
+                # again once saved, and the switch undone if one did or the check failed.
+                try:
+                    mismatched = self.access.has_grants_outside_mode(gadget.id, mode)
+                except BaseException:
+                    self._save_settings(gadget, mode=previous)
+                    raise
+                if mismatched:
+                    self._save_settings(gadget, mode=previous)
+                    raise Conflict(
+                        "Someone was given access while the share mode was changing; try again",
+                        reason="busy",
+                    )
         return self._app(gadget, permissions)
 
     @contextlib.contextmanager
@@ -1055,12 +1146,13 @@ class GadgetService:
         gadget, permissions = self._resolve(app_id)
         self._require(permissions, "manage")
         with self._lifecycle(gadget):
-            viewer = self._sessions(gadget).get("viewers", self.viewer.key)
+            viewer = self._viewer_record(gadget)
             adopted = viewer is not None and isinstance(viewer.value.get("session_id"), str)
             if self._publication(gadget) is not None or adopted:
                 return {"id": app_id, "deleted": False}
             self.access.forget(gadget.id)
             self.store.delete(gadget.id)
+        self._forget_own(gadget.id)
         return {"id": app_id, "deleted": True}
 
     def delete(self, app_id: str) -> dict:
@@ -1071,6 +1163,8 @@ class GadgetService:
         # than grant rows for a gadget that's already gone.
         self.access.forget(gadget.id)
         self.store.delete(gadget.id)
+        # The deleter's own folder for it now; everyone else's the next time they ask for it.
+        self._forget_own(gadget.id)
         return {"id": app_id, "deleted": True}
 
     def copy(self, app_id: str, body: dict) -> dict:
@@ -1187,7 +1281,7 @@ class GadgetService:
 
     # -- templates ---------------------------------------------------------------
     # Everything here reads the gadget's code/ alone, by its template ID: a template grant
-    # reaches nothing else (not the gadget's metadata, drafts or data).
+    # reaches nothing else (not the gadget's metadata or data, nor anyone's drafts).
 
     def _template(self, template_id: Any) -> tuple[str, dict, dict]:
         """``(template ID, settings, published revision)`` of a template the viewer may use.
@@ -1225,9 +1319,8 @@ class GadgetService:
         try:
             stored = files.read_json(f"revisions/{_revision_id(revision_id)}.json")
         except NotFound:
-            # Published but not yet copied out of drafts/ (the publish is finishing, or the
-            # next read of the gadget finishes it): retryable, not corrupt.
-            raise Conflict("This template is being published; try again", reason="busy") from None
+            # Publishing copies the revision into code/ before naming it.
+            raise CorruptData("The published revision is missing") from None
         revision = _logical_revision(stored)
         if revision.get("id") != revision_id or hashlib.sha256(
             canonical_bytes(revision)
@@ -1392,7 +1485,7 @@ class GadgetService:
     def gadget_session_status(self, app_id: str) -> dict:
         """Whether the viewer's gadget session, with the sessions it started, is working."""
         gadget, _ = self._resolve(app_id)
-        record = self._sessions(gadget).get("viewers", self.viewer.key)
+        record = self._viewer_record(gadget)
         session_id = record.value.get("session_id") if record is not None else None
         if not isinstance(session_id, str):
             return {"session_id": None, "status": "none", "reason": None}
@@ -1780,10 +1873,12 @@ class GadgetService:
             value["collection_defaults"] = defaults
         if len(canonical_bytes(_stored_revision(value))) > MAX_FILE_BYTES:
             raise CapacityExceeded("The revision, with its defaults, exceeds its size limit")
-        files = self._files(gadget)
-        # A draft until published: only those who may publish read drafts/.
-        files.mkdirs(DRAFTS_ROOT)
-        files.create_json(f"{DRAFTS_ROOT}/{revision_id}.json", _stored_revision(value))
+        # A draft until published, in the uploader's own folder for the gadget: no one else
+        # reads it, other editors included.
+        with self._writing_own_files():
+            files = self._own(gadget, writing=True)
+            files.mkdirs(DRAFTS_ROOT)
+            files.create_json(f"{DRAFTS_ROOT}/{revision_id}.json", _stored_revision(value))
         # Naming the scopes back lets a client tell a server that kept them from an older one
         # that dropped the field and would make every collection shared.
         return {
@@ -1799,19 +1894,19 @@ class GadgetService:
         with self._lifecycle(gadget):
             return self._publish(gadget, permissions, body)
 
-    def _promote_draft(self, gadget: Gadget, revision_id: str) -> None:
-        """Copy a draft into ``code/revisions/``, where those who use the gadget, and a
-        template grant, read it; already there, nothing to do."""
+    def _promote_draft(self, gadget: Gadget, revision: dict) -> None:
+        """Copy the viewer's draft into ``code/revisions/``, where those who use the gadget,
+        and a template grant, read it; already there (published before), nothing to do."""
         files = self._files(gadget)
-        name = f"{revision_id}.json"
+        name = f"{revision['id']}.json"
         try:
             files.read_json(f"code/revisions/{name}")
             return
         except NotFound:
             pass
-        draft = files.read_json(f"{DRAFTS_ROOT}/{name}")
+        draft = self._own(gadget).read_json(f"{DRAFTS_ROOT}/{name}")
         files.mkdirs("code/revisions")
-        with contextlib.suppress(Conflict):  # Another publish copied it first.
+        with contextlib.suppress(Conflict):  # A retry of this publish copied it first.
             files.create_json(f"code/revisions/{name}", draft)
 
     def _publish(self, gadget: Gadget, permissions: Any, body: dict) -> dict:
@@ -1872,16 +1967,21 @@ class GadgetService:
         operation_id = "publish-" + _digest(
             {"revision": revision["id"], "expected": expected, "actor": self.viewer.user_id}
         )
+        # Copied first, so readers find the code; only when the version check below can pass.
+        # A later loss of that check leaves an unpublished shared copy.
+        current = store.get("publication", "current")
+        if expected is None:
+            can_land = current is None
+        else:
+            can_land = current is not None and current.version == expected
+        if can_land:
+            self._promote_draft(gadget, revision)
         if expected is None:
             store.create("publication", "current", value, operation_id, self.viewer.user_id)
         else:
             store.replace(
                 "publication", "current", value, expected, operation_id, self.viewer.user_id
             )
-        # Copied once published, so a refused publish copies nothing. Until it lands, the
-        # server reads the published revision from drafts/ (see _published), and a template
-        # waits for it.
-        self._promote_draft(gadget, revision["id"])
         return self._app(gadget, permissions)
 
     def _active(
@@ -1905,11 +2005,11 @@ class GadgetService:
         revision_id = publication["value"]["revision_id"]
         if requested_revision is not None and requested_revision != revision_id:
             raise FrontendRevisionChanged(revision_id)
-        # A publish that stopped before copying its draft is finished here.
-        # Best effort: a store that can't be written now still serves the draft below.
-        with contextlib.suppress(NotFound, StoreError, OSError):
-            self._promote_draft(gadget, revision_id)
-        revision = self._frontend(gadget, revision_id)
+        try:
+            revision = self._frontend(gadget, revision_id, drafts=False)
+        except NotFound:
+            # Publishing copies the revision into code/ before naming it.
+            raise CorruptData("The published revision is missing") from None
         if hashlib.sha256(canonical_bytes(revision)).hexdigest() != publication["value"]["digest"]:
             raise CorruptData("Published frontend content changed outside the gadget service")
         approved = publication["value"].get("approved_capabilities", [])
@@ -1948,12 +2048,13 @@ class GadgetService:
         """The gadget's secret for the user IDs its code sees, made on first use.
 
         Kept in the gadget's own bookkeeping, which its code never reads, so an ID can't be
-        matched against guessed user IDs.
+        matched against guessed user IDs. It hides who someone is from gadget code only: the
+        records themselves name their authors, which anyone reading the gadget's files sees.
         """
         cached = self._salts.get(gadget.id)
         if cached is not None:
             return cached
-        store = self._sessions(gadget)
+        store = self._meta(gadget)
         current = store.get("meta", "viewer-salt")
         if current is None:
             try:
@@ -2010,7 +2111,8 @@ class GadgetService:
             gadget, permissions = self._resolve(app_id)
             publication = self._publication(gadget)
             published = publication["value"]["revision_id"] if publication else None
-            # Unpublished revisions are drafts: only those who may publish read them.
+            # Unpublished revisions are drafts: only those who may publish read them, and
+            # each only their own (another editor's aren't found).
             if revision_id != published and not permissions.publish:
                 raise NotFound("Revision not found")
             revision = self._frontend(gadget, revision_id)
@@ -2057,7 +2159,9 @@ class GadgetService:
     # Editing the gadget is what lets a viewer request actions or register their
     # gadget session.
 
-    def _sessions(self, gadget: Gadget) -> ImmutableDocumentStore:
+    def _meta(self, gadget: Gadget) -> ImmutableDocumentStore:
+        """The gadget's shared bookkeeping: the secret behind the user IDs its code sees.
+        Each viewer's gadget session is in their own folder (:meth:`_own_session`)."""
         return ImmutableDocumentStore(
             self._files(gadget), "data/_sessions", limits=_STATE_STORE_LIMITS
         )
@@ -2070,7 +2174,7 @@ class GadgetService:
     def get_gadget_session(self, app_id: str) -> dict:
         """The viewer's own gadget session for this gadget, if they registered one."""
         gadget, _ = self._resolve(app_id)
-        record = self._sessions(gadget).get("viewers", self.viewer.key)
+        record = self._viewer_record(gadget)
         if record is None:
             return {"session_id": None, "version": None}
         session_id = record.value.get("session_id")
@@ -2099,13 +2203,13 @@ class GadgetService:
         return self._register_gadget_session(gadget, session_id)
 
     def _register_gadget_session(self, gadget: Gadget, session_id: str) -> dict:
-        with self._lifecycle(gadget):
+        with self._lifecycle(gadget), self._writing_own_files():
             return self._register_gadget_session_locked(gadget, session_id)
 
     def _register_gadget_session_locked(self, gadget: Gadget, session_id: str) -> dict:
-        store = self._sessions(gadget)
+        store = self._own_session(gadget, writing=True)
         record_id = self.viewer.key
-        current = store.get("viewers", record_id)
+        current = store.get("session", "current")
         value = {
             "session_id": session_id,
             "viewer": self.viewer.user_id,
@@ -2117,12 +2221,12 @@ class GadgetService:
             [record_id, current.version if current is not None else None, value]
         )
         if current is None:
-            saved = store.create("viewers", record_id, value, operation_id, self.viewer.user_id)
+            saved = store.create("session", "current", value, operation_id, self.viewer.user_id)
         elif current.value.get("session_id") == session_id:
             saved = current
         else:
             saved = store.replace(
-                "viewers", record_id, value, current.version, operation_id, self.viewer.user_id
+                "session", "current", value, current.version, operation_id, self.viewer.user_id
             )
         return {"session_id": saved.value["session_id"], "version": saved.version}
 
@@ -2136,23 +2240,24 @@ class GadgetService:
     def _save_viewer(
         self, gadget: Gadget, current: Any, open_records: list[dict], operation_id: str
     ) -> None:
-        store = self._sessions(gadget)
         value = {
             "session_id": current.value.get("session_id") if current is not None else None,
             "viewer": self.viewer.user_id,
             "open": open_records,
         }
-        if current is None:
-            store.create("viewers", self.viewer.key, value, operation_id, self.viewer.user_id)
-        else:
-            store.replace(
-                "viewers",
-                self.viewer.key,
-                value,
-                current.version,
-                operation_id,
-                self.viewer.user_id,
-            )
+        with self._writing_own_files():
+            store = self._own_session(gadget, writing=True)
+            if current is None:
+                store.create("session", "current", value, operation_id, self.viewer.user_id)
+            else:
+                store.replace(
+                    "session",
+                    "current",
+                    value,
+                    current.version,
+                    operation_id,
+                    self.viewer.user_id,
+                )
 
     def _progress(self, gadget: Gadget, open_records: list[dict]) -> dict[str, dict]:
         """Each open action's ledger entry and progress, derived from its sessions' state."""
@@ -2206,7 +2311,7 @@ class GadgetService:
         else:
             name, params = existing.value["action"], existing.value["params"]
         digest = _digest([name, params])
-        viewer = self._sessions(gadget).get("viewers", self.viewer.key)
+        viewer = self._viewer_record(gadget)
         open_records = self._open_records(viewer)
         progress = self._progress(gadget, open_records)
         # Asking again for an action that is still open joins it instead of running it twice.
@@ -2307,7 +2412,7 @@ class GadgetService:
         self._require(permissions, "publish")
         action_id = _identifier(action_id, "action ID")
         session_id = _session_id(body.get("session_id"))
-        viewer = self._sessions(gadget).get("viewers", self.viewer.key)
+        viewer = self._viewer_record(gadget)
         if viewer is None or viewer.value.get("session_id") != session_id:
             raise InvalidInput("Deliver actions only to your registered gadget session")
         open_records = self._open_records(viewer)
@@ -2343,7 +2448,7 @@ class GadgetService:
         gadget, _ = self._resolve(app_id)
         if not isinstance(ids, list) or len(ids) > MAX_PROGRESS_IDS:
             raise InvalidInput(f"Ask for at most {MAX_PROGRESS_IDS} action IDs")
-        viewer = self._sessions(gadget).get("viewers", self.viewer.key)
+        viewer = self._viewer_record(gadget)
         open_records = self._open_records(viewer)
         known = self._progress(gadget, open_records)
         if ids:
@@ -2439,17 +2544,9 @@ class GadgetService:
             and isinstance(params.get("collection"), str)
             and params["collection"] in revision.get("collection_scopes", {})
         )
-        try:
+        # Viewer records are in the viewer's own files.
+        with self._writing_own_files() if viewer_write else contextlib.nullcontext():
             result = self._rpc(gadget, permissions, revision, publication, method, params)
-        finally:
-            if viewer_write:
-                # Viewer records are the viewer's own files, which their account's deletion
-                # removes: a write that lands after it, even one that then fails part-way,
-                # queues that cleanup again. A failure here must not hide the write's own.
-                try:
-                    self._after_owned_write()
-                except Exception:  # noqa: BLE001 - logged; the write's outcome stands
-                    _log.warning("could not queue a deleted account's cleanup", exc_info=True)
         return self._for_gadget_code(gadget, result)
 
     def _rpc(
@@ -2494,13 +2591,8 @@ class GadgetService:
             if error is not None:
                 raise _schema_mismatch(collection, error)
         if viewer_scope:
-            # The viewer's own files, beside their shelf: no one else reads them.
-            files = self.store.user_files(
-                self.viewer.user_id, owner_registration=self.viewer.registration
-            )
-            root = f"{VIEWER_DATA_ROOT}/{gadget.id}"
-            if method in writes:
-                _mark_viewer_data(files)
+            # The viewer's own folder for the gadget: no one else reads it.
+            files, root = self._own(gadget, writing=method in writes), VIEWER_DATA_ROOT
         else:
             files, root = self._files(gadget), "data"
         store = ImmutableDocumentStore(files, root, limits=_DATA_STORE_LIMITS)

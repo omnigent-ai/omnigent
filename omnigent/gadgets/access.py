@@ -10,10 +10,15 @@ another implementation to ``create_app(gadget_access=...)``.
 
 "Can use as template" (:data:`TEMPLATE_ONLY`) is the only grant a gadget shared in template
 mode takes. It reaches the gadget's ``code/`` alone: its published revisions, publication and
-settings (mode, name, owner), never its metadata, ``drafts/`` or ``data/``. The service reads a
-template by its template ID (:meth:`GadgetStore.template_id`, the gadget's ID in the bundled
-store, the ``code/`` folder's on a store backed by folder permissions) and asks
+settings (mode, name, owner), never its metadata or ``data/``. The service reads a template by
+its template ID (:meth:`GadgetStore.template_id`, the gadget's ID in the bundled store, the
+``code/`` folder's on a store backed by folder permissions) and asks
 :meth:`GadgetAccess.can_use_template`, so such a store maps the grant to read on that folder.
+
+Nothing anyone keeps for themselves is in a gadget's files: each user's drafts, records of its
+viewer collections and gadget session are in their own files
+(:meth:`GadgetStore.user_files`), so no grant on a gadget reaches them and a store backed by
+folder permissions grants nothing on those folders.
 """
 
 from __future__ import annotations
@@ -25,13 +30,15 @@ from typing import Literal
 
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, RESERVED_USER_LOCAL
-from omnigent.server.session_sharing import LEVEL_GADGET_TEMPLATE
+from omnigent.server.session_sharing import GADGET_GRANT_LEVELS_BY_MODE, LEVEL_GADGET_TEMPLATE
 from omnigent.stores.gadget_store import Gadget, GadgetStore
 from omnigent.stores.permission_store import MAX_SHARED_GADGETS_PAGE_SIZE, PermissionStore
 
 SharedVia = Literal["user", "group"]
 # The most shared gadgets one page of a viewer's list holds.
 MAX_SHARED_GADGETS = MAX_SHARED_GADGETS_PAGE_SIZE
+# Pages of a gadget's grants the check after a share-mode change reads.
+_MODE_CHECK_PAGES = 4
 
 
 @dataclass(frozen=True)
@@ -146,6 +153,18 @@ class GadgetAccess(ABC):
         del gadget_id
         return False
 
+    def has_grants_outside_mode(self, gadget_id: str, mode: str) -> bool:
+        """Whether a grant on the gadget is one share mode *mode* doesn't take (in
+        :data:`GADGET_GRANT_LEVELS_BY_MODE`), checked right after a mode change is saved.
+
+        A store whose grants don't take the gadget's lifecycle lock (one backed by folder
+        permissions) can land a grant of the old mode between a mode change's check and its
+        save; the change is undone when this finds one. The default counts any grant, which
+        undoes a change that raced a grant of the new mode too, never one that raced none.
+        """
+        del mode
+        return self.has_grants(gadget_id)
+
     def can_use_template(
         self,
         viewer_id: str,
@@ -236,6 +255,22 @@ class PermissionStoreGadgetAccess(GadgetAccess):
     def has_grants(self, gadget_id: str) -> bool:
         grants = self._grants()
         return grants is not None and bool(grants.list_for_gadget(gadget_id, limit=1)[0])
+
+    def has_grants_outside_mode(self, gadget_id: str, mode: str) -> bool:
+        """Reads at most :data:`_MODE_CHECK_PAGES` pages of the gadget's grants; more than that
+        count as a mismatch. Grants here take the lifecycle lock, so none is expected."""
+        grants = self._grants()
+        if grants is None:
+            return False
+        allowed = GADGET_GRANT_LEVELS_BY_MODE[mode]
+        cursor: str | None = None
+        for _ in range(_MODE_CHECK_PAGES):
+            page, cursor = grants.list_for_gadget(gadget_id, after_user_id=cursor)
+            if any(grant.level not in allowed for grant in page):
+                return True
+            if cursor is None:
+                return False
+        return True
 
     def can_use_template(
         self,

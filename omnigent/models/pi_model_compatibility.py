@@ -46,6 +46,7 @@ class DatabricksPiSurface(Enum):
     RESPONSES = "responses"
     COMPLETIONS = "completions"
     MLFLOW = "mlflow"
+    GEMINI = "gemini"
 
 
 def databricks_pi_surface_for_model(model_id: str) -> DatabricksPiSurface:
@@ -65,6 +66,8 @@ def databricks_pi_surface_for_model(model_id: str) -> DatabricksPiSurface:
     lower = model_id.lower()
     if "claude" in lower:
         return DatabricksPiSurface.ANTHROPIC
+    if lower.startswith("system.ai.gemini-"):
+        return DatabricksPiSurface.GEMINI
     if lower.startswith("system.ai."):
         # system.ai.* ids are not routable at /serving-endpoints; the ones whose
         # chat surface omits Pi's required finish reason need Responses instead.
@@ -92,6 +95,8 @@ class PiModelEntry(TypedDict):
     """One model as Pi's ``models.json`` declares it."""
 
     id: str
+    api: NotRequired[str]
+    baseUrl: NotRequired[str]
     input: NotRequired[list[str]]
     reasoning: NotRequired[bool]
     thinkingLevelMap: NotRequired[dict[str, str | None]]
