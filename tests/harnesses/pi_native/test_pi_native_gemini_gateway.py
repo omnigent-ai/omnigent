@@ -2,15 +2,10 @@
 
 from __future__ import annotations
 
-import json
-
 from omnigent.harnesses.pi_native import credentials
 from omnigent.models import model_catalog
 from omnigent.models.model_metadata import ModelWireAPI
-from omnigent.models.pi_model_compatibility import (
-    DatabricksPiSurface,
-    databricks_pi_surface_for_model,
-)
+from omnigent.models.pi_model_compatibility import DatabricksPiSurface
 
 
 def test_pi_catalog_routes_only_advertised_gemini_natively(monkeypatch) -> None:
@@ -32,12 +27,17 @@ def test_pi_catalog_routes_only_advertised_gemini_natively(monkeypatch) -> None:
         entry("system.ai.gemini-chat", ModelWireAPI.OPENAI_CHAT),
         entry("system.ai.llama-test", ModelWireAPI.OPENAI_CHAT),
     ]
-    monkeypatch.setattr(
-        model_catalog, "fetch_databricks_model_service_entries", lambda *_, **__: models
-    )
+    listing_kwargs = []
+
+    def fetch_models(_workspace_url, _token, **kwargs):
+        listing_kwargs.append(kwargs)
+        return models
+
+    monkeypatch.setattr(model_catalog, "fetch_databricks_model_service_entries", fetch_models)
     monkeypatch.setattr(credentials, "enrich_databricks_model_catalog", lambda entries, _: entries)
     monkeypatch.setattr(credentials, "_clamp_entries_to_output_caps", lambda *_: None)
     _, _, _, mlflow = credentials._fetch_pi_model_lists("https://example.test", "token")
+    assert listing_kwargs == [{"include_gemini_native": True}]
     by_id = {entry["id"]: entry for entry in mlflow}
     assert by_id["system.ai.gemini-native"]["api"] == "google-generative-ai"
     assert (
@@ -61,36 +61,6 @@ def test_gateway_builder_pairs_native_with_mlflow(monkeypatch) -> None:
         surfaces = provider.databricks_surfaces
         assert (DatabricksPiSurface.GEMINI in surfaces) == (workspace_url is not None)
         assert (DatabricksPiSurface.MLFLOW in surfaces) == (workspace_url is not None)
-
-
-def test_uncataloged_gemini_defaults_to_native_gateway() -> None:
-    """Fallback routing registers Gemini at the native endpoint, not chat."""
-    assert databricks_pi_surface_for_model("system.ai.gemini-test") is DatabricksPiSurface.GEMINI
-    assert databricks_pi_surface_for_model("system.ai.llama-test") is DatabricksPiSurface.MLFLOW
-    assert (
-        databricks_pi_surface_for_model("databricks-gemini-test")
-        is DatabricksPiSurface.COMPLETIONS
-    )
-    config = credentials.PiProviderConfig(
-        provider_id="omnigent",
-        base_url="https://example.test/ai-gateway/anthropic",
-        api="anthropic-messages",
-        model="system.ai.gemini-test",
-        api_key="test-token",
-        auth_header=True,
-        databricks_surfaces={
-            DatabricksPiSurface.GEMINI: "https://example.test/ai-gateway/gemini/v1beta",
-            DatabricksPiSurface.MLFLOW: "https://example.test/ai-gateway/mlflow/v1",
-        },
-    )
-    providers = config.to_models_config()["providers"]
-    native = providers["omnigent-mlflow"]
-    assert native["api"] == "openai-completions"
-    assert native["baseUrl"] == "https://example.test/ai-gateway/mlflow/v1"
-    assert native["models"][0]["api"] == "google-generative-ai"
-    assert native["models"][0]["baseUrl"] == "https://example.test/ai-gateway/gemini/v1beta"
-    assert native["authHeader"] is True
-    assert json.dumps(native).count("system.ai.gemini-test") == 1
 
 
 def test_uncataloged_gemini_joins_existing_mlflow_provider() -> None:
@@ -146,7 +116,10 @@ def test_gemini_fallback_keeps_mlflow_provider_default() -> None:
     assert provider["api"] == "openai-completions"
     assert provider["baseUrl"] == "https://example.test/ai-gateway/mlflow/v1"
     assert provider["models"][0]["api"] == "google-generative-ai"
-    assert provider["models"][1]["id"] == "system.ai.llama-test"
+    chat = provider["models"][1]
+    assert chat["id"] == "system.ai.llama-test"
+    assert chat.get("api", provider["api"]) == "openai-completions"
+    assert chat.get("baseUrl", provider["baseUrl"]) == "https://example.test/ai-gateway/mlflow/v1"
 
 
 def test_unlisted_gemini_falls_back_to_available_mlflow() -> None:

@@ -3141,6 +3141,7 @@ def _databricks_provider_without_catalog(
         ("databricks-gpt-5-5", "omnigent-openai", "openai-responses"),
         ("system.ai.gemini-3-5-flash", "omnigent-mlflow", "google-generative-ai"),
         ("databricks-gemini-3-5-flash", "omnigent-completions", "openai-completions"),
+        ("system.ai.llama-4-maverick", "omnigent-mlflow", "openai-completions"),
         ("databricks-llama-4-maverick", "omnigent-completions", "openai-completions"),
         ("databricks-deepseek-v3", "omnigent-completions", "openai-completions"),
     ],
@@ -3161,7 +3162,24 @@ def test_uncataloged_non_claude_model_routed_by_family(
     cfg = provider.to_models_config()
     serving = cfg["providers"][expected_provider]
     assert [m["id"] for m in serving["models"]] == [model]
-    assert serving["models"][0].get("api", serving["api"]) == expected_api
+    if expected_api == "google-generative-ai":
+        assert creds.databricks_pi_surface_for_model(model) is creds.DatabricksPiSurface.GEMINI
+        assert serving["api"] == "openai-completions"
+        assert serving["baseUrl"] == "https://wkspc.example.com/ai-gateway/mlflow/v1"
+        assert serving["authHeader"] is True
+        assert serving["apiKey"] == provider.api_key
+        assert serving["models"][0]["api"] == expected_api
+        assert (
+            serving["models"][0]["baseUrl"] == "https://wkspc.example.com/ai-gateway/gemini/v1beta"
+        )
+        assert json.dumps(serving).count(model) == 1
+    else:
+        assert serving["api"] == expected_api
+        if model.startswith("system.ai.llama-"):
+            assert creds.databricks_pi_surface_for_model(model) is creds.DatabricksPiSurface.MLFLOW
+        if model.startswith("databricks-gemini-"):
+            surface = creds.databricks_pi_surface_for_model(model)
+            assert surface is creds.DatabricksPiSurface.COMPLETIONS
     # The Claude-only primary must not also offer it.
     assert cfg["providers"]["omnigent"]["models"] == []
     assert provider.unroutable_model_warning() is None
