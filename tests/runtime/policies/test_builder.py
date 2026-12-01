@@ -255,6 +255,7 @@ def test_a_sub_agent_in_auto_mode_keeps_the_scheduled_task_review(
         parent_conversation_id=parent.id,
         harness_override=_CLAUDE,
         labels={_CLAUDE_MODE_LABEL: "auto"},
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"],
     )
     engine = build_policy_engine(
         spec=parse(agent_dir),
