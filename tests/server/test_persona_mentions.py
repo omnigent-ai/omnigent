@@ -11,6 +11,7 @@ from omnigent.server.persona_mentions import (
     find_mentions,
     mention_message,
     mention_stable_id,
+    outside_code,
     person_aliases,
     split_mentions,
 )
@@ -41,9 +42,32 @@ def test_people_match_by_id_local_part_and_unique_names_and_personas_win() -> No
     ]
     # A unique first name and a full sign-in ID both match.
     _, cc = split_mentions(
-        find_mentions("@Ann and @pm@example.com", [*person_aliases(people[:1], []), *person_aliases(people[2:], [])])
+        find_mentions(
+            "@Ann and @pm@example.com",
+            [*person_aliases(people[:1], []), *person_aliases(people[2:], [])],
+        )
     )
     assert [entry["user_id"] for entry in cc] == ["ann.lee@example.com", "pm@example.com"]
+
+
+def test_a_name_quoted_in_code_is_not_a_mention_for_a_person_or_an_identity() -> None:
+    candidates = [*PERSONAS, *person_aliases(["ann.lee@example.com"], PERSONAS)]
+
+    def named(text: str) -> tuple[list[Mention], list[str]]:
+        personas, cc = split_mentions(find_mentions(outside_code(text), candidates))
+        return personas, [entry["user_id"] for entry in cc]
+
+    # Inline code, including a double-backtick span quoting a backticked sample.
+    assert named("the test posts `@PM land this` and `@Ann Lee`") == ([], [])
+    assert named("it sends `` `@PM land this now` `` to `@ann.lee@example.com`") == ([], [])
+    # A fenced block.
+    assert named("Sample:\n```\n@PM land this\ncc @Ann Lee\n```\nThat's all.") == ([], [])
+    # Outside code, beside quoted ones, both still notify.
+    assert named("@PM and @Ann Lee: the test posts `@Orchestrator`") == (
+        [PM],
+        ["ann.lee@example.com"],
+    )
+    assert outside_code("a `@PM` b") == "a       b"
 
 
 def test_rate_limiter_caps_wakes_per_persona_within_the_window() -> None:

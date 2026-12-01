@@ -824,6 +824,18 @@ async def test_a_comment_ccing_a_persona_reaches_only_that_personas_session(
         await project_client.get(f"{tickets}/{ticket['id']}/events", params={"kind": "comment"})
     ).json()["data"]
     assert events[-1]["payload"]["mentions"] == [{"id": pm["id"], "name": "PM"}]
+    # A mention quoted in code describes PM and wakes nobody.
+    quoted = await project_client.post(
+        f"{tickets}/{ticket['id']}/comments",
+        json={"text": "The test posts `@pm land this` and:\n```\n@PM again\n```"},
+    )
+    assert quoted.status_code == 201
+    await asyncio.gather(*project_tickets._mention_tasks)
+    assert len(delivered) == 1
+    events = (
+        await project_client.get(f"{tickets}/{ticket['id']}/events", params={"kind": "comment"})
+    ).json()["data"]
+    assert "mentions" not in events[-1]["payload"]
 
 
 async def test_review_routes_worker_and_reviewer_and_binds_approval_to_a_commit(

@@ -64,6 +64,7 @@ from omnigent.server.persona_mentions import (
     PersonaMentionTargets,
     deliver_mentions,
     find_mentions,
+    outside_code,
     person_aliases,
     split_mentions,
 )
@@ -957,7 +958,8 @@ def create_project_tickets_router(
             *personas,
             *person_aliases([p for p in people if p != who.user_id], personas),
         ]
-        mentions, cc = split_mentions(find_mentions(text, candidates))
+        # A name quoted in code is described, not addressed: it wakes and cc's nobody.
+        mentions, cc = split_mentions(find_mentions(outside_code(text), candidates))
         return project, mentions, cc
 
     @router.post("", status_code=201)

@@ -33,6 +33,15 @@ class Mention:
     name: str
 
 
+# Fenced blocks and inline code spans, read as the web's chipMentions reads them.
+_CODE = re.compile(r"```[\s\S]*?```|`[^`\n]*`")
+
+
+def outside_code(text: str) -> str:
+    """*text* with fenced blocks and inline code blanked: a quoted ``@name`` isn't a mention."""
+    return _CODE.sub(lambda match: " " * len(match.group()), text)
+
+
 def find_mentions(text: str, personas: Sequence[Mention]) -> list[Mention]:
     """Return the personas ``@``-mentioned in *text*, in order of first mention.
 
