@@ -68,6 +68,21 @@ APPROVAL_SKIPPING_PERMISSION_MODES: frozenset[str] = frozenset(
 )
 
 
+# Modes in which a person approves what the harness asks about before it runs. Every
+# other mode, an unknown one included, may act with no person in the loop: it skips
+# approval, lets a classifier or reviewer approve, or runs some actions unasked.
+PERSON_APPROVAL_PERMISSION_MODES: frozenset[str] = frozenset(
+    {
+        "default",  # claude-native, codex-native, cursor-native, antigravity-native
+        "plan",  # claude-native, cursor-native
+        "ask-for-approval",  # codex-native
+        "read-only",  # codex-native
+        "ask",  # cursor-native
+        "normal",  # devin-native
+    }
+)
+
+
 # Modes an agent's owner can pick in the agent editor as its sessions' default. Codex's
 # ``bypass`` rides a conversation label rather than launch args, so it isn't offered.
 AGENT_DEFAULT_PERMISSION_MODES: dict[str, tuple[str, ...]] = {

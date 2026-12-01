@@ -236,6 +236,9 @@ class EventContext(TypedDict, total=False):
     # RESPONSE policies skip only explicit False for completion actions;
     # None preserves callers that do not distinguish segments.
     turn_final: bool | None
+    # TOOL_CALL only: facts the server looked up about the call (e.g. the stored
+    # scheduled task an update would change); empty when there are none.
+    tool_facts: dict[str, object]
 
 
 class PolicyEvent(TypedDict, total=False):

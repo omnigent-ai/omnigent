@@ -13,6 +13,8 @@ The orchestration here handles composition.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from dataclasses import replace
 from typing import Any
 
@@ -24,12 +26,15 @@ from omnigent.policies.types import EvaluationContext, PolicyResult
 from omnigent.spec.types import (
     DEFAULT_ASK_TIMEOUT,
     LabelDef,
+    Phase,
     PolicyAction,
     PolicySpec,
     StateUpdate,
     StateUpdateAction,
 )
 from omnigent.stores.conversation_store import ConversationStore, DailyCostState
+
+logger = logging.getLogger(__name__)
 
 # Number of recent conversation items the engine fetches from
 # the conversation store and threads onto :class:`EvaluationContext`
@@ -125,12 +130,15 @@ class PolicyEngine:
         conversation_store: ConversationStore,
         root_conversation_id: str | None = None,
         llm_client: Any = None,
+        tool_facts: Any = None,
     ) -> None:
         self.policies = policies
         self.label_defs = label_defs
         self.ask_timeout = ask_timeout
         self._conversation_id = conversation_id
         self._conversation_title = conversation_title
+        # ``(conversation_id, tool_name, arguments) -> dict | None``, read per tool call.
+        self._tool_facts = tool_facts
         # Root of this conversation's spawn tree. The per-session cost-budget
         # approval is routed here (not the per-conversation session_state) so
         # approving once covers the whole tree — a sub-agent runs as its own
@@ -371,6 +379,7 @@ class PolicyEngine:
         ctx = self._inject_llm_client(ctx)
         ctx = self._inject_conversation_id(ctx)
         ctx = self._inject_conversation_title(ctx)
+        ctx = await self._inject_tool_facts(ctx)
 
         for policy in self.policies:
             if not self._should_fire(policy.spec, ctx):
@@ -934,6 +943,37 @@ class PolicyEngine:
             ``conversation_id`` set to this engine's conversation_id.
         """
         return replace(ctx, conversation_id=self._conversation_id)
+
+    async def _inject_tool_facts(self, ctx: EvaluationContext) -> EvaluationContext:
+        """
+        Return a copy of *ctx* whose ``tool_facts`` the server looked up for this call.
+
+        Always replaces whatever the caller set, so only the server's provider
+        decides them. A failing lookup gives no facts, which policies treat as
+        unknown.
+
+        :param ctx: Original :class:`EvaluationContext` from the caller.
+        :returns: A copy with ``tool_facts`` set, ``None`` off ``TOOL_CALL`` or
+            when no provider is configured.
+        """
+        facts: dict[str, object] | None = None
+        content = ctx.content if isinstance(ctx.content, dict) else {}
+        arguments = content.get("arguments")
+        if (
+            self._tool_facts is not None
+            and ctx.phase == Phase.TOOL_CALL
+            and ctx.tool_name
+            and isinstance(arguments, dict)
+        ):
+            try:
+                found = await asyncio.to_thread(
+                    self._tool_facts, self._conversation_id, ctx.tool_name, dict(arguments)
+                )
+            except Exception:
+                logger.warning("Policy tool facts lookup failed", exc_info=True)
+                found = None
+            facts = dict(found) if isinstance(found, dict) else None
+        return replace(ctx, tool_facts=facts)
 
     def _inject_conversation_title(self, ctx: EvaluationContext) -> EvaluationContext:
         """

@@ -16,6 +16,7 @@ from typing import Literal
 from omnigent.native.permission_modes import (
     AGENT_DEFAULT_PERMISSION_MODE_HINT,
     APPROVAL_SKIPPING_PERMISSION_MODES,
+    PERSON_APPROVAL_PERMISSION_MODES,
 )
 from omnigent.policies.schema import (
     PolicyCallable,
@@ -571,6 +572,123 @@ def _scheduled_task_review(args: dict[str, object], *, action: str, subject: str
     )
 
 
+# ``event["context"]["tool_facts"]`` key under which the server passes the stored task an
+# agent's update would change. Present only when the calling session's owner owns the task
+# and the task is filed in that session's project.
+SCHEDULED_TASK_FACTS_KEY = "scheduled_task"
+
+# Changes an agent may make to its own project's task without asking: when and how
+# often it runs, and its name.
+_ROUTINE_TASK_FIELDS = frozenset({"name", "rrule", "timezone"})
+# Settings an update may restate unchanged; changing any of them asks.
+_RESTATED_TASK_FIELDS = (
+    "agent_id",
+    "permission_mode",
+    "model_override",
+    "reasoning_effort",
+    "mcp_services",
+    "session_mode",
+    "session_id",
+    "workspace",
+    "base_branch",
+    "execution_target",
+    "host_id",
+    "project_id",
+    "catch_up_window_seconds",
+)
+
+
+def _same_task_value(key: str, value: object, stored: object) -> bool:
+    """Whether an update's *value* for *key* leaves the stored setting as it is."""
+    if key == "mcp_services":
+        return isinstance(value, list) and sorted(map(str, value)) == sorted(
+            map(str, stored if isinstance(stored, list) else [])
+        )
+    ids = ("agent_id", "host_id", "project_id", "session_id")
+    if key in ids and isinstance(value, str) and isinstance(stored, str):
+        from omnigent.util.uuid import normalize_uuid
+
+        return (normalize_uuid(value) or value) == (normalize_uuid(stored) or stored)
+    return value == stored
+
+
+def scheduled_task_update_approval_reason(
+    args: dict[str, object], stored: dict[str, object]
+) -> str | None:
+    """Why an agent's update to *stored* still needs the owner's approval, or ``None``.
+
+    Timing and name changes, pausing, and adding or lowering a cost cap apply without
+    asking. A new prompt, or resuming the task, applies without asking only while a
+    person still approves what the task's runs do: a fresh session in a mode in
+    :data:`PERSON_APPROVAL_PERMISSION_MODES`. A task with no mode of its own runs in its
+    agent's default, ``stored["agent_default_permission_mode"]``; an unknown default
+    counts as no person approving. Any other changed setting asks, so an agent can't
+    widen what a task may do.
+
+    :param args: The update's arguments, with ``clear`` already applied.
+    :param stored: The stored task, from :data:`SCHEDULED_TASK_FACTS_KEY`.
+    :returns: A short reason for the approval prompt, or ``None`` when it's routine.
+    """
+    from omnigent.util.uuid import normalize_uuid
+
+    task_id, stored_id = str(args.get("scheduled_task_id") or ""), str(stored.get("id") or "")
+    if not task_id or (normalize_uuid(task_id) or task_id) != (
+        normalize_uuid(stored_id) or stored_id
+    ):
+        return "it names a different task than the one looked up"
+    stored_mode = stored.get("permission_mode")
+    if stored.get("session_mode") != "new":
+        runs_unchecked = "the task continues an existing session"
+    elif stored_mode is None:
+        # The runs start in the agent's own default, which the server looked up.
+        default = stored.get("agent_default_permission_mode")
+        if not isinstance(default, str) or not default:
+            runs_unchecked = "the task's agent's default permission mode couldn't be checked"
+        elif default not in PERSON_APPROVAL_PERMISSION_MODES:
+            runs_unchecked = (
+                f"the task's runs use its agent's default, {_clip(default)}, "
+                "where no person approves each action"
+            )
+        else:
+            runs_unchecked = ""
+    elif stored_mode not in PERSON_APPROVAL_PERMISSION_MODES:
+        mode = _clip(str(stored_mode))
+        runs_unchecked = f"the task's runs use {mode}, where no person approves each action"
+    else:
+        runs_unchecked = ""
+    for key, value in args.items():
+        if key == "scheduled_task_id" or key in _ROUTINE_TASK_FIELDS:
+            continue
+        if key == "prompt":
+            if value != stored.get("prompt") and runs_unchecked:
+                return f"it changes the instructions, and {runs_unchecked}"
+            continue
+        if key == "state":
+            if value in (stored.get("state"), "paused"):
+                continue
+            if value != "active":
+                return f"it sets the task's state to {_clip(repr(value))}"
+            if runs_unchecked:
+                return f"it resumes the task, and {runs_unchecked}"
+            continue
+        if key == "max_cost_usd":
+            cap = stored.get("max_cost_usd")
+            lowered = (
+                isinstance(value, int | float)
+                and not isinstance(value, bool)
+                and (cap is None or (isinstance(cap, int | float) and value <= cap))
+            )
+            if value == cap or lowered:
+                continue
+            return "it raises or removes the cost cap"
+        if key in _RESTATED_TASK_FIELDS:
+            if _same_task_value(key, value, stored.get(key)):
+                continue
+            return f"it changes {key}"
+        return f"it changes {_clip(repr(key))}"
+    return None
+
+
 def _reminder_review(args: dict[str, object]) -> PolicyResponse:
     """ASK to set a reminder, showing when it fires and its full message."""
     message = args.get("message")
@@ -610,6 +728,10 @@ def ask_on_scheduled_task_change(event: PolicyEvent) -> PolicyResponse:
     """ASK for user approval before an agent creates or updates a scheduled task,
     or sets a reminder (a one-time task that continues the session).
 
+    An update to a task in the agent's own project is allowed without asking when the
+    server's stored-task facts show it's routine; see
+    :func:`scheduled_task_update_approval_reason`.
+
     Matches ``event["target"]`` (the dispatched tool identity) rather than
     ``data["name"]``, which an earlier policy may have transformed. Reads
     and ``sys_scheduled_task_delete`` are not gated here: deleting a task
@@ -638,6 +760,13 @@ def ask_on_scheduled_task_change(event: PolicyEvent) -> PolicyResponse:
         return {"result": "DENY", "reason": f"Cannot {action} a scheduled task. {error}"}
     # Review what will be sent: fields in ``clear`` show as cleared.
     args, _ = apply_scheduled_task_clear(args)
+    approval_reason: str | None = None
+    if action == "update":
+        stored = _tool_facts(event).get(SCHEDULED_TASK_FACTS_KEY)
+        if isinstance(stored, dict):
+            approval_reason = scheduled_task_update_approval_reason(args, stored)
+            if approval_reason is None:
+                return _ALLOW
     if action == "create":
         name = _clip(str(args.get("name") or "(unnamed)"))
         review = _scheduled_task_review(
@@ -652,10 +781,19 @@ def ask_on_scheduled_task_change(event: PolicyEvent) -> PolicyResponse:
             action="update",
             subject=f"scheduled task {task_id}",
         )
+        if approval_reason is not None:
+            review = f"Approval needed because {approval_reason}.\n{review}"
     return {
         "result": "ASK",
         "reason": review,
     }
+
+
+def _tool_facts(event: PolicyEvent) -> dict[str, object]:
+    """The server's facts about this tool call; empty when it has none."""
+    context = event.get("context")
+    facts = context.get("tool_facts") if isinstance(context, dict) else None
+    return facts if isinstance(facts, dict) else {}
 
 
 # ── Skill blocking ──────────────────────────────────────────────────────────

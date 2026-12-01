@@ -1224,3 +1224,132 @@ def test_block_skills_alias_matching_does_not_over_block() -> None:
     assert policy(tc("load_skill", {"name": "deployer"}))["result"] == "ALLOW"
     assert policy(tc("load_skill", {"name": "myplugin:other"}))["result"] == "ALLOW"
     assert policy(tc("load_skill", {"name": "otherplugin:deploy"}))["result"] == "ALLOW"
+
+
+_STORED_TASK: dict[str, object] = {
+    "id": "0123456789abcdef0123456789abcdef",
+    "name": "triage",
+    "prompt": "Triage new issues.",
+    "rrule": "FREQ=DAILY",
+    "timezone": "UTC",
+    "state": "paused",
+    "agent_id": "a1" * 16,
+    "permission_mode": None,
+    "agent_default_permission_mode": "default",
+    "mcp_services": ["github", "jira"],
+    "max_cost_usd": 5.0,
+    "session_mode": "new",
+    "session_id": None,
+    "project_id": "c3" * 16,
+}
+
+
+@pytest.mark.parametrize(
+    ("stored_overrides", "change", "reason"),
+    [
+        ({}, {"state": "active"}, None),
+        ({}, {"max_cost_usd": 1.0}, None),
+        ({"max_cost_usd": None}, {"max_cost_usd": 3.0}, None),
+        ({}, {"mcp_services": ["jira", "github"]}, None),
+        ({}, {"timezone": "Europe/Paris", "name": "renamed"}, None),
+        ({}, {"project_id": "C3" * 16}, None),
+        (
+            {"permission_mode": "bypassPermissions"},
+            {"state": "active", "permission_mode": "bypassPermissions"},
+            "it resumes the task, and the task's runs use bypassPermissions",
+        ),
+        (
+            {"session_mode": "continue"},
+            {"prompt": "Do something else."},
+            "it changes the instructions, and the task continues an existing session",
+        ),
+        ({"permission_mode": "default"}, {"prompt": "Do something else."}, None),
+        (
+            {"permission_mode": "auto"},
+            {"prompt": "Do something else."},
+            "it changes the instructions, and the task's runs use auto",
+        ),
+        (
+            {"permission_mode": "approve-for-me"},
+            {"state": "active"},
+            "it resumes the task, and the task's runs use approve-for-me",
+        ),
+        (
+            {"permission_mode": "some-future-mode"},
+            {"prompt": "Do something else."},
+            "it changes the instructions, and the task's runs use some-future-mode",
+        ),
+        (
+            {"agent_default_permission_mode": "auto"},
+            {"prompt": "Do something else."},
+            "it changes the instructions, and the task's runs use its agent's default, auto",
+        ),
+        (
+            {"agent_default_permission_mode": None},
+            {"state": "active"},
+            "it resumes the task, and the task's agent's default permission mode couldn't",
+        ),
+        ({}, {"mcp_services": ["github", "jira", "slack"]}, "it changes mcp_services"),
+        ({}, {"run_as_role": "Merger"}, "it changes 'run_as_role'"),
+        ({}, {"state": "deleted"}, "it sets the task's state to 'deleted'"),
+        ({}, {"scheduled_task_id": "f" * 32}, "it names a different task"),
+    ],
+    ids=[
+        "resume",
+        "lower_cap",
+        "add_cap",
+        "reordered_services",
+        "timezone_and_name",
+        "same_project_other_case",
+        "resume_bypass",
+        "prompt_on_continue",
+        "prompt_in_default_mode",
+        "prompt_in_classifier_mode",
+        "resume_with_auto_reviewer",
+        "prompt_in_unknown_mode",
+        "prompt_with_auto_agent_default",
+        "resume_with_unknown_agent_default",
+        "more_services",
+        "role",
+        "odd_state",
+        "other_task",
+    ],
+)
+def test_scheduled_task_update_approval_reason(
+    stored_overrides: dict[str, object], change: dict[str, object], reason: str | None
+) -> None:
+    from omnigent.policies.builtins.safety import scheduled_task_update_approval_reason
+
+    stored = {**_STORED_TASK, **stored_overrides}
+    args = {
+        "scheduled_task_id": _STORED_TASK["id"],
+        "prompt": _STORED_TASK["prompt"],
+        "permission_mode": stored["permission_mode"],
+        **change,
+    }
+    found = scheduled_task_update_approval_reason(args, stored)
+    if reason is None:
+        assert found is None
+    else:
+        assert found is not None and found.startswith(reason), found
+
+
+def test_a_routine_update_with_server_facts_is_allowed_and_a_wide_one_says_why() -> None:
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+
+    args = {
+        "scheduled_task_id": _STORED_TASK["id"],
+        "prompt": _STORED_TASK["prompt"],
+        "permission_mode": None,
+        "rrule": "FREQ=HOURLY",
+    }
+    event = tc("sys_scheduled_task_update", args)
+    # Without the server's lookup, nothing is known about the task, so it asks as before.
+    assert ask_on_scheduled_task_change(event)["result"] == "ASK"
+    event["context"] = {"tool_facts": {"scheduled_task": dict(_STORED_TASK)}}
+    assert ask_on_scheduled_task_change(event) == {"result": "ALLOW"}
+    event["data"]["arguments"] = {**args, "permission_mode": "bypassPermissions"}
+    asked = ask_on_scheduled_task_change(event)
+    assert asked["result"] == "ASK"
+    assert asked["reason"].startswith("Approval needed because it changes permission_mode.\n")
+    assert "Agent wants to update scheduled task" in asked["reason"]

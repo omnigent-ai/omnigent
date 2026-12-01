@@ -4731,6 +4731,20 @@ def create_app(
         prefix="/v1",
         tags=["policy_registry"],
     )
+    from omnigent.runtime import set_policy_tool_facts
+    from omnigent.server.scheduled_task_policy_facts import scheduled_task_tool_facts_provider
+
+    # The scheduled-task approval reads the stored task an agent's update would change.
+    set_policy_tool_facts(
+        scheduled_task_tool_facts_provider(
+            scheduled_task_store,
+            conversation_store,
+            agents=agent_store,
+            agent_cache=agent_cache,
+        )
+        if scheduled_task_store is not None
+        else None
+    )
     if scheduled_task_store is not None:
         app.include_router(
             create_scheduled_tasks_router(

@@ -88,8 +88,9 @@ _ASK_ON_ADD_POLICY_SPEC = FunctionPolicySpec(
 )
 
 # Same posture for the scheduled-task tools in SCHEDULED_TASK_APPROVAL_TOOLS:
-# an agent cannot create or update unattended work without user approval.
-# Listing and deleting tasks stay ungated.
+# an agent cannot create unattended work, or widen what a task may do, without
+# user approval. Routine edits to its own project's tasks, and listing and
+# deleting tasks, stay ungated.
 _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
     name="__ask_on_scheduled_task_change",
     on=None,
@@ -881,6 +882,8 @@ def build_policy_engine(
     # Fall back to the server's gateway connection for prompt-policy
     # classifiers (else they default to api.openai.com).
     effective_connection_override = connection_override or server_connection
+    from omnigent.runtime import get_policy_tool_facts
+
     return PolicyEngine(
         policies=[
             _instantiate_policy(
@@ -910,6 +913,7 @@ def build_policy_engine(
         conversation_store=conversation_store,
         root_conversation_id=root_conversation_id,
         llm_client=llm_client,
+        tool_facts=get_policy_tool_facts(),
     )
 
 
