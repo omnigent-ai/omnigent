@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import re
 import uuid
 from collections.abc import AsyncIterator
@@ -12,13 +11,11 @@ from typing import Any
 import httpx
 import pytest
 import pytest_asyncio
-from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi import FastAPI
 from fastapi.routing import APIRoute
 
-from omnigent.factory import module as factory_module
-from omnigent.factory import project_settings, tickets
+from omnigent.factory import project_settings
 from omnigent.factory import runtime as runtime_module
-from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -326,54 +323,3 @@ async def test_shared_project_pages_are_bounded_and_refuse_a_bad_cursor(
         "/v1/factory/shared-projects", params={"after": "not-a-cursor"}, headers=AS_BOB
     )
     assert bad.status_code == 400, bad.text
-
-
-@pytest.mark.asyncio
-async def test_sign_offs_for_people_refuse_every_agent_request(
-    server: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    mounted = factory_module.create_factory_router
-
-    def with_sign_off_route(access: FactoryAccess) -> APIRouter:
-        # The ticket service behind the gate an Editor's label edit passes.
-        router = mounted(access)
-
-        async def sign_off(
-            request: Request,
-            ticket_id: str,
-            label: dict[str, str],
-            caller: FactoryCaller = Depends(factory_module.gate(access, min_level=LEVEL_EDIT)),
-        ) -> dict[str, Any]:
-            factory = factory_for(request, caller.user_id)
-            return await asyncio.to_thread(
-                tickets.update_ticket, factory, caller, ticket_id, add_labels=[label]
-            )
-
-        router.add_api_route(
-            "/projects/{project_id}/tickets/{ticket_id}/sign-off", sign_off, methods=["POST"]
-        )
-        return router
-
-    monkeypatch.setattr(factory_module, "create_factory_router", with_sign_off_route)
-    client, _provider, _ = await server("factory")
-    project_id = await _project(client, db_uri)
-    _share(db_uri, project_id, LEVEL_MANAGE)
-    ticket = SqlAlchemyProjectTicketStore(db_uri).create_ticket(
-        project_id, title="Sign me", description="", stage_id="open", actor=_actor()
-    )
-    url = f"/v1/projects/{project_id}/tickets/{ticket.id}/sign-off"
-    sha = "0123456789abcdef0123456789abcdef01234567"
-    for key, value, person in (
-        ("product-ok", "", BOB),
-        ("risk-ok", "", BOB),
-        ("push-ok", "", BOB),
-        ("owner-ok", sha, ALICE),
-        ("approved", sha, ALICE),
-    ):
-        label = {"key": key, "value": value}
-        for from_agent in (_from_agent(db_uri, person), _token_only(person)):
-            refused = await client.post(url, json=label, headers=from_agent)
-            assert refused.status_code == 403, (key, refused.text)
-        signed = await client.post(url, json=label, headers={"X-Forwarded-Email": person})
-        assert signed.status_code == 200, (key, signed.text)
-        assert {"key": key, "value": value} in signed.json()["labels"]

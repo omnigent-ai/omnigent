@@ -87,6 +87,8 @@ AUDIENCES = ("human", "agents")
 #: A final update must read as plain sentences for a person.
 FINAL_UPDATE_MIN_CHARS = 160
 FINAL_UPDATE_MIN_PROSE_WORDS = 25
+#: Most tickets the board summary counts in one stage; it says "more" past that.
+SUMMARY_STAGE_COUNT_MAX = 500
 #: Most tickets one search call reads, newest first; its cursor resumes the scan.
 SEARCH_SCAN_MAX = 500
 SEARCH_PAGE_DEFAULT = 20
@@ -860,6 +862,27 @@ def related_tickets(
     ]
     roles = _roles_for(factory, caller.project, [item.labels for item in related])
     return [ticket_view(item, roles) for item in related]
+
+
+def ticket_summary(factory: FactoryRuntime, caller: FactoryCaller) -> dict[str, Any]:
+    """How many tickets each of the project's stages holds, counted up to
+    :data:`SUMMARY_STAGE_COUNT_MAX` each."""
+    require_level(caller, LEVEL_READ)
+    stages = _stages(caller.project).stages
+    counts = factory.tickets.stage_counts(
+        caller.project.id, [stage.id for stage in stages], cap=SUMMARY_STAGE_COUNT_MAX
+    )
+    return {
+        "stages": [
+            {
+                "id": stage.id,
+                "name": stage.name,
+                "count": min(counts[stage.id], SUMMARY_STAGE_COUNT_MAX),
+                "more": counts[stage.id] > SUMMARY_STAGE_COUNT_MAX,
+            }
+            for stage in stages
+        ]
+    }
 
 
 def search_terms(query: str) -> list[str]:

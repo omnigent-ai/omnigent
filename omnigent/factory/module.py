@@ -192,6 +192,8 @@ def register(app: FastAPI, access: FactoryAccess) -> None:
     """Mount Factory's routes on *app*; each refuses with 404 while Factory is gated off."""
     # Route modules build on this one's gate, so they're imported once it's defined.
     from omnigent.factory.identity_routes import create_identity_router
+    from omnigent.factory.ticket_routes import create_ticket_router
 
     app.include_router(create_factory_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_identity_router(access), prefix="/v1", tags=["factory"])
+    app.include_router(create_ticket_router(access), prefix="/v1", tags=["factory"])
