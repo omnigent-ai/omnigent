@@ -66,6 +66,7 @@ from omnigent.extensions.assets import (
     parse_dev_bundle_overrides,
 )
 from omnigent.extensions.registry import plugin_state as load_extension_plugin_state
+from omnigent.factory.runtime import FactoryRuntime
 from omnigent.gadgets.access import GadgetAccess, PermissionStoreGadgetAccess
 from omnigent.gadgets.accounts import DeletedAccountGadgets
 from omnigent.harness_plugins import (
@@ -2523,6 +2524,15 @@ def create_app(
                 await asyncio.to_thread(deleted_account_gadgets.resume)
             except Exception:
                 _logger.exception("Gadget cleanup of deleted accounts deferred at startup")
+        # Beta retention runs only where Factory is on for the whole deployment;
+        # without a user scope, a per-user flag reads as off.
+        app.state.factory_retention_task = (
+            app.state.factory.start_beta_retention(
+                enabled=lambda: factory_enabled(app.state.feature_flags)
+            )
+            if app.state.factory is not None
+            else None
+        )
         # Runner ``runner_last_seen`` is refreshed per-tunnel from each
         # runner tunnel's ping loop (``runner_tunnel._ping_loop``), inside
         # that handler's ``workspace_scope`` — not from a lifespan sweep,
@@ -2675,6 +2685,12 @@ def create_app(
             install_background_title_coordinator(None)
             session_pull_requests.install_refresher(None)
             await pull_request_refresher.aclose()
+            if app.state.factory_retention_task is not None:
+                app.state.factory_retention_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await app.state.factory_retention_task
+            if app.state.factory is not None:
+                app.state.factory.close()
             if scheduler_start_retry is not None:
                 scheduler_start_retry.cancel()
                 with suppress(asyncio.CancelledError):
@@ -2870,6 +2886,16 @@ def create_app(
     app.state.inbox_items_available = inbox_items_available
     app.state.inbox_items_enabled_for = inbox_items_enabled_for
     app.state.factory_enabled_for = factory_enabled_for
+    # Factory's stores open lazily, only once a gated path asks for them.
+    app.state.factory = (
+        FactoryRuntime(
+            project_store.storage_location,
+            enabled_for=factory_enabled_for,
+            access_provider=app.state.project_access_provider,
+        )
+        if project_store is not None
+        else None
+    )
     app.state.proactive_agent_available = proactive_agent_available
     app.state.proactive_agent_enabled_for = proactive_agent_enabled_for
 
