@@ -621,6 +621,8 @@ export async function quoteInGadgetSession(
   quote: string,
   navigate: GadgetNavigate,
   railSessionId?: string,
+  /** Text to put before the quote when it opens New session, such as an unsent dock draft. */
+  takeNewSessionDraft: () => string = () => "",
 ): Promise<void> {
   if (railSessionId !== undefined) {
     queueGadgetComposerQuote(railSessionId, kind, quote);
@@ -634,7 +636,8 @@ export async function quoteInGadgetSession(
     await openGadgetInSession(app.id, sessionId, navigate);
     return;
   }
-  const quoted = `${quote
+  const draft = takeNewSessionDraft();
+  const quoted = `${draft === "" ? "" : `${draft}\n\n`}${quote
     .split("\n")
     .map((line) => `> ${line}`)
     .join("\n")}\n\n`;

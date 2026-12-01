@@ -86,10 +86,13 @@ export function GadgetReplyDock({
     dockGadgetId === app.id &&
     target !== null &&
     (target.kind === "session" ? target.sessionId === railSessionId : railSessionId === undefined);
-  // Leaving full screen any way closes the dock; its draft stays with its session.
+  // Leaving full screen any way closes the dock. Its draft stays with its session, or, with no
+  // session yet, moves into New session, which shows once the gadget leaves full screen.
   useEffect(() => {
-    if (ours && !fullScreen) closeGadgetReplyDock();
-  }, [ours, fullScreen]);
+    if (!ours || fullScreen) return;
+    if (target?.kind === "start") moveStartDraftToNewSession(app, navigate);
+    closeGadgetReplyDock();
+  }, [ours, fullScreen, target, app, navigate]);
   if (!ours || !fullScreen || target === null) return null;
   return <DockFrame app={app} target={target} navigate={navigate} />;
 }
@@ -143,21 +146,8 @@ function DockFrame({
     setGadgetReplyDockExpanded(false);
   };
 
-  const exitFullScreen = () => {
-    if (target.kind === "session") {
-      exitGadgetRailFullScreen(target.sessionId);
-      return;
-    }
-    // New session beside the gadget shows once it leaves full screen; the draft goes there.
-    const draft = takeStartDraft(key);
-    if (draft === "") {
-      exitGadgetRailFullScreen(null);
-      return;
-    }
-    markGadgetSessionPending(app.id);
-    exitGadgetRailFullScreen(null);
-    navigate(gadgetBoardNewSessionUrl(app.id, `${composeGadgetSessionPrompt(app)}\n\n${draft}`));
-  };
+  const exitFullScreen = () =>
+    exitGadgetRailFullScreen(target.kind === "session" ? target.sessionId : null);
 
   return (
     <div
@@ -214,11 +204,23 @@ function draftLabel(quoteCount: number): string {
   return `Draft · ${quoteCount} ${quoteCount === 1 ? "quote" : "quotes"}`;
 }
 
-/** The start draft's text, quotes included, cleared from its entry. */
-function takeStartDraft(key: string): string {
+/**
+ * The text, quotes included, of the dock draft that would start `gadgetId`'s gadget session,
+ * cleared from the dock; empty when there is none.
+ */
+export function takeGadgetStartDraft(gadgetId: string): string {
+  const key = gadgetReplyComposerKey(gadgetId, { kind: "start" });
   const composer = useChatStore.getState().sideChatComposers[key] ?? EMPTY_SIDE_CHAT_COMPOSER;
   useChatStore.getState().clearSideChatComposer(key);
   return serializeReplyDraft({ quotes: composer.quotes ?? [], text: composer.text }).trim();
+}
+
+/** Puts the dock's start draft in New session beside the gadget, after the coordinator note. */
+function moveStartDraftToNewSession(app: GadgetInfo, navigate: GadgetNavigate): void {
+  const draft = takeGadgetStartDraft(app.id);
+  if (draft === "") return;
+  markGadgetSessionPending(app.id);
+  navigate(gadgetBoardNewSessionUrl(app.id, `${composeGadgetSessionPrompt(app)}\n\n${draft}`));
 }
 
 function DockHeader({
@@ -275,6 +277,10 @@ function SessionTitle({ sessionId }: { sessionId: string }): ReactNode {
 
 type SendStatus = "sent" | "working" | "replied";
 
+function joinDraftText(first: string, second: string): string {
+  return [first, second].filter((part) => part !== "").join("\n\n");
+}
+
 /** The dock for the session behind the gadget: that session's own draft, sent there. */
 function SessionDock({ sessionId, composerKey }: { sessionId: string; composerKey: string }) {
   useSharedSessionDraft(sessionId, composerKey);
@@ -283,12 +289,9 @@ function SessionDock({ sessionId, composerKey }: { sessionId: string; composerKe
   const active = computeIsTurnActive(state.sessionStatus, state.status === "streaming");
   const [status, setStatus] = useState<SendStatus | null>(null);
   useEffect(() => {
-    setStatus((current) => {
-      if (current === null) return current;
-      if (active) return "working";
-      return current === "working" ? "replied" : current;
-    });
-  }, [active]);
+    if (status === "sent" && active) setStatus("working");
+    else if (status === "working" && !active) setStatus("replied");
+  }, [status, active]);
   return (
     <>
       <div className="px-1 pb-1">
@@ -334,13 +337,33 @@ function StartDock({
   useQueuedQuotes(composerKey);
   const [starting, setStarting] = useState(false);
   const start = async (text: string) => {
+    // The sent draft leaves the dock first, so a Reply while the session starts begins a new
+    // one, and leaving full screen meanwhile has nothing to move twice.
+    const store = useChatStore.getState();
+    const sent = store.sideChatComposers[composerKey];
+    store.clearSideChatComposer(composerKey);
     setStarting(true);
     try {
       // New session beside the gadget takes the message, and its Create session menu starts it.
       await openGadgetSession(app, text, navigate, { deliver: true });
-      useChatStore.getState().clearSideChatComposer(composerKey);
-      closeGadgetReplyDock();
+      if (!useChatStore.getState().sideChatComposers[composerKey]) closeGadgetReplyDock();
     } catch (error) {
+      // Put the unsent draft back, before anything added since.
+      if (sent) {
+        useChatStore.getState().updateSideChatComposer(composerKey, (later) => {
+          const [next, ...rest] = later.quotes ?? [];
+          if (!next) return { ...sent, text: joinDraftText(sent.text, later.text) };
+          return {
+            ...sent,
+            quotes: [
+              ...(sent.quotes ?? []),
+              { ...next, before: joinDraftText(sent.text, next.before) },
+              ...rest,
+            ],
+            text: later.text,
+          };
+        });
+      }
       toast.error(
         `Couldn't start your gadget session: ${error instanceof Error ? error.message : String(error)}`,
       );

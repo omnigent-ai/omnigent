@@ -1026,6 +1026,22 @@ describe("gadget session", () => {
     );
   });
 
+  it("puts an unsent dock draft before the quote in New session", async () => {
+    server.use(
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+        res(ctx.json({ session_id: null, version: null })),
+      ),
+    );
+    const takeDraft = vi.fn(() => "> Card A\n\nMake it bigger");
+
+    await quoteInGadgetSession(EDITOR, "side_chat", "Card B", navigate, undefined, takeDraft);
+
+    expect(takeDraft).toHaveBeenCalledOnce();
+    expect(parse(navigate.mock.calls[0][0]).searchParams.get("prompt")).toContain(
+      "> Card A\n\nMake it bigger\n\n> Card B",
+    );
+  });
+
   it("links the gadget to the session it opens, so its side panel shows the gadget", async () => {
     const linkedApps = [
       {

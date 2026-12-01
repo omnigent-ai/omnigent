@@ -79,12 +79,10 @@ describe("a grid cell's shared draft", () => {
   it("edits the entry it is given, such as a gadget's reply dock", () => {
     renderHook(() => useSharedSessionDraft(sessionId, "gadget-dock:conv_cell"));
     act(() =>
-      useChatStore
-        .getState()
-        .updateSideChatComposer("gadget-dock:conv_cell", (current) => ({
-          ...current,
-          text: "Docked",
-        })),
+      useChatStore.getState().updateSideChatComposer("gadget-dock:conv_cell", (current) => ({
+        ...current,
+        text: "Docked",
+      })),
     );
     expect(getSessionDraft(sessionId)?.text).toBe("Docked");
     expect(cellComposer()).toBeUndefined();

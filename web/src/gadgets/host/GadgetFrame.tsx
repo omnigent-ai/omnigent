@@ -38,7 +38,7 @@ import {
   gadgetSessionUrl,
 } from "./gadgetPages";
 import { createPreviewRpc } from "./previewRpc";
-import { GadgetReplyDock, ReportCanEditSession } from "./GadgetReplyDock";
+import { GadgetReplyDock, ReportCanEditSession, takeGadgetStartDraft } from "./GadgetReplyDock";
 import { addGadgetReplyQuote, gadgetReplyDockTarget } from "./gadgetReplyDock";
 import type { GadgetGestureGate } from "./gadgetGestureGate";
 import { createGadgetGestureGate } from "./gadgetGestureGate";
@@ -379,9 +379,10 @@ export function GadgetFrame({
         addGadgetReplyQuote(current.id, dock, quote);
         return;
       }
-      void quoteInGadgetSession(current, kind, quote, goTo, latestRef.current.sessionId).catch(
-        () => undefined,
-      );
+      // Beside New session, an unsent dock draft goes into New session with the quote.
+      void quoteInGadgetSession(current, kind, quote, goTo, latestRef.current.sessionId, () =>
+        takeGadgetStartDraft(current.id),
+      ).catch(() => undefined);
     },
     [goTo, selection],
   );

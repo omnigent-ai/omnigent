@@ -54,7 +54,7 @@ import {
   resetDesignOutbox,
   useDesignOutbox,
 } from "@/components/BrowserPane/designTools/core/designOutbox";
-import { SideChatPane } from "./SideChatPane";
+import { SessionDraftComposer, SideChatPane } from "./SideChatPane";
 
 vi.mock("@/store/chatStore", async (importOriginal) => ({
   ...(await importOriginal<typeof ChatStoreModule>()),
@@ -1781,6 +1781,31 @@ describe("grid cell composer shares its session's draft", () => {
     bridge.unmount();
     // Remounting the cell starts empty: nothing from the sent draft comes back.
     renderHook(() => useSharedSessionDraft(childId));
+    expect(useChatStore.getState().sideChatComposers[gridCellComposerKey(childId)]).toBeUndefined();
+  });
+
+  it("edits and sends the shared draft from a composer away from the grid, under its own key", () => {
+    const dockKey = `gadget-dock:${childId}`;
+    setSessionDraft(childId, { text: "From the dock", files: [] });
+    renderHook(() => useSharedSessionDraft(childId, dockKey));
+    const onSend = vi.fn();
+    renderPane(
+      <SessionDraftComposer
+        sessionId={childId}
+        composerKey={dockKey}
+        placeholder="Reply about this gadget..."
+        onSend={onSend}
+      />,
+    );
+    expect(screen.getByPlaceholderText("Reply about this gadget...")).toHaveValue("From the dock");
+
+    fireEvent.click(screen.getByTestId("side-chat-send"));
+
+    expect(send).toHaveBeenCalledExactlyOnceWith("From the dock", "agent_side", undefined, {
+      pinnedConversationId: childId,
+    });
+    expect(onSend).toHaveBeenCalledOnce();
+    expect(getSessionDraft(childId)).toBeUndefined();
     expect(useChatStore.getState().sideChatComposers[gridCellComposerKey(childId)]).toBeUndefined();
   });
 

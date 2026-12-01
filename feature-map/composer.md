@@ -450,7 +450,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   Over a session the dock edits that session's own draft, so leaving full screen
   (the dock's exit button, or **Ask in side chat**) shows the same draft in its
   composer. With no gadget session yet, the dock says it starts one, and **Send**
-  hands the message to New session's **Create session** menu. Escape, or going
+  hands the message to New session's **Create session** menu; that draft is text
+  only (no attachments), and leaving full screen any way, or **Ask in side chat**,
+  moves it into New session. Escape, or going
   back into the gadget, folds the dock into a `Draft · N quotes` pill; after
   **Send** it shows Sent, Working… and Replied with an **Open session** link.
   Viewers who can't write in the session, or can't start the gadget's session,
