@@ -115,6 +115,7 @@ from omnigent.server.feature_flags import (
     Feature,
     FeatureFlags,
     deployment_gate_enabled,
+    factory_enabled,
     harness_install_enabled,
     resolve_feature_flags,
 )
@@ -2844,8 +2845,18 @@ def create_app(
             return False
         return all(proactive_agent_settings_store.read(user_id))
 
+    def factory_enabled_for(_owner_id: str | None) -> bool:
+        """Whether Factory is on for the user *_owner_id*.
+
+        Embedded deployments may turn flags on per user, so call this as that user:
+        in their request, or in their identity scope for background work.
+        *_owner_id* is unused here.
+        """
+        return factory_enabled(app.state.feature_flags)
+
     app.state.inbox_items_available = inbox_items_available
     app.state.inbox_items_enabled_for = inbox_items_enabled_for
+    app.state.factory_enabled_for = factory_enabled_for
     app.state.proactive_agent_available = proactive_agent_available
     app.state.proactive_agent_enabled_for = proactive_agent_enabled_for
 
