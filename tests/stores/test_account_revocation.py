@@ -2663,12 +2663,12 @@ def test_deletion_removes_the_accounts_own_records_in_other_peoples_gadgets(
     write(old_alice, "a1")
     write(bob, "b1")
     old_files = store.user_files("alice", owner_registration=old_alice.registration)
-    assert old_files.list_page("viewer-data", after=None, limit=1)[0] == [app["id"]]
+    assert old_files.list_page("gadgets", after=None, limit=1)[0] == [app["id"]]
 
     assert accounts.delete_user("alice") is True
     # The old registration's files are gone, not only out of the new one's reach.
     with pytest.raises(GadgetNotFound):
-        old_files.list_page("viewer-data", after=None, limit=1)
+        old_files.list_page("gadgets", after=None, limit=1)
     accounts.create_user_with_password("alice", "replacement-hash")
     permissions.grant_for_gadget("alice", app["id"], 1)
 
@@ -2728,4 +2728,59 @@ def test_a_viewer_write_that_lands_after_deletion_and_then_fails_is_still_cleane
     DeletedAccountGadgets(store, access).resume()
     files = store.user_files("alice", owner_registration=old_alice.registration)
     with pytest.raises(GadgetNotFound):
-        files.list_page("viewer-data", after=None, limit=1)
+        files.list_page("gadgets", after=None, limit=1)
+
+
+@pytest.mark.parametrize("write", ["draft", "gadget_session"])
+def test_a_late_draft_or_gadget_session_write_is_still_cleaned_up(
+    db_uri: str, tmp_path, monkeypatch, write: str
+) -> None:
+    """Drafts and gadget sessions are in the editor's own files too: a write on its way when
+    the account was deleted recreates them, commits, then fails; the cleanup is queued again."""
+    from omnigent.gadgets.accounts import DeletedAccountGadgets
+    from omnigent.gadgets.documents import ImmutableDocumentStore
+    from omnigent.stores.gadget_store import NotFound as GadgetNotFound
+    from omnigent.stores.gadget_store import PrefixedFiles
+
+    accounts = SqlAlchemyAccountStore(db_uri)
+    permissions = GadgetGrantStore(db_uri)
+    store, access, service = _gadgets(db_uri, tmp_path, accounts)
+    accounts.create_user_with_password("alice", "alice-hash")
+    permissions.ensure_user("bob")
+    bob = service("bob")
+    app = bob.create("Bob's board")
+    permissions.grant_for_gadget("alice", app["id"], 2)
+    # Alice's request resolved her registration before the deletion.
+    old_alice = service("alice")
+    assert accounts.delete_user("alice") is True
+
+    target = (
+        (PrefixedFiles, "create_json") if write == "draft" else (ImmutableDocumentStore, "create")
+    )
+    real = getattr(*target)
+
+    def commit_then_fail(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        real(self, *args, **kwargs)
+        raise OSError("synthetic failure after the write committed")
+
+    monkeypatch.setattr(*target, commit_then_fail)
+    with pytest.raises(OSError):
+        if write == "draft":
+            old_alice.service.create_revision(
+                app["id"],
+                {
+                    "html": "<main>Draft</main>",
+                    "sdk_version": 1,
+                    "capabilities": [],
+                    "collections": {},
+                },
+            )
+        else:
+            old_alice.service.set_gadget_session(app["id"], {"session_id": "s_alice"})
+    monkeypatch.undo()
+    files = store.user_files("alice", owner_registration=old_alice.registration)
+    assert files.list_page("gadgets", after=None, limit=1)[0] == [app["id"]]
+
+    DeletedAccountGadgets(store, access).resume()
+    with pytest.raises(GadgetNotFound):
+        files.list_page("gadgets", after=None, limit=1)

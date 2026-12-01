@@ -1925,3 +1925,28 @@ describe("a browser tab's label", () => {
     expect(await screen.findByRole("tab", { name: /Example docs/ })).toBeInTheDocument();
   });
 });
+
+describe("WorkspaceTabsPanel warm-switch mask", () => {
+  it("parks rail focus on the placeholder while masked and restores it when the mask lifts", () => {
+    const { rerender } = renderPanels([{ conversationId: "conv_a", open: true }]);
+    const rail = document.querySelector<HTMLElement>('aside[aria-label="Workspace"]')!;
+    const inner = rail.querySelector<HTMLElement>("[data-workspace-panel-inner]")!;
+    const parked = rail.querySelector<HTMLElement>("button") ?? rail;
+    act(() => parked.focus());
+    expect(document.activeElement).toBe(parked);
+
+    rerender([{ conversationId: "conv_a", open: true, masked: true }]);
+
+    expect(inner).toHaveClass("[content-visibility:hidden]");
+    const placeholder = screen.getByText("Loading workspace…").parentElement!;
+    expect(document.activeElement).toBe(placeholder);
+
+    rerender([{ conversationId: "conv_a", open: true, masked: false }]);
+
+    expect(inner).not.toHaveClass("[content-visibility:hidden]");
+    expect(screen.queryByText("Loading workspace…")).toBeNull();
+    // Focus went back into the rail rather than falling to the page body.
+    expect(rail.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(document.body);
+  });
+});

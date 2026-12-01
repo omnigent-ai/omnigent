@@ -25,7 +25,7 @@ import {
 import { useSessionHostOnline, useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
-import { useConversationEntryState } from "@/hooks/useConversationEntryState";
+import { useConversationEntryValue } from "@/hooks/useConversationEntryState";
 import { useSession } from "@/hooks/useSession";
 import { livenessRowFromSession, useSessionLiveness } from "@/hooks/useSessionLiveness";
 import { authenticatedFetch } from "@/lib/identity";
@@ -42,11 +42,14 @@ export function useSessionActive(conversationId: string | undefined): boolean {
       : undefined,
   );
   const gridEnabled = isFeatureEnabled(useServerInfo(), "grid_sessions_display_ui");
-  const scoped = useConversationEntryState(gridEnabled ? (conversationId ?? null) : null);
+  // Select only the status: the whole entry state changes on every streamed frame.
+  const scopedStatus = useConversationEntryValue(
+    gridEnabled ? (conversationId ?? null) : null,
+    (state) => state.sessionStatus,
+  );
   return (
     !!conversationId &&
-    (focusedActive ??
-      (gridEnabled && (scoped.sessionStatus === "running" || scoped.sessionStatus === "waiting")))
+    (focusedActive ?? (gridEnabled && (scopedStatus === "running" || scopedStatus === "waiting")))
   );
 }
 

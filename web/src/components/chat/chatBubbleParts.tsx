@@ -1180,6 +1180,7 @@ function useMessageActionVisibility(persistentOnMobile = false, persistentOnDesk
 
   return {
     actionsId,
+    isMobile,
     visibilityToggle: isMobile ? (
       <button
         type="button"
@@ -1254,8 +1255,8 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
   const { isCopied, handleCopy } = useCopyMessage(() => text);
   const ts = formatBubbleTimestamp(bubble.createdAtS);
   const awaitingAgent = Boolean(bubble.pending && bubble.awaitingAgent);
-  const { toggleActions, visibilityClassName, visibilityToggle, actionsId } =
-    useMessageActionVisibility(awaitingAgent, awaitingAgent);
+  const { toggleActions, visibilityClassName, visibilityToggle, actionsId, isMobile } =
+    useMessageActionVisibility(awaitingAgent);
   const { isLinkCopied, handleCopyLink } = useCopyMessageLink(userMessageLinkId(bubble));
   // Collapse long prompts by default to avoid expensive Markdown parsing and
   // a large DOM for text the user hasn't asked to read yet.
@@ -1318,7 +1319,13 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
     >
       <div className="ml-auto flex w-fit max-w-full flex-col items-end">
         {/* Keep the avatar beside the attachments and text as one aligned message. */}
-        <div className="flex w-fit max-w-full items-end gap-1.5">
+        <div
+          data-testid="user-message-body"
+          className={cn(
+            "flex w-fit max-w-full items-end gap-1.5 transition-opacity",
+            awaitingAgent && "opacity-70",
+          )}
+        >
           {showAuthorBadge && author && (
             <Tooltip>
               <TooltipTrigger asChild>
@@ -1522,14 +1529,15 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
           </div>
         )}
         {visibilityToggle}
-        <div className="flex max-w-full items-center justify-end gap-3 pt-1 mobile-app:py-0">
-          {/* A mid-turn message can wait minutes behind a long tool call and must
-              not look delivered, so its whole footer stays visible until read. */}
+        <div className="flex max-w-full flex-col items-end gap-1 pt-1 mobile-app:py-0">
           {awaitingAgent && (
             <span
-              className="min-w-0 truncate text-sm leading-4 text-muted-foreground"
+              tabIndex={!text && !isMobile ? 0 : undefined}
+              className={cn(
+                "max-w-full text-balance text-right text-sm leading-4 text-muted-foreground focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-ring",
+                isMobile ? "opacity-100" : visibilityClassName,
+              )}
               data-testid="message-awaiting-agent"
-              title="The agent will read this after its current step"
             >
               The agent will read this after its current step
             </span>
@@ -2345,6 +2353,7 @@ export function LatestTurnSpacer({
   conversationId,
   blockCount: blockCountProp,
   committedUserIds,
+  anchorBubbles,
   hasCommittedAnchor: hasCommittedAnchorProp,
   // Gap left above the pinned anchor. Defaults to clearing the top fade band;
   // with the Plan accordion pinned above (fade dropped, container already below
@@ -2366,6 +2375,7 @@ export function LatestTurnSpacer({
   conversationId?: string | null;
   blockCount?: number;
   committedUserIds?: ReadonlySet<string>;
+  anchorBubbles?: readonly Bubble[];
   hasCommittedAnchor?: boolean;
   topGapPx?: number;
   measureRef?: React.RefObject<(() => void) | null>;
@@ -2430,6 +2440,21 @@ export function LatestTurnSpacer({
         }
       }
       initialCommittedUserIdsRef.current = ids;
+    }
+    // Pick the latest committed user from the model, not the current window.
+    const user = anchorBubbles?.findLast(
+      (bubble) => bubble.kind === "user" && initialCommittedUserIdsRef.current!.has(bubble.itemId),
+    );
+    if (user?.kind === "user") {
+      initialAnchorRef.current = { kind: "user", id: user.itemId };
+    } else {
+      const assistant = anchorBubbles?.findLast(
+        (bubble) =>
+          bubble.kind === "assistant" && bubble.items.some((item) => item.kind === "text"),
+      );
+      if (assistant?.kind === "assistant") {
+        initialAnchorRef.current = { kind: "assistant", id: assistant.stableId };
+      }
     }
   }
 
