@@ -603,6 +603,7 @@ def test_codex_config_provider_transport_reads_base_url_and_auth(
     from omnigent.onboarding.ambient import (
         _codex_config_path,
         codex_config_provider_transport,
+        codex_config_uses_databricks_gateway,
     )
 
     _write_codex_config(
@@ -619,6 +620,13 @@ def test_codex_config_provider_transport_reads_base_url_and_auth(
     )
     assert transport.auth_refresh_interval_ms == refresh_interval
     assert transport.auth_timeout_ms == timeout
+
+    config_path = _codex_config_path()
+    assert codex_config_uses_databricks_gateway(config_path, "Databricks")
+    config_path.write_text(
+        config_path.read_text().replace("model_providers.Databricks", "model_providers.openai")
+    )
+    assert not codex_config_uses_databricks_gateway(config_path, "openai")
 
 
 def test_codex_config_provider_transport_missing_table_returns_none(clean_env) -> None:

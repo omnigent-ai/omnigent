@@ -1145,9 +1145,11 @@ def _synthesize_codex_api_key_provider(auth: ApiKeyAuth) -> ProviderEntry:
 
 def _detected_codex_databricks_provider(config: dict[str, object]) -> ProviderEntry | None:
     """Keep a detected Codex gateway default when a model selects Databricks."""
-    from omnigent.databricks_ai_gateway import is_databricks_ai_gateway_url
     from omnigent.inner.codex_executor import _codex_home_config_source_from_env
-    from omnigent.onboarding.ambient import _codex_config_path, codex_config_provider_transport
+    from omnigent.onboarding.ambient import (
+        _codex_config_path,
+        codex_config_uses_databricks_gateway,
+    )
 
     provider = default_provider_for_harness(effective_config_with_detected(config), "codex")
     if (
@@ -1161,16 +1163,9 @@ def _detected_codex_databricks_provider(config: dict[str, object]) -> ProviderEn
     # Detection and the executor must read the same provider table.
     if (_codex_home_config_source_from_env() / "config.toml").resolve() != config_path.resolve():
         return None
-    transport = codex_config_provider_transport(config_path, provider.model_provider)
-    if transport is None:
-        return None
-    try:
-        compatible = is_databricks_ai_gateway_url(transport.base_url) and urlparse(
-            transport.base_url
-        ).path.rstrip("/").endswith("/codex/v1")
-    except ValueError:
-        return None
-    return provider if compatible else None
+    if codex_config_uses_databricks_gateway(config_path, provider.model_provider):
+        return provider
+    return None
 
 
 def _resolve_provider_for_build(
