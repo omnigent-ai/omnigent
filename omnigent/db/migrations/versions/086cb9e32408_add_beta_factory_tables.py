@@ -20,7 +20,7 @@ keys to any table, no reads from core code, and a breaking change makes a new
 primary key and no column has a SQL default. No existing table changes.
 
 Deployment order: nothing reads the tables until the beta Factory code ships,
-and only for owners with the ``factory_beta`` feature on, so this schema can
+and only for owners with the ``factory`` feature on, so this schema can
 deploy first. An older server started after it refuses the revision it doesn't
 know.
 

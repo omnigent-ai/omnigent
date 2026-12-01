@@ -387,11 +387,11 @@ compatibility window has elapsed. Follow the
 
 ## Beta tables
 
-Tables prefixed `beta_` hold data for features still behind a beta feature flag,
-such as the `beta_factory_*` tables for `factory_beta`. They let a beta feature
-store versioned payloads in a few generic tables, so most changes to the feature
-need no schema change. These rules apply in addition to the rest of this guide,
-not instead of it.
+Tables prefixed `beta_` hold data for features still in beta behind a feature
+flag, such as the `beta_factory_*` tables for the `factory` flag. They let a beta
+feature store versioned payloads in a few generic tables, so most changes to the
+feature need no schema change. These rules apply in addition to the rest of this
+guide, not instead of it.
 
 **Required:**
 
@@ -403,8 +403,8 @@ not instead of it.
   feature's own package (for example `omnigent/factory/beta/`) does, and core
   paths reach that package only through gated hooks that cannot fail or slow
   the core request.
-- **Off means no queries.** While the beta flag is off for a user, no beta table
-  query runs on their behalf. Retention cleanup may keep running.
+- **Off means no queries.** While the feature's flag is off for a user, no beta
+  table query runs on their behalf. Retention cleanup may keep running.
 - **Versioned payloads.** Payloads carry a version (`{"v": n, ...}`), and readers
   skip a payload they cannot parse rather than failing the request.
 - **Retention.** Every row is deleted with its owner, expires by a stored day or
