@@ -171,22 +171,30 @@ afterEach(() => {
 });
 
 describe("useIdleNotifications turn-end transitions", () => {
-  it("notifies when a session goes running -> idle while not actively viewed", async () => {
-    setConversations([conv("a", "running")]);
-    const { rerender } = renderHook(() => useIdleNotifications());
+  // By default, background work outliving the turn does not hold its notification.
+  it.each([false, true])(
+    "notifies when a session goes running -> idle while not actively viewed (background work=%s)",
+    async (backgroundWork) => {
+      const row = (status: Conversation["status"]) => ({
+        ...conv("a", status),
+        background_work_running: backgroundWork,
+      });
+      setConversations([row("running")]);
+      const { rerender } = renderHook(() => useIdleNotifications());
 
-    setConversations([conv("a", "idle")]);
-    rerender();
-    await settle();
+      setConversations([row("idle")]);
+      rerender();
+      await settle();
 
-    // running -> idle on an unviewed session, once settled, fires one toast.
-    expect(showMock).toHaveBeenCalledOnce();
-    expect(showMock.mock.calls[0][0]).toMatchObject({
-      title: "a",
-      body: "Agent finished and is ready for your input.",
-      tag: "omnigent:session:a",
-    });
-  });
+      // running -> idle on an unviewed session, once settled, fires one toast.
+      expect(showMock).toHaveBeenCalledOnce();
+      expect(showMock.mock.calls[0][0]).toMatchObject({
+        title: "a",
+        body: "Agent finished and is ready for your input.",
+        tag: "omnigent:session:a",
+      });
+    },
+  );
 
   it("uses the agent's final message text as the body when available", async () => {
     fetchPreviewMock.mockResolvedValue("Fixed the badge bug and shipped it.");
@@ -537,15 +545,6 @@ describe("useIdleNotifications background-work hold", () => {
     return { ...conversation, background_work_running: running };
   }
 
-  it("notifies a turn that ends with background work running while the setting is off", async () => {
-    setConversations([withBackground(conv("a", "running"))]);
-    const { rerender } = renderHook(() => useIdleNotifications());
-    setConversations([withBackground(conv("a", "idle"))]);
-    rerender();
-    await settle();
-    expect(showMock).toHaveBeenCalledOnce();
-  });
-
   it("holds the turn-end until background work ends, then notifies once", async () => {
     writeHoldNotificationsForBackgroundWork(true);
     setConversations([withBackground(conv("a", "running"))]);
@@ -606,6 +605,55 @@ describe("useIdleNotifications background-work hold", () => {
     await settle();
     expect(showMock).toHaveBeenCalledOnce();
   });
+
+  it("holds a turn-end whose background work starts while its preview loads", async () => {
+    let resolvePreview: (text: string) => void = () => {};
+    fetchPreviewMock.mockReturnValueOnce(
+      new Promise<string>((resolve) => {
+        resolvePreview = resolve;
+      }),
+    );
+    writeHoldNotificationsForBackgroundWork(true);
+    setConversations([conv("a", "running")]);
+    const { rerender } = renderHook(() => useIdleNotifications());
+    setConversations([conv("a", "idle")]);
+    rerender();
+    await settle();
+    expect(fetchPreviewMock).toHaveBeenCalledWith("a");
+
+    setConversations([withBackground(conv("a", "idle"))]);
+    rerender();
+    await act(async () => {
+      resolvePreview("Started the worker.");
+      await Promise.resolve();
+    });
+    expect(showMock).not.toHaveBeenCalled();
+
+    setConversations([withBackground(conv("a", "idle"), false)]);
+    rerender();
+    await settle();
+    expect(showMock).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])(
+    "notifies a held unread turn-end only if it was not marked read elsewhere (marked=%s)",
+    async (markedRead) => {
+      writeHoldNotificationsForBackgroundWork(true);
+      markConversationSeen("a", 50);
+      setConversations([withBackground({ ...conv("a", "running"), updated_at: 60 })]);
+      const { rerender } = renderHook(() => useIdleNotifications());
+      setConversations([withBackground({ ...conv("a", "idle"), updated_at: 100 })]);
+      rerender();
+      await settle();
+
+      // Read from the sidebar or another device while the work runs.
+      if (markedRead) act(() => markConversationSeen("a", 100));
+      setConversations([withBackground({ ...conv("a", "idle"), updated_at: 100 }, false)]);
+      rerender();
+      await settle();
+      expect(showMock).toHaveBeenCalledTimes(markedRead ? 0 : 1);
+    },
+  );
 
   it("drops a held turn-end when the session resumes, so only the next turn notifies", async () => {
     writeHoldNotificationsForBackgroundWork(true);

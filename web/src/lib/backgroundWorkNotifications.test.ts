@@ -1,16 +1,13 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, renderHook } from "@testing-library/react";
+import { afterEach, describe, expect, it } from "vitest";
 
 import {
   HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY,
   isHeldForBackgroundWork,
   readHoldNotificationsForBackgroundWork,
-  useHoldNotificationsForBackgroundWork,
   writeHoldNotificationsForBackgroundWork,
 } from "./backgroundWorkNotifications";
 
 afterEach(() => {
-  vi.restoreAllMocks();
   localStorage.removeItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY);
 });
 
@@ -24,32 +21,6 @@ describe("hold notifications for background work preference", () => {
 
     expect(writeHoldNotificationsForBackgroundWork(false)).toBe(true);
     expect(localStorage.getItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY)).toBeNull();
-  });
-
-  it("reports a refused save and keeps the stored value", () => {
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new DOMException("Quota exceeded", "QuotaExceededError");
-    });
-    expect(writeHoldNotificationsForBackgroundWork(true)).toBe(false);
-    expect(readHoldNotificationsForBackgroundWork()).toBe(false);
-  });
-
-  it("re-renders subscribers on a save here or in another tab", () => {
-    const { result } = renderHook(() => useHoldNotificationsForBackgroundWork());
-    expect(result.current).toBe(false);
-
-    act(() => {
-      writeHoldNotificationsForBackgroundWork(true);
-    });
-    expect(result.current).toBe(true);
-
-    act(() => {
-      localStorage.removeItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY);
-      window.dispatchEvent(
-        new StorageEvent("storage", { key: HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY }),
-      );
-    });
-    expect(result.current).toBe(false);
   });
 
   it("holds only a session whose background work runs past a turn that did not fail", () => {

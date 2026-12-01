@@ -27,8 +27,7 @@ import { useLoadedConversations } from "@/hooks/useSidebarData";
 // conversation. Notifications follow the same rule — anything that needs
 // attention notifies, except the conversation you're actively looking at.
 //
-// Notifications are on by default; a setting can only hold turn-ends until the
-// session's background work ends (`isHeldForBackgroundWork`). In a plain
+// Notifications are on by default; no setting turns them off. In a plain
 // browser the Web Notifications API still requires a permission grant, so we
 // request it once, lazily, off the first genuine user gesture (prompting on
 // load gets downgraded to Chrome's "quiet UI" and silently never appears).
@@ -166,9 +165,12 @@ export function useIdleNotifications(activeConversationId?: string): void {
   // Each session's own last observed mute, kept after a row leaves the list so a
   // preview still loading for a muted session stays silent. Project mutes are read live.
   const mutedSessions = useRef<Set<string>>(new Set());
-  // Turn-ends held while the session's background work runs; each is
-  // scheduled like a fresh turn-end once that work ends.
-  const heldTurnEnds = useRef<Set<string>>(new Set());
+  // Turn-ends held while the session's background work runs, each with whether it
+  // read as unread when held; scheduled like a fresh turn-end once that work ends.
+  const heldTurnEnds = useRef<Map<string, boolean>>(new Map());
+  const holdTurnEnd = (row: Conversation) => {
+    heldTurnEnds.current.set(row.id, isConversationUnseen(row.id, row.updated_at, row.status));
+  };
 
   useLazyPermissionRequest();
 
@@ -253,22 +255,30 @@ export function useIdleNotifications(activeConversationId?: string): void {
         if (windowFocusedRef.current && id === activeIdRef.current) return;
         const mutedNow = () => mutedSessions.current.has(id) || isInMutedProject(latestRow());
         if (mutedNow()) return;
-        // Background work started during the settle window: wait for it too.
-        if (isHeldForBackgroundWork(latestRow())) {
-          heldTurnEnds.current.add(id);
-          return;
-        }
+        // Background work started during the settle window or the preview fetch:
+        // wait for it too.
+        const heldNow = () => {
+          if (!isHeldForBackgroundWork(latestRow())) return false;
+          holdTurnEnd(latestRow());
+          return true;
+        };
+        if (heldNow()) return;
         // Mark it beeped so a later finish stays silent until the user has
         // viewed this session.
         notifiedSessions.current.add(id);
         // Agent's final words as the body when fetchable, else IDLE_BODY.
         // Muting while the preview loads still silences it.
-        notifyWithPreview(conversation, navigateRef.current, mutedNow, notifiedSessions.current);
+        notifyWithPreview(
+          conversation,
+          navigateRef.current,
+          () => mutedNow() || heldNow(),
+          notifiedSessions.current,
+        );
       }, IDLE_SETTLE_MS),
     );
   };
 
-  // Drop held turn-ends whose session resumed, left the list, or is muted, viewed
+  // Drop held turn-ends whose session resumed, left the list, was read, or is muted
   // or offline (an offline runner's background flag reads false); deliver the
   // rest once their background work ends.
   const settleHeldTurnEnds = () => {
@@ -276,10 +286,11 @@ export function useIdleNotifications(activeConversationId?: string): void {
     if (conversations === null) return;
     const rows = new Map(conversations.map((conversation) => [conversation.id, conversation]));
     const viewedId = windowFocusedRef.current ? activeIdRef.current : undefined;
-    for (const id of heldTurnEnds.current) {
+    for (const [id, unseenWhenHeld] of heldTurnEnds.current) {
       const row = rows.get(id);
       if (
         row === undefined ||
+        (unseenWhenHeld && !isConversationUnseen(row.id, row.updated_at, row.status)) ||
         row.archived ||
         row.status === "running" ||
         row.runner_online === false ||
@@ -433,7 +444,7 @@ export function useIdleNotifications(activeConversationId?: string): void {
         // is what collapses an async task's multiple turn-ends into one beep.
         if (notifiedSessions.current.has(id)) continue;
         if (isHeldForBackgroundWork(conversation)) {
-          heldTurnEnds.current.add(id);
+          holdTurnEnd(conversation);
           continue;
         }
         scheduleTurnEnd(conversation);
@@ -528,11 +539,11 @@ function notify(
 function notifyWithPreview(
   conversation: Conversation,
   navigate: ReturnType<typeof useNavigate>,
-  muted: () => boolean,
+  suppressed: () => boolean,
   notified: Set<string>,
 ): void {
   void fetchLastAssistantText(conversation.id).then((preview) => {
-    if (muted()) {
+    if (suppressed()) {
       notified.delete(conversation.id);
       return;
     }
