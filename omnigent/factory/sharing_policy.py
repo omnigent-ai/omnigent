@@ -5,12 +5,15 @@ session directly. :class:`SharingPolicyProvider` caps the registered provider's
 answers by the live :class:`~omnigent.server.auth.SharingMode`, read on every
 call, and a mode that can't be read counts as ``off``. Stored grants are kept,
 so relaxing the mode restores them, and listing and revoking work in every mode.
+
+Read-only modes cap project levels too, unless a deployment setting lifts that
+cap; project session access stays capped either way.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from types import SimpleNamespace
 from typing import Any
 
@@ -27,9 +30,6 @@ from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.project_store.access import Grant, Page, ProjectAccessProvider
 
 _logger = logging.getLogger(__name__)
-
-#: Whether read-only modes cap project levels too; ``False`` caps only project session access.
-CAP_PROJECT_LEVELS = True
 
 _READ_ONLY_MODES = frozenset({SharingMode.READ_ONLY, SharingMode.RESTRICTED_READ_ONLY})
 
@@ -58,6 +58,10 @@ class SharingPolicyProvider:
     :param inner: The registered provider.
     :param state: ``app.state``, which carries the mode readers.
     :param conversations: Reads the working directories ``restricted_read_only`` checks.
+    :param cap_project_levels: Whether read-only modes cap project levels and project
+        grants, asked on each call. Only ``False`` lifts the cap; anything else, or a
+        reader that raises, keeps it. ``None`` always caps. Project session access is
+        capped either way.
     """
 
     def __init__(
@@ -66,15 +70,28 @@ class SharingPolicyProvider:
         *,
         state: Any,
         conversations: ConversationStore | None,
+        cap_project_levels: Callable[[], bool] | None = None,
     ) -> None:
         self.inner = inner
         self._state = state
         self._conversations = conversations
+        self._cap_project_levels = cap_project_levels or (lambda: True)
+
+    def _caps_project_levels(self) -> bool:
+        """Whether read-only modes cap project levels right now; ``True`` unless the
+        setting reads ``False``."""
+        try:
+            return self._cap_project_levels() is not False
+        except Exception:
+            _logger.warning(
+                "Couldn't read the project-level cap; project levels stay capped", exc_info=True
+            )
+            return True
 
     def _project_level(self, level: int | None, mode: SharingMode) -> int | None:
         if mode == SharingMode.OFF:
             return None
-        if mode in _READ_ONLY_MODES and CAP_PROJECT_LEVELS:
+        if mode in _READ_ONLY_MODES and self._caps_project_levels():
             return _capped(level, session_sharing.READ_ONLY_MODE_LEVELS)
         return level
 
@@ -105,7 +122,7 @@ class SharingPolicyProvider:
 
     def grant(self, project: Project, user_id: str, level: int, *, actor: str) -> None:
         mode = factory_sharing_mode(self._state)
-        if mode == SharingMode.OFF or CAP_PROJECT_LEVELS:
+        if mode == SharingMode.OFF or self._caps_project_levels():
             # A project has no working directory; the directory rule applies to sessions.
             session_sharing.require_sharing_mode_allows_grant(
                 SimpleNamespace(sharing_mode=lambda: mode),

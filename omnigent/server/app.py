@@ -2067,7 +2067,9 @@ def create_app(
         caller. ``None`` uses the ``project_shares`` table with a ``project_store``,
         and otherwise the owner-only default, which keeps projects owner-private.
         Either is capped by the sharing mode (``factory_sharing_mode`` on
-        ``app.state`` when set, else ``sharing_mode``).
+        ``app.state`` when set, else ``sharing_mode``). Read-only modes cap project
+        levels too, unless a deployment sets ``factory_cap_project_levels`` on
+        ``app.state`` to ``False``, read on each call.
     :param automations: Whether this request's caller can use automations. A static
         bool or a zero-arg callable resolved per request; ``None`` enables them.
         When off, the ``/v1/scheduled-tasks`` routes return 404 and ``GET /v1/info``
@@ -2846,7 +2848,11 @@ def create_app(
         )
     # The one place the sharing mode caps project access, for every caller.
     app.state.project_access_provider = SharingPolicyProvider(
-        project_access_provider, state=app.state, conversations=conversation_store
+        project_access_provider,
+        state=app.state,
+        conversations=conversation_store,
+        # A deployment setting, read on each call so it can be set after create_app.
+        cap_project_levels=lambda: getattr(app.state, "factory_cap_project_levels", True),
     )
     app.state.harness_install = app_harness_install
     app.state.mcp_disabled_servers = app_mcp_disabled_servers
