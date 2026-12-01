@@ -318,6 +318,8 @@ class PiProviderConfig:
         surface = databricks_pi_surface_for_model(self.model)
         if surface is DatabricksPiSurface.ANTHROPIC:
             return surface
+        if surface is DatabricksPiSurface.GEMINI and surface not in self.databricks_surfaces:
+            surface = DatabricksPiSurface.MLFLOW
         return surface if surface in self.databricks_surfaces else None
 
     def unroutable_model_warning(self) -> str | None:
@@ -421,6 +423,8 @@ class PiProviderConfig:
         :param entry: A prebuilt entry for the model (e.g. carrying configured
             limits); a bare entry is built when omitted.
         """
+        if surface not in self.databricks_surfaces:
+            raise ValueError(f"Databricks surface {surface.value} is unavailable")
         provider_id = _SURFACE_PROVIDER_IDS[surface]
         if entry is None:
             entry = {"id": self.model, "input": ["text", "image"]}
@@ -436,11 +440,30 @@ class PiProviderConfig:
             }
         existing = additional.get(provider_id)
         if existing is not None:
+            if surface is DatabricksPiSurface.MLFLOW and (
+                existing["api"] != "openai-completions"
+                or existing["baseUrl"] != self.databricks_surfaces[surface]
+            ):
+                entry = {
+                    **entry,
+                    "api": "openai-completions",
+                    "baseUrl": self.databricks_surfaces[surface],
+                }
             # Copy rather than mutate: the payload is shared with
             # ``additional_providers``, and this renders more than once.
             additional[provider_id] = {**existing, "models": [*existing["models"], entry]}
             return
-        if surface is DatabricksPiSurface.GEMINI:
+        if (
+            surface is DatabricksPiSurface.GEMINI
+            and DatabricksPiSurface.MLFLOW in self.databricks_surfaces
+        ):
+            additional[provider_id] = _databricks_openai_provider(
+                self.api_key,
+                self.databricks_surfaces[DatabricksPiSurface.MLFLOW],
+                [entry],
+                api_type="openai-completions",
+            )
+        elif surface is DatabricksPiSurface.GEMINI:
             additional[provider_id] = {
                 "api": "google-generative-ai",
                 "baseUrl": self.databricks_surfaces[surface],

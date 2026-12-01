@@ -3128,8 +3128,9 @@ def test_uncataloged_non_claude_model_routed_by_family(
     provider = _databricks_provider_without_catalog(monkeypatch, model)
 
     cfg = provider.to_models_config()
-    assert [m["id"] for m in cfg["providers"][expected_provider]["models"]] == [model]
-    assert cfg["providers"][expected_provider]["api"] == expected_api
+    serving = cfg["providers"][expected_provider]
+    assert [m["id"] for m in serving["models"]] == [model]
+    assert serving["models"][0].get("api", serving["api"]) == expected_api
     # The Claude-only primary must not also offer it.
     assert cfg["providers"]["omnigent"]["models"] == []
     assert provider.unroutable_model_warning() is None
