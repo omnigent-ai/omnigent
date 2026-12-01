@@ -2,7 +2,8 @@
 
 Set from every session-init envelope, so each native launch of a session adds the
 same text: the first launch, a terminal re-created from the Terminal view or after
-an idle reap, and a cold boot alike.
+an idle reap, and a cold boot alike. An envelope's ``""`` clears it; one without the
+field, as after a provider the server couldn't read, leaves it as it was.
 """
 
 from __future__ import annotations
@@ -11,11 +12,16 @@ _latest: dict[str, str] = {}
 
 
 def remember_session_instructions(session_id: str, text: str | None) -> None:
-    """Keep *text* from the session's latest init envelope; ``None`` clears it."""
+    """Keep *text* from the session's latest init envelope.
+
+    ``""`` clears it; ``None``, an envelope without the field, leaves it.
+    """
     if text is None:
-        _latest.pop(session_id, None)
-    else:
+        return
+    if text:
         _latest[session_id] = text
+    else:
+        _latest.pop(session_id, None)
 
 
 def forget_session_instructions(session_id: str) -> None:

@@ -73,11 +73,8 @@ def test_registry_joins_providers_in_order_and_skips_failures(
 ) -> None:
     assert not has_session_instructions_providers()
 
-    def fail() -> str:
-        raise RuntimeError("provider down")
-
     register(lambda: "  First.  ")
-    register(fail)
+    register(_raise)
     register(lambda: None)
     register(lambda: " \n ")
     unregister = register_session_instructions_provider(_Provider(lambda: "Second."))
@@ -99,10 +96,48 @@ async def test_without_a_provider_the_init_message_is_unchanged(register: _Regis
     original = json.dumps(payload)
 
     assert await with_session_instructions(payload, _conversation()) is payload
-    silent = register(lambda: None)
-    assert await with_session_instructions(payload, _conversation()) is payload
-    assert silent.threads, "a registered provider is asked"
     assert json.dumps(payload) == original
+
+
+def _raise() -> str:
+    raise RuntimeError("provider down")
+
+
+@pytest.mark.parametrize(
+    ("answers", "sent"),
+    [
+        ([_raise], None),
+        ([lambda: None, lambda: " "], ""),
+        ([_raise, lambda: "Project guidance."], None),
+    ],
+    ids=["failed-read-leaves-it", "no-text-clears-it", "failure-beside-text-leaves-it"],
+)
+async def test_reconnect_init_clears_only_on_a_successful_read(
+    answers: list[Callable[[], str | None]],
+    sent: str | None,
+    register: _Register,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With a provider registered, the reconnect init sends "" to clear the runner's text.
+
+    Any failed read leaves the field out, so the runner keeps its last complete text.
+    """
+    from omnigent.runner import session_instructions as runner_instructions
+
+    monkeypatch.setattr(runner_instructions, "_latest", {"conv_instr": "Earlier text."})
+    for answer in answers:
+        register(answer)
+    bodies: list[dict[str, Any]] = []
+    async with _recording_runner(bodies) as runner:
+        await _initializer(_conversation(), runner, monkeypatch)
+
+    [body] = bodies
+    assert body[SESSION_INIT_PAYLOAD_KEY].get("session_instructions", None) == sent
+    assert ("session_instructions" in body[SESSION_INIT_PAYLOAD_KEY]) is (sent is not None)
+    envelope = RunnerSessionInitEnvelope.model_validate(body[SESSION_INIT_PAYLOAD_KEY])
+    runner_instructions.remember_session_instructions("conv_instr", envelope.session_instructions)
+    kept = runner_instructions.latest_session_instructions("conv_instr")
+    assert kept == ("Earlier text." if sent is None else None)
 
 
 def test_old_and_new_runners_parse_either_envelope() -> None:

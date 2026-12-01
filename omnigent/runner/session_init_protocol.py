@@ -88,8 +88,9 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # Whether the server can route. The runner holds no routing backends of
     # its own, so this is how it learns to advertise ``sys_advise_models``.
     smart_routing_available: bool = False
-    # Registered features' text, which a native launch adds to its instructions. The
-    # server sends the key only when there is some, so the message is otherwise unchanged.
+    # Registered features' text, which a native launch adds to its instructions. With
+    # a provider registered the server sends it, or "" when there is none; a missing
+    # key, from an older server or a failed provider read, leaves the runner's text.
     session_instructions: str | None = None
 
 
