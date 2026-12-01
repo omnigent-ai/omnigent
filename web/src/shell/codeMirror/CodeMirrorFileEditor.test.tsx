@@ -139,17 +139,18 @@ describe("CodeMirrorFileEditor saving", () => {
           mutateAsync: session === "session-a" ? saveA : saveB,
         }) as unknown as ReturnType<typeof writeHook.useWriteFileContent>,
     );
+    const contentB = "const gamma = 3;\n";
     const { view, rerender } = renderEditor({ conversationId: "session-a" });
     const editorA = view();
     type(editorA, 0, "mine ");
-    rerender({ conversationId: "session-b" });
+    rerender({ conversationId: "session-b", content: contentB });
     await advance(1000);
 
     expect(saveA).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: `mine ${SOURCE}` });
     expect(saveB).not.toHaveBeenCalled();
     // Session B gets a fresh editor holding its own content.
     expect(view()).not.toBe(editorA);
-    expect(view().state.doc.toString()).toBe(SOURCE);
+    expect(view().state.doc.toString()).toBe(contentB);
   });
 
   it("saves an edit after a pause", async () => {
