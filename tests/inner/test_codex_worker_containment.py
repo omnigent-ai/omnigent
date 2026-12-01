@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from omnigent.inner import seatbelt_sandbox
 from omnigent.inner.codex_executor import _CodexAppServerSession
 from omnigent.inner.codex_worker import (
     _BROKERED_AUTH_SECRET_ENV,
@@ -309,6 +310,79 @@ def test_brokered_catalog_probe_is_network_denied(
 
     probe.close()
     assert not launcher.exists()
+
+
+@pytest.mark.parametrize("install_layout", ["npm_nested", "npm_hoisted", "standalone_binary"])
+@pytest.mark.parametrize("prepare", ["worker", "catalog_probe"])
+def test_seatbelt_accepts_symlinked_codex_launcher_under_home(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    install_layout: str,
+    prepare: str,
+) -> None:
+    """A home-directory PATH symlink is a launch target, not the helper interpreter."""
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    codex_home = tmp_path / "codex-home"
+    for directory in (workspace, codex_home, home / ".ssh"):
+        directory.mkdir(parents=True)
+    prefix = home / ".local" / "share" / "tool" / "codex"
+    if install_layout == "standalone_binary":
+        install_root = prefix / "bin"
+        entry_point = native = install_root / "codex-native"
+    else:
+        node_modules = prefix / "lib" / "node_modules"
+        install_root = node_modules / "@openai" / "codex"
+        entry_point = install_root / "bin" / "codex.js"
+        platform_parent = (
+            install_root / "node_modules" if install_layout == "npm_nested" else node_modules
+        )
+        native = platform_parent / "@openai" / "codex-darwin-arm64" / "bin" / "codex"
+        (node_modules / "other-tool").mkdir(parents=True)
+    for executable in (entry_point, native):
+        executable.parent.mkdir(parents=True, exist_ok=True)
+        executable.touch()
+    prefix_link = prefix / "bin" / "codex"
+    prefix_link.parent.mkdir(parents=True, exist_ok=True)
+    prefix_link.symlink_to(entry_point)
+    codex = home / ".local" / "bin" / "codex"
+    codex.parent.mkdir(parents=True)
+    codex.symlink_to(prefix_link)
+    monkeypatch.setattr(
+        seatbelt_sandbox,
+        "_UNSAFE_WIDEN_ANCESTORS",
+        seatbelt_sandbox._UNSAFE_WIDEN_ANCESTORS | {str(Path(*tmp_path.parts[:2]))},
+    )
+    monkeypatch.setattr(
+        "omnigent.inner.codex_worker.resolve_sandbox",
+        Mock(return_value=_active_policy(workspace)),
+    )
+    captured: dict[str, SandboxPolicy] = {}
+
+    def _create_launcher(target: str, policy: SandboxPolicy, **_kwargs: object) -> str:
+        assert target == str(codex)
+        captured["policy"] = policy
+        launcher = tmp_path / "launcher"
+        launcher.touch()
+        return str(launcher)
+
+    monkeypatch.setattr("omnigent.inner.codex_worker.create_exec_launcher", _create_launcher)
+    prepare_launch = prepare_codex_worker if prepare == "worker" else prepare_codex_catalog_probe
+    launch = prepare_launch(
+        codex_path=str(codex),
+        cwd=workspace,
+        codex_home=codex_home,
+        os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="darwin_seatbelt")),
+        spawn_env_names=["PATH", "HOME", "CODEX_HOME"],
+    )
+    launch.close()
+
+    read_roots = captured["policy"].read_roots
+    assert read_roots is not None
+    assert install_root.resolve() in read_roots
+    assert any(native.resolve().is_relative_to(root) for root in read_roots)
+    for private in (home / ".ssh", prefix / "lib" / "node_modules" / "other-tool"):
+        assert not any(private.resolve().is_relative_to(root) for root in read_roots)
 
 
 def test_non_signer_egress_rules_route_only_through_owned_proxy(

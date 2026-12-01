@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import sys
 from collections.abc import MutableMapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -53,6 +54,19 @@ _BROKERED_AUTH_SECRET_ENV = frozenset(
 )
 
 
+def _codex_install_roots(codex_path: str) -> list[Path]:
+    """Return the directories holding Codex's resolved entry point and native runtime."""
+    resolved = Path(codex_path).resolve(strict=False)
+    for package_root in resolved.parents:
+        container = package_root.parent
+        if container.name == "node_modules" or (
+            container.name.startswith("@") and container.parent.name == "node_modules"
+        ):
+            # npm nests the native platform package inside this package or hoists it beside it.
+            return [package_root, *sorted(container.glob(f"{package_root.name}-*/"))]
+    return [resolved.parent]
+
+
 @dataclass
 class CodexWorkerLaunch:
     """Prepared worker executable and its owned launcher file."""
@@ -96,8 +110,9 @@ def prepare_codex_catalog_probe(
         if not policy.active:
             raise OSError("brokered Codex catalog probe requires an active sandbox")
 
-        codex_dir = Path(codex_path).resolve(strict=False).parent
-        policy = with_additional_read_roots(policy, [codex_dir, _FRAMEWORK_PACKAGE_ROOT])
+        policy = with_additional_read_roots(
+            policy, [*_codex_install_roots(codex_path), _FRAMEWORK_PACKAGE_ROOT]
+        )
         policy = with_additional_write_roots(policy, [codex_home])
         policy = replace(
             policy,
@@ -107,7 +122,8 @@ def prepare_codex_catalog_probe(
         )
         policy = with_spawn_env_allowlist(policy, spawn_env_names)
         backend = get_backend(policy.backend_type)
-        probe_argv = [codex_path, "debug", "models", "--bundled"]
+        # The launcher re-execs this interpreter and then execs Codex as its target.
+        probe_argv = [sys.executable, "-c", "pass"]
         if backend.wrap_launcher_argv(probe_argv, policy, cwd, target=codex_path) == probe_argv:
             raise OSError(
                 f"Sandbox backend {policy.backend_type!r} cannot contain the Codex catalog probe"
@@ -199,8 +215,9 @@ def prepare_codex_worker(
         broker_proxy = CredentialProxySpec(entries=bindings)
 
     with harness_sandbox_preparation():
-        codex_dir = Path(codex_path).resolve(strict=False).parent
-        policy = with_additional_read_roots(policy, [codex_dir, _FRAMEWORK_PACKAGE_ROOT])
+        policy = with_additional_read_roots(
+            policy, [*_codex_install_roots(codex_path), _FRAMEWORK_PACKAGE_ROOT]
+        )
         if skills_dir is not None:
             policy = with_additional_read_roots(policy, [skills_dir])
         policy = with_additional_write_roots(policy, [codex_home])
@@ -243,7 +260,7 @@ def prepare_codex_worker(
 
     with harness_sandbox_preparation():
         backend = get_backend(policy.backend_type)
-        probe_argv = [codex_path, "app-server"]
+        probe_argv = [sys.executable, "-c", "pass"]
         wrapped_argv = backend.wrap_launcher_argv(
             probe_argv,
             policy,

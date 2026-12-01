@@ -413,6 +413,7 @@ def test_harness_without_process_sandbox_rejects_requested_confinement(
         ("launcher", "expected", True),
         ("launcher", "different_cwd", False),
         ("launcher", "forged_marker", False),
+        ("codex", "home_symlink", False),
     ],
 )
 def test_real_worker_keeps_declared_filesystem_and_network_boundary(
@@ -500,10 +501,28 @@ else:
 print(json.dumps({{'contained': True}}))
 """
     executable = install / "agent"
-    executable.write_text(
-        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -c {shlex.quote(probe)}\n"
-    )
-    executable.chmod(0o755)
+    agent_script = f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -c {shlex.quote(probe)}\n"
+    if launch_state == "home_symlink":
+        # A global npm install reached from HOME through chained PATH symlinks.
+        prefix = home / ".local" / "share" / "tool" / "codex"
+        package = prefix / "lib" / "node_modules" / "@openai" / "codex"
+        entry_point = package / "bin" / "codex.js"
+        native = package / "node_modules" / "@openai" / "codex-platform" / "bin" / "codex"
+        for script, content in (
+            (native, agent_script),
+            (entry_point, f'#!/bin/sh\nexec {shlex.quote(str(native))} "$@"\n'),
+        ):
+            script.parent.mkdir(parents=True)
+            script.write_text(content)
+            script.chmod(0o755)
+        prefix_link = prefix / "bin" / "codex"
+        executable = home / ".local" / "bin" / "codex"
+        for link, link_target in ((prefix_link, entry_point), (executable, prefix_link)):
+            link.parent.mkdir(parents=True)
+            link.symlink_to(link_target)
+    else:
+        executable.write_text(agent_script)
+        executable.chmod(0o755)
     spec = OSEnvSpec(
         cwd=str(workspace),
         sandbox=OSEnvSandboxSpec(
