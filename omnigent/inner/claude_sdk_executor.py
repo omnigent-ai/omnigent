@@ -1482,6 +1482,16 @@ def _build_mcp_tools(
                     ):
                         return _mark_mcp_error(response)
                     return response
+                except asyncio.CancelledError:
+                    # An interrupt cancels the parked dispatch, not this task; re-raising
+                    # would end the SDK's in-process MCP server for the rest of the session.
+                    task = asyncio.current_task()
+                    if task is not None and task.cancelling():
+                        raise
+                    error = {"error": f"Tool call {tool_name!r} was interrupted"}
+                    return _mark_mcp_error(
+                        {"content": [{"type": "text", "text": json_dumps_transport_safe(error)}]}
+                    )
                 except Exception as exc:  # noqa: BLE001 — tool handler converts any error to MCP error response
                     return _mark_mcp_error(
                         {

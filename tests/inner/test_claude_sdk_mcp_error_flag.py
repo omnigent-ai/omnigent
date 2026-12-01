@@ -33,13 +33,18 @@ from typing import Any
 import claude_agent_sdk
 import pytest
 from claude_agent_sdk._internal.query import Query
+from mcp import ClientSession
+from mcp.shared.memory import create_client_server_memory_streams
 from mcp.types import CallToolRequest, CallToolRequestParams
 
 from omnigent.inner.claude_sdk_executor import _build_mcp_tools
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.os_env import create_os_environment
+from omnigent.runtime.harnesses._executor_adapter import _bridge_one_dispatch
+from omnigent.runtime.harnesses._scaffold import TurnContext
 from omnigent.tools.base import ToolContext
 from omnigent.tools.builtins.os_env import build_os_env_tools
+from tests._helpers.polling import poll_until_async
 
 _SCHEMA = {
     "name": "any_tool",
@@ -200,3 +205,79 @@ async def test_real_shell_tool_nonzero_exit_is_flagged(
     assert payload["exit_code"] == exit_code
     assert bool(payload.get("error")) is flagged
     assert (out.get("isError") is True) is flagged
+
+
+def _turn_context(response_id: str) -> TurnContext:
+    return TurnContext(
+        response_id=response_id, event_queue=asyncio.Queue(), cancelled=asyncio.Event()
+    )
+
+
+async def test_interrupted_tool_call_keeps_sdk_mcp_server_serving() -> None:
+    """An Interrupt that cancels a parked tool dispatch must not stop the in-process MCP server.
+
+    The server is served as ``SdkMcpBridge`` (claude-agent-sdk 0.2.173+) serves it, so a
+    stopped ``Server.run`` fails every later call with "SDK MCP server ... stopped".
+    """
+    interrupted, follow_up = _turn_context("resp_interrupted"), _turn_context("resp_follow_up")
+    current_turn = interrupted
+
+    async def executor(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        return await _bridge_one_dispatch(current_turn, "agent", name, args)
+
+    server = _server(executor)
+    client_calls: list[asyncio.Task[Any]] = []
+    async with create_client_server_memory_streams() as (client_streams, server_streams):
+        served = asyncio.create_task(
+            server.run(
+                *server_streams, server.create_initialization_options(), raise_exceptions=False
+            )
+        )
+        try:
+            async with ClientSession(*client_streams) as client:
+                await asyncio.wait_for(client.initialize(), timeout=5)
+                client_calls.append(asyncio.create_task(client.call_tool("any_tool", {})))
+                await poll_until_async(lambda: interrupted._pending_tool_calls, timeout_s=5)
+                interrupted._cancel_pending()
+                await poll_until_async(lambda: not interrupted._pending_tool_calls, timeout_s=5)
+
+                current_turn = follow_up
+                follow_up_call = asyncio.create_task(client.call_tool("any_tool", {}))
+                client_calls.append(follow_up_call)
+                await poll_until_async(
+                    lambda: follow_up._pending_tool_calls or served.done(), timeout_s=5
+                )
+                assert not served.done(), (
+                    "the SDK MCP server stopped after an interrupted tool call: its run() returned"
+                )
+                pending_call_id = next(iter(follow_up._pending_tool_calls))
+                follow_up._complete_tool(pending_call_id, '{"stdout": "ok"}')
+                result = await asyncio.wait_for(follow_up_call, timeout=5)
+                assert not result.isError
+                assert json.loads(result.content[0].text) == {"stdout": "ok"}
+                interrupted_result = await asyncio.wait_for(client_calls[0], timeout=5)
+                assert interrupted_result.isError
+                assert "interrupted" in json.loads(interrupted_result.content[0].text)["error"]
+        finally:
+            for task in (served, *client_calls):
+                task.cancel()
+
+
+async def test_cancelling_the_tool_handler_task_still_cancels_it() -> None:
+    """Transport close and CLI cancel requests cancel the handler's own task; it must propagate."""
+    started = asyncio.Event()
+
+    async def executor(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        started.set()
+        await asyncio.Event().wait()
+        return {}
+
+    handler = _server(executor).request_handlers[CallToolRequest]
+    request = CallToolRequest(
+        method="tools/call", params=CallToolRequestParams(name="any_tool", arguments={})
+    )
+    call = asyncio.create_task(handler(request))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
