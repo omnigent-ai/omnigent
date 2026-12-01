@@ -1545,7 +1545,9 @@ def _publish_subtree_cost_to_ancestors(
     _publish_ancestor_subtree_costs(tree, session_id)
 
 
-def _publish_ancestor_subtree_costs(tree: list[Conversation], session_id: str) -> None:
+def _publish_ancestor_subtree_costs(
+    tree: Sequence[Conversation | SpawnTreeUsage], session_id: str
+) -> None:
     """
     Publish each ancestor's subtree cost from an already-loaded spawn tree.
 
@@ -2639,11 +2641,11 @@ async def _persist_external_session_usage(
     # oscillate own ⇄ subtree). For a childless session the subtree is just
     # itself, so this equals own cost — one indexed tree query per flush. The
     # caller's row supplies the root so the tree scan needs no extra row read.
+    root_hint = conv.root_conversation_id if conv is not None else None
     subtree_usage, tree = await asyncio.to_thread(
-        load_session_usage_and_tree,
-        session_id,
-        conversation_store,
-        root_conversation_id=conv.root_conversation_id if conv is not None else None,
+        lambda: load_session_usage_and_tree(
+            session_id, conversation_store, root_conversation_id=root_hint, usage_rows=True
+        )
     )
     subtree_cost = _priced_cost_for_display(subtree_usage)
     usage_by_model = _usage_by_model_for_display(subtree_usage)
@@ -11315,9 +11317,9 @@ async def _relay_runner_stream_once(
                             # row read) serves both the subtree sum and the
                             # ancestor publish below.
                             _subtree_usage, _usage_tree = await asyncio.to_thread(
-                                load_session_usage_and_tree,
-                                session_id,
-                                conversation_store,
+                                lambda: load_session_usage_and_tree(
+                                    session_id, conversation_store, usage_rows=True
+                                )
                             )
                             _subtree_cost = _priced_cost_for_display(_subtree_usage)
                             _usage_by_model = _usage_by_model_for_display(_subtree_usage)

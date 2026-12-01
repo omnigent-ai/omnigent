@@ -1683,17 +1683,35 @@ def test_usage_rows_seed_the_policy_engine_like_full_rows(
     assert engine.session_state == full_engine.session_state
 
 
-def test_usage_rows_drop_a_full_row_the_store_no_longer_returns(
+def test_usage_rows_list_the_tree_in_full_when_a_full_row_goes_missing(
     conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A conversation whose full row is gone after the usage read is dropped, as if deleted."""
+    """A full row missing after the usage read makes the tree load as one full listing.
+
+    The usage read saw the session and its root, but the full-row read no
+    longer returns them, so the two reads disagree. Summing the usage rows
+    without them would drop their spend from the totals; the full listing is
+    one consistent read that keeps or omits each row on its own terms.
+    """
     root_id, child_id, grandchild_id = _usage_tree(conversation_store)
+    full = load_session_usage(root_id, conversation_store)
+    listings: list[object] = []
+    list_conversations = conversation_store.list_conversations
+
+    def counting_list_conversations(*args: object, **kwargs: object) -> object:
+        listings.append(kwargs.get("root_conversation_id"))
+        return list_conversations(*args, **kwargs)
+
     monkeypatch.setattr(conversation_store, "spawn_tree_usage_read_suffices", True, raising=False)
     monkeypatch.setattr(conversation_store, "get_conversations", lambda ids: {}, raising=True)
+    monkeypatch.setattr(conversation_store, "list_conversations", counting_list_conversations)
 
     verified = load_verified_session_tree(child_id, conversation_store, root_id, usage_rows=True)
 
-    assert {row.id for row in verified.rows} == {grandchild_id}
+    assert {row.id for row in verified.rows} == {root_id, child_id, grandchild_id}
+    assert all(isinstance(row, Conversation) for row in verified.rows)
+    assert root_id in listings
+    assert load_session_usage(root_id, conversation_store) == pytest.approx(full)
 
 
 @pytest.mark.parametrize("preload", [True, False], ids=["preloaded", "no-preload"])

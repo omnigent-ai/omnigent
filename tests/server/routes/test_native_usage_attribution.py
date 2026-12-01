@@ -812,6 +812,88 @@ async def test_relay_turn_completion_publishes_every_ancestor_from_one_tree_load
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("flush", ["external-usage", "relay-turn"])
+async def test_flush_rolls_ancestors_up_from_the_usage_read_when_it_suffices(
+    db_uri: str,
+    usage_events: list[dict],
+    monkeypatch: pytest.MonkeyPatch,
+    flush: str,
+) -> None:
+    """On a store whose usage read suffices, both flushes skip the tree listing.
+
+    They publish the same leaf and ancestor costs as the full-row tree, read
+    from ``list_spawn_tree_usage`` instead of listing every row.
+    """
+    import httpx
+
+    from omnigent.server.routes._sessions.orchestration import (
+        _persist_external_session_usage,
+        _relay_runner_stream_once,
+    )
+    from omnigent.server.schemas import SessionEventInput
+
+    store = SqlAlchemyConversationStore(db_uri)
+    tree = _seed_usage_tree(store)
+    listings: list[str] = []
+    list_conversations = store.list_conversations
+
+    def counting_list_conversations(*args: object, **kwargs: object) -> object:
+        if kwargs.get("root_conversation_id") is not None:
+            listings.append(str(kwargs["root_conversation_id"]))
+        return list_conversations(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(store, "spawn_tree_usage_read_suffices", True, raising=False)
+    monkeypatch.setattr(store, "list_conversations", counting_list_conversations)
+
+    if flush == "external-usage":
+        await _persist_external_session_usage(
+            tree.leaf,
+            SessionEventInput(
+                type="external_session_usage",
+                data={"cumulative_cost_usd": 4.5, "model": "m1"},
+            ),
+            store,
+            store.get_conversation(tree.leaf),
+        )
+        leaf_input_tokens = 200
+    else:
+        events = [
+            {"type": "response.in_progress", "response": {"id": "turn-1", "model": "m1"}},
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "turn-1",
+                    "usage": {
+                        "input_tokens": 100,
+                        "output_tokens": 0,
+                        "cost_usd": 0.5,
+                        "model": "m1",
+                    },
+                },
+            },
+        ]
+        body = "".join(f"data: {json.dumps(event)}\n\n" for event in events) + "data: [DONE]\n\n"
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, text=body))
+        async with httpx.AsyncClient(
+            base_url="http://runner.example", transport=transport
+        ) as runner:
+            await _relay_runner_stream_once(tree.leaf, runner, store)
+        leaf_input_tokens = 300
+
+    assert listings == []
+    assert [(e["conversation_id"], e["total_cost_usd"]) for e in usage_events] == [
+        (tree.leaf, 20.5),
+        (tree.mid, 22.5),
+        (tree.root, 31.5),
+    ]
+    assert [e["usage_by_model"]["m1"]["input_tokens"] for e in usage_events] == [
+        leaf_input_tokens,
+        leaf_input_tokens + 20,
+        leaf_input_tokens + 110,
+    ]
+
+
+@pytest.mark.asyncio
 async def test_flush_telemetry_reports_the_callers_installation_id(db_uri: str) -> None:
     """The usage event names the posting machine from its request header only.
 
