@@ -46,6 +46,10 @@ _ATTACHMENT_RETRY_STATUSES = frozenset({408, 500, 502, 503, 504})
 # marker line for the consumers that regex-match it (forwarders, title
 # seeding): brackets end the match early, newlines break the line shape.
 _MARKER_UNSAFE = re.compile(r"[\[\]\r\n]")
+# Marker-breaking and control characters, kept out of filenames and reference lines.
+_FILENAME_UNSAFE = re.compile(r"[\[\]\x00-\x1f\x7f\ud800-\udfff]")
+_MAX_FILENAME_BYTES = 200
+_MAX_FILENAME_SUFFIX_CHARS = 16
 FRAMEWORK_NOTICE_BLOCK_TYPE = "_omnigent_framework_notice"
 
 # Maps a data-URI MIME type to the file extension used when no filename
@@ -307,11 +311,98 @@ def materialize_attachment(block: Mapping[str, object], bridge_dir: Path) -> Pat
     if decoded is None:
         return None
     raw_bytes, filename = decoded
+    return _write_attachment(attachment_cache_dir(bridge_dir), filename, raw_bytes)
 
+
+# Workspace folder holding uploads too large to inline, relative to the
+# session's working directory so the agent's file tools can open them.
+WORKSPACE_ATTACHMENT_DIR = PurePath(".omnigent", "uploads")
+
+# Text uploads above this many raw bytes are delivered to the workspace.
+TEXT_INLINE_BUDGET_BYTES: int = 512 * 1024
+
+# Keeps uploads out of version control when the workspace is a repository.
+_WORKSPACE_ATTACHMENT_GITIGNORE = b"*\n"
+
+
+def materialize_workspace_attachment(
+    filename: str | None, raw_bytes: bytes, workspace: Path
+) -> Path | None:
+    """
+    Write an upload under the session workspace for the agent's file tools.
+
+    Uses the same safe naming and no-follow writes as
+    :func:`materialize_attachment`, so a repository cannot redirect the write
+    through a planted symlink.
+
+    :param filename: The upload's name, e.g. ``"export.csv"``; any directory
+        part is dropped. ``None`` gets a generated name.
+    :param raw_bytes: The file contents to write.
+    :param workspace: Absolute session working directory, e.g. ``Path("/repo")``.
+    :returns: Path to the written file under :data:`WORKSPACE_ATTACHMENT_DIR`,
+        or ``None`` when it could not be written.
+    """
+    # Named by content when unnamed, so replaying history reuses the same file.
+    default = f"attachment_{hashlib.sha256(raw_bytes).hexdigest()[:12]}.txt"
+    name = _safe_attachment_filename(filename, default)
+    return _write_attachment(workspace / WORKSPACE_ATTACHMENT_DIR, name, raw_bytes, gitignore=True)
+
+
+def workspace_attachment_reference_line(
+    path: Path,
+    *,
+    filename: str,
+    media_type: str,
+    size_bytes: int,
+    line_count: int,
+    long_lines: bool = False,
+) -> str:
+    """
+    Model-facing line that points at an upload delivered to the workspace.
+
+    Opens with the ``[Attached: <path>]`` shape :func:`attachment_reference_line`
+    uses, so transcript consumers recognize it.
+
+    :param path: Where the upload was written, e.g. ``Path("/repo/.omnigent/uploads/a.csv")``.
+    :param filename: The upload's name as the user sent it, e.g. ``"a.csv"``.
+    :param media_type: The upload's MIME type, e.g. ``"text/csv"``.
+    :param size_bytes: The written file's size in bytes.
+    :param line_count: The file's line count, to help page through it.
+    :param long_lines: Whether some lines are too long to read whole, so the
+        agent reads byte ranges instead.
+    :returns: The reference text.
+    """
+    name = _FILENAME_UNSAFE.sub("_", filename)
+    media_type = _FILENAME_UNSAFE.sub("_", media_type)
+    how_to_read = (
+        "Some of its lines are very long, so read byte ranges with sys_os_shell "
+        "(for example head -c or dd) instead of whole lines."
+        if long_lines
+        else "Read it with sys_os_read, using offset and limit to page through it."
+    )
+    return (
+        f"[Attached: {path}]\n"
+        f"The user attached {name} ({media_type}, {size_bytes:,} bytes, "
+        f"{line_count:,} lines). It is too large to include in this message, so it "
+        f"was saved at the path above. {how_to_read}"
+    )
+
+
+def _write_attachment(
+    attachments_dir: Path, filename: str, raw_bytes: bytes, *, gitignore: bool = False
+) -> Path | None:
+    """
+    Write *raw_bytes* as *filename* inside *attachments_dir* without following symlinks.
+
+    :param attachments_dir: Destination; its parent is created when missing.
+    :param filename: Safe base filename, e.g. ``"diagram.png"``.
+    :param raw_bytes: Decoded attachment payload.
+    :param gitignore: Also place a ``.gitignore`` ignoring the folder's contents,
+        before the upload so an upload named ``.gitignore`` cannot take its place.
+    :returns: The written path, or ``None`` when the write was refused or failed.
+    """
     if filename in (".", "..") or os.sep in filename:
         return None
-
-    attachments_dir = attachment_cache_dir(bridge_dir)
     try:
         attachments_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         root_fd = os.open(attachments_dir.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -325,10 +416,12 @@ def materialize_attachment(block: Mapping[str, object], bridge_dir: Path) -> Pat
             )
         finally:
             os.close(root_fd)
-    except OSError:
+    except (OSError, ValueError):
         _logger.warning("Refusing to materialize into %s", attachments_dir, exc_info=True)
         return None
     try:
+        if gitignore:
+            _place_no_follow(dir_fd, ".gitignore", _WORKSPACE_ATTACHMENT_GITIGNORE)
         stem, suffix = os.path.splitext(filename)
         digest = hashlib.sha256(raw_bytes).hexdigest()[:12]
         for name in (filename, f"{stem}_{digest}{suffix}"):
@@ -340,7 +433,7 @@ def materialize_attachment(block: Mapping[str, object], bridge_dir: Path) -> Pat
                 return attachments_dir / name
         _logger.warning("Attachment names for %s already hold other content", filename)
         return None
-    except OSError:
+    except (OSError, ValueError):
         _logger.warning("Failed to materialize attachment %s", filename, exc_info=True)
         return None
     finally:
@@ -375,14 +468,30 @@ def _decode_attachment_block(block: Mapping[str, object]) -> tuple[bytes, str] |
         return None
 
     ext = MIME_TO_EXT.get(parsed.mime_type, "")
-    filename = block.get("filename")
-    if not isinstance(filename, str) or not filename:
-        filename = f"attachment_{uuid.uuid4().hex[:8]}{ext}"
-    else:
-        # ``.name`` drops any directory part, so "../../etc/passwd" becomes
-        # "passwd" and a traversal attempt can't escape the destination dir.
-        filename = Path(filename).name or f"attachment_{uuid.uuid4().hex[:8]}{ext}"
-    return raw_bytes, _MARKER_UNSAFE.sub("_", filename)
+    default = f"attachment_{uuid.uuid4().hex[:8]}{ext}"
+    return raw_bytes, _safe_attachment_filename(block.get("filename"), default)
+
+
+def _safe_attachment_filename(filename: object, default: str) -> str:
+    """
+    Reduce a client-supplied filename to a base name safe to write and quote.
+
+    :param filename: The upload's name, e.g. ``"../../etc/passwd"``.
+    :param default: Name used when *filename* is missing or empty.
+    :returns: A name with no directory part and no marker-breaking
+        characters, e.g. ``"passwd"``.
+    """
+    # ``.name`` drops any directory part, so "../../etc/passwd" becomes
+    # "passwd" and a traversal attempt can't escape the destination dir.
+    name = Path(filename).name if isinstance(filename, str) and filename else ""
+    name = _FILENAME_UNSAFE.sub("_", name or default)
+    stem, suffix = os.path.splitext(name)
+    if len(suffix) > _MAX_FILENAME_SUFFIX_CHARS:
+        stem, suffix = name, ""
+    # Leaves room under the 255-byte name limit for the collision digest.
+    room = _MAX_FILENAME_BYTES - len(suffix.encode())
+    stem = stem.encode()[:room].decode("utf-8", errors="ignore")
+    return f"{stem}{suffix}" or default
 
 
 def _place_no_follow(

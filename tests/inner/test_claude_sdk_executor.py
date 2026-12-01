@@ -520,6 +520,329 @@ class TestPromptExtraction(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Tests: Workspace delivery of large text uploads
+# ---------------------------------------------------------------------------
+
+# With this declared window a message's text uploads may inline 3,000 bytes.
+_SMALL_WINDOW = 4_000
+_SMALL_WINDOW_BUDGET = 3_000
+
+
+def _file_tool(name: str) -> dict:
+    return {"name": name, "description": name, "parameters": {"type": "object"}}
+
+
+_READ_TOOLS = [_file_tool("sys_os_read")]
+
+
+def _csv_bytes(size: int) -> bytes:
+    """16-byte CSV rows cut to exactly *size* bytes."""
+    rows = b"".join(b"row-%05d,value\n" % index for index in range(size // 16 + 1))
+    return rows[:size]
+
+
+def _text_upload(raw: bytes, filename: str = "export.csv") -> dict:
+    payload = base64.b64encode(raw).decode("ascii")
+    return {
+        "type": "input_file",
+        "file_data": f"data:text/plain;base64,{payload}",
+        "filename": filename,
+    }
+
+
+def _workspace_executor(workspace: Path | None):
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    with patch("omnigent.inner.claude_sdk_executor._find_system_claude", return_value=None):
+        return ClaudeSDKExecutor(
+            cwd=str(workspace) if workspace is not None else None,
+            context_window=_SMALL_WINDOW,
+        )
+
+
+def _scripted_sdk(sent: list[dict]):
+    """An SDK stand-in recording every content block a turn sends."""
+
+    class _FakeSDK(_sdk_types(), _SDKTools):
+        class ClaudeSDKClient(_SDKClient):
+            async def query(self, prompt, session_id="default"):
+                if isinstance(prompt, str):
+                    sent.append({"type": "text", "text": prompt})
+                    return
+                async for message in prompt:
+                    sent.extend(message["message"]["content"])
+
+            async def receive_response(self):
+                result = _FakeSDK.ResultMessage()
+                result.session_id, result.result = "claude-session", "done"
+                yield result
+
+    return _FakeSDK
+
+
+async def _sent_prompt_blocks(executor, messages: list[dict], tools=_READ_TOOLS) -> list[dict]:
+    """Run one turn through a scripted SDK and return the content blocks it sent."""
+    sent: list[dict] = []
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=_scripted_sdk(sent)):
+        [event async for event in executor.run_turn(messages, tools, "")]
+    return sent
+
+
+def _prompt_text(blocks: list[dict]) -> str:
+    return "\n".join(block["text"] for block in blocks if block.get("type") == "text")
+
+
+def _user_turn(*content: dict, session_id: str = "conv_upload") -> dict:
+    return {"role": "user", "content": list(content), "session_id": session_id}
+
+
+async def test_large_text_upload_reaches_the_model_as_a_workspace_file(tmp_path: Path) -> None:
+    """The prompt carries a reference line, and sys_os_read pages through the file."""
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.runner.tool_dispatch import _execute_os_env_tool
+    from omnigent.spec.types import AgentSpec
+
+    raw = _csv_bytes(_SMALL_WINDOW_BUDGET + 1)
+    messages = [_user_turn(_text_upload(raw), {"type": "input_text", "text": "Summarize it."})]
+
+    sent = await _sent_prompt_blocks(_workspace_executor(tmp_path), messages)
+
+    stored = tmp_path / ".omnigent" / "uploads" / "export.csv"
+    assert stored.read_bytes() == raw
+    assert [block["type"] for block in sent] == ["text", "text"]
+    text = _prompt_text(sent)
+    assert f"[Attached: {stored}]" in text
+    assert f"export.csv (text/plain, {len(raw):,} bytes, 188 lines)" in text
+    assert "using offset and limit" in text
+    assert "row-00001" not in text
+    assert "Summarize it." in text
+    # The unsandboxed environment still confines file tools to the workspace.
+    os_env = OSEnvSpec(type="caller_process", sandbox=OSEnvSandboxSpec(type="none"))
+    read = json.loads(
+        await _execute_os_env_tool(
+            "sys_os_read",
+            {"path": str(stored), "offset": 2, "limit": 1},
+            agent_spec=AgentSpec(spec_version=1, os_env=os_env),
+            conversation_id="conv_upload",
+            runner_workspace=tmp_path,
+        )
+    )
+    assert read["content"] == "row-00001,value\n"
+
+
+async def test_history_reload_replays_the_reference_line(tmp_path: Path) -> None:
+    """A restarted client replays the same workspace path, never the upload's bytes."""
+    raw = _csv_bytes(_SMALL_WINDOW_BUDGET * 2)
+    first_turn = _user_turn(_text_upload(raw), {"type": "input_text", "text": "Load this."})
+    first = _prompt_text(await _sent_prompt_blocks(_workspace_executor(tmp_path), [first_turn]))
+    history = [
+        first_turn,
+        {"role": "assistant", "content": "Loaded."},
+        _user_turn({"type": "input_text", "text": "Count the rows."}),
+    ]
+
+    replay = _prompt_text(await _sent_prompt_blocks(_workspace_executor(tmp_path), history))
+
+    reference = f"[Attached: {tmp_path / '.omnigent' / 'uploads' / 'export.csv'}]"
+    assert reference in first
+    assert reference in replay
+    assert "Conversation so far:" in replay
+    assert "row-00001" not in replay
+    assert sorted(path.name for path in (tmp_path / ".omnigent" / "uploads").iterdir()) == [
+        ".gitignore",
+        "export.csv",
+    ]
+
+
+async def test_resumed_client_delivers_only_the_new_upload(tmp_path: Path) -> None:
+    """A live client is sent only the latest upload, so history is not rewritten."""
+    executor = _workspace_executor(tmp_path)
+    first_turn = _user_turn(_text_upload(_csv_bytes(_SMALL_WINDOW_BUDGET + 1), "first.csv"))
+    history = [
+        first_turn,
+        {"role": "assistant", "content": "Read."},
+        _user_turn(_text_upload(_csv_bytes(_SMALL_WINDOW_BUDGET + 1), "second.csv")),
+    ]
+    sent: list[dict] = []
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=_scripted_sdk(sent)):
+        [event async for event in executor.run_turn([first_turn], _READ_TOOLS, "")]
+        (tmp_path / ".omnigent" / "uploads" / "first.csv").unlink()
+        sent.clear()
+        [event async for event in executor.run_turn(history, _READ_TOOLS, "")]
+
+    assert "second.csv" in _prompt_text(sent)
+    assert "first.csv" not in _prompt_text(sent)
+    assert sorted(path.name for path in (tmp_path / ".omnigent" / "uploads").iterdir()) == [
+        ".gitignore",
+        "second.csv",
+    ]
+
+
+async def test_resumed_client_delivers_an_upload_sent_after_tool_history(tmp_path: Path) -> None:
+    """Tool items left by a failed turn don't hide earlier new input from delivery."""
+    executor = _workspace_executor(tmp_path)
+    history = [
+        _user_turn({"type": "input_text", "text": "Start."}),
+        {"role": "assistant", "content": "Started."},
+        _user_turn(_text_upload(_csv_bytes(_SMALL_WINDOW_BUDGET + 1))),
+        {"role": "tool_call", "content": {"tool": "sys_os_shell", "args": {}}},
+        {"role": "tool_result", "content": "failed"},
+        _user_turn({"type": "input_text", "text": "Try again."}),
+    ]
+    sent: list[dict] = []
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=_scripted_sdk(sent)):
+        [event async for event in executor.run_turn(history[:2], _READ_TOOLS, "")]
+        sent.clear()
+        [event async for event in executor.run_turn(history, _READ_TOOLS, "")]
+
+    text = _prompt_text(sent)
+    assert [block["type"] for block in sent] == ["text"]
+    assert "[Attached: " in text
+    assert "Try again." in text
+    assert "row-00001" not in text
+
+
+async def test_uploads_within_budget_and_non_text_uploads_stay_inline(tmp_path: Path) -> None:
+    """Small text, images, PDFs and filesystem-delivered files keep their delivery."""
+    large = base64.b64encode(b"\0" * (_SMALL_WINDOW_BUDGET * 2)).decode("ascii")
+    messages = [
+        _user_turn(
+            _text_upload(_csv_bytes(_SMALL_WINDOW_BUDGET)),
+            {"type": "input_image", "image_url": f"data:image/png;base64,{large}"},
+            {"type": "input_file", "file_data": f"data:application/pdf;base64,{large}"},
+            _text_upload(_csv_bytes(_SMALL_WINDOW_BUDGET * 2), "report.docx"),
+        ),
+    ]
+
+    sent = await _sent_prompt_blocks(_workspace_executor(tmp_path), messages)
+
+    assert [block["type"] for block in sent] == ["document", "image", "document", "document"]
+    assert sent[0]["source"]["data"] == _csv_bytes(_SMALL_WINDOW_BUDGET).decode()
+    assert not (tmp_path / ".omnigent").exists()
+
+
+@pytest.mark.parametrize(
+    "unreachable", ["no-read-tool", "no-workspace", "copy-on-write", "blocked-mcp"]
+)
+async def test_large_text_upload_stays_inline_when_the_agent_cannot_read_it(
+    tmp_path: Path, unreachable: str
+) -> None:
+    """Without sys_os_read rooted at a workspace that sees the file, nothing is moved."""
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec, WritePathSpec
+
+    raw = _csv_bytes(_SMALL_WINDOW_BUDGET + 1)
+    executor = _workspace_executor(None if unreachable == "no-workspace" else tmp_path)
+    if unreachable == "copy-on-write":
+        sandbox = OSEnvSandboxSpec(
+            type="linux_bwrap", write_paths=[WritePathSpec(".", copy_on_write=True)]
+        )
+        executor._os_env_spec = OSEnvSpec(
+            type="caller_process", cwd=str(tmp_path), sandbox=sandbox
+        )
+    tools = [] if unreachable == "no-read-tool" else _READ_TOOLS
+
+    # An enterprise MCP config without the managed relay keeps Omnigent tools away.
+    with (
+        patch(
+            "omnigent.onboarding.ambient.claude_code_managed_mcp_present",
+            return_value=unreachable == "blocked-mcp",
+        ),
+        patch(
+            "omnigent.harnesses.claude_native.bridge.managed_mcp_relay_configured",
+            return_value=False,
+        ),
+    ):
+        sent = await _sent_prompt_blocks(executor, [_user_turn(_text_upload(raw))], tools)
+
+    assert [block["type"] for block in sent] == ["document"]
+    assert not (tmp_path / ".omnigent").exists()
+
+
+@pytest.mark.parametrize(
+    ("context_window", "budget"),
+    [(_SMALL_WINDOW, _SMALL_WINDOW_BUDGET), (200_000, 150_000), (1_000_000, 512 * 1024)],
+)
+def test_text_upload_budget_follows_the_window_up_to_the_cap(
+    context_window: int, budget: int
+) -> None:
+    from omnigent.inner.claude_sdk_executor import _text_upload_budget_bytes
+
+    assert _text_upload_budget_bytes(context_window) == budget
+
+
+def _deliver(tmp_path: Path, content: list[dict], budget: int = 1_000, has_shell=False):
+    from omnigent.inner.claude_sdk_executor import _deliver_text_uploads, _UploadReaders
+
+    readers = _UploadReaders(tmp_path, has_shell=has_shell)
+    [message] = _deliver_text_uploads([{"role": "user", "content": content}], budget, readers)
+    return message["content"]
+
+
+@pytest.mark.parametrize(
+    ("sizes", "block_types"),
+    [
+        ((1_000,), ["input_file"]),
+        ((1_001,), ["input_text"]),
+        ((600, 400), ["input_file", "input_file"]),
+        ((600, 401), ["input_file", "input_text"]),
+    ],
+    ids=["at-budget", "over-budget", "together-at-budget", "together-over-budget"],
+)
+def test_text_upload_budget_boundary(
+    tmp_path: Path, sizes: tuple[int, ...], block_types: list[str]
+) -> None:
+    content = [_text_upload(_csv_bytes(size), f"part{i}.csv") for i, size in enumerate(sizes)]
+
+    delivered = _deliver(tmp_path, content)
+
+    assert [block["type"] for block in delivered] == block_types
+
+
+def test_non_utf8_text_upload_is_written_as_the_text_the_model_would_read(
+    tmp_path: Path,
+) -> None:
+    raw = b"caf\xe9,\n" * 300
+
+    _deliver(tmp_path, [_text_upload(raw)])
+
+    stored = (tmp_path / ".omnigent" / "uploads" / "export.csv").read_bytes()
+    assert stored == raw.decode("utf-8", errors="replace").encode("utf-8")
+
+
+@pytest.mark.parametrize(
+    ("has_shell", "block_type"), [(False, "input_file"), (True, "input_text")]
+)
+def test_single_line_upload_needs_a_shell_to_be_read_in_parts(
+    tmp_path: Path, has_shell: bool, block_type: str
+) -> None:
+    """sys_os_read returns whole lines, so one huge line is read through the shell."""
+    [block] = _deliver(tmp_path, [_text_upload(b"x" * 1_001)], has_shell=has_shell)
+
+    assert block["type"] == block_type
+    if has_shell:
+        assert "sys_os_shell" in block["text"]
+
+
+def test_upload_with_nul_bytes_stays_inline(tmp_path: Path) -> None:
+    """The file reader shows no text for a file holding NUL bytes."""
+    upload = _text_upload(_csv_bytes(1_001) + b"\0")
+
+    assert _deliver(tmp_path, [upload], has_shell=True) == [upload]
+
+
+@pytest.mark.parametrize("filename", ["../x\x00]" + "y" * 300, "x\ud800.csv"])
+def test_upload_with_unsafe_filename_is_delivered_under_a_safe_name(
+    tmp_path: Path, filename: str
+) -> None:
+    [block] = _deliver(tmp_path, [_text_upload(_csv_bytes(1_001), filename)])
+
+    [stored] = (tmp_path / ".omnigent" / "uploads").glob("x*")
+    assert len(stored.name.encode()) <= 200
+    assert f"[Attached: {stored}]" in block["text"]
+    assert "\x00" not in block["text"]
+
+
+# ---------------------------------------------------------------------------
 # Tests: Constructor and properties
 # ---------------------------------------------------------------------------
 
