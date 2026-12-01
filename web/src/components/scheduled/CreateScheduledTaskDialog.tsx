@@ -175,6 +175,13 @@ const AUTOMATION_NOTIFICATIONS_HELP =
   "Turn off to mute the sessions this automation starts: no notifications or unread badges for you. Approval requests still show. A change applies to new sessions and to the session the automation continues; other existing sessions keep their setting.";
 const KEPT_SESSION_MUTE_FAILED =
   "Saved, but couldn't update the notifications of the session this automation keeps. Save again to retry.";
+// True when sending `body` would leave `task` as it is.
+function changesNothing(body: Record<string, unknown>, task: ScheduledTask): boolean {
+  const saved: Record<string, unknown> = { ...task };
+  return Object.entries(body).every(
+    ([key, value]) => value === undefined || JSON.stringify(value) === JSON.stringify(saved[key]),
+  );
+}
 const AUTOMATION_CONTROL_TRIGGER_CLASS_NAME =
   "h-9! min-h-9! max-w-full justify-start gap-1.5 rounded-lg border border-input bg-transparent py-2 pr-2 pl-2.5 text-ui leading-5 font-normal md:min-h-9! [&_svg]:p-0! [&>svg:last-child]:ml-auto [&>svg:last-child]:text-muted-foreground [&>svg:last-child]:opacity-100 [&_[data-testid$='-agent-model-value']]:font-normal";
 const AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME = `${AUTOMATION_CONTROL_TRIGGER_CLASS_NAME} border-transparent`;
@@ -248,7 +255,7 @@ export function CreateScheduledTaskDialog({
   initialTemplateId,
   initialSchedule,
   sessionLink = "",
-  editingTask = null,
+  editingTask: editingTaskProp = null,
   sourceSession = null,
   lockedWorkflow = null,
   onCreated,
@@ -321,6 +328,10 @@ export function CreateScheduledTaskDialog({
   const createMutation = useCreateScheduledTask();
   const updateMutation = useUpdateScheduledTask();
   const setConversationMuted = useSetConversationMuted();
+  // The task as saved while its kept session's mute is still owed. Until the parent
+  // refreshes, later Saves compare against it, not the prop.
+  const [savedTask, setSavedTask] = useState<ScheduledTask | null>(null);
+  const editingTask = savedTask ?? editingTaskProp;
   const isEdit = editingTask !== null;
   // Runs start from a copy of a session: the one being copied on create, or the
   // saved session copy on edit. They use a schedule and start each run in a new
@@ -546,8 +557,6 @@ export function CreateScheduledTaskDialog({
   const [workspace, setWorkspace] = useState<string>("");
   const [baseBranch, setBaseBranch] = useState<string | null>(null);
   const [notifications, setNotifications] = useState(true);
-  // The task saved but its kept session's mute didn't, so the next Save retries that step.
-  const [keptSessionMuteOwed, setKeptSessionMuteOwed] = useState(false);
   // When on, each fire runs in a FRESH managed sandbox (execution_target =
   // "managed_sandbox") instead of a connected host. Catalog-backed providers
   // offer repository selection instead of browsing a connected host.
@@ -634,7 +643,6 @@ export function CreateScheduledTaskDialog({
       typedSinceOpenRef.current = false;
       typeDrafts.current = {};
       setSourceSwitch(null);
-      setKeptSessionMuteOwed(false);
       editSourceDrafts.current = {};
       setSwitchedWorkerSettings(null);
       setSwitchedWorkerPlacement(null);
@@ -774,6 +782,10 @@ export function CreateScheduledTaskDialog({
   const targetChosenRef = useRef(false);
   useEffect(() => {
     if (open) targetChosenRef.current = false;
+  }, [open]);
+  // A closed dialog drops its saved task, whatever closed it.
+  useEffect(() => {
+    if (!open) setSavedTask(null);
   }, [open]);
   const defaultHostId = hosts?.find((h) => h.status === "online")?.host_id;
   const targetInputsLoaded = !curationPending && !hostsPending;
@@ -1723,7 +1735,7 @@ export function CreateScheduledTaskDialog({
     setHostId("");
     setWorkspace("");
     setNotifications(true);
-    setKeptSessionMuteOwed(false);
+    setSavedTask(null);
     resetMenus();
     setSandboxMode(false);
     setProjectChoice(null);
@@ -1806,39 +1818,41 @@ export function CreateScheduledTaskDialog({
               ...(supportsPermission ? { permissionMode: effectivePermission || null } : {}),
               ...(mcpPickerShown && mcpServicesChanged ? { mcpServices: offeredMcpServices } : {}),
             };
-        const updated = await updateMutation.mutateAsync({
-          id: editingTask.id,
-          input: {
-            ...input,
-            // Keep the trigger's withheld rule.
-            ...(editingTask.rrule === null ? { rrule: undefined } : {}),
-            ...overrides,
-            ...projectInput,
-            ...(sessionMode === "continue" &&
-            (startNewSession || triggerSourceSwitched) &&
-            editingTask.sessionId !== null
-              ? { sessionId: null }
-              : {}),
-            // Only on a real switch: sending the unchanged agent is a server-side
-            // no-op, but omitting it keeps the PATCH honest about what changed.
-            ...(agentChanged && effectiveAgentId !== null ? { agentId: effectiveAgentId } : {}),
-          },
-        });
+        const updateInput = {
+          ...input,
+          // Keep the trigger's withheld rule.
+          ...(editingTask.rrule === null ? { rrule: undefined } : {}),
+          ...overrides,
+          ...projectInput,
+          ...(sessionMode === "continue" &&
+          (startNewSession || triggerSourceSwitched) &&
+          editingTask.sessionId !== null
+            ? { sessionId: null }
+            : {}),
+          // Only on a real switch: sending the unchanged agent is a server-side
+          // no-op, but omitting it keeps the PATCH honest about what changed.
+          ...(agentChanged && effectiveAgentId !== null ? { agentId: effectiveAgentId } : {}),
+        };
+        // Retrying a mute that failed after a save doesn't save the same task again.
+        const updated =
+          savedTask !== null && changesNothing(updateInput, savedTask)
+            ? savedTask
+            : await updateMutation.mutateAsync({ id: editingTask.id, input: updateInput });
         // The session it keeps isn't started again, so the new setting reaches it here, as
-        // Mute and Unmute in its menu do. Awaited, and owed until it lands, so a failure
-        // keeps the dialog open and Save retries it even once the switch counts as unchanged.
-        if (updated.sessionId && (input.notifications !== undefined || keptSessionMuteOwed)) {
-          setKeptSessionMuteOwed(true);
+        // Mute and Unmute in its menu do. Awaited, and owed until it lands: a failure keeps
+        // the dialog open on the saved task, and Save retries it even once the switch
+        // counts as unchanged.
+        if (updated.sessionId && (input.notifications !== undefined || savedTask !== null)) {
           try {
             await setConversationMuted.mutateAsync({
               id: updated.sessionId,
               muted: updated.notifications === false,
             });
           } catch {
+            setSavedTask(updated);
             throw new Error(KEPT_SESSION_MUTE_FAILED);
           }
         }
-        setKeptSessionMuteOwed(false);
       } else {
         if (effectiveAgentId === null) return;
         const scheduleTemplateId = initialTrigger ? undefined : initialTemplateId;
