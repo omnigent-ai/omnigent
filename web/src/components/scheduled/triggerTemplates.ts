@@ -837,9 +837,11 @@ export function readTriggerWorkerPlacement(prompt: string): "managed" | "same_ho
 export function readTriggerWorkerRepositories(prompt: string): string[] | null {
   const parsed = workerSettingsMatch(prompt);
   if (parsed === null) return null;
-  const listed = new RegExp(
-    `^placement "managed", repositories (\\[${QUOTED_WORKER_VALUE}(?:,${QUOTED_WORKER_VALUE})*\\])`,
-  ).exec(parsed.match[2]);
+  const listed = parsed.match[2].match(
+    new RegExp(
+      `^placement "managed", repositories (\\[${QUOTED_WORKER_VALUE}(?:,${QUOTED_WORKER_VALUE})*\\])`,
+    ),
+  );
   try {
     return listed === null ? [] : (JSON.parse(listed[1]) as string[]);
   } catch {
