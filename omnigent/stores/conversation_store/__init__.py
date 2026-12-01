@@ -234,6 +234,9 @@ _LABEL_SWAP_ATTEMPTS = 5
 
 # Creation provenance only; this does not confer parentage or permissions.
 CREATED_BY_SESSION_LABEL_KEY = "omnigent.created_by_session_id"
+# Server-owned state of a session's instructions channel (its nonce and the digest
+# of the text last delivered). Never shown to clients or copied to forks.
+INSTRUCTIONS_LABEL_PREFIX = "omnigent.instructions."
 FAMILY_PIN_LABEL_PREFIX = "omnigent.family_pinned."
 MAX_SESSION_FAMILY_MEMBERS = 100
 

@@ -122,6 +122,10 @@ from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 
 CLAUDE_FRAMEWORK_CONTEXT_FILE = "pending_framework_context.txt"
 CLAUDE_STARTUP_CONTEXT_FILE = "startup_context.txt"
+# Changed instructions the runner leaves for the next injected prompt, and the
+# copy one prompt has claimed while it is typed.
+CLAUDE_INSTRUCTIONS_UPDATE_FILE = "pending_instructions_update.txt"
+CLAUDE_INSTRUCTIONS_CLAIMED_FILE = "claimed_instructions_update.txt"
 
 _logger = logging.getLogger(__name__)
 _INJECTION_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
@@ -3411,6 +3415,40 @@ def _merge_allowed_tools(args: list[str], extra: tuple[str, ...]) -> list[str]:
     existing = [tool for tool in args[value_idx].split(",") if tool]
     args[value_idx] = ",".join(dict.fromkeys([*existing, *extra]))
     return args
+
+
+def write_instructions_update(bridge_dir: Path, text: str) -> None:
+    """Leave changed instructions for the executor's next injected prompt."""
+    bridge_dir.mkdir(parents=True, exist_ok=True)
+    _write_private_file(bridge_dir / CLAUDE_INSTRUCTIONS_UPDATE_FILE, text)
+
+
+def claim_instructions_update(bridge_dir: Path) -> str | None:
+    """Take the waiting instructions for one prompt, or ``None`` when there are none.
+
+    The update moves aside atomically, so one the runner writes while the prompt
+    is typed waits for the next prompt instead of being lost.
+    """
+    claimed = bridge_dir / CLAUDE_INSTRUCTIONS_CLAIMED_FILE
+    try:
+        os.replace(bridge_dir / CLAUDE_INSTRUCTIONS_UPDATE_FILE, claimed)
+        text = claimed.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+    return text.strip() or None
+
+
+def finish_instructions_update(bridge_dir: Path, *, delivered: bool) -> None:
+    """Settle a claimed update: drop it once delivered, else return it for the next prompt.
+
+    A newer update written meanwhile wins over the returned one.
+    """
+    claimed = bridge_dir / CLAUDE_INSTRUCTIONS_CLAIMED_FILE
+    if not delivered:
+        # A link never replaces a newer update the runner wrote meanwhile.
+        with contextlib.suppress(OSError):
+            os.link(claimed, bridge_dir / CLAUDE_INSTRUCTIONS_UPDATE_FILE)
+    claimed.unlink(missing_ok=True)
 
 
 def _merge_append_system_prompt(

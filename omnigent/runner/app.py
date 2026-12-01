@@ -224,6 +224,7 @@ from omnigent.runner.subagent_work import (
 )
 from omnigent.runtime import routing_stamp, set_remote_routing_available
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, NoLiveHarnessError
+from omnigent.runtime.instructions_notice import INSTRUCTIONS_FIELD, carry_instructions
 from omnigent.runtime.prompt import (
     build_instructions,
     build_instructions_nullable,
@@ -5309,6 +5310,39 @@ def create_runner_app(
         )
         return bridge_dir_for_bridge_id(bridge_id)
 
+    async def _carry_instructions_update(
+        session_id: str, message_body: dict[str, Any], instructions: dict[str, Any]
+    ) -> None:
+        """Defuse lookalike blocks in a user message, then carry changed instructions with it.
+
+        The server attaches *instructions* only while the session's channel is active:
+        Claude takes a changed text as hidden context, other harnesses in the prompt.
+        """
+        claude = _session_harness_name(session_id) == "claude-native"
+        message_body["content"], hidden_update = carry_instructions(
+            message_body.get("content"), instructions, hidden_channel=claude
+        )
+        if instructions.get("update"):
+            _logger.info(
+                "post_session_events: carrying changed instructions into the next prompt "
+                "conv=%s harness=%s",
+                session_id,
+                _session_harness_name(session_id),
+                extra={"session_id": session_id},
+            )
+        if hidden_update is not None:
+            from omnigent.harnesses.claude_native.bridge import (
+                bridge_dir_for_bridge_id,
+                write_instructions_update,
+            )
+
+            bridge_id = await _claude_native_bridge_id_for_session(
+                server_client=server_client, session_id=session_id
+            )
+            await asyncio.to_thread(
+                write_instructions_update, bridge_dir_for_bridge_id(bridge_id), hidden_update
+            )
+
     async def _pending_claude_prompt_bridge_dir(session_id: str) -> Path | None:
         """Return the bridge whose question or approval currently owns input."""
         if _session_harness_name(session_id) != "claude-native":
@@ -8395,6 +8429,13 @@ def create_runner_app(
                         session_id=conversation_id,
                         server_client=server_client,
                     )
+                _instructions = message_body.pop(INSTRUCTIONS_FIELD, None)
+                if (
+                    isinstance(_instructions, dict)
+                    and _is_native_harness(conversation_id)
+                    and message_body.get("role", "user") == "user"
+                ):
+                    await _carry_instructions_update(conversation_id, message_body, _instructions)
 
                 if conversation_id in _active_turns:
                     _native = _is_native_harness(conversation_id)

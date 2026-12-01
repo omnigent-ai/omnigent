@@ -116,6 +116,7 @@ from omnigent.stores.conversation_store import (
     FORK_CARRY_HISTORY_LABEL_KEY,
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
+    INSTRUCTIONS_LABEL_PREFIX,
     MAX_PENDING_INPUTS,
     MAX_SESSION_FAMILY_MEMBERS,
     MUTED_LABEL_KEY,
@@ -7348,6 +7349,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 key: value
                 for key, value in source_labels.items()
                 if not key.startswith(PROFILE_LABEL_PREFIX)
+                if not key.startswith(INSTRUCTIONS_LABEL_PREFIX)
                 if key
                 not in (
                     _INSTANCE_SCOPED_LABEL_KEYS

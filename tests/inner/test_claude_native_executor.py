@@ -1190,6 +1190,68 @@ async def test_enqueue_session_message_materializes_image(
 
 
 @pytest.mark.asyncio
+async def test_an_update_written_while_a_prompt_is_typed_waits_for_the_next_one(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The prompt claims the update it was given; a newer one the runner leaves during
+    the injection isn't cleared with it, and a failed prompt hands its update back."""
+    from omnigent.harnesses.claude_native.bridge import (
+        CLAUDE_FRAMEWORK_CONTEXT_FILE,
+        CLAUDE_INSTRUCTIONS_UPDATE_FILE,
+    )
+
+    pending = tmp_path / CLAUDE_INSTRUCTIONS_UPDATE_FILE
+
+    def inject_while_runner_writes(
+        bridge_dir_arg: Path, *, content: str, timeout_s: float = 30.0
+    ) -> None:
+        del bridge_dir_arg, content, timeout_s
+        pending.write_text("Newer rules.")
+
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", inject_while_runner_writes)
+    executor = ClaudeNativeExecutor(tmp_path)
+    pending.write_text("First rules.")
+    assert await executor.enqueue_session_message("session-key", "hello")
+    assert pending.read_text() == "Newer rules."
+
+    def failing_inject(bridge_dir_arg: Path, *, content: str, timeout_s: float = 30.0) -> None:
+        del bridge_dir_arg, content, timeout_s
+        raise RuntimeError("tmux unavailable")
+
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", failing_inject)
+    assert not await executor.enqueue_session_message("session-key", "again")
+    assert pending.read_text() == "Newer rules."
+    assert not (tmp_path / CLAUDE_FRAMEWORK_CONTEXT_FILE).exists()
+
+
+@pytest.mark.asyncio
+async def test_changed_instructions_ride_the_next_prompt_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The runner's left-behind instructions update joins one prompt's hidden context."""
+    from omnigent.harnesses.claude_native.bridge import (
+        CLAUDE_FRAMEWORK_CONTEXT_FILE,
+        CLAUDE_INSTRUCTIONS_UPDATE_FILE,
+    )
+
+    sent: list[dict[str, Any]] = []
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", _stub_inject(sent))
+    executor = ClaudeNativeExecutor(tmp_path)
+    (tmp_path / CLAUDE_INSTRUCTIONS_UPDATE_FILE).write_text("Current rules: say PINEAPPLE.")
+
+    assert await executor.enqueue_session_message("session-key", "what is 3+3?")
+    assert sent[-1]["content"] == "what is 3+3?"
+    assert (
+        tmp_path / CLAUDE_FRAMEWORK_CONTEXT_FILE
+    ).read_text() == "Current rules: say PINEAPPLE."
+    assert not (tmp_path / CLAUDE_INSTRUCTIONS_UPDATE_FILE).exists()
+    assert await executor.enqueue_session_message("session-key", "and 5+5?")
+    assert not (tmp_path / CLAUDE_FRAMEWORK_CONTEXT_FILE).exists()
+
+
+@pytest.mark.asyncio
 async def test_run_turn_malformed_data_uri_emits_visible_marker(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

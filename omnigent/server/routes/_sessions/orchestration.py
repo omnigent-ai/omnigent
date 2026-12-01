@@ -123,6 +123,11 @@ from omnigent.runtime import (
     pending_inputs,
 )
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.runtime.instructions_notice import (
+    CAP_INSTRUCTIONS_REFRESH,
+    INSTRUCTIONS_FIELD,
+    strip_instructions_update_content,
+)
 from omnigent.runtime.policies.approval import (
     build_elicitation_request_event,
     resolve_ask_timeout,
@@ -427,6 +432,14 @@ from omnigent.server.schemas import (
     SessionResponse,
     SessionStatusEvent,
     SessionUsageEvent,
+)
+from omnigent.server.session_instructions import NONCE_LABEL as INSTRUCTIONS_NONCE_LABEL
+from omnigent.server.session_instructions import (
+    has_session_instructions_providers,
+    record_session_instructions_delivered,
+)
+from omnigent.server.session_instructions import (
+    pending_instructions as compute_pending_instructions,
 )
 from omnigent.server.session_mcp_selection import (
     mcp_selection_for,
@@ -1334,9 +1347,12 @@ def _labels_for_viewer(labels: dict[str, str], user_id: str | None) -> dict[str,
     :param labels: The stored conversation labels.
     :param user_id: The requesting viewer, or ``None`` in single-user mode.
     :returns: A copy with the pin and sandbox-repo families collapsed to their
-        canonical bare keys.
+        canonical bare keys, and the server-owned instructions state removed.
     """
-    from omnigent.stores.conversation_store import FAMILY_PIN_LABEL_PREFIX
+    from omnigent.stores.conversation_store import (
+        FAMILY_PIN_LABEL_PREFIX,
+        INSTRUCTIONS_LABEL_PREFIX,
+    )
 
     my_key = pinned_label_key(user_id)
     my_pin = labels.get(my_key)
@@ -1347,6 +1363,7 @@ def _labels_for_viewer(labels: dict[str, str], user_id: str | None) -> dict[str,
         for k, v in labels.items()
         if not k.startswith(FAMILY_PIN_LABEL_PREFIX)
         and not k.startswith(PROFILE_LABEL_PREFIX)
+        and not k.startswith(INSTRUCTIONS_LABEL_PREFIX)
         and k != PINNED_LABEL_KEY
         and not k.startswith(f"{PINNED_LABEL_KEY}.")
         and k != MUTED_LABEL_KEY
@@ -3622,6 +3639,16 @@ async def _persist_external_conversation_item_unlocked(
     if is_peer_wake_marker and isinstance(item.data, MessageData):
         # The wire marker is hidden so older servers also preserve pending uploads.
         item = item.model_copy(update={"data": item.data.model_copy(update={"is_meta": False})})
+    instructions_nonce = (conv.labels or {}).get(INSTRUCTIONS_NONCE_LABEL)
+    if instructions_nonce and isinstance(item.data, MessageData) and item.data.role == "user":
+        # A runner may lead a native prompt with changed instructions under this
+        # session's nonce; the message is what follows them, for display and queue
+        # matching alike.
+        stripped = strip_instructions_update_content(item.data.content, instructions_nonce)
+        if stripped is not item.data.content:
+            item = item.model_copy(
+                update={"data": item.data.model_copy(update={"content": stripped})}
+            )
     if item.stable_id is not None and drains_pending_inputs:
         # A forwarder retry of a mirror already persisted under its source-derived
         # id: nothing to drain, persist or publish. Draining again could match a
@@ -7857,6 +7884,8 @@ async def _forward_native_terminal_message(
     input_delivery: Mapping[str, object] | None = None,
     agent_revision: str | None = None,
     native_shell_authorized: bool = False,
+    conversation_store: ConversationStore | None = None,
+    runner_router: RunnerRouter | None = None,
 ) -> None:
     """
     Forward one Omnigent web-chat message to the native terminal harness.
@@ -7883,6 +7912,10 @@ async def _forward_native_terminal_message(
     :param input_delivery: Queued input identifiers and original enqueue time.
     :param agent_revision: Effective spec revision used to invalidate runner caches.
     :param native_shell_authorized: Owner authorization for this shell delivery.
+    :param conversation_store: Store for the session's instructions state; ``None``
+        skips delivering changed instructions.
+    :param runner_router: Router, to check that the session's runner delivers
+        changed instructions.
     :returns: None.
     :raises HTTPException: 502 when the runner or harness rejects
         the injection request.
@@ -7937,6 +7970,20 @@ async def _forward_native_terminal_message(
                 exc_info=True,
                 extra={"session_id": session_id},
             )
+    pending_instructions = None
+    if conversation_store is not None and has_session_instructions_providers():
+        pending_instructions = await asyncio.to_thread(
+            compute_pending_instructions,
+            conversation_store,
+            conv,
+            runner_supported=(
+                runner_router is not None
+                and conv.runner_id is not None
+                and runner_router.runner_has_capability(conv.runner_id, CAP_INSTRUCTIONS_REFRESH)
+            ),
+        )
+        if pending_instructions is not None:
+            event[INSTRUCTIONS_FIELD] = pending_instructions.field
     forward_options: dict[str, Any] = {}
     if native_shell_authorized:
         from omnigent.harnesses.codex_native.shell_input import CODEX_SHELL_AUTHORIZED_HEADER
@@ -7997,6 +8044,18 @@ async def _forward_native_terminal_message(
         raise HTTPException(
             status_code=502,
             detail=f"{display_name} terminal message delivery failed: {failure}",
+        )
+    if (
+        conversation_store is not None
+        and pending_instructions is not None
+        and pending_instructions.changed_text is not None
+    ):
+        # Recorded only once the runner took the message, so a failed forward retries.
+        await asyncio.to_thread(
+            record_session_instructions_delivered,
+            conversation_store,
+            session_id,
+            pending_instructions.changed_text,
         )
     # Native-terminal counterpart to the SDK path's turn_dispatched (same event
     # name so a session reads uniformly across harnesses); the message was
@@ -9803,6 +9862,8 @@ async def _dispatch_session_event_to_runner_impl(
                 input_delivery=input_delivery,
                 agent_revision=agent_revision,
                 native_shell_authorized=native_shell_authorized,
+                conversation_store=conversation_store,
+                runner_router=runner_router,
             )
             forwarded = True
             if pending_id is not None:

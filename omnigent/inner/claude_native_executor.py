@@ -29,7 +29,9 @@ from omnigent.harnesses.claude_native.bridge import (
     ClaudeUserPromptPending,
     TmuxSessionNotAdvertised,
     cancellable_injection,
+    claim_instructions_update,
     claude_pane_ready,
+    finish_instructions_update,
     has_pending_user_prompt,
     inject_slash_command,
     inject_user_message,
@@ -353,13 +355,19 @@ class ClaudeNativeExecutor(Executor):
         self._require_active_session()
         context_path = self._bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_FILE
         context_path.unlink(missing_ok=True)
+        update = claim_instructions_update(self._bridge_dir)
+        notices = [*notices, update] if update else notices
         if notices:
             context_path.write_text("\n\n".join(notices), encoding="utf-8")
         try:
             await self._inject(partial(inject_user_message, self._bridge_dir, content=text))
         except BaseException:
             context_path.unlink(missing_ok=True)
+            if update:
+                finish_instructions_update(self._bridge_dir, delivered=False)
             raise
+        if update:
+            finish_instructions_update(self._bridge_dir, delivered=True)
 
     def _require_active_session(self) -> None:
         """Reject queued input if /clear replaced its conversation while it waited."""
