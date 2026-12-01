@@ -31,6 +31,7 @@ from omnigent.factory.agent_rules import find_agent, require_agent_keeps_approva
 from omnigent.factory.identity_store import (
     SqlAlchemyProjectIdentityStore,
     api_identity_id,
+    identity_key,
     parse_id,
     retired_identities,
 )
@@ -541,6 +542,46 @@ class FactoryRuntime:
             return None
         level = self._access_provider.level(project, user_id)
         return level if level in GRANTABLE_LEVELS else None
+
+    def project_members(self, project: Project, *, limit: int) -> dict[str, int]:
+        """The people who can see *project*: its owner, at MANAGE, and up to *limit* grantees.
+
+        Each maps to their level. A grantee Factory is off for is left out, since the
+        gate shows them nothing. Reads at most ``ceil(limit / SHARED_PROJECT_PAGE)``
+        pages of grants.
+        """
+        members: dict[str, int] = {}
+        if project.user_id is not None:
+            members[project.user_id] = LEVEL_MANAGE
+        after: str | None = None
+        read = 0
+        while read < limit:
+            page = self._access_provider.grants(
+                project, after=after, limit=min(SHARED_PROJECT_PAGE, limit - read)
+            )
+            read += len(page.items) or limit
+            members.update(
+                (grant.user_id, grant.level)
+                for grant in page.items
+                if grant.level in GRANTABLE_LEVELS
+                and grant.user_id != project.user_id
+                and self._enabled_for(grant.user_id)
+            )
+            if (after := page.next_cursor) is None:
+                break
+        return members
+
+    def session_identity(self, session_id: str, project_id: str) -> str | None:
+        """The identity *session_id* works as in project *project_id*, or ``None``.
+
+        Reads the session by primary key, with its labels.
+        """
+        if self._sessions is None:
+            return None
+        conversation = self._sessions.get_conversation(session_id)
+        if conversation is None or parse_id(conversation.project_id) != parse_id(project_id):
+            return None
+        return identity_key(conversation.labels.get(PROJECT_IDENTITY_LABEL_KEY))
 
     def shared_projects(
         self, user_id: str | None, project_ids: Sequence[str] | None = None

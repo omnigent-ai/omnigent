@@ -82,6 +82,14 @@ class RouterChoice(BaseModel):
     identity_id: str | None = Field(max_length=_ID_MAX_CHARS)
 
 
+class ReviewerChoice(BaseModel):
+    """The identity whose sessions may approve changes, or ``null`` for the owner alone."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    identity_id: str | None = Field(max_length=_ID_MAX_CHARS)
+
+
 IdentityId = Annotated[str, Path(max_length=_ID_MAX_CHARS)]
 
 
@@ -174,5 +182,12 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
     ) -> dict[str, Any]:
         """Choose the identity that receives routed events; the owner only, in person."""
         return await run(request, caller, identities.set_router, body.identity_id)
+
+    @router.put("/projects/{project_id}/factory/reviewer")
+    async def set_reviewer(
+        request: Request, body: ReviewerChoice, caller: owner_in_person
+    ) -> dict[str, Any]:
+        """Choose the identity whose sessions may approve changes; the owner only, in person."""
+        return await run(request, caller, identities.set_reviewer, body.identity_id)
 
     return router

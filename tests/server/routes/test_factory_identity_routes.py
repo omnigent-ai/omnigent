@@ -354,6 +354,48 @@ async def test_retired_identities_start_no_sessions_and_the_router_has_a_default
     assert pages.json()["next_cursor"] and pages.json()["router_identity_id"] == LEAD
 
 
+async def test_only_the_owner_in_person_chooses_the_reviewer(board: Any, db_uri: str) -> None:
+    client, _app, project_id = board
+    url = f"/v1/projects/{project_id}/factory/reviewer"
+    checker = await _create(client, project_id, "Checker")
+    other = await _create(client, project_id, "Other")
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    for headers in (AS_BOB, _from_agent(db_uri, ALICE), _token_only(ALICE)):
+        refused = await client.put(url, json={"identity_id": checker}, headers=headers)
+        assert refused.status_code == 403, refused.text
+    chosen = await client.put(url, json={"identity_id": checker}, headers=AS_ALICE)
+    assert chosen.status_code == 200
+    assert chosen.json() == {"object": "project.reviewer", "identity_id": checker}
+    listing = (await client.get(_url(project_id), headers=AS_ALICE)).json()
+    assert listing["reviewer_identity_id"] == checker
+    assert [entry["reviewer"] for entry in listing["data"] if entry["id"] == checker] == [True]
+    # It must be an identity of the project that isn't retired, and it can't be retired.
+    unknown = await client.put(url, json={"identity_id": uuid.uuid4().hex}, headers=AS_ALICE)
+    assert unknown.status_code == 404
+    retire = {"reason": "Done"}
+    busy = await client.post(_url(project_id, f"/{checker}/retire"), json=retire, headers=AS_ALICE)
+    assert busy.status_code == 409
+    retired = await client.post(
+        _url(project_id, f"/{other}/retire"), json=retire, headers=AS_ALICE
+    )
+    assert retired.status_code == 200
+    to_retired = await client.put(url, json={"identity_id": other}, headers=AS_ALICE)
+    assert to_retired.status_code == 400
+    # A Manager can't rename it; deleting it, or choosing none, clears the choice.
+    renamed = await client.patch(
+        _url(project_id, f"/{checker}"), json={"name": "Approver"}, headers=AS_BOB
+    )
+    assert renamed.status_code == 403
+    assert (
+        await client.delete(_url(project_id, f"/{checker}"), headers=AS_ALICE)
+    ).status_code == 200
+    assert (await client.get(_url(project_id), headers=AS_ALICE)).json()[
+        "reviewer_identity_id"
+    ] is None
+    cleared = await client.put(url, json={"identity_id": None}, headers=AS_ALICE)
+    assert cleared.status_code == 200 and cleared.json()["identity_id"] is None
+
+
 async def test_the_service_rechecks_levels_for_callers_that_skip_the_routes(
     board: Any, db_uri: str
 ) -> None:

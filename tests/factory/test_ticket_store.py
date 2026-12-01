@@ -220,7 +220,7 @@ def test_an_edit_chooses_its_change_from_the_locked_ticket(
     ticket = _create(store, project, "Edit")
     seen: list[Any] = []
 
-    def edit(locked: Any, current: Any) -> TicketChange:
+    def edit(locked: Any, current: Any, _latest: Any) -> TicketChange:
         seen.append((locked, current.title))
         return TicketChange(
             title="Edited",
@@ -247,7 +247,7 @@ def test_an_edit_chooses_its_change_from_the_locked_ticket(
     )
     SqlAlchemyProjectStore(db_uri).create(project, "Board", "owner@example.com")
 
-    def into_named_stage(locked: Any, _ticket: Any) -> TicketChange:
+    def into_named_stage(locked: Any, _ticket: Any, _latest: Any) -> TicketChange:
         return TicketChange(stage_id=locked.name.lower())
 
     moved = store.edit_ticket(
