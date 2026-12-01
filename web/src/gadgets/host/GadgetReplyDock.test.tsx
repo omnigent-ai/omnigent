@@ -20,6 +20,8 @@ interface EntryState {
 const IDLE: EntryState = { sessionStatus: "idle", status: "idle", failedSendDraft: null };
 const entry = vi.hoisted(() => ({ state: null as unknown as EntryState }));
 const access = vi.hoisted(() => ({ canEdit: true }));
+// Queue IDs never repeat, as in the store.
+const queueCount = vi.hoisted(() => ({ value: 0 }));
 const sessionLabels = vi.hoisted(() => ({ value: {} as Record<string, string> }));
 
 // The session composer is a dependency: these stand-ins edit and send its entry the way it does.
@@ -82,7 +84,7 @@ vi.mock("@/components/chat/SideChatPane", async () => {
             store.setState((current) => ({
               queuedMessages: [
                 ...current.queuedMessages,
-                { queueId: "q_dock", text, conversationId: sessionId },
+                { queueId: `q_dock_${(queueCount.value += 1)}`, text, conversationId: sessionId },
               ],
             }));
           }
@@ -113,6 +115,11 @@ function fillScreenOverSession(): void {
 
 function replyInSession(quote: string): void {
   act(() => addGadgetReplyQuote("g1", { sessionId }, quote));
+}
+
+/** The ID of the reply the dock queued. */
+function queuedId(): string {
+  return useChatStore.getState().queuedMessages[0]!.queueId;
 }
 
 function quotes(): string[] {
@@ -327,6 +334,61 @@ describe("the reply dock over a session", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Working…");
     update({ sessionStatus: "idle" });
     expect(screen.getByRole("status")).toHaveTextContent("Replied");
+  });
+
+  it.each([
+    ["removed", () => useChatStore.getState().dequeueMessage(queuedId())],
+    [
+      "edited back into the composer",
+      () => {
+        useChatStore.getState().updateSideChatComposer(`gadget-dock:${sessionId}`, (current) => ({
+          ...current,
+          text: "Signups climbed, edited",
+        }));
+        useChatStore.getState().dequeueMessage(queuedId());
+      },
+    ],
+  ])("shows nothing for a queued reply that is %s before it is sent", (_how, takeBack) => {
+    fillScreenOverSession();
+    entry.state = { ...IDLE, sessionStatus: "running", status: "streaming" };
+    const view = render(<GadgetReplyDock app={app} railSessionId={sessionId} />);
+    replyInSession("Signups climbed");
+    fireEvent.click(screen.getByRole("button", { name: "Queue" }));
+    expect(screen.getByRole("status")).toHaveTextContent("Queued");
+
+    act(takeBack);
+    expect(screen.queryByRole("status")).toBeNull();
+    // The turn before it finishes: still nothing, since nothing was sent.
+    entry.state = IDLE;
+    view.rerender(<GadgetReplyDock app={app} railSessionId={sessionId} />);
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("goes back to Queued when a queued send fails and waits to be retried", () => {
+    fillScreenOverSession();
+    entry.state = { ...IDLE, sessionStatus: "running", status: "streaming" };
+    const view = render(<GadgetReplyDock app={app} railSessionId={sessionId} />);
+    replyInSession("Signups climbed");
+    fireEvent.click(screen.getByRole("button", { name: "Queue" }));
+    entry.state = IDLE;
+    view.rerender(<GadgetReplyDock app={app} railSessionId={sessionId} />);
+
+    const queueId = queuedId();
+    act(() => useChatStore.setState({ queuedMessages: [] }));
+    expect(screen.getByRole("status")).toHaveTextContent("Sending…");
+    act(() =>
+      useChatStore.setState({
+        queuedMessages: [
+          {
+            queueId,
+            text: "Signups climbed",
+            conversationId: sessionId,
+            requiresRetry: true,
+          },
+        ],
+      }),
+    );
+    expect(screen.getByRole("status")).toHaveTextContent("Queued");
   });
 
   it("folds when focus goes back into the gadget's frame", async () => {

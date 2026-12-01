@@ -11,7 +11,7 @@ import { exitGadgetRailFullScreen, useGadgetRailRequest } from "@/lib/gadgetRail
 import { appendReplyQuote } from "@/lib/replyDraft";
 import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
 import { cn } from "@/lib/utils";
-import { useChatStore } from "@/store/chatStore";
+import { queuedMessageWithdrawn, useChatStore } from "@/store/chatStore";
 import type { Gadget } from "../api/gadgetApi";
 import {
   closeGadgetReplyDock,
@@ -272,11 +272,19 @@ function useSendStatus(sessionId: string): {
     } else if (sent.status === "queued") {
       // The composer queues the reply right after reporting it, in the same update.
       const queueId = sent.queueId ?? queued.find((id) => !sent.queuedBefore?.includes(id));
-      if (queueId === undefined || !queued.includes(queueId)) {
-        setSent({ ...sent, status: "sending", queueId: undefined });
-      } else if (queueId !== sent.queueId) {
-        setSent({ ...sent, queueId });
+      if (queueId === undefined) {
+        setSent({ ...sent, status: "sending" });
+      } else if (queued.includes(queueId)) {
+        if (queueId !== sent.queueId) setSent({ ...sent, queueId });
+      } else if (queuedMessageWithdrawn(queueId)) {
+        // Removed, or edited back into the composer: nothing was sent.
+        setSent(null);
+      } else {
+        setSent({ ...sent, status: "sending", queueId });
       }
+    } else if (sent.queueId !== undefined && queued.includes(sent.queueId)) {
+      // A queued send that failed comes back to the queue to be retried.
+      setSent({ ...sent, status: "queued" });
     } else if (sent.status === "sending" && working) {
       setSent({ ...sent, status: "working" });
     } else if (sent.status === "working" && !working) {

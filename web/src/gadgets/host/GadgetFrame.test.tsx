@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -17,6 +17,7 @@ import { GADGETS_INFO } from "../ui/testUtils";
 import { resetGadgetRailRequests, useGadgetRailRequest } from "@/lib/gadgetRailTabs";
 import { forgetGadgetSessionStarts, setGadgetSessionStarting } from "./gadgetSession";
 import { closeGadgetReplyDock, useGadgetReplyDock } from "./gadgetReplyDock";
+import { useGadgetComposerQuotes, type GadgetComposerQuote } from "@/lib/gadgetComposerQuotes";
 
 // The dock and its access check are their own components (GadgetReplyDock.test.tsx); here the
 // session behind the gadget is writable and the dock draws nothing.
@@ -710,6 +711,15 @@ describe("GadgetFrame", () => {
       expect(useGadgetRailRequest.getState().exitFullScreen).toEqual({
         conversationId: "conv_story",
       });
+      // The quote waits for that session's composer.
+      const apply = vi.fn((_quote: GadgetComposerQuote) => true);
+      renderHook(() => useGadgetComposerQuotes("conv_story", apply));
+      expect(apply).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          kind: "reply",
+          text: expect.stringContaining("Signups climbed"),
+        }),
+      );
     });
   });
 });

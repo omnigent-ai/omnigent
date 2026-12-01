@@ -1296,6 +1296,21 @@ export interface SideChatComposerDraft {
 export const EMPTY_SIDE_CHAT_COMPOSER: SideChatComposerDraft = { text: "", files: [] };
 
 /** The composer entry a grid cell edits; a sub-agent tab of the same session has its own. */
+// Queued messages the viewer took back (Remove, or Edit into the composer) instead of sending,
+// newest last, so a watcher can tell them from messages the queue sent.
+const withdrawnQueueIds: string[] = [];
+const MAX_WITHDRAWN_QUEUE_IDS = 50;
+
+function noteQueuedMessageWithdrawn(queueId: string): void {
+  withdrawnQueueIds.push(queueId);
+  if (withdrawnQueueIds.length > MAX_WITHDRAWN_QUEUE_IDS) withdrawnQueueIds.shift();
+}
+
+/** Whether the queued message `queueId` left the queue because the viewer took it back. */
+export function queuedMessageWithdrawn(queueId: string): boolean {
+  return withdrawnQueueIds.includes(queueId);
+}
+
 export function gridCellComposerKey(sessionId: string): string {
   return `grid:${sessionId}`;
 }
@@ -2634,6 +2649,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   },
 
   dequeueMessage: (queueId) => {
+    noteQueuedMessageWithdrawn(queueId);
     setActive((s) => ({
       queuedMessages: s.queuedMessages.filter((m) => m.queueId !== queueId),
     }));
