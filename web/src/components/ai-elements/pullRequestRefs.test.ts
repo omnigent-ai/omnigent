@@ -95,6 +95,28 @@ describe("splitPullRequestRefs", () => {
       "See #1 and #123.",
       [`${PULL_REQUEST_REF_HREF_PREFIX}1`, `${PULL_REQUEST_REF_HREF_PREFIX}123`],
     ],
+    // After a PR word the number alone links, and a plural word starts a list.
+    ["PR 10010284 merged earlier today", [`${PULL_REQUEST_REF_HREF_PREFIX}pr-10010284`]],
+    [
+      "Open PRs 10010747 and 10010666 still need review",
+      [`${PULL_REQUEST_REF_HREF_PREFIX}pr-10010747`, `${PULL_REQUEST_REF_HREF_PREFIX}pr-10010666`],
+    ],
+    ...["PRs 12, 34 and 56", "PRs 12, 34, & 56", "pull requests 12, 34, and 56"].map(
+      (text): [string, string[]] => [
+        text,
+        ["12", "34", "56"].map((number) => `${PULL_REQUEST_REF_HREF_PREFIX}pr-${number}`),
+      ],
+    ),
+    ["pr 12", [`${PULL_REQUEST_REF_HREF_PREFIX}pr-12`]],
+    ["Pull Request 12", [`${PULL_REQUEST_REF_HREF_PREFIX}pr-12`]],
+    ["(PR 1234)", [`${PULL_REQUEST_REF_HREF_PREFIX}pr-1234`]],
+    ["Merged PR 1234.", [`${PULL_REQUEST_REF_HREF_PREFIX}pr-1234`]],
+    // A singular word names one PR: the year is text.
+    ["PR 12, 2024", [`${PULL_REQUEST_REF_HREF_PREFIX}pr-12`]],
+    [
+      "PRs 12 and #34",
+      [`${PULL_REQUEST_REF_HREF_PREFIX}pr-12`, `${PULL_REQUEST_REF_HREF_PREFIX}34`],
+    ],
   ])("links %j", (text, hrefs) => {
     expect(refHrefs(text)).toEqual(hrefs);
   });
@@ -137,8 +159,22 @@ describe("splitPullRequestRefs", () => {
     "Read #4242.json",
     "acme/app#12.txt",
     "cache/build.tsbuildinfo#1234",
+    "PR 1.5",
+    "PR 1,234",
+    "PR 12/7",
+    "PR 12abc",
+    // Unspaced, it reads as an identifier rather than prose.
+    "PR1234",
+    "APR 12",
+    "SPR 12",
+    "PR",
   ])("leaves %j as text", (text) => {
     expect(splitPullRequestRefs(text)).toEqual([{ type: "text", value: text }]);
+  });
+
+  it("scans a long run of PR lists in linear time", () => {
+    const text = "PRs 1, ".repeat(100_000);
+    expect(splitPullRequestRefs(text).filter((node) => node.type === "link")).toHaveLength(100_000);
   });
 
   it("keeps the boundary check free of lookbehind, which Safari < 16.4 can't parse", () => {
@@ -277,6 +313,8 @@ describe("remarkPullRequestRefs", () => {
   it.each([
     ["an escaped hash and reference", "a &#35;1234 \\#2345 #5678", "a #1234 #2345 #5678", ["5678"]],
     ["a numeric reference", "a &#1234; #5678", "a \u04d2 #5678", ["5678"]],
+    // A PR word's number holds no `#`, so the hashes after it still map one to one.
+    ["a PR word between hashes", "\\#1 PR 5 \\#6 #7", "#1 PR 5 #6 #7", ["pr-5", "7"]],
     // A source that doesn't account for every `#` links nothing.
     ["a misread source", "a b c", "a #1234", []],
     // Neither does a node the source can't place.
@@ -326,12 +364,18 @@ describe("parsePullRequestRefHref", () => {
       repo: null,
       number: "12",
     });
+    expect(parsePullRequestRefHref(`${PULL_REQUEST_REF_HREF_PREFIX}pr-12`)).toEqual({
+      repo: null,
+      number: "12",
+      afterWord: true,
+    });
     for (const href of [
       undefined,
       "#omnigent-file",
       `${PULL_REQUEST_REF_HREF_PREFIX}012`,
       `${PULL_REQUEST_REF_HREF_PREFIX}a/b/c/12`,
       `${PULL_REQUEST_REF_HREF_PREFIX}a/../12`,
+      `${PULL_REQUEST_REF_HREF_PREFIX}pr-012`,
       "https://github.com/acme/app/pull/12",
       // A hand-written fragment can't forge a parked reference.
       "#omnigent-pr-1234",
@@ -478,5 +522,67 @@ describe("pullRequestRefUrl", () => {
       workspace_repo: { name_with_owner: "acme/app", host: "gitlab.com" },
     });
     expect(pullRequestRefUrl(ref, gitlab)).toBeNull();
+  });
+});
+
+describe("pullRequestRefUrl after a PR word", () => {
+  // Their number ranges: 7302 to 29208, and 5000898 to 20003594.
+  const app = linked("https://github.com/acme/app/pull/14604");
+  const lib = {
+    url: "https://ghe.example.com/other/lib/pull/10001797",
+    host: "ghe.example.com",
+    repository: "other/lib",
+    number: 10001797,
+    relationship: "attached" as const,
+  };
+  const word = (number: string) => ({ repo: null, number, afterWord: true });
+
+  it("links a PR word's number to the one linked repo whose numbers it falls near", () => {
+    const session = info({ prs: [app, lib] });
+    expect(pullRequestRefUrl(word("10010284"), session)).toBe(
+      "https://ghe.example.com/other/lib/pull/10010284",
+    );
+    expect(pullRequestRefUrl(word("15000"), session)).toBe(
+      "https://github.com/acme/app/pull/15000",
+    );
+    expect(pullRequestRefUrl(word("2024"), session)).toBeNull();
+    expect(pullRequestRefUrl(word("6000000"), info({ prs: [app] }))).toBeNull();
+    // `#15000` still links only a PR the session links.
+    expect(pullRequestRefUrl({ repo: null, number: "15000" }, session)).toBeNull();
+    expect(pullRequestRefUrl(word("15000"), undefined)).toBeNull();
+  });
+
+  it("leaves a number two repos' ranges cover as text, unless a linked PR has it", () => {
+    const session = info({ prs: [app, linked("https://github.com/other/app/pull/20000")] });
+    expect(pullRequestRefUrl(word("15000"), session)).toBeNull();
+    expect(pullRequestRefUrl(word("14604"), session)).toBe(app.url);
+  });
+
+  it("builds a link only from a stored `/pull/<n>` link, and only for providers that use #N", () => {
+    const stored = linked("https://github.com/acme/app/pull/14604/?tab=files");
+    expect(pullRequestRefUrl(word("15000"), info({ prs: [stored] }))).toBe(
+      "https://github.com/acme/app/pull/15000",
+    );
+    const forge = {
+      ...lib,
+      url: "https://code.example.com/acme/app/pulls/14604",
+      host: "code.example.com",
+      number: 14604,
+    };
+    expect(pullRequestRefUrl(word("15000"), info({ prs: [forge] }))).toBeNull();
+    // A repo whose links can't be built from still makes the number ambiguous.
+    expect(pullRequestRefUrl(word("15000"), info({ prs: [app, forge] }))).toBeNull();
+    const gitlab = {
+      ...forge,
+      url: "https://gitlab.example.com/acme/app/pull/14604",
+      provider: "gitlab",
+      provider_display: {
+        id: "gitlab",
+        display_name: "GitLab",
+        request_name: "merge request",
+        number_prefix: "!",
+      },
+    };
+    expect(pullRequestRefUrl(word("15000"), info({ prs: [gitlab] }))).toBeNull();
   });
 });
