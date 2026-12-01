@@ -142,6 +142,7 @@ class FileStore(ABC):
         *,
         containing: builtins.list[str] | None = None,
         excluding: builtins.list[str] | None = None,
+        after: str | None = None,
     ) -> builtins.list[StoredFile]:
         """
         Return unscoped files whose ``source_metadata[key] == value``, newest first.
@@ -156,6 +157,7 @@ class FileStore(ABC):
             ``['"library": true']``, so the limit applies after narrowing. Callers confirm
             the exact meaning on the decoded metadata.
         :param excluding: JSON fragments no row's metadata text may contain.
+        :param after: A file id; only files after it in this order, to read the next page.
         :returns: Matching files.
         """
         raise NotImplementedError

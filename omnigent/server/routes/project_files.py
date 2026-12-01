@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 from dataclasses import asdict
 from typing import Any, Literal
 
@@ -88,6 +89,10 @@ MAX_FOLDER_DEPTH = 8
 MAX_FOLDER_NAME_CHARS = 80
 # Rows read for a project's files and folders, per narrowed query.
 LIBRARY_LIMIT = 1000
+# Rows read per page when walking every file in one folder (renames and deletes).
+FOLDER_PAGE_SIZE = 500
+# On a folder being renamed into: the folder it's taking over, so a cut-off rename can resume.
+RENAMED_FROM_KEY = "renamed_from"
 
 
 def in_project_files(metadata: dict[str, Any]) -> bool:
@@ -245,6 +250,39 @@ def create_project_files_router(
         rows = {row.id: row for row in [*flagged, *unflagged]}
         kept = [row for row in rows.values() if in_project_files(row.source_metadata or {})]
         return sorted(kept, key=lambda row: (row.created_at, row.id), reverse=True)
+
+    def folder_of(row: StoredFile) -> str:
+        return (row.source_metadata or {}).get(FOLDER_KEY) or ""
+
+    async def folder_rows(project: str, folder: str) -> list[StoredFile]:
+        """Every file and folder marker in *folder* or below it, paging past any query limit."""
+        found: dict[str, StoredFile] = {}
+        fragments = (
+            f'"{FOLDER_KEY}": {json.dumps(folder)}',
+            f'"{FOLDER_KEY}": {json.dumps(folder + "/")[:-1]}',
+        )
+        for fragment in fragments:
+            after: str | None = None
+            while True:
+                page = await asyncio.to_thread(
+                    file_store.list_by_metadata,
+                    PROJECT_METADATA_KEY,
+                    project,
+                    FOLDER_PAGE_SIZE,
+                    containing=[fragment],
+                    after=after,
+                )
+                if not page:
+                    break
+                found.update((row.id, row) for row in page)
+                after = page[-1].id
+        return [
+            row
+            for row in found.values()
+            if in_project_files(row.source_metadata or {})
+            and folder_of(row)
+            and _within(folder_of(row), folder)
+        ]
 
     def folders_of(rows: list[StoredFile]) -> set[str]:
         """Every folder the rows name, with each one's parents."""
@@ -454,40 +492,86 @@ def create_project_files_router(
     async def rename_project_folder(
         request: Request, project_id: str, body: FolderRename
     ) -> dict[str, Any]:
-        """Rename or move a folder with everything in it."""
+        """Rename or move a folder with everything in it; rerunning a cut-off rename resumes it."""
         project = await require_project(request, project_id)
         if request.headers.get(ORCHESTRATION_SOURCE_HEADER):
             raise OmnigentError("Only people can rename or move folders", code=ErrorCode.FORBIDDEN)
-        rows = await library(project)
-        known = folders_of(rows)
+        known = folders_of(await library(project))
         source = _canonical(folder_path(body.path), known)
         target = folder_path(body.new_path)
-        if not source or source not in known:
+        if not source:
             raise OmnigentError("Folder not found", code=ErrorCode.NOT_FOUND)
         if not target:
             raise OmnigentError("Give the folder a name", code=ErrorCode.INVALID_INPUT)
-        if _within(target, source) and target.casefold() != source.casefold():
+        case_only = target.casefold() == source.casefold()
+        if _within(target, source) and not case_only:
             raise OmnigentError("A folder can't move into itself", code=ErrorCode.INVALID_INPUT)
-        if target.casefold() != source.casefold() and any(
-            folder.casefold() == target.casefold() for folder in known
-        ):
+        inside = await folder_rows(project, source)
+        taken = [] if case_only else await folder_rows(project, target)
+        # The target's marker carries the source while the move runs; finding it resumes.
+        intent = next(
+            (
+                row
+                for row in taken
+                if (row.source_metadata or {}).get("kind") == FOLDER_KIND
+                and folder_of(row).casefold() == target.casefold()
+                and str((row.source_metadata or {}).get(RENAMED_FROM_KEY, "")).casefold()
+                == source.casefold()
+            ),
+            None,
+        )
+        if not inside and intent is None:
+            raise OmnigentError("Folder not found", code=ErrorCode.NOT_FOUND)
+        if taken and intent is None:
             raise OmnigentError("A folder with that name already exists", code=ErrorCode.CONFLICT)
-        target = _canonical(target, {folder for folder in known if not _within(folder, source)})
+        if intent is not None:
+            target = folder_of(intent)
+        else:
+            target = _canonical(
+                target, {folder for folder in known if not _within(folder, source)}
+            )
+            if not case_only:
+                intent = await asyncio.to_thread(
+                    file_store.create,
+                    filename=target.rsplit("/", 1)[-1],
+                    bytes=0,
+                    content_type="inode/directory",
+                    source_metadata={
+                        PROJECT_METADATA_KEY: project,
+                        "kind": FOLDER_KIND,
+                        LIBRARY_KEY: True,
+                        FOLDER_KEY: target,
+                        RENAMED_FROM_KEY: source,
+                    },
+                )
         moved = 0
-        for row in rows:
+        for row in inside:
             metadata = row.source_metadata or {}
-            path = metadata.get(FOLDER_KEY) or ""
-            if not path or not _within(path, source):
+            path = folder_of(row)
+            if case_only and (path == target or path.startswith(target + "/")):
                 continue
             renamed = target + path[len(source) :]
-            filename = renamed.rsplit("/", 1)[-1] if metadata.get("kind") == FOLDER_KIND else None
+            marker = metadata.get("kind") == FOLDER_KIND
+            if marker and not case_only and renamed.casefold() == target.casefold():
+                # The source's own marker; the target's marker now stands for the folder.
+                await asyncio.to_thread(file_store.delete, row.id)
+                continue
             await asyncio.to_thread(
                 file_store.update_metadata,
                 row.id,
                 source_metadata={**metadata, FOLDER_KEY: renamed},
-                filename=filename,
+                filename=renamed.rsplit("/", 1)[-1] if marker else None,
             )
-            moved += metadata.get("kind") != FOLDER_KIND
+            moved += not marker
+        if intent is not None:
+            finished = {
+                key: value
+                for key, value in (intent.source_metadata or {}).items()
+                if key != RENAMED_FROM_KEY
+            }
+            await asyncio.to_thread(
+                file_store.update_metadata, intent.id, source_metadata=finished
+            )
         return {"path": target, "moved": moved}
 
     @router.delete("/folders", status_code=204)
@@ -496,15 +580,10 @@ def create_project_files_router(
         project = await require_project(request, project_id)
         if request.headers.get(ORCHESTRATION_SOURCE_HEADER):
             raise OmnigentError("Only people can delete folders", code=ErrorCode.FORBIDDEN)
-        rows = await library(project)
-        folder = _canonical(folder_path(path), folders_of(rows))
-        if not folder or folder not in folders_of(rows):
+        folder = _canonical(folder_path(path), folders_of(await library(project)))
+        inside = await folder_rows(project, folder) if folder else []
+        if not inside:
             raise OmnigentError("Folder not found", code=ErrorCode.NOT_FOUND)
-
-        def folder_of(row: StoredFile) -> str:
-            return (row.source_metadata or {}).get(FOLDER_KEY) or ""
-
-        inside = [row for row in rows if folder_of(row) and _within(folder_of(row), folder)]
         if any((row.source_metadata or {}).get("kind") != FOLDER_KIND for row in inside):
             raise OmnigentError("Move or delete the folder's files first", code=ErrorCode.CONFLICT)
         for row in inside:

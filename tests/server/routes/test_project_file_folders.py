@@ -187,3 +187,83 @@ async def test_agents_save_into_folders_but_leave_folder_moves_to_people(
     )
     assert refused.status_code == 403
     await runner.aclose()
+
+
+async def _fill_folder(client, base: str, folder: str, count: int) -> list[str]:
+    ids = []
+    for index in range(count):
+        response = await client.post(
+            base,
+            files={"file": (f"doc-{index}.md", b"x", "text/markdown")},
+            data={"folder": folder},
+            headers=_as_user(ALICE),
+        )
+        assert response.status_code == 201, response.text
+        ids.append(response.json()["id"])
+    return ids
+
+
+async def _folders_of_files(client, base: str) -> dict[str, str]:
+    listed = await client.get(base, params={"scope": "project"}, headers=_as_user(ALICE))
+    return {row["id"]: row["folder"] for row in listed.json()["data"]}
+
+
+@pytest.mark.asyncio
+async def test_folder_rename_moves_every_file_past_one_page(multi_user_client, monkeypatch):
+    from omnigent.server.routes import project_files
+
+    client = multi_user_client
+    project_id, _ = await _project_with_ticket(client)
+    base = f"/v1/projects/{project_id}/files"
+    ids = await _fill_folder(client, base, "big/inner", 7)
+    # Pages and the capped project list both far smaller than the folder.
+    monkeypatch.setattr(project_files, "FOLDER_PAGE_SIZE", 2)
+    monkeypatch.setattr(project_files, "LIBRARY_LIMIT", 2)
+    moved = await client.patch(
+        f"{base}/folders", json={"path": "big", "new_path": "archive/big"}, headers=_as_user(ALICE)
+    )
+    assert moved.json() == {"path": "archive/big", "moved": 7}
+    monkeypatch.setattr(project_files, "LIBRARY_LIMIT", 1000)
+    assert set((await _folders_of_files(client, base)).values()) == {"archive/big/inner"}
+    assert set(await _folders_of_files(client, base)) == set(ids)
+
+
+@pytest.mark.asyncio
+async def test_a_cut_off_folder_rename_resumes_when_rerun(multi_user_client, monkeypatch):
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+    client = multi_user_client
+    project_id, _ = await _project_with_ticket(client)
+    base = f"/v1/projects/{project_id}/files"
+    ids = await _fill_folder(client, base, "drafts", 5)
+    await client.post(f"{base}/folders", json={"path": "drafts/empty"}, headers=_as_user(ALICE))
+    original = SqlAlchemyFileStore.update_metadata
+    calls = {"count": 0}
+
+    def failing_after_two(self, *args, **kwargs):
+        calls["count"] += 1
+        if calls["count"] > 2:
+            raise RuntimeError("store went away")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyFileStore, "update_metadata", failing_after_two)
+    rename = {"path": "drafts", "new_path": "published"}
+    with pytest.raises(RuntimeError):
+        await client.patch(f"{base}/folders", json=rename, headers=_as_user(ALICE))
+    monkeypatch.setattr(SqlAlchemyFileStore, "update_metadata", original)
+    split = await _folders_of_files(client, base)
+    assert {"drafts", "published"} <= set(split.values())
+
+    # The same rename again finishes the move instead of refusing the half-made target.
+    resumed = await client.patch(f"{base}/folders", json=rename, headers=_as_user(ALICE))
+    assert resumed.status_code == 200, resumed.text
+    assert set((await _folders_of_files(client, base)).values()) == {"published"}
+    assert set(await _folders_of_files(client, base)) == set(ids)
+    listing = await client.get(base, params={"scope": "project"}, headers=_as_user(ALICE))
+    assert listing.json()["folders"] == ["published", "published/empty"]
+    # Once finished, a rename into that name from another folder is refused again.
+    await client.post(f"{base}/folders", json={"path": "other"}, headers=_as_user(ALICE))
+    refused = await client.patch(
+        f"{base}/folders", json={"path": "other", "new_path": "published"}, headers=_as_user(ALICE)
+    )
+    assert refused.status_code == 409

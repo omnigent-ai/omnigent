@@ -25820,7 +25820,7 @@
         ]
       },
       "patch": {
-        "description": "Rename or move a folder with everything in it.",
+        "description": "Rename or move a folder with everything in it; rerunning a cut-off rename resumes it.",
         "operationId": "rename_project_folder_v1_projects__project_id__files_folders_patch",
         "parameters": [
           {

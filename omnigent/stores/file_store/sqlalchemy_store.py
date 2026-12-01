@@ -261,6 +261,7 @@ class SqlAlchemyFileStore(FileStore):
         *,
         containing: builtins.list[str] | None = None,
         excluding: builtins.list[str] | None = None,
+        after: str | None = None,
     ) -> builtins.list[StoredFile]:
         """Return unscoped files whose ``source_metadata[key] == value``, newest first."""
         # source_metadata is JSON text; narrow in SQL, then confirm exactly in Python.
@@ -273,6 +274,19 @@ class SqlAlchemyFileStore(FileStore):
                 *(SqlFile.source_metadata.contains(text) for text in containing or ()),
                 *(~SqlFile.source_metadata.contains(text) for text in excluding or ()),
             ]
+            if after:
+                # Older than the cursor file, in the same newest-first order.
+                cursor_time = (
+                    select(SqlFile.created_at)
+                    .where(SqlFile.workspace_id == current_workspace_id(), SqlFile.id == after)
+                    .scalar_subquery()
+                )
+                conditions.append(
+                    or_(
+                        SqlFile.created_at < cursor_time,
+                        and_(SqlFile.created_at == cursor_time, SqlFile.id < after),
+                    )
+                )
             stmt = (
                 select(SqlFile)
                 .where(*conditions)
