@@ -315,6 +315,15 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
     ):
         required_cli = required_cli_for_harness(canonical) or required_cli_for_harness(harness)
         if required_cli is not None:
+            install_keys = harness_install_keys()
+            catalog_key = install_keys.get(canonical) or install_keys.get(harness)
+            declares_range = (
+                required_cli.min_version is not None
+                or required_cli.max_version_exclusive is not None
+            )
+            if catalog_key is not None and declares_range:
+                # Match dispatch's version-aware preflight (``missing_harness_cli``).
+                return _installer_only_availability(catalog_key)
             return resolve_cli_binary(required_cli.binary) is not None
         # Unknown harness — the daemon has no install metadata for it, so
         # it can't assess readiness. Fail open (custom/newer harnesses,

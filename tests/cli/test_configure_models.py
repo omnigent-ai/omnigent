@@ -2066,6 +2066,21 @@ def test_overview_lists_kiro_row(isolated_config, monkeypatch) -> None:
     assert "kiro-cli login" in Text.from_markup(descriptions[kiro]).plain
 
 
+def test_overview_reports_outdated_acp_cli_as_needs_upgrade(isolated_config, monkeypatch) -> None:
+    """A present ACP CLI outside its row's version range reads as an upgrade, not ready."""
+    from rich.text import Text
+
+    monkeypatch.setattr(
+        "omnigent.onboarding.harness_install.harness_cli_installed", lambda family: False
+    )
+    monkeypatch.setattr("omnigent._platform.resolve_cli_binary", lambda binary: f"/bin/{binary}")
+    options, selectable, _descriptions, _, _max_visible = _capture_setup_overview(monkeypatch)
+    names = _overview_row_names(options, selectable)
+    row = Text.from_markup(options[names.index("Antigravity ACP")]).plain
+    assert "Needs upgrade" in row
+    assert "own auth" not in row
+
+
 def test_overview_reports_missing_cursor_cli_despite_sdk_api_key(
     isolated_config, monkeypatch
 ) -> None:

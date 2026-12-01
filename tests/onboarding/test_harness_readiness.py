@@ -993,6 +993,8 @@ def test_configured_harness_map_reports_version_too_low_for_outdated_clis(
         "native-cursor",
         "kiro-native",
         "native-kiro",
+        "antigravity-acp",
+        "agy-acp",
     ):
         assert result[harness] == HARNESS_VERSION_TOO_LOW, (
             f"{harness} should report version-too-low, not binary-missing"

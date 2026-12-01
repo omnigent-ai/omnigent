@@ -2310,6 +2310,7 @@ def _show_acp_cli_harness(name: str) -> None:
     """
     from omnigent._platform import resolve_cli_binary
     from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
+    from omnigent.onboarding.harness_install import harness_cli_installed, harness_cli_version
     from omnigent.onboarding.interactive import console
 
     row = ACP_CLI_HARNESSES.get(name)
@@ -2318,7 +2319,14 @@ def _show_acp_cli_harness(name: str) -> None:
 
     installed = resolve_cli_binary(row.binary) is not None
     console.print(f"\n  [bold]{row.label}[/bold] — ACP agent (owns its own auth)")
-    if installed:
+    if installed and not harness_cli_installed(name):
+        found_version, required_range = harness_cli_version(name)
+        hint = row.install.install_hint or row.binary
+        console.print(
+            f"    ○ `{row.binary}` {found_version or '(unknown version)'} is unsupported; "
+            f"requires {required_range}. Upgrade with:\n        [bold]{hint}[/bold]"
+        )
+    elif installed:
         console.print(f"    ✓ `{row.binary}` found on PATH")
     else:
         hint = row.install.install_hint or row.binary
@@ -4237,7 +4245,6 @@ def _run_configure_harnesses_interactive() -> None:
         # surfaces it here too; without this they were addressable via
         # `--harness <name>` but invisible in setup, making a shipped harness less
         # discoverable than a user's own `acp:` entry.
-        from omnigent._platform import resolve_cli_binary
         from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
         from omnigent.onboarding.acp_auth import acp_agents, shadowed_builtin_acp_rows
 
@@ -4253,12 +4260,12 @@ def _run_configure_harnesses_interactive() -> None:
             if _acp_cli_name in _shadowed_acp_rows:
                 continue
             _acp_cli_key = _ACP_CLI_PREFIX + _acp_cli_name
-            if resolve_cli_binary(_acp_cli_row.binary) is None:
+            if not harness_cli_installed(_acp_cli_name):
                 rows.append(
                     (
                         _acp_cli_key,
                         _acp_cli_row.label,
-                        "Not installed",
+                        _cli_absence_label(_acp_cli_name),
                         "missing",
                         _install_hint(_acp_cli_row.install.install_hint or _acp_cli_row.binary),
                     )

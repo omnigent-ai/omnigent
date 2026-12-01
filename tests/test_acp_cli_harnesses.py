@@ -390,6 +390,34 @@ def test_setup_drill_in_names_install_and_login(
     assert f"--harness {name}" in out
 
 
+def test_setup_drill_in_flags_cli_below_row_min_version(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An installed vendor CLI older than the row's ``min_version`` reads as an upgrade."""
+    import subprocess
+
+    from omnigent import cli_config
+    from omnigent.onboarding import harness_install
+
+    row = ACP_CLI_HARNESSES["antigravity-acp"]
+    assert row.install.min_version == "1.5.0"
+    monkeypatch.setattr(harness_install.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    def _old_version(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert argv[1:] == ["--version"], argv
+        return subprocess.CompletedProcess(args=argv, returncode=0, stdout="1.4.11\n", stderr="")
+
+    monkeypatch.setattr(harness_install, "run_isolated", _old_version)
+    cli_config._show_acp_cli_harness("antigravity-acp")
+
+    out = capsys.readouterr().out
+    assert "1.4.11 is unsupported" in out
+    assert ">=1.5.0" in out
+    assert (row.install.install_hint or row.binary) in out
+    assert "found on PATH" not in out
+
+
 def test_setup_drill_in_ignores_unknown_row() -> None:
     """A stale key (concurrent config change) must not raise."""
     from omnigent import cli_config
