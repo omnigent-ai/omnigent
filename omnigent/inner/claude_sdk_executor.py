@@ -88,6 +88,7 @@ from omnigent.util.reasoning_effort import CLAUDE_EFFORTS, validate_effort
 from ._subprocess_lifecycle import await_cleanup_task, close_anyio_subprocess_transport
 from .agent_env import clean_agent_env, declared_passthrough
 from .async_utils import run_sync_on_thread
+from .claude_compaction import ClaudeCompactionTranscript, compaction_transport
 from .claude_gateway_shim import (
     DATABRICKS_CLAUDE_ADAPTIVE_THINKING_PREFIXES,
     ClaudeGatewayShim,
@@ -123,12 +124,15 @@ from .executor import (
 )
 from .native_attachments import framework_notices, unresolved_attachment_marker
 from .sandbox import (
+    HarnessSandboxValidationError,
     SandboxPolicy,
     cleanup_private_tmpdir,
     create_exec_launcher,
     create_private_tmpdir,
     get_backend,
+    harness_sandbox_preparation,
     resolve_sandbox,
+    validate_harness_sandbox,
     with_additional_read_roots,
     with_additional_write_files,
     with_additional_write_roots,
@@ -1092,6 +1096,7 @@ class _ClaudeClientState:
     loop: asyncio.AbstractEventLoop | None = None
     task: asyncio.Task[None] | None = None
     effort: str | None = None
+    transcript: ClaudeCompactionTranscript = field(default_factory=ClaudeCompactionTranscript)
     # Host-reported account state of each Claude MCP server when last checked.
     mcp_auth: dict[str, str] = field(default_factory=dict)
     # A status or reconnect request from the /mcp panel timed out, so the CLI may
@@ -1276,6 +1281,7 @@ class PreparedClaudeCli:
     enable_native_tools: bool
     # Policy the wrapper applies; a CLI needing extra grants gets its own launcher from it.
     sandbox: SandboxPolicy | None = None
+    cwd: str | None = None
     sandboxed: bool = False
     _owned_launcher: pathlib.Path | None = None
     _egress_handle: EgressProxyHandle | None = None
@@ -1974,6 +1980,8 @@ def _resolve_gateway_env(
     # that cannot negotiate betas keeps the original workaround.
     if is_databricks_ai_gateway_url(base_url):
         gateway_env["CLAUDE_CODE_USE_GATEWAY"] = "1"
+        # The gateway rejects advisor tools instead of retrying without them.
+        gateway_env["CLAUDE_CODE_DISABLE_ADVISOR_TOOL"] = "1"
         gateway_env[_ANTHROPIC_CUSTOM_HEADERS_ENV] = with_gateway_attribution_lines(
             gateway_env.get(_ANTHROPIC_CUSTOM_HEADERS_ENV),
             CLAUDE_CODE_AGENT,
@@ -2043,7 +2051,7 @@ def _claude_internal_write_files() -> list[pathlib.Path]:
     return [path for path in candidates if path.exists()]
 
 
-def _resolve_sandbox_cwd(spec_cwd: str | None) -> pathlib.Path:
+def _resolve_sandbox_cwd(spec_cwd: str | None, *, selected_cwd: str | None = None) -> pathlib.Path:
     """Resolve the sandbox root, rooting relative paths at the session
     working folder rather than the runner daemon's process cwd.
 
@@ -2053,25 +2061,33 @@ def _resolve_sandbox_cwd(spec_cwd: str | None) -> pathlib.Path:
     home dir and disagrees with the tmux terminal, which uses
     ``OMNIGENT_RUNNER_WORKSPACE``. Prefer that workspace as the base so
     the two agree; fall back to the process cwd only when it is unset.
-    An absolute ``spec_cwd`` is honored verbatim.
+    A selected session cwd takes precedence. At the runner root, a named
+    relative ``spec_cwd`` selects its subdirectory; ``"."`` keeps the session cwd.
 
     :param spec_cwd: The spec's ``os_env.cwd``, or ``None``.
+    :param selected_cwd: The selected session working directory, if any.
     :returns: The resolved, absolute sandbox root.
     """
-    base = os.environ.get("OMNIGENT_RUNNER_WORKSPACE") or os.getcwd()
-    if spec_cwd:
-        path = pathlib.Path(spec_cwd)
-        if not path.is_absolute():
-            path = pathlib.Path(base) / path
-    else:
-        path = pathlib.Path(base)
-    return path.resolve(strict=False)
+    base = pathlib.Path(os.environ.get("OMNIGENT_RUNNER_WORKSPACE") or os.getcwd()).resolve(
+        strict=False
+    )
+    path = pathlib.Path(selected_cwd if selected_cwd is not None else spec_cwd or base)
+    resolved = (base / path).resolve(strict=False)
+    if (
+        spec_cwd
+        and pathlib.Path(spec_cwd) != pathlib.Path(".")
+        and not pathlib.Path(spec_cwd).is_absolute()
+        and resolved == base
+    ):
+        return (base / spec_cwd).resolve(strict=False)
+    return resolved
 
 
 def prepare_claude_cli_path(
     real_cli_path: str | None,
     spec: OSEnvSpec | None,
     *,
+    cwd: str | None = None,
     worker_env: MutableMapping[str, str] | None = None,
     bundle_dir: pathlib.Path | None = None,
     agent_name: str | None = None,
@@ -2099,194 +2115,209 @@ def prepare_claude_cli_path(
 
     if spec is None:
         return PreparedClaudeCli(cli_path=real_cli_path, enable_native_tools=False)
-    sandbox_spec = spec.sandbox or OSEnvSandboxSpec()
-    if sandbox_spec.type == "none":
-        return PreparedClaudeCli(cli_path=real_cli_path, enable_native_tools=True)
-
-    if spec.type != "caller_process":
-        raise OSError("Sandboxed Claude requires a caller_process OS environment")
-    if real_cli_path is None:
-        raise OSError("Sandboxed Claude requires a resolved CLI executable")
-    if _sandbox_disabled_by_env():
-        raise OSError(f"{_NO_SANDBOX_ENV} conflicts with the required Claude sandbox")
-    if model_access is not None and worker_env is None:
-        raise ValueError("Brokered Claude model access requires an owned worker environment")
-
-    cwd = _resolve_sandbox_cwd(spec.cwd)
-    sandbox = resolve_sandbox(spec, cwd)
-    if not sandbox.active:
-        raise OSError("The configured Claude sandbox resolved to an inactive policy")
-
-    sandbox = with_additional_read_roots(sandbox, [pathlib.Path(__file__).resolve().parents[1]])
-    if worker_env is not None:
-        parent_env = {**os.environ, **worker_env}
-        if "ANTHROPIC_API_KEY" not in worker_env:
-            parent_env.pop("ANTHROPIC_API_KEY", None)
-        credential_env_names = json.loads(
-            parent_env.get("HARNESS_CLAUDE_SDK_CREDENTIAL_ENV_NAMES", "[]")
+    with harness_sandbox_preparation():
+        resolved_cwd = _resolve_sandbox_cwd(spec.cwd, selected_cwd=cwd)
+        validate_harness_sandbox(
+            spec,
+            "Claude SDK",
+            cwd=resolved_cwd if cwd is not None else None,
+            supports_egress_rules=worker_env is not None,
+            supports_credential_proxy=worker_env is not None,
         )
-        if not isinstance(credential_env_names, list) or not all(
-            isinstance(name, str) for name in credential_env_names
-        ):
-            raise ValueError("invalid Claude credential environment metadata")
-        if model_access is None:
-            model_access = resolve_claude_model_access(
-                parent_env,
-                cwd=cwd,
-                databricks_profile=databricks_profile,
-                source_paths=user_settings_source_paths,
-                source_env_names=frozenset(credential_env_names),
-                user_settings_has_api_key_helper=user_settings_has_api_key_helper,
+        if model_access is not None and worker_env is None:
+            raise HarnessSandboxValidationError(
+                "Brokered Claude model access requires an owned worker environment",
+                reason="model_access",
             )
-        elif user_settings_source_paths:
-            model_access = replace(
-                model_access,
-                source_paths=(*model_access.source_paths, *user_settings_source_paths),
-            )
-        if response_header_timeout_seconds is not None:
-            model_access = replace(
-                model_access, response_header_timeout_seconds=response_header_timeout_seconds
-            )
-        model_access = model_access.with_bundle_sources(bundle_dir)
-        sandbox = model_access.protect_sources(sandbox, cwd)
-    else:
-        sandbox = with_additional_read_roots(sandbox, _claude_internal_write_roots())
-        sandbox = with_additional_write_roots(sandbox, _claude_internal_write_roots())
-        sandbox = with_additional_write_files(sandbox, _claude_internal_write_files())
-    probe_argv = [sys.executable, "-c", "pass"]
-    wrapped_argv = get_backend(sandbox.backend_type).wrap_launcher_argv(
-        probe_argv, sandbox, cwd, target=real_cli_path
-    )
-    if wrapped_argv == probe_argv:
-        raise OSError(f"Sandbox backend {sandbox.backend_type!r} cannot contain the Claude CLI")
-    egress_rules = list(sandbox_spec.egress_rules or [])
-    if egress_rules and worker_env is None:
-        raise ValueError("Egress-filtered Claude requires an owned worker environment")
-    egress_handle: EgressProxyHandle | None = None
-    runtime_tmpdir: pathlib.Path | None = None
-    staged_env = dict(worker_env) if worker_env is not None else {}
-    allowed_env = clean_agent_env(
-        allow_prefixes=("ANTHROPIC_", "CLAUDE_"),
-        extra_allowed=declared_passthrough(spec),
-    )
-    source_env_names: set[str] = set()
-    plugin_dir: pathlib.Path | None = None
-    try:
-        if worker_env is not None:
-            runtime_tmpdir = create_private_tmpdir()
-            sandbox = with_additional_write_roots(sandbox, [runtime_tmpdir])
-            staged_env["CLAUDE_CODE_TMPDIR"] = str(runtime_tmpdir)
-            if bundle_dir is not None:
-                plugin_dir = stage_contained_bundle_skills(
-                    bundle_dir, runtime_tmpdir / "plugin", agent_name
-                )
-            if model_access is not None:
-                home = runtime_tmpdir / "home"
-                (home / ".claude").mkdir(parents=True)
-                credential_value = model_access.worker_environment(staged_env, home)
-                model_access.worker_environment(
-                    allowed_env, home, credential_value=credential_value
-                )
-        if egress_rules or model_access is not None:
-            assert runtime_tmpdir is not None
-            from .credential_proxy import prepare_credential_proxy_runtime
-            from .os_env import (
-                _build_credential_proxy_parent_env,
-                _write_credential_proxy_files,
-            )
+        sandbox_spec = spec.sandbox or OSEnvSandboxSpec()
+        if sandbox_spec.type == "none":
+            return PreparedClaudeCli(cli_path=real_cli_path, enable_native_tools=True)
+        if real_cli_path is None:
+            raise OSError("Claude SDK requires a CLI path to apply the requested sandbox")
+        if _sandbox_disabled_by_env():
+            raise OSError("OMNIGENT_CLAUDE_SDK_NO_SANDBOX conflicts with the requested sandbox")
 
-            credential_runtime = prepare_credential_proxy_runtime(
-                sandbox.credential_proxy,
-                parent_env=_build_credential_proxy_parent_env(
-                    helper_env={**allowed_env, **staged_env},
-                    parent_env=os.environ,
-                    spec=sandbox.credential_proxy,
-                )
-                if sandbox.credential_proxy is not None
-                else {},
-                sandbox=sandbox,
-                cwd=cwd,
-            )
-            staged_env.update(credential_runtime.helper_env_updates)
-            if sandbox.credential_proxy is not None:
-                source_env_names = {
-                    entry.source.env
-                    for entry in sandbox.credential_proxy.entries
-                    if entry.source.kind == "env" and entry.source.env
-                } - credential_runtime.helper_env_updates.keys()
-                for name in source_env_names:
-                    staged_env.pop(name, None)
-            _write_credential_proxy_files(
-                staged_env, credential_runtime.sandbox_files, runtime_tmpdir
-            )
-            for key in ("ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"):
-                staged_env.pop(key, None)
-            egress_handle = start_egress_proxy(
-                rules=egress_rules,
-                tmpdir=runtime_tmpdir,
-                allow_private_destinations=sandbox_spec.egress_allow_private_destinations,
-                require_auth=True,
-                credential_rewrites=credential_runtime.rewrites,
-                request_body_transform=request_body_transform,
-                model_access=model_access,
-            )
-            apply_egress_env(
-                staged_env,
-                relay_port=egress_handle.relay_port,
-                ca_bundle_path=egress_handle.ca_bundle_path,
-                auth_token=None,
-            )
-            sandbox = replace(
-                sandbox,
-                allow_network=False,
-                egress_relay_port=egress_handle.relay_port,
-                egress_socket_path=str(egress_handle.socket_path),
-            )
-        if worker_env is not None:
-            # The SDK adds its identity and cwd after merging options.env.
-            names = [
-                *allowed_env,
-                *staged_env,
-                "CLAUDE_CODE_ENTRYPOINT",
-                "CLAUDE_AGENT_SDK_VERSION",
-                "PWD",
-                *ALIAS_MODEL_ENV_VARS.values(),
-            ]
-            if egress_rules or model_access is not None:
-                names = [
-                    name
-                    for name in names
-                    if name not in {"ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"}
-                ]
-            names = [name for name in names if name not in source_env_names]
-            sandbox = with_spawn_env_allowlist(sandbox, names)
-        launcher = pathlib.Path(
-            create_exec_launcher(real_cli_path, sandbox, cwd=str(cwd), env_overrides=staged_env)
-            if worker_env is not None
-            else create_exec_launcher(real_cli_path, sandbox, cwd=str(cwd))
+        sandbox = resolve_sandbox(spec, resolved_cwd)
+        if not sandbox.active:
+            raise OSError("The configured Claude sandbox resolved to an inactive policy")
+
+        sandbox = with_additional_read_roots(
+            sandbox, [pathlib.Path(__file__).resolve().parents[1]]
         )
         if worker_env is not None:
-            worker_env.clear()
-            worker_env.update(staged_env)
-        return PreparedClaudeCli(
-            cli_path=str(launcher),
-            enable_native_tools=True,
-            sandbox=sandbox,
-            sandboxed=True,
-            _owned_launcher=launcher,
-            _egress_handle=egress_handle,
-            _runtime_tmpdir=runtime_tmpdir,
-            model_access=model_access,
-            plugin_dir=plugin_dir,
+            parent_env = {**os.environ, **worker_env}
+            if "ANTHROPIC_API_KEY" not in worker_env:
+                parent_env.pop("ANTHROPIC_API_KEY", None)
+            credential_env_names = json.loads(
+                parent_env.get("HARNESS_CLAUDE_SDK_CREDENTIAL_ENV_NAMES", "[]")
+            )
+            if not isinstance(credential_env_names, list) or not all(
+                isinstance(name, str) for name in credential_env_names
+            ):
+                raise ValueError("invalid Claude credential environment metadata")
+            if model_access is None:
+                model_access = resolve_claude_model_access(
+                    parent_env,
+                    cwd=resolved_cwd,
+                    databricks_profile=databricks_profile,
+                    source_paths=user_settings_source_paths,
+                    source_env_names=frozenset(credential_env_names),
+                    user_settings_has_api_key_helper=user_settings_has_api_key_helper,
+                )
+            elif user_settings_source_paths:
+                model_access = replace(
+                    model_access,
+                    source_paths=(*model_access.source_paths, *user_settings_source_paths),
+                )
+            if response_header_timeout_seconds is not None:
+                model_access = replace(
+                    model_access, response_header_timeout_seconds=response_header_timeout_seconds
+                )
+            model_access = model_access.with_bundle_sources(bundle_dir)
+            sandbox = model_access.protect_sources(sandbox, resolved_cwd)
+        else:
+            sandbox = with_additional_read_roots(sandbox, _claude_internal_write_roots())
+            sandbox = with_additional_write_roots(sandbox, _claude_internal_write_roots())
+            sandbox = with_additional_write_files(sandbox, _claude_internal_write_files())
+        probe_argv = [sys.executable, "-c", "pass"]
+        wrapped_argv = get_backend(sandbox.backend_type).wrap_launcher_argv(
+            probe_argv, sandbox, resolved_cwd, target=real_cli_path
         )
-    except BaseException:
+        if wrapped_argv == probe_argv:
+            raise OSError(
+                f"Sandbox backend {sandbox.backend_type!r} cannot contain the Claude CLI"
+            )
+        egress_rules = list(sandbox_spec.egress_rules or [])
+        if egress_rules and worker_env is None:
+            raise ValueError("Egress-filtered Claude requires an owned worker environment")
+        egress_handle: EgressProxyHandle | None = None
+        runtime_tmpdir: pathlib.Path | None = None
+        staged_env = dict(worker_env) if worker_env is not None else {}
+        allowed_env = clean_agent_env(
+            allow_prefixes=("ANTHROPIC_", "CLAUDE_"),
+            extra_allowed=declared_passthrough(spec),
+        )
+        source_env_names: set[str] = set()
+        plugin_dir: pathlib.Path | None = None
         try:
-            if egress_handle is not None:
-                with suppress(Exception):
-                    egress_handle.stop()
-        finally:
-            cleanup_private_tmpdir(runtime_tmpdir)
-        raise
+            if worker_env is not None:
+                runtime_tmpdir = create_private_tmpdir()
+                sandbox = with_additional_write_roots(sandbox, [runtime_tmpdir])
+                staged_env["CLAUDE_CODE_TMPDIR"] = str(runtime_tmpdir)
+                if bundle_dir is not None:
+                    plugin_dir = stage_contained_bundle_skills(
+                        bundle_dir, runtime_tmpdir / "plugin", agent_name
+                    )
+                if model_access is not None:
+                    home = runtime_tmpdir / "home"
+                    (home / ".claude").mkdir(parents=True)
+                    credential_value = model_access.worker_environment(staged_env, home)
+                    model_access.worker_environment(
+                        allowed_env, home, credential_value=credential_value
+                    )
+            if egress_rules or model_access is not None:
+                assert runtime_tmpdir is not None
+                from .credential_proxy import prepare_credential_proxy_runtime
+                from .os_env import (
+                    _build_credential_proxy_parent_env,
+                    _write_credential_proxy_files,
+                )
+
+                credential_runtime = prepare_credential_proxy_runtime(
+                    sandbox.credential_proxy,
+                    parent_env=_build_credential_proxy_parent_env(
+                        helper_env={**allowed_env, **staged_env},
+                        parent_env=os.environ,
+                        spec=sandbox.credential_proxy,
+                    )
+                    if sandbox.credential_proxy is not None
+                    else {},
+                    sandbox=sandbox,
+                    cwd=resolved_cwd,
+                )
+                staged_env.update(credential_runtime.helper_env_updates)
+                if sandbox.credential_proxy is not None:
+                    source_env_names = {
+                        entry.source.env
+                        for entry in sandbox.credential_proxy.entries
+                        if entry.source.kind == "env" and entry.source.env
+                    } - credential_runtime.helper_env_updates.keys()
+                    for name in source_env_names:
+                        staged_env.pop(name, None)
+                _write_credential_proxy_files(
+                    staged_env, credential_runtime.sandbox_files, runtime_tmpdir
+                )
+                for key in ("ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"):
+                    staged_env.pop(key, None)
+                egress_handle = start_egress_proxy(
+                    rules=egress_rules,
+                    tmpdir=runtime_tmpdir,
+                    allow_private_destinations=sandbox_spec.egress_allow_private_destinations,
+                    require_auth=True,
+                    credential_rewrites=credential_runtime.rewrites,
+                    request_body_transform=request_body_transform,
+                    model_access=model_access,
+                )
+                apply_egress_env(
+                    staged_env,
+                    relay_port=egress_handle.relay_port,
+                    ca_bundle_path=egress_handle.ca_bundle_path,
+                    auth_token=None,
+                )
+                sandbox = replace(
+                    sandbox,
+                    allow_network=False,
+                    egress_relay_port=egress_handle.relay_port,
+                    egress_socket_path=str(egress_handle.socket_path),
+                )
+            if worker_env is not None:
+                # The SDK adds its identity and cwd after merging options.env.
+                names = [
+                    *allowed_env,
+                    *staged_env,
+                    "CLAUDE_CODE_ENTRYPOINT",
+                    "CLAUDE_AGENT_SDK_VERSION",
+                    "PWD",
+                    *ALIAS_MODEL_ENV_VARS.values(),
+                ]
+                if egress_rules or model_access is not None:
+                    names = [
+                        name
+                        for name in names
+                        if name not in {"ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"}
+                    ]
+                names = [name for name in names if name not in source_env_names]
+                sandbox = with_spawn_env_allowlist(sandbox, names)
+            launcher = pathlib.Path(
+                create_exec_launcher(
+                    real_cli_path, sandbox, cwd=str(resolved_cwd), env_overrides=staged_env
+                )
+                if worker_env is not None
+                else create_exec_launcher(real_cli_path, sandbox, cwd=str(resolved_cwd))
+            )
+            if worker_env is not None:
+                worker_env.clear()
+                worker_env.update(staged_env)
+            return PreparedClaudeCli(
+                cli_path=str(launcher),
+                cwd=str(resolved_cwd),
+                enable_native_tools=True,
+                sandbox=sandbox,
+                sandboxed=True,
+                _owned_launcher=launcher,
+                _egress_handle=egress_handle,
+                _runtime_tmpdir=runtime_tmpdir,
+                model_access=model_access,
+                plugin_dir=plugin_dir,
+            )
+        except BaseException:
+            try:
+                if egress_handle is not None:
+                    with suppress(Exception):
+                        egress_handle.stop()
+            finally:
+                cleanup_private_tmpdir(runtime_tmpdir)
+            raise
 
 
 def prepare_tight_cli_process(
@@ -2330,11 +2361,12 @@ def prepare_tight_cli_process(
     sandbox = with_additional_write_roots(sandbox, _claude_internal_write_roots())
     sandbox = with_additional_write_files(sandbox, _claude_internal_write_files())
     try:
-        launcher = create_exec_launcher(real_cli_path, sandbox)
+        launcher = create_exec_launcher(real_cli_path, sandbox, cwd=str(resolved_cwd))
         return PreparedClaudeCli(
             cli_path=launcher,
             enable_native_tools=False,
             sandbox=sandbox,
+            cwd=str(resolved_cwd),
         )
     except OSError as exc:
         if "mutable hard-link alias" in str(exc):
@@ -2711,6 +2743,20 @@ class ClaudeSDKExecutor(Executor):
             self._extra_env[_CLAUDE_API_KEY_HELPER_ENV_KEY] = api_key_helper
         self._model_auth_helper = self._extra_env.get(_CLAUDE_API_KEY_HELPER_ENV_KEY)
 
+        effective_cwd = (
+            _resolve_sandbox_cwd(self._os_env_spec.cwd, selected_cwd=self._cwd)
+            if self._os_env_spec is not None
+            else None
+        )
+        if self._os_env_spec is not None:
+            validate_harness_sandbox(
+                self._os_env_spec,
+                "Claude SDK",
+                cwd=effective_cwd,
+                supports_egress_rules=True,
+                supports_credential_proxy=True,
+            )
+
         # Prefer system-installed claude over the SDK's bundled CLI.
         # The bundled CLI may be older and send beta flags that the
         # Databricks gateway doesn't support.
@@ -2727,9 +2773,9 @@ class ClaudeSDKExecutor(Executor):
                     raise OSError("Sandboxed Claude requires a system or SDK-bundled CLI")
         self._real_cli_path = self._cli_path
         self._cli_sandbox: SandboxPolicy | None = None
+        self._cli_sandbox_cwd: str | None = None
         if self._cli_path:
             if self._os_env_spec is not None:
-                effective_cwd = _resolve_sandbox_cwd(self._cwd or self._os_env_spec.cwd)
                 user_settings_source_paths: tuple[pathlib.Path, ...] = ()
                 user_settings_has_api_key_helper = False
                 if not self._gateway and (
@@ -2744,7 +2790,8 @@ class ClaudeSDKExecutor(Executor):
                     }
                 prepared = prepare_claude_cli_path(
                     self._cli_path,
-                    replace(self._os_env_spec, cwd=str(effective_cwd)),
+                    self._os_env_spec,
+                    cwd=str(effective_cwd),
                     worker_env=self._extra_env,
                     bundle_dir=self._bundle_dir,
                     agent_name=self._agent_name,
@@ -2765,7 +2812,11 @@ class ClaudeSDKExecutor(Executor):
                 )
                 self._prepared_cli = prepared
                 self._cli_sandbox = prepared.sandbox
-                self._cwd = str(effective_cwd)
+                self._cli_sandbox_cwd = prepared.cwd
+                if prepared.cwd is not None:
+                    self._cwd = prepared.cwd
+                elif self._cwd is None:
+                    self._cwd = self._os_env_spec.cwd
                 self._os_env = prepared.enable_native_tools
                 if prepared.cli_path != self._cli_path:
                     self._cli_wrapper_path = prepared.cli_path
@@ -2773,12 +2824,17 @@ class ClaudeSDKExecutor(Executor):
             else:
                 prepared = prepare_tight_cli_process(self._cli_path, cwd=self._cwd)
                 self._cli_sandbox = prepared.sandbox
+                self._cli_sandbox_cwd = prepared.cwd
+                if prepared.cwd is not None:
+                    self._cwd = prepared.cwd
                 if prepared.cli_path != self._cli_path:
                     self._cli_wrapper_path = prepared.cli_path
                     self._cli_path = prepared.cli_path
             logger.info("Using %s claude CLI: %s", cli_source, self._cli_path)
         else:
             logger.info("No system claude found; SDK will use bundled CLI")
+        if self._os_env_spec is not None and self._cwd is None:
+            self._cwd = self._os_env_spec.cwd
 
     def __del__(self) -> None:
         prepared = getattr(self, "_prepared_cli", None)
@@ -2857,6 +2913,7 @@ class ClaudeSDKExecutor(Executor):
                     original_stderr(line)
 
             options.stderr = _tee_stderr
+            transcript = ClaudeCompactionTranscript()
             key_file = None
             try:
                 if static_api_key is not None:
@@ -2873,7 +2930,9 @@ class ClaudeSDKExecutor(Executor):
                         raise RuntimeError("Claude SDK helper interpreter is unavailable")
                     settings["apiKeyHelper"] = helper
                     options.settings = json.dumps(settings, separators=(",", ":"))
-                client = sdk.ClaudeSDKClient(options)
+                client = sdk.ClaudeSDKClient(
+                    options, transport=compaction_transport(options, transcript)
+                )
             except BaseException:
                 options.stderr = original_stderr
                 try:
@@ -2978,6 +3037,7 @@ class ClaudeSDKExecutor(Executor):
                 loop=asyncio.get_running_loop(),
                 task=current_task,
                 effort=getattr(options, "effort", None),
+                transcript=transcript,
                 mcp_auth=mcp_auth,
             )
             self._clients[session_key] = state
@@ -3075,7 +3135,8 @@ class ClaudeSDKExecutor(Executor):
             asyncio.to_thread(self._build_managed_cli_launcher, options, relay)
         )
         try:
-            launcher = await asyncio.shield(build_task)
+            with harness_sandbox_preparation():
+                launcher = await asyncio.shield(build_task)
         except BaseException:
             try:
                 await await_cleanup_task(build_task)
@@ -4155,6 +4216,9 @@ class ClaudeSDKExecutor(Executor):
         # ``disableClaudeAiConnectors`` opt-out and would still auto-fetch the
         # account's connectors; carry the opt-out in the launch settings.
         hermetic = resolved.setting_sources == []
+        if hermetic:
+            # Claude Code builds older than that setting honor only this knob.
+            env[_CLAUDE_CODE_ENABLE_CLAUDEAI_MCP_ENV] = "false"
         from omnigent.mcp_disabled_servers import apply_claude_settings
 
         settings_payload = apply_claude_settings(
@@ -4165,11 +4229,15 @@ class ClaudeSDKExecutor(Executor):
             ),
             executor="claude-sdk",
             active_harnesses=self._mcp_active_harnesses,
+            cwd=self._cwd,
+            # The SDK starts the CLI with this process's environment plus *env*.
+            env={**os.environ, **env},
+            setting_sources=(
+                resolved.setting_sources
+                if resolved.setting_sources is not None
+                else ("user", "project")
+            ),
         )
-        if hermetic:
-            # Claude Code builds older than that setting honor only this knob.
-            env[_CLAUDE_CODE_ENABLE_CLAUDEAI_MCP_ENV] = "false"
-
         # Capture stderr from the CLI subprocess for diagnostics
         stderr_lines: list[str] = []
 
@@ -4240,10 +4308,9 @@ class ClaudeSDKExecutor(Executor):
             "settings": settings_payload,
             "stderr": _on_stderr,
             "include_partial_messages": True,
-            "include_hook_events": True,
             "skills": resolved.skills,
             "plugins": bundle_plugins,
-            "extra_args": {"no-session-persistence": None},
+            "extra_args": {"no-session-persistence": None, "replay-user-messages": None},
             "max_buffer_size": 10 * 1024 * 1024,
         }
         if self._system_prompt_preset == "claude_code":
@@ -4337,9 +4404,6 @@ class ClaudeSDKExecutor(Executor):
         terminal_auth_failure = False
         auth_remediation = self._provider_auth_hint()
         compaction_occurred: bool = False
-        claude_session_id: str | None = None
-        compaction_transcript_path: pathlib.Path | None = None
-        compaction_transcript_offset: int | None = None
 
         # Track in-flight tool calls so we can emit ToolCallComplete
         # with the tool name and duration when results arrive.
@@ -4365,93 +4429,22 @@ class ClaudeSDKExecutor(Executor):
         # for ``context_tokens``. ``None`` until the first call starts.
         last_call_usage: dict[str, Any] | None = None  # type: ignore[explicit-any]
 
-        def _new_compact_summary_visible() -> bool:
-            if compaction_transcript_path is None or compaction_transcript_offset is None:
-                logger.warning(
-                    "Skipping Claude compaction checkpoint after stream failure: "
-                    "PreCompact did not provide a readable transcript boundary "
-                    "(session=%s).",
-                    claude_session_id,
-                )
-                return False
-
-            try:
-                with compaction_transcript_path.open("rb") as transcript:
-                    transcript.seek(compaction_transcript_offset)
-                    appended = transcript.read()
-            except OSError:
-                logger.warning(
-                    "Skipping Claude compaction checkpoint after stream failure: "
-                    "could not read appended transcript records (session=%s, path=%s).",
-                    claude_session_id,
-                    compaction_transcript_path,
-                    exc_info=True,
-                )
-                return False
-
-            for raw_line in appended.splitlines():
-                try:
-                    entry = json.loads(raw_line)
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    continue
-                if isinstance(entry, dict) and entry.get("isCompactSummary") is True:
-                    return True
-
-            logger.warning(
-                "Skipping Claude compaction checkpoint after stream failure: "
-                "no post-PreCompact summary record is visible yet (session=%s, path=%s).",
-                claude_session_id,
-                compaction_transcript_path,
-            )
-            return False
-
-        def _build_compaction_complete_event(
-            *, require_new_compact_summary: bool = False
-        ) -> ExecutorEvent | None:
+        def _build_compaction_complete_event() -> ExecutorEvent | None:
             from omnigent.inner.executor import CompactionComplete
 
-            assert claude_session_id is not None
-            if require_new_compact_summary and not _new_compact_summary_visible():
-                return None
-
-            compaction_tokens = 0
-            if turn_usage is not None:
-                compaction_tokens = turn_usage.get("context_tokens", 0) or 0
-
-            try:
-                from claude_agent_sdk import get_session_messages
-
-                messages = get_session_messages(claude_session_id, directory=self._cwd)
-                compacted_messages = [
-                    {
-                        "type": "message",
-                        "role": message.type,
-                        "content": message.message.get("content", []),
-                    }
-                    for message in messages
-                    if isinstance(message.message, dict)
-                ]
-            except Exception:
-                logger.warning(
-                    "Failed to read Claude post-compaction session messages "
-                    "(session=%s); preserving full server history instead of "
-                    "persisting an empty checkpoint.",
-                    claude_session_id,
-                    exc_info=True,
-                )
-                return None
-
+            compacted_messages = transcript.checkpoint_since(compaction_generation)
             if not compacted_messages:
                 logger.warning(
-                    "Claude post-compaction read returned no messages "
-                    "(session=%s); preserving full server history instead of "
-                    "persisting an empty checkpoint.",
-                    claude_session_id,
+                    "Claude compaction has no complete streamed checkpoint "
+                    "(session=%s); preserving full server history.",
+                    session_key,
                 )
                 return None
-
+            compaction_tokens = transcript.token_count
+            if turn_usage is not None:
+                compaction_tokens = turn_usage.get("context_tokens", 0) or compaction_tokens
             return CompactionComplete(
-                summary="[Claude Code compaction — context was automatically compacted]",
+                summary="[Claude Code compaction — context was compacted]",
                 token_count=compaction_tokens,
                 model=observed_model or model,
                 compacted_messages=compacted_messages,
@@ -4508,6 +4501,9 @@ class ClaudeSDKExecutor(Executor):
                 _deny_reason = _req_verdict.reason or "no reason given"
                 yield ExecutorError(message=f"LLM call denied by policy: {_deny_reason}")
                 return
+
+        transcript = self._clients[session_key].transcript
+        compaction_generation = transcript.generation
 
         notice_messages = messages
         if resume_session:
@@ -4761,7 +4757,6 @@ class ClaudeSDKExecutor(Executor):
 
                     elif isinstance(message, sdk.ResultMessage):
                         result_msg = cast(_ResultMessageObj, message)
-                        claude_session_id = getattr(result_msg, "session_id", None)
                         logger.info(
                             "Claude CLI result received (is_error=%s)",
                             getattr(result_msg, "is_error", None),
@@ -4896,28 +4891,16 @@ class ClaudeSDKExecutor(Executor):
                                 )
                                 terminal_auth_failure = False
                                 break
-                        elif getattr(system_msg, "hook_event_name", None) == "PreCompact":
-                            compaction_occurred = True
-                            hook_session_id = getattr(system_msg, "session_id", None)
-                            if hook_session_id is None and isinstance(data, dict):
-                                hook_session_id = data.get("session_id")
-                            if hook_session_id:
-                                claude_session_id = str(hook_session_id)
-                            hook_transcript_path = getattr(system_msg, "transcript_path", None)
-                            if hook_transcript_path is None and isinstance(data, dict):
-                                hook_transcript_path = data.get("transcript_path")
-                            if isinstance(hook_transcript_path, str) and hook_transcript_path:
-                                compaction_transcript_path = pathlib.Path(hook_transcript_path)
-                                try:
-                                    compaction_transcript_offset = (
-                                        compaction_transcript_path.stat().st_size
-                                    )
-                                except OSError:
-                                    compaction_transcript_offset = None
-                            logger.info("Claude SDK compaction detected (PreCompact hook)")
-                            from omnigent.inner.executor import CompactionStarted
+                        elif (
+                            (subtype == "status" and data.get("status") == "compacting")
+                            or subtype == "compact_boundary"
+                            or data.get("compact_result") == "success"
+                        ):
+                            if not compaction_occurred:
+                                compaction_occurred = True
+                                from omnigent.inner.executor import CompactionStarted
 
-                            yield CompactionStarted()
+                                yield CompactionStarted()
                         else:
                             logger.info("Claude CLI system message: %s", data)
             finally:
@@ -4951,10 +4934,8 @@ class ClaudeSDKExecutor(Executor):
                 stderr_text,
                 diagnostics_text,
             )
-            if compaction_occurred and claude_session_id:
-                compaction_event = _build_compaction_complete_event(
-                    require_new_compact_summary=True
-                )
+            if compaction_occurred:
+                compaction_event = _build_compaction_complete_event()
                 if compaction_event is not None:
                     yield compaction_event
             yield ExecutorError(
@@ -4994,7 +4975,7 @@ class ClaudeSDKExecutor(Executor):
             return
 
         if terminal_error:
-            if compaction_occurred and claude_session_id:
+            if compaction_occurred:
                 compaction_event = _build_compaction_complete_event()
                 if compaction_event is not None:
                     yield compaction_event
@@ -5024,7 +5005,7 @@ class ClaudeSDKExecutor(Executor):
             _resp_verdict = await _policy_eval("PHASE_LLM_RESPONSE", _resp_data)
             if _resp_verdict.action == "POLICY_ACTION_DENY":
                 _deny_reason = _resp_verdict.reason or "no reason given"
-                if compaction_occurred and claude_session_id:
+                if compaction_occurred:
                     compaction_event = _build_compaction_complete_event()
                     if compaction_event is not None:
                         yield compaction_event
@@ -5033,7 +5014,7 @@ class ClaudeSDKExecutor(Executor):
 
         _notify_usage_from_dict(model=model, usage=turn_usage)
 
-        if compaction_occurred and claude_session_id:
+        if compaction_occurred:
             compaction_event = _build_compaction_complete_event()
             if compaction_event is not None:
                 yield compaction_event
