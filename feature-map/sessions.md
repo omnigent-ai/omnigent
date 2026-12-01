@@ -305,6 +305,10 @@ the header menu), and each place is a separate entry point.
   directory…**. Choose an existing host directory, optionally with a new git
   worktree of it, to fork the conversation into a new session; the original
   remains available and missing files are not restored.
+- `host-fork-recovery`: a "Sandbox launch failed" card and a runner that failed
+  to start or is unavailable offer **Fork to another host…** beside any Resume
+  session, so a session whose host never returns continues elsewhere. It opens
+  the fork dialog for that conversation; the original stays as it was.
 - `compaction-model-recovery`: a Codex turn that failed while compacting on the
   previous model shows the provider's error and why on a gray error card, with
   **Fork session…**. A spent-budget card is gray for every harness, since it
@@ -862,6 +866,12 @@ The action also appears on an eligible error card inside a Canvas conversation
 or side chat; it continues that conversation, including when another parent
 conversation is open alongside it.
 
+**Host never returns:** in a session whose sandbox launch failed, or whose turn
+failed because its runner didn't start or isn't available, choose **Fork to
+another host…** on the error card. The fork dialog opens for that conversation;
+pick a connected machine or a new sandbox to continue there with the copied
+history. **Resume session** still retries the original host.
+
 **Codex compaction on the previous model:** in a Codex session whose turn failed
 while compacting on the model its last turn used, choose **Fork session…** on
 the error card. The fork dialog opens for that session; pick the model to
@@ -1262,6 +1272,13 @@ plain `uv run pytest`, which starts a private server for the test.
   `tests/runner/test_codex_model_pick_fallback.py::test_fork_onto_another_model_fails_when_its_history_cannot_be_rebuilt`
   its failed rebuild. The card's hint and **Fork session…** action have
   component coverage in `web/src/components/blocks/StatusBlocks.test.tsx`.
+  No browser test drives the card into the fork dialog.
+- **`host-fork-recovery`:** component coverage in
+  `web/src/components/blocks/StatusBlocks.test.tsx` (runner cards, including
+  grouped errors and fork gating) and `web/src/pages/ChatPage.indicators.test.tsx`
+  (failed sandbox launch);
+  `tests/server/routes/test_sessions_fork.py::test_fork_managed_recovers_a_source_stuck_on_a_dead_sandbox`
+  covers forking a source still bound to a sandbox whose runner never connected.
   No browser test drives the card into the fork dialog.
 - **`fork`, whole session and resources:**
   `tests/e2e_ui/fork_session/test_fork_preserves_image_attachment.py::test_fork_carries_image_reference_and_its_resource`.

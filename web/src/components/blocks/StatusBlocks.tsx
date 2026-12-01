@@ -66,6 +66,8 @@ interface ErrorBannerProps {
   onRetry?: (error: RelatedRenderError) => Promise<void>;
   /** Later failures emitted by the same response, turn, and agent. */
   relatedErrors?: RelatedRenderError[];
+  /** Offer forking onto another host, as for `HOST_RECOVERY_FORK_CODES`. */
+  hostRecovery?: boolean;
 }
 
 /**
@@ -132,6 +134,10 @@ const RETRYABLE_ERROR_CODES = new Set([
   "transient_upstream_error",
   "connection_error",
 ]);
+
+// Resume retries the same host, which may never return (for example a sandbox
+// that won't wake and can't switch hosts), so these also offer a fork.
+const HOST_RECOVERY_FORK_CODES = new Set(["runner_failed_to_start", "runner_unavailable"]);
 
 // Failed turns the runner itself survived: the session is healthy, so retry
 // continues the turn in place (posts a continuation) instead of resuming the
@@ -324,6 +330,7 @@ export function ErrorBanner({
   level,
   onRetry,
   relatedErrors = EMPTY_RELATED_ERRORS,
+  hostRecovery = false,
 }: ErrorBannerProps) {
   const workspaceMissing =
     code === "workspace_missing" ||
@@ -348,6 +355,11 @@ export function ErrorBanner({
   const compactionModelError = [{ code, cause, message: parsed.message }, ...relatedErrors].find(
     (error) => error.code === COMPACTION_MODEL_FAILED_CODE,
   );
+  const hostRecoveryFork =
+    !workspaceMissing &&
+    !compactionModelError &&
+    (hostRecovery ||
+      [{ code }, ...relatedErrors].some((error) => HOST_RECOVERY_FORK_CODES.has(error.code)));
   const messageText = useMemo(() => {
     const parts: string[] = [];
     if (cause) parts.push(cause);
@@ -614,6 +626,13 @@ export function ErrorBanner({
             label="Continue in another directory…"
             icon={FolderOpenIcon}
             workspaceRecovery
+            className="mx-[4px] mt-[8px]"
+          />
+        ) : null}
+        {hostRecoveryFork ? (
+          <ErrorForkAction
+            label="Fork to another host…"
+            icon={SplitIcon}
             className="mx-[4px] mt-[8px]"
           />
         ) : null}

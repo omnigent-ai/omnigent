@@ -4,6 +4,7 @@ import { useChatStore } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { WorkingIndicatorRow } from "@/components/chat/chatBubbleParts";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
+import { ForkDialogContextProvider } from "@/shell/ForkDialogContext";
 import {
   TerminalFirstContextProvider,
   type TerminalFirstContextValue,
@@ -35,6 +36,7 @@ afterEach(() => {
     blocks: [],
     sessionStatus: "idle",
     status: "idle",
+    conversationId: null,
   });
   cleanup();
 });
@@ -55,6 +57,20 @@ describe("SandboxFailedIndicator", () => {
     render(<SandboxFailedIndicator status={{ stage: "failed", error: null }} />);
     expect(screen.getByTestId("error-headline")).toHaveTextContent("Sandbox launch failed");
     expect(screen.queryByText(/Sandbox launch failed:/)).not.toBeInTheDocument();
+  });
+
+  it("offers a fork onto another host, since resending can't relaunch a failed sandbox", () => {
+    useChatStore.setState({ conversationId: "conv_failed_launch" });
+    const openForkDialog = vi.fn();
+    render(
+      <ForkDialogContextProvider value={{ canFork: true, openForkDialog }}>
+        <SandboxFailedIndicator status={{ stage: "failed", error: "runner did not connect" }} />
+      </ForkDialogContextProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Fork to another host…" }));
+    expect(openForkDialog).toHaveBeenCalledExactlyOnceWith({
+      sourceSessionId: "conv_failed_launch",
+    });
   });
 });
 
