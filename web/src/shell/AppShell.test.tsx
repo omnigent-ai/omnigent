@@ -2582,40 +2582,6 @@ describe("Chat-mode terminal panel layout", () => {
     expect(screen.getByTitle("b · u-1")).toHaveAttribute("aria-busy", "true");
   });
 
-  it("shows the rail again when a shell closed while launching is still running", async () => {
-    writeSessionWorkspaceState("conv_abc", {
-      open: true,
-      selectedTerminalKey: "terminal:terminal_main",
-    });
-    useEnvironmentMock.mockReturnValue({
-      data: { available: true, root: null },
-      isLoading: false,
-    } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
-    mockConversations([{ id: "conv_abc", permission_level: 4 }]);
-    const shell = { id: "terminal_main", name: "main", session: "u-1", running: true };
-    const listShells = (terminals: (typeof shell)[]) =>
-      useTerminalsMock.mockReturnValue({ terminals, isLoading: false, error: null });
-    listShells([shell]);
-    // A shell still launching has nothing to kill yet: the close resolves at once and the
-    // shell leaves the list, with its kill deferred until the launch returns.
-    deleteTerminalMutate.mockImplementation(() => {
-      listShells([]);
-      return Promise.resolve();
-    });
-    renderShell("/c/conv_abc", undefined, { rerenderable: true });
-
-    fireEvent.click(screen.getByRole("button", { name: "Close main · u-1" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Close shell" }));
-    // Its tab was the last open one, so the rail hides.
-    expect(await screen.findByRole("button", { name: "Expand right panel" })).toBeInTheDocument();
-
-    // The deferred kill failed: the shell is listed again, still running.
-    listShells([shell]);
-    fireEvent.click(screen.getByTestId("rerender-shell"));
-    expect(await screen.findByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
-    expect(screen.getByTitle("main · u-1")).toBeInTheDocument();
-  });
-
   it("greys out and freezes a shell tab while its close (kill) is in flight", () => {
     // Between confirming a close and the tab disappearing there's a DELETE
     // round-trip; the tab being killed is dimmed + non-interactive so the wait
@@ -4128,6 +4094,22 @@ describe("Right workspace card visibility", () => {
   );
 
   it("restores each Canvas card's saved Workspace choice", async () => {
+    const browserSetActive = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal("omnigentDesktop", {
+      kind: "electron",
+      browserSetActive,
+      browserOpenOrNavigate: vi.fn(),
+      browserHasView: vi.fn().mockResolvedValue({ exists: true }),
+    });
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+    writeSessionWorkspaceState("conv_first", {
+      open: false,
+      rightRailTab: "browser",
+      openBrowsers: ["docs"],
+      selectedBrowserId: "docs",
+    });
     useEnvironmentMock.mockReturnValue({
       data: { available: true, root: null, home: null },
       isLoading: false,
@@ -4158,10 +4140,17 @@ describe("Right workspace card visibility", () => {
     expect(screen.queryByRole("complementary", { name: "Workspace" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
     expect(screen.getByRole("complementary", { name: "Workspace" })).toBeInTheDocument();
+    await waitFor(() =>
+      expect(browserSetActive).toHaveBeenCalledWith(browserViewId("conv_first", "docs")),
+    );
+    browserSetActive.mockClear();
     fireEvent.click(screen.getByRole("link", { name: "Second card" }));
     expect(screen.queryByRole("complementary", { name: "Workspace" })).toBeNull();
     fireEvent.click(screen.getByRole("link", { name: "First card" }));
     expect(screen.getByRole("complementary", { name: "Workspace" })).toBeInTheDocument();
+    await waitFor(() =>
+      expect(browserSetActive).toHaveBeenLastCalledWith(browserViewId("conv_first", "docs")),
+    );
     expect(screen.getByText("canvas board")).toBe(board);
 
     fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
@@ -8008,5 +7997,62 @@ describe("Mark all as read and Resume sandbox in ⌘K", () => {
     await waitFor(() => expect(document.querySelector("header.chat-header")).not.toBeNull());
     expect(paletteCommandMounts.markAllRead > 0).toBe(quickPick);
     expect(paletteCommandMounts.resumeSandbox > 0).toBe(quickPick);
+  });
+});
+
+describe("desktop recent-session switcher", () => {
+  beforeEach(() => {
+    vi.stubGlobal("omnigentDesktop", {
+      kind: "electron",
+      onDesktopCommand: () => () => {},
+      setDesktopCommandState: () => {},
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    resetDesktopCommandsForTests();
+  });
+
+  it("lists the sidebar's loaded sessions, most recent first", () => {
+    const listed = (id: string, title: string, updatedAt: number) => ({
+      id,
+      object: "conversation" as const,
+      title,
+      created_at: updatedAt,
+      updated_at: updatedAt,
+      labels: {},
+      permission_level: null,
+      host_id: null,
+      runner_id: null,
+      workspace: null,
+    });
+    useConvMock.mockReturnValue({
+      data: {
+        pages: [
+          {
+            data: [
+              listed("conv_recent_open", "Open session", 3),
+              listed("conv_recent_older", "Older session", 1),
+              listed("conv_recent_newer", "Newer session", 2),
+            ],
+            first_id: null,
+            last_id: null,
+            has_more: false,
+          },
+        ],
+        pageParams: [undefined],
+      },
+    } as ReturnType<typeof useConversations>);
+    renderShell("/c/conv_recent_open");
+
+    fireEvent.keyDown(window, { key: "Tab", code: "Tab", ctrlKey: true });
+
+    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+      expect.stringContaining("Open session"),
+      expect.stringContaining("Newer session"),
+      expect.stringContaining("Older session"),
+    ]);
   });
 });

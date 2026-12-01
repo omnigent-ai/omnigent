@@ -1506,6 +1506,128 @@ async def test_patch_rejects_client_supplied_per_user_pin_key(
     assert suffixed not in conv.labels
 
 
+_OTHER_VIEWER = {"X-Forwarded-Email": "bob@example.test"}
+
+
+@pytest.mark.parametrize("create_from", ["bundle", "agent"])
+async def test_session_created_muted_is_muted_for_its_creator_alone(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    create_from: str,
+) -> None:
+    """Both create routes accept the mute a PATCH accepts, and scope it the same way."""
+    from omnigent.server.auth import LEVEL_READ
+    from omnigent.stores.conversation_store import muted_label_key
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from tests._helpers.session import post_session_bundle
+    from tests.server.helpers import build_agent_bundle
+
+    labels = {"omnigent.muted": "1", "team": "integrations"}
+    created = await post_session_bundle(
+        auth_client.post,
+        "/v1/sessions",
+        build_agent_bundle(name="hello_world"),
+        metadata={"labels": labels} if create_from == "bundle" else None,
+        headers=_OWNER,
+    )
+    assert created.status_code == 201, created.text
+    session_id = created.json()["session_id"]
+    if create_from == "agent":
+        source = await auth_client.get(f"/v1/sessions/{session_id}", headers=_OWNER)
+        created = await auth_client.post(
+            "/v1/sessions",
+            json={"agent_id": source.json()["agent_id"], "labels": labels},
+            headers=_OWNER,
+        )
+        assert created.status_code == 201, created.text
+        session_id = created.json()["id"]
+        assert created.json()["labels"]["omnigent.muted"] == "1"
+
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+    assert conv is not None
+    # Stored under the creator's own key, as a PATCH stores it, and the other label is kept.
+    assert conv.labels[muted_label_key("owner@example.test")] == "1"
+    assert "omnigent.muted" not in conv.labels
+    assert conv.labels["team"] == "integrations"
+
+    owner_view = await auth_client.get(f"/v1/sessions/{session_id}", headers=_OWNER)
+    assert owner_view.json()["labels"]["omnigent.muted"] == "1"
+    listed = await auth_client.get("/v1/sessions", headers=_OWNER)
+    row = next(row for row in listed.json()["data"] if row["id"] == session_id)
+    assert row["labels"]["omnigent.muted"] == "1"
+
+    # Someone the session is later shared with does not find it muted.
+    SqlAlchemyPermissionStore(db_uri).ensure_user("bob@example.test")
+    SqlAlchemyPermissionStore(db_uri).grant("bob@example.test", session_id, LEVEL_READ)
+    other_view = await auth_client.get(f"/v1/sessions/{session_id}", headers=_OTHER_VIEWER)
+    assert other_view.status_code == 200, other_view.text
+    assert "omnigent.muted" not in other_view.json()["labels"]
+
+    # Unmuting is the PATCH the web app already sends.
+    unmuted = await auth_client.patch(
+        f"/v1/sessions/{session_id}", json={"labels": {"omnigent.muted": ""}}, headers=_OWNER
+    )
+    assert unmuted.status_code == 200, unmuted.text
+    assert "omnigent.muted" not in unmuted.json()["labels"]
+
+
+@pytest.mark.parametrize("value", ["", None], ids=["empty", "absent"])
+async def test_session_created_without_a_mute_is_not_muted(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    value: str | None,
+) -> None:
+    """An empty mute, which is how a PATCH unmutes, leaves a new session unmuted."""
+    agent = await create_test_agent(client, name="unmuted-create")
+    labels = {} if value is None else {"omnigent.muted": value}
+
+    created = await client.post("/v1/sessions", json={"agent_id": agent["id"], "labels": labels})
+
+    assert created.status_code == 201, created.text
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(created.json()["id"])
+    assert conv is not None
+    assert not [key for key in conv.labels if key.startswith("omnigent.muted")]
+
+
+async def test_native_clear_replacement_of_a_muted_session_stays_muted(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """A ``/clear`` continues the session, and copies its labels into a create request."""
+    from omnigent.native._native_supersession import clear_replacement_create_body
+    from omnigent.stores.conversation_store import muted_label_key
+
+    agent = await create_test_agent(client, name="clear-muted")
+    muted = await client.patch(
+        f"/v1/sessions/{agent['_session_id']}", json={"labels": {"omnigent.muted": "1"}}
+    )
+    assert muted.status_code == 200, muted.text
+    old = (await client.get(f"/v1/sessions/{agent['_session_id']}")).json()
+
+    body = clear_replacement_create_body(old, agent_id=agent["id"], labels=dict(old["labels"]))
+    response = await client.post("/v1/sessions", json=body)
+
+    assert response.status_code == 201, response.text
+    replacement = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
+    assert replacement is not None
+    assert replacement.labels[muted_label_key(None)] == "1"
+    assert "omnigent.muted" not in replacement.labels
+
+
+async def test_create_rejects_client_supplied_per_user_mute_key(
+    client: httpx.AsyncClient,
+) -> None:
+    """A create can't mute the new session for someone else, as a PATCH can't."""
+    agent = await create_test_agent(client, name="forged-mute-create")
+
+    created = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "labels": {"omnigent.muted.bob@example.com": "1"}},
+    )
+
+    assert created.status_code == 400, created.text
+
+
 async def test_patch_rejects_client_supplied_sandbox_labels(
     client: httpx.AsyncClient,
     session_id: str,

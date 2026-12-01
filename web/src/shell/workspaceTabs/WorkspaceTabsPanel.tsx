@@ -163,6 +163,7 @@ import { TasksPanel } from "../TasksPanel";
 import { WORKSPACE_PANEL_TABS } from "../workspacePanelTabs";
 
 export interface WorkspaceTabsPanelProps {
+  browserActive?: boolean;
   conversationId: string;
   /** Keep the panel inside an independently scoped grid workspace. */
   contained?: boolean;
@@ -299,6 +300,7 @@ function useWorkspaceTabs(conversationId: string): {
 
 function WorkspaceTabsPanelImpl({
   conversationId,
+  browserActive = true,
   contained = false,
   placement = "rail",
   keyboardTarget = !contained,
@@ -1258,7 +1260,7 @@ function WorkspaceTabsPanelImpl({
             key={viewKey}
             conversationId={browserViewId(conversationId, viewKey)}
             agentBrowser={viewKey === AGENT_BROWSER_TAB_ID}
-            active={active}
+            active={active && browserActive}
             className="min-h-0 flex-1"
           />
         );

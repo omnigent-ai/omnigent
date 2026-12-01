@@ -8279,22 +8279,34 @@ async def test_reconnect_uses_shorter_handshake_timeout(
     assert [call["open_timeout"] for call in spy.calls] == [10.0, 3.0]
 
 
-async def test_reconnect_handshake_timeout_grows_until_an_upgrade_is_accepted(
+async def test_handshake_timeout_grows_until_an_upgrade_is_accepted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A replica slow to accept during a handoff gets longer handshakes, up to a cap."""
+    """A server slow to accept gets longer handshakes, up to a cap, on first connect too."""
     monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
     monkeypatch.setattr("omnigent.host.connect.configured_harness_map", dict)
     monkeypatch.setattr("omnigent.host.connect.gateway_inference_map", dict)
     handshake_timeout = TimeoutError("timed out during handshake")
-    spy = _ConnectSpy([None, *[handshake_timeout] * 5, None, asyncio.CancelledError()])
+    spy = _ConnectSpy(
+        [
+            *[handshake_timeout] * 2,
+            None,
+            *[handshake_timeout] * 5,
+            None,
+            asyncio.CancelledError(),
+        ]
+    )
     _patch_connect(monkeypatch, spy)
     host = _host()
 
     await host.run()
 
     assert [call["open_timeout"] for call in spy.calls] == [
+        # A fresh host that never connected backs off from the tolerant default.
         10.0,
+        20.0,
+        30.0,
+        # After an accepted upgrade, reconnects start short and grow again.
         3.0,
         6.0,
         12.0,
