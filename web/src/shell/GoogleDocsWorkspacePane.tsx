@@ -1,5 +1,5 @@
 import { useId, useRef, useState } from "react";
-import { ExternalLink, MoreHorizontal, Plus, Trash2 } from "lucide-react";
+import { ExternalLink, MoreHorizontal, Plus, Trash2, WandSparklesIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -146,15 +146,16 @@ function PaneContent({ visible = true }: GoogleDocsWorkspacePaneProps) {
               </a>
             </Button>
             <Button
-              size="sm"
-              variant="ghost"
-              className="hidden @min-[36rem]/google-docs:inline-flex"
+              size="xs"
+              variant="outline"
+              className="hidden rounded-full px-3 gap-1.5 @min-[36rem]/google-docs:inline-flex"
               disabled={!canEdit || busy || reviewBusy}
               title={
                 !canEdit ? "Session edit access is required to request agent review" : undefined
               }
               onClick={() => void requestReview()}
             >
+              <WandSparklesIcon className="size-3.5" />
               Request agent review
             </Button>
             <DropdownMenu>
@@ -173,6 +174,7 @@ function PaneContent({ visible = true }: GoogleDocsWorkspacePaneProps) {
                   disabled={!canEdit || busy || reviewBusy}
                   onSelect={() => void requestReview()}
                 >
+                  <WandSparklesIcon className="size-3.5" />
                   Request agent review
                 </DropdownMenuItem>
                 <DropdownMenuItem asChild>{external}</DropdownMenuItem>
