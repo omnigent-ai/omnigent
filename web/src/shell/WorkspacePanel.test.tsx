@@ -599,8 +599,6 @@ describe("WorkspacePanel surface presentation", () => {
       fireEvent.contextMenu(screen.getByTitle("README.md"));
       fireEvent.click(await screen.findByRole("menuitem", { name: "Close all tabs" }));
       expect(close).toHaveBeenCalledWith("gadget:g1");
-      gadgetRailTabs.state = { tabs: [], canClose: true, close };
-      rerender({ openFiles: [], selectedFilePath: null });
 
       close.mockClear();
       gadgetRailTabs.state = { tabs, canClose: true, close, selected: "gadget:g1" };
@@ -700,6 +698,14 @@ describe("WorkspacePanel surface presentation", () => {
     rerender({ openTerminals: ["terminal:zsh"] });
     await closeOthersThanReadme();
     expect(onCloseTerminals).toHaveBeenCalledTimes(2);
+
+    // So does one in another session, even under the same key.
+    (onCloseTerminals.mock.calls[1][1] as ShellCloseCallbacks).onConfirmed?.();
+    rerender({ conversationId: "conv_other" });
+    // The switch clears the record after its render; the next render reads it cleared.
+    rerender({});
+    await closeOthersThanReadme();
+    expect(onCloseTerminals).toHaveBeenCalledTimes(3);
   });
 
   it("names icon-only file and shell tabs once crowded tabs compact", () => {

@@ -1689,8 +1689,7 @@ function WorkspacePanelImpl({
   ];
   const openTabCount = openTabKeys.length;
   const openTabsSignature = JSON.stringify(openTabKeys);
-  // Closing the last open tab leaves the rail on its page. A confirmed shell close is
-  // forgotten once its tab leaves, or with the session.
+  // Forget confirmed shell closes once their tab leaves or the session changes.
   const previousTabsRef = useRef({ conversationId, signature: openTabsSignature });
   useEffect(() => {
     const previous = previousTabsRef.current;
