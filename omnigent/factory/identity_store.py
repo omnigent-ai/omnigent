@@ -88,6 +88,8 @@ OWNER_ONLY_OVERRIDE_KEYS = frozenset(
 _RESERVED_NAMES = frozenset({"lead", "orchestrator"})
 
 _T = TypeVar("_T")
+#: ``set_active_session`` without an expected value replaces whatever is bound.
+_ANY_SESSION = object()
 
 
 @dataclass(frozen=True)
@@ -558,9 +560,20 @@ class SqlAlchemyProjectIdentityStore:
         )
 
     def set_active_session(
-        self, project_id: str, identity_id: str, session_id: str | None
+        self,
+        project_id: str,
+        identity_id: str,
+        session_id: str | None,
+        *,
+        expected: object = _ANY_SESSION,
     ) -> bool:
-        """Record the session now working as the identity (``None`` clears it)."""
+        """Record the session now working as the identity (``None`` clears it).
+
+        :param expected: The session the caller saw bound, ``None`` for none; when
+            given, the write applies only if that's still the bound one.
+        :returns: Whether the identity now has *session_id*; ``False`` without the
+            identity, or when another session was bound since.
+        """
         key = self._key(project_id, identity_id)
         active = parse_id(session_id)
         if key is None or (session_id is not None and active is None):
@@ -570,6 +583,8 @@ class SqlAlchemyProjectIdentityStore:
             row = session.get(SqlProjectIdentity, key, with_for_update=True)
             if row is None:
                 return False
+            if expected is not _ANY_SESSION and row.active_session_id != expected:
+                return row.active_session_id == active
             row.active_session_id = active
             return True
 

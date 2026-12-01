@@ -78,7 +78,11 @@ def _router(
 def identity_view(
     identity: ProjectIdentity, settings: Mapping[str, Any], router_id: str | None
 ) -> dict[str, Any]:
-    """An identity as the API shows it; ``instructions`` are its project-specific ones."""
+    """An identity as the API shows it; ``instructions`` are its project-specific ones.
+
+    A retired identity offers no active session, though one still running isn't stopped.
+    """
+    retired = retired_identities(settings).get(identity.id)
     return {
         "object": "project.identity",
         "id": api_identity_id(identity.id),
@@ -87,12 +91,12 @@ def identity_view(
         "is_lead": identity.is_lead,
         "instructions": identity.instructions,
         "session_overrides": identity.session_overrides,
-        "active_session_id": identity.active_session_id,
+        "active_session_id": None if retired else identity.active_session_id,
         "created_by_session_id": identity.created_by_session_id,
         "created_at": identity.created_at,
         "updated_at": identity.updated_at,
         "router": identity.id == router_id,
-        "retired": retired_identities(settings).get(identity.id),
+        "retired": retired,
     }
 
 

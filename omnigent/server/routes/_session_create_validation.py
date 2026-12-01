@@ -35,11 +35,30 @@ _logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class ProjectCreateResolution:
-    """Project-aware request values after defaulting."""
+    """Project-aware request values after defaulting.
+
+    :param project_identity_active_session_id: The identity's active session when it
+        was read, for binding the new session only if no other start bound one since.
+    """
 
     body: Any
     project_id: str | None = None
     project_identity_id: str | None = None
+    project_identity_active_session_id: str | None = None
+
+
+class IdentitySessionTaken(OmnigentError):
+    """Another start of the same identity bound its session first.
+
+    :param winner_id: The session now working as the identity.
+    """
+
+    def __init__(self, winner_id: str) -> None:
+        super().__init__(
+            f"Another start of this identity won; its session is {winner_id}",
+            code=ErrorCode.CONFLICT,
+        )
+        self.winner_id = winner_id
 
 
 def server_sandbox_providers(request: Any) -> tuple[str, ...]:
@@ -59,6 +78,8 @@ async def resolve_project_session_create(
     project_store: ProjectStore | None,
     launchable_sandbox_providers: Collection[str] = (),
     factory: FactoryRuntime | None = None,
+    source_session_id: str | None = None,
+    from_agent: bool = False,
 ) -> ProjectCreateResolution:
     """Apply opt-in project defaults before any create-side validation.
 
@@ -71,6 +92,8 @@ async def resolve_project_session_create(
     With *factory* given and Factory on for the caller, a requested
     ``project_identity_id`` layers that identity's overrides between the request
     and the project's defaults. Elsewhere the field is ignored, as before.
+    *source_session_id* (the verified agent session the request came from) and
+    *from_agent* (whether a runner sent it) decide which identities it may start.
     """
     fields_set = set(body.model_fields_set)
     project_id = getattr(body, "project_id", None)
@@ -97,10 +120,18 @@ async def resolve_project_session_create(
     repository = _saved_managed_repository(config) if managed else None
     identity_id = getattr(body, "project_identity_id", None)
     identity_updates: dict[str, Any] = {}
+    identity_active: str | None = None
     if identity_id is not None and factory is not None and factory.enabled_for(user_id):
-        identity_id, identity_updates = await asyncio.to_thread(
-            factory.identity_session_fields, project, identity_id, explicit=fields_set
+        start = await asyncio.to_thread(
+            factory.identity_session_fields,
+            project,
+            identity_id,
+            explicit=fields_set,
+            source_session_id=source_session_id,
+            from_agent=from_agent,
         )
+        identity_id, identity_updates = start.identity_id, start.fields
+        identity_active = start.active_session_id
     else:
         identity_id = None
     updates: dict[str, Any] = dict(identity_updates)
@@ -151,7 +182,10 @@ async def resolve_project_session_create(
         )
 
     return ProjectCreateResolution(
-        body=resolved, project_id=project_id, project_identity_id=identity_id
+        body=resolved,
+        project_id=project_id,
+        project_identity_id=identity_id,
+        project_identity_active_session_id=identity_active,
     )
 
 

@@ -2926,6 +2926,8 @@ def create_app(
             conversation_store=conversation_store,
             session_owner=partial(session_owner_id, conversation_store, permission_store),
             project_store=project_store,
+            agent_store=agent_store,
+            agent_cache=agent_cache,
         )
         if project_store is not None
         else None
@@ -4555,6 +4557,7 @@ def create_app(
             register_runner_ingest=lambda handler: setattr(
                 app.state, "runner_event_ingest", handler
             ),
+            register_session_create=lambda handler: setattr(app.state, "session_create", handler),
         ),
         prefix="/v1",
         tags=["sessions"],

@@ -13162,6 +13162,7 @@ async def _create_session_from_existing_agent(
     created_by: Conversation | None = None,
     launched_by_scheduled_task_id: str | None = None,
     mute_launched_session: bool = False,
+    identity_source_session_id: str | None = None,
 ) -> tuple[SessionResponse, Conversation, SessionCreateInput]:
     """
     Create a session bound to an already-registered agent.
@@ -13202,6 +13203,8 @@ async def _create_session_from_existing_agent(
         is in, if any, stamped as the worker's ``SCHEDULED_TASK_LAUNCH_LABEL_KEY``.
     :param mute_launched_session: Whether that automation's notifications are off, so
         the worker starts muted for ``user_id``.
+    :param identity_source_session_id: The verified agent session a server route
+        starts a project identity's session for, when it isn't the creator above.
     :returns: The newly created session snapshot, its conversation row, and
         the request body after project defaults were applied.
     :raises OmnigentError: 404 if no agent matches ``body.agent_id``;
@@ -13209,9 +13212,11 @@ async def _create_session_from_existing_agent(
         fails authorization.
     """
     from omnigent.server.routes._session_create_validation import (
+        IdentitySessionTaken,
         resolve_project_session_create,
         server_sandbox_providers,
     )
+    from omnigent.server.routes.scheduled_task_permissions import request_from_agent
     from omnigent.server.session_journal import initialize_workflow_plan, load_workflow_for_run
     from omnigent.server.workflows import require_workflows
 
@@ -13226,16 +13231,29 @@ async def _create_session_from_existing_agent(
         )
 
     factory = getattr(request.app.state, "factory", None)
+    requested_fields = set(body.model_fields_set)
     project_resolution = await resolve_project_session_create(
         body=body,
         user_id=user_id,
         project_store=project_store,
         launchable_sandbox_providers=server_sandbox_providers(request),
         factory=factory,
+        source_session_id=created_by_session_id or identity_source_session_id,
+        from_agent=request_from_agent(request),
     )
     body = project_resolution.body
     project_id = project_resolution.project_id
     project_identity_id = project_resolution.project_identity_id
+    # Set when another start of the same identity bound its session first.
+    taken_by: str | None = None
+    # An identity's session that anyone but the owner in person starts takes the
+    # identity's own settings, never a creator's, automation's or parent's mode.
+    owner_in_person = (
+        created_by_session_id is None
+        and identity_source_session_id is None
+        and not request_from_agent(request)
+    )
+    inherits_modes = project_identity_id is None or owner_in_person
     if (
         project_id is None
         and created_by_project_id is not None
@@ -13380,6 +13398,18 @@ async def _create_session_from_existing_agent(
             agent=agent,
             sub_agent_name=body.sub_agent_name,
             agent_cache=agent_cache,
+        )
+    # An identity's session runs with the owner's credentials, so whatever runs in it,
+    # the named sub-agent or the agent, must keep approval, whoever named it.
+    if project_identity_id is not None and factory is not None:
+        from omnigent.factory.agent_rules import require_agent_keeps_approval
+
+        await asyncio.to_thread(
+            require_agent_keeps_approval,
+            factory,
+            agent,
+            "an identity's session",
+            sub_agent_name=body.sub_agent_name,
         )
 
     # The persisted override reaches a native CLI as a ``--model`` argv
@@ -13805,7 +13835,12 @@ async def _create_session_from_existing_agent(
     # use the automation's permission mode instead of their agent's default. A mode
     # the request names wins.
     automation_launch_options: tuple[list[str] | None, dict[str, str]] | None = None
-    if not body.sub_agent_name and validated_launch_args is None and body.permission_mode is None:
+    if (
+        inherits_modes
+        and not body.sub_agent_name
+        and validated_launch_args is None
+        and body.permission_mode is None
+    ):
         from omnigent.server.scheduled.harness_settings import automation_session_launch_options
 
         automation_launch_options = await automation_session_launch_options(
@@ -13868,7 +13903,7 @@ async def _create_session_from_existing_agent(
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
     # A sub-agent nothing above configured starts in its parent's current mode.
-    if needs_launch_args_from_spec and validated_launch_args is None:
+    if inherits_modes and needs_launch_args_from_spec and validated_launch_args is None:
         validated_launch_args = await asyncio.to_thread(
             _inherited_parent_permission_launch_args,
             _parent_for_routing,
@@ -13880,7 +13915,8 @@ async def _create_session_from_existing_agent(
     # select none.
     creator_permission_labels: dict[str, str] = {}
     if (
-        needs_launch_args_from_spec
+        inherits_modes
+        and needs_launch_args_from_spec
         and validated_launch_args is None
         and created_by is not None
         and _spec_leaves_permission_mode_open(own_spec)
@@ -13896,6 +13932,36 @@ async def _create_session_from_existing_agent(
         )
         if creator_launch_options is not None:
             validated_launch_args, creator_permission_labels = creator_launch_options
+
+    # An identity's session never skips approval unless its owner chose that in person.
+    if project_identity_id is not None and not (
+        owner_in_person and {"permission_mode", "terminal_launch_args"} & requested_fields
+    ):
+        from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+        from omnigent.server.scheduled.fire import launch_args_skip_approval
+
+        modes = {body.permission_mode, *automation_permission_labels.values()}
+        modes |= set(creator_permission_labels.values())
+        if launch_args_skip_approval(validated_launch_args or []) or (
+            modes & APPROVAL_SKIPPING_PERMISSION_MODES
+        ):
+            if (
+                created_worktree_path is not None
+                and body.host_id is not None
+                and git_branch is not None
+            ):
+                await _remove_session_worktree_best_effort(
+                    host_id=body.host_id,
+                    worktree_path=created_worktree_path,
+                    branch=git_branch,
+                    delete_branch=body.git is None or not body.git.existing_branch,
+                    host_registry=getattr(request.app.state, "host_registry", None),
+                    reason="create-rollback",
+                )
+            raise OmnigentError(
+                "An identity's session can't start in a mode that skips approval",
+                code=ErrorCode.INVALID_INPUT,
+            )
 
     if reasoning_effort is None:
         effort_spec: AgentSpec | None = sub_spec if sub_spec is not None else own_spec
@@ -14036,14 +14102,21 @@ async def _create_session_from_existing_agent(
                 ) or conv
             await record_profile(request, conv.id, sandbox_profile, conversation_store)
             if project_identity_id is not None and project_id is not None and factory is not None:
-                # The newest session started as an identity is the one working as it.
+                # The newest session started as an identity is the one working as it,
+                # unless another start bound one after this one read the identity.
                 try:
-                    await asyncio.to_thread(
+                    bound = await asyncio.to_thread(
                         factory.identities.set_active_session,
                         project_id,
                         project_identity_id,
                         conv.id,
+                        expected=project_resolution.project_identity_active_session_id,
                     )
+                    if not bound:
+                        identity = await asyncio.to_thread(
+                            factory.identities.get_identity, project_id, project_identity_id
+                        )
+                        taken_by = identity.active_session_id if identity is not None else None
                 except SQLAlchemyError:
                     _logger.warning(
                         "Couldn't record session %s as its identity's active session",
@@ -14218,11 +14291,12 @@ async def _create_session_from_existing_agent(
     except Exception:  # noqa: BLE001
         pass
 
-    if body.initial_items:
+    async def deliver_initial_items(target: Conversation, items: list[Any]) -> None:
+        """Send *items* to *target*'s runner, or seed its history when it has none."""
         runner_client = await _get_runner_client(
-            conv.id,
+            target.id,
             runner_router,
-            conversation=conv,
+            conversation=target,
         )
         if runner_client is None:
             # No runner bound — persist initial items as history-only
@@ -14235,29 +14309,29 @@ async def _create_session_from_existing_agent(
             # this on first turn via a normal append path.
             new_items = [
                 _build_new_item(item, "seed", created_by=_attribution_user(user_id))
-                for item in body.initial_items
+                for item in items
             ]
-            await asyncio.to_thread(conversation_store.append, conv.id, new_items)
+            await asyncio.to_thread(conversation_store.append, target.id, new_items)
         else:
             await _ensure_runner_relay_ready(
-                conv.id,
-                conv.runner_id,
+                target.id,
+                target.runner_id,
                 runner_client,
                 conversation_store,
-                conversation=conv,
+                conversation=target,
             )
             # Dispatch (not a plain forward) so native-terminal sessions take the
             # single-writer bypass — otherwise the forwarder's echo duplicates the kickoff.
-            for item in body.initial_items:
+            for item in items:
                 pending_background_title = prepare_background_session_title(
                     coordinator=background_title_coordinator,
-                    conversation=conv,
+                    conversation=target,
                     event=item,
                     enabled=background_session_titles_enabled(request.headers),
                 )
                 await _dispatch_session_event_to_runner(
-                    conv.id,
-                    conv,
+                    target.id,
+                    target,
                     item,
                     conversation_store,
                     runner_client,
@@ -14268,10 +14342,31 @@ async def _create_session_from_existing_agent(
                     runner_router=runner_router,
                     host_store=getattr(request.app.state, "host_store", None),
                     background_titles_enabled=background_session_titles_enabled(request.headers),
-                    agent_revision=mcp_selection_revision(agent.bundle_location, conv.labels),
+                    agent_revision=mcp_selection_revision(agent.bundle_location, target.labels),
                 )
                 if pending_background_title is not None:
-                    pending_background_title.schedule(expected_seed_title=conv.title)
+                    pending_background_title.schedule(expected_seed_title=target.title)
+
+    if taken_by is not None and taken_by != conv.id:
+        # Another start won. This session has had no turn, grant or runner, so it goes;
+        # the winner gets this request's input.
+        try:
+            await conversation_store.delete_conversation(conv.id)
+        except (SQLAlchemyError, OSError):
+            _logger.warning(
+                "Couldn't delete session %s that lost its identity's start; archiving it",
+                conv.id,
+                exc_info=True,
+            )
+            await asyncio.to_thread(conversation_store.update_conversation, conv.id, archived=True)
+        winner = await asyncio.to_thread(conversation_store.get_conversation, taken_by)
+        handed = [*body.initial_items, *([body.initial_input] if body.initial_input else [])]
+        if winner is not None and handed:
+            await deliver_initial_items(winner, handed)
+        raise IdentitySessionTaken(taken_by)
+
+    if body.initial_items:
+        await deliver_initial_items(conv, body.initial_items)
         with creation_stage("create_persistence_ms"):
             refreshed = await asyncio.to_thread(conversation_store.get_conversation, conv.id)
         if refreshed is None:
