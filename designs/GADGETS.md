@@ -192,7 +192,10 @@ forgotten. The web UI then says shared gadgets show up after you open their link
 | Can edit (`LEVEL_EDIT`) | yes | yes | yes | |
 | Can manage (`LEVEL_MANAGE`), owner | yes | yes | yes | yes |
 
-Only those who may publish read unpublished revisions. Publishing decides what each action asks
+Only those who may publish read unpublished revisions, and each only their own: an uploaded
+revision is a draft in its uploader's own folder for the gadget (see
+[What each user keeps for a gadget](#what-each-user-keeps-for-a-gadget)), so another editor
+can neither read, build on nor publish it. Publishing decides what each action asks
 an agent to do, and a viewer who clicks an action runs it in their own gadget session, with
 their own access: so Can edit is trust to direct the agents of everyone who uses the gadget.
 The clicker sees the action's name, not its description; `sys_gadget_describe` names who
@@ -232,7 +235,11 @@ Who the viewer is stays out of that list: gadget code gets an ID that is opaque 
 in every gadget (a hash with a secret the gadget's own bookkeeping keeps), the same one its
 records name as their authors, and a name only when the server has a real one, never a
 login or email. A gadget can tell its viewers apart, and mark a viewer's own records, without
-learning who anyone is.
+learning who anyone is. The opaque IDs protect identity from gadget code only: stored records
+name their real authors (`created_by`, `updated_by`), and the server maps them for gadget
+code alone. On a store backed by folder permissions, anyone who can read a gadget's files
+there (Can view, for example) sees its records' authors and the secret, as the gadget's
+owner can.
 
 When the frame loads a second document, the web app closes its port at once, stops the frame
 and tells the viewer, who can reload it; it does not reload it on its own. A gadget is written by
@@ -316,15 +323,49 @@ Rules:
 
 ### Where `viewer` data lives
 
-In the viewer's own storage, not the gadget's: the viewer's `GadgetStore.user_files` scope,
-beside their shelf (in the bundled store,
-`<data_dir>/gadgets/users/<viewer key>/viewer-data/<gadget id>/`, where the key covers the
-viewer's registration); on a store backed by folder permissions, the viewer's own folder. So
-the gadget's owner cannot read it even with direct access to the gadget's storage, it counts
-against the viewer, and losing access to the gadget hides it rather than deleting it: sharing
-the gadget again shows it again. Deleting the gadget leaves it unreachable. Deleting the
-viewer's account removes it with the rest of their files, and identity migration refuses a
-user who has any, as it does one with a shelf.
+In the viewer's own folder for the gadget, `viewer-data/` (see
+[What each user keeps for a gadget](#what-each-user-keeps-for-a-gadget)), not the gadget's
+files. So the gadget's owner cannot read it even with direct access to the gadget's storage,
+it counts against the viewer, and losing access to the gadget hides it rather than deleting
+it: sharing the gadget again shows it again.
+
+### What each user keeps for a gadget
+
+Everything one person keeps for themselves about a gadget is in one folder in their own
+`GadgetStore.user_files` scope, beside their shelf:
+
+    gadgets/<gadget id>/drafts/<revision>.json  # revisions they uploaded and haven't published
+    gadgets/<gadget id>/viewer-data/            # their records of its viewer collections
+    gadgets/<gadget id>/session/                # their gadget session and its open actions
+
+In the bundled store that is `<data_dir>/gadgets/users/<user key>/gadgets/<gadget id>/`, the
+key covering the user's registration; on a store backed by folder permissions, a folder only
+that user can read, which needs no grant to anyone. No grant on the gadget reaches it, so neither the gadget's
+owner nor another editor reads someone's drafts, viewer records or gadget session, whatever
+a folder-permission store's grant on the gadget's own folder covers.
+
+- **Drafts.** Creating a revision writes it to the caller's `drafts/`. A caller reads, builds
+  on (`base_revision_id`) and publishes only their own drafts or a revision in the gadget's
+  `code/revisions/`, published or copied there by a publish attempt (below).
+  Publishing copies the caller's draft into the gadget's `code/revisions/` and then moves the
+  publication with the usual version check, so a second editor publishing from a stale
+  version is refused; readers find every published revision in `code/`. A publish refused at
+  that check copies nothing, except one that loses a race to another publish between the two
+  steps: its copy stays in `code/revisions/` unpublished, readable by whoever reads the
+  gadget's code (other publishers, and on a store backed by folder permissions template
+  users). Attempting to publish a revision is choosing to share it; the gadget's lifecycle
+  lock makes such races rare where the store honours it.
+- **Gadget session.** Registering one, and the actions it has open, are the caller's alone.
+- **Shared on purpose**, so in the gadget's files: shared records, comments, rule state, the
+  action ledger (everyone it is shared with sees each other's actions, each marked `yours` or
+  not), and the secret behind the opaque viewer IDs (`data/_sessions/meta`).
+- **Cleanup.** Deleting a gadget removes the deleter's own folder for it; everyone else's
+  goes the next time they ask for the gadget, or when their list of opened gadgets prunes it.
+  Deleting an account removes its whole `gadgets/` tree with the rest of its files.
+- **Identity migration** refuses a user who keeps a folder for someone else's gadget. Before
+  their first one is written, a marker (`gadgets.json` in their files) is, so the check is one
+  read, never a listing; it is never removed, so it can only over-report. Folders for the
+  user's own gadgets count with those gadgets.
 
 ### Make a copy
 
@@ -347,7 +388,8 @@ the publisher's fixes reach every user, and no one is left on an outdated copy.
 Gadgets are unreleased and off by default, so this changes their storage and API without
 keeping older releases working: a deployment runs one release at a time, and mixed-version
 replicas or a rollback across this change aren't supported for gadget storage until the first
-production release. (Uploaded revisions moving to `drafts/` is one such change.)
+production release. (Uploaded revisions moving to each uploader's own folder is one such
+change.)
 
 A gadget is shared one of two ways, chosen at the top of its share dialog and kept in its
 settings (`code/state/settings/current`, `{"mode", "name", "owner_id"}`):
@@ -355,12 +397,23 @@ settings (`code/state/settings/current`, `{"mode", "name", "owner_id"}`):
 - **Gadget** (the default): Can view, Can edit or Can manage, as in
   [Permissions](#permissions). Recipients open the gadget and its shared data.
 - **Template**: every grant is "Can use as template" (level `0`). A recipient never opens the
-  gadget, its data, comments or drafts: they make a gadget of their own from its published
-  code and its defaults.
+  gadget, its data or comments: they make a gadget of their own from its published code and
+  its defaults.
 
 Grants must match the mode: a template-mode gadget takes only level `0`, a gadget-mode one
 only `1`–`3`, and changing the mode is refused while any grant exists (remove them first).
-The owner and managers keep full access in either mode.
+The owner and managers keep full access in either mode. A store whose grants don't take the
+gadget's lifecycle lock (one backed by folder permissions) can land a grant of the old mode
+between a mode change's check and its save, so the change checks again once saved
+(`GadgetAccess.has_grants_outside_mode`) and is undone, answering a retryable conflict, if
+one landed or the check fails. It catches the grants visible at that check, not one a grant
+writer commits after it; closing that needs grant writers to check the mode again too.
+
+Under the `read_only` and `restricted_read_only` sharing modes a gadget takes Can view and
+"Can use as template" grants, since template use gives less than Can view, so both share modes
+stay available there; Can edit and Can manage are refused. Only gadget grants get level `0`
+this way (`GADGET_EXTRA_READ_ONLY_LEVELS`); session, automation and workflow grants stay at
+read.
 
 ### What a template grant reaches
 
@@ -370,12 +423,11 @@ A gadget's files are split so a template grant maps to one place:
     code/state/publication/current/  # which revision is published
     code/state/settings/current/     # share mode, name (written at create and on rename),
                                      # owner
-    drafts/<revision>.json           # uploaded revisions; only those who may publish read them
-    data/...                         # records, comments, sessions, the action ledger
+    data/...                         # records, comments, the action ledger
 
-Creating a revision writes it to `drafts/`, and publishing copies it into `code/revisions/`
-before moving the publication; a template grant is read on `code/` only, never the gadget's
-root (its metadata), `drafts/` or `data/`. Each gadget's `code/` has a **template ID**
+Drafts are never in the gadget's files (they are in each uploader's own folder), and
+publishing copies one into `code/revisions/` before moving the publication; a template grant
+is read on `code/` only, never the gadget's root (its metadata) or `data/`. Each gadget's `code/` has a **template ID**
 (`GadgetStore.template_id`): in the bundled store it is the gadget's ID; on a store backed by
 folder permissions, the ID of the `code/` folder, with the grant being read on that folder.
 `GadgetStore.template_files(template_id)` opens `code/` from it, and

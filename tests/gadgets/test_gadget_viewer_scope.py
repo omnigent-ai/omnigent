@@ -82,13 +82,15 @@ def test_each_viewer_reads_and_writes_only_their_own_viewer_records(gadgets: Fix
     assert reader.describe(app["id"])["collection_scopes"] == {"progress": "viewer"}
 
 
-def test_viewer_records_live_in_the_viewers_own_files(gadgets: Fixture) -> None:
+def test_viewer_records_live_in_the_viewers_own_folder_for_the_gadget(gadgets: Fixture) -> None:
     owner = gadgets.service(1)
     app = publish(owner)
     call(owner, app, "create", "progress", id="r1", value={"state": "done"}, operation_id="p1")
 
     gadget_files = list((gadgets.root / "gadgets" / app["id"]).rglob("*.json"))
-    viewer_files = list((gadgets.root / "users").rglob(f"viewer-data/{app['id']}/progress/**/*"))
+    viewer_files = list(
+        (gadgets.root / "users").rglob(f"gadgets/{app['id']}/viewer-data/progress/**/*")
+    )
     assert viewer_files
     assert not [path for path in gadget_files if "/progress/" in str(path)]
 
@@ -178,20 +180,26 @@ def test_a_copy_never_takes_viewer_records(gadgets: Fixture) -> None:
     assert person(1) == copied["owner_id"]
 
 
-def test_a_viewers_first_viewer_record_marks_their_files(gadgets: Fixture) -> None:
-    from omnigent.gadgets.service import VIEWER_DATA_MARKER
+def test_a_users_first_per_gadget_folder_marks_their_files(gadgets: Fixture) -> None:
+    from omnigent.gadgets.service import GADGET_FOLDERS_MARKER
+    from tests.gadgets.conftest import DATA_EDIT
 
-    owner = gadgets.service(1)
-    app = publish(owner)
-    files = gadgets.store.user_files(person(1))
+    app = publish(gadgets.service(1))
+    gadgets.access.share(app, 2, DATA_EDIT)
+    reader = gadgets.service(2)
+    files = gadgets.store.user_files(person(2))
+    reader.content(app["id"])
+    call(reader, app, "create", "catalog", value={"title": "x"}, operation_id="o1")
+    # Reading, and writing shared records, keep nothing in their own files for the gadget.
     with pytest.raises(NotFound):
-        files.read_json(VIEWER_DATA_MARKER)
-    call(owner, app, "create", "catalog", value={"title": "x"}, operation_id="o1")
+        files.read_json(GADGET_FOLDERS_MARKER)
+    call(reader, app, "create", "progress", value={}, operation_id="p1")
+    call(reader, app, "create", "progress", value={}, operation_id="p2")
+    assert files.read_json(GADGET_FOLDERS_MARKER) == {"gadget_folders": True}
+    # What the owner keeps for their own gadget (their draft here) is counted with the
+    # gadget, not marked.
     with pytest.raises(NotFound):
-        files.read_json(VIEWER_DATA_MARKER)
-    call(owner, app, "create", "progress", value={}, operation_id="p1")
-    call(owner, app, "create", "progress", value={}, operation_id="p2")
-    assert files.read_json(VIEWER_DATA_MARKER) == {"viewer_data": True}
+        gadgets.store.user_files(person(1)).read_json(GADGET_FOLDERS_MARKER)
 
 
 @pytest.mark.parametrize("collection", [[], {}, ["progress"], {"name": "progress"}, 7, None])

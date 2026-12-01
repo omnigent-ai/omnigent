@@ -21,7 +21,13 @@ from omnigent.runner.identity import (
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
+from omnigent.server.auth import (
+    LEVEL_EDIT,
+    LEVEL_OWNER,
+    LEVEL_READ,
+    SharingMode,
+    UnifiedAuthProvider,
+)
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -1119,11 +1125,11 @@ async def test_template_links_work_through_a_deployments_own_access_rules(
 
     class FolderStore(LocalGadgetStore):
         def template_id(self, gadget_id: str) -> str:
-            return "c" + gadget_id[1:]
+            return f"template-{gadget_id}"
 
         def template_files(self, template_id: str):  # type: ignore[no-untyped-def]
             owned = [path.name for path in (self._root / "gadgets").iterdir()]
-            match = next((g for g in owned if g[1:] == template_id[1:]), None)
+            match = next((g for g in owned if self.template_id(g) == template_id), None)
             return super().template_files(match) if match else None
 
     class FolderAccess(GadgetAccess):
@@ -1164,3 +1170,32 @@ async def test_template_links_work_through_a_deployments_own_access_rules(
             f"/v1/gadgets/templates/{template_id}/use", json={}, headers=_as(BOB)
         )
         assert made.status_code == 201 and made.json()["owner_id"] == BOB, made.text
+
+
+@pytest.mark.parametrize("mode", [SharingMode.READ_ONLY, SharingMode.RESTRICTED_READ_ONLY])
+async def test_read_only_sharing_takes_template_and_view_grants_only(
+    stores: SimpleNamespace, tmp_path: Path, mode: SharingMode
+) -> None:
+    app = _app(stores, tmp_path)
+    app.state.sharing_mode = lambda: mode
+    async for client in _client(app):
+        gadget = await _published(client)
+        base = f"/v1/gadgets/{gadget['id']}"
+        for level in (2, 3):
+            refused = await client.put(
+                f"{base}/permissions", json={"user_id": BOB, "level": level}, headers=_as(ALICE)
+            )
+            assert refused.status_code == 403, refused.text
+        viewer = await client.put(
+            f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
+        )
+        assert viewer.status_code == 200, viewer.text
+        await client.delete(f"{base}/permissions/{BOB}", headers=_as(ALICE))
+        switched = await client.put(
+            f"{base}/share-mode", json={"mode": "template"}, headers=_as(ALICE)
+        )
+        assert switched.status_code == 200, switched.text
+        granted = await client.put(
+            f"{base}/permissions", json={"user_id": BOB, "level": 0}, headers=_as(ALICE)
+        )
+        assert granted.status_code == 200, granted.text

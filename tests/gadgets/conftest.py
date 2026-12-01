@@ -121,6 +121,13 @@ class HookedStore(LocalGadgetStore):
     def gadget_files(self, gadget_id: str) -> GadgetFiles:
         return HookedFiles(super().gadget_files(gadget_id), self)
 
+    def user_files(self, user_id: str, *, owner_registration: str | None = None) -> GadgetFiles:
+        # Each user's own files take the same hooks: drafts, viewer records and gadget
+        # sessions live there.
+        return HookedFiles(
+            super().user_files(user_id, owner_registration=owner_registration), self
+        )
+
 
 class Fixture:
     """A store, its grants and a service per person."""

@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Callable
+from functools import partial
+from typing import TypeVar
+
 import pytest
 
 from omnigent.stores.inbox_item_store import (
@@ -14,6 +19,7 @@ from omnigent.stores.inbox_item_store import (
 from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
 
 _SESSION = "4e92b5a0c0ee6db3f874f9c4a3f855a5"
+_Result = TypeVar("_Result")
 
 
 @pytest.fixture()
@@ -363,8 +369,8 @@ def test_update_records_the_answer_and_when_it_was_given(
     )
 
 
-def _seed_mysql_plan_rows(store: SqlAlchemyInboxItemStore) -> None:
-    """Seed 10,000 rows for one owner, alternating unread and read, and analyze them."""
+def _seed_mysql_plan_rows(store: SqlAlchemyInboxItemStore, *, per_second: int = 10) -> None:
+    """Seed 10,000 rows for one owner, ``per_second`` to a second, alternating unread and read."""
     from sqlalchemy import insert
 
     from omnigent.db.db_models import SqlInboxItem
@@ -389,7 +395,7 @@ def _seed_mysql_plan_rows(store: SqlAlchemyInboxItemStore) -> None:
                 "media": [],
             },
             "resolution": None,
-            "created_at": index // 10,
+            "created_at": index // per_second,
         }
         for index in range(10_000)
     ]
@@ -398,14 +404,12 @@ def _seed_mysql_plan_rows(store: SqlAlchemyInboxItemStore) -> None:
         connection.exec_driver_sql("ANALYZE TABLE inbox_items").all()
 
 
-def test_mysql_deep_pages_seek_to_the_cursor(store: SqlAlchemyInboxItemStore) -> None:
-    import re
-
+def _explained_reads(
+    store: SqlAlchemyInboxItemStore, call: Callable[[], _Result]
+) -> tuple[_Result, list[str]]:
+    """Run ``call``; return its result and the EXPLAIN ANALYZE plan of each Inbox read it made."""
     from sqlalchemy import event
 
-    if store._engine.dialect.name != "mysql":
-        pytest.skip("MySQL execution-plan regression")
-    _seed_mysql_plan_rows(store)
     plans: list[str] = []
 
     def explain(conn, cursor, statement, parameters, context, executemany):
@@ -416,48 +420,62 @@ def test_mysql_deep_pages_seek_to_the_cursor(store: SqlAlchemyInboxItemStore) ->
 
     event.listen(store._engine, "before_cursor_execute", explain)
     try:
-        store.list_for_user("plan-owner", after=(100, f"{1005:032x}"), limit=50)
-        store.list_for_user(
-            "plan-owner", statuses=frozenset({"unread"}), after=(100, f"{1005:032x}"), limit=50
-        )
+        result = call()
     finally:
         event.remove(store._engine, "before_cursor_execute", explain)
+    return result, plans
+
+
+def _assert_one_bounded_read(plans: list[str]) -> None:
     # One page query per call; a prefix that stopped matching would skip the check.
-    assert len(plans) == 2, plans
+    assert len(plans) == 1, plans
     for plan in plans:
         # Rows each step actually read; the planner's estimates are not bounded.
         examined = [int(n) for n in re.findall(r"actual time=[\d.]+\.\.[\d.]+ rows=(\d+)", plan)]
         assert max(examined) <= 200, plan
 
 
-def test_mysql_mark_read_batch_reads_one_batch_for_a_sparse_agent(
-    store: SqlAlchemyInboxItemStore,
+# 2,000 items to a second put many entries on both sides of a cursor inside that second.
+_ITEMS_PER_SECOND = pytest.mark.parametrize("per_second", [10, 2_000])
+
+
+@_ITEMS_PER_SECOND
+def test_mysql_deep_pages_seek_to_the_cursor(
+    store: SqlAlchemyInboxItemStore, per_second: int
 ) -> None:
-    import re
-
-    from sqlalchemy import event
-
     if store._engine.dialect.name != "mysql":
         pytest.skip("MySQL execution-plan regression")
-    _seed_mysql_plan_rows(store)
-    plans: list[str] = []
+    _seed_mysql_plan_rows(store, per_second=per_second)
+    after = (5005 // per_second, f"{5005:032x}")
 
-    def explain(conn, cursor, statement, parameters, context, executemany):
-        if statement.startswith("SELECT inbox_items."):
-            plans.append(
-                conn.exec_driver_sql("EXPLAIN ANALYZE " + statement, parameters).scalar_one()
-            )
-
-    event.listen(store._engine, "before_cursor_execute", explain)
-    try:
-        # No seeded row belongs to agent b, so the batch matches nothing and
-        # must still stop after one batch of the owner's unread range.
-        marked, cursor = store.mark_read_batch(
-            "plan-owner", agent_id="b" * 32, after=(100, f"{1005:032x}"), limit=50
+    for statuses in (None, frozenset({"unread"})):
+        (page, _), plans = _explained_reads(
+            store,
+            partial(store.list_for_user, "plan-owner", statuses=statuses, after=after, limit=50),
         )
-    finally:
-        event.remove(store._engine, "before_cursor_execute", explain)
+        assert len(page) == 50
+        _assert_one_bounded_read(plans)
+
+
+@_ITEMS_PER_SECOND
+def test_mysql_mark_read_batch_reads_one_batch_for_a_sparse_agent(
+    store: SqlAlchemyInboxItemStore, per_second: int
+) -> None:
+    if store._engine.dialect.name != "mysql":
+        pytest.skip("MySQL execution-plan regression")
+    _seed_mysql_plan_rows(store, per_second=per_second)
+
+    # No seeded row belongs to agent b, so the batch matches nothing and
+    # must still stop after one batch of the owner's unread range.
+    (marked, cursor), plans = _explained_reads(
+        store,
+        partial(
+            store.mark_read_batch,
+            "plan-owner",
+            agent_id="b" * 32,
+            after=(5005 // per_second, f"{5005:032x}"),
+            limit=50,
+        ),
+    )
     assert marked == [] and cursor is not None
-    assert len(plans) == 1, plans
-    examined = [int(n) for n in re.findall(r"actual time=[\d.]+\.\.[\d.]+ rows=(\d+)", plans[0])]
-    assert max(examined) <= 200, plans[0]
+    _assert_one_bounded_read(plans)

@@ -109,9 +109,7 @@ with their own terminal retain the switcher.
   choose Close other tabs or Close all tabs. Shells in the batch close together
   after one confirmation ("Close N shells?"). The batch's other tabs close
   right away, so cancelling keeps only the shells open.
-  Closing the last open tab yourself hides the rail; tabs the agent closes
-  leave it open. In a grid, a cell's workspace stays open when its last tab
-  closes, since the workspace is shared across the grid's panes.
+  Closing the last open tab leaves the rail open on its page, such as Files.
 - Tabs sidebar: with `workspace_sidebar_v2` on and the `gadgets` feature off, in a desktop app or desktop browser (not a
   touch client), shells open as tabs in the workspace sidebar. The
   session-actions menu's **Shells** shows the session's selected or last shell tab,
