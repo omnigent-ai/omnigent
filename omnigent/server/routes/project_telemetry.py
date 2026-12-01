@@ -27,6 +27,7 @@ from omnigent.server.project_kpis import (
 )
 from omnigent.server.project_spend_attribution import (
     finished_at,
+    finished_spans,
     inherit_creator_roles,
     spend_by_role,
     spend_by_ticket,
@@ -511,7 +512,14 @@ def create_project_telemetry_router(
         }
         histories = ticket_store.stage_histories(project.id, user_id=user_id)
         by_ticket = spend_by_ticket(
-            rows, root_of, activity, links, finished_at(histories), {}, turns=turns
+            rows,
+            root_of,
+            activity,
+            links,
+            finished_at(histories),
+            {},
+            turns=turns,
+            spans=finished_spans(histories),
         )
         titles = ticket_store.ticket_titles(
             project.id, [row["ticket_id"] for row in by_ticket["tickets"]], user_id=user_id

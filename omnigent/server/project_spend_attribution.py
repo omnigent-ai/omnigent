@@ -13,9 +13,14 @@ spend.
 that moment, to:
 
 1. Tickets the session (or a sub-agent under it) had acted on that day so far, created,
-   commented, moved or edited, weighted by how many events it made on each.
-2. Else tickets linked to the session by then and not yet finished, split evenly.
+   commented, moved or edited, weighted by how many events it made on each, leaving out
+   any that had been in a completed stage for over ``FINISHED_GRACE_S`` by then (so
+   wrap-up turns still count, but later work doesn't keep crediting a finished ticket).
+2. Else tickets linked to the session by then and not finished at that moment, split evenly.
 3. Else it's unattributed.
+
+A ticket is finished while it's in a completed stage; a reopened ticket counts again
+from its reopening.
 
 Later activity only affects later turns, so a ticket's total never drops. Any spend a
 session-day has beyond its logged turns (before turns were logged, or with the usage log
@@ -29,7 +34,7 @@ stored.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -39,6 +44,8 @@ from omnigent.server.project_status_spend import micros_to_cents
 
 #: Ticket rows returned in ``spend_by_ticket``; the rest are summed in ``other_tickets_usd``.
 TOP_TICKETS = 10
+#: How long a finished ticket keeps getting the turns of sessions that worked on it.
+FINISHED_GRACE_S = 30 * 60
 PEOPLE_ROLE = "people"
 SpendRow = tuple[str, str, int, MemberKey]
 
@@ -138,6 +145,36 @@ def finished_at(histories: StageHistories) -> dict[str, int]:
     return done
 
 
+FinishedSpans = Mapping[str, Sequence[tuple[int, int | None]]]
+
+
+def finished_spans(histories: StageHistories) -> dict[str, list[tuple[int, int | None]]]:
+    """Each ticket's ``(start, end)`` stretches in a completed stage; ``end`` is ``None`` now."""
+    spans: dict[str, list[tuple[int, int | None]]] = {}
+    for ticket_id, history in histories.items():
+        found: list[tuple[int, int | None]] = []
+        start: int | None = None
+        for entry in history:
+            if entry["is_complete"] and start is None:
+                start = entry["at"]
+            elif not entry["is_complete"] and start is not None:
+                found.append((start, entry["at"]))
+                start = None
+        if start is not None:
+            found.append((start, None))
+        if found:
+            spans[ticket_id] = found
+    return spans
+
+
+def _finished_by(spans: FinishedSpans, ticket_id: str, moment: int, grace: int = 0) -> bool:
+    """Whether *ticket_id* had been finished for at least *grace* seconds at *moment*."""
+    return any(
+        start + grace <= moment and (end is None or moment < end)
+        for start, end in spans.get(ticket_id, ())
+    )
+
+
 def _split(micros: int, weights: Mapping[str, int]) -> dict[str, int]:
     """Whole micro-dollars in proportion to *weights*; the remainder goes to the heaviest."""
     total = sum(weights.values())
@@ -156,6 +193,7 @@ def spend_by_ticket(
     titles: Mapping[str, str | None],
     top: int = TOP_TICKETS,
     turns: Iterable[tuple[str, int, int]] = (),
+    spans: FinishedSpans | None = None,
 ) -> dict[str, Any]:
     """Spend per ticket (see the module docstring), the top *top* tickets first.
 
@@ -164,7 +202,12 @@ def spend_by_ticket(
     :param links: ``(ticket_id, session_id, linked_at)`` for each ticket-session link.
     :param finished: When each currently finished ticket entered its completed stage.
     :param turns: ``(session_id, at, micros)`` for each logged turn's cost.
+    :param spans: Each ticket's stretches in a completed stage (:func:`finished_spans`);
+        without them, each finished ticket counts as finished from *finished* on.
     """
+    done: FinishedSpans = (
+        spans if spans is not None else {key: [(at, None)] for key, at in finished.items()}
+    )
     acted: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
     acted_at: dict[tuple[str, str], list[tuple[int, str]]] = defaultdict(list)
     for ticket_id, session_id, at in activity:
@@ -194,7 +237,7 @@ def spend_by_ticket(
             {
                 ticket_id
                 for ticket_id, linked_at in linked.get(root_id, ())
-                if linked_at <= moment and finished.get(ticket_id, moment + 1) > moment
+                if linked_at <= moment and not _finished_by(done, ticket_id, moment)
             },
             1,
         )
@@ -208,7 +251,9 @@ def spend_by_ticket(
             # Never more than the day's recorded spend, so the totals still add up.
             share = amount if logged_total <= micros else amount * micros // logged_total
             so_far = Counter(
-                ticket for event_at, ticket in acted_at.get(key, ()) if event_at <= at
+                ticket
+                for event_at, ticket in acted_at.get(key, ())
+                if event_at <= at and not _finished_by(done, ticket, at, FINISHED_GRACE_S)
             )
             credit(share, so_far or open_links_at(root_id, at))
             spent += share

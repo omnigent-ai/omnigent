@@ -7,7 +7,12 @@ from uuid import uuid4
 
 import httpx
 
-from omnigent.server.project_spend_attribution import spend_by_role, spend_by_ticket
+from omnigent.server.project_spend_attribution import (
+    FINISHED_GRACE_S,
+    finished_spans,
+    spend_by_role,
+    spend_by_ticket,
+)
 from omnigent.server.project_status import LEAD_MEMBER_KEY, WORKERS_MEMBER_KEY
 from omnigent.server.project_status_spend import micros_to_cents
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -226,6 +231,73 @@ def test_a_turn_keeps_its_ticket_when_the_session_later_works_on_another() -> No
     # The day-level split it replaces would have moved half of A's spend to B.
     old = spend_by_ticket(rows, {}, [*acted_a, ("B", "s", noon + 30)], [], {}, {})
     assert {row["ticket_id"]: row["spend_usd"] for row in old["tickets"]} == {"A": 1.5, "B": 1.5}
+
+
+def _entry(at: int, complete: bool) -> dict:
+    return {"stage_id": "merged" if complete else "in_progress", "is_complete": complete, "at": at}
+
+
+def test_a_finished_ticket_stops_taking_later_turns_after_a_grace_period() -> None:
+    start = int(datetime(2026, 6, 10, 0, 6, tzinfo=UTC).timestamp())
+    done = start + 19 * 60  # filed 00:06, merged 00:25, the same UTC day
+    histories = {"A": [_entry(start, False), _entry(done, True)]}
+    turns = [
+        ("worker", done - 60, 1_000_000),  # still working on A
+        ("worker", done + FINISHED_GRACE_S - 60, 2_000_000),  # the landing/final-update turn
+        ("worker", done + FINISHED_GRACE_S + 60, 4_000_000),  # after acting on B
+        ("worker", done + 3 * 3600, 8_000_000),  # B is still open, so B (not the link L)
+        ("lead", done + 2 * 3600, 16_000_000),  # only acted on A, which is long finished
+    ]
+    rows = [
+        ("worker", DAY, 15_000_000, "identity:analytics"),
+        ("lead", DAY, 16_000_000, LEAD_MEMBER_KEY),
+    ]
+    activity = [
+        ("A", "worker", start),
+        ("A", "worker", done - 120),
+        ("A", "lead", done - 60),
+        ("B", "worker", done + FINISHED_GRACE_S),
+    ]
+    links = [("L", "worker", start)]
+    finished = {"A": done}
+    split = spend_by_ticket(
+        rows, {}, activity, links, finished, {}, turns=turns, spans=finished_spans(histories)
+    )
+    by_ticket = {row["ticket_id"]: row["spend_usd"] for row in split["tickets"]}
+    # A keeps its own turns and the one inside the grace period; later turns go to B.
+    assert by_ticket == {"A": 3.0, "B": 12.0}
+    # The Lead's later turn no longer lands on finished A; with no open link it's unattributed.
+    assert split["unattributed_usd"] == 16.0
+    # Role and project totals are untouched: every micro-dollar is still credited once.
+    assert split["attributed_usd"] + split["unattributed_usd"] == 31.0
+
+
+def test_a_reopened_ticket_is_credited_again_from_its_reopening() -> None:
+    noon = NOON
+    histories = {
+        "A": [
+            _entry(noon - 3600, False),
+            _entry(noon, True),
+            _entry(noon + 2 * 3600, False),  # reopened
+        ]
+    }
+    spans = finished_spans(histories)
+    assert spans == {"A": [(noon, noon + 2 * 3600)]}
+    rows = [("s", DAY, 3_000_000, "identity:pm")]
+    activity = [("A", "s", noon - 60)]
+    turns = [
+        ("s", noon + 3600, 1_000_000),  # A finished an hour ago: not A
+        ("s", noon + 2 * 3600 + 60, 2_000_000),  # reopened: A again
+    ]
+    # Currently open, so it isn't in `finished`; its earlier finished stretch still counts.
+    split = spend_by_ticket(rows, {}, activity, [], {}, {}, turns=turns, spans=spans)
+    assert {row["ticket_id"]: row["spend_usd"] for row in split["tickets"]} == {"A": 2.0}
+    assert split["unattributed_usd"] == 1.0
+    # Finishing twice gives two stretches; the open one has no end.
+    twice = finished_spans(
+        {"B": [_entry(noon, True), _entry(noon + 60, False), _entry(noon + 120, True)]}
+    )
+    assert twice == {"B": [(noon, noon + 60), (noon + 120, None)]}
 
 
 def test_turn_attribution_adds_up_with_unlogged_spend_and_open_links() -> None:
