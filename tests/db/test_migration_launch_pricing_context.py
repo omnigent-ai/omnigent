@@ -252,11 +252,15 @@ def test_startup_recovers_an_interrupted_pricing_reference_upgrade(
             stopped_after_ddl.append(statement)
             raise MigrationInterrupted("Stopped after the database accepted the column DDL")
 
+    baseline_revision = None
     try:
-        _migrate(db_uri, engine, "downgrade", _REVISION)
-        assert _get_current_db_revision(engine) == _REVISION
-        if interruption == "after-ddl":
-            _migrate(db_uri, engine, "downgrade", _PREVIOUS)
+        # Keep unrelated schema branches applied while isolating this upgrade.
+        _migrate(db_uri, engine, "downgrade", f"{_REVISION}@-1")
+        baseline_revision = _get_current_db_revision(engine)
+        assert isinstance(baseline_revision, str)
+        assert _COLUMN not in {column["name"] for column in sa.inspect(engine).get_columns(_TABLE)}
+        if interruption == "committed-ddl":
+            _migrate(db_uri, engine, "upgrade", _REVISION)
         with engine.begin() as connection:
             connection.execute(
                 sa.text(
@@ -271,7 +275,12 @@ def test_startup_recovers_an_interrupted_pricing_reference_upgrade(
                     {"context": context_id, "id": _SESSION_ID},
                 )
         if interruption == "committed-ddl":
-            _migrate(db_uri, engine, "stamp", _PREVIOUS)
+            # The column committed, but its branch marker did not.
+            with engine.begin() as connection:
+                connection.execute(
+                    sa.text("DELETE FROM alembic_version WHERE version_num = :revision"),
+                    {"revision": _REVISION},
+                )
         else:
             sa.event.listen(engine, "after_cursor_execute", interrupt_after_ddl)
             try:
@@ -280,7 +289,7 @@ def test_startup_recovers_an_interrupted_pricing_reference_upgrade(
             finally:
                 sa.event.remove(engine, "after_cursor_execute", interrupt_after_ddl)
             assert len(stopped_after_ddl) == 1
-        assert _get_current_db_revision(engine) == _PREVIOUS
+        assert _get_current_db_revision(engine) == baseline_revision
         column_survived = _COLUMN in {
             column["name"] for column in sa.inspect(engine).get_columns(_TABLE)
         }
@@ -320,7 +329,7 @@ def test_startup_recovers_an_interrupted_pricing_reference_upgrade(
             ),
         )
     finally:
-        if _get_current_db_revision(engine) == _PREVIOUS:
+        if baseline_revision is not None and _get_current_db_revision(engine) == baseline_revision:
             present = _COLUMN in {
                 column["name"] for column in sa.inspect(engine).get_columns(_TABLE)
             }
@@ -334,7 +343,9 @@ def test_startup_preserves_an_incompatible_existing_pricing_reference(
 ) -> None:
     engine = get_or_create_engine(db_uri)
     head = _get_head_db_revision(db_uri)
-    _migrate(db_uri, engine, "downgrade", _PREVIOUS)
+    _migrate(db_uri, engine, "downgrade", f"{_REVISION}@-1")
+    baseline_revision = _get_current_db_revision(engine)
+    assert isinstance(baseline_revision, str)
     value = 17 if incompatible == "wrong-type" else _SESSION_ID
     statements: list[str] = []
 
@@ -342,7 +353,7 @@ def test_startup_preserves_an_incompatible_existing_pricing_reference(
         statements.append(statement)
 
     try:
-        assert _get_current_db_revision(engine) == _PREVIOUS
+        assert _get_current_db_revision(engine) == baseline_revision
         assert _COLUMN not in {column["name"] for column in sa.inspect(engine).get_columns(_TABLE)}
         with engine.connect() as connection:
             if engine.dialect.name == "cockroachdb":
@@ -365,7 +376,7 @@ def test_startup_preserves_an_incompatible_existing_pricing_reference(
         assert column["nullable"] is (incompatible != "not-null")
         if incompatible == "wrong-type":
             assert isinstance(column["type"], sa.Integer)
-        assert _get_current_db_revision(engine) == _PREVIOUS
+        assert _get_current_db_revision(engine) == baseline_revision
         with engine.begin() as connection:
             connection.execute(
                 sa.text(
@@ -388,7 +399,7 @@ def test_startup_preserves_an_incompatible_existing_pricing_reference(
             statement.lstrip().upper().startswith(("ALTER TABLE", "UPDATE "))
             for statement in statements
         )
-        assert _get_current_db_revision(engine) == _PREVIOUS
+        assert _get_current_db_revision(engine) == baseline_revision
         with engine.connect() as connection:
             assert (
                 connection.scalar(
@@ -418,5 +429,34 @@ def test_startup_preserves_an_incompatible_existing_pricing_reference(
                 with operation.batch_alter_table(_TABLE) as batch:
                     batch.drop_column(_COLUMN)
                 connection.commit()
-        _migrate(db_uri, engine, "stamp", _PREVIOUS)
+        _migrate(db_uri, engine, "stamp", baseline_revision)
+        _migrate(db_uri, engine, "upgrade", head)
+
+
+def test_startup_recovers_known_branch_heads_before_the_merge_revision(db_uri: str) -> None:
+    engine = get_or_create_engine(db_uri)
+    head = _get_head_db_revision(db_uri)
+    context_id = bytes.fromhex("fedcba9876543210fedcba9876543210")
+    try:
+        _migrate(db_uri, engine, "downgrade", _REVISION)
+        branches = _get_current_db_revision(engine)
+        assert isinstance(branches, tuple) and _REVISION in branches
+        with engine.begin() as connection:
+            connection.execute(
+                sa.text(
+                    f"INSERT INTO {_TABLE} (workspace_id, id, kind, {_COLUMN}) "
+                    "VALUES (0, :id, 1, :context)"
+                ),
+                {"id": _SESSION_ID, "context": context_id},
+            )
+        _initialize_or_verify_schema(engine, db_uri)
+        assert _get_current_db_revision(engine) == head
+        with engine.connect() as connection:
+            assert (
+                connection.scalar(
+                    sa.text(f"SELECT {_COLUMN} FROM {_TABLE} WHERE id = :id"), {"id": _SESSION_ID}
+                )
+                == context_id
+            )
+    finally:
         _migrate(db_uri, engine, "upgrade", head)

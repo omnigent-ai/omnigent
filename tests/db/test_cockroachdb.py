@@ -13,6 +13,7 @@ from omnigent.db.cockroachdb import (
     _CRDB_BOOTSTRAP_MARKER_TABLE,
     _CRDB_BOOTSTRAP_MARKER_TOKEN,
     CRDB_BASELINE_REVISION,
+    _crdb_revision_is_supported,
     _crdb_server_version,
     _prepare_crdb_schema_transaction,
 )
@@ -24,6 +25,20 @@ from omnigent.db.utils import (
     get_or_create_engine,
     is_cockroachdb,
 )
+
+
+@pytest.mark.parametrize(
+    ("branches", "supported"),
+    [
+        (("3fd40a1aedd8", "c51f8d9a27b6"), True),
+        (("8a4f1e9c2b07", "c51f8d9a27b6"), False),
+    ],
+)
+def test_cockroachdb_requires_every_branch_above_its_baseline(
+    branches: tuple[str, ...], supported: bool
+) -> None:
+    uri = "sqlite://"
+    assert _crdb_revision_is_supported(uri, branches, _get_head_db_revision(uri)) is supported
 
 
 def _crdb_engine(db_uri: str) -> Engine:
