@@ -20,6 +20,7 @@ import { type ReactNode, useLayoutEffect } from "react";
 import { Conversation, ConversationContent } from "@/components/ai-elements/conversation";
 import {
   BubbleView,
+  bubbleKey,
   buildUndeliveredBubbles,
   ConversationScrollRefBridge,
   containsMermaidDiagram,
@@ -1167,6 +1168,45 @@ describe("UserBubble long-prompt collapse", () => {
     fireEvent.click(screen.getByRole("button", { name: "Show less" }));
     restored.unmount();
     render(scoped("first-session"));
+    expect(screen.getByRole("button", { name: "Show more" })).toBeInTheDocument();
+  });
+
+  it.each([
+    ["confirmation", "confirmed-session", "confirmed-session", false],
+    ["session creation before confirmation", "temp:new-session", "created-session", true],
+    ["session creation with confirmation", "temp:new-session", "created-session", false],
+  ])("retains a disclosure choice through %s", (_case, initialSession, session, promoteFirst) => {
+    const pending = { ...userBubble(LONG_TEXT), pending: true };
+    const committed = {
+      ...pending,
+      itemId: `${pending.itemId}-confirmed`,
+      stableKey: pending.itemId,
+      pending: false,
+    };
+    messageHeights.set(pending.itemId, 400);
+    messageHeights.set(committed.itemId, 400);
+    const scoped = (sessionId: string, bubble: Extract<Bubble, { kind: "user" }>) => (
+      <ConversationScopeContext.Provider value={sessionId}>
+        <BubbleView key={bubbleKey(bubble)} bubble={bubble} />
+      </ConversationScopeContext.Provider>
+    );
+    const view = render(scoped(initialSession, pending));
+    fireEvent.click(screen.getByRole("button", { name: "Show more" }));
+    if (promoteFirst) {
+      view.rerender(scoped(session, pending));
+      expect(screen.getByRole("button", { name: "Show less" })).toBeInTheDocument();
+    }
+    view.rerender(scoped(session, committed));
+    expect(screen.getByRole("button", { name: "Show less" })).toBeInTheDocument();
+    expect(screen.getByTestId("message-bubble")).toHaveTextContent(TAIL);
+    view.unmount();
+
+    const persisted = { ...committed, stableKey: undefined };
+    const restored = render(scoped(session, persisted));
+    expect(screen.getByRole("button", { name: "Show less" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Show less" }));
+    restored.unmount();
+    render(scoped(session, persisted));
     expect(screen.getByRole("button", { name: "Show more" })).toBeInTheDocument();
   });
 

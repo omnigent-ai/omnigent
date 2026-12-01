@@ -1149,6 +1149,7 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
     sessionId,
     bubble.itemId,
     renderedText,
+    bubble.stableKey ?? (bubble.pending ? bubble.itemId : undefined),
   );
   const messageTextId = useId();
   // Another session's message reaches the agent as plain input, and attachments or a reply

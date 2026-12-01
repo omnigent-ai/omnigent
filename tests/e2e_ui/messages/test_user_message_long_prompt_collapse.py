@@ -12,6 +12,8 @@ Selectors:
 
 from __future__ import annotations
 
+import re
+
 from playwright.sync_api import Page, expect
 
 _COMPOSER_PLACEHOLDER = "Send a message…"
@@ -52,6 +54,17 @@ def test_long_user_prompt_collapses_by_default(
     # Collapse button must NOT be visible while still collapsed.
     collapse_btn = bubble.get_by_role("button", name="Show less", exact=True)
     expect(collapse_btn).not_to_be_visible()
+    preview = bubble.get_by_test_id("user-message-preview")
+    geometry = preview.evaluate(
+        """element => ({
+            height: element.getBoundingClientRect().height,
+            lineHeight: parseFloat(getComputedStyle(element).lineHeight),
+            contentHeight: element.firstElementChild.scrollHeight,
+        })"""
+    )
+    assert abs(geometry["height"] - 15 * geometry["lineHeight"]) <= 1
+    assert geometry["contentHeight"] > geometry["height"]
+    expect(preview).to_have_css("mask-image", re.compile(r"linear-gradient"))
 
 
 def test_long_user_prompt_expands_on_click(

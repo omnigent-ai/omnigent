@@ -207,7 +207,7 @@ def test_large_message_fallback_keeps_message_font_size(
     viewports = [(390, 844), (844, 390)] if touch else [(1280, 844)]
     page.set_viewport_size({"width": viewports[0][0], "height": viewports[0][1]})
     page.goto(chat.url)
-    page.get_by_role("button", name=re.compile(r"^Show full prompt")).click()
+    page.locator('[data-role="user"]').get_by_role("button", name="Show more", exact=True).click()
     for width, height in viewports:
         page.set_viewport_size({"width": width, "height": height})
         assert page.evaluate("matchMedia('(pointer: coarse)').matches") is touch

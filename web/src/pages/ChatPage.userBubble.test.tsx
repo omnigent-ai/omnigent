@@ -1049,11 +1049,15 @@ describe("UserBubble command tint", () => {
   it("renders a tinted command with raw HTML args like the untinted text", () => {
     const text = "/team <details>more</details>";
     const plain = renderScoped(userBubble(text), null);
-    const untinted = screen.getByTestId("user-message-content").innerHTML;
+    const untinted = screen
+      .getByTestId("user-message-preview")
+      .querySelector("[data-user-message-content]")!.innerHTML;
     plain.unmount();
 
     renderScoped(userBubble(text), <PublishCommands />);
-    const tinted = screen.getByTestId("user-message-content").innerHTML;
+    const tinted = screen
+      .getByTestId("user-message-preview")
+      .querySelector("[data-user-message-content]")!.innerHTML;
     expect(tinted).toContain(TINTED_TEAM);
     expect(tinted.replace(TINTED_TEAM, "/team")).toBe(untinted);
     expect(screen.getByTestId("message-bubble")).toHaveTextContent(text);
