@@ -7,6 +7,7 @@ import re
 import uuid
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
+from datetime import datetime
 from itertools import batched
 from types import SimpleNamespace
 from typing import Any, cast
@@ -84,6 +85,8 @@ HUMAN_REQUEST_MAX = 100
 CC_WINDOW_SECONDS = 30 * 24 * 3600
 # Person-authored comments read per project when looking for cc's.
 CC_SCAN_MAX = 200
+# Newest first-stage tickets a person filed read per project when looking for untriaged ones.
+UNTRIAGED_SCAN_MAX = 200
 # Outputs ride along with a comment, so only these kinds count as new activity.
 NEW_COMMENT_KINDS = (EVENT_CODES["comment"], EVENT_CODES["execution"])
 NEW_UPDATE_KINDS = (EVENT_CODES["created"], EVENT_CODES["updated"])
@@ -275,6 +278,37 @@ def _has_needs_human(labels: Any) -> bool:
     return isinstance(labels, list) and any(
         isinstance(label, dict) and label.get("key") == NEEDS_HUMAN_LABEL for label in labels
     )
+
+
+def _wake_at(value: Any) -> float | None:
+    """The time in a ``waiting`` label, ``<ISO-8601 time with offset> <note>``, if it has one."""
+    when = (value if isinstance(value, str) else "").strip().partition(" ")[0]
+    try:
+        parsed = datetime.fromisoformat(when)
+    except ValueError:
+        return None
+    return parsed.timestamp() if parsed.tzinfo is not None else None
+
+
+def _untriaged_since(row: SqlProjectTicket, now: int) -> int | None:
+    """Since when a first-stage ticket has waited for someone to pick it up, or None.
+
+    ``None`` while it has an ``assignee``, an open ``needs-human`` ask or a ``waiting``
+    wake-up still to come. The first stage has no wake-ups, so a passed one counts from
+    its time.
+    """
+    since = row.created_at
+    for label in row.labels if isinstance(row.labels, list) else []:
+        key = label.get("key") if isinstance(label, dict) else None
+        value = label.get("value") if isinstance(label, dict) else None
+        if key == NEEDS_HUMAN_LABEL or (key == "assignee" and (value or "").strip()):
+            return None
+        if key == "waiting":
+            wake_at = _wake_at(value)
+            if wake_at is not None and wake_at > now:
+                return None
+            since = max(since, int(wake_at or 0))
+    return since
 
 
 def _needs_human_value(labels: Any) -> str | None:
@@ -1994,6 +2028,100 @@ class ProjectTicketStore:
                         )[:500],
                     }
         return builtins.list(entries.values())
+
+    @staticmethod
+    def _untriaged_rows(
+        session: Session, project: SqlProject, *, before: int
+    ) -> builtins.list[tuple[SqlProjectTicket, str | None, int]]:
+        """The project's tickets untriaged since *before* or earlier, newest first.
+
+        Untriaged: a person filed it (no session or agent made its created event) and it
+        is still in the first stage with nobody on it (see :func:`_untriaged_since`).
+        Each comes with who filed it and since when it has waited.
+        """
+        created = aliased(SqlProjectTicketEvent)
+        ticket = SqlProjectTicket
+        rows = session.execute(
+            select(ticket, created.user_id)
+            .join(
+                created,
+                and_(
+                    created.workspace_id == ticket.workspace_id,
+                    created.project_id == ticket.project_id,
+                    created.ticket_id == ticket.id,
+                    created.position == 0,
+                ),
+            )
+            .where(
+                ticket.workspace_id == project.workspace_id,
+                ticket.project_id == project.id,
+                ticket.stage_id == _stages(project).stages[0].id,
+                ticket.created_at <= before,
+                created.kind == EVENT_CODES["created"],
+                created.session_id.is_(None),
+                created.agent_id.is_(None),
+            )
+            .order_by(ticket.created_at.desc(), ticket.id.desc())
+            .limit(UNTRIAGED_SCAN_MAX)
+        ).all()
+        now = now_epoch()
+        found = []
+        for row, filer in rows:
+            since = _untriaged_since(row, now)
+            if since is not None and since <= before:
+                found.append((row, filer, since))
+        return found
+
+    def untriaged(
+        self, project_id: str, *, user_id: str | None, before: int
+    ) -> builtins.list[dict[str, Any]]:
+        """Tickets people filed that nobody has picked up since *before* or earlier."""
+        with self._session("list_untriaged_tickets") as session:
+            project = self._project(session, project_id, user_id)
+            return [
+                _ticket(row) for row, _, _ in self._untriaged_rows(session, project, before=before)
+            ]
+
+    def triage_requests(
+        self, *, user_id: str | None, before: int
+    ) -> builtins.list[dict[str, Any]]:
+        """Untriaged tickets on the viewer's own projects, as Inbox entries with reason ``triage``.
+
+        Only projects with a router count: without one, nobody is meant to pick tickets up.
+        """
+        owned = SqlProject.user_id.is_(None) if user_id is None else SqlProject.user_id == user_id
+        entries: builtins.list[dict[str, Any]] = []
+        with self._session("list_viewer_triage_requests") as session:
+            projects = session.scalars(
+                select(SqlProject).where(
+                    SqlProject.workspace_id == current_workspace_id(),
+                    owned,
+                    SqlProject.id.in_(accessible_project_ids(user_id)),
+                )
+            ).all()
+            for project in projects:
+                rows = self._untriaged_rows(session, project, before=before)
+                if not rows or _orchestrator_session_id(session, project) is None:
+                    continue
+                stage = _stage_snapshot(_stages(project).stages[0])
+                entries.extend(
+                    {
+                        "project_id": project.id,
+                        "project_name": project.name,
+                        "ticket_id": row.id,
+                        "title": row.title,
+                        "stage": stage,
+                        "reason": "triage",
+                        "responders": [user_id] if user_id is not None else [],
+                        "ask_position": 0,
+                        "raised_at": since,
+                        "raised_by_session_id": None,
+                        "raised_by_user_id": filer,
+                        "question": row.description[:500] or None,
+                    }
+                    for row, filer, since in rows
+                )
+        return entries
 
     def _ask_routing(
         self, session: Session, routing_project: Any, ticket: SqlProjectTicket

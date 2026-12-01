@@ -22,7 +22,9 @@ orchestrator and:
   queued message has waited ``lead_response_minutes`` while it sat idle, the
   loop restarts it, then rolls it over, or restores a deleted one;
 - gives the lead a short periodic review turn every ``review_hours`` when the
-  board changed since the last one.
+  board changed since the last one;
+- wakes the lead once about tickets people filed that are still untriaged a few
+  minutes later (see :mod:`omnigent.server.ticket_triage`).
 
 Settings live in project config ``reliability`` (see :func:`settings`). A stage
 whose ``stage_minutes`` is 0 or false gets no stall ladder, for stages like
@@ -52,6 +54,7 @@ from omnigent.entities.project_ticket import (
     UpdateTicket,
 )
 from omnigent.server import project_memory_review as memory_review
+from omnigent.server import ticket_triage
 from omnigent.server.project_identities import ORCHESTRATOR_IDENTITY_ID
 from omnigent.server.project_memory_review import RoleReview
 from omnigent.server.project_router import (
@@ -359,6 +362,8 @@ class ProjectState:
     failing_automations: set[str] = field(default_factory=set)
     # Automations of the project the Lead was told stopped running when expected.
     overdue_automations: set[str] = field(default_factory=set)
+    # Untriaged tickets the Lead was woken about; dropped once they're picked up.
+    triage_woken: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -396,6 +401,7 @@ def _dump_ladders(state: dict[str, ProjectState]) -> dict[str, Any]:
             },
             "failing_automations": sorted(project.failing_automations),
             "overdue_automations": sorted(project.overdue_automations),
+            "triage_woken": sorted(project.triage_woken),
         }
         for project_id, project in state.items()
         if project.tickets
@@ -404,6 +410,7 @@ def _dump_ladders(state: dict[str, ProjectState]) -> dict[str, Any]:
         or project.memory_reviews
         or project.failing_automations
         or project.overdue_automations
+        or project.triage_woken
     }
 
 
@@ -448,6 +455,7 @@ def _load_ladders(now: float) -> dict[str, ProjectState]:
             overdue_automations = {
                 str(task_id) for task_id in entry.get("overdue_automations") or []
             }
+            triage_woken = {str(ticket_id) for ticket_id in entry.get("triage_woken") or []}
         except (AttributeError, KeyError, TypeError, ValueError):
             continue
         loaded[str(project_id)] = ProjectState(
@@ -458,6 +466,7 @@ def _load_ladders(now: float) -> dict[str, ProjectState]:
             memory_reviews=memory_reviews,
             failing_automations=failing_automations,
             overdue_automations=overdue_automations,
+            triage_woken=triage_woken,
         )
     return loaded
 
@@ -672,6 +681,7 @@ class ReliabilityLoop:
         stages = board.get("stages", [])
         if len(stages) < 2:
             return
+        await self._check_untriaged(project, state, stages[0]["name"], now)
         working = {stage["id"]: stage["name"] for stage in stages[1:-1]}
         ship_stage = ship_stage_id(stages)
         excluded = await router_session_ids(self.app, project)
@@ -1638,6 +1648,36 @@ class ReliabilityLoop:
             project.user_id,
         )
         state.ship_reminded[ticket["id"]] = updated
+
+    async def _check_untriaged(
+        self, project: Any, state: ProjectState, stage_name: str, now: float
+    ) -> None:
+        """Wake the router once about tickets people filed that nobody picked up in time."""
+        wake_s = ticket_triage.wake_seconds()
+        if wake_s <= 0:
+            state.triage_woken.clear()
+            return
+        untriaged = await asyncio.to_thread(
+            self._notifications.tickets.untriaged,
+            project.id,
+            user_id=project.user_id,
+            before=int(now - wake_s),
+        )
+        # A ticket picked up and later left untriaged again gets a fresh wake.
+        state.triage_woken &= {ticket["id"] for ticket in untriaged}
+        fresh = [ticket for ticket in untriaged if ticket["id"] not in state.triage_woken]
+        if not fresh:
+            return
+        router = await router_session_id(self.app, project)
+        if router is None:
+            return
+        oldest_first = sorted(fresh, key=lambda ticket: int(ticket.get("created_at") or 0))
+        await self._send(
+            router,
+            ticket_triage.wake_message(NOTE_PREFIX, oldest_first, stage_name, now),
+            project.user_id,
+        )
+        state.triage_woken.update(ticket["id"] for ticket in fresh)
 
     async def _maybe_review(
         self,

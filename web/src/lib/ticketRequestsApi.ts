@@ -12,9 +12,10 @@ export interface TicketRequest {
   /**
    * `"product-ok"` for a feature still awaiting a product approver; `"risk-ok"` for a
    * `risk` ticket still awaiting its sign-off; `"owner"` for other asks; `"cc"` when a
-   * person cc'd the viewer in a comment they haven't read yet.
+   * person cc'd the viewer in a comment they haven't read yet; `"triage"` when a ticket
+   * someone filed on the viewer's project still has nobody on it.
    */
-  reason: "product-ok" | "risk-ok" | "owner" | "cc" | "answered";
+  reason: "product-ok" | "risk-ok" | "owner" | "cc" | "answered" | "triage";
   /** "question" for a plain question to the viewer, "sign-off" for an approval. */
   ask_kind?: "question" | "sign-off";
   /** For `answered`: the viewer's answer and what became of it. */
@@ -25,7 +26,7 @@ export interface TicketRequest {
   ask_position: number | null;
   raised_at: number;
   raised_by_session_id: string | null;
-  /** The person who raised it, when a person rather than an agent did. */
+  /** The person who raised it, when a person rather than an agent did; for `triage`, who filed it. */
   raised_by_user_id?: string | null;
   /** The asking agent's latest comment, when it left one. */
   question: string | null;

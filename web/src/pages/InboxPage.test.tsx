@@ -32,6 +32,7 @@ import { NEW_SESSION_HANDOFF_PARAM, peekNewSessionHandoff } from "@/lib/newSessi
 import * as commentInboxHook from "@/hooks/useCommentInbox";
 import { resetLocalElicitationResolutionsForTests } from "@/lib/localElicitationResolutions";
 import * as sessionsApi from "@/lib/sessionsApi";
+import * as ticketRequestsApi from "@/lib/ticketRequestsApi";
 import {
   type AskUserQuestionDraft,
   askUserQuestionSignature,
@@ -94,6 +95,10 @@ vi.mock("@/hooks/useConversations", async (importActual) => ({
   }),
 }));
 vi.mock("@/hooks/useAutomationInbox", () => ({ useAutomationInbox: vi.fn() }));
+vi.mock("@/lib/ticketRequestsApi", async (importActual) => ({
+  ...(await importActual<typeof ticketRequestsApi>()),
+  listTicketRequests: vi.fn(),
+}));
 vi.mock("@/hooks/useProactiveInbox", () => ({ useProactiveInbox: vi.fn() }));
 // The settings query: `settings` undefined with `available` means still loading
 // or failed, which the page must not read as "no suggestions".
@@ -263,6 +268,11 @@ beforeEach(() => {
   );
   vi.mocked(sessionsApi.fetchSessionItemsPage).mockResolvedValue({ items: [], hasMore: false });
   vi.mocked(sessionsApi.postEvent).mockResolvedValue({ queued: true });
+  vi.mocked(ticketRequestsApi.listTicketRequests).mockResolvedValue({
+    data: [],
+    has_more: false,
+    is_complete: true,
+  });
 });
 
 afterEach(() => {
@@ -2238,5 +2248,42 @@ describe("InboxPage project filter", () => {
     expect(await screen.findByText("Alpha work")).toBeInTheDocument();
     expect(lastLocation.search).toBe("");
     expect(localStorage.getItem("omnigent:inbox-project")).toBeNull();
+  });
+});
+
+describe("untriaged tickets", () => {
+  it("lists a ticket nobody picked up as Needs triage that opens the ticket", async () => {
+    vi.mocked(ticketRequestsApi.listTicketRequests).mockResolvedValue({
+      data: [
+        {
+          project_id: "proj_1",
+          project_name: "zz-triage (throwaway)",
+          ticket_id: "ticket_1",
+          title: "Sync banner never clears",
+          stage: { id: "open", name: "Pending" },
+          reason: "triage",
+          responders: ["owner@example.com"],
+          ask_position: 0,
+          raised_at: 1_700_000_000,
+          raised_by_session_id: null,
+          raised_by_user_id: "ann.lee@example.com",
+          question: "The banner stays after the sync finishes.",
+        },
+      ],
+      has_more: false,
+      is_complete: true,
+    });
+    renderPage();
+
+    const card = await screen.findByTestId("inbox-ticket-triage");
+    expect(card).toHaveTextContent("Needs triage");
+    expect(card).toHaveTextContent("zz-triage (throwaway) · no assignee yet");
+    expect(screen.getByText(/1 needs triage/)).toBeInTheDocument();
+    expect(screen.queryByText(/needs your response/)).toBeNull();
+    fireEvent.click(within(card).getByRole("button", { name: /Sync banner never clears/ }));
+    expect(card).toHaveTextContent("Filed by Ann. Nobody has picked it up");
+    expect(card).toHaveTextContent("The banner stays after the sync finishes.");
+    const open = within(card).getByRole("link", { name: /Open ticket/ });
+    expect(open.getAttribute("href")).toContain("ticket_1");
   });
 });

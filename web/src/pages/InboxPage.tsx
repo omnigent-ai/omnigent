@@ -42,7 +42,8 @@
  * what clears an approval.
  */
 
-import { personFirstName } from "@/projectHome/TicketActor";
+import { getCurrentUserId } from "@/lib/identity";
+import { personFirstName, personLabel } from "@/projectHome/TicketActor";
 import type { AutomationFailure } from "@/lib/scheduledTasksApi";
 import { describeRunFailure } from "@/lib/scheduleText";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -483,12 +484,17 @@ export function InboxPage() {
     automationInbox.items.length +
     proactiveInbox.items.length;
   const ticketCcs = ticketRequests.items.filter((item) => item.reason === "cc");
-  const ticketAsks = openTicketRequests.filter((item) => item.reason !== "cc");
+  const ticketTriage = ticketRequests.items.filter((item) => item.reason === "triage");
+  const ticketAsks = openTicketRequests.filter(
+    (item) => item.reason !== "cc" && item.reason !== "triage",
+  );
   const summary = [
     ticketAsks.length > 0 &&
       (ticketAsks.length === 1
         ? "1 ticket needs your response"
         : `${ticketAsks.length} tickets need your response`),
+    ticketTriage.length > 0 &&
+      (ticketTriage.length === 1 ? "1 needs triage" : `${ticketTriage.length} need triage`),
     ticketCcs.length > 0 && (ticketCcs.length === 1 ? "1 cc" : `${ticketCcs.length} cc's`),
     items.length > 0 && (items.length === 1 ? "1 approval" : `${items.length} approvals`),
     commentInbox.items.length > 0 &&
@@ -519,7 +525,7 @@ export function InboxPage() {
   const tabEntries: InboxEntry[] = [
     ...visibleTicketRequests.map((item) => ({
       kind: "ticket" as const,
-      key: `ticket:${item.reason === "cc" || item.reason === "answered" ? `${item.reason}:` : ""}${item.project_id}:${item.ticket_id}`,
+      key: `ticket:${item.reason === "cc" || item.reason === "answered" || item.reason === "triage" ? `${item.reason}:` : ""}${item.project_id}:${item.ticket_id}`,
       at: item.raised_at,
       item,
     })),
@@ -853,6 +859,48 @@ export function InboxPage() {
             </Button>
             <Button asChild size="xs" className={PRIMARY_ACTION}>
               <Link to={ticketLocation(item, item.ask_position)} componentId="inbox.ticket_cc.open">
+                Open ticket <ArrowRightIcon className="size-3.5" />
+              </Link>
+            </Button>
+          </InboxActions>
+        </InboxCard>
+      );
+    }
+    if (entry.kind === "ticket" && entry.item.reason === "triage") {
+      const { item } = entry;
+      const filer = item.raised_by_user_id
+        ? personLabel(item.raised_by_user_id, getCurrentUserId())
+        : "someone";
+      return (
+        <InboxCard
+          key={entry.key}
+          testId="inbox-ticket-triage"
+          dataKind="ticket"
+          tile={<KindTile icon={InboxIcon} tone="yellow" />}
+          kindLabel="Needs triage"
+          title={item.title}
+          preview={`${item.project_name} · no assignee yet`}
+          at={entry.at}
+          unread
+          expanded={expanded}
+          onToggle={onToggle}
+        >
+          <p className="text-ui font-medium">{item.title}</p>
+          <p className="text-sm text-muted-foreground">
+            {item.project_name} · {item.stage.name}
+          </p>
+          {item.question && (
+            <p className="line-clamp-3 text-ui whitespace-pre-wrap text-muted-foreground">
+              {item.question}
+            </p>
+          )}
+          <p className="text-sm text-muted-foreground">
+            Filed by {filer}. Nobody has picked it up: it's still in {item.stage.name} with no
+            assignee. This clears once it has one or moves on.
+          </p>
+          <InboxActions>
+            <Button asChild size="xs" className={PRIMARY_ACTION}>
+              <Link to={ticketLocation(item)} componentId="inbox.ticket_triage.open">
                 Open ticket <ArrowRightIcon className="size-3.5" />
               </Link>
             </Button>

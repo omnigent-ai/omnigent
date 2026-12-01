@@ -78,9 +78,14 @@ class FakeTickets:
         self.tickets, self.links = tickets, links
         self.notes: list[tuple[str, str]] = []
         self.events_by_ticket: dict[str, list[dict[str, Any]]] = {}
+        # Tickets people filed that nobody picked up, as the store finds them.
+        self.untriaged_tickets: list[dict[str, Any]] = []
 
     def list(self, project_id: str, **_: Any) -> dict[str, Any]:
         return {"stages": STAGES, "data": self.tickets}
+
+    def untriaged(self, project_id: str, *, before: int, **_: Any) -> list[dict[str, Any]]:
+        return [t for t in self.untriaged_tickets if t["created_at"] <= before]
 
     def sessions(self, project_id: str, ticket_id: str, **_: Any) -> dict[str, Any]:
         return {"data": [{"session_id": sid} for sid in self.links.get(ticket_id, [])]}
@@ -1019,3 +1024,38 @@ async def test_with_project_memory_off_branches_are_left_alone(world) -> None:
     # Not asked, merged or archived: it comes back when the project turns memory back on.
     assert world.inputs.sent == [] and not idle.archived
     assert branches.BRANCH_RETIRED_LABEL not in idle.labels
+
+
+async def test_a_ticket_nobody_picked_up_wakes_the_lead_once_across_a_restart(
+    world, monkeypatch
+) -> None:
+    untriaged = {"id": "t9", "title": "Beta", "stage_id": "open", "labels": [], "created_at": 0}
+    world.tickets.untriaged_tickets = [untriaged]
+
+    def triage_turns() -> list[tuple[str, str]]:
+        return [(sid, text) for sid, text in world.inputs.sent if "still untriaged" in text]
+
+    await world.loop.check_project("p1", None, now=4 * MINUTE)
+    assert triage_turns() == []
+    await world.loop.check_project("p1", None, now=5 * MINUTE + 1)
+    [(session_id, text)] = triage_turns()
+    assert session_id == "lead"
+    assert '"Beta" (`t9`), filed 5 min ago: no assignee and no kind' in text
+    assert "still untriaged in Pending" in text and "owner's Inbox" in text
+    await world.loop.check_project("p1", None, now=7 * MINUTE)
+    restarted = world.new_loop()  # a new server process reads the saved state
+    await restarted.check_project("p1", None, now=9 * MINUTE)
+    assert len(triage_turns()) == 1
+
+    # Picked up, then left untriaged again: the Lead hears about it again.
+    world.tickets.untriaged_tickets = []
+    await restarted.check_project("p1", None, now=10 * MINUTE)
+    world.tickets.untriaged_tickets = [untriaged]
+    await restarted.check_project("p1", None, now=11 * MINUTE)
+    assert len(triage_turns()) == 2
+
+    # Off: no wake.
+    monkeypatch.setenv("OMNIGENT_TICKET_TRIAGE_WAKE_SECONDS", "0")
+    world.tickets.untriaged_tickets = [{**untriaged, "id": "t10"}]
+    await restarted.check_project("p1", None, now=20 * MINUTE)
+    assert len(triage_turns()) == 2

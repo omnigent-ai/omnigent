@@ -1,5 +1,13 @@
+import time
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
+import pytest
+from sqlalchemy import update
+from sqlalchemy.orm import Session
+
+from omnigent.db.db_models import SqlProjectTicket
+from omnigent.db.utils import get_or_create_engine
 from omnigent.entities.project_ticket import (
     CommentOnTicket,
     CreateTicket,
@@ -7,6 +15,7 @@ from omnigent.entities.project_ticket import (
     UpdateTicket,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.project_ticket_store import ProjectTicketStore
 from tests.server.routes.test_projects_crud import ALICE, BOB, _as_user
 from tests.server.routes.test_projects_crud import multi_user_app as multi_user_app
@@ -641,3 +650,106 @@ async def test_an_answer_keeps_a_receipt_of_what_became_of_it(multi_user_client,
     store.comment(project["id"], ticket["id"], CommentOnTicket(text="On it"), worker)
     got = await receipt()
     assert got["delivery"] == "replied" and got["replied_by_session_id"] == worker.session_id
+
+
+def _filed_at(db_uri: str, ticket_id: str, created_at: int) -> None:
+    """Backdate a ticket, as if it were filed at *created_at*."""
+    with Session(get_or_create_engine(db_uri)) as session:
+        session.execute(
+            update(SqlProjectTicket)
+            .where(SqlProjectTicket.id == ticket_id)
+            .values(created_at=created_at)
+        )
+        session.commit()
+
+
+async def test_a_ticket_nobody_picks_up_reaches_the_owners_inbox_until_triaged(
+    multi_user_client, db_uri, monkeypatch
+):
+    client = multi_user_client
+    projects = SqlAlchemyProjectStore(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    project = projects.create(uuid4().hex, "zz-triage (throwaway)", ALICE)
+    projects.add_share(project.id, BOB, user_id=ALICE)
+    lead = conversations.create_conversation(project_id=project.id).id
+    projects.set_main_session(project.id, lead, user_id=ALICE)
+    # Without a router, nobody is meant to pick tickets up.
+    no_lead = projects.create(uuid4().hex, "zz-no-lead (throwaway)", ALICE)
+    store = ProjectTicketStore(db_uri)
+    now = int(time.time())
+
+    def wake(minutes: int) -> str:
+        return (datetime.now(UTC) + timedelta(minutes=minutes)).isoformat() + " look again"
+
+    cases = {
+        "Untriaged": (project.id, TicketActor(BOB), [], 20),
+        "Blank assignee": (project.id, TicketActor(ALICE), [{"key": "assignee"}], 20),
+        "Wait passed": (
+            project.id,
+            TicketActor(ALICE),
+            [{"key": "waiting", "value": wake(-30)}],
+            40,
+        ),
+        "Just filed": (project.id, TicketActor(BOB), [], 2),
+        "Wait just passed": (
+            project.id,
+            TicketActor(ALICE),
+            [{"key": "waiting", "value": wake(-3)}],
+            40,
+        ),
+        "Parked": (project.id, TicketActor(ALICE), [{"key": "waiting", "value": wake(60)}], 40),
+        "Assigned": (
+            project.id,
+            TicketActor(ALICE),
+            [{"key": "assignee", "value": "Platform Engineer"}],
+            20,
+        ),
+        "Asked": (project.id, TicketActor(BOB), [{"key": "needs-human"}], 20),
+        "Agent filed": (project.id, TicketActor(ALICE, lead, uuid4().hex), [], 20),
+        "No lead": (no_lead.id, TicketActor(ALICE), [], 20),
+    }
+    ids = {}
+    for title, (project_id, actor, labels, minutes_ago) in cases.items():
+        ticket = store.create(project_id, CreateTicket(title=title, labels=labels), actor)
+        _filed_at(db_uri, ticket["id"], now - minutes_ago * 60)
+        ids[title] = ticket["id"]
+
+    async def triage(user: str) -> dict[str, dict]:
+        response = await client.get(PATH, headers=_as_user(user))
+        assert response.status_code == 200, response.text
+        return {
+            item["title"]: item for item in response.json()["data"] if item["reason"] == "triage"
+        }
+
+    owner = await triage(ALICE)
+    assert sorted(owner) == ["Blank assignee", "Untriaged", "Wait passed"]
+    assert owner["Untriaged"]["raised_by_user_id"] == BOB
+    assert owner["Untriaged"]["responders"] == [ALICE]
+    assert owner["Untriaged"]["stage"]["id"] == "open"
+    # A passed wake-up counts from its time, not from when the ticket was filed.
+    assert owner["Wait passed"]["raised_at"] == pytest.approx(now - 30 * 60, abs=5)
+    # Only the owner gets it, not the member who filed it.
+    assert await triage(BOB) == {}
+    # The loop wakes the Lead sooner, about the same kind of ticket.
+    soon = store.untriaged(project.id, user_id=ALICE, before=now - 5 * 60)
+    assert sorted(ticket["title"] for ticket in soon) == [
+        "Blank assignee",
+        "Untriaged",
+        "Wait passed",
+    ]
+
+    base = f"/v1/projects/{project.id}/tickets"
+    assigned = await client.patch(
+        f"{base}/{ids['Untriaged']}",
+        json={"labels": [{"key": "assignee", "value": "Platform Engineer"}]},
+        headers=_as_user(ALICE),
+    )
+    assert assigned.status_code == 200, assigned.text
+    moved = await client.patch(
+        f"{base}/{ids['Wait passed']}", json={"stage_id": "in_progress"}, headers=_as_user(ALICE)
+    )
+    assert moved.status_code == 200, moved.text
+    assert sorted(await triage(ALICE)) == ["Blank assignee"]
+
+    monkeypatch.setenv("OMNIGENT_TICKET_TRIAGE_INBOX_SECONDS", "0")
+    assert await triage(ALICE) == {}
