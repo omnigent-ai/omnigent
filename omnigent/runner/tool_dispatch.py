@@ -1920,10 +1920,7 @@ async def _send_to_in_flight_child(
 
     # A steered turn's result must wake the parent even if it completes during
     # the post, so lift an interrupt's wake suppression first.
-    steered = _subagent_work.get_subagent_work(child_session_id)
-    restore_suppression = steered is not None and steered.wake_suppressed
-    if steered is not None:
-        steered.wake_suppressed = False
+    steered = _subagent_work.begin_subagent_steer(child_session_id)
     # Post first — before any register/stamp — so a failure leaves the live
     # turn's tracking untouched (nothing to roll back, never a teardown).
     failure: str | None = None
@@ -1939,9 +1936,11 @@ async def _send_to_in_flight_child(
     else:
         if msg_resp.status_code >= 400:
             failure = f"{msg_resp.status_code} {msg_resp.text[:200]}"
+    finally:
+        # A cancelled post may still have been delivered, so it counts as posted.
+        if steered is not None:
+            _subagent_work.finish_subagent_steer(steered, posted=failure is None)
     if failure is not None:
-        if steered is not None and restore_suppression:
-            steered.wake_suppressed = True
         return f"Error: failed to steer in-flight sub-agent {agent!r} title {title!r}: {failure}"
     async with _subagent_work.in_flight_send_lock(child_session_id):
         entry = _subagent_work.get_subagent_work(child_session_id)

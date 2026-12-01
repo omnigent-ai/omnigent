@@ -156,6 +156,9 @@ class _SubagentWorkEntry:
         when no turn-start report is awaited.
     :param wake_suppressed: Whether the parent's interrupt cancelled this
         dispatch, so its result reaches the inbox without waking the parent.
+    :param steers_in_flight: Steering posts to this child still awaiting a response.
+    :param restore_wake_suppression: Whether the in-flight steers lifted an
+        interrupt's suppression that must return if none of them is posted.
     """
 
     parent_session_id: str
@@ -178,6 +181,8 @@ class _SubagentWorkEntry:
     awaiting_child_start_since: float | None = None
     native_acceptance: NativeTurnAcceptance | None = None
     wake_suppressed: bool = False
+    steers_in_flight: int = 0
+    restore_wake_suppression: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -715,6 +720,39 @@ def suppress_running_subagent_wakes(parent_session_id: str) -> list[str]:
         entry.wake_suppressed = True
         child_session_ids.append(entry.child_session_id)
     return child_session_ids
+
+
+def begin_subagent_steer(child_session_id: str) -> _SubagentWorkEntry | None:
+    """
+    Let a steered child's result wake its parent while the steering message is posted.
+
+    :param child_session_id: Steered child session id, e.g. ``"conv_child456"``.
+    :returns: The tracked work entry to pass to :func:`finish_subagent_steer`,
+        or ``None`` if the child is not tracked.
+    """
+    entry = _subagent_work_by_child.get(child_session_id)
+    if entry is None:
+        return None
+    if entry.wake_suppressed:
+        entry.restore_wake_suppression = True
+        entry.wake_suppressed = False
+    entry.steers_in_flight += 1
+    return entry
+
+
+def finish_subagent_steer(entry: _SubagentWorkEntry, *, posted: bool) -> None:
+    """
+    Settle one steer, restoring lifted suppression once no overlapping steer was posted.
+
+    :param entry: Entry returned by :func:`begin_subagent_steer`.
+    :param posted: Whether the server accepted this steering message.
+    """
+    entry.steers_in_flight -= 1
+    if posted:
+        entry.restore_wake_suppression = False
+    elif entry.steers_in_flight == 0 and entry.restore_wake_suppression:
+        entry.restore_wake_suppression = False
+        entry.wake_suppressed = True
 
 
 async def interrupt_subagent_sessions(

@@ -1560,7 +1560,7 @@ async def test_parent_interrupt_stops_running_subagents_from_waking_it(
         child_session_id=child_id,
         agent="researcher",
         title="scan",
-    )
+    ).status = "running"
     try:
         async with _runner_client(app) as client:
             resp = await client.post(f"/v1/sessions/{parent_id}/events", json=interrupt)
