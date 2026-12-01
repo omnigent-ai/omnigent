@@ -1797,16 +1797,19 @@ describe("grid cell composer shares its session's draft", () => {
         onSend={onSend}
       />,
     );
-    expect(screen.getByPlaceholderText("Reply about this gadget...")).toHaveValue("From the dock");
+    const input = screen.getByPlaceholderText("Reply about this gadget...");
+    expect(input).toHaveValue("From the dock");
+    fireEvent.change(input, { target: { value: "From the dock, edited" } });
+    expect(getSessionDraft(childId)?.text).toBe("From the dock, edited");
 
     fireEvent.click(screen.getByTestId("side-chat-send"));
 
-    expect(send).toHaveBeenCalledExactlyOnceWith("From the dock", "agent_side", undefined, {
+    expect(send).toHaveBeenCalledExactlyOnceWith("From the dock, edited", "agent_side", undefined, {
       pinnedConversationId: childId,
     });
     expect(onSend).toHaveBeenCalledOnce();
+    expect(useChatStore.getState().sideChatComposers[dockKey]).toBeUndefined();
     expect(getSessionDraft(childId)).toBeUndefined();
-    expect(useChatStore.getState().sideChatComposers[gridCellComposerKey(childId)]).toBeUndefined();
   });
 
   it("sends a pasted chip's file with the cell's message, directly", () => {

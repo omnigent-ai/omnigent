@@ -12,9 +12,14 @@ import {
   useGadgetReplyDock,
 } from "./gadgetReplyDock";
 
-const entry = vi.hoisted(() => ({
-  state: { sessionStatus: "idle", status: "idle" } as { sessionStatus: string; status: string },
-}));
+interface EntryState {
+  sessionStatus: string;
+  status: string;
+  failedSendDraft: unknown;
+}
+const IDLE: EntryState = { sessionStatus: "idle", status: "idle", failedSendDraft: null };
+const entry = vi.hoisted(() => ({ state: null as unknown as EntryState }));
+const access = vi.hoisted(() => ({ canEdit: true }));
 const sessionLabels = vi.hoisted(() => ({ value: {} as Record<string, string> }));
 
 // The session composer is a dependency: these stand-ins edit and send its entry the way it does.
@@ -72,7 +77,7 @@ vi.mock("@/hooks/useSession", () => ({
     error: null,
   }),
 }));
-vi.mock("@/hooks/usePermissions", () => ({ useCanEdit: () => true }));
+vi.mock("@/hooks/usePermissions", () => ({ useCanEdit: () => access.canEdit }));
 vi.mock("@/hooks/useConversationEntryState", () => ({
   useConversationEntryState: () => entry.state,
 }));
@@ -98,8 +103,9 @@ beforeEach(() => {
   closeGadgetReplyDock();
   useChatStore.setState({ sideChatComposers: {} });
   useGadgetRailRequest.setState(initialRail, true);
-  entry.state = { sessionStatus: "idle", status: "idle" };
+  entry.state = IDLE;
   sessionLabels.value = {};
+  access.canEdit = true;
 });
 
 afterEach(() => {
@@ -127,6 +133,13 @@ describe("whether the viewer can write in the session behind the gadget", () => 
   it("is false for a session the session page shows read-only", () => {
     const onChange = vi.fn();
     sessionLabels.value = { "omnigent.closed": "true" };
+    render(<ReportCanEditSession sessionId={sessionId} onChange={onChange} />);
+    expect(onChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it("is false without edit access", () => {
+    const onChange = vi.fn();
+    access.canEdit = false;
     render(<ReportCanEditSession sessionId={sessionId} onChange={onChange} />);
     expect(onChange).toHaveBeenLastCalledWith(false);
   });
@@ -220,34 +233,67 @@ describe("the reply dock over a session", () => {
   it("sends, then follows the session's turn while staying in full screen", () => {
     fillScreenOverSession();
     const view = render(<GadgetReplyDock app={app} railSessionId={sessionId} />);
+    const update = (state: Partial<EntryState>) => {
+      entry.state = { ...entry.state, ...state };
+      view.rerender(<GadgetReplyDock app={app} railSessionId={sessionId} />);
+    };
     replyInSession("Signups climbed");
 
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    expect(screen.getByRole("status")).toHaveTextContent("Sent");
+    expect(screen.getByRole("status")).toHaveTextContent("Sending…");
     expect(quotes()).toEqual([]);
+    // The local send in flight isn't the session's turn yet.
+    update({ status: "streaming" });
+    expect(screen.getByRole("status")).toHaveTextContent("Sending…");
 
-    entry.state = { sessionStatus: "running", status: "streaming" };
-    view.rerender(<GadgetReplyDock app={app} railSessionId={sessionId} />);
+    update({ sessionStatus: "running" });
     expect(screen.getByRole("status")).toHaveTextContent("Working…");
-
-    entry.state = { sessionStatus: "idle", status: "idle" };
-    view.rerender(<GadgetReplyDock app={app} railSessionId={sessionId} />);
+    update({ sessionStatus: "idle", status: "idle" });
     expect(screen.getByRole("status")).toHaveTextContent("Replied");
     fireEvent.click(screen.getByRole("button", { name: "Open session" }));
     expect(useGadgetRailRequest.getState().exitFullScreen).toEqual({ conversationId: sessionId });
   });
 
+  it("shows no success for a send that fails", () => {
+    fillScreenOverSession();
+    entry.state = { ...IDLE, failedSendDraft: { text: "an older failure" } };
+    const view = render(<GadgetReplyDock app={app} railSessionId={sessionId} />);
+    replyInSession("Signups climbed");
+
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(screen.getByRole("status")).toHaveTextContent("Sending…");
+    entry.state = { ...IDLE, status: "streaming", failedSendDraft: entry.state.failedSendDraft };
+    view.rerender(<GadgetReplyDock app={app} railSessionId={sessionId} />);
+    // The session hands the draft back; the composer restores it.
+    entry.state = { ...IDLE, failedSendDraft: { text: "Signups climbed" } };
+    view.rerender(<GadgetReplyDock app={app} railSessionId={sessionId} />);
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
   it("follows the turn of a session that was already working when it sent", () => {
     fillScreenOverSession();
-    entry.state = { sessionStatus: "running", status: "streaming" };
+    entry.state = { ...IDLE, sessionStatus: "running", status: "streaming" };
     const view = render(<GadgetReplyDock app={app} railSessionId={sessionId} />);
     replyInSession("Signups climbed");
 
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(screen.getByRole("status")).toHaveTextContent("Working…");
-    entry.state = { sessionStatus: "idle", status: "idle" };
+    entry.state = IDLE;
     view.rerender(<GadgetReplyDock app={app} railSessionId={sessionId} />);
     expect(screen.getByRole("status")).toHaveTextContent("Replied");
+  });
+
+  it("follows edit access while open: revoked, it stops taking replies; granted again, it resumes", () => {
+    fillScreenOverSession();
+    const view = render(<GadgetReplyDock app={app} railSessionId={sessionId} />);
+    replyInSession("Signups climbed");
+
+    access.canEdit = false;
+    view.rerender(<GadgetReplyDock app={app} railSessionId={sessionId} />);
+    expect(screen.queryByLabelText("Reply text")).toBeNull();
+    access.canEdit = true;
+    view.rerender(<GadgetReplyDock app={app} railSessionId={sessionId} />);
+    expect(quotes()).toEqual(["Signups climbed"]);
   });
 
   it("stops taking replies when the session turns read-only, keeping the draft", () => {

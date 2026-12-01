@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { ChevronDownIcon, Minimize2Icon, PencilLineIcon } from "lucide-react";
-import { computeIsTurnActive } from "@/components/chat/chatBubbleParts";
+import { computeIsWorking } from "@/components/chat/chatBubbleParts";
 import { SessionDraftComposer } from "@/components/chat/SideChatPane";
 import { Button } from "@/components/ui/button";
 import { useCanEdit } from "@/hooks/usePermissions";
@@ -226,20 +226,42 @@ function DockHeader({
   );
 }
 
-type SendStatus = "sent" | "working" | "replied";
+type SendStatus = "sending" | "working" | "replied";
+
+const SEND_STATUS_TEXT: Record<SendStatus, string> = {
+  sending: "Sending…",
+  working: "Working…",
+  replied: "Replied",
+};
+
+/**
+ * How the reply sent from the dock is doing: Sending… until the session's turn runs (the server
+ * reports it working), Working… while it runs, then Replied. A send that fails (the session hands
+ * its draft back) shows nothing, since the composer has the draft again.
+ */
+function useSendStatus(sessionId: string): { status: SendStatus | null; noteSent: () => void } {
+  const state = useConversationEntryState(sessionId);
+  const working = computeIsWorking(state.sessionStatus);
+  const failed = state.failedSendDraft;
+  const [sent, setSent] = useState<{ status: SendStatus; failedBefore: unknown } | null>(null);
+  useEffect(() => {
+    if (sent === null) return;
+    if (failed !== null && failed !== sent.failedBefore) setSent(null);
+    else if (sent.status === "sending" && working) setSent({ ...sent, status: "working" });
+    else if (sent.status === "working" && !working) setSent({ ...sent, status: "replied" });
+  }, [sent, working, failed]);
+  return {
+    status: sent?.status ?? null,
+    noteSent: () => setSent({ status: working ? "working" : "sending", failedBefore: failed }),
+  };
+}
 
 /** The dock for the session behind the gadget: that session's own draft, sent there. */
 function SessionDock({ sessionId, composerKey }: { sessionId: string; composerKey: string }) {
   useSharedSessionDraft(sessionId, composerKey);
   useQueuedQuotes(composerKey);
   const canWrite = useCanWriteSession(sessionId);
-  const state = useConversationEntryState(sessionId);
-  const active = computeIsTurnActive(state.sessionStatus, state.status === "streaming");
-  const [status, setStatus] = useState<SendStatus | null>(null);
-  useEffect(() => {
-    if (status === "sent" && active) setStatus("working");
-    else if (status === "working" && !active) setStatus("replied");
-  }, [status, active]);
+  const { status, noteSent } = useSendStatus(sessionId);
   return (
     <>
       <div className="px-1 pb-1">
@@ -248,7 +270,7 @@ function SessionDock({ sessionId, composerKey }: { sessionId: string; composerKe
             sessionId={sessionId}
             composerKey={composerKey}
             placeholder="Reply about this gadget..."
-            onSend={() => setStatus("sent")}
+            onSend={noteSent}
           />
         ) : (
           <p className="px-2 py-2 text-sm text-muted-foreground">
@@ -261,7 +283,7 @@ function SessionDock({ sessionId, composerKey }: { sessionId: string; composerKe
           role="status"
           className="flex items-center gap-2 px-3 pb-2 text-xs text-muted-foreground"
         >
-          <span>{status === "sent" ? "Sent" : status === "working" ? "Working…" : "Replied"}</span>
+          <span>{SEND_STATUS_TEXT[status]}</span>
           <Button
             type="button"
             variant="link"
