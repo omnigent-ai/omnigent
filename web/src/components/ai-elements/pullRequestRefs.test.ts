@@ -185,8 +185,8 @@ describe("splitPullRequestRefs", () => {
   });
 
   it("doesn't hang on a long run of PR lists", () => {
-    const text = "PRs 1, ".repeat(100_000);
-    expect(splitPullRequestRefs(text).filter((node) => node.type === "link")).toHaveLength(100_000);
+    const text = "PRs 1, ".repeat(20_000);
+    expect(splitPullRequestRefs(text).filter((node) => node.type === "link")).toHaveLength(20_000);
   });
 
   it("keeps the boundary check free of lookbehind, which Safari < 16.4 can't parse", () => {

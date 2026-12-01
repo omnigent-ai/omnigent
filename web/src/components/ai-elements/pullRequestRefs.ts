@@ -305,8 +305,7 @@ function nearbyPullRequestUrl(info: PullRequestInfo | undefined, number: string)
     if (!isWebUrl(pr.url)) continue;
     const url = new URL(pr.url);
     const pull = url.pathname.match(PULL_PATH);
-    // Other links group by what precedes their number; one ending in none is its own repo,
-    // so it can only add doubt.
+    // Links without a /pull/<n> shape count as separate repos, so they only add ambiguity.
     const canonical = canonicalPullRequestUrl(pr.url).replace(/^[a-z]+:/, "");
     const key = pull
       ? `${url.host}/${pull[1]}/${pull[2]}`.toLowerCase()
