@@ -1180,6 +1180,7 @@ function useMessageActionVisibility(persistentOnMobile = false, persistentOnDesk
 
   return {
     actionsId,
+    isMobile,
     visibilityToggle: isMobile ? (
       <button
         type="button"
@@ -1254,7 +1255,7 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
   const { isCopied, handleCopy } = useCopyMessage(() => text);
   const ts = formatBubbleTimestamp(bubble.createdAtS);
   const awaitingAgent = Boolean(bubble.pending && bubble.awaitingAgent);
-  const { toggleActions, visibilityClassName, visibilityToggle, actionsId } =
+  const { toggleActions, visibilityClassName, visibilityToggle, actionsId, isMobile } =
     useMessageActionVisibility(awaitingAgent);
   const { isLinkCopied, handleCopyLink } = useCopyMessageLink(userMessageLinkId(bubble));
   // Collapse long prompts by default to avoid expensive Markdown parsing and
@@ -1531,9 +1532,10 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
         <div className="flex max-w-full flex-col items-end gap-1 pt-1 mobile-app:py-0">
           {awaitingAgent && (
             <span
+              tabIndex={!text && !isMobile ? 0 : undefined}
               className={cn(
-                "max-w-full text-balance text-right text-sm leading-4 text-muted-foreground",
-                visibilityClassName,
+                "max-w-full text-balance text-right text-sm leading-4 text-muted-foreground focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-ring",
+                isMobile ? "opacity-100" : visibilityClassName,
               )}
               data-testid="message-awaiting-agent"
             >

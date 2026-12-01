@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
@@ -486,36 +487,49 @@ describe("UserBubble awaiting-agent marker", () => {
       }
       expect(explanation).toHaveClass("max-w-full", "text-balance", "text-right");
       expect(explanation).not.toHaveClass("truncate");
+      expect(explanation).not.toHaveAttribute("tabindex");
       expect(explanation.querySelector("svg")).toBeNull();
       expect(screen.getByTestId("user-message-body")).toHaveClass("opacity-70");
       expect(screen.getByTestId("message-bubble")).not.toHaveClass("opacity-70");
+      if (mobile) {
+        fireEvent.click(screen.getByTestId("user-message-content"));
+        expect(actions).toHaveClass("invisible", "opacity-0");
+        expect(explanation).toHaveClass("opacity-100");
+        expect(explanation).not.toHaveClass("invisible");
+      }
     },
   );
 
   it.each<MessageContentBlock>([
     { type: "input_file", file_id: "file_1", filename: "notes.txt" },
     { type: "input_image", file_id: "image_1", filename: "photo.png" },
-  ])("also dims an attachment-only $type message with a hover explanation", (attachment) => {
-    const [pending] = buildPendingBubbles(
-      [
-        {
-          tempId: "pend_attachment",
-          content: [attachment],
-          sentMidTurn: true,
-        },
-      ],
-      null,
-    );
-    if (pending.kind !== "user") throw new Error("Expected a pending user bubble");
-    renderBubble({ ...pending, createdAtS: 1_762_000_000 });
-    const explanation = screen.getByTestId("message-awaiting-agent");
-    const actions = screen.getByTestId("message-timestamp").parentElement;
-    expect(screen.queryByRole("button", { name: "Copy" })).toBeNull();
-    expect(screen.getByTestId("copy-message-link")).toBeDisabled();
-    expect(screen.getByTestId("user-message-body")).toHaveClass("opacity-70");
-    expect(explanation).toHaveClass(...hoverReveal);
-    expect(actions).toHaveClass(...hoverReveal);
-  });
+  ])(
+    "also dims an attachment-only $type message with a keyboard-accessible explanation",
+    async (attachment) => {
+      const user = userEvent.setup();
+      const [pending] = buildPendingBubbles(
+        [
+          {
+            tempId: "pend_attachment",
+            content: [attachment],
+            sentMidTurn: true,
+          },
+        ],
+        null,
+      );
+      if (pending.kind !== "user") throw new Error("Expected a pending user bubble");
+      renderBubble({ ...pending, createdAtS: 1_762_000_000 });
+      const explanation = screen.getByTestId("message-awaiting-agent");
+      const actions = screen.getByTestId("message-timestamp").parentElement;
+      expect(screen.queryByRole("button", { name: "Copy" })).toBeNull();
+      expect(screen.getByTestId("copy-message-link")).toBeDisabled();
+      expect(screen.getByTestId("user-message-body")).toHaveClass("opacity-70");
+      expect(explanation).toHaveClass(...hoverReveal);
+      expect(actions).toHaveClass(...hoverReveal);
+      await user.tab({ shift: true });
+      expect(explanation).toHaveFocus();
+    },
+  );
 
   it("stays hidden for a send that started a turn and for committed history", () => {
     const [pending] = buildPendingBubbles([{ tempId: "pend_2", content }], null);

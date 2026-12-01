@@ -129,6 +129,9 @@ def test_mobile_layout_reveals_timestamps_and_pending_steering(
     body = page.get_by_test_id("user-message-body")
     expect(body).to_have_css("opacity", "0.7")
     _assert_steering_hint_aligned(notice)
+    body.tap()
+    expect(footer.get_by_test_id("message-timestamp").locator("..")).to_have_css("opacity", "0")
+    expect(notice).to_have_css("opacity", "1")
 
 
 def _assert_steering_hint_aligned(notice: Locator) -> None:
@@ -222,10 +225,15 @@ def test_steering_explanation_reveals_on_hover_and_restores_opacity_when_read(
 
     page.mouse.move(0, 0)
     expect(notice).to_have_css("opacity", "0")
-    if message != "attachment":
-        bubble.get_by_role("button", name="Copy", exact=True).focus()
-        expect(notice).to_have_css("opacity", "1")
-        _assert_steering_hint_aligned(notice)
+    focus_target = (
+        notice
+        if message == "attachment"
+        else bubble.get_by_role("button", name="Copy", exact=True)
+    )
+    focus_target.focus()
+    expect(focus_target).to_be_focused()
+    expect(notice).to_have_css("opacity", "1")
+    _assert_steering_hint_aligned(notice)
 
     content = chat.event_posts[-1]["body"]["data"]["content"]
     chat.emit(
