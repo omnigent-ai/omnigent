@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlPolicy, current_workspace_id, workspace_scope
+from omnigent.db.enum_codecs import encode_policy_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
@@ -513,6 +514,58 @@ async def test_session_delete_removes_only_its_tree_policies(
         (current_workspace_id(), "3d6c5a0e2f3b4c8d9e0f1a2b3c4d5e6f"),
         (current_workspace_id(), "4d6c5a0e2f3b4c8d9e0f1a2b3c4d5e6f"),
         (other_workspace, "5d6c5a0e2f3b4c8d9e0f1a2b3c4d5e6f"),
+    }
+
+
+def test_policy_rows_carry_a_session_exactly_when_session_scoped(
+    db_uri: str,
+    store: SqlAlchemyPolicyStore,
+    session_id: str,
+    other_session_id: str,
+) -> None:
+    """Every policy row has a session id exactly when its scope is ``session``.
+
+    Session delete removes a session's policies by ``scope = session`` and
+    ``session_id``. That only finds them all if no writer leaves a session id on a
+    row of another scope, or a session-scoped row without one. Pins it across
+    every store write, renames and toggles included.
+    """
+    store.create(
+        policy_id="6d6c5a0e2f3b4c8d9e0f1a2b3c4d5e6f",
+        session_id=session_id,
+        name="guard",
+        type="python",
+        handler="mod.f",
+    )
+    store.create(
+        policy_id="7d6c5a0e2f3b4c8d9e0f1a2b3c4d5e6f",
+        session_id=other_session_id,
+        name="guard",
+        type="python",
+        handler="mod.f",
+    )
+    store.create_default(
+        policy_id="8d6c5a0e2f3b4c8d9e0f1a2b3c4d5e6f", name="guard", type="python", handler="mod.f"
+    )
+    assert store.update(
+        "6d6c5a0e2f3b4c8d9e0f1a2b3c4d5e6f",
+        session_id,
+        name="renamed",
+        handler="mod.g",
+        enabled=False,
+        factory_params={"limit": 1},
+    )
+    assert store.update_default(
+        "8d6c5a0e2f3b4c8d9e0f1a2b3c4d5e6f", name="renamed", handler="mod.g", enabled=False
+    )
+
+    with Session(get_or_create_engine(db_uri)) as session:
+        rows = session.execute(select(SqlPolicy.id, SqlPolicy.scope, SqlPolicy.session_id)).all()
+    session_scope = encode_policy_scope("session")
+    assert {row.id: (row.scope == session_scope, row.session_id is not None) for row in rows} == {
+        "6d6c5a0e2f3b4c8d9e0f1a2b3c4d5e6f": (True, True),
+        "7d6c5a0e2f3b4c8d9e0f1a2b3c4d5e6f": (True, True),
+        "8d6c5a0e2f3b4c8d9e0f1a2b3c4d5e6f": (False, False),
     }
 
 
