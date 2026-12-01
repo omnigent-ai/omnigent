@@ -41,6 +41,8 @@ import {
   activeShortcutChords,
   APP_SHORTCUT_BINDINGS,
   type ShortcutEnvironment,
+  SESSION_NUMBER_DIGITS,
+  SESSION_NUMBER_SLOT_COUNT,
   type ShortcutId,
   WORKSPACE_SIDEBAR_BINDINGS,
 } from "@/lib/shortcuts/registry";
@@ -274,7 +276,10 @@ function goToFileCase(mode: "goToFile" | "searchText"): HandlerCase {
   );
 }
 
-const SESSION_SLOTS = Array.from({ length: 18 }, (_, index) => `s${index + 1}`);
+const SESSION_SLOTS = Array.from(
+  { length: SESSION_NUMBER_SLOT_COUNT },
+  (_, index) => `s${index + 1}`,
+);
 
 const RECENT_CONVERSATIONS = [
   { id: "a", title: "A", updated_at: 2 },
@@ -347,11 +352,11 @@ const HANDLERS: Partial<Record<ShortcutId, HandlerCase>> = {
       return navigatedTo(`/c/${SESSION_SLOTS[chordIndex]}`);
     },
   },
-  // Each digit opens the session nine slots further down.
+  // Each digit opens the session one digit row further down.
   "session.numberSecondNine": {
     mount: (chordIndex) => {
       renderHook(() => useSessionNumberHotkeys(SESSION_SLOTS));
-      return navigatedTo(`/c/${SESSION_SLOTS[chordIndex + 9]}`);
+      return navigatedTo(`/c/${SESSION_SLOTS[chordIndex + SESSION_NUMBER_DIGITS.length]}`);
     },
   },
   "view.mode": {

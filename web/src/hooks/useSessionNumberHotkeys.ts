@@ -26,7 +26,6 @@ export function useSessionNumberHotkeys(
 
   useEffect(() => {
     const handler = (e: globalThis.KeyboardEvent): void => {
-      // AltGr+digit composes a character instead, so it never matches.
       const index = matchedSessionNumberSlot(e, { mac: isMac });
       if (index === -1) return;
 

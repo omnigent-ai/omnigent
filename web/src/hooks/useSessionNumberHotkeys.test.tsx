@@ -53,6 +53,7 @@ afterEach(() => {
   window.history.replaceState(null, "", "/");
   delete window.__OMNIGENT_BASE_PATH__;
   rebasePath.mockImplementation((path) => path);
+  vi.restoreAllMocks();
 });
 
 describe("useSessionNumberHotkeys", () => {
@@ -263,12 +264,11 @@ describe("useSessionNumberHotkeys", () => {
   it("browser: ignores AltGr+Shift chords, which compose characters", () => {
     isNativeShell.mockReturnValue(false);
     render(nineteen, "/", false);
-    const altGraph = vi
-      .spyOn(KeyboardEvent.prototype, "getModifierState")
-      .mockImplementation((keyArg) => keyArg === "AltGraph");
+    vi.spyOn(KeyboardEvent.prototype, "getModifierState").mockImplementation(
+      (keyArg) => keyArg === "AltGraph",
+    );
     const e = press("¡", { ctrlKey: true, altKey: true, shiftKey: true }, document.body, "Digit1");
     expect(navigate).not.toHaveBeenCalled();
     expect(e.defaultPrevented).toBe(false);
-    altGraph.mockRestore();
   });
 });

@@ -1,10 +1,12 @@
 // Tracks whether the command modifier (⌘ on macOS, Ctrl elsewhere) is held, so shortcut hints
 // can show. Shift, Control beside ⌘ on macOS, and Alt (the session chords ⌘⌥digit in a browser
 // and ⌘⌥⇧digit everywhere) may join the hold; any other key, including AltGraph, ends it.
+// The desktop app has no ⌘⌥digit chord, so there ⌥ without ⇧ hides the hints until ⇧ joins.
 
 import { useEffect } from "react";
 import { create } from "zustand";
 import { isMacPlatform } from "@/lib/hotkeys";
+import { isNativeShell } from "@/lib/nativeBridge";
 
 /** Hold time before hints show, so a quick chord such as ⌘C never flashes them. */
 export const COMMAND_HOLD_REVEAL_DELAY_MS = 400;
@@ -24,8 +26,12 @@ function setHeld(held: boolean): void {
 /**
  * Installs the window listeners that drive {@link useCommandHoldStore}. Mount once.
  * @param isMac Injectable so tests can pin the platform.
+ * @param nativeShell Whether this is the desktop app, where ⌘⌥ alone is no session chord.
  */
-export function useCommandHoldTracking(isMac = isMacPlatform()): void {
+export function useCommandHoldTracking(
+  isMac = isMacPlatform(),
+  nativeShell = isNativeShell(),
+): void {
   useEffect(() => {
     const commandKey = isMac ? "Meta" : "Control";
     // Modifier keys that may be down during a hold. Off macOS, Meta opens OS menus.
@@ -40,10 +46,15 @@ export function useCommandHoldTracking(isMac = isMacPlatform()): void {
     // A hold canceled by another key stays canceled until the command key is released or
     // pressed afresh, so a joining modifier pressed afterwards cannot revive it.
     let holdCanceled = false;
+    // The reveal delay has elapsed for this hold, and whether the latest event had ⌥ without ⇧.
+    let revealed = false;
+    let altWithoutShift = false;
+    const publish = (): void => setHeld(revealed && !(nativeShell && altWithoutShift));
 
     const clearHold = (): void => {
       clearTimeout(revealTimer);
       revealTimer = undefined;
+      revealed = false;
       setHeld(false);
     };
     const reset = (): void => {
@@ -75,14 +86,17 @@ export function useCommandHoldTracking(isMac = isMacPlatform()): void {
         clearHold();
         return;
       }
+      altWithoutShift = e.altKey && !e.shiftKey;
       const keysDown = heldKeys.size + chordKeys.size;
-      const idle = revealTimer === undefined && !useCommandHoldStore.getState().held;
+      const idle = revealTimer === undefined && !revealed;
       if (keysDown === 0 && idle && !holdCanceled) {
         revealTimer = setTimeout(() => {
           revealTimer = undefined;
-          setHeld(true);
+          revealed = true;
+          publish();
         }, COMMAND_HOLD_REVEAL_DELAY_MS);
       }
+      publish();
     };
     const onKeyUp = (e: globalThis.KeyboardEvent): void => {
       heldKeys.delete(keyId(e));
@@ -96,6 +110,10 @@ export function useCommandHoldTracking(isMac = isMacPlatform()): void {
       }
       // Releasing a joining modifier keeps the hold. A keyup never starts one.
       else if (!isCommandHold(e)) clearHold();
+      else {
+        altWithoutShift = e.altKey && !e.shiftKey;
+        publish();
+      }
     };
     const onVisibilityChange = (): void => {
       if (document.visibilityState === "hidden") reset();
@@ -113,5 +131,5 @@ export function useCommandHoldTracking(isMac = isMacPlatform()): void {
       document.removeEventListener("visibilitychange", onVisibilityChange);
       reset();
     };
-  }, [isMac]);
+  }, [isMac, nativeShell]);
 }

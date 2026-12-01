@@ -18,6 +18,7 @@ Covers the two hook changes end to end:
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Iterator
 
 import httpx
@@ -66,6 +67,12 @@ _FULL_SIZE_VIDEO = pytest.mark.browser_context_args(
 )
 
 
+def _pause_for_recording(page: Page) -> None:
+    """When recording, hold the frame briefly so the recorded state is readable."""
+    if os.environ.get("OMNIGENT_E2E_RECORD_DIR"):
+        page.wait_for_timeout(1_500)
+
+
 @pytest.fixture
 def nineteen_titled_sessions(live_server: str) -> Iterator[list[str]]:
     """Create "Session 19" … "Session 1", so the newest, "Session 1", lists first."""
@@ -103,7 +110,7 @@ def test_second_nine_chord_jumps_to_tenth_session(
     expect(
         sidebar_row(page, nineteen_titled_sessions[18]).locator("[data-session-shortcut-hint]")
     ).to_have_count(0)
-    page.wait_for_timeout(1_500)
+    _pause_for_recording(page)
 
     page.keyboard.press("Alt+Shift+Digit1")
     page.keyboard.up("Control")
@@ -112,24 +119,7 @@ def test_second_nine_chord_jumps_to_tenth_session(
     expect(conversation_header.get_by_role("button", name="Session 10")).to_be_visible(
         timeout=15_000
     )
-    page.wait_for_timeout(1_500)
-
-
-@_FULL_SIZE_VIDEO
-def test_shortcuts_dialog_lists_second_nine(
-    request: pytest.FixtureRequest, live_server: str
-) -> None:
-    page: Page = request.getfixturevalue("page")
-    page.goto(live_server)
-    expect(page.get_by_test_id("sidebar-search-button")).to_be_visible(timeout=30_000)
-
-    page.keyboard.press("Control+Slash")
-    dialog = page.get_by_role("dialog")
-    row = dialog.get_by_text("Jump to a sidebar session (10–18)", exact=True)
-    expect(row).to_be_visible(timeout=10_000)
-    row.scroll_into_view_if_needed()
-    expect(dialog.get_by_text("Jump to a sidebar session (1–9)", exact=True)).to_be_visible()
-    page.wait_for_timeout(2_000)
+    _pause_for_recording(page)
 
 
 def test_bracket_chord_toggles_left_sidebar(page: Page, live_server: str) -> None:

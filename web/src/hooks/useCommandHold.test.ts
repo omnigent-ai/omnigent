@@ -11,9 +11,9 @@ type Modifiers = Partial<
 >;
 
 /** Mounts the tracker and reads `held` through a subscriber, as the sidebar hints do. */
-function renderTracking(isMac: boolean) {
+function renderTracking(isMac: boolean, nativeShell = false) {
   return renderHook(() => {
-    useCommandHoldTracking(isMac);
+    useCommandHoldTracking(isMac, nativeShell);
     return useCommandHoldStore((state) => state.held);
   });
 }
@@ -180,12 +180,46 @@ describe("useCommandHoldTracking on macOS", () => {
     expect(result.current).toBe(true);
   });
 
-  it("reveals when Alt was already down before the command key", () => {
+  it.each([
+    ["observed", true],
+    ["missed, as when it went down in another window", false],
+  ])("reveals when Alt was already down before the command key, its keydown %s", (_case, sent) => {
     const { result } = renderTracking(true);
-    key("keydown", "Alt", { altKey: true });
+    if (sent) key("keydown", "Alt", { altKey: true });
     key("keydown", "Meta", { metaKey: true, altKey: true });
 
     elapseRevealDelay();
+    expect(result.current).toBe(true);
+  });
+
+  it("hides in the desktop app while ⌥ joins without ⇧, then shows for ⌥⇧ and after ⌥ lifts", () => {
+    const { result } = renderTracking(true, true);
+    key("keydown", "Meta", MAC_COMMAND);
+    elapseRevealDelay();
+    expect(result.current).toBe(true);
+
+    key("keydown", "Alt", { metaKey: true, altKey: true });
+    expect(result.current).toBe(false);
+    key("keydown", "Shift", { metaKey: true, altKey: true, shiftKey: true });
+    expect(result.current).toBe(true);
+
+    key("keyup", "Shift", { metaKey: true, altKey: true });
+    expect(result.current).toBe(false);
+    key("keyup", "Alt", MAC_COMMAND);
+    expect(result.current).toBe(true);
+  });
+
+  it.each([
+    ["observed", true],
+    ["missed", false],
+  ])("waits in the desktop app for ⇧ when ⌥ was down before ⌘, its keydown %s", (_case, sent) => {
+    const { result } = renderTracking(true, true);
+    if (sent) key("keydown", "Alt", { altKey: true });
+    key("keydown", "Meta", { metaKey: true, altKey: true });
+    elapseRevealDelay();
+    expect(result.current).toBe(false);
+
+    key("keydown", "Shift", { metaKey: true, altKey: true, shiftKey: true });
     expect(result.current).toBe(true);
   });
 
@@ -232,12 +266,13 @@ describe("useCommandHoldTracking on macOS", () => {
   });
 
   it.each([
-    ["Shift", "Shift", { metaKey: true, shiftKey: true }],
-    ["Control", "Control", { metaKey: true, ctrlKey: true }],
+    ["Shift in a browser tab", "Shift", { metaKey: true, shiftKey: true }, false],
+    ["Shift in the desktop app", "Shift", { metaKey: true, shiftKey: true }, true],
+    ["Control", "Control", { metaKey: true, ctrlKey: true }, false],
   ])(
     "keeps the hint while %s joins the hold and when it is released",
-    (_case, joining, modifiers) => {
-      const { result } = renderTracking(true);
+    (_case, joining, modifiers, nativeShell) => {
+      const { result } = renderTracking(true, nativeShell);
       key("keydown", "Meta", MAC_COMMAND);
       elapseRevealDelay();
 
@@ -386,6 +421,17 @@ describe("useCommandHoldTracking off macOS", () => {
     key("keydown", "Alt", { ctrlKey: true, altKey: true });
 
     elapseRevealDelay();
+    expect(result.current).toBe(true);
+  });
+
+  it("shows the desktop app's hint for Ctrl+Alt only once Shift joins", () => {
+    const { result } = renderTracking(false, true);
+    key("keydown", "Control", OTHER_COMMAND);
+    key("keydown", "Alt", { ctrlKey: true, altKey: true });
+    elapseRevealDelay();
+    expect(result.current).toBe(false);
+
+    key("keydown", "Shift", { ctrlKey: true, altKey: true, shiftKey: true });
     expect(result.current).toBe(true);
   });
 

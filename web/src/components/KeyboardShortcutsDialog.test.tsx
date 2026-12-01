@@ -257,12 +257,19 @@ describe("KeyboardShortcutsDialog", () => {
     expect(within(row!).getByText("1…9")).toBeTruthy();
   });
 
-  it("lists the next nine sessions' chord, which adds Alt and Shift in the Electron shell too", () => {
-    isNativeShell.mockReturnValue(true);
-    render(<KeyboardShortcutsDialog />);
-    toggleViaHotkey();
-    expect(keysFor("Jump to a sidebar session (10–18)")).toEqual(["Ctrl", "Alt", "⇧", "1…9"]);
-  });
+  it.each([
+    ["a plain browser", false, ["Ctrl", "Alt", "1…9"]],
+    ["the Electron shell", true, ["Ctrl", "1…9"]],
+  ])(
+    "lists the next nine sessions' chord, the same Alt+Shift one, in %s",
+    (_shell, native, firstNineKeys) => {
+      isNativeShell.mockReturnValue(native);
+      render(<KeyboardShortcutsDialog />);
+      toggleViaHotkey();
+      expect(keysFor("Jump to a sidebar session (1–9)")).toEqual(firstNineKeys);
+      expect(keysFor("Jump to a sidebar session (10–18)")).toEqual(["Ctrl", "Alt", "⇧", "1…9"]);
+    },
+  );
 
   it("lists Next and Previous session for Ctrl+Tab in Electron with quick_pick_palette on", () => {
     isNativeShell.mockReturnValue(true);

@@ -114,11 +114,6 @@ function SessionStepProbe() {
   return <output data-testid="location">{useLocation().pathname}</output>;
 }
 
-/** Where the router is, for a chord that navigates. */
-function LocationProbe() {
-  return <output data-testid="location">{useLocation().pathname}</output>;
-}
-
 function navigationCommand(id: string): PaletteCommand {
   const command = navigationCommands.find((candidate) => candidate.id === id);
   if (!command) throw new Error(`no ${id} command`);
@@ -204,16 +199,18 @@ describe("Sidebar numbered-row shortcut hints", () => {
     expect(rowOf("conv_x").querySelector("[data-session-shortcut-hint]")).toBeNull();
   });
 
-  it("keeps the desktop app's hints while ⌥⇧ join the hold, then opens the tenth row", async () => {
+  it("shows the desktop app's hints for ⌥⇧ but not ⌥ alone, then opens the tenth row", async () => {
     vi.stubGlobal("omnigentDesktop", { kind: "electron" });
     mocks.pinned = pinnedFixtures(NINETEEN_PINNED_IDS);
-    renderSidebar({ children: <LocationProbe /> });
+    renderSidebar({ children: <SessionStepProbe /> });
 
     pressCommand();
     await waitForHints(18);
     expect(hintKeys(rowOf("conv_1"))).toEqual([MOD_KEY, "1"]);
     expect(hintKeys(rowOf("conv_10"))).toEqual([MOD_KEY, ALT_KEY, SHIFT_KEY, "1"]);
+    // The desktop app has no ⌘⌥digit chord, so ⌥ alone hides the hints until ⇧ joins.
     fireEvent.keyDown(window, { key: "Alt", ...COMMAND_MODIFIER, altKey: true });
+    expect(hints()).toHaveLength(0);
     fireEvent.keyDown(window, { key: "Shift", ...COMMAND_MODIFIER, altKey: true, shiftKey: true });
     expect(hints()).toHaveLength(18);
 
