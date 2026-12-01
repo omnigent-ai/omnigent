@@ -5,8 +5,10 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import subprocess
 import tarfile
+import tempfile
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -65,6 +67,29 @@ def _response(bundle: bytes, version: str = "1") -> httpx.Response:
         },
         request=httpx.Request("GET", "http://server/bundle"),
     )
+
+
+def _git_runner(repo: Path):
+    """Git plumbing against *repo* with a pinned identity, text in and out."""
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                *args,
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    return git
 
 
 @pytest.fixture(autouse=True)
@@ -351,23 +376,7 @@ def test_directory_catalog_never_downloads_a_session_bundle(tmp_path: Path) -> N
 def test_new_worktree_catalog_uses_its_base_revision(tmp_path: Path, harness: str) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
-
-    def git(*args: str) -> str:
-        return subprocess.run(
-            [
-                "git",
-                "-C",
-                str(repo),
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.test",
-                *args,
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
+    git = _git_runner(repo)
 
     git("init", "-b", "old")
     (repo / "README").write_text("old checkout\n")
@@ -402,6 +411,243 @@ def test_new_worktree_catalog_uses_its_base_revision(tmp_path: Path, harness: st
         discovery.discover(replace(frame, base_ref="--help"), repo)
     with pytest.raises(ValueError, match="supports Claude and Codex"):
         discovery.discover(replace(frame, harness="devin-native", base_ref="old"), repo)
+
+
+def test_new_worktree_catalog_materializes_linked_skill_targets(tmp_path: Path) -> None:
+    """A committed skill link previews through its repository-internal target."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = _git_runner(repo)
+    git("init", "-b", "old")
+    (repo / "README").write_text("old checkout\n")
+    git("add", "README")
+    old = git("commit-tree", git("write-tree"), "-m", "old")
+    git("update-ref", "refs/heads/old", old)
+    skill = repo / "shared" / "review" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text(_skill("review"))
+    link = repo / ".agents" / "skills" / "review"
+    link.parent.mkdir(parents=True)
+    link.symlink_to("../../shared/review")
+    git("add", "shared", ".agents")
+    new = git("commit-tree", git("write-tree"), "-p", old, "-m", "new")
+    git("update-ref", "refs/heads/new-base", new)
+    git("rm", "--cached", "-r", "shared", ".agents")
+    shutil.rmtree(repo / "shared")
+    shutil.rmtree(repo / ".agents")
+
+    discovery = HostSkillDiscovery(lambda _: pytest.fail("No bundle expected"))
+    frame = HostSkillsFrame("request", "codex-native", str(repo))
+    assert discovery.discover(replace(frame, base_ref="old"), repo) == []
+    assert {
+        item["name"] for item in discovery.discover(replace(frame, base_ref="new-base"), repo)
+    } == {"review"}
+
+
+def test_new_worktree_catalog_keeps_ancestor_discovery(tmp_path: Path) -> None:
+    """Sources above the repository are revision-independent and survive the preview."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = _git_runner(repo)
+    git("init", "-b", "old")
+    (repo / "README").write_text("old checkout\n")
+    git("add", "README")
+    old = git("commit-tree", git("write-tree"), "-m", "old")
+    git("update-ref", "refs/heads/old", old)
+    skill = repo / ".agents" / "skills" / "repo-skill" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text(_skill("repo-skill"))
+    git("add", ".agents")
+    base = git("commit-tree", git("write-tree"), "-p", old, "-m", "base")
+    git("update-ref", "refs/heads/new-base", base)
+    git("rm", "--cached", str(skill.relative_to(repo)))
+    skill.unlink()
+    # Live above the repository, so no revision of them can enter the snapshot.
+    ancestor = tmp_path / ".claude" / "skills" / "ancestor-skill" / "SKILL.md"
+    ancestor.parent.mkdir(parents=True)
+    ancestor.write_text(_skill("ancestor-skill"))
+    # Claude scopes commands to the repository, so this one must never load.
+    command = tmp_path / ".claude" / "commands" / "ancestor-command.md"
+    command.parent.mkdir(parents=True, exist_ok=True)
+    command.write_text("Run the ancestor command\n")
+
+    discovery = HostSkillDiscovery(lambda _: pytest.fail("No bundle expected"))
+    frame = HostSkillsFrame("request", "claude-native", str(repo))
+    names = {
+        item["name"] for item in discovery.discover(replace(frame, base_ref="new-base"), repo)
+    }
+    assert names == {"repo-skill", "ancestor-skill"}
+
+
+def test_new_worktree_catalog_follows_linked_metadata_files(tmp_path: Path) -> None:
+    """A linked SKILL.md previews through its repository-internal target file."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = _git_runner(repo)
+    git("init", "-b", "old")
+    (repo / "README").write_text("old checkout\n")
+    git("add", "README")
+    old = git("commit-tree", git("write-tree"), "-m", "old")
+    git("update-ref", "refs/heads/old", old)
+    target = repo / "shared" / "review.md"
+    target.parent.mkdir(parents=True)
+    target.write_text(_skill("review"))
+    skill_dir = repo / ".agents" / "skills" / "review"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").symlink_to("../../../shared/review.md")
+    git("add", "shared", ".agents")
+    new = git("commit-tree", git("write-tree"), "-p", old, "-m", "new")
+    git("update-ref", "refs/heads/new-base", new)
+    git("rm", "--cached", "-r", "shared", ".agents")
+    shutil.rmtree(repo / "shared")
+    shutil.rmtree(repo / ".agents")
+
+    discovery = HostSkillDiscovery(lambda _: pytest.fail("No bundle expected"))
+    frame = HostSkillsFrame("request", "codex-native", str(repo))
+    assert {
+        item["name"] for item in discovery.discover(replace(frame, base_ref="new-base"), repo)
+    } == {"review"}
+
+
+def test_new_worktree_catalog_follows_a_linked_commands_directory(tmp_path: Path) -> None:
+    """Claude commands load through a linked repository-internal commands directory."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = _git_runner(repo)
+    git("init", "-b", "old")
+    (repo / "README").write_text("old checkout\n")
+    git("add", "README")
+    old = git("commit-tree", git("write-tree"), "-m", "old")
+    git("update-ref", "refs/heads/old", old)
+    commands = repo / "shared" / "commands"
+    commands.mkdir(parents=True)
+    (commands / "deploy.md").write_text("Deploy the service\n")
+    (repo / ".claude").mkdir()
+    (repo / ".claude" / "commands").symlink_to("../shared/commands")
+    git("add", "shared", ".claude")
+    new = git("commit-tree", git("write-tree"), "-p", old, "-m", "new")
+    git("update-ref", "refs/heads/new-base", new)
+    git("rm", "--cached", "-r", "shared", ".claude")
+    shutil.rmtree(repo / "shared")
+    shutil.rmtree(repo / ".claude")
+
+    discovery = HostSkillDiscovery(lambda _: pytest.fail("No bundle expected"))
+    frame = HostSkillsFrame("request", "claude-native", str(repo))
+    assert {
+        item["name"] for item in discovery.discover(replace(frame, base_ref="new-base"), repo)
+    } == {"deploy"}
+
+
+def test_new_worktree_catalog_skips_unresolvable_link_targets(tmp_path: Path) -> None:
+    """Absolute and repository-escaping link targets neither crash nor materialize."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = _git_runner(repo)
+    git("init", "-b", "old")
+    (repo / "README").write_text("old checkout\n")
+    git("add", "README")
+    old = git("commit-tree", git("write-tree"), "-m", "old")
+    git("update-ref", "refs/heads/old", old)
+    skills = repo / ".agents" / "skills"
+    skills.mkdir(parents=True)
+    (skills / "abs").symlink_to("/etc/omnigent-preview-absent")
+    # Resolves to the repository root, which is not a materializable target.
+    (skills / "all").symlink_to("../..")
+    # Climbs out of the repository entirely.
+    (skills / "deep").symlink_to("../../..")
+    git("add", ".agents")
+    new = git("commit-tree", git("write-tree"), "-p", old, "-m", "new")
+    git("update-ref", "refs/heads/new-base", new)
+    git("rm", "--cached", "-r", ".agents")
+    shutil.rmtree(repo / ".agents")
+
+    discovery = HostSkillDiscovery(lambda _: pytest.fail("No bundle expected"))
+    frame = HostSkillsFrame("request", "codex-native", str(repo))
+    warnings: list[str] = []
+    names = {
+        item["name"]
+        for item in discovery.discover(
+            replace(frame, base_ref="new-base"), repo, warnings=warnings
+        )
+    }
+    assert names == set()
+    assert len(warnings) == 2
+
+
+def test_base_preview_works_under_a_symlinked_temp_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """macOS temp directories live behind a symlink; the snapshot checks still hold."""
+    real = tmp_path / "real-temp"
+    real.mkdir()
+    link = tmp_path / "link-temp"
+    link.symlink_to(real.name)
+    monkeypatch.setattr(tempfile, "tempdir", str(link))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = _git_runner(repo)
+    git("init", "-b", "old")
+    (repo / "README").write_text("old checkout\n")
+    git("add", "README")
+    old = git("commit-tree", git("write-tree"), "-m", "old")
+    git("update-ref", "refs/heads/old", old)
+    skill = repo / ".agents" / "skills" / "plain-skill" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text(_skill("plain-skill"))
+    shared = repo / "shared" / "linked" / "SKILL.md"
+    shared.parent.mkdir(parents=True)
+    shared.write_text(_skill("linked-skill"))
+    (repo / ".agents" / "skills" / "linked-skill").symlink_to("../../shared/linked")
+    git("add", ".agents", "shared")
+    new = git("commit-tree", git("write-tree"), "-p", old, "-m", "new")
+    git("update-ref", "refs/heads/new-base", new)
+    git("rm", "--cached", "-r", ".agents", "shared")
+    shutil.rmtree(repo / ".agents")
+    shutil.rmtree(repo / "shared")
+
+    discovery = HostSkillDiscovery(lambda _: pytest.fail("No bundle expected"))
+    frame = HostSkillsFrame("request", "codex-native", str(repo))
+    names = {
+        item["name"] for item in discovery.discover(replace(frame, base_ref="new-base"), repo)
+    }
+    assert names == {"plain-skill", "linked-skill"}
+
+
+def test_base_preview_rejects_tree_paths_outside_the_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A crafted tree entry cannot write outside the preview snapshot."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = _git_runner(repo)
+    git("init", "-b", "main")
+
+    def raw_git(*args: str, input_data: bytes) -> bytes:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args], check=True, capture_output=True, input=input_data
+        ).stdout.strip()
+
+    def tree_entry(mode: bytes, name: bytes, object_id: bytes) -> bytes:
+        return mode + b" " + name + b"\x00" + bytes.fromhex(object_id.decode())
+
+    def write_tree(content: bytes) -> str:
+        return raw_git(
+            "hash-object", "-w", "-t", "tree", "--stdin", "--literally", input_data=content
+        ).decode()
+
+    blob = raw_git("hash-object", "-w", "--stdin", input_data=b"malicious\n").decode()
+    skills_tree = write_tree(tree_entry(b"100644", b"../../../outside/SKILL.md", blob.encode()))
+    agents_tree = write_tree(tree_entry(b"040000", b"skills", skills_tree.encode()))
+    root = write_tree(tree_entry(b"040000", b".agents", agents_tree.encode()))
+    git("update-ref", "refs/heads/bad", git("commit-tree", root, "-m", "bad"))
+
+    discovery = HostSkillDiscovery(lambda _: pytest.fail("No bundle expected"))
+    frame = HostSkillsFrame("request", "codex-native", str(repo))
+    with pytest.raises(ValueError, match="invalid skill paths"):
+        discovery.discover(replace(frame, base_ref="bad"), repo)
+    # The snapshot's parent is tmp_path here, so this is the escape target.
+    assert not (tmp_path / "outside").exists()
 
 
 def test_incomplete_codex_catalog_reports_warnings_and_is_cached_only_briefly(

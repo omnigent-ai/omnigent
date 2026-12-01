@@ -39,22 +39,22 @@ export async function fetchSkills(
   if (!response.ok) {
     throw new ApiError(`${response.status} ${response.statusText}`, response.status, null);
   }
+  const body = (await response.json()) as { skills?: SkillSummary[]; warnings?: unknown };
+  if (!Array.isArray(body.skills)) throw new Error("Invalid host skills response");
+  const parsed = Array.isArray(body.warnings)
+    ? body.warnings.filter((warning): warning is string => typeof warning === "string")
+    : [];
   if (
     target.baseRef !== undefined &&
     response.headers.get("X-Omnigent-Skills-Base-Preview") !== "1"
   ) {
-    throw new Error("Update Omnigent to preview skills from a worktree base.");
+    // An older server or host ignored the preview request, so this catalog reflects
+    // the checkout. Same note as the server's own fallback, so the rows deduplicate.
+    parsed.push("Worktree base preview is unavailable; skills reflect the current checkout.");
   }
-  const body = (await response.json()) as { skills?: SkillSummary[]; warnings?: unknown };
-  if (!Array.isArray(body.skills)) throw new Error("Invalid host skills response");
   // Older servers omit warnings; their catalogs were always presented as complete.
   // Deduplicated so each warning is a unique row (and React key) in the menu.
-  const warnings = Array.isArray(body.warnings)
-    ? Array.from(
-        new Set(body.warnings.filter((warning): warning is string => typeof warning === "string")),
-      )
-    : [];
-  return { skills: body.skills, warnings };
+  return { skills: body.skills, warnings: Array.from(new Set(parsed)) };
 }
 
 /** Shared cache key, so other host-scoped readers reuse the composer's catalogs. */

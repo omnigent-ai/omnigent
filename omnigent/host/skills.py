@@ -11,6 +11,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -53,6 +54,34 @@ def _base_revision(root: Path, ref: str) -> tuple[Path, str]:
     return repo, commit.decode().strip()
 
 
+def _resolve_link_target(base: str, target: str) -> str | None:
+    """Resolve a committed link target to a repository path, or None when it escapes."""
+    if target.startswith("/"):
+        return None
+    parts = [segment for segment in base.split("/") if segment]
+    for segment in target.split("/"):
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            if not parts:
+                return None
+            parts.pop()
+        else:
+            parts.append(segment)
+    return "/".join(parts) or None
+
+
+def _snapshot_destination(snapshot: Path, path: str) -> Path:
+    """Destination for a tree path; refuse paths that could leave the snapshot."""
+    segments = path.split("/")
+    if any(segment in ("", ".", "..") for segment in segments):
+        raise ValueError("The worktree base revision contains invalid skill paths")
+    destination = snapshot.joinpath(*segments)
+    if not destination.resolve().is_relative_to(snapshot):
+        raise ValueError("The worktree base revision contains invalid skill paths")
+    return destination
+
+
 @contextmanager
 def _base_skill_workspace(
     root: Path, repo: Path, commit: str, warnings: list[str]
@@ -74,38 +103,110 @@ def _base_skill_workspace(
             ".codex/config.toml",
         ):
             candidates.append((directory / source).as_posix())
-    entries = _git(repo, "ls-tree", "-r", "-z", "-l", commit, "--", *candidates)
-    files: list[tuple[str, str, str]] = []
+
+    included: dict[str, tuple[str, str]] = {}
     total_size = 0
-    for entry in entries.split(b"\0"):
-        if not entry:
-            continue
-        metadata, raw_path = entry.split(b"\t", 1)
-        mode, _, object_id, size = metadata.split()
-        path = os.fsdecode(raw_path)
-        source_path = f"/{path}"
-        metadata_file = source_path.endswith(
-            (
-                "/SKILL.md",
-                "/.claude/settings.json",
-                "/.claude/settings.local.json",
-                "/.codex/config.toml",
+
+    def _include(
+        entries: bytes, link_prefix: tuple[str, str] | None = None
+    ) -> list[tuple[str, str, str, str]]:
+        """Add matching tree entries, returning the new symlinks among them.
+
+        *link_prefix* maps a followed target's real path to the path its link
+        shows, so the metadata filter judges entries as a harness would see
+        them through the link.
+        """
+        nonlocal total_size
+        found: list[tuple[str, str, str, str]] = []
+        for entry in entries.split(b"\0"):
+            if not entry:
+                continue
+            metadata, raw_path = entry.split(b"\t", 1)
+            mode, _, object_id, size = metadata.split()
+            path = os.fsdecode(raw_path)
+            seen = path
+            if link_prefix is not None:
+                target_prefix, link_path = link_prefix
+                if path == target_prefix:
+                    seen = link_path
+                elif path.startswith(target_prefix + "/"):
+                    seen = link_path + path[len(target_prefix) :]
+            source_path = f"/{seen}"
+            metadata_file = source_path.endswith(
+                (
+                    "/SKILL.md",
+                    "/.claude/settings.json",
+                    "/.claude/settings.local.json",
+                    "/.codex/config.toml",
+                )
+            )
+            command_file = "/.claude/commands/" in source_path and source_path.endswith(".md")
+            if not (metadata_file or command_file or mode == b"120000"):
+                continue
+            if path not in included:
+                total_size += int(size) if size.isdigit() else 0
+                included[path] = (mode.decode(), object_id.decode())
+                if mode == b"120000":
+                    found.append((path, mode.decode(), object_id.decode(), seen))
+        if len(included) > 4096 or total_size > 16 * 1024 * 1024:
+            raise ValueError("Worktree skill metadata exceeds the preview limit")
+        return found
+
+    links = _include(_git(repo, "ls-tree", "-r", "-z", "-l", commit, "--", *candidates))
+    # A committed link can reference metadata outside the scanned directories; pull in
+    # what it points at from the same revision so the preview matches the worktree.
+    resolved: set[str] = set()
+    while links:
+        blobs = io.BytesIO(
+            _git(
+                repo,
+                "cat-file",
+                "--batch",
+                input_data=b"".join(oid.encode() + b"\n" for _, _, oid, _ in links),
             )
         )
-        command_file = "/.claude/commands/" in source_path and source_path.endswith(".md")
-        if not (metadata_file or command_file or mode == b"120000"):
-            continue
-        total_size += int(size) if size.isdigit() else 0
-        files.append((path, mode.decode(), object_id.decode()))
-    if len(files) > 4096 or total_size > 16 * 1024 * 1024:
-        raise ValueError("Worktree skill metadata exceeds the preview limit")
+        pending: list[tuple[str, str, str, str]] = []
+        for path, _, oid, seen in links:
+            header = blobs.readline().split()
+            if len(header) != 3 or header[0] != oid.encode() or header[1] != b"blob":
+                raise ValueError("Unable to read the worktree skill metadata")
+            size = int(header[2])
+            target = blobs.read(size)
+            if len(target) != size or blobs.read(1) != b"\n":
+                raise ValueError("Unable to read the worktree skill metadata")
+            base_dir = path.rsplit("/", 1)[0] if "/" in path else ""
+            destination = _resolve_link_target(base_dir, os.fsdecode(target))
+            if not destination or destination in resolved:
+                continue
+            resolved.add(destination)
+            try:
+                kind = _git(repo, "cat-file", "-t", f"{commit}:{destination}").strip()
+            except ValueError:
+                continue  # absent from this revision; the recreated link would dangle too
+            if kind == b"tree":
+                pending.extend(
+                    _include(
+                        _git(repo, "ls-tree", "-r", "-z", "-l", commit, "--", destination),
+                        (destination, seen),
+                    )
+                )
+            elif kind == b"blob":
+                pending.extend(
+                    _include(
+                        _git(repo, "ls-tree", "-z", "-l", commit, "--", destination),
+                        (destination, seen),
+                    )
+                )
+        links = pending
     with tempfile.TemporaryDirectory(prefix="host-skill-base-") as temp:
-        snapshot = Path(temp)
-        links: list[tuple[Path, str]] = []
-        blob_input = b"".join(object_id.encode() + b"\n" for _, _, object_id in files)
+        # Resolved: on macOS the temp directory sits behind a symlink, and every
+        # containment check compares against real paths.
+        snapshot = Path(temp).resolve()
+        creations: list[tuple[Path, str]] = []
+        blob_input = b"".join(object_id.encode() + b"\n" for _, object_id in included.values())
         blobs = io.BytesIO(_git(repo, "cat-file", "--batch", input_data=blob_input))
-        for path, mode, object_id in files:
-            destination = snapshot / path
+        for path, (mode, object_id) in included.items():
+            destination = _snapshot_destination(snapshot, path)
             destination.parent.mkdir(parents=True, exist_ok=True)
             header = blobs.readline().split()
             if len(header) != 3 or header[0] != object_id.encode() or header[1] != b"blob":
@@ -115,10 +216,10 @@ def _base_skill_workspace(
             if len(content) != size or blobs.read(1) != b"\n":
                 raise ValueError("Unable to read the worktree skill metadata")
             if mode == "120000":
-                links.append((destination, os.fsdecode(content)))
+                creations.append((destination, os.fsdecode(content)))
             else:
                 destination.write_bytes(content)
-        for destination, target in links:
+        for destination, target in creations:
             try:
                 inside = not Path(target).is_absolute() and (
                     destination.parent / target
@@ -201,20 +302,41 @@ class HostSkillDiscovery:
             problems: list[str] = []
             if frame.session_id is None:
 
-                def discover_at(workspace: Path) -> list[SkillSpec]:
+                def discover_at(*roots: Path, workspace_only: bool = False) -> list[SkillSpec]:
                     ctx = skill_source_context_from_env(
-                        roots=(workspace,),
+                        roots=roots,
                         harness=frame.harness,
                         skills_filter=frame.skills_filter,
                         warnings=problems,
                     )
+                    if workspace_only:
+                        # Used for the ancestor pass below: the user-scope tiers are
+                        # already in the workspace pass's catalog, and re-reading them
+                        # from a home that does not exist keeps this pass to the
+                        # revision-independent ancestor directories.
+                        absent = ctx.home / ".omnigent-preview-absent"
+                        ctx = replace(ctx, home=absent, claude_config_dir=absent)
                     return resolve_harness_skills(ctx, frame.harness)
 
                 if base is None:
                     skills = discover_at(root)
                 else:
                     with _base_skill_workspace(root, *base, problems) as workspace:
+                        claude = harness_account_key(frame.harness) == "claude"
                         skills = discover_at(workspace)
+                        above = base[0].parent
+                        if claude and above != base[0]:
+                            # The snapshot cannot contain the revision-independent
+                            # sources above the repository. Claude walks ancestor skill
+                            # directories but scopes commands to the repository, so
+                            # this pass keeps only directory-backed skills: commands
+                            # carry no skill_dir and must never load from up there.
+                            seen = {skill.name for skill in skills}
+                            skills += [
+                                skill
+                                for skill in discover_at(above, workspace_only=True)
+                                if skill.skill_dir is not None and skill.name not in seen
+                            ]
             else:
                 response = self._fetch_bundle(frame)
                 response.raise_for_status()

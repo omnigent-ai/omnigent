@@ -33,6 +33,12 @@ from omnigent.stores.permission_store import PermissionStore
 
 _SKILLS_TIMEOUT_S = 15.0
 
+# Kept identical to the web composer's fallback note so its warning dedup collapses
+# the two copies into one menu row.
+BASE_PREVIEW_FALLBACK_WARNING = (
+    "Worktree base preview is unavailable; skills reflect the current checkout."
+)
+
 
 class SkillsResponse(BaseModel):
     """User-invocable skill metadata discovered on a host."""
@@ -180,12 +186,15 @@ def create_skills_router(
         if spec is not None and result.agent_id != agent_id:
             raise HTTPException(status_code=502, detail="update the host to discover agent skills")
         if base_ref is not None:
-            if result.base_ref != base_ref:
-                raise HTTPException(
-                    status_code=502, detail="update the host to preview worktree skills"
+            if result.base_ref == base_ref:
+                response.headers["X-Omnigent-Skills-Base-Preview"] = "1"
+                response.headers["Access-Control-Expose-Headers"] = (
+                    "X-Omnigent-Skills-Base-Preview"
                 )
-            response.headers["X-Omnigent-Skills-Base-Preview"] = "1"
-            response.headers["Access-Control-Expose-Headers"] = "X-Omnigent-Skills-Base-Preview"
+            else:
+                # An older host ignored the preview request and discovered from the
+                # checkout; keep that catalog rather than failing the whole menu.
+                result.warnings.append(BASE_PREVIEW_FALLBACK_WARNING)
         skills = [SkillSummary.model_validate(skill) for skill in result.skills]
         if spec is not None:
             # Hidden bundled skills also reserve their names against host collisions.

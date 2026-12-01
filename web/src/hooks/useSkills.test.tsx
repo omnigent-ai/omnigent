@@ -92,10 +92,16 @@ describe("useSkills", () => {
         () => useSkills({ target: { ...target, baseRef: "origin/main" } }),
         { wrapper },
       );
-      await waitFor(() => expect(result.current.skillsStatus).toBe(supported ? "ready" : "error"));
+      // Without support the catalog is the checkout discovery, kept with a warning.
+      await waitFor(() => expect(result.current.skillsStatus).toBe("ready"));
       const url = new URL(fetchMock.mock.calls[0]![0], "http://test");
       expect(url.searchParams.get("base_ref")).toBe("origin/main");
-      expect(result.current.skills).toEqual(supported ? skills : []);
+      expect(result.current.skills).toEqual(skills);
+      expect(result.current.skillsWarnings).toEqual(
+        supported
+          ? []
+          : ["Worktree base preview is unavailable; skills reflect the current checkout."],
+      );
     },
   );
 

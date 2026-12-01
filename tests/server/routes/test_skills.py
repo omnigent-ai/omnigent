@@ -123,7 +123,7 @@ def presession_app(skills_app):
 
 @pytest.mark.parametrize("acknowledged", [True, False])
 @pytest.mark.parametrize("harness", ["codex-native", "claude-native", "claude-sdk"])
-async def test_presession_base_revision_requires_host_acknowledgement(
+async def test_presession_base_revision_falls_back_without_host_acknowledgement(
     presession_app, acknowledged: bool, harness: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def immediate(fn, *args, **kwargs):
@@ -161,9 +161,16 @@ async def test_presession_base_revision_requires_host_acknowledgement(
             )
         )
         response = await task
-    assert response.status_code == (200 if acknowledged else 502)
+    # Without acknowledgement the catalog is the older host's checkout discovery,
+    # served with a fallback warning instead of failing the menu.
+    assert response.status_code == 200
     assert response.headers.get("X-Omnigent-Skills-Base-Preview") == (
         "1" if acknowledged else None
+    )
+    body = response.json()
+    assert body["skills"] == []
+    assert body["warnings"] == (
+        [] if acknowledged else [skills_routes.BASE_PREVIEW_FALLBACK_WARNING]
     )
 
 
