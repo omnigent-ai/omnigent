@@ -11,7 +11,11 @@ export interface ProjectCost {
   since_day_utc: string;
 }
 
-/** A ticket's linked-session spend; `cost_usd` is null for a session with no priced turn. */
+/**
+ * A ticket's agent spend: each turn's cost credited to the ticket it worked on, so a
+ * long-running session that works several tickets counts only its turns on this one.
+ * `sessions` lists each session's share; `cost_usd` is null for a session with no priced turn.
+ */
 export interface TicketCost {
   cost_usd: number;
   session_count: number;
@@ -43,9 +47,9 @@ export function getTicketCost(projectId: string, ticketId: string) {
 
 /** Plain-language summary of a ticket's cost, saying when some sessions have no recorded cost. */
 export function describeTicketCost(cost: TicketCost): string {
-  if (cost.session_count === 0) return "No linked agent sessions yet";
+  if (cost.session_count === 0) return "No agent work on this ticket yet";
   const priced = cost.session_count - cost.unpriced_sessions;
-  const sessions = `${cost.session_count} linked session${cost.session_count === 1 ? "" : "s"}`;
+  const sessions = `${cost.session_count} session${cost.session_count === 1 ? "" : "s"}`;
   if (priced === 0) return `Cost unknown for ${sessions}`;
   const amount = formatSessionCostUsd(cost.cost_usd);
   if (cost.unpriced_sessions === 0) return `${amount} across ${sessions}`;
@@ -105,7 +109,7 @@ export function ProjectCostBadge({
   );
 }
 
-/** A ticket's all-time agent cost, the sum over its linked sessions and sub-agents, as a pill. */
+/** A ticket's all-time agent cost, the turns spent on it including sub-agents, as a pill. */
 export function TicketCostBadge({ projectId, ticketId }: { projectId: string; ticketId: string }) {
   const query = useQuery({
     queryKey: ["ticket-cost", projectId, ticketId],
@@ -126,7 +130,8 @@ export function TicketCostBadge({ projectId, ticketId }: { projectId: string; ti
         </span>
       </TooltipTrigger>
       <TooltipContent side="bottom">
-        Agent cost on this ticket, including sub-agents: {describeTicketCost(query.data)}
+        Agent cost of the turns spent on this ticket, including sub-agents:{" "}
+        {describeTicketCost(query.data)}
       </TooltipContent>
     </Tooltip>
   );

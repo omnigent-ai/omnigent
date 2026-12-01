@@ -30250,7 +30250,7 @@
     },
     "/v1/projects/{project_id}/tickets/{ticket_id}/cost": {
       "get": {
-        "description": "All-time spend of the ticket's linked sessions, each including its sub-agents.",
+        "description": "The ticket's all-time agent spend: each turn's cost, sub-agents included, credited\nto the ticket it worked on (as telemetry's spend by ticket), not whole sessions.\n\n`sessions` lists the visible sessions credited or linked, each with its share;\n`cost_usd` also counts credited sessions the caller can't see. A linked session\nwith no priced turn reports `cost_usd: None` and counts in `unpriced_sessions`.",
         "operationId": "ticket_cost_v1_projects__project_id__tickets__ticket_id__cost_get",
         "parameters": [
           {

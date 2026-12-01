@@ -70,6 +70,8 @@ from omnigent.server.persona_mentions import (
 )
 from omnigent.server.project_kpis import (
     LANDED_COMMIT_LABELS,
+    day_of,
+    day_start,
     landed_commit,
     landed_stage_index,
     ticket_times,
@@ -121,7 +123,7 @@ from omnigent.server.ticket_stall import (
     wait_clock,
 )
 from omnigent.server.ticket_summary import TicketSummarizer, build_ticket_summarizer
-from omnigent.server.usage_events import record_usage_event
+from omnigent.server.usage_events import COST_EVENT, record_usage_event, usage_event_store
 from omnigent.stores import AgentStore, ConversationStore, PermissionStore, ProjectStore
 from omnigent.stores.conversation_store import SessionActivity
 from omnigent.stores.project_ticket_store import ProjectTicketStore
@@ -190,6 +192,84 @@ def linked_sessions_cost(
         "unpriced_sessions": unpriced,
         "sessions": rows,
     }
+
+
+def attributed_ticket_spend(
+    project_id: str,
+    ticket_id: str,
+    created_at: int,
+    linked: list[str],
+    *,
+    user_id: str | None,
+    tickets: ProjectTicketStore,
+    conversations: ConversationStore,
+    usage: Any,
+    today_utc: str,
+) -> dict[str, int]:
+    """Each root session's micro-dollars of spend credited to the ticket, all time.
+
+    The same per-turn rules as telemetry's spend by ticket
+    (:func:`~omnigent.server.project_spend_attribution.ticket_credits`), so a long-running
+    session that works several tickets gives each only the turns spent on it. A session-day
+    is credited from that session and day alone, so only the ticket's own days (from its
+    creation) and the root sessions that acted on it or are linked to it are read.
+
+    :param linked: Sessions linked to the ticket, credited even without ticket events.
+    :param usage: The usage-event store, or ``None`` when turn costs aren't logged.
+    :returns: Root session ID to micro-dollars, for roots credited anything.
+    """
+    from omnigent.server.project_spend_attribution import (
+        finished_at,
+        finished_spans,
+        ticket_spend_by_root,
+    )
+
+    since_day = day_of(created_at)
+    since = day_start(since_day)
+    activity = tickets.session_ticket_events(project_id, user_id=user_id, since_epoch=since)
+    links = tickets.ticket_session_links(project_id, user_id=user_id)
+    turns = (
+        []
+        if usage is None
+        else [
+            (event.session_id, event.created_at, int((event.props or {}).get("micros") or 0))
+            for event in usage.events(project_id, since_epoch=since, names=(COST_EVENT,))
+            if event.session_id
+        ]
+    )
+    sessions = {session_id for _, session_id, _ in [*activity, *links]} | set(linked)
+    sessions.update(session_id for session_id, _, _ in turns)
+    found = conversations.get_conversations(sorted(sessions)) if sessions else {}
+    root_of = {
+        session_id: conversation.root_conversation_id or session_id
+        for session_id, conversation in found.items()
+    }
+
+    def root(session_id: str) -> str:
+        return root_of.get(session_id, session_id)
+
+    touched = {root(session_id) for session_id in linked}
+    touched.update(root(s) for t, s, _ in [*activity, *links] if t == ticket_id)
+    if not touched:
+        return {}
+    rows = [
+        (root_id, day, micros, "")
+        for root_id, day, micros in conversations.list_project_daily_costs(
+            uuid_to_bytes(project_id).hex(), since_day, today_utc
+        )
+        if root_id in touched
+    ]
+    histories = tickets.stage_histories(project_id, user_id=user_id)
+    return ticket_spend_by_root(
+        ticket_id,
+        rows,
+        root_of,
+        [event for event in activity if root(event[1]) in touched],
+        [link for link in links if root(link[1]) in touched],
+        finished_at(histories),
+        [turn for turn in turns if root(turn[0]) in touched],
+        finished_spans(histories),
+    )
 
 
 def _has_running_agents(
@@ -1791,8 +1871,15 @@ def create_project_tickets_router(
 
     @router.get("/{ticket_id}/cost")
     async def ticket_cost(request: Request, project_id: str, ticket_id: str) -> dict[str, Any]:
-        """All-time spend of the ticket's linked sessions, each including its sub-agents."""
+        """The ticket's all-time agent spend: each turn's cost, sub-agents included, credited
+        to the ticket it worked on (as telemetry's spend by ticket), not whole sessions.
+
+        ``sessions`` lists the visible sessions credited or linked, each with its share;
+        ``cost_usd`` also counts credited sessions the caller can't see. A linked session
+        with no priced turn reports ``cost_usd: None`` and counts in ``unpriced_sessions``.
+        """
         who = await actor(request, project_id)
+        ticket = await asyncio.to_thread(store.get, project_id, ticket_id, user_id=who.user_id)
         linked: list[str] = []
         after: str | None = None
         while True:
@@ -1808,8 +1895,45 @@ def create_project_tickets_router(
             if not page["has_more"]:
                 break
             after = page["last_id"]
-        visible = await visible_sessions(who, linked)
-        return await asyncio.to_thread(linked_sessions_cost, visible, conversations)
+        from omnigent.db.utils import now_epoch
+        from omnigent.server.project_status_spend import micros_to_cents
+
+        by_root = await asyncio.to_thread(
+            attributed_ticket_spend,
+            project_id,
+            ticket_id,
+            int(ticket["created_at"]),
+            linked,
+            user_id=who.user_id,
+            tickets=store,
+            conversations=conversations,
+            usage=usage_event_store(request.app),
+            today_utc=day_of(now_epoch()),
+        )
+        listed = list(dict.fromkeys([*sorted(by_root, key=lambda s: -by_root[s]), *linked]))
+        visible = set(await visible_sessions(who, listed))
+        linked_cost = await asyncio.to_thread(
+            linked_sessions_cost, [s for s in linked if s in visible], conversations
+        )
+        unpriced = {
+            row["session_id"] for row in linked_cost["sessions"] if row["cost_usd"] is None
+        }
+        return {
+            "cost_usd": micros_to_cents(sum(by_root.values())) / 100,
+            "session_count": len(listed),
+            "unpriced_sessions": len(unpriced),
+            "sessions": [
+                {
+                    "session_id": session_id,
+                    "cost_usd": None
+                    if session_id in unpriced and session_id not in by_root
+                    else micros_to_cents(by_root.get(session_id, 0)) / 100,
+                    "nested": False,
+                }
+                for session_id in listed
+                if session_id in visible
+            ],
+        }
 
     @router.post("/{ticket_id}/sessions")
     async def link_session(

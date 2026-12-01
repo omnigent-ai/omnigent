@@ -788,3 +788,119 @@ async def test_per_ticket_spend_nests_across_the_24h_7d_and_30d_windows(
     # Every window credits the same turns: A's morning, B's evening, C's before noon.
     expected = {a: 3.0, b: 1.0, c: 2.0, "unattributed": 0.0}
     assert split["24h"] == split["7d"] == split["30d"] == expected
+
+
+async def test_a_tickets_cost_is_only_the_turns_spent_on_it_not_its_linked_sessions(
+    project_client: httpx.AsyncClient,  # noqa: F811 - imported fixture
+    project_app: Any,  # noqa: F811 - imported fixture
+    db_uri: str,
+) -> None:
+    """A long-running role session works A, then B: each ticket's cost is its own turns.
+
+    The badge used to add up each linked session's all-time cost, so every ticket a
+    role's chat was linked to showed that chat's whole lifetime spend.
+    """
+    import sqlalchemy as sa
+
+    from omnigent.db.db_models import SqlProjectTicket, SqlProjectTicketEvent
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.stores.project_ticket_store import _identifier
+
+    def at(hour: int) -> int:
+        return int(datetime(2026, 6, 10, hour, tzinfo=UTC).timestamp())
+
+    created = (await project_client.post("/v1/projects", json={"name": "zz-ticket-cost"})).json()
+    path = f"/v1/projects/{created['id']}"
+    roles = [
+        (
+            await project_client.post(
+                f"{path}/identities", json={"name": name, "instructions": "x"}
+            )
+        ).json()
+        for name in ("Designer", "Reviewer")
+    ]
+    designer, reviewer = (role["active_session_id"] for role in roles)
+    done = next(
+        stage["id"]
+        for stage in (await project_client.get(f"{path}/tickets")).json()["stages"]
+        if stage["is_complete"]
+    )
+
+    async def ticket(title: str, steps: list[tuple[str, str, int]], finish: int) -> str:
+        """Create a ticket at *steps*' first hour and finish it at *finish*.
+
+        Each step is ``(session, secret, hour)``: that session comments then.
+        """
+        made = (await project_client.post(f"{path}/tickets", json={"title": title})).json()
+        await project_client.post(
+            f"{path}/tickets/{made['id']}/sessions", json={"session_id": designer}
+        )
+        hours = [steps[0][2], steps[0][2]]  # Created, then linked to the designer's chat.
+        for session, secret, hour in steps:
+            said = await project_client.post(
+                f"{path}/tickets/{made['id']}/comments",
+                json={"text": "Working"},
+                headers=_bind_runner(db_uri, session, secret),
+            )
+            assert said.status_code < 300, said.text
+            hours.append(hour)
+        await project_client.patch(f"{path}/tickets/{made['id']}", json={"stage_id": done})
+        hours.append(finish)
+        with get_or_create_engine(db_uri).begin() as connection:
+            connection.execute(
+                sa.update(SqlProjectTicket)
+                .where(SqlProjectTicket.id == _identifier(made["id"]))
+                .values(created_at=at(hours[0]))
+            )
+            for position, hour in enumerate(hours):
+                connection.execute(
+                    sa.update(SqlProjectTicketEvent)
+                    .where(
+                        SqlProjectTicketEvent.ticket_id == _identifier(made["id"]),
+                        SqlProjectTicketEvent.position == position,
+                    )
+                    .values(created_at=at(hour))
+                )
+        return made["id"]
+
+    # The designer's chat worked on A in the morning; the reviewer looked at it once.
+    a = await ticket("A", [(designer, "d-secret", 2), (reviewer, "r-secret", 4)], finish=6)
+    # Then the same chat worked on B in the afternoon.
+    b = await ticket("B", [(designer, "d-secret", 14)], finish=16)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    usage = project_app.state.usage_events
+    for session, hour, usd in (
+        (designer, 1, 50.0),  # Before either ticket: neither gets it.
+        (designer, 3, 3.0),
+        (reviewer, 5, 0.5),
+        (designer, 15, 2.0),
+    ):
+        usage.record(
+            "cost.recorded",
+            project_id=created["id"],
+            session_id=session,
+            props={"micros": int(usd * 1_000_000)},
+            created_at=at(hour),
+        )
+    conversations.add_session_daily_cost(designer, "2026-06-10", 55.0)
+    conversations.add_session_daily_cost(reviewer, "2026-06-10", 0.5)
+    # Each session's own running total, which the badge used to show whole.
+    conversations.set_session_usage(designer, {"total_cost_usd": 55.0})
+    conversations.set_session_usage(reviewer, {"total_cost_usd": 0.5})
+
+    cost_a = (await project_client.get(f"{path}/tickets/{a}/cost")).json()
+    cost_b = (await project_client.get(f"{path}/tickets/{b}/cost")).json()
+    assert cost_a["cost_usd"] == 3.5
+    assert {row["session_id"]: row["cost_usd"] for row in cost_a["sessions"]} == {
+        designer: 3.0,
+        reviewer: 0.5,
+    }
+    assert cost_b["cost_usd"] == 2.0
+    assert cost_b["sessions"] == [{"session_id": designer, "cost_usd": 2.0, "nested": False}]
+    assert (cost_a["session_count"], cost_b["session_count"]) == (2, 1)
+    # The same turns as telemetry's spend by ticket, over all time.
+    telemetry = (await project_client.get(f"{path}/telemetry", params={"window": "all"})).json()
+    by_ticket = {
+        row["ticket_id"]: row["spend_usd"] for row in telemetry["spend"]["by_ticket"]["tickets"]
+    }
+    assert (by_ticket[a], by_ticket[b]) == (3.5, 2.0)

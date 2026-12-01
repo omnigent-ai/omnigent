@@ -43,7 +43,7 @@ stored.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
 
@@ -285,18 +285,21 @@ def _split(micros: int, weights: Mapping[str, int]) -> dict[str, int]:
     return shares
 
 
-def spend_by_ticket(
+def ticket_credits(
     rows: Iterable[SpendRow],
     root_of: Mapping[str, str],
     activity: Iterable[tuple[str, str, int]],
     links: Iterable[tuple[str, str, int]],
     finished: Mapping[str, int],
-    titles: Mapping[str, str | None],
-    top: int = TOP_TICKETS,
     turns: Iterable[tuple[str, int, int]] = (),
     spans: FinishedSpans | None = None,
-) -> dict[str, Any]:
-    """Spend per ticket (see the module docstring), the top *top* tickets first.
+) -> Iterator[tuple[str, str | None, int]]:
+    """Each session-day's spend as ``(root_id, ticket_id, micros)`` credits (see the module
+    docstring); ``ticket_id`` is ``None`` for spend no ticket gets.
+
+    A session-day's credits depend only on that session and day, so passing a subset of
+    roots (with their activity, links and turns) credits those roots exactly as the whole
+    project would.
 
     :param root_of: Session ID to its root session ID; unknown sessions are their own root.
     :param activity: ``(ticket_id, session_id, at)`` for each ticket event a session made.
@@ -322,16 +325,15 @@ def spend_by_ticket(
     linked: dict[str, list[tuple[str, int]]] = defaultdict(list)
     for ticket_id, session_id, linked_at in links:
         linked[root_of.get(session_id, session_id)].append((ticket_id, linked_at))
-    per_ticket: dict[str, int] = defaultdict(int)
-    unattributed = 0
 
-    def credit(micros: int, weights: Mapping[str, int]) -> None:
-        nonlocal unattributed
+    def credit(
+        root_id: str, micros: int, weights: Mapping[str, int]
+    ) -> Iterator[tuple[str, str | None, int]]:
         if not weights:
-            unattributed += micros
+            yield root_id, None, micros
             return
         for ticket_id, share in _split(micros, weights).items():
-            per_ticket[ticket_id] += share
+            yield root_id, ticket_id, share
 
     def open_links_at(root_id: str, moment: int) -> dict[str, int]:
         return dict.fromkeys(
@@ -356,7 +358,7 @@ def spend_by_ticket(
                 for event_at, ticket in acted_at.get(key, ())
                 if event_at <= at and not _finished_by(done, ticket, at, FINISHED_GRACE_S)
             )
-            credit(share, so_far or open_links_at(root_id, at))
+            yield from credit(root_id, share, so_far or open_links_at(root_id, at))
             spent += share
         remainder = micros - spent
         if remainder <= 0:
@@ -372,7 +374,50 @@ def spend_by_ticket(
                 },
                 1,
             )
-        credit(remainder, weights)
+        yield from credit(root_id, remainder, weights)
+
+
+def ticket_spend_by_root(
+    ticket_id: str,
+    rows: Iterable[SpendRow],
+    root_of: Mapping[str, str],
+    activity: Iterable[tuple[str, str, int]],
+    links: Iterable[tuple[str, str, int]],
+    finished: Mapping[str, int],
+    turns: Iterable[tuple[str, int, int]] = (),
+    spans: FinishedSpans | None = None,
+) -> dict[str, int]:
+    """Each root session's micro-dollars credited to *ticket_id* (see :func:`ticket_credits`)."""
+    by_root: dict[str, int] = defaultdict(int)
+    for root_id, credited, micros in ticket_credits(
+        rows, root_of, activity, links, finished, turns, spans
+    ):
+        if credited == ticket_id:
+            by_root[root_id] += micros
+    return {root_id: micros for root_id, micros in by_root.items() if micros > 0}
+
+
+def spend_by_ticket(
+    rows: Iterable[SpendRow],
+    root_of: Mapping[str, str],
+    activity: Iterable[tuple[str, str, int]],
+    links: Iterable[tuple[str, str, int]],
+    finished: Mapping[str, int],
+    titles: Mapping[str, str | None],
+    top: int = TOP_TICKETS,
+    turns: Iterable[tuple[str, int, int]] = (),
+    spans: FinishedSpans | None = None,
+) -> dict[str, Any]:
+    """Spend per ticket (see :func:`ticket_credits`), the top *top* tickets first."""
+    per_ticket: dict[str, int] = defaultdict(int)
+    unattributed = 0
+    for _root_id, ticket_id, micros in ticket_credits(
+        rows, root_of, activity, links, finished, turns, spans
+    ):
+        if ticket_id is None:
+            unattributed += micros
+        else:
+            per_ticket[ticket_id] += micros
     ranked = sorted(per_ticket.items(), key=lambda item: (-item[1], item[0]))
     return {
         "tickets": [
