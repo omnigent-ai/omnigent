@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import httpx
 
 from omnigent.host.automation_requests import run_automation_request
@@ -136,3 +138,28 @@ def test_a_hung_login_lookup_is_reported_in_time(monkeypatch) -> None:
     release.set()
     assert result.status_code == 0
     assert "timed out" in (result.error or "") and "databricks auth login" in (result.error or "")
+
+
+def test_a_large_answer_is_passed_on_whole_and_a_too_large_one_refused(monkeypatch) -> None:
+    from omnigent.host import automation_requests
+
+    resolve, _ = _resolver()
+    # Several Slack watchers' instructions make an owner's listing far bigger than 64 KB.
+    listing = {
+        "scheduled_tasks": [{"id": f"t{index}", "prompt": "x" * 30_000} for index in range(4)]
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=listing)
+
+    def call():
+        return run_automation_request(
+            _frame(method="GET"), resolve_auth=resolve, transport=httpx.MockTransport(handler)
+        )
+
+    whole = call()
+    assert whole.status_code == 200 and not whole.error
+    assert json.loads(whole.body) == listing
+    monkeypatch.setattr(automation_requests, "_BODY_MAX_CHARS", 1000)
+    refused = call()
+    assert refused.status_code == 0 and "too large" in refused.error
