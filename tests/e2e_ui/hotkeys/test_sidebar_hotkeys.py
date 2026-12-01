@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 import httpx
 import pytest
@@ -74,8 +74,12 @@ def _pause_for_recording(page: Page) -> None:
 
 
 @pytest.fixture
-def nineteen_titled_sessions(live_server: str) -> Iterator[list[str]]:
+def nineteen_titled_sessions(
+    live_server: str, _recover_shared_runner: Callable[[], None]
+) -> Iterator[list[str]]:
     """Create "Session 19" … "Session 1", so the newest, "Session 1", lists first."""
+    # An earlier test in the shard may have stopped the runner the sessions bind to.
+    _recover_shared_runner()
     runner_id = str(_server_state["runner_id"])
     session_ids: list[str] = []
     try:

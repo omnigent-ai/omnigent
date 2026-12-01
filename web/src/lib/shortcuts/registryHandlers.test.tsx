@@ -352,7 +352,7 @@ const HANDLERS: Partial<Record<ShortcutId, HandlerCase>> = {
       return navigatedTo(`/c/${SESSION_SLOTS[chordIndex]}`);
     },
   },
-  // Each digit opens the session one digit row further down.
+  // Digit N opens sidebar slot 9 + N.
   "session.numberSecondNine": {
     mount: (chordIndex) => {
       renderHook(() => useSessionNumberHotkeys(SESSION_SLOTS));
