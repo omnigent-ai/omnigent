@@ -13,9 +13,8 @@ from omnigent.harnesses.claude_native import bridge, delivery_diagnostics
 from omnigent.native.input_diagnostics import input_delivery_scope
 from omnigent.util.json_types import JsonObject
 from tests.harnesses.claude_native.test_claude_native_bridge import _composer_pane
-from tests.harnesses.claude_native.test_claude_native_bridge import (
-    _trust_tmp_bridge_parent as _trust_tmp_bridge_parent,
-)
+
+pytestmark = pytest.mark.usefixtures("_trust_tmp_bridge_parent")
 
 
 def _blocked_prompt_entry(reason: str, prompt: str, *, native_session_id: str) -> JsonObject:
