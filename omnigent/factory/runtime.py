@@ -27,7 +27,11 @@ from omnigent.db.db_models import SqlProject, current_workspace_id
 from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker
 from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.agent_rules import find_agent, require_agent_keeps_approval
+from omnigent.factory.agent_rules import (
+    find_agent,
+    require_agent_keeps_approval,
+    resolved_overrides,
+)
 from omnigent.factory.identity_store import (
     SqlAlchemyProjectIdentityStore,
     api_identity_id,
@@ -61,6 +65,7 @@ if TYPE_CHECKING:
     from omnigent.factory.identity_store import ProjectIdentity
     from omnigent.runtime.agent_cache import AgentCache
     from omnigent.stores import AgentStore
+    from omnigent.stores.artifact_store import ArtifactStore
     from omnigent.stores.conversation_store import ConversationStore
 
 _logger = logging.getLogger(__name__)
@@ -181,9 +186,10 @@ class FactoryRuntime:
     :param session_owner: The user a session's gates are checked for.
     :param project_store: Reads the projects a caller's access depends on; without
         one, nothing is shared.
-    :param agent_store: Reads the agents identities run; without one, identity
-        sessions can't start.
+    :param agent_store: Reads the agents identities run and keeps project agents;
+        without one, identity sessions can't start.
     :param agent_cache: Reads those agents' specs.
+    :param artifact_store: Holds the bundles that forking copies.
     """
 
     def __init__(
@@ -197,10 +203,12 @@ class FactoryRuntime:
         project_store: ProjectStore | None = None,
         agent_store: AgentStore | None = None,
         agent_cache: AgentCache | None = None,
+        artifact_store: ArtifactStore | None = None,
     ) -> None:
         self._storage_location = storage_location
         self.agent_store = agent_store
         self.agent_cache = agent_cache
+        self.artifact_store = artifact_store
         self._enabled_for = enabled_for
         self._access_provider = access_provider
         self._sessions = conversation_store
@@ -413,10 +421,11 @@ class FactoryRuntime:
     ) -> IdentityStart:
         """The identity to start a session as in *project*, and the create fields it sets.
 
-        The caller has already loaded *project* as its owner. Nobody starts an identity
-        that has a live session, and an agent starts one only through the identity's
-        start route, which sets nothing but the identity. The session's agent, the
-        identity's or else the project's, must keep approval.
+        The caller has already loaded *project* as its owner. An ``agent_id`` the
+        project's identities may not run is ignored, so the project's agent applies.
+        Nobody starts an identity that has a live session, and an agent starts one only
+        through the identity's start route, which sets nothing but the identity. The
+        session's agent, the identity's or else the project's, must keep approval.
 
         :param explicit: The create fields the request sets; the identity's overrides
             apply to the rest.
@@ -446,7 +455,8 @@ class FactoryRuntime:
             raise OmnigentError(
                 "This server can't check the agents identities run", code=ErrorCode.INVALID_INPUT
             )
-        fields = identity_create_fields(identity.session_overrides, explicit=explicit)
+        overrides = resolved_overrides(self, project, identity.session_overrides)
+        fields = identity_create_fields(overrides, explicit=explicit)
         agent_id = fields.get("agent_id")
         if agent_id is None and "agent_id" not in explicit:
             agent_id = project.config.get("agent_id")

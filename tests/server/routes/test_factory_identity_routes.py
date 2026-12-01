@@ -22,7 +22,10 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.session import bundle_files
 from tests.server.routes.test_factory_routes import (
     ALICE,
     AS_ALICE,
@@ -124,7 +127,20 @@ async def test_each_identity_action_takes_its_level_and_owner_rules_take_the_own
     assert viewed["retired"] is None and not viewed["router"]
 
 
-async def test_a_rename_keeps_the_id_and_names_stay_unique(board: Any, db_uri: str) -> None:
+def _server_agent(db_uri: str, tmp_path: Path) -> str:
+    """A server agent with a real bundle, which any identity may run."""
+    agent_id = uuid.uuid4().hex
+    spec = b"spec_version: 1\nname: role-agent\nexecutor:\n  config:\n    harness: claude-sdk\n"
+    LocalArtifactStore(str(tmp_path / "artifacts")).put(
+        f"{agent_id}/bundle", bundle_files({"config.yaml": spec})
+    )
+    SqlAlchemyAgentStore(db_uri).create(agent_id, "role-agent", f"{agent_id}/bundle")
+    return agent_id
+
+
+async def test_a_rename_keeps_the_id_and_names_stay_unique(
+    board: Any, db_uri: str, tmp_path: Path
+) -> None:
     client, _, project_id = board
     pm, qa = await _create(client, project_id, "PM"), await _create(client, project_id, "QA")
     renamed = await client.patch(
@@ -150,7 +166,11 @@ async def test_a_rename_keeps_the_id_and_names_stay_unique(board: Any, db_uri: s
         _url(project_id, f"/{LEAD}"), json={"instructions": "Run the board."}, headers=AS_ALICE
     )
     assert charter.status_code == 200 and charter.json()["instructions"] == "Run the board."
-    picked = {"agent_id": "a-1", "harness": "codex", "permission_mode": "plan"}
+    picked = {
+        "agent_id": _server_agent(db_uri, tmp_path),
+        "harness": "codex",
+        "permission_mode": "plan",
+    }
     owned = await client.patch(
         _url(project_id, f"/{pm}"), json={"session_overrides": picked}, headers=AS_ALICE
     )

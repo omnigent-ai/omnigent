@@ -1,20 +1,25 @@
 """The agents a Factory project's identities may run.
 
-Identity sessions run with the owner's credentials, so an identity's session never
-starts with an agent, or a sub-agent, whose spec opts into skipping approval, read the
-way session create reads a spec's own launch settings.
+An identity may run the owner's personal agents, its project's agents and the
+server's agents; any other ``agent_id`` is ignored, so the identity inherits the
+project's agent. Identity sessions run with the owner's credentials, so an agent, or a
+sub-agent, whose spec opts into skipping approval, read the way session create reads a
+spec's own launch settings, is refused when an identity is set to use it and when an
+identity's session starts.
 """
 
 from __future__ import annotations
 
-from typing import Protocol
+from collections.abc import Mapping
+from typing import Any, Protocol
 
-from omnigent.entities import Agent
+from omnigent.entities import Agent, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.ticket_store import parse_id
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.workflow import _find_spec_by_name
+from omnigent.server.auth import RESERVED_USER_LOCAL, local_single_user_enabled
 from omnigent.spec import AgentSpec
 from omnigent.stores import AgentStore
 
@@ -38,6 +43,26 @@ def find_agent(factory: AgentSource, agent_id: str) -> Agent | None:
     if factory.agent_store is None or parse_id(agent_id) is None:
         return None
     return factory.agent_store.get(agent_id)
+
+
+def agent_owner(project: Project) -> str | None:
+    """Who owns *project*'s agents: its owner, or the local user on a single-user server."""
+    if project.user_id is None and local_single_user_enabled():
+        return RESERVED_USER_LOCAL
+    return project.user_id
+
+
+def usable_by_identities(agent: Agent, project: Project) -> bool:
+    """Whether *project*'s identities may run *agent*: a server agent, or one of the
+    owner's own agents that is personal or belongs to *project*."""
+    if agent.operator_authored:
+        return True
+    return (
+        agent.kind == "user"
+        and agent.session_id is None
+        and agent.created_by == agent_owner(project)
+        and agent.project_id in (None, project.id)
+    )
 
 
 def spec_skips_approval(spec: AgentSpec) -> bool:
@@ -86,3 +111,33 @@ def require_agent_keeps_approval(
         raise _invalid(f"Couldn't find the {sub_agent} of {agent.name!r} to check how it runs")
     if spec_skips_approval(sub_spec):
         raise _invalid(f"The {sub_agent} opts into skipping approval, so {whose} can't run it")
+
+
+def require_identity_agent(
+    factory: AgentSource, project: Project, agent_id: str, whose: str
+) -> None:
+    """Refuse an identity's ``agent_id`` unless its identities may run it and it keeps
+    approval; for an identity's writes.
+
+    :raises OmnigentError: ``INVALID_INPUT`` otherwise.
+    """
+    agent = find_agent(factory, agent_id)
+    if agent is None or not usable_by_identities(agent, project):
+        raise _invalid(
+            "An identity can run one of your agents, one of this project's or a server agent"
+        )
+    require_agent_keeps_approval(factory, agent, whose)
+
+
+def resolved_overrides(
+    factory: AgentSource, project: Project, overrides: Mapping[str, Any]
+) -> dict[str, Any]:
+    """*overrides* without an ``agent_id`` the project's identities may not run,
+    so the identity inherits the project's agent instead."""
+    agent_id = overrides.get("agent_id")
+    if agent_id is None:
+        return dict(overrides)
+    agent = find_agent(factory, agent_id) if isinstance(agent_id, str) else None
+    if agent is not None and usable_by_identities(agent, project):
+        return dict(overrides)
+    return {key: value for key, value in overrides.items() if key != "agent_id"}

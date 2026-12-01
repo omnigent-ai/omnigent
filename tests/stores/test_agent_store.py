@@ -1001,3 +1001,42 @@ def test_agent_updates_are_workspace_scoped(agent_store: SqlAlchemyAgentStore) -
     assert updated is not None and updated.version == 3
     with workspace_scope(42):
         assert agent_store.get(agent.id) == other
+
+
+def test_project_agents_page_apart_from_personal_ones_and_promote_into_them(
+    agent_store: SqlAlchemyAgentStore, clock: None
+) -> None:
+    project, other_project = uuid.uuid4().hex, uuid.uuid4().hex
+    personal = _user_agent(agent_store, "personal")
+
+    def in_project(name: str, project_id: str = project, owner: str = _OWNER) -> Agent:
+        agent_id = uuid.uuid4().hex
+        return agent_store.create_project_agent(
+            agent_id, name, f"{agent_id}/{_SHA}", owner=owner, project_id=project_id
+        )
+
+    first, second = in_project("first"), in_project("second")
+    in_project("elsewhere", other_project)
+    in_project("bobs", owner="bob@example.com")
+    assert (first.project_id, personal.project_id) == (project, None)
+
+    page = agent_store.list_project_agents(_OWNER, project, limit=1)
+    assert _names(page) == ["second"] and page.has_more
+    rest = agent_store.list_project_agents(_OWNER, project, limit=1, after=page.last_id)
+    assert _names(rest) == ["first"] and not rest.has_more
+    assert _names(agent_store.list_user_agents(_OWNER)) == ["personal"]
+
+    # Only the owner promotes, only from the agent's own project.
+    assert (
+        agent_store.promote_project_agent(second.id, owner=_OWNER, project_id=other_project)
+        is None
+    )
+    assert (
+        agent_store.promote_project_agent(second.id, owner="bob@example.com", project_id=project)
+        is None
+    )
+    assert agent_store.promote_project_agent(personal.id, owner=_OWNER, project_id=project) is None
+    promoted = agent_store.promote_project_agent(second.id, owner=_OWNER, project_id=project)
+    assert promoted is not None and promoted.project_id is None
+    assert _names(agent_store.list_user_agents(_OWNER)) == ["second", "personal"]
+    assert _names(agent_store.list_project_agents(_OWNER, project)) == ["first"]

@@ -2928,6 +2928,7 @@ def create_app(
             project_store=project_store,
             agent_store=agent_store,
             agent_cache=agent_cache,
+            artifact_store=artifact_store,
         )
         if project_store is not None
         else None
