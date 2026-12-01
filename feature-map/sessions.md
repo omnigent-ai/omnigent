@@ -577,6 +577,9 @@ and questions still appear under Awaiting response. The mute is yours alone:
 collaborators on a shared session are unaffected, and a fork starts unmuted.
 Choose Unmute to undo. The item appears only on servers that advertise
 `session_mute` in `/v1/info`.
+An integration can create a session already muted for its creator by sending
+the label `omnigent.muted` set to `"1"` in the create request's `labels`, on
+servers that advertise `session_create_mute`; the creator unmutes it as above.
 Failed output from a muted automation session is also hidden from Unread;
 its failure remains visible on the automation card and in run history.
 Automation failures that never created a session keep their separate Inbox cards.
@@ -1675,6 +1678,9 @@ its discoverability.
   actions to the gadget's session the same way: Data story's **Find stories in my
   work** (before a story exists) and **Refresh data**, and the agent-designed views'
   **Back to the previous look**; `web/src/gadgets/templates/*.test.ts` drive them.
+  Once a story is built, Data story drops its "How this works" guide and shows
+  **Refresh every Monday** (a weekly automation) beside **Refresh data**, to viewers
+  who can run actions.
 
 ## Gotchas
 

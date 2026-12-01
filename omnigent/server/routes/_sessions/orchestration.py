@@ -377,6 +377,7 @@ from omnigent.server.routes._sessions.helpers import (
     _routing_decision_item_from_sse,
     _runner_supports_side_chat_settings,
     _RunnerForwardResult,
+    _scope_muted_label_seed,
     _seed_missing_title_from_user_message,
     _session_status_from_cache,
     _session_status_with_child_rollup,
@@ -464,6 +465,7 @@ from omnigent.stores.conversation_store import (
     SessionActivity,
     SpawnTreeUsage,
     muted_label_key,
+    muted_labels,
     pinned_label_key,
     runner_seen_is_fresh,
 )
@@ -1447,6 +1449,7 @@ def _build_session_list_item(
         status=_list_status_with_starting(
             _session_status_with_child_rollup(conv.id, child_session_ids, conv.live_status),
             conv.id,
+            conv.labels,
         ),
         created_at=conv.created_at,
         updated_at=conv.updated_at,
@@ -5892,6 +5895,7 @@ async def _maybe_relaunch_managed_sandbox(
     conversation_store: ConversationStore,
     request: Any = None,
     keyed_wake: bool | None = None,
+    unattended: bool = False,
 ) -> bool:
     """
     Relaunch a dead managed sandbox for a session, if it has one.
@@ -5909,7 +5913,8 @@ async def _maybe_relaunch_managed_sandbox(
     later messages rendezvous on the same entry (the check-then-begin
     below has no ``await`` between check and begin, so it is atomic on
     the event loop). A previously FAILED attempt's retained entry is
-    replaced — every new message retries.
+    replaced — every new message retries. Unattended callers instead
+    back off after failures (:meth:`ManagedLaunchTracker.unattended_backoff`).
 
     :param session_id: Session/conversation identifier.
     :param conv: The session row (``host_id`` set; caller guards).
@@ -5919,12 +5924,16 @@ async def _maybe_relaunch_managed_sandbox(
     :param request: The client request that triggered the wake, or ``None``.
     :param keyed_wake: Whether the woken host routes by its own id, when a caller
         already decided it; ``None`` decides it from *conv* and *request*.
+    :param unattended: Whether no user is waiting on this wake, e.g. an
+        automation run. Such a caller joins an in-flight launch but does not
+        start one while the session's recent failures are backing off.
     :returns: ``True`` when a relaunch engaged and settled
         successfully (the session row is re-bound; re-resolve the
         runner client). ``False`` when the host is not a managed
         sandbox or managed hosts are not configured — the caller
         can wait for the existing host to reconnect.
-    :raises OmnigentError: 503 when the relaunch failed or timed out.
+    :raises OmnigentError: 503 when the relaunch failed, timed out, or is
+        backing off for an unattended caller.
     """
     host_store = getattr(app_state, "host_store", None)
     sandbox_config = getattr(app_state, "sandbox_config", None)
@@ -5950,6 +5959,8 @@ async def _maybe_relaunch_managed_sandbox(
             return False
     launch = tracker.get(session_id)
     if launch is None or launch.settled.is_set():
+        if unattended:
+            _raise_if_unattended_relaunch_backing_off(tracker, session_id)
         await _raise_if_managed_wake_misses_host_tunnel(
             conv=conv, host=host, request=request, app_state=app_state
         )
@@ -6084,6 +6095,42 @@ async def _managed_host_connected_elsewhere(
     return running is not False
 
 
+def _raise_if_unattended_relaunch_backing_off(
+    tracker: ManagedLaunchTracker, session_id: str
+) -> None:
+    """
+    Refuse an unattended relaunch while the session's recent launch failures back off.
+
+    :param tracker: The app's launch tracker.
+    :param session_id: Session/conversation identifier.
+    :raises OmnigentError: 503 naming the failure count, last error and wait.
+    """
+    backoff = tracker.unattended_backoff(session_id)
+    if backoff is None:
+        return
+    streak, seconds_left = backoff
+    minutes_left = max(1, math.ceil(seconds_left / 60))
+    _logger.info(
+        "Not waking the managed sandbox of session %s automatically: %d launches "
+        "failed in a row; next automatic attempt in %d min",
+        session_id,
+        streak.failures,
+        minutes_left,
+        extra=debug_event(
+            "managed_relaunch_backing_off",
+            session_id=session_id,
+            failures=streak.failures,
+            seconds_left=round(seconds_left),
+        ),
+    )
+    raise OmnigentError(
+        f"The session's managed sandbox failed to start {streak.failures} time(s) in a "
+        f"row (last: {streak.error}), so it won't be woken automatically for another "
+        f"{minutes_left} min. Send a message in the session to retry now.",
+        code=ErrorCode.RUNNER_UNAVAILABLE,
+    )
+
+
 async def _raise_if_managed_wake_misses_host_tunnel(
     *,
     conv: Conversation,
@@ -6150,6 +6197,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     app_state: Any,
     conversation_store: ConversationStore,
     request: Any = None,
+    unattended: bool = False,
 ) -> bool:
     """
     Wake a resumable managed host whose persisted liveness has gone stale.
@@ -6164,6 +6212,9 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     :param conv: Current conversation row.
     :param app_state: ``request.app.state`` — supplies stores and registries.
     :param conversation_store: Store holding the session row.
+    :param request: The client request that triggered the wake, or ``None``.
+    :param unattended: Whether no user is waiting on the wake; see
+        :func:`_maybe_relaunch_managed_sandbox`.
     :returns: ``True`` when a managed wake ran and settled.
     """
     host_store = getattr(app_state, "host_store", None)
@@ -6233,6 +6284,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
         app_state=app_state,
         conversation_store=conversation_store,
         keyed_wake=_managed_wake_is_keyed(conv, request),
+        unattended=unattended,
     )
 
 
@@ -6245,6 +6297,7 @@ async def ensure_runner_connected(
     runner_router: RunnerRouter | None,
     raise_host_refusal: bool = False,
     request: Any = None,
+    unattended: bool = False,
 ) -> tuple[httpx.AsyncClient | None, Conversation]:
     """
     Bring a wakeable session's runner online for out-of-band resource access.
@@ -6286,11 +6339,14 @@ async def ensure_runner_connected(
     :param request: The client's HTTP request, or ``None`` for server-internal
         callers. A request's routing key guards any wake (see
         :func:`_raise_if_managed_wake_misses_host_tunnel`).
+    :param unattended: Whether no user is waiting, e.g. an automation run;
+        its managed wakes back off after failures (see
+        :func:`_maybe_relaunch_managed_sandbox`).
     :returns: ``(runner_client, conv)`` — the client is ``None`` when no
         runner is reachable and none is wakeable; ``conv`` is re-read after
         any wake/relaunch so the caller sees the rebound row.
-    :raises OmnigentError: 503 when a managed relaunch/wake failed or timed
-        out (propagated from ``_maybe_relaunch_managed_sandbox``).
+    :raises OmnigentError: 503 when a managed relaunch/wake failed, timed
+        out, or is backing off (propagated from ``_maybe_relaunch_managed_sandbox``).
     """
 
     from omnigent.server.routes import sessions as _facade
@@ -6320,6 +6376,7 @@ async def ensure_runner_connected(
         app_state=app_state,
         conversation_store=conversation_store,
         request=request,
+        unattended=unattended,
     ):
         conv = await _reread()
         runner_client = await _get_runner_client(
@@ -6416,6 +6473,7 @@ async def ensure_runner_connected(
             app_state=app_state,
             conversation_store=conversation_store,
             request=request,
+            unattended=unattended,
         ):
             conv = await _reread()
             runner_client = await _get_runner_client(
@@ -9243,15 +9301,19 @@ def _session_is_starting(conversation_id: str) -> bool:
 def _list_status_with_starting(
     status: Literal["idle", "running", "failed"],
     conversation_id: str,
+    labels: Mapping[str, str] | None = None,
 ) -> Literal["idle", "running", "failed"]:
     """
     Promote an idle session with a message still waiting on its runner to running.
 
     :param status: Rolled-up list status for the session.
     :param conversation_id: Session/conversation identifier.
+    :param labels: The session's labels, when loaded. A ``pending`` startup
+        label marks a sandbox launch that every replica can see.
     :returns: ``"running"`` for a booting session, else *status* unchanged.
     """
-    if status == "idle" and _session_is_starting(conversation_id):
+    launching = labels is not None and labels.get(STARTUP_LABEL) == "pending"
+    if status == "idle" and (launching or _session_is_starting(conversation_id)):
         return "running"
     return status
 
@@ -13087,6 +13149,7 @@ async def _create_session_from_existing_agent(
     created_by_scheduled_task_id: str | None = None,
     created_by: Conversation | None = None,
     launched_by_scheduled_task_id: str | None = None,
+    mute_launched_session: bool = False,
 ) -> tuple[SessionResponse, Conversation, SessionCreateInput]:
     """
     Create a session bound to an already-registered agent.
@@ -13125,6 +13188,8 @@ async def _create_session_from_existing_agent(
         permission mode of its own starts with the source's.
     :param launched_by_scheduled_task_id: The automation whose run's tree that source
         is in, if any, stamped as the worker's ``SCHEDULED_TASK_LAUNCH_LABEL_KEY``.
+    :param mute_launched_session: Whether that automation's notifications are off, so
+        the worker starts muted for ``user_id``.
     :returns: The newly created session snapshot, its conversation row, and
         the request body after project defaults were applied.
     :raises OmnigentError: 404 if no agent matches ``body.agent_id``;
@@ -13179,6 +13244,7 @@ async def _create_session_from_existing_agent(
 
     _reject_reserved_cost_control_label_seed(body.labels)
     _reject_server_reserved_label_seed(body.labels, at_creation=True)
+    _scope_muted_label_seed(body.labels, user_id)
     from omnigent.tools.browser_agent_tools import apply_browser_agent_tools_creation_labels
 
     apply_browser_agent_tools_creation_labels(body.labels, request.headers)
@@ -13838,6 +13904,8 @@ async def _create_session_from_existing_agent(
         initial_labels[CREATED_BY_SESSION_LABEL_KEY] = created_by_session_id
     if launched_by_scheduled_task_id is not None:
         initial_labels[SCHEDULED_TASK_LAUNCH_LABEL_KEY] = launched_by_scheduled_task_id
+    if mute_launched_session:
+        initial_labels.update(muted_labels(user_id))
     initial_labels.update(registry_labels)
     initial_labels.update(automation_permission_labels)
     initial_labels.update(creator_permission_labels)
@@ -14188,6 +14256,8 @@ async def _create_session_from_existing_agent(
         liveness_lookup=liveness_lookup,
         conversation=conv,
         request=request,
+        # So the creator reads back the mute they created the session with.
+        viewer_id=user_id,
     )
     return response, conv, body
 

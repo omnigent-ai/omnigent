@@ -6828,6 +6828,94 @@ async def test_concurrent_relaunch_messages_kick_a_single_launch(
     assert calls[0]["agent_id"] == builtin.id
 
 
+async def test_unattended_relaunch_backs_off_after_failed_launches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    An automation does not relaunch a sandbox whose launches keep failing.
+
+    Each failure doubles the wait an unattended caller must sit out; a user's
+    message still relaunches at once, and a success clears the streak.
+    """
+    from omnigent.errors import OmnigentError
+    from omnigent.server.managed_hosts import unattended_relaunch_backoff_s
+    from omnigent.server.routes._sessions import orchestration
+
+    monkeypatch.setattr(orchestration, "host_resume_supported", lambda *a, **k: False)
+    now = [1000.0]
+    tracker = ManagedLaunchTracker(clock=lambda: now[0])
+    outcomes = ["fail", "fail", "fail", "succeed", "fail"]
+    launches: list[str] = []
+
+    async def _launch(**kwargs: object) -> None:
+        session_id = str(kwargs["session_id"])
+        outcome = outcomes[len(launches)]
+        launches.append(outcome)
+        if outcome == "fail":
+            tracker.fail(session_id, "managed host did not come online within 720s")
+        else:
+            tracker.finish(session_id)
+
+    monkeypatch.setattr(orchestration, "_run_managed_launch", _launch)
+    dead_host = SimpleNamespace(
+        sandbox_provider="modal", user_id=_OWNER, status="offline", updated_at=0
+    )
+    app_state = SimpleNamespace(
+        host_store=SimpleNamespace(get_host=lambda _hid: dead_host, is_online=lambda _hid: False),
+        sandbox_config=SimpleNamespace(configs=()),
+        managed_launches=tracker,
+        agent_store=None,
+        host_registry=None,
+        tunnel_registry=None,
+    )
+    conv = SimpleNamespace(labels={}, host_id="host_1", agent_id=None)
+
+    async def _relaunch(*, unattended: bool) -> bool:
+        try:
+            return await orchestration._maybe_relaunch_managed_sandbox(
+                session_id="conv_1",
+                conv=conv,
+                app_state=app_state,
+                conversation_store=SimpleNamespace(),
+                unattended=unattended,
+            )
+        finally:
+            await asyncio.gather(*list(orchestration._managed_launch_tasks))
+
+    with pytest.raises(OmnigentError, match="failed to launch"):
+        await _relaunch(unattended=True)
+    with pytest.raises(OmnigentError, match=r"1 time\(s\) in a row.*another 15 min"):
+        await _relaunch(unattended=True)
+    assert launches == ["fail"]
+
+    # A user's message is not held back, and its failure doubles the wait.
+    with pytest.raises(OmnigentError, match="failed to launch"):
+        await _relaunch(unattended=False)
+    now[0] += 15 * 60 + 1
+    with pytest.raises(OmnigentError, match=r"2 time\(s\) in a row.*another 15 min"):
+        await _relaunch(unattended=True)
+    assert launches == ["fail", "fail"]
+
+    # Once the wait passes, an automation tries again; a success clears the streak.
+    now[0] += 15 * 60
+    with pytest.raises(OmnigentError, match="failed to launch"):
+        await _relaunch(unattended=True)
+    now[0] += 60 * 60 + 1
+    assert await _relaunch(unattended=True) is True
+    with pytest.raises(OmnigentError, match="failed to launch"):
+        await _relaunch(unattended=True)
+    with pytest.raises(OmnigentError, match=r"1 time\(s\) in a row"):
+        await _relaunch(unattended=True)
+    assert launches == ["fail", "fail", "fail", "succeed", "fail"]
+    # The wait never grows past four hours however long the sandbox stays broken.
+    assert [unattended_relaunch_backoff_s(n) for n in (4, 5, 6, 50)] == [
+        7200.0,
+        14400.0,
+        14400.0,
+        14400.0,
+    ]
+
+
 # ── Gensee sandbox provider ─────────────────────────────────
 
 

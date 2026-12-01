@@ -1125,11 +1125,11 @@ async def test_template_links_work_through_a_deployments_own_access_rules(
 
     class FolderStore(LocalGadgetStore):
         def template_id(self, gadget_id: str) -> str:
-            return "c" + gadget_id[1:]
+            return f"template-{gadget_id}"
 
         def template_files(self, template_id: str):  # type: ignore[no-untyped-def]
             owned = [path.name for path in (self._root / "gadgets").iterdir()]
-            match = next((g for g in owned if g[1:] == template_id[1:]), None)
+            match = next((g for g in owned if self.template_id(g) == template_id), None)
             return super().template_files(match) if match else None
 
     class FolderAccess(GadgetAccess):

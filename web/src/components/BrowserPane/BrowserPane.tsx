@@ -786,6 +786,7 @@ export function BrowserPane({
     scope === CHROME_COOKIE_ALL_SITES_SCOPE ? "All websites" : scope;
   return (
     <div
+      data-native-browser-view={hasView && active ? conversationId : undefined}
       className={cn("flex min-h-0 min-w-0 flex-col", className)}
       data-browser-pane-conversation={conversationId}
     >
