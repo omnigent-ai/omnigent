@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import codecs
 import contextlib
+import errno
 import functools
 import json
 import os
@@ -222,6 +223,23 @@ class StandaloneShellRequest:
                     self._check(deadline)
                     if readiness.select(_POLL_S):
                         ready = self._read_frame(parent, pending)
+                failure_prefix = f"failed:{token}:".encode("ascii")
+                if ready.startswith(failure_prefix):
+                    try:
+                        phase, kind, number = (
+                            ready[len(failure_prefix) :].decode("ascii").split(":")
+                        )
+                        phase = _posix_shell_bootstrap._STARTUP_PHASES[phase]
+                        kind = _posix_shell_bootstrap._STARTUP_FAILURES[kind]
+                        code = int(number)
+                        if not 0 <= code <= 4095:
+                            raise ValueError("Invalid startup error code")
+                    except (KeyError, ValueError, UnicodeError) as exc:
+                        raise OSError(
+                            "Shell bootstrap returned an invalid startup diagnostic"
+                        ) from exc
+                    suffix = f" ({errno.errorcode.get(code, f'errno {code}')})" if code else ""
+                    raise OSError(f"Shell bootstrap startup failed during {phase}: {kind}{suffix}")
                 prefix = f"ready:{token}:".encode("ascii")
                 if not ready.startswith(prefix):
                     raise OSError("Shell bootstrap did not identify this request")

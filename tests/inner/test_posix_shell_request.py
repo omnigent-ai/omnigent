@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import io
 import json
 import socket
@@ -305,6 +306,35 @@ def launch_case(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Sim
                     token = config["token"]
                     if case.mode == "ready-lost":
                         return
+                    if case.mode == "startup-error":
+                        relay_error = OSError("private-token private-command")
+                        relay_error.__cause__ = OSError(errno.EADDRINUSE, "private-token")
+                        with monkeypatch.context() as fault:
+                            fault.setattr(bootstrap, "os", SimpleNamespace(chdir=Mock()))
+                            fault.setattr(
+                                bootstrap,
+                                "runpy",
+                                SimpleNamespace(
+                                    run_path=Mock(
+                                        return_value={"start_relay": Mock(side_effect=relay_error)}
+                                    )
+                                ),
+                            )
+                            with contextlib.suppress(OSError):
+                                bootstrap._prepare_command(
+                                    peer,
+                                    token,
+                                    config["argv"],
+                                    config["cwd"],
+                                    config["env"],
+                                    config["separate_group"],
+                                    {
+                                        "source": "relay.py",
+                                        "port": 1234,
+                                        "socket_path": "relay.sock",
+                                    },
+                                )
+                        return
                     if case.mode == "startup-expiry":
                         case.stopped.wait(3)
                         return
@@ -423,14 +453,21 @@ def _launch(case: SimpleNamespace, cwd: Path) -> ShellRequestResult:
     )
 
 
-@pytest.mark.parametrize("mode", ["complete", "nonzero", "timeout"])
+@pytest.mark.parametrize("mode", ["complete", "nonzero", "timeout", "decode-error"])
 def test_standalone_results_keep_configuration_private_and_retire_before_reaping(
     launch_case: SimpleNamespace, tmp_path: Path, mode: str
 ) -> None:
     case = launch_case
     case.mode = mode
+    expected_stdout = (
+        CapturedOutput("", decoding_error="invalid UTF-8")
+        if mode == "decode-error"
+        else CapturedOutput("result\n", 4)
+    )
+    if mode == "decode-error":
+        case.capture.result.return_value = (expected_stdout, CapturedOutput("detail"))
     result = _launch(case, tmp_path)
-    assert result.stdout == CapturedOutput("result\n", 4)
+    assert result.stdout == expected_stdout
     assert result.exit_code == (None if mode == "timeout" else 7 if mode == "nonzero" else 0)
     assert result.timed_out is (mode == "timeout")
     assert result.encoding == "utf-8"
@@ -444,13 +481,14 @@ def test_standalone_results_keep_configuration_private_and_retire_before_reaping
     assert env == {"PATH": "/trusted"} and len(descriptors) == 1
     assert case.events == (
         [("tree", 713260), ("group", 713260), ("wait", 713260)]
-        if mode == "timeout"
+        if mode in {"timeout", "decode-error"}
         else [("wait", 713260)]
     )
-    if mode != "timeout":
+    if mode in {"complete", "nonzero"}:
         assert case.completion == f"complete:{case.config['token']}".encode()
         assert case.abort is None
     else:
+        assert case.completion is None
         assert case.abort == f"abort:{case.config['token']}".encode()
         assert case.abort_refreshes >= 2
     case.process.poll.assert_not_called()
@@ -467,6 +505,7 @@ def test_standalone_results_keep_configuration_private_and_retire_before_reaping
     "mode,admitted,error",
     [
         ("ready-lost", False, OSError),
+        ("startup-error", False, OSError),
         ("token", False, OSError),
         ("encoding", False, OSError),
         ("exit-lost", True, OSError),
@@ -499,10 +538,16 @@ def test_standalone_faults_never_replay_and_always_retire_the_owned_launcher(
             send(control, frame, deadline, **kwargs)
 
         monkeypatch.setattr(case.request, "_send", interrupted_send)
-    with pytest.raises(error):
+    with pytest.raises(error) as failure:
         _launch(case, tmp_path)
     assert case.request.admitted is admitted
     assert case.spawn.call_count == 1
+    if mode == "startup-error":
+        message = str(failure.value)
+        assert "egress relay setup" in message and "EADDRINUSE" in message
+        assert "private-token" not in message and "private-command" not in message
+        assert len(message) < 256
+        assert not case.command_started
     if mode in {"startup-expiry", "partial-admission"}:
         assert not case.command_started
     if mode == "cancel-admitted":

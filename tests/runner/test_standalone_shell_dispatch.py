@@ -281,7 +281,11 @@ async def test_real_standalone_failures_keep_the_file_helper_and_never_replay(
         assert ready.exists(), await task
         if ending.startswith("detached-"):
             detached = psutil.Process(launchers[0].pid).children(recursive=True)
-            assert any(os.getpgid(child.pid) != launchers[0].pid for child in detached)
+            assert any(
+                child.ppid() != launchers[0].pid
+                and os.getpgid(child.pid) == os.getsid(child.pid) == child.pid
+                for child in detached
+            ), "The captured tree must include a non-direct child that owns a separate session"
         elif ending != "lost":
             child_pid = int(ready.read_text())
         if ending == "owner-lost":

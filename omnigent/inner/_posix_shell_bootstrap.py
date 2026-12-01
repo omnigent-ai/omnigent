@@ -24,6 +24,17 @@ from typing import Any, BinaryIO, TextIO
 _MAX_CONFIG_BYTES = 8 * 1024 * 1024
 _STARTUP_TIMEOUT_S = 10.0
 _RELAY_MODULE = "_omnigent_shell_request_relay"
+_STARTUP_PHASES = {
+    "cwd": "working directory",
+    "relay": "egress relay setup",
+    "locale": "locale setup",
+    "command": "command group setup",
+}
+_STARTUP_FAILURES = {
+    "os": "operating system error",
+    "timeout": "timeout",
+    "configuration": "invalid configuration",
+}
 _DARWIN_NOTE_EXITSTATUS = 0x04000000
 _CAN_PIN_COMMAND = all(
     hasattr(os, name) for name in ("waitid", "P_PID", "WEXITED", "WNOWAIT")
@@ -169,6 +180,63 @@ class _CommandGroup:
                 self.exit_queue.close()
 
 
+def _prepare_command(
+    control: socket.socket,
+    token: str,
+    argv: list[str],
+    cwd: str,
+    env: dict[str, str],
+    separate: bool,
+    relay: Any,
+) -> tuple[_CommandGroup, str]:
+    phase = "cwd"
+    try:
+        os.chdir(cwd)
+        phase = "relay"
+        if relay is not None:
+            relay_logger = logging.getLogger(_RELAY_MODULE)
+            relay_logger.handlers = [logging.NullHandler()]
+            relay_logger.propagate = False
+            start_relay = runpy.run_path(relay["source"], run_name=_RELAY_MODULE)["start_relay"]
+            if not start_relay(relay["port"], relay["socket_path"]).wait(_STARTUP_TIMEOUT_S):
+                raise TimeoutError("Shell request relay did not become ready")
+        phase = "locale"
+        encoding = "utf-8" if sys.flags.utf8_mode else locale.getencoding()
+        locale_env = {
+            key: value
+            for key, value in os.environ.items()
+            if key in {"LANG", "LANGUAGE"} or key.startswith("LC_")
+        }
+        for key in list(env):
+            if key in {"LANG", "LANGUAGE"} or key.startswith("LC_"):
+                env.pop(key)
+        env.update(locale_env)
+        phase = "command"
+        return _CommandGroup(argv, cwd, env, separate), encoding
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        kind = (
+            "timeout"
+            if isinstance(error, TimeoutError)
+            else "os"
+            if isinstance(error, OSError)
+            else "configuration"
+        )
+        number = 0
+        cause: BaseException | None = error
+        for _ in range(4):
+            candidate = cause.errno if isinstance(cause, OSError) else None
+            if type(candidate) is int and 0 < candidate <= 4095:
+                number = candidate
+                break
+            if cause is None:
+                break
+            cause = cause.__cause__
+        # Fixed codes preserve useful diagnostics without sending paths or exception text.
+        with contextlib.suppress(OSError):
+            control.sendall(f"failed:{token}:{phase}:{kind}:{number}\n".encode("ascii"))
+        raise
+
+
 def _run(control: socket.socket) -> None:
     if os.getpid() <= 1 or os.getpgrp() != os.getpid():
         raise ValueError("Shell bootstrap must own its process group")
@@ -203,26 +271,9 @@ def _run(control: socket.socket) -> None:
     separate = config.get("separate_group")
     if type(separate) is not bool or (separate and not _CAN_PIN_COMMAND):
         raise ValueError("Invalid command group configuration")
-    os.chdir(cwd)
-    relay = config.get("relay")
-    if relay is not None:
-        relay_logger = logging.getLogger(_RELAY_MODULE)
-        relay_logger.handlers = [logging.NullHandler()]
-        relay_logger.propagate = False
-        start_relay = runpy.run_path(relay["source"], run_name=_RELAY_MODULE)["start_relay"]
-        if not start_relay(relay["port"], relay["socket_path"]).wait(_STARTUP_TIMEOUT_S):
-            raise TimeoutError("Shell request relay did not become ready")
-    encoding = "utf-8" if sys.flags.utf8_mode else locale.getencoding()
-    locale_env = {
-        key: value
-        for key, value in os.environ.items()
-        if key in {"LANG", "LANGUAGE"} or key.startswith("LC_")
-    }
-    for key in list(env):
-        if key in {"LANG", "LANGUAGE"} or key.startswith("LC_"):
-            env.pop(key)
-    env.update(locale_env)
-    command = _CommandGroup(argv, cwd, env, separate)
+    command, encoding = _prepare_command(
+        control, token, argv, cwd, env, separate, config.get("relay")
+    )
     completed = False
     try:
         control.sendall(f"ready:{token}:{encoding}\n".encode("ascii"))
