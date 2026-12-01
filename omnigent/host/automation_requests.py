@@ -6,7 +6,8 @@ signs each call with its owner's Databricks login for the URL's own workspace,
 and the token is only ever sent to that workspace.
 
 Only HTTPS calls to a ``…/scheduled-tasks`` path are made, with a query string
-only on a GET listing; anything else is refused without resolving a credential.
+only on a GET listing, plus sharing one task with a person (PUT its permissions,
+DELETE one grant); anything else is refused without resolving a credential.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ import concurrent.futures
 import json
 import logging
 import re
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import httpx
 
@@ -27,6 +28,11 @@ _METHODS = frozenset({"GET", "POST", "PATCH", "DELETE"})
 # The scheduled-task collection, one task, or its state; nothing else.
 _TASK_PATH = re.compile(
     r"^/[A-Za-z0-9._~/-]*/scheduled-tasks(?:/[A-Za-z0-9._@-]+){0,2}(?:/state)?$"
+)
+# One task's grants (PUT shares it) and one person's grant (DELETE unshares it).
+_GRANTS_PATH = re.compile(r"^/[A-Za-z0-9._~/-]*/scheduled-tasks/[A-Za-z0-9._@-]+/permissions$")
+_GRANT_PATH = re.compile(
+    r"^/[A-Za-z0-9._~/-]*/scheduled-tasks/[A-Za-z0-9._@-]+/permissions/[A-Za-z0-9._@%+-]+$"
 )
 _TIMEOUT_S = 30.0
 # The login lookup can hang on a workspace the owner never signed in to; answer
@@ -42,13 +48,22 @@ def _refuse(frame: HostAutomationRequestFrame, reason: str) -> HostAutomationRes
 def check_automation_request(frame: HostAutomationRequestFrame) -> str | None:
     """Why the host won't make this call, or ``None`` when it may."""
     parts = urlsplit(frame.url)
-    if frame.method not in _METHODS:
+    sharing = (frame.method == "PUT" and _GRANTS_PATH.match(parts.path)) or (
+        frame.method == "DELETE" and _GRANT_PATH.match(parts.path)
+    )
+    if frame.method not in _METHODS and not sharing:
         return f"method {frame.method!r} isn't allowed"
     if parts.scheme != "https" or not parts.hostname:
         return "only https URLs are allowed"
     if parts.username or parts.password or parts.fragment:
         return "the URL may not carry credentials or a fragment"
-    if not _TASK_PATH.match(parts.path):
+    # Dot segments are resolved before sending, and a front end may decode an encoded
+    # separator before routing; either could reach other APIs.
+    for segment in parts.path.split("/"):
+        decoded = unquote(segment)
+        if decoded in (".", "..") or "/" in decoded or "\\" in decoded:
+            return "the URL path may not contain . or .. segments or encoded separators"
+    if not sharing and not _TASK_PATH.match(parts.path):
         return "only scheduled-task automation calls are allowed"
     if parts.query and frame.method != "GET":
         return "only a listing (GET) may carry a query string"

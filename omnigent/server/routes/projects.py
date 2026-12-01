@@ -1747,6 +1747,12 @@ def create_projects_router(
             "data": [_share_response(share) for share in shares],
         }
 
+    def _sync_slack_watcher_sharing(request: Request, project: Any) -> None:
+        """Bring the project's Slack watcher's sharing in line with its new membership."""
+        provisioner = getattr(request.app.state, "slack_provisioner", None)
+        if provisioner is not None and project is not None:
+            provisioner.sync_sharing(project)
+
     @router.post("/projects/{project_id}/shares")
     async def share_project(
         request: Request, project_id: str, body: ShareProjectRequest
@@ -1767,6 +1773,8 @@ def create_projects_router(
         member_id = body.user_id.strip()
         if not member_id or member_id in (RESERVED_USER_PUBLIC, RESERVED_USER_LOCAL):
             raise OmnigentError("Share with a signed-in user's ID", code=ErrorCode.INVALID_INPUT)
+        # Loaded first, so a concurrent change to the caller's own access can't skip the sync.
+        project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
         share = await asyncio.to_thread(
             project_store.add_share, project_id, member_id, user_id=user_id, role=body.role
         )
@@ -1774,6 +1782,7 @@ def create_projects_router(
             permission_store.invalidate_access_cache()
         announce_projects_changed(user_id)
         announce_projects_changed(member_id)
+        _sync_slack_watcher_sharing(request, project)
         return _share_response(share)
 
     @router.patch("/projects/{project_id}/shares/{member_id}")
@@ -1800,6 +1809,8 @@ def create_projects_router(
         """
         user_id = require_user(request, auth_provider)
         _refuse_agent_share_write(request)
+        # Loaded first: someone removing themselves can't read the project afterwards.
+        project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
         removed = await asyncio.to_thread(
             project_store.remove_share, project_id, member_id, user_id=user_id
         )
@@ -1809,6 +1820,7 @@ def create_projects_router(
             permission_store.invalidate_access_cache()
         announce_projects_changed(user_id)
         announce_projects_changed(member_id)
+        _sync_slack_watcher_sharing(request, project)
         return {"user_id": member_id, "object": "project.share.deleted", "deleted": True}
 
     @router.delete("/projects/{project_id}")
