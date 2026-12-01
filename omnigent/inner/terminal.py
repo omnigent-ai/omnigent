@@ -1945,15 +1945,17 @@ class TerminalInstance:
                 *inner_cmd,
             ]
         inner_str = shlex.join(inner_cmd)
-        if len(inner_str.encode("utf-8")) > _TMUX_INLINE_COMMAND_BYTES:
+        # Encoded as subprocess arguments are, so undecodable filename bytes
+        # (surrogate escapes) survive both the size check and the script.
+        if len(os.fsencode(inner_str)) > _TMUX_INLINE_COMMAND_BYTES:
             # Not under private_dir, which sandboxed pane processes can write, so
             # nothing in the sandbox can alter the script before tmux runs it.
             self._launch_command_tmpdir = create_private_tmpdir()
             descriptor, script_path = tempfile.mkstemp(
                 prefix="launch-", suffix=".sh", dir=self._launch_command_tmpdir
             )
-            with os.fdopen(descriptor, "w", encoding="utf-8") as script:
-                script.write(f"exec {inner_str}\n")
+            with os.fdopen(descriptor, "wb") as script:
+                script.write(os.fsencode(f"exec {inner_str}\n"))
             inner_str = shlex.join(["/bin/sh", script_path])
         if self.tmux_start_on_attach:
             inner_str = f"tmux wait-for {_TMUX_START_ON_ATTACH_CHANNEL}; exec {inner_str}"

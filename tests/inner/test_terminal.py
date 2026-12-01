@@ -2345,10 +2345,12 @@ async def test_is_alive_false_when_probe_communication_fails(
         "it's a test",
         "$(printf expanded); $HOME",
         "test",
+        pytest.param(os.fsdecode(b"caf\xe9"), id="undecodable-bytes"),
         # Each would push the launch past tmux's 16KB client message cap.
         pytest.param("x" * 20000, id="oversized"),
         pytest.param('it\'s $(printf expanded) "$HOME";\n' * 600, id="oversized-shell-syntax"),
         pytest.param("界" * 6000, id="oversized-multibyte"),
+        pytest.param(os.fsdecode(b"caf\xe9") * 5000, id="oversized-undecodable-bytes"),
     ],
 )
 async def test_launch_preserves_prompt_and_following_args_real_tmux(
@@ -2379,7 +2381,7 @@ async def test_launch_preserves_prompt_and_following_args_real_tmux(
     try:
         await instance.launch(cwd=tmp_path)
         launch_script_dir = instance._launch_command_tmpdir
-        oversized = len(prompt.encode()) > terminal_mod._TMUX_INLINE_COMMAND_BYTES
+        oversized = len(os.fsencode(prompt)) > terminal_mod._TMUX_INLINE_COMMAND_BYTES
         assert (launch_script_dir is not None) == oversized
         if start_on_attach:
             await instance._tmux("wait-for", "-S", terminal_mod._TMUX_START_ON_ATTACH_CHANNEL)
@@ -2406,7 +2408,7 @@ async def test_oversized_launch_script_is_private_and_removed_on_failure(
         session_key="s1",
         socket_path=tmp_path / "tmux.sock",
         private_dir=private_dir,
-        args=["x" * 20000],
+        args=["x" * 20000, os.fsdecode(b"caf\xe9")],
     )
     scripts: list[Path] = []
 
@@ -2418,14 +2420,15 @@ async def test_oversized_launch_script_is_private_and_removed_on_failure(
     ) -> _ProcessWithStdout:
         """Check the launch argv and its script, then fail the launch."""
         del stdout, stderr, env
-        assert sum(len(arg.encode()) + 1 for arg in cmd) < 16384
+        assert sum(len(os.fsencode(arg)) + 1 for arg in cmd) < 16384
         shell, script = shlex.split(cmd[-1])
         assert shell == "/bin/sh"
         scripts.append(Path(script))
         assert not scripts[0].is_relative_to(private_dir)
         assert stat.S_IMODE(scripts[0].parent.stat().st_mode) == 0o700
         assert stat.S_IMODE(scripts[0].stat().st_mode) == 0o600
-        assert scripts[0].read_text() == f"exec {shlex.join([instance.command, *instance.args])}\n"
+        command = shlex.join([instance.command, *instance.args])
+        assert scripts[0].read_bytes() == os.fsencode(f"exec {command}\n")
         if failure == "spawn":
             raise OSError(errno.ENOENT, "tmux not found")
         if failure == "cancelled":
@@ -4344,6 +4347,7 @@ async def test_terminal_launcher_is_owned_until_close_or_spawn_failure(
         "main",
         private_dir / "tmux.sock",
         private_dir,
+        args=["x" * 20000],
         sandbox_policy=SandboxPolicy("linux_bwrap", True, [tmp_path], [tmp_path], [], False),
     )
 
@@ -4366,6 +4370,7 @@ async def test_terminal_launcher_is_owned_until_close_or_spawn_failure(
             "create_subprocess_exec",
             AsyncMock(return_value=_SuccessfulProcess()),
         )
+    relaunched_script_dir: Path | None = None
     try:
         if spawn_fails:
             with pytest.raises(FileNotFoundError, match="tmux"):
@@ -4374,9 +4379,18 @@ async def test_terminal_launcher_is_owned_until_close_or_spawn_failure(
         else:
             await instance.launch(cwd=tmp_path)
             assert launcher_path.exists()
+            first_script_dir = instance._launch_command_tmpdir
+            assert first_script_dir is not None and first_script_dir.exists()
+            instance.running = False  # The pane exited, so the next launch is a relaunch.
+            await instance.launch(cwd=tmp_path)
+            assert launcher_path.exists()
+            assert not first_script_dir.exists()
+            relaunched_script_dir = instance._launch_command_tmpdir
+            assert relaunched_script_dir is not None and relaunched_script_dir.exists()
     finally:
         await instance.close()
     assert not launcher_path.exists()
+    assert relaunched_script_dir is None or not relaunched_script_dir.exists()
 
 
 @pytest.mark.parametrize("broker_kind", ["git_ssh", "tcp_egress"])
