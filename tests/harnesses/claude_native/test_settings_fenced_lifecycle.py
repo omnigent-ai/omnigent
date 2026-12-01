@@ -12,6 +12,7 @@ import os
 import queue
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -37,6 +38,7 @@ from omnigent.harnesses.claude_native.settings_generation import (
 from omnigent.inner import process_lifetime
 from omnigent.inner.terminal import TerminalInstance
 from tests._helpers.live_server import terminate_process
+from tests._helpers.polling import poll_until
 from tests._helpers.stdio_jsonrpc import read_json_line
 from tests.harnesses.claude_native._launch_failure_helpers import (
     POST_ERRORS,
@@ -971,7 +973,7 @@ def snapshot():
     if len(paths)>1:
         data['inputs']=[path.read_text() for path in paths[1:]]
     return data
-print(json.dumps({'pid':os.getpid(),**snapshot()}),flush=True)
+print(json.dumps({'pid':os.getpid(),'observer_pid':os.getppid(),**snapshot()}),flush=True)
 sys.stdin.readline()
 print(json.dumps(snapshot()),flush=True)
 sys.stdin.read()
@@ -980,8 +982,13 @@ sys.stdin.read()
 
 @pytest.mark.parametrize("existing_uncertainty", [False, True])
 @pytest.mark.parametrize("protocol", [1, 2])
-async def test_unconfirmed_consumer_completion_retains_generation_and_private_files(
-    bridge_dir: Path, tmp_path: Path, existing_uncertainty: bool, protocol: int
+@pytest.mark.parametrize("completion", [None, "supervising", "complete"])
+async def test_terminal_completion_reclaims_only_confirmed_inputs(
+    bridge_dir: Path,
+    tmp_path: Path,
+    existing_uncertainty: bool,
+    protocol: int,
+    completion: str | None,
 ) -> None:
     private = tmp_path / "terminal"
     private.mkdir()
@@ -1004,9 +1011,38 @@ async def test_unconfirmed_consumer_completion_retains_generation_and_private_fi
     if existing_uncertainty:
         uncertain.write_text("unrecognized completion record")
     try:
-        with process_lifetime.hold_process_leases(encoded):
-            instance._release_process_lifetime_handoffs(ready_only=True)
-            request.close()
+        with process_lifetime.hold_process_leases(encoded) as descriptors:
+            lease = instance.process_lifetime_leases[0]
+            directory_fd = os.open(bridge_dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                binding = process_lifetime._completion_binding(lease, directory_fd, descriptors[1])
+                name = process_lifetime._completion_name(lease)
+                assert name is not None
+                targets = [(directory_fd, name, binding)]
+                if completion is not None:
+                    process_lifetime._write_completions(targets, "supervising")
+                instance._release_process_lifetime_handoffs(ready_only=True)
+                request.close()
+                if completion == "complete":
+                    await instance.close()
+                    assert output.exists()
+                    assert (
+                        instance._private_cleanup_thread is not None
+                    ) is not existing_uncertainty
+                    process_lifetime._write_completions(targets, "complete")
+            finally:
+                os.close(directory_fd)
+        if completion == "complete" and not existing_uncertainty:
+            assert instance._private_cleanup_thread is not None
+            await asyncio.to_thread(instance._private_cleanup_thread.join, 5)
+            assert not instance._private_cleanup_thread.is_alive()
+            assert not private.exists()
+            assert prune_unused_claude_settings(bridge_dir) == 1
+            assert not baseline.exists()
+            assert not has_live_claude_settings_owners(bridge_dir)
+            with pytest.raises(FileNotFoundError), process_lifetime.hold_process_leases(encoded):
+                pytest.fail("A completed terminal activation was admitted again")
+            return
         assert prune_unused_claude_settings(bridge_dir) == 0
         assert baseline.read_bytes() == contents
         assert has_live_claude_settings_owners(bridge_dir)
@@ -1022,11 +1058,40 @@ async def test_unconfirmed_consumer_completion_retains_generation_and_private_fi
         await instance.close()
 
 
-@pytest.mark.parametrize("kill_guard", [False, True], ids=["guard-alive", "guard-killed"])
+@pytest.mark.parametrize(
+    "detached,death",
+    [(False, None), (False, "guard"), (False, "observer"), (True, None), (True, "observer")],
+    ids=["alive", "guard-killed", "observer-killed", "detached", "detached-observer-killed"],
+)
 @pytest.mark.parametrize("protocol", [1, 2])
 def test_consumer_drops_inherited_leases_but_keeps_inputs_after_guard_and_controller_death(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kill_guard: bool, protocol: int
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    detached: bool,
+    death: str | None,
+    protocol: int,
 ) -> None:
+    if detached and sys.platform != "linux":
+        pytest.skip("kernel adoption of detached descendants requires a Linux subreaper")
+    consumer = _CONSUMER
+    if detached:
+        consumer = (
+            """
+import os,time
+if os.fork():
+    os._exit(23)
+os.setsid()
+previous_parent=os.getpid()
+if os.fork():
+    os._exit(0)
+deadline=time.monotonic()+5
+while os.getppid()==previous_parent:
+    if time.monotonic()>deadline:
+        raise TimeoutError('Detached consumer was not adopted')
+    time.sleep(0.001)
+"""
+            + consumer
+        )
     controller = subprocess.Popen(
         [sys.executable, "-c", _CONTROLLER, str(tmp_path / "bridges"), str(protocol)],
         stdin=subprocess.PIPE,
@@ -1054,7 +1119,7 @@ def test_consumer_drops_inherited_leases_but_keeps_inputs_after_guard_and_contro
                 "--",
                 sys.executable,
                 "-c",
-                _CONSUMER,
+                consumer,
                 str(baseline),
                 record["output"],
             ],
@@ -1068,11 +1133,21 @@ def test_consumer_drops_inherited_leases_but_keeps_inputs_after_guard_and_contro
         consumer_pid = ready["pid"]
         assert ready["contents"] == contents
         assert ready["inputs"] == [contents]
+        completion_lease = process_lifetime._decode(record["leases"])[0]
+        if sys.platform == "linux":
+            assert process_lifetime.process_lease_completion(completion_lease) == "supervising"
+        if detached:
+            assert guard.wait(timeout=5) == 23
         controller.kill()
         controller.wait(timeout=5)
-        if kill_guard:
+        if death == "guard":
             guard.kill()
             guard.wait(timeout=5)
+        elif death == "observer":
+            os.kill(ready["observer_pid"], signal.SIGKILL)
+            assert guard.wait(timeout=5) == (
+                23 if detached else 125 if sys.platform == "linux" else -signal.SIGKILL
+            )
         assert prune_unused_claude_settings(directory) == 0
         assert not baseline.with_suffix(".dispatch.owner").exists()
         assert has_live_claude_settings_owners(directory)
@@ -1088,9 +1163,13 @@ def test_consumer_drops_inherited_leases_but_keeps_inputs_after_guard_and_contro
         }
         guard.stdin.close()
         assert guard.stdout.read() == ""
-        if not kill_guard:
-            assert guard.wait(timeout=5) == 0
+        if death is None:
+            assert guard.wait(timeout=5) == (23 if detached else 0)
         consumer_pid = None
+        if sys.platform == "linux" and death != "observer":
+            poll_until(lambda: prune_unused_claude_settings(directory) == 1, timeout_s=5)
+            assert not directory.exists()
+            return
         assert prune_unused_claude_settings(directory) == 0
         assert baseline.read_text() == contents
         assert has_live_claude_settings_owners(directory)
@@ -1322,6 +1401,10 @@ async def test_live_controller_handoff_retains_unconfirmed_consumer_ownership(
         read_json_line(guard.stdout, timeout_s=5)
         guard.stdin.close()
         assert guard.wait(timeout=5) == 0
+        if sys.platform == "linux":
+            poll_until(lambda: prune_unused_claude_settings(bridge_dir) == 1, timeout_s=5)
+            assert not baseline.exists()
+            return
         assert prune_unused_claude_settings(bridge_dir) == 0
         assert baseline.exists()
     finally:
@@ -1332,12 +1415,14 @@ async def test_live_controller_handoff_retains_unconfirmed_consumer_ownership(
 
 @pytest.mark.parametrize("cleanup", ["close", "orphan"])
 @pytest.mark.parametrize("protocol", [1, 2])
+@pytest.mark.parametrize("caller_settings", [False, True])
 async def test_finalized_private_settings_survive_unconfirmed_consumer_completion(
     bridge_dir: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     cleanup: str,
     protocol: int,
+    caller_settings: bool,
 ) -> None:
     from omnigent.inner import terminal
 
@@ -1357,7 +1442,8 @@ async def test_finalized_private_settings_survive_unconfirmed_consumer_completio
     if encoded is not None:
         process_lifetime.write_process_lease_manifest(private, encoded)
     output = private / f"claude-finalized-settings-{request.generation}.json"
-    output.write_text('{"env":{"INERT_PRIVATE":"kept"}}')
+    output_contents = '{"env":{"INERT_PRIVATE":"kept"}}' if caller_settings else baseline_contents
+    output.write_text(output_contents)
     command = [sys.executable, "-c", _CONSUMER, str(output), str(baseline)]
     if encoded is not None:
         command = [
@@ -1379,7 +1465,12 @@ async def test_finalized_private_settings_survive_unconfirmed_consumer_completio
         assert guard.stdout is not None and guard.stdin is not None
         ready = read_json_line(guard.stdout, timeout_s=5)
         assert ready["inputs"] == [baseline_contents]
-        assert json.loads(ready["contents"])["env"] == {"INERT_PRIVATE": "kept"}
+        assert ready["contents"] == output_contents
+        if sys.platform == "linux":
+            assert (
+                process_lifetime.process_lease_completion(instance.process_lifetime_leases[0])
+                == "supervising"
+            )
         request.close()
         if cleanup == "close":
             instance.running = True
@@ -1400,9 +1491,20 @@ async def test_finalized_private_settings_survive_unconfirmed_consumer_completio
         guard.stdin.flush()
         last = read_json_line(guard.stdout, timeout_s=5)
         assert last["inputs"] == [baseline_contents]
-        assert json.loads(last["contents"])["env"] == {"INERT_PRIVATE": "kept"}
+        assert last["contents"] == output_contents
         guard.stdin.close()
         assert guard.wait(timeout=5) == 0
+        if sys.platform == "linux":
+            if cleanup == "close":
+                assert instance._private_cleanup_thread is not None
+                await asyncio.to_thread(instance._private_cleanup_thread.join, 5)
+                assert not instance._private_cleanup_thread.is_alive()
+            else:
+                poll_until(lambda: terminal.reap_orphaned_terminals() == 1, timeout_s=5)
+            assert not private.exists()
+            poll_until(lambda: prune_unused_claude_settings(bridge_dir) == 1, timeout_s=5)
+            assert not baseline.exists()
+            return
         if cleanup == "close":
             assert instance._private_cleanup_thread is None
         else:

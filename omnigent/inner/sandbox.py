@@ -1780,8 +1780,6 @@ def run_launcher(
             inline_options = {"cwd": cwd}
             if target_environment_path is not None:
                 inline_options["target_environment_path"] = target_environment_path
-            if process_lifetime is not None:
-                inline_options["process_lifetime"] = process_lifetime
             inline = _launcher_inline_source(
                 target_path, sandbox, _spawn_wrapped=True, **inline_options
             )
@@ -1803,6 +1801,10 @@ def run_launcher(
                 sandbox.backend_type,
                 wrapped[:3],
             )
+            if process_lifetime is not None:
+                from omnigent.inner.process_lifetime import run_guard
+
+                return run_guard(process_lifetime, wrapped)
             # ``os.execvp`` replaces the process; nothing after this
             # line runs unless the exec fails (which raises). On success
             # the in-wrap pass adopts ``tmpdir`` and cleans it up; this

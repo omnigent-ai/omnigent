@@ -559,8 +559,9 @@ def test_exec_launcher_prunes_inherited_env_to_spawn_allowlist(tmp_path) -> None
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="bubblewrap is Linux-only")
+@pytest.mark.parametrize("retained", [False, True])
 def test_run_launcher_keeps_resolved_proc_bind_after_env_pruning(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, retained: bool
 ) -> None:
     """The proc choice survives launcher environment pruning."""
     from omnigent.inner.bwrap_sandbox import BwrapSandboxBackend
@@ -589,9 +590,29 @@ def test_run_launcher_keeps_resolved_proc_bind_after_env_pruning(
     monkeypatch.setattr("omnigent.inner.sandbox.create_private_tmpdir", lambda: scratch)
     monkeypatch.setattr(os, "execvp", _capture_exec)
 
+    def supervise(ownership, command):
+        assert ownership == "inert-ownership"
+        captured.extend(command)
+        assert "process_lifetime=" not in command[-3]
+        return 7
+
+    monkeypatch.setattr("omnigent.inner.process_lifetime.run_guard", supervise)
+
     with mock.patch.dict(os.environ):
-        with pytest.raises(SystemExit):
-            run_launcher(encoded, sys.executable, ["-c", "pass"], cwd=str(tmp_path))
+        if retained:
+            assert (
+                run_launcher(
+                    encoded,
+                    sys.executable,
+                    ["-c", "pass"],
+                    cwd=str(tmp_path),
+                    process_lifetime="inert-ownership",
+                )
+                == 7
+            )
+        else:
+            with pytest.raises(SystemExit):
+                run_launcher(encoded, sys.executable, ["-c", "pass"], cwd=str(tmp_path))
         assert HOST_SANDBOX_BACKEND_ENV not in os.environ
     assert any(
         captured[index : index + 3] == ["--bind", "/proc", "/proc"]

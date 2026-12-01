@@ -558,6 +558,7 @@ def _retire_unused(bridge_dir: Path, generation: str) -> bool:
         with _unused(baseline.with_suffix(".lease.lock")) as leases_unused:
             if not leases_unused:
                 return False
+            _prune_completed_terminals(bridge_dir, generation)
             if _has_unacknowledged_claims(bridge_dir, generation):
                 return False
             for path in (
@@ -568,6 +569,34 @@ def _retire_unused(bridge_dir: Path, generation: str) -> bool:
             ):
                 path.unlink(missing_ok=True)
     return True
+
+
+def _prune_completed_terminals(bridge_dir: Path, generation: str) -> None:
+    from omnigent.inner.process_lifetime import (
+        ProcessLifetimeLease,
+        retire_completed_process_lease,
+    )
+
+    baseline = settings_generation_path(bridge_dir, generation)
+    lease_path = baseline.with_suffix(".lease.lock")
+    lease_info = lease_path.stat(follow_symlinks=False)
+    for path in bridge_dir.glob(f"claude-settings-{generation}.terminal-*.owner"):
+        claim = (
+            path.with_name(path.name.removesuffix(".unconfirmed.owner") + ".owner")
+            if path.name.endswith(".unconfirmed.owner")
+            else path
+        )
+        try:
+            info = path.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        lease = ProcessLifetimeLease(
+            lease_path,
+            (lease_info.st_dev, lease_info.st_ino),
+            claim,
+            (info.st_dev, info.st_ino),
+        )
+        retire_completed_process_lease(lease)
 
 
 def _has_unacknowledged_claims(bridge_dir: Path, generation: str) -> bool:
@@ -850,18 +879,10 @@ class ClaudeSettingsLease:
                     if not unpublished:
                         uncertain = self._terminal_claim.with_suffix(".unconfirmed.owner")
                         try:
-                            uncertain_fd = _open_lock(uncertain, create=True)
+                            os.link(self._terminal_claim, uncertain, follow_symlinks=False)
                         except FileExistsError:
-                            pass
-                        else:
-                            with os.fdopen(uncertain_fd, "wb") as stream:
-                                stream.write(
-                                    self._fenced_binding.encode(
-                                        terminal=_fd_identity(self._claim_fd)
-                                    )
-                                    if self._fenced_binding is not None
-                                    else b""
-                                )
+                            if not _file_matches_fd(uncertain, self._claim_fd):
+                                return
                     self._terminal_claim.unlink(missing_ok=True)
                     self._terminal_claim = None
                 lifecycle = _read_lifecycle(self.bridge_dir)
