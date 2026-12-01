@@ -506,8 +506,9 @@ print(json.dumps({{'contained': True}}))
         # A global npm install reached from HOME through chained PATH symlinks.
         prefix = home / ".local" / "share" / "tool" / "codex"
         package = prefix / "lib" / "node_modules" / "@openai" / "codex"
+        platform_package = package / "node_modules" / "@openai" / "codex-darwin-arm64"
         entry_point = package / "bin" / "codex.js"
-        native = package / "node_modules" / "@openai" / "codex-platform" / "bin" / "codex"
+        native = platform_package / "bin" / "codex"
         for script, content in (
             (native, agent_script),
             (entry_point, f'#!/bin/sh\nexec {shlex.quote(str(native))} "$@"\n'),
@@ -515,6 +516,18 @@ print(json.dumps({{'contained': True}}))
             script.parent.mkdir(parents=True)
             script.write_text(content)
             script.chmod(0o755)
+        for package_root, manifest in (
+            (
+                package,
+                {
+                    "name": "@openai/codex",
+                    "bin": {"codex": "bin/codex.js"},
+                    "optionalDependencies": {"@openai/codex-darwin-arm64": "1"},
+                },
+            ),
+            (platform_package, {"name": "@openai/codex"}),
+        ):
+            (package_root / "package.json").write_text(json.dumps(manifest))
         prefix_link = prefix / "bin" / "codex"
         executable = home / ".local" / "bin" / "codex"
         for link, link_target in ((prefix_link, entry_point), (executable, prefix_link)):

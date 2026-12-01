@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
+import re
 import sys
 from collections.abc import MutableMapping, Sequence
 from dataclasses import dataclass, replace
@@ -29,6 +31,8 @@ from .sandbox import (
 )
 
 _FRAMEWORK_PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+_CODEX_NPM_PACKAGE = "@openai/codex"
+_CODEX_PLATFORM_PACKAGE = re.compile(r"@openai/codex-[a-z0-9]+-[a-z0-9]+")
 BROKERED_CODEX_AUTH_COMMAND = f'printf %s "${CODEX_GATEWAY_TOKEN_ENV}"'
 BROKERED_CODEX_ENV = "OMNIGENT_CODEX_BROKERED_GATEWAY"
 BROKERED_CODEX_ALLOWED_ENV = frozenset(
@@ -54,17 +58,45 @@ _BROKERED_AUTH_SECRET_ENV = frozenset(
 )
 
 
+def _package_manifest(package_root: Path) -> dict[str, object]:
+    try:
+        manifest = json.loads((package_root / "package.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return manifest if isinstance(manifest, dict) else {}
+
+
 def _codex_install_roots(codex_path: str) -> list[Path]:
     """Return the directories holding Codex's resolved entry point and native runtime."""
-    resolved = Path(codex_path).resolve(strict=False)
-    for package_root in resolved.parents:
-        container = package_root.parent
-        if container.name == "node_modules" or (
-            container.name.startswith("@") and container.parent.name == "node_modules"
-        ):
-            # npm nests the native platform package inside this package or hoists it beside it.
-            return [package_root, *sorted(container.glob(f"{package_root.name}-*/"))]
-    return [resolved.parent]
+    entry_point = Path(codex_path).resolve(strict=False)
+    package_root = next((p for p in entry_point.parents if (p / "package.json").is_file()), None)
+    manifest = _package_manifest(package_root) if package_root is not None else {}
+    declared_bins = manifest.get("bin")
+    declared_entry = declared_bins.get("codex") if isinstance(declared_bins, dict) else None
+    if (
+        package_root is None
+        or manifest.get("name") != _CODEX_NPM_PACKAGE
+        or not isinstance(declared_entry, str)
+        or (package_root / declared_entry).resolve(strict=False) != entry_point
+    ):
+        return [entry_point.parent]
+    roots = [package_root]
+    platform_packages = manifest.get("optionalDependencies")
+    if not isinstance(platform_packages, dict):
+        return roots
+    # Like Node, look for each platform package nested in or hoisted above the Codex package.
+    search_dirs = [
+        directory / "node_modules"
+        for directory in (package_root, *package_root.parents)
+        if directory.name != "node_modules"
+    ]
+    for platform_package in filter(_CODEX_PLATFORM_PACKAGE.fullmatch, platform_packages):
+        for search_dir in search_dirs:
+            candidate = (search_dir / platform_package).resolve(strict=False)
+            if _package_manifest(candidate).get("name") in (_CODEX_NPM_PACKAGE, platform_package):
+                roots.append(candidate)
+                break
+    return roots
 
 
 @dataclass
