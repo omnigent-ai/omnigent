@@ -105,10 +105,14 @@ Do not edit or delete records unless the person asks or an action says so.
    appear once and keeps the markers. Edits apply in order; a failed one names
    itself (`details.edit`, `details.reason`) and nothing is created. Prefer
    edits for a large page: they are smaller and cannot change the rest by
-   accident.
+   accident. An uploaded revision is your draft: only you can read it, publish
+   it or build on it, and another editor's drafts are not found. Build on the
+   published revision or one of your own.
 3. Publish it with `sys_gadget_publish`, passing the gadget's current `version`
    from `sys_gadget_get` as `if_version` (`null` for its first publication). A
-   stale version fails with `CONFLICT`. Publishing keeps the records.
+   stale version fails with `CONFLICT`: another editor published meanwhile, so
+   read the new revision and rebuild your change on it. Publishing keeps the
+   records.
 4. On a new gadget's first build, rename it once with `sys_gadget_rename` to a
    short name for what you built (at most 120 characters); it starts as
    "Untitled gadget", a template's name or words from the description. After
@@ -141,8 +145,11 @@ real data unless the person gives it to you.
   and the SDK use them like any collection. A scope can't change once published.
   Rules apply within one viewer's records, and a `reference` must stay within
   one scope. Your own `sys_gadget_records` calls reach only your viewer records.
-- `starter_collections` (optional): shared collections whose records a gadget
-  made from this one as a template starts with; the rest start empty.
+- `collection_defaults` (optional): `{"<collection>": [{"id", "value"}]}`, the
+  records someone who uses the gadget as a template starts with (shared
+  collections only). They must match the schemas and keep the rules, and a
+  reference must point at another default. A template's live records are never
+  shared with its users: put what they should start with here.
 - `constraints`: rules across records, each with a `name`, a `kind` and an
   optional `message` shown when a write breaks it:
   - `max_records`: `collection`, `max`, optional `where` (`{field: value}`).

@@ -203,7 +203,7 @@ SysGadgetRevisionCreateTool = _gadget_tool(
         "collections": {"type": "object"},
         # Values "shared" or "viewer"; the skill explains them and the server checks them.
         "collection_scopes": {"type": "object"},
-        "starter_collections": {"type": "array"},
+        "collection_defaults": {"type": "object"},
         "guide": _STRING,
         "constraints": {"type": "array", "items": {"type": "object"}},
         "actions": {"type": "array", "items": {"type": "object"}},

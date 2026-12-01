@@ -262,7 +262,7 @@ vi.mock("@/newPullRequestPage/hooks/usePullRequests", async (importOriginal) => 
     usePullRequestCommits: () => ({ data: undefined, isLoading: false, error: null }),
     usePullRequestCommitDiff: () => ({ data: undefined, isLoading: false, error: null }),
     usePullRequestCommitsUnsupported: () => false,
-    fetchPullRequestFileContents: async () => ({ before: "old", after: "new" }),
+    fetchPullRequestFileContents: vi.fn(async () => ({ before: "old", after: "new" })),
     // The account selector (shown in the repo-unresolved empty state) calls this;
     // stub the mutation shape it reads.
     useUpdateSessionPr: (id: string) =>
@@ -354,7 +354,7 @@ const pageV2 = vi.hoisted(() => {
   };
 });
 // The pair Changes shows runs as it is, unless a test shows a previous push's, kept after a push.
-// The account picker's change and the label, reviewer and merge edits are served as on the
+// The account picker's change and the label, reviewer, details, upload and merge edits are served as on the
 // server's route, unless a case serves fewer; every other method keeps its real answer, which
 // is none without a route.
 const routeServes = vi.hoisted(() => ({ methods: new Set<string>() }));
@@ -364,6 +364,8 @@ const ROUTE_EDIT_METHODS = [
   "updateLabels",
   "listReviewerCandidates",
   "updateReviewers",
+  "updatePullRequestDetails",
+  "uploadAttachment",
   "getMergeOptions",
   "mergePullRequest",
 ];
@@ -543,11 +545,16 @@ import { usePullRequestListCounts } from "@/store/pullRequestListCounts";
 import { PullRequestListPage } from "@/pullRequestList/PullRequestListPage";
 import { AttachPullRequestDialog } from "../../shell/AttachPullRequestDialog";
 import {
+  fetchPullRequestFileContents,
   usePullRequestInfo,
   usePullRequestChangedFiles,
   usePullRequestRepoLabels,
   usePullRequestReviewCandidates,
 } from "@/newPullRequestPage/hooks/usePullRequests";
+import {
+  type SessionFreePullRequestScope,
+  SessionFreePullRequestScopeContext,
+} from "@/hooks/sessionFreePullRequestScope";
 
 import {
   PullRequestPanel,
@@ -676,7 +683,13 @@ async function chooseRowSubmenuItem(
   await user.keyboard("{Enter}");
 }
 
-function renderPanel(mobile = false, active?: boolean, prepare?: (client: QueryClient) => void) {
+function renderPanel(
+  mobile = false,
+  active?: boolean,
+  prepare?: (client: QueryClient) => void,
+  /** A session-free view around the panel, whose scope is the panel's session. */
+  sessionFree?: SessionFreePullRequestScope,
+) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   prepare?.(client);
   // No command context: like a grid pane, the panel reads its own session's snapshot.
@@ -690,13 +703,15 @@ function renderPanel(mobile = false, active?: boolean, prepare?: (client: QueryC
     ...render(<PullRequestPanel conversationId="conv_1" active={active} />, {
       wrapper: ({ children }) => (
         <QueryClientProvider client={client}>
-          {mobile ? (
-            <MobilePanelDrawer open title="Pull Requests" onClose={() => {}}>
-              {children}
-            </MobilePanelDrawer>
-          ) : (
-            children
-          )}
+          <SessionFreePullRequestScopeContext.Provider value={sessionFree ?? null}>
+            {mobile ? (
+              <MobilePanelDrawer open title="Pull Requests" onClose={() => {}}>
+                {children}
+              </MobilePanelDrawer>
+            ) : (
+              children
+            )}
+          </SessionFreePullRequestScopeContext.Provider>
           {/* Every "Link a PR" entry point opens the one shared picker. */}
           <AttachPullRequestDialog />
         </QueryClientProvider>
@@ -2052,12 +2067,48 @@ describe("PullRequestPanel", () => {
           delete state.info!.data!.selected_pr_url;
         },
       ],
+      [
+        "a host that doesn't change details",
+        () => {
+          routeServes.methods.delete("updatePullRequestDetails");
+        },
+      ],
     ])("offers no title or description editing to %s", (_caller, setup) => {
       setup();
       renderPanel();
 
       expect(screen.queryByRole("button", { name: "Edit title" })).not.toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Edit description" })).not.toBeInTheDocument();
+    });
+
+    /** Open the new page's Overview comment box, which shares the description's uploads. */
+    async function openCommentBox() {
+      fireEvent.click(await screen.findByRole("button", { name: "Add a comment…" }));
+      await screen.findByRole("textbox", { name: "New PR comment" });
+    }
+
+    it("offers title, description and upload editing where the host serves them", async () => {
+      state.info!.data!.capabilities!.comment_posting = true;
+      pageV2.set(true);
+      renderPanel();
+
+      await openCommentBox();
+      expect(screen.getByTestId("markdown-composer-file-input")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Edit title" })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Edit description" }));
+      expect(screen.getAllByTestId("markdown-composer-file-input")).toHaveLength(2);
+    });
+
+    it("offers no uploads where the host doesn't serve them", async () => {
+      state.info!.data!.capabilities!.comment_posting = true;
+      pageV2.set(true);
+      routeServes.methods.delete("uploadAttachment");
+      renderPanel();
+
+      await openCommentBox();
+      fireEvent.click(screen.getByRole("button", { name: "Edit description" }));
+      expect(screen.getByRole("textbox", { name: "New PR comment" })).toBeInTheDocument();
+      expect(screen.queryByTestId("markdown-composer-file-input")).toBeNull();
     });
   });
 
@@ -2529,6 +2580,26 @@ describe("PullRequestPanel", () => {
     expect(screen.getByRole("tab", { name: "Comments 1+" })).toBeInTheDocument();
     expect(screen.getByText("Loaded comment")).toBeInTheDocument();
     expect(screen.getByText(/more comments than Omnigent shows/)).toBeInTheDocument();
+  });
+
+  it("expands a session-free PR's unchanged lines through the session that links it", async () => {
+    pageV2.set(true);
+    const prUrl = "https://github.com/acme/app/pull/6000";
+    state.info!.data!.selected_pr_url = prUrl;
+    renderPanel(false, undefined, undefined, {
+      id: "conv_1",
+      linkingSessionOf: (url) => (url === prUrl ? { id: "conv_auth", name: "auth" } : undefined),
+    });
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /^Changes/ }));
+    await screen.findByTestId("shared-review");
+    const load = sharedReview.props!.loadDiffFiles as (file: { name: string }) => Promise<unknown>;
+    await load({ name: "src/app.ts" });
+    expect(vi.mocked(fetchPullRequestFileContents)).toHaveBeenLastCalledWith(
+      "conv_auth",
+      "src/app.ts",
+      expect.anything(),
+      expect.objectContaining({ pr_url: prUrl }),
+    );
   });
 
   it("shows the Changes tab on the shared review under the Tabs design, and stacked under Classic", async () => {

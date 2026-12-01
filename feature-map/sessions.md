@@ -425,12 +425,19 @@ the header menu), and each place is a separate entry point.
   A gadget's collections are shared, or per viewer (`collection_scopes`): in a
   per-viewer collection each viewer, even one who can only view, keeps their own
   records, which no one else sees and a copy never takes.
-  A gadget can be shared **Can use as template**: the grantee never opens it, and finds it
-  under New gadget's **Shared with you**, where choosing it makes their own gadget from its
-  published code and starter data. A gadget that asks to
+  A gadget is shared **as a gadget** (Can view, Can edit, Can manage) or **as a template**,
+  chosen at the top of its share dialog; switching is refused while it is shared with anyone.
+  Under the read-only sharing modes (`read_only`, `restricted_read_only`) the dialog still
+  offers **Share as** → Template and template invitations, while Can edit and Can manage stay
+  unavailable.
+  A template's recipients get **Copy template link** (`/gadget/template/<id>`), whose page
+  offers **Use this template**, and find it under New gadget's **Shared with you**; either
+  makes their own gadget from its published code and the records its revision defines as
+  defaults, never the original's data. A gadget that asks to
   read the viewer's sessions waits for **Allow** / **Don’t allow** first; a gadget
   that navigated itself stops with **Reload gadget**, after which it asks again.
-  The Gadget page lists the viewer's gadgets and, with sharing, a **Shared with you** section; each
+  The Gadget page lists the viewer's gadgets and, with sharing, a **Shared with you** section
+  (where the server can't list shares, the shared gadgets the viewer has opened); each
   row's **⋯** menu has **Rename**, **Pin to sidebar** / **Unpin from sidebar** and
   **Delete gadget**, as the viewer's access allows. Closing a gadget's tab takes it out
   of that session's side panel for the viewer who closed it only; it stays linked for
@@ -570,6 +577,9 @@ and questions still appear under Awaiting response. The mute is yours alone:
 collaborators on a shared session are unaffected, and a fork starts unmuted.
 Choose Unmute to undo. The item appears only on servers that advertise
 `session_mute` in `/v1/info`.
+An integration can create a session already muted for its creator by sending
+the label `omnigent.muted` set to `"1"` in the create request's `labels`, on
+servers that advertise `session_create_mute`; the creator unmutes it as above.
 Failed output from a muted automation session is also hidden from Unread;
 its failure remains visible on the automation card and in run history.
 Automation failures that never created a session keep their separate Inbox cards.

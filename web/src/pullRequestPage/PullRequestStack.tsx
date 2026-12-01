@@ -45,6 +45,7 @@ import { shortcutKeys } from "@/lib/shortcuts/registry";
 import type { StackMemberStatus } from "@/lib/pullRequestStacks/stackMembers";
 import type { StackReadAhead } from "@/lib/pullRequestStacks/stackWarmup";
 import type { StackNode } from "@/lib/pullRequestStacks/stackModel";
+import { unconfirmedStack } from "@/lib/pullRequestStacks/stackTrust";
 import {
   FOLD_ABOVE_ROWS,
   foldStackRows,
@@ -92,6 +93,9 @@ const TONE_CLASS: Record<StackEntryTone, string> = {
 
 export const STACK_OUT_OF_DATE =
   "Stack info may be out of date: the description's stack section isn't in the usual format.";
+/** For a description's stack shown while GitHub couldn't say whether it stacks the PR. */
+export const STACK_UNCONFIRMED =
+  "GitHub couldn’t say whether this pull request is in a GitHub stack, so this stack comes from its description.";
 
 /** For a GitHub stack read only in part. */
 export const STACK_PARTIAL = "Only part of this stack could be read here.";
@@ -263,7 +267,7 @@ function StackSummary({
   // A stack read in part counts what GitHub says it has, not just the rows shown.
   const pullRequests = stack.partial
     ? stack.partial.size
-    : stack.parse.nodes.filter((node) => node.ref).length;
+    : stack.parse.nodes.filter((node) => node.ref || node.external).length;
   const coverage = stackCoverage(stack.statuses);
   const count =
     pullRequests === null ? "" : ` · ${pullRequests} ${pullRequests === 1 ? "PR" : "PRs"}`;
@@ -710,7 +714,9 @@ export function PullRequestStackMenu({
           <StackStepItems stack={stack} commands={commands} />
         </div>
         {stack.parse.trust === "tolerated" && (
-          <p className={MENU_NOTE_CLASS}>{STACK_OUT_OF_DATE}</p>
+          <p className={MENU_NOTE_CLASS}>
+            {unconfirmedStack(stack.parse) ? STACK_UNCONFIRMED : STACK_OUT_OF_DATE}
+          </p>
         )}
         {stack.partial && !stack.completing && (
           <>

@@ -295,6 +295,19 @@ export function markMergeUnconfirmed(owner: string, prUrl: string): number {
   return unconfirmedMergeRevision;
 }
 
+/**
+ * The revision of the current workspace user's held merge of `prUrl`, whose answer was lost, or
+ * null; re-read as holds change. Each hold has its own revision, whichever user made it.
+ */
+export function useUnconfirmedMergeRevision(prUrl: string): number | null {
+  const owner = useWorkspaceDraftOwner();
+  return useSyncExternalStore(
+    subscribePullRequestStateHolds,
+    () => unconfirmedMerges.get(unconfirmedMergeKey(owner, prUrl))?.revision ?? null,
+    () => null,
+  );
+}
+
 /** The part of a PR read that says where the PR stands. */
 interface PullRequestStateAnswer {
   selected_pr_url?: string | null;

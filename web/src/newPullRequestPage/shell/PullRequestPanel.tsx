@@ -392,6 +392,7 @@ import { PullRequestReferenceScope } from "@/shell/pullRequestReferences/PullReq
 import type { PullRequestSuggestion } from "@/lib/pullRequestSuggestions";
 import { GITHUB_MARKDOWN_REHYPE_PLUGINS } from "@/lib/githubMarkdownPlugins";
 import { useSessionFreePullRequestScope } from "@/hooks/sessionFreePullRequestScope";
+import { usePullRequestReadSession } from "@/newPullRequestPage/hooks/pullRequestReadSession";
 import { SessionFreePullRequestState } from "./SessionFreePullRequestState";
 import { usePullRequestViewServeable } from "@/hooks/usePullRequestViewServeable";
 
@@ -2930,11 +2931,14 @@ export function PullRequestPanelDetails({
   const hasPr = !!info.data?.pr;
   const serveable = usePullRequestViewServeable(conversationId);
   const sessionFree = useSessionFreePullRequestScope(conversationId);
+  // A session-free view reads the PR's files through the session that links it.
+  const fileReadSession = usePullRequestReadSession(conversationId, prUrl).readSession;
   const changes = usePullRequestChangedFiles(conversationId, hasPr, prUrl, revision);
   // Only the new page shows stacks; the classic panel keeps its description as it is.
   const {
     stack,
     waiting: stackWaiting,
+    unconfirmed: stackUnconfirmed,
     shown: readStack,
     loading: stackLoading,
   } = usePullRequestStackRead(layout ? (info.data?.pr ?? null) : null, selectStackPullRequest, {
@@ -3214,19 +3218,19 @@ export function PullRequestPanelDetails({
   const loadDiffFiles = useCallback(
     async (fd: FileDiffMetadata) => {
       const { before, after } = prUrl
-        ? await fetchPullRequestFileContents(conversationId, fd.name, baseRef, {
+        ? await fetchPullRequestFileContents(fileReadSession, fd.name, baseRef, {
             pr_url: prUrl,
             previous_path: fd.prevName,
             head_sha: headSha,
             base_sha: baseSha,
           })
-        : await fetchPullRequestFileContents(conversationId, fd.name, baseRef);
+        : await fetchPullRequestFileContents(fileReadSession, fd.name, baseRef);
       return {
         oldFile: { name: fd.prevName ?? fd.name, contents: before ?? "" },
         newFile: { name: fd.name, contents: after ?? "" },
       };
     },
-    [conversationId, baseRef, prUrl, headSha, baseSha],
+    [fileReadSession, baseRef, prUrl, headSha, baseSha],
   );
   const contextLoads = useContextLoads(loadDiffFiles);
 
@@ -4040,8 +4044,9 @@ export function PullRequestPanelDetails({
           pr,
           accounts: mergeAccounts(data),
           dialogNotice: landingNotice,
-          // GitHub's own stack merges together, on GitHub; the bar and ⌘K hand off there.
-          handoff: nativeStackMergeHandoff(stack, data.selected_pr_url),
+          // GitHub's own stack merges together, on GitHub; the bar and ⌘K hand off there, as
+          // they do when GitHub couldn't say whether it stacks the PR.
+          handoff: nativeStackMergeHandoff(stack, data.selected_pr_url, stackUnconfirmed),
           stackPending: stackWaiting,
         }
       : null;
@@ -4078,7 +4083,7 @@ export function PullRequestPanelDetails({
     </>
   );
   const attachmentsAvailability = {
-    available: !!data.capabilities.attachment_uploads,
+    available: !!data.capabilities.attachment_uploads && editsServed.attachments,
     needsHost: false,
   };
   const descriptionSection = (

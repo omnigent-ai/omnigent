@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -123,6 +124,9 @@ def _upload(
         ("clip.mp4", "video/mp4", "filesystem"),
         ("clip.MP4", "application/octet-stream", "filesystem"),
         ("clip.mp4", "text/plain", "filesystem"),
+        ("Screen Recording.mov", "video/quicktime", "filesystem"),
+        ("clip.MOV", "application/octet-stream", "filesystem"),
+        ("demo.webm", "video/webm", "filesystem"),
     ],
 )
 def test_upload_supported_types(
@@ -145,7 +149,9 @@ def test_upload_supported_types(
 def test_upload_rejects_unsupported_type(upload_client: tuple[TestClient, str]) -> None:
     """Unsupported formats are rejected with 415."""
     client, session_id = upload_client
-    resp = _upload(client, session_id, "clip.webm", b"\x00\x00\x00 fake video bytes", "video/webm")
+    resp = _upload(
+        client, session_id, "clip.avi", b"\x00\x00\x00 fake video bytes", "video/x-msvideo"
+    )
     assert resp.status_code == 415, resp.text
     assert "Unsupported attachment type" in resp.text
 
@@ -207,7 +213,14 @@ def test_all_types_policy_records_filesystem_delivery(
 
 
 @pytest.mark.parametrize(
-    "filename,status", [("trace.gz", 409), ("bundle.zip", 201), ("clip.mp4", 409)]
+    "filename,status",
+    [
+        ("trace.gz", 409),
+        ("bundle.zip", 201),
+        ("clip.mp4", 409),
+        ("Screen Recording.mov", 409),
+        ("demo.webm", 409),
+    ],
 )
 @pytest.mark.usefixtures("all_types_policy")
 def test_host_without_delivery_support_refuses_only_new_types(
@@ -230,6 +243,8 @@ def test_host_without_delivery_support_refuses_only_new_types(
         ("bundle.zip", "text/plain"),
         ("clip.mp4", "video/mp4"),
         ("clip.mp4", "text/plain"),
+        ("Screen Recording.mov", "video/quicktime"),
+        ("demo.webm", "text/plain"),
     ],
 )
 def test_empty_policy_refuses_default_filesystem_types(
@@ -247,7 +262,13 @@ def test_empty_policy_refuses_default_filesystem_types(
     client, session_id = upload_client
     response = _upload(client, session_id, filename, content_type=content_type)
     assert response.status_code == 415, response.text
-    assert ("'video/mp4'" if filename.endswith(".mp4") else "'application/zip'") in response.text
+    refused_type = {
+        ".zip": "application/zip",
+        ".mp4": "video/mp4",
+        ".mov": "video/quicktime",
+        ".webm": "video/webm",
+    }[Path(filename).suffix]
+    assert f"'{refused_type}'" in response.text
     assert "Claude Code or Codex" not in response.text
     assert SqlAlchemyFileStore(db_uri).list(session_id).data == []
 
@@ -340,10 +361,11 @@ def test_quota_counts_files_recorded_for_filesystem_delivery(
     [
         ("archive.zip", "application/zip", None),
         ("clip.mp4", "video/mp4", None),
+        ("Screen Recording.mov", "video/quicktime", None),
         # Configured types are still delivered as files, so they need native tools too.
         ("trace.gz", "application/gzip", FilesystemAttachmentPolicy(all_types=True)),
     ],
-    ids=["default-type", "mp4", "all-types"],
+    ids=["default-type", "mp4", "mov", "all-types"],
 )
 @pytest.mark.parametrize("harness", ["openai-agents", "opencode-native"])
 def test_upload_rejects_filesystem_types_for_an_unsupported_harness(
@@ -487,7 +509,7 @@ def test_send_rechecks_unsent_upload_after_fork_into_another_harness(
     assert conversations.list_items(session_id).data == before
 
 
-@pytest.mark.parametrize("filename", ["huge.zip", "huge.mp4"])
+@pytest.mark.parametrize("filename", ["huge.zip", "huge.mp4", "huge.mov"])
 def test_upload_rejects_oversized_filesystem_file(
     upload_client: tuple[TestClient, str],
     filename: str,

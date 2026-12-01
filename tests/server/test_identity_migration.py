@@ -806,16 +806,17 @@ def test_cli_rejects_malformed_map(db_uri: str, bad: str) -> None:
 def test_remap_refuses_a_user_with_records_in_another_users_gadget(
     db_uri: str, tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Their viewer-collection records are in their own files, under the old name; a marker
-    their first one wrote says so in one read, without listing every gadget they wrote in."""
-    from omnigent.gadgets.service import _mark_viewer_data
+    """What they keep for other people's gadgets (viewer-collection records, drafts, gadget
+    sessions) is in their own files, under the old name; a marker their first such folder
+    wrote says so in one read, without listing every gadget they worked on."""
+    from omnigent.gadgets.service import _mark_gadget_folders
     from omnigent.stores.gadget_store.local import LocalGadgetFiles, LocalGadgetStore
 
     store = LocalGadgetStore(str(tmp_path / "gadgets"))
     accounts = SqlAlchemyAccountStore(db_uri)
     accounts.create_user_with_password("alice", hash_password("password123"))
     registration = _gadget_service(db_uri, store, "alice").viewer.registration
-    _mark_viewer_data(store.user_files("alice", owner_registration=registration))
+    _mark_gadget_folders(store.user_files("alice", owner_registration=registration))
     listed: list[str] = []
     real = LocalGadgetFiles.list_page
 
@@ -833,4 +834,4 @@ def test_remap_refuses_a_user_with_records_in_another_users_gadget(
     )
 
     assert report.refused_gadgets == ["alice -> alice@example.com"]
-    assert not [path for path in listed if path.startswith("viewer-data")]
+    assert not [path for path in listed if path.startswith("gadgets")]

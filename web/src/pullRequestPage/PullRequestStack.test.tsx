@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { EXAMPLE_STACK_FORMAT, withPullRequestIntegrations } from "@/test/pullRequestIntegrations";
 import { parseStack } from "@/lib/pullRequestStacks/stackFormats";
+import { withoutGitHubAnswer } from "@/lib/pullRequestStacks/stackTrust";
 import {
   type StackMember,
   type StackMembersRead,
@@ -39,6 +40,7 @@ import {
   STACK_LOADING,
   STACK_LOADING_REST,
   STACK_PARTIAL,
+  STACK_UNCONFIRMED,
 } from "./PullRequestStack";
 import {
   partialNativeStackView,
@@ -114,12 +116,19 @@ interface ViewOptions {
   read?: StackMembersRead;
   selectInPlace?: (url: string) => boolean;
   dependency?: number | string;
+  /** Changes the parsed stack before it's shown, for members a description can't list. */
+  extend?: (parse: NonNullable<ReturnType<typeof parseStack>>) => void;
 }
 
 function viewOf(
   entries: Entry[],
   self: number,
-  { read = { kind: "unavailable" }, selectInPlace = () => true, dependency }: ViewOptions = {},
+  {
+    read = { kind: "unavailable" },
+    selectInPlace = () => true,
+    dependency,
+    extend,
+  }: ViewOptions = {},
 ) {
   const parse = parseStack(STACK_FORMATS, bodyOf(entries, self, dependency), {
     host: "github.com",
@@ -127,6 +136,7 @@ function viewOf(
     number: self,
   });
   if (!parse) throw new Error("not a stack");
+  extend?.(parse);
   return pullRequestStackView(parse, read, selectInPlace);
 }
 
@@ -166,11 +176,22 @@ describe("PullRequestStackMenu", () => {
         member(101, { title: "Add auth API" }),
         member(103, { title: "Add login UI", is_draft: true }),
       ),
+      // A member GitHub's stack names in another repository, with no link: still a PR.
+      extend: (parse) => {
+        parse.nodes.push({
+          depth: 2,
+          parentIndex: 1,
+          branch: "",
+          ref: null,
+          external: true,
+          markers: { current: false, merged: false },
+        });
+      },
     });
     renderRouted(<PullRequestStackMenu stack={stack} active />);
     await userEvent.click(screen.getByRole("button", { name: "Stack: level 2 of 3" }));
     const menu = screen.getByRole("menu");
-    expect(within(menu).getByText("Stack · 3 PRs")).toBeTruthy();
+    expect(within(menu).getByText("Stack · 4 PRs")).toBeTruthy();
     const items = stackRows(menu);
     expect(items[0].textContent).toContain("Add auth backend");
     expect(items[0].textContent).toContain("Approved");
@@ -182,6 +203,7 @@ describe("PullRequestStackMenu", () => {
     expect(items[2].textContent).toContain("Draft");
     expect(items[3].textContent).toContain("Not pushed yet");
     expect(items[3].getAttribute("aria-disabled")).toBe("true");
+    expect(items[4].textContent).toContain("In another repository");
   });
 
   it("opens a member where this PR shows when that view can show it", async () => {
@@ -230,6 +252,28 @@ describe("PullRequestStackMenu", () => {
     );
     await userEvent.click(screen.getByRole("button", { name: "Stack: level 2 of 2" }));
     expect(screen.getByText(/Stack info may be out of date/)).toBeTruthy();
+    cleanup();
+
+    // A well-formed description, shown only because GitHub couldn't say, says that instead.
+    const verified = parseStack(
+      STACK_FORMATS,
+      `## Stacked changes\n- [stack/100](${prUrl(100)})\n  - [**stack/101**](${prUrl(101)}) ← _this PR_\n\n---------\n`,
+      { host: "github.com", repository: "acme/app", number: 101 },
+    );
+    expect(verified?.trust).toBe("verified");
+    renderRouted(
+      <PullRequestStackMenu
+        stack={pullRequestStackView(
+          withoutGitHubAnswer(verified!),
+          { kind: "unavailable" },
+          () => true,
+        )}
+        active
+      />,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Stack: level 2 of 2" }));
+    expect(screen.getByText(STACK_UNCONFIRMED)).toBeTruthy();
+    expect(screen.queryByText(/Stack info may be out of date/)).toBeNull();
   });
 });
 

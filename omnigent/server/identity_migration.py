@@ -176,17 +176,18 @@ def _holds_gadget_data(user: SqlUser, gadget_store: GadgetStore | None) -> bool:
     from omnigent.db.account_authority import account_registration
     from omnigent.gadgets.access import workspace_registration
     from omnigent.gadgets.documents import ImmutableDocumentStore
-    from omnigent.gadgets.service import _STATE_STORE_LIMITS, SHELF_ROOT, VIEWER_DATA_MARKER
+    from omnigent.gadgets.service import _STATE_STORE_LIMITS, GADGET_FOLDERS_MARKER, SHELF_ROOT
     from omnigent.stores.gadget_store import NotFound as GadgetNotFound
 
     registration = workspace_registration(account_registration(user.created_at))
     if gadget_store.owns_any(user.id, owner_registration=registration):
         return True
     files = gadget_store.user_files(user.id, owner_registration=registration)
-    # Their own records in other people's gadgets' viewer collections live here too; a marker
-    # written before the first one says so in one read.
+    # What they keep for other people's gadgets (drafts, viewer records, gadget sessions)
+    # lives here too; a marker written before the first such folder says so in one read.
+    # Their folders for their own gadgets are counted with those gadgets above.
     try:
-        files.read_json(VIEWER_DATA_MARKER)
+        files.read_json(GADGET_FOLDERS_MARKER)
         return True
     except GadgetNotFound:
         pass
