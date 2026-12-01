@@ -90,6 +90,29 @@ class AcpCliHarness:
 # Keyed by canonical harness id. Keep keys sorted; each row's registrations
 # derive from here (see the module docstring for the full list).
 ACP_CLI_HARNESSES: dict[str, AcpCliHarness] = {
+    # Antigravity CLI (Google's ``agy`` CLI) drives ``agy acp``. Ships via a
+    # shell installer (not npm) and authenticates through its own interactive
+    # browser sign-in (``agy``) or ``GEMINI_API_KEY``; Omnigent stores no
+    # credential for the ACP row.
+    "antigravity-acp": AcpCliHarness(
+        install=HarnessInstallSpec(
+            "Antigravity ACP",
+            "agy",
+            None,
+            login_args=(),
+            status_args=("models",),
+            install_hint="curl -fsSL https://antigravity.google/cli/install.sh | bash",
+            auth_hint=(
+                "run `agy` and complete the browser sign-in, or forward GEMINI_API_KEY "
+                "with `OMNIGENT_RUNNER_ENV_PASSTHROUGH=GEMINI_API_KEY`"
+            ),
+            # ``agy acp`` is first documented (in ``agy --help``) in 1.5.0.
+            min_version="1.5.0",
+        ),
+        args=("acp",),
+        aliases=("agy-acp",),
+        env_passthrough=("GEMINI_API_KEY",),
+    ),
     # Grok Build (xAI's ``grok`` CLI) drives ``grok agent stdio``. Ships via a
     # curl installer (not npm) and authenticates through its own ``grok login``
     # (xAI OAuth, device-code capable) or ``XAI_API_KEY``; Omnigent stores no

@@ -384,13 +384,18 @@ Using OpenClaw? See the [OpenClaw integration guide](docs/openclaw.md) to import
 its coding agents or drive a live OpenClaw Gateway session over ACP.
 
 <details>
-<summary>Grok Build and Jcode</summary>
+<summary>Antigravity ACP, Grok Build, and Jcode</summary>
 
-Two more coding agents are built in but have no `omnigent <name>` launcher of
+Three more built-in ACP CLI harnesses have no `omnigent <name>` launcher of
 their own, because each ships a CLI that owns its own login or provider
 config. Install the vendor CLI, set it up, then name the harness:
 
 ```bash
+# Antigravity ACP (Google)
+curl -fsSL https://antigravity.google/cli/install.sh | bash
+agy                                    # complete browser sign-in
+omnigent run --harness antigravity-acp # 'agy-acp' also works
+
 # Grok Build (xAI)
 curl -fsSL https://x.ai/cli/install.sh | bash
 grok login --device-auth              # xAI OAuth
@@ -402,9 +407,9 @@ curl -fsSL https://jcode.sh/install | bash
 omnigent run --harness jcode
 ```
 
-Both speak the [Agent Client Protocol](https://agentclientprotocol.com) over
-stdio, and Omnigent stores no credential for either — each CLI reads back the
-login or config it wrote to disk. That also means `--model` is refused rather
+All three speak the [Agent Client Protocol](https://agentclientprotocol.com) over
+stdio, and Omnigent stores no credential for any of them — each CLI reads back
+the login or config it wrote to disk. That also means `--model` is refused rather
 than silently dropped: each runs its own default model. To pin one, configure
 an `acp:` agent whose command passes the vendor's own model flag. The exception
 is Jcode bound to an OpenAI-compatible Chat Completions provider in Omnigent's
@@ -412,11 +417,12 @@ inference config: Omnigent then writes a session-private Jcode config and
 forwards the agent's `model`. Jcode's ACP server ignores session-scoped MCP
 servers, so Omnigent's MCP tools are not offered to it.
 
-Use the vendor login or explicitly forward an API key. The builtin Grok row
-declares `XAI_API_KEY` for runner-to-Grok forwarding. Host-to-runner forwarding
-still requires `OMNIGENT_RUNNER_ENV_PASSTHROUGH=XAI_API_KEY`; exporting the key
-in your host shell alone does not reach a host-managed runner. Custom `acp:`
-agents can declare their own passthrough variables.
+Use the vendor login or explicitly forward an API key. The built-in Antigravity
+ACP and Grok rows declare `GEMINI_API_KEY` and `XAI_API_KEY` respectively for
+runner-to-CLI forwarding. Host-to-runner forwarding still requires
+`OMNIGENT_RUNNER_ENV_PASSTHROUGH=GEMINI_API_KEY` (or `XAI_API_KEY`); exporting
+the key in your host shell alone does not reach a host-managed runner. Custom
+`acp:` agents can declare their own passthrough variables.
 
 </details>
 
@@ -795,10 +801,11 @@ executor:
   harness: claude-sdk          # or: claude-native, codex, codex-native, cursor,
                                # cursor-native, opencode-native, goose,
                                # goose-native, kiro-native, antigravity,
-                               # antigravity-native, copilot, devin-native,
-                               # qwen, qwen-native, kimi, kimi-native, hermes,
-                               # hermes-native, pi, pi-native, grok, jcode,
-                               # openai-agents, open-responses, acp:<slug>
+                               # antigravity-native, antigravity-acp, copilot,
+                               # devin-native, qwen, qwen-native, kimi,
+                               # kimi-native, hermes, hermes-native, pi,
+                               # pi-native, grok, jcode, openai-agents,
+                               # open-responses, acp:<slug>
 
 tools:
   # A local Python function (schema auto-generated from the signature)
