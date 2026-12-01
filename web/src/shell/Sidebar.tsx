@@ -310,7 +310,10 @@ import { useIOSNativeKeyboardInset } from "@/hooks/useIOSNativeKeyboardInset";
 import { useSidebarSwipeToClose } from "@/hooks/useSidebarSwipeToClose";
 import { useSidebarSwipeToOpen } from "@/hooks/useSidebarSwipeToOpen";
 import { useResizableSidebar } from "@/hooks/useResizableSidebar";
-import { SESSION_HOTKEY_DIGITS, useSessionNumberHotkeys } from "@/hooks/useSessionNumberHotkeys";
+import {
+  SESSION_HOTKEY_SLOT_COUNT,
+  useSessionNumberHotkeys,
+} from "@/hooks/useSessionNumberHotkeys";
 import { usePublishSidebarSessionOrder } from "@/hooks/useSidebarSessionOrder";
 import {
   leavingSessionOfOpenView,
@@ -3686,10 +3689,10 @@ function ConversationList({
     ];
   };
 
-  // Cmd/Ctrl+1..9/0 opens the first ten sessions the sidebar lists, top to
-  // bottom (see the hook for the chord). A row listed twice keeps its first slot.
+  // Cmd/Ctrl+1..9, then Cmd/Ctrl+Alt+Shift+1..9, open the first eighteen sessions the sidebar
+  // lists, top to bottom (see the hook for the chords). A row listed twice keeps its first slot.
   const numberedSessionIds = useMemo(
-    () => [...new Set(orderedConversationIds)].slice(0, SESSION_HOTKEY_DIGITS.length),
+    () => [...new Set(orderedConversationIds)].slice(0, SESSION_HOTKEY_SLOT_COUNT),
     [orderedConversationIds],
   );
   useSessionNumberHotkeys(numberedSessionIds);
@@ -6977,9 +6980,7 @@ function ConversationRowImpl({
         to={rowHref}
         componentId="sidebar.conversation_switcher"
         aria-keyshortcuts={
-          shortcutSlot !== undefined
-            ? sessionNumberAriaShortcut(SESSION_HOTKEY_DIGITS[shortcutSlot])
-            : undefined
+          shortcutSlot !== undefined ? sessionNumberAriaShortcut(shortcutSlot) : undefined
         }
         draggable={gridsEnabled ? false : undefined}
         onDragStart={gridsEnabled ? (event) => event.preventDefault() : undefined}
@@ -7564,7 +7565,7 @@ function SessionShortcutHint({ slot, overlayTop }: { slot: number; overlayTop: s
       className={cn("-translate-y-1/2 pointer-events-none absolute right-1", overlayTop)}
     >
       <CompactShortcutKeys
-        keys={sessionNumberShortcutKeys(SESSION_HOTKEY_DIGITS[slot])}
+        keys={sessionNumberShortcutKeys(slot)}
         className="[&_kbd]:w-auto [&_kbd]:min-w-4 [&_kbd]:px-0.5 [&_kbd]:font-sans [&_kbd]:text-[10px]"
       />
     </span>

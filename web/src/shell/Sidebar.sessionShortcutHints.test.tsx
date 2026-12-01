@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ALT_KEY, ARIA_MOD_KEY, MOD_KEY } from "@/components/KeyboardShortcut";
+import { ALT_KEY, ARIA_MOD_KEY, MOD_KEY, SHIFT_KEY } from "@/components/KeyboardShortcut";
 import { useConversations } from "@/hooks/useConversations";
 import { COMMAND_HOLD_REVEAL_DELAY_MS, useCommandHoldStore } from "@/hooks/useCommandHold";
 import { isMacPlatform } from "@/lib/hotkeys";
@@ -38,7 +38,7 @@ vi.mock("@/hooks/useConversations", async () => {
 
 const COMMAND_KEY = isMacPlatform() ? "Meta" : "Control";
 const COMMAND_MODIFIER = isMacPlatform() ? { metaKey: true } : { ctrlKey: true };
-const ELEVEN_PINNED_IDS = Array.from({ length: 11 }, (_, index) => `conv_${index + 1}`);
+const NINETEEN_PINNED_IDS = Array.from({ length: 19 }, (_, index) => `conv_${index + 1}`);
 
 /** Pinned fixtures ordered by their pin label, so the first id gets slot 1. */
 function pinnedFixtures(ids: string[]) {
@@ -114,6 +114,11 @@ function SessionStepProbe() {
   return <output data-testid="location">{useLocation().pathname}</output>;
 }
 
+/** Where the router is, for a chord that navigates. */
+function LocationProbe() {
+  return <output data-testid="location">{useLocation().pathname}</output>;
+}
+
 function navigationCommand(id: string): PaletteCommand {
   const command = navigationCommands.find((candidate) => candidate.id === id);
   if (!command) throw new Error(`no ${id} command`);
@@ -186,28 +191,50 @@ describe("Sidebar numbered-row shortcut hints", () => {
     expect(hintKeys(rowOf(renderedRowIds()[3]!))).toEqual([MOD_KEY, "4"]);
   });
 
-  it("labels the ninth row 9 and gives no hint past it, leaving ⌘0 to Actual Size", async () => {
-    mocks.pinned = pinnedFixtures(ELEVEN_PINNED_IDS);
+  it("labels the tenth to eighteenth rows with ⌘⌥⇧1–9 and gives no hint past them", async () => {
+    mocks.pinned = pinnedFixtures(NINETEEN_PINNED_IDS);
     renderSidebar();
 
     pressCommand();
-    await waitForHints(9);
+    await waitForHints(18);
     expect(hintKeys(rowOf("conv_9"))).toEqual([MOD_KEY, ALT_KEY, "9"]);
-    expect(rowOf("conv_10").querySelector("[data-session-shortcut-hint]")).toBeNull();
-    expect(rowOf("conv_11").querySelector("[data-session-shortcut-hint]")).toBeNull();
+    expect(hintKeys(rowOf("conv_10"))).toEqual([MOD_KEY, ALT_KEY, SHIFT_KEY, "1"]);
+    expect(hintKeys(rowOf("conv_18"))).toEqual([MOD_KEY, ALT_KEY, SHIFT_KEY, "9"]);
+    expect(rowOf("conv_19").querySelector("[data-session-shortcut-hint]")).toBeNull();
     expect(rowOf("conv_x").querySelector("[data-session-shortcut-hint]")).toBeNull();
   });
 
+  it("keeps the desktop app's hints while ⌥⇧ join the hold, then opens the tenth row", async () => {
+    vi.stubGlobal("omnigentDesktop", { kind: "electron" });
+    mocks.pinned = pinnedFixtures(NINETEEN_PINNED_IDS);
+    renderSidebar({ children: <LocationProbe /> });
+
+    pressCommand();
+    await waitForHints(18);
+    expect(hintKeys(rowOf("conv_1"))).toEqual([MOD_KEY, "1"]);
+    expect(hintKeys(rowOf("conv_10"))).toEqual([MOD_KEY, ALT_KEY, SHIFT_KEY, "1"]);
+    fireEvent.keyDown(window, { key: "Alt", ...COMMAND_MODIFIER, altKey: true });
+    fireEvent.keyDown(window, { key: "Shift", ...COMMAND_MODIFIER, altKey: true, shiftKey: true });
+    expect(hints()).toHaveLength(18);
+
+    const secondNine = { ...COMMAND_MODIFIER, altKey: true, shiftKey: true };
+    fireEvent.keyDown(window, { key: "!", code: "Digit1", ...secondNine });
+    await waitFor(() => expect(screen.getByTestId("location")).toHaveTextContent("/c/conv_10"));
+  });
+
   it("exposes the chord to assistive tech on numbered links", () => {
-    mocks.pinned = pinnedFixtures(ELEVEN_PINNED_IDS);
+    mocks.pinned = pinnedFixtures(NINETEEN_PINNED_IDS);
     renderSidebar();
 
     expect(rowOf("conv_1").querySelector("a")).toHaveAttribute(
       "aria-keyshortcuts",
       `${ARIA_MOD_KEY}+Alt+1`,
     );
-    expect(rowOf("conv_10").querySelector("a")).not.toHaveAttribute("aria-keyshortcuts");
-    expect(rowOf("conv_11").querySelector("a")).not.toHaveAttribute("aria-keyshortcuts");
+    expect(rowOf("conv_12").querySelector("a")).toHaveAttribute(
+      "aria-keyshortcuts",
+      `${ARIA_MOD_KEY}+Alt+Shift+3`,
+    );
+    expect(rowOf("conv_19").querySelector("a")).not.toHaveAttribute("aria-keyshortcuts");
   });
 
   it("hides the hints on window blur and when a digit is pressed", async () => {

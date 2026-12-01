@@ -257,6 +257,13 @@ describe("KeyboardShortcutsDialog", () => {
     expect(within(row!).getByText("1…9")).toBeTruthy();
   });
 
+  it("lists the next nine sessions' chord, which adds Alt and Shift in the Electron shell too", () => {
+    isNativeShell.mockReturnValue(true);
+    render(<KeyboardShortcutsDialog />);
+    toggleViaHotkey();
+    expect(keysFor("Jump to a sidebar session (10–18)")).toEqual(["Ctrl", "Alt", "⇧", "1…9"]);
+  });
+
   it("lists Next and Previous session for Ctrl+Tab in Electron with quick_pick_palette on", () => {
     isNativeShell.mockReturnValue(true);
     isElectronShell.mockReturnValue(true);

@@ -234,8 +234,15 @@ const browserOpenSessionChord =
   (chord: Chord, alsoOffMac: boolean) => (environment: ShortcutEnvironment) =>
     environment.desktopMenu || (!environment.mac && !alsoOffMac) ? [] : [chord];
 
-/** Sidebar slots in order: ⌘1–⌘9 pick the first nine. ⌘0 stays the menu's Actual Size. */
+/** Each nine sidebar slots' digits: ⌘1–⌘9, then ⌘⌥⇧1–⌘⌥⇧9. ⌘0 stays the menu's Actual Size. */
 export const SESSION_NUMBER_DIGITS = ["1", "2", "3", "4", "5", "6", "7", "8", "9"] as const;
+
+/** The bindings that number sidebar slots, nine each, in slot order. */
+const SESSION_NUMBER_BINDING_IDS = ["session.number", "session.numberSecondNine"] as const;
+
+/** How many sidebar sessions have a jump chord. */
+export const SESSION_NUMBER_SLOT_COUNT =
+  SESSION_NUMBER_DIGITS.length * SESSION_NUMBER_BINDING_IDS.length;
 
 /** Workspace rail tabs ⌃1–⌃9, by position. */
 const WORKSPACE_TAB_DIGITS = ["1", "2", "3", "4", "5", "6", "7", "8", "9"] as const;
@@ -575,6 +582,21 @@ const APP_BINDINGS = {
           ? { mod: true, key: digit, exactKey: true, matchesAltGraph: true }
           : { mod: true, alt: true, code: `Digit${digit}` },
       ),
+  },
+  // The same chord in a browser and the desktop app. Plain ⇧ would clash with macOS's
+  // ⌘⇧3–5 screenshots and a rich-text editor's ⌘⇧7 / ⌘⇧8 lists.
+  "session.numberSecondNine": {
+    handler: app("hooks/useSessionNumberHotkeys.ts"),
+    group: "navigation",
+    rowKeys: (keys) => withRangeLabel(keys, "1…9"),
+    label: "Jump to a sidebar session (10–18)",
+    chords: () =>
+      SESSION_NUMBER_DIGITS.map((digit) => ({
+        mod: true,
+        alt: true,
+        shift: true,
+        code: `Digit${digit}`,
+      })),
   },
   // Hold Control and press ] or [ to walk recently visited sessions, then release to switch.
   // macOS only: elsewhere Ctrl is the command key, and Ctrl+[ and Ctrl+] are taken.
@@ -1155,6 +1177,46 @@ export function matchedShortcutChordIndex(
   return activeShortcutChords(id, resolved).findIndex((chord) =>
     chordMatches(chord, input, resolved.mac),
   );
+}
+
+/** The sidebar slot, from 0, whose jump chord `input` presses, or -1. */
+export function matchedSessionNumberSlot(
+  input: KeyChordInput | globalThis.KeyboardEvent,
+  environment?: Partial<ShortcutEnvironment>,
+): number {
+  const resolved = currentShortcutEnvironment(environment);
+  for (const [page, id] of SESSION_NUMBER_BINDING_IDS.entries()) {
+    const index = matchedShortcutChordIndex(input, id, resolved);
+    if (index !== -1) return page * SESSION_NUMBER_DIGITS.length + index;
+  }
+  return -1;
+}
+
+/** The chord that jumps to sidebar `slot`, from 0, here, or none past the numbered slots. */
+function sessionNumberSlotChord(slot: number, environment: ShortcutEnvironment): Chord | undefined {
+  const id = SESSION_NUMBER_BINDING_IDS[Math.floor(slot / SESSION_NUMBER_DIGITS.length)];
+  if (id === undefined) return undefined;
+  return primaryShortcutChords(id, environment)[slot % SESSION_NUMBER_DIGITS.length];
+}
+
+/** Key caps for sidebar `slot`'s jump chord, such as ⌘ 1 or ⌘ ⌥ ⇧ 1. */
+export function sessionNumberSlotKeys(
+  slot: number,
+  environment?: Partial<ShortcutEnvironment>,
+): string[] {
+  const resolved = currentShortcutEnvironment(environment);
+  const chord = sessionNumberSlotChord(slot, resolved);
+  return chord ? chordKeys(chord, resolved.mac) : [];
+}
+
+/** `aria-keyshortcuts` for sidebar `slot`'s jump chord, or none past the numbered slots. */
+export function sessionNumberSlotAriaKeys(
+  slot: number,
+  environment?: Partial<ShortcutEnvironment>,
+): string | undefined {
+  const resolved = currentShortcutEnvironment(environment);
+  const chord = sessionNumberSlotChord(slot, resolved);
+  return chord ? chordAriaShortcut(chord, resolved.mac) : undefined;
 }
 
 /** True when `input` presses one of `id`'s active chords. */

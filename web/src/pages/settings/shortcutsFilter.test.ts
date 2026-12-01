@@ -84,6 +84,7 @@ describe("filterShortcutPage", () => {
     expect(labels("ctrl+1")).toEqual(["Select a workspace tab"]);
     expect(labels("⌃4")).toEqual(["Select a workspace tab"]);
     expect(labels("cmd+option+3")).toEqual(["Jump to a sidebar session (1–9)"]);
+    expect(labels("cmd+option+shift+3")).toEqual(["Jump to a sidebar session (10–18)"]);
     expect(otherLabels("alt+1")).toEqual(["Select a workspace tab"]);
   });
 

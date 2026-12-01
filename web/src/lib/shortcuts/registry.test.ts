@@ -6,11 +6,14 @@ import {
   APP_SHORTCUT_BINDINGS,
   codeMirrorKey,
   currentShortcutEnvironment,
+  matchedSessionNumberSlot,
   matchedShortcutChordIndex,
   matchesShortcut,
   menuShortcutChords,
   OPEN_SESSION_CHORDS,
   primaryShortcutChords,
+  sessionNumberSlotAriaKeys,
+  sessionNumberSlotKeys,
   QUICK_PICK_SHORTCUT_BINDINGS,
   SHORTCUT_BINDINGS,
   SHORTCUT_GROUPS,
@@ -71,6 +74,7 @@ describe("shortcut registry", () => {
       "history.back",
       "history.forward",
       "session.number",
+      "session.numberSecondNine",
       "view.mode",
       "sidebar.left",
       "sidebar.right",
@@ -437,6 +441,48 @@ describe("General and Navigation bindings", () => {
     ).toBe(-1);
   });
 
+  it("numbers the next nine sessions ⌘⌥⇧1–⌘⌥⇧9 by physical key, in a browser and natively", () => {
+    const secondNine = { metaKey: true, altKey: true, shiftKey: true };
+    for (const environment of [mac, { ...mac, native: true }]) {
+      expect(
+        matchedSessionNumberSlot(press({ key: "⁄", code: "Digit1", ...secondNine }), environment),
+      ).toBe(9);
+      expect(
+        matchedSessionNumberSlot(press({ key: "(", code: "Digit9", ...secondNine }), environment),
+      ).toBe(17);
+      expect(
+        matchedSessionNumberSlot(press({ key: "‚", code: "Digit0", ...secondNine }), environment),
+      ).toBe(-1);
+    }
+    expect(
+      matchedSessionNumberSlot(
+        press({ key: "@", code: "Digit2", ctrlKey: true, altKey: true, shiftKey: true }),
+        other,
+      ),
+    ).toBe(10);
+    // The first nine keep their slots; ⌘⇧digit, a screenshot and list chord, stays unbound.
+    expect(
+      matchedSessionNumberSlot(press({ key: "3", metaKey: true }), { ...mac, native: true }),
+    ).toBe(2);
+    expect(
+      matchedSessionNumberSlot(press({ key: "#", code: "Digit3", metaKey: true, shiftKey: true }), {
+        ...mac,
+        native: true,
+      }),
+    ).toBe(-1);
+  });
+
+  it("labels each numbered slot with its own chord", () => {
+    const native = { ...mac, native: true };
+    expect(sessionNumberSlotKeys(0, native)).toEqual(["⌘", "1"]);
+    expect(sessionNumberSlotKeys(9, native)).toEqual(["⌘", "⌥", "⇧", "1"]);
+    expect(sessionNumberSlotKeys(17, mac)).toEqual(["⌘", "⌥", "⇧", "9"]);
+    expect(sessionNumberSlotKeys(18, mac)).toEqual([]);
+    expect(sessionNumberSlotAriaKeys(0, mac)).toBe("Meta+Alt+1");
+    expect(sessionNumberSlotAriaKeys(10, other)).toBe("Control+Alt+Shift+2");
+    expect(sessionNumberSlotAriaKeys(18, other)).toBeUndefined();
+  });
+
   it("keeps firing under AltGr for the chords that never checked for it", () => {
     const altGraph = { altGraph: true };
     expect(
@@ -693,6 +739,12 @@ describe("Keyboard shortcuts page metadata", () => {
   it("shows a numbered binding's row as a range of digits", () => {
     const native = resolved({ mac: true, native: true, desktopMenu: false });
     expect(shortcutRowKeys("session.number", native, page)).toEqual(["⌘", "1…9"]);
+    expect(shortcutRowKeys("session.numberSecondNine", native, page)).toEqual([
+      "⌘",
+      "⌥",
+      "⇧",
+      "1…9",
+    ]);
     expect(shortcutRowKeys("workspace.tab", resolved(mac), page)).toEqual(["⌃", "1…4"]);
     expect(
       shortcutRowKeys("workspace.tab", resolved(mac), { ...page, contentSearch: true }),
@@ -705,6 +757,7 @@ describe("Keyboard shortcuts page metadata", () => {
       "session.new",
       "question.pickOption",
       "session.number",
+      "session.numberSecondNine",
       "workspace.tab",
       "slash.previous",
     ]);

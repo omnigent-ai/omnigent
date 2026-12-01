@@ -4,7 +4,11 @@ export { CompactKbd, CompactShortcutKeys } from "@/components/ui/kbd";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { isMacPlatform } from "@/lib/hotkeys";
 import { isNativeShell, supportsDesktopCommands } from "@/lib/nativeBridge";
-import { shortcutKeys } from "@/lib/shortcuts/registry";
+import {
+  sessionNumberSlotAriaKeys,
+  sessionNumberSlotKeys,
+  shortcutKeys,
+} from "@/lib/shortcuts/registry";
 import type { TerminalSplitAxis } from "@/lib/terminalSplitLayout";
 import { cn } from "@/lib/utils";
 
@@ -111,13 +115,16 @@ export function workspaceTabAriaShortcut(digit: string): string {
   return `${IS_MAC ? "Control" : "Alt"}+${digit}`;
 }
 
-/** Keys for the numbered-session jump chord; `digit` is one slot's digit or a range label. */
-export function sessionNumberShortcutKeys(digit: string, native = isNativeShell()): string[] {
-  return native ? [MOD_KEY, digit] : [MOD_KEY, ALT_KEY, digit];
+/** Keys for sidebar slot `slot`'s jump chord, from 0: ⌘1 for the first, ⌘⌥⇧1 for the tenth. */
+export function sessionNumberShortcutKeys(slot: number, native = isNativeShell()): string[] {
+  return sessionNumberSlotKeys(slot, { native });
 }
 
-export function sessionNumberAriaShortcut(digit: string, native = isNativeShell()): string {
-  return native ? `${ARIA_MOD_KEY}+${digit}` : `${ARIA_MOD_KEY}+Alt+${digit}`;
+export function sessionNumberAriaShortcut(
+  slot: number,
+  native = isNativeShell(),
+): string | undefined {
+  return sessionNumberSlotAriaKeys(slot, { native });
 }
 
 export function composerSendShortcutKeys(submitWithModEnter: boolean): string[] {

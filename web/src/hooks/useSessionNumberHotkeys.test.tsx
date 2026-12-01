@@ -1,12 +1,10 @@
-// Numeric pinned-session jump to the Nth pinned session: 1–9 → indices 0–8,
-// 0 → 10th. Platform-aware chord — plain Cmd/Ctrl+digit in the Electron shell,
-// Cmd/Ctrl+Alt+digit in the browser (matched on e.code there, since Alt rewrites
-// e.key). Only ⌘ fires on macOS, only Ctrl on Win/Linux. Fires inside text
-// fields; out-of-range and the session the window's URL shows are no-ops.
+// Jump to the Nth listed session: Cmd/Ctrl(+Alt in a browser)+1–9 → rows 1–9, matched on
+// e.code where Alt rewrites e.key; Cmd/Ctrl+Alt+Shift+1–9 → rows 10–18. Fires in text fields;
+// out-of-range and the already-open session are no-ops.
 
 import { renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { SESSION_HOTKEY_DIGITS, useSessionNumberHotkeys } from "./useSessionNumberHotkeys";
+import { SESSION_HOTKEY_SLOT_COUNT, useSessionNumberHotkeys } from "./useSessionNumberHotkeys";
 
 const navigate = vi.fn();
 // The app's mount when embedded; identity standalone.
@@ -60,8 +58,8 @@ afterEach(() => {
 describe("useSessionNumberHotkeys", () => {
   const ids = ["a", "b", "c"];
 
-  it("exposes the nine digits 1–9", () => {
-    expect(SESSION_HOTKEY_DIGITS).toEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9"]);
+  it("numbers eighteen sessions", () => {
+    expect(SESSION_HOTKEY_SLOT_COUNT).toBe(18);
   });
 
   it("Cmd+1 opens the first pinned session", () => {
@@ -165,12 +163,40 @@ describe("useSessionNumberHotkeys", () => {
     expect(e.defaultPrevented).toBe(true);
   });
 
-  it("only maps the first nine: a tenth pinned session has no shortcut", () => {
-    const ten = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
-    render(ten);
-    for (const digit of ["0", ...SESSION_HOTKEY_DIGITS]) press(digit);
-    expect(navigate).toHaveBeenCalledTimes(SESSION_HOTKEY_DIGITS.length);
-    expect(navigate).not.toHaveBeenCalledWith("/c/j");
+  const nineteen = Array.from({ length: 19 }, (_, index) => `s${index + 1}`);
+  const digits = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+  const secondNine = { metaKey: true, altKey: true, shiftKey: true };
+
+  it("Cmd+Alt+Shift+1 opens the tenth session, matched by physical key", () => {
+    render(nineteen);
+    // Option and Shift rewrite e.key on macOS (⌥⇧1 → "⁄").
+    const e = press("⁄", secondNine, document.body, "Digit1");
+    expect(navigate).toHaveBeenCalledWith("/c/s10");
+    expect(e.defaultPrevented).toBe(true);
+  });
+
+  it("Cmd+Alt+Shift+1–9 open the tenth to eighteenth; a nineteenth has no shortcut", () => {
+    render(nineteen);
+    for (const digit of digits) press(digit, secondNine, document.body, `Digit${digit}`);
+    expect(navigate.mock.calls.map(([path]) => path)).toEqual(
+      nineteen.slice(9, 18).map((id) => `/c/${id}`),
+    );
+    const zero = press("0", secondNine, document.body, "Digit0");
+    expect(navigate).toHaveBeenCalledTimes(9);
+    expect(zero.defaultPrevented).toBe(false);
+  });
+
+  it("Ctrl+Alt+Shift+digit opens the second nine on Windows/Linux", () => {
+    render(nineteen, "/", false);
+    press("2", { ctrlKey: true, altKey: true, shiftKey: true }, document.body, "Digit2");
+    expect(navigate).toHaveBeenCalledWith("/c/s11");
+  });
+
+  it("leaves Cmd+Alt+Shift+digit alone with nine or fewer sessions", () => {
+    render(ids);
+    const e = press("1", secondNine, document.body, "Digit1");
+    expect(navigate).not.toHaveBeenCalled();
+    expect(e.defaultPrevented).toBe(false);
   });
 
   it("does nothing when the list is empty", () => {
@@ -225,5 +251,24 @@ describe("useSessionNumberHotkeys", () => {
     const event = press("º", { metaKey: true, altKey: true }, document.body, "Digit0");
     expect(navigate).not.toHaveBeenCalled();
     expect(event.defaultPrevented).toBe(false);
+  });
+
+  it("browser: Cmd+Alt+Shift+digit opens the second nine too", () => {
+    isNativeShell.mockReturnValue(false);
+    render(nineteen);
+    press("⁄", secondNine, document.body, "Digit1");
+    expect(navigate).toHaveBeenCalledWith("/c/s10");
+  });
+
+  it("browser: ignores AltGr+Shift chords, which compose characters", () => {
+    isNativeShell.mockReturnValue(false);
+    render(nineteen, "/", false);
+    const altGraph = vi
+      .spyOn(KeyboardEvent.prototype, "getModifierState")
+      .mockImplementation((keyArg) => keyArg === "AltGraph");
+    const e = press("¡", { ctrlKey: true, altKey: true, shiftKey: true }, document.body, "Digit1");
+    expect(navigate).not.toHaveBeenCalled();
+    expect(e.defaultPrevented).toBe(false);
+    altGraph.mockRestore();
   });
 });

@@ -11,9 +11,9 @@ type Modifiers = Partial<
 >;
 
 /** Mounts the tracker and reads `held` through a subscriber, as the sidebar hints do. */
-function renderTracking(isMac: boolean, altJoinsHold = true) {
+function renderTracking(isMac: boolean) {
   return renderHook(() => {
-    useCommandHoldTracking(isMac, altJoinsHold);
+    useCommandHoldTracking(isMac);
     return useCommandHoldStore((state) => state.held);
   });
 }
@@ -168,7 +168,7 @@ describe("useCommandHoldTracking on macOS", () => {
     expect(result.current).toBe(false);
   });
 
-  it("keeps the hint in a browser tab while Alt joins the hold and when Alt is released", () => {
+  it("keeps the hint while Alt joins the hold and when Alt is released", () => {
     const { result } = renderTracking(true);
     key("keydown", "Meta", MAC_COMMAND);
     elapseRevealDelay();
@@ -180,7 +180,7 @@ describe("useCommandHoldTracking on macOS", () => {
     expect(result.current).toBe(true);
   });
 
-  it("reveals in a browser tab when Alt was already down before the command key", () => {
+  it("reveals when Alt was already down before the command key", () => {
     const { result } = renderTracking(true);
     key("keydown", "Alt", { altKey: true });
     key("keydown", "Meta", { metaKey: true, altKey: true });
@@ -189,36 +189,14 @@ describe("useCommandHoldTracking on macOS", () => {
     expect(result.current).toBe(true);
   });
 
-  it("hides in the desktop app when Alt joins, and stays hidden after Alt is released", () => {
-    const { result } = renderTracking(true, false);
+  it("keeps the hint while ⌥⇧ join the hold, the tenth to eighteenth sessions' chord", () => {
+    const { result } = renderTracking(true);
     key("keydown", "Meta", MAC_COMMAND);
     elapseRevealDelay();
-    expect(result.current).toBe(true);
 
     key("keydown", "Alt", { metaKey: true, altKey: true });
-    expect(result.current).toBe(false);
-
-    key("keyup", "Alt", MAC_COMMAND);
-    elapseRevealDelay();
-    expect(result.current).toBe(false);
-  });
-
-  it("does not reveal in the desktop app when Alt was already down before the command key", () => {
-    const { result } = renderTracking(true, false);
-    key("keydown", "Alt", { altKey: true });
-    key("keydown", "Meta", { metaKey: true, altKey: true });
-
-    elapseRevealDelay();
-    expect(result.current).toBe(false);
-  });
-
-  it("does not reveal in the desktop app when Alt went down in another window", () => {
-    const { result } = renderTracking(true, false);
-    // No Alt keydown reached the page; only the command key's modifier state shows it.
-    key("keydown", "Meta", { metaKey: true, altKey: true });
-
-    elapseRevealDelay();
-    expect(result.current).toBe(false);
+    key("keydown", "Shift", { metaKey: true, altKey: true, shiftKey: true });
+    expect(result.current).toBe(true);
   });
 
   it("does not restart the delay on a repeated command keydown", () => {
@@ -254,13 +232,12 @@ describe("useCommandHoldTracking on macOS", () => {
   });
 
   it.each([
-    ["Shift in a browser tab", "Shift", { metaKey: true, shiftKey: true }, true],
-    ["Shift in the desktop app", "Shift", { metaKey: true, shiftKey: true }, false],
-    ["Control", "Control", { metaKey: true, ctrlKey: true }, true],
+    ["Shift", "Shift", { metaKey: true, shiftKey: true }],
+    ["Control", "Control", { metaKey: true, ctrlKey: true }],
   ])(
     "keeps the hint while %s joins the hold and when it is released",
-    (_case, joining, modifiers, altJoinsHold) => {
-      const { result } = renderTracking(true, altJoinsHold);
+    (_case, joining, modifiers) => {
+      const { result } = renderTracking(true);
       key("keydown", "Meta", MAC_COMMAND);
       elapseRevealDelay();
 
@@ -279,7 +256,7 @@ describe("useCommandHoldTracking on macOS", () => {
     ["Shift", "Shift", { shiftKey: true }],
     ["Control", "Control", { ctrlKey: true }],
   ])("reveals when %s was already down before ⌘", (_case, joining, modifiers) => {
-    const { result } = renderTracking(true, false);
+    const { result } = renderTracking(true);
     key("keydown", joining, modifiers);
     key("keydown", "Meta", { metaKey: true, ...modifiers });
 
@@ -403,22 +380,13 @@ describe("useCommandHoldTracking off macOS", () => {
     expect(result.current).toBe(false);
   });
 
-  it("keeps the hint while Alt is held with Ctrl, the browser chord", () => {
+  it("keeps the hint while Alt is held with Ctrl, a session chord", () => {
     const { result } = renderTracking(false);
     key("keydown", "Control", OTHER_COMMAND);
     key("keydown", "Alt", { ctrlKey: true, altKey: true });
 
     elapseRevealDelay();
     expect(result.current).toBe(true);
-  });
-
-  it("cancels on Alt with Ctrl in the desktop app, which has no Ctrl+Alt session chord", () => {
-    const { result } = renderTracking(false, false);
-    key("keydown", "Control", OTHER_COMMAND);
-    key("keydown", "Alt", { ctrlKey: true, altKey: true });
-
-    elapseRevealDelay();
-    expect(result.current).toBe(false);
   });
 
   it("ignores AltGraph, which intl layouts report as Ctrl+Alt", () => {
@@ -459,13 +427,12 @@ describe("useCommandHoldTracking off macOS", () => {
 
 describe("useCommandHoldTracking after a canceled hold", () => {
   it.each([
-    ["a chord key on macOS", true, true, "c", { metaKey: true }],
-    ["a chord key off macOS", false, true, "c", { ctrlKey: true }],
-    ["Alt in the desktop app", false, false, "Alt", { ctrlKey: true, altKey: true }],
+    ["a chord key on macOS", true, "c", { metaKey: true }],
+    ["a chord key off macOS", false, "c", { ctrlKey: true }],
   ] as const)(
     "keeps a hold canceled by %s hidden when Shift joins, until the command key is pressed again",
-    (_case, isMac, altJoinsHold, cancelKey, cancelModifiers) => {
-      const { result } = renderTracking(isMac, altJoinsHold);
+    (_case, isMac, cancelKey, cancelModifiers) => {
+      const { result } = renderTracking(isMac);
       const commandKey = isMac ? "Meta" : "Control";
       const command = isMac ? MAC_COMMAND : OTHER_COMMAND;
       key("keydown", commandKey, command);

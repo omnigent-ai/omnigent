@@ -274,7 +274,7 @@ function goToFileCase(mode: "goToFile" | "searchText"): HandlerCase {
   );
 }
 
-const SESSION_SLOTS = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9"];
+const SESSION_SLOTS = Array.from({ length: 18 }, (_, index) => `s${index + 1}`);
 
 const RECENT_CONVERSATIONS = [
   { id: "a", title: "A", updated_at: 2 },
@@ -345,6 +345,13 @@ const HANDLERS: Partial<Record<ShortcutId, HandlerCase>> = {
     mount: (chordIndex) => {
       renderHook(() => useSessionNumberHotkeys(SESSION_SLOTS));
       return navigatedTo(`/c/${SESSION_SLOTS[chordIndex]}`);
+    },
+  },
+  // Each digit opens the session nine slots further down.
+  "session.numberSecondNine": {
+    mount: (chordIndex) => {
+      renderHook(() => useSessionNumberHotkeys(SESSION_SLOTS));
+      return navigatedTo(`/c/${SESSION_SLOTS[chordIndex + 9]}`);
     },
   },
   "view.mode": {

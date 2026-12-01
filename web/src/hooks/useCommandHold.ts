@@ -1,11 +1,10 @@
 // Tracks whether the command modifier (⌘ on macOS, Ctrl elsewhere) is held, so shortcut hints
-// can show. Shift, Control beside ⌘ on macOS, and Alt in a browser tab (whose session chord is
-// ⌘⌥digit) may join the hold; any other key, including AltGraph, ends it.
+// can show. Shift, Control beside ⌘ on macOS, and Alt (the session chords ⌘⌥digit in a browser
+// and ⌘⌥⇧digit everywhere) may join the hold; any other key, including AltGraph, ends it.
 
 import { useEffect } from "react";
 import { create } from "zustand";
 import { isMacPlatform } from "@/lib/hotkeys";
-import { isNativeShell } from "@/lib/nativeBridge";
 
 /** Hold time before hints show, so a quick chord such as ⌘C never flashes them. */
 export const COMMAND_HOLD_REVEAL_DELAY_MS = 400;
@@ -25,19 +24,13 @@ function setHeld(held: boolean): void {
 /**
  * Installs the window listeners that drive {@link useCommandHoldStore}. Mount once.
  * @param isMac Injectable so tests can pin the platform.
- * @param altJoinsHold Whether Alt may join the hold: true in a browser tab, whose
- *   session chord adds Alt, false in the desktop app.
  */
-export function useCommandHoldTracking(
-  isMac = isMacPlatform(),
-  altJoinsHold = !isNativeShell(),
-): void {
+export function useCommandHoldTracking(isMac = isMacPlatform()): void {
   useEffect(() => {
     const commandKey = isMac ? "Meta" : "Control";
     // Modifier keys that may be down during a hold. Off macOS, Meta opens OS menus.
-    const joiningKeys = new Set([commandKey, "Shift"]);
+    const joiningKeys = new Set([commandKey, "Shift", "Alt"]);
     if (isMac) joiningKeys.add("Control");
-    if (altJoinsHold) joiningKeys.add("Alt");
     let revealTimer: ReturnType<typeof setTimeout> | undefined;
     // Other keys still down, which block the hints: those pressed without the
     // modifier, and those pressed during a chord (macOS may drop their keyup).
@@ -63,7 +56,6 @@ export function useCommandHoldTracking(
     const isCommandHold = (e: globalThis.KeyboardEvent): boolean => {
       const commandDown = isMac ? e.metaKey : e.ctrlKey && !e.metaKey;
       if (!commandDown) return false;
-      if (e.altKey && !altJoinsHold) return false;
       // AltGr reports as Ctrl+Alt on Windows/Linux intl layouts. Feature-detect
       // like useSessionNumberHotkeys so synthetic events without the method work.
       const altGraph = typeof e.getModifierState === "function" && e.getModifierState("AltGraph");
@@ -121,5 +113,5 @@ export function useCommandHoldTracking(
       document.removeEventListener("visibilitychange", onVisibilityChange);
       reset();
     };
-  }, [isMac, altJoinsHold]);
+  }, [isMac]);
 }

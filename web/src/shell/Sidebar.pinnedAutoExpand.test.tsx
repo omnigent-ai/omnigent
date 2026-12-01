@@ -235,7 +235,7 @@ describe("collapsing the project that holds the open session", () => {
     // The held row keeps its numbered hotkey, after the pinned row's.
     expect(screen.getByRole("link", { name: /sibling_b/ })).toHaveAttribute(
       "aria-keyshortcuts",
-      sessionNumberAriaShortcut("2"),
+      sessionNumberAriaShortcut(1),
     );
     fireEvent.click(screen.getByRole("link", { name: /pinned_x/ }));
     expect(screen.queryByRole("link", { name: /sibling_b/ })).not.toBeInTheDocument();

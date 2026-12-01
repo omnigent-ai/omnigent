@@ -135,6 +135,7 @@ const HOTKEYS_WITHOUT_COMMANDS: Partial<Record<ShortcutId, string>> = {
   "session.recent": QUICK_PICK_HOST,
   "session.recentReverse": QUICK_PICK_HOST,
   "session.number": "Picks a sidebar row by its position.",
+  "session.numberSecondNine": "Picks a sidebar row by its position.",
   "view.mode": NOT_YET,
   "workspace.tab": "Picks a workspace tab by its position.",
   "terminal.new": NOT_YET,
