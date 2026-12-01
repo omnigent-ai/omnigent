@@ -372,6 +372,45 @@ def test_session_name_checks_ignore_default_policies(
     assert renamed is not None and renamed.name == "audit"
 
 
+def test_session_name_checks_ignore_other_workspaces(
+    store: SqlAlchemyPolicyStore,
+    session_id: str,
+) -> None:
+    """The same session id and name in another workspace blocks neither a create nor a rename."""
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+
+    with workspace_scope(current_workspace_id() + 1):
+        for policy_id, name in (
+            ("9ef59eafe0a6b283a5b02b3c4d5e6f70", "guard"),
+            ("aff6afb0f1b7c394b6c13c4d5e6f7081", "audit"),
+        ):
+            store.create(
+                policy_id=policy_id,
+                session_id=session_id,
+                name=name,
+                type="python",
+                handler="mod.f",
+            )
+
+    created = store.create(
+        policy_id="b0a7b0c102c8d4a5c7d24d5e6f708192",
+        session_id=session_id,
+        name="guard",
+        type="python",
+        handler="mod.f",
+    )
+    assert created.name == "guard"
+    store.create(
+        policy_id="c1b8c1d213d9e5b6d8e35e6f708192a3",
+        session_id=session_id,
+        name="local",
+        type="python",
+        handler="mod.f",
+    )
+    renamed = store.update("c1b8c1d213d9e5b6d8e35e6f708192a3", session_id, name="audit")
+    assert renamed is not None and renamed.name == "audit"
+
+
 def test_update_changes_enabled(
     store: SqlAlchemyPolicyStore,
     session_id: str,
