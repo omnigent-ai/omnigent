@@ -72,7 +72,11 @@ from omnigent.spec.types import (
     PolicySpec,
 )
 from omnigent.stores import AgentStore, ConversationStore
-from omnigent.stores.permission_store import MAX_GRANTS_PAGE_SIZE, PermissionStore
+from omnigent.stores.permission_store import (
+    MAX_GRANTS_PAGE_SIZE,
+    PermissionStore,
+    require_grantee_id_fits,
+)
 
 
 class _ManagingAutomation(TypedDict):
@@ -148,12 +152,18 @@ def register_permissions_routes(
                 code=ErrorCode.INTERNAL_ERROR,
             )
         grantee = canonical_grantee_id(auth_provider, body.user_id)
+        require_grantee_id_fits(grantee)
         if grantee == user_id:
             raise OmnigentError(
                 "Cannot modify your own permissions",
                 code=ErrorCode.FORBIDDEN,
             )
         if grantee == RESERVED_USER_PUBLIC:
+            if body.user_id != RESERVED_USER_PUBLIC:
+                raise OmnigentError(
+                    "Public access requires the exact public grantee ID",
+                    code=ErrorCode.INVALID_INPUT,
+                )
             require_public_grant_allowed(request.app.state, level=body.level)
         target = await asyncio.to_thread(permission_store.get_user, grantee)
         with target_account_scope(grantee, target.account_generation if target else None):

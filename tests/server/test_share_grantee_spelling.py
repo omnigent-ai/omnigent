@@ -9,7 +9,7 @@ from __future__ import annotations
 import pytest
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ, RESERVED_USER_PUBLIC
 from omnigent.stores.permission_store import MAX_GRANTEE_ID_CHARS
 from tests.server.test_account_revocation import (  # noqa: F401
     _create_schedule,
@@ -133,13 +133,30 @@ def test_automation_revoke_removes_a_legacy_mixed_case_grant_as_given(setup_app)
         assert [grant["user_id"] for grant in listed] == ["alice"]
 
 
-@pytest.mark.parametrize("setup_app", [True], indirect=True)
-def test_automation_rejects_overlong_canonical_grantee_before_writing(setup_app):  # noqa: F811
+@pytest.mark.parametrize(
+    ("target", "setup_app"), [("session", False), ("automation", True)], indirect=["setup_app"]
+)
+def test_share_rejects_overlong_canonical_grantee_before_writing(setup_app, target):  # noqa: F811
     admin, _, stores, _ = setup_app
-    path = f"/v1/scheduled-tasks/{_create_schedule(admin)}/permissions"
+    if target == "session":
+        session_id = create_session(admin).json()["session_id"]
+        path = f"/v1/sessions/{session_id}/permissions"
+    else:
+        path = f"/v1/scheduled-tasks/{_create_schedule(admin)}/permissions"
+    before = admin.get(path).json()["permissions"]
     grantee = "\u0130" * MAX_GRANTEE_ID_CHARS
     rejected = admin.put(path, json={"user_id": grantee, "level": LEVEL_READ})
     assert rejected.status_code == 400, rejected.text
     assert rejected.json()["error"]["code"] == "invalid_input"
     assert stores["permission_store"].get_user(grantee.lower()) is None
-    assert admin.get(path).json()["permissions"] == []
+    assert admin.get(path).json()["permissions"] == before
+
+
+@pytest.mark.parametrize("grantee", [RESERVED_USER_PUBLIC.upper(), f" {RESERVED_USER_PUBLIC} "])
+def test_session_public_share_requires_the_exact_grantee_id(setup_app, grantee):  # noqa: F811
+    admin, _, _, _ = setup_app
+    session_id = create_session(admin).json()["session_id"]
+    path = f"/v1/sessions/{session_id}/permissions"
+    rejected = admin.put(path, json={"user_id": grantee, "level": LEVEL_READ})
+    assert rejected.status_code == 400, rejected.text
+    assert [grant["user_id"] for grant in admin.get(path).json()["permissions"]] == ["admin"]
