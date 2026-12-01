@@ -61,6 +61,10 @@ import { isNativeShell, onNativeNotificationActivated, setBadgeCount } from "@/l
 import { fetchLastAssistantText } from "@/lib/lastAssistantText";
 import { clearSessionMuteState, setMutedProjects } from "@/lib/sessionMute";
 import {
+  HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY,
+  writeHoldNotificationsForBackgroundWork,
+} from "@/lib/backgroundWorkNotifications";
+import {
   resetReadStateForTests,
   markConversationSeen,
   seedReadState,
@@ -163,6 +167,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   clearSessionMuteState();
+  localStorage.removeItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY);
 });
 
 describe("useIdleNotifications turn-end transitions", () => {
@@ -527,6 +532,140 @@ describe("useIdleNotifications elicitation transitions", () => {
   });
 });
 
+describe("useIdleNotifications background-work hold", () => {
+  function withBackground(conversation: Conversation, running = true): Conversation {
+    return { ...conversation, background_work_running: running };
+  }
+
+  it("notifies a turn that ends with background work running while the setting is off", async () => {
+    setConversations([withBackground(conv("a", "running"))]);
+    const { rerender } = renderHook(() => useIdleNotifications());
+    setConversations([withBackground(conv("a", "idle"))]);
+    rerender();
+    await settle();
+    expect(showMock).toHaveBeenCalledOnce();
+  });
+
+  it("holds the turn-end until background work ends, then notifies once", async () => {
+    writeHoldNotificationsForBackgroundWork(true);
+    setConversations([withBackground(conv("a", "running"))]);
+    const { rerender } = renderHook(() => useIdleNotifications());
+    setConversations([withBackground(conv("a", "idle"))]);
+    rerender();
+    await settle();
+    // A later tick with the work still running keeps it held.
+    setConversations([withBackground(conv("a", "idle"))]);
+    rerender();
+    await settle();
+    expect(showMock).not.toHaveBeenCalled();
+
+    setConversations([withBackground(conv("a", "idle"), false)]);
+    rerender();
+    await settle();
+    expect(showMock).toHaveBeenCalledOnce();
+    expect(showMock.mock.calls[0][0]).toMatchObject({ title: "a", tag: "omnigent:session:a" });
+
+    setConversations([withBackground(conv("a", "idle"), false)]);
+    rerender();
+    await settle();
+    expect(showMock).toHaveBeenCalledOnce();
+  });
+
+  it("delivers held turn-ends when the setting is turned off", async () => {
+    writeHoldNotificationsForBackgroundWork(true);
+    setConversations([withBackground(conv("a", "running"))]);
+    const { rerender } = renderHook(() => useIdleNotifications());
+    setConversations([withBackground(conv("a", "idle"))]);
+    rerender();
+    await settle();
+    expect(showMock).not.toHaveBeenCalled();
+
+    writeHoldNotificationsForBackgroundWork(false);
+    setConversations([withBackground(conv("a", "idle"))]);
+    rerender();
+    await settle();
+    expect(showMock).toHaveBeenCalledOnce();
+  });
+
+  it("holds a turn-end whose background work starts during the settle window", async () => {
+    writeHoldNotificationsForBackgroundWork(true);
+    setConversations([conv("a", "running")]);
+    const { rerender } = renderHook(() => useIdleNotifications());
+    setConversations([conv("a", "idle")]);
+    rerender();
+    setConversations([withBackground(conv("a", "idle"))]);
+    rerender();
+    await settle();
+    expect(showMock).not.toHaveBeenCalled();
+
+    setConversations([withBackground(conv("a", "idle"), false)]);
+    rerender();
+    await settle();
+    expect(showMock).toHaveBeenCalledOnce();
+  });
+
+  it("drops a held turn-end when the session resumes, so only the next turn notifies", async () => {
+    writeHoldNotificationsForBackgroundWork(true);
+    setConversations([withBackground(conv("a", "running"))]);
+    const { rerender } = renderHook(() => useIdleNotifications());
+    setConversations([withBackground(conv("a", "idle"))]);
+    rerender();
+    setConversations([conv("a", "running")]);
+    rerender();
+    await settle();
+    expect(showMock).not.toHaveBeenCalled();
+
+    setConversations([conv("a", "idle")]);
+    rerender();
+    await settle();
+    expect(showMock).toHaveBeenCalledOnce();
+  });
+
+  it("drops a held turn-end when the runner goes offline", async () => {
+    writeHoldNotificationsForBackgroundWork(true);
+    setConversations([withBackground(conv("a", "running"))]);
+    const { rerender } = renderHook(() => useIdleNotifications());
+    setConversations([withBackground(conv("a", "idle"))]);
+    rerender();
+    // The server clears an offline runner's background flag.
+    setConversations([{ ...conv("a", "idle"), runner_online: false }]);
+    rerender();
+    await settle();
+    expect(showMock).not.toHaveBeenCalled();
+  });
+
+  it("drops a held turn-end once the viewer opens the session", async () => {
+    writeHoldNotificationsForBackgroundWork(true);
+    setConversations([withBackground(conv("a", "running"))]);
+    const { rerender } = renderHook(({ active }) => useIdleNotifications(active), {
+      initialProps: { active: undefined as string | undefined },
+    });
+    setConversations([withBackground(conv("a", "idle"))]);
+    rerender({ active: undefined });
+    setWindowFocused(true);
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    setConversations([withBackground(conv("a", "idle"), false)]);
+    rerender({ active: "a" });
+    await settle();
+    expect(showMock).not.toHaveBeenCalled();
+  });
+
+  it("still notifies prompts and failures while background work runs", async () => {
+    writeHoldNotificationsForBackgroundWork(true);
+    setConversations([withBackground(conv("a", "idle")), withBackground(conv("b", "running"))]);
+    const { rerender } = renderHook(() => useIdleNotifications());
+    setConversations([withBackground(conv("a", "idle", 1)), withBackground(conv("b", "failed"))]);
+    rerender();
+    expect(showMock).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "a", body: "Agent is asking for your input." }),
+    );
+    await settle();
+    expect(showMock).toHaveBeenCalledWith(expect.objectContaining({ title: "b" }));
+  });
+});
+
 describe("useIdleNotifications offline-runner suppression", () => {
   it("does NOT notify a transition on a session whose runner is offline (stale reconciliation)", async () => {
     // A dead-runner session flipping running -> failed is the server
@@ -757,6 +896,34 @@ describe("useIdleNotifications badge (native shell)", () => {
       1,
       expect.objectContaining({ navigatePath: "/c/a" }),
     );
+  });
+
+  it("counts a session held for background work once that work ends", () => {
+    writeHoldNotificationsForBackgroundWork(true);
+    setConversations([{ ...unseenConv("a"), background_work_running: true }]);
+    const { rerender } = renderHook(() => useIdleNotifications());
+    expect(setBadgeMock).toHaveBeenLastCalledWith(0);
+
+    setConversations([{ ...unseenConv("a"), background_work_running: false }]);
+    rerender();
+    expect(setBadgeMock).toHaveBeenLastCalledWith(
+      1,
+      expect.objectContaining({ navigatePath: "/c/a" }),
+    );
+  });
+
+  it("recounts when the background-work setting changes, with no row update", () => {
+    setConversations([{ ...unseenConv("a"), background_work_running: true }]);
+    renderHook(() => useIdleNotifications());
+    expect(setBadgeMock).toHaveBeenLastCalledWith(
+      1,
+      expect.objectContaining({ navigatePath: "/c/a" }),
+    );
+
+    act(() => {
+      writeHoldNotificationsForBackgroundWork(true);
+    });
+    expect(setBadgeMock).toHaveBeenLastCalledWith(0);
   });
 
   it("recounts when only a project mute changes, with no row update", () => {

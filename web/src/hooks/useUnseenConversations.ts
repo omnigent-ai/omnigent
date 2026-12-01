@@ -20,6 +20,7 @@
 
 import { useEffect, useRef, useSyncExternalStore } from "react";
 
+import { subscribeHoldNotificationsForBackgroundWork } from "@/lib/backgroundWorkNotifications";
 import { authenticatedFetch } from "@/lib/identity";
 
 // Bumped whenever the local mirror is written, so in-tab subscribers (the
@@ -33,6 +34,9 @@ function notifySubscribers(): void {
   writeVersion += 1;
   for (const cb of subscribers) cb();
 }
+
+// Holding notifications for background work changes which rows read as unread.
+subscribeHoldNotificationsForBackgroundWork(notifySubscribers);
 
 type LastSeenMap = Record<string, number>;
 
