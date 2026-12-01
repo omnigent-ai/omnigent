@@ -47,6 +47,7 @@ from omnigent.entities.project_ticket import (
     NOTIFICATION_PENDING,
     NOTIFICATION_QUEUED,
     NOTIFICATION_SKIPPED,
+    REVIEW_CONFIG_KEY,
     STAGE_EDIT_TICKET_MAX,
     TICKET_PAGE_MAX,
     CommentOnTicket,
@@ -57,7 +58,9 @@ from omnigent.entities.project_ticket import (
     TicketStages,
     UpdateTicket,
     UpdateTicketStages,
+    configured_review_stage,
     default_ticket_stages,
+    review_stage_id,
 )
 from omnigent.entities.project_ticket_legacy import legacy_ticket_notes
 from omnigent.errors import ErrorCode, OmnigentError
@@ -70,6 +73,7 @@ from omnigent.server.project_status_cache import (
 from omnigent.stores.project_store.access import accessible_project_ids, project_role
 from omnigent.stores.project_store.sqlalchemy_store import (
     _decode_config,
+    _encode_config,
     _to_entity,
     may_edit_project_rules,
     router_session_id_for_row,
@@ -197,6 +201,20 @@ def _status_inputs(kind: str, payload: dict[str, Any]) -> tuple[StatusInput, ...
     ):
         return ("tickets",)
     return STATUS_INPUTS
+
+
+def _stages_document(configuration: TicketStages, config: dict[str, Any]) -> dict[str, Any]:
+    """The board's stages, with the one that hands tickets to the Reviewer.
+
+    ``pinned_review_stage_id`` is the project's own pick, ``None`` when it uses the default.
+    """
+    document = configuration.model_dump()
+    document["review_stage_id"] = review_stage_id(document["stages"], config)
+    pinned = configured_review_stage(config)
+    document["pinned_review_stage_id"] = (
+        pinned if pinned is not None and pinned == document["review_stage_id"] else None
+    )
+    return document
 
 
 def _stage_snapshot(stage: TicketStage) -> dict[str, Any]:
@@ -2717,7 +2735,7 @@ class ProjectTicketStore:
         with self._session("get_ticket_stages") as session:
             project = self._project(session, project_id, user_id)
             configuration = _stages(project)
-            result = configuration.model_dump()
+            result = _stages_document(configuration, _decode_config(project.config))
             if include_usage:
                 result["occupied_stage_ids"] = [
                     stage.id
@@ -2766,6 +2784,20 @@ class ProjectTicketStore:
                         code=ErrorCode.INVALID_INPUT,
                     )
             project.ticket_stages = configuration.model_dump()
+            # The pick lives in config, so older servers still read the stages.
+            config = _decode_config(project.config)
+            review = config.get(REVIEW_CONFIG_KEY)
+            review = dict(review) if isinstance(review, dict) else {}
+            if "pinned_review_stage_id" in body.model_fields_set:
+                review["stage"] = body.pinned_review_stage_id
+            if review.get("stage") not in after:
+                review.pop("stage", None)
+            updated = {key: value for key, value in config.items() if key != REVIEW_CONFIG_KEY}
+            if review:
+                updated[REVIEW_CONFIG_KEY] = review
+            if updated != config:
+                project.config = _encode_config(updated)
+                config = updated
             project.updated_at = now_epoch()
             # Which stage is complete decides which tickets count as merged PRs.
             invalidate_after_commit(session, project.id, ("tickets", "prs"))
@@ -2788,7 +2820,7 @@ class ProjectTicketStore:
                         "reason": "stage_removed",
                     },
                 )
-            return configuration.model_dump()
+            return _stages_document(configuration, config)
 
         return run_write_transaction(self._write, "update_ticket_stages", write)
 
@@ -3359,8 +3391,9 @@ class ProjectTicketStore:
         """Delivery worker: who a person's comment at *before_position* most likely answers.
 
         :returns: ``labels``, ``stage_id``, ``completed`` (the ticket is in its project's
-            completed stage), ``asker`` (the session that raised a still-open needs-human,
-            if any) and ``commenters`` (sessions that commented earlier, most recent first).
+            completed stage), ``in_review`` (it's in the project's review stage), ``asker``
+            (the session that raised a still-open needs-human, if any) and ``commenters``
+            (sessions that commented earlier, most recent first).
         """
         with self._session("ticket_person_comment_context") as session:
             ticket = self._row(session, project_id, ticket_id)
@@ -3370,7 +3403,10 @@ class ProjectTicketStore:
                     SqlProject.id == ticket.project_id,
                 )
             )
-            completed = project is not None and _stages(project).stages[-1].id == ticket.stage_id
+            stages = _stages(project).model_dump()["stages"] if project is not None else []
+            completed = bool(stages) and stages[-1]["id"] == ticket.stage_id
+            config = _decode_config(project.config) if project is not None else {}
+            review_stage = review_stage_id(stages, config)
             asks = self._human_asks(session, ticket)
             # The ask open when the person commented, even if their comment then cleared it.
             open_ask = next(
@@ -3399,6 +3435,7 @@ class ProjectTicketStore:
                 "labels": builtins.list(ticket.labels or []),
                 "stage_id": ticket.stage_id,
                 "completed": completed,
+                "in_review": review_stage is not None and ticket.stage_id == review_stage,
                 "asker": open_ask.session_id if open_ask is not None else None,
                 "commenters": builtins.list(dict.fromkeys(authors)),
             }

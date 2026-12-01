@@ -2,8 +2,9 @@
 // The owner (and, for the Mandate, product approvers) edits through the existing
 // dialogs; everyone else reads. Nothing here changes who may edit what.
 
-import { EyeIcon, PencilIcon, Settings2Icon } from "lucide-react";
+import { AlertTriangleIcon, EyeIcon, PencilIcon, Settings2Icon } from "lucide-react";
 import { type MouseEvent, type ReactNode, useState } from "react";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { useViewerId } from "@/hooks/useViewerId";
@@ -24,6 +25,7 @@ import {
 import { ProjectTicketStagesDialog } from "./ProjectTicketStagesDialog";
 import { TicketLoadError } from "./TicketControls";
 import { TicketMarkdown } from "./ticketImages";
+import { useProjectIdentities } from "./useProjectIdentities";
 import { useTicketProject, useTicketStages, useTicketStagesEnabled } from "./useProjectTickets";
 
 /** What each sign-off label means, in the owner's and a teammate's terms. */
@@ -207,9 +209,15 @@ function MandateRules({ projectName, projectId }: { projectName: string; project
 function StageRules({ projectName, projectId }: { projectName: string; projectId: string }) {
   const stages = useTicketStages(projectId);
   const project = useProjectMandate(projectId);
+  const identities = useProjectIdentities(projectId);
   const viewerId = useViewerId();
   const canEdit = canEditStages(project.data, viewerId);
   const [open, setOpen] = useState(false);
+  const reviewStageId = stages.data?.review_stage_id;
+  // Older servers don't report a review stage, so only a known gap warns.
+  const reviewerUnreachable =
+    reviewStageId === null &&
+    (identities.data ?? []).some((identity) => identity.name.toLowerCase() === "reviewer");
   return (
     <RulesSection
       title="Stages"
@@ -235,6 +243,19 @@ function StageRules({ projectName, projectId }: { projectName: string; projectId
         follow each stage's instructions.
         {!canEdit && " Only the owner or a product approver can change them."}
       </p>
+      {reviewerUnreachable && (
+        <Alert data-testid="project-rules-review-warning">
+          <AlertTriangleIcon aria-hidden className="text-status-yellow" />
+          <AlertTitle>Tickets never reach the Reviewer</AlertTitle>
+          <AlertDescription>
+            None of these stages is the review stage, so tickets moved to review aren't handed to
+            the project's Reviewer.{" "}
+            {canEdit
+              ? "Edit stages and pick the review stage."
+              : "Ask the owner or a product approver to pick the review stage."}
+          </AlertDescription>
+        </Alert>
+      )}
       <ol className="divide-y divide-border">
         {(stages.data?.stages ?? []).map((stage, index) => (
           <li
@@ -242,10 +263,7 @@ function StageRules({ projectName, projectId }: { projectName: string; projectId
             className="grid grid-cols-[2rem_1fr] gap-x-2 py-2.5 sm:grid-cols-[2rem_9rem_1fr_auto]"
             data-testid="project-rules-stage"
           >
-            <span
-              aria-hidden
-              className="pt-px text-xs text-muted-foreground tabular-nums"
-            >
+            <span aria-hidden className="pt-px text-xs text-muted-foreground tabular-nums">
               {String(index + 1).padStart(2, "0")}
             </span>
             <p className="flex items-center gap-2 text-sm font-semibold">
@@ -254,6 +272,15 @@ function StageRules({ projectName, projectId }: { projectName: string; projectId
               {stage.is_complete && (
                 <span className="rounded-full border border-border px-2 py-px text-xs font-normal text-muted-foreground sm:hidden">
                   Complete
+                </span>
+              )}
+              {stage.id === reviewStageId && (
+                <span
+                  className="rounded-full border border-border px-2 py-px text-xs font-normal text-muted-foreground"
+                  title="Tickets moved here go to the project's Reviewer"
+                  data-testid="project-rules-review-stage"
+                >
+                  Review stage
                 </span>
               )}
             </p>
@@ -293,7 +320,11 @@ function ApprovalRules({ projectId }: { projectId: string }) {
       </p>
       <dl className="divide-y divide-border">
         {SIGN_OFFS.map((signOff) => (
-          <div key={signOff.label} className="space-y-0.5 py-3" data-testid="project-rules-sign-off">
+          <div
+            key={signOff.label}
+            className="space-y-0.5 py-3"
+            data-testid="project-rules-sign-off"
+          >
             <dt className="text-sm font-semibold">{signOff.name}</dt>
             <dd className="text-sm">{signOff.when}</dd>
             <dd className="text-sm text-muted-foreground">{signOff.who}</dd>
@@ -304,10 +335,16 @@ function ApprovalRules({ projectId }: { projectId: string }) {
         <summary className="cursor-pointer rounded-sm text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none">
           Ticket labels
         </summary>
-        <p className="mt-2 text-muted-foreground">Each sign-off is added as a label on its ticket.</p>
+        <p className="mt-2 text-muted-foreground">
+          Each sign-off is added as a label on its ticket.
+        </p>
         <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
           {SIGN_OFFS.map((signOff) => (
-            <div key={signOff.label} className="contents" data-testid="project-rules-sign-off-label">
+            <div
+              key={signOff.label}
+              className="contents"
+              data-testid="project-rules-sign-off-label"
+            >
               <dt className="text-muted-foreground">{signOff.name}</dt>
               <dd>
                 <code className="font-mono text-xs">{signOff.label}</code>
@@ -371,7 +408,10 @@ export function ProjectRules({ projectName }: { projectName: string }) {
     "advanced",
   ];
   return (
-    <div className="mx-auto w-full max-w-5xl px-1 pt-2 pb-10 max-sm:px-4" data-testid="project-rules">
+    <div
+      className="mx-auto w-full max-w-5xl px-1 pt-2 pb-10 max-sm:px-4"
+      data-testid="project-rules"
+    >
       <header className="space-y-1 pb-4 lg:pb-6">
         <h1 className="text-[length:calc(var(--text-ui)+8px)] font-bold tracking-tight">
           How this project works

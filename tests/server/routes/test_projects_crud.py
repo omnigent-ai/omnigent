@@ -24,6 +24,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -963,6 +964,151 @@ async def test_review_routes_worker_and_reviewer_and_binds_approval_to_a_commit(
     await settle()
     kept = (await project_client.get(path)).json()
     assert {"key": "approved", "value": third} in kept["labels"]
+
+
+def _capture_deliveries(project_app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Record server-delivered turns; ``await settle()`` returns and clears them."""
+    from omnigent.server.routes import project_tickets
+
+    delivered: list[tuple[str, str]] = []
+
+    async def deliver_to_session(app, project, session_id, *, stable_id, text) -> bool:
+        delivered.append((session_id, text))
+        return True
+
+    monkeypatch.setattr(
+        project_app.state.project_ticket_notifications,
+        "deliver_to_session",
+        deliver_to_session,
+        raising=False,
+    )
+
+    async def settle() -> list[tuple[str, str]]:
+        await asyncio.gather(*project_tickets._mention_tasks)
+        drained = list(delivered)
+        delivered.clear()
+        return drained
+
+    return settle
+
+
+@pytest.mark.parametrize(
+    ("review_stage", "pick"),
+    [({"id": "review", "name": "Agent review"}, None), ({"id": "qa", "name": "QA"}, "qa")],
+)
+async def test_review_routing_follows_the_projects_own_review_stage(
+    project_client: httpx.AsyncClient,
+    project_app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    review_stage: dict[str, str],
+    pick: str | None,
+) -> None:
+    """A review stage with any ID hands tickets to the Reviewer, and comments relay both ways."""
+    settle = _capture_deliveries(project_app, monkeypatch)
+    created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
+    identities = f"/v1/projects/{created['id']}/identities"
+    reviewer = (
+        await project_client.post(identities, json={"name": "Reviewer", "instructions": "r"})
+    ).json()["active_session_id"]
+    worker = (
+        await project_client.post(identities, json={"name": "Builder", "instructions": "b"})
+    ).json()["active_session_id"]
+    tickets = f"/v1/projects/{created['id']}/tickets"
+    board = [
+        {"id": "open", "name": "Open"},
+        {"id": "in_progress", "name": "Working"},
+        review_stage,
+        {"id": "done", "name": "Done"},
+    ]
+    staged = await project_client.put(
+        f"{tickets}/stages",
+        json={"stages": board, **({"pinned_review_stage_id": pick} if pick else {})},
+    )
+    assert staged.status_code == 200, staged.text
+    assert staged.json()["review_stage_id"] == review_stage["id"]
+    assert staged.json()["pinned_review_stage_id"] == pick
+    ticket = (await project_client.post(tickets, json={"title": "Fix it"})).json()
+    path = f"{tickets}/{ticket['id']}"
+    as_worker = {ORCHESTRATION_SOURCE_HEADER: worker}
+    await project_client.post(f"{path}/sessions", json={"session_id": worker}, headers=as_worker)
+    head = "a" * 40
+
+    moved = await project_client.patch(
+        path,
+        json={"stage_id": review_stage["id"], "comment": f"Branch ptb/x at {head}"},
+        headers=as_worker,
+    )
+    assert moved.status_code == 200, moved.text
+    [(session, handoff)] = await settle()
+    assert session == reviewer and head in handoff and "Review requested" in handoff
+    await project_client.post(
+        f"{path}/comments",
+        json={"text": "blocking: off-by-one"},
+        headers={ORCHESTRATION_SOURCE_HEADER: reviewer},
+    )
+    [(session, to_worker)] = await settle()
+    assert session == worker and "off-by-one" in to_worker
+    await project_client.post(f"{path}/comments", json={"text": "Fixed"}, headers=as_worker)
+    [(session, to_reviewer)] = await settle()
+    assert session == reviewer and "Fixed" in to_reviewer
+
+
+async def test_a_board_without_a_review_stage_says_so_until_one_is_picked(
+    project_client: httpx.AsyncClient, project_app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No stage reads as review: nothing is handed off, and the pick saves, keeps and clears."""
+    settle = _capture_deliveries(project_app, monkeypatch)
+    created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
+    identities = f"/v1/projects/{created['id']}/identities"
+    await project_client.post(identities, json={"name": "Reviewer", "instructions": "r"})
+    worker = (
+        await project_client.post(identities, json={"name": "Builder", "instructions": "b"})
+    ).json()["active_session_id"]
+    tickets = f"/v1/projects/{created['id']}/tickets"
+    board = [
+        {"id": "open", "name": "Open"},
+        {"id": "qa", "name": "QA"},
+        {"id": "done", "name": "Done"},
+    ]
+    stages = f"{tickets}/stages"
+    assert (await project_client.put(stages, json={"stages": board})).status_code == 200
+    assert (await project_client.get(stages)).json()["review_stage_id"] is None
+    ticket = (await project_client.post(tickets, json={"title": "Fix it"})).json()
+    as_worker = {ORCHESTRATION_SOURCE_HEADER: worker}
+    moved = await project_client.patch(
+        f"{tickets}/{ticket['id']}", json={"stage_id": "qa"}, headers=as_worker
+    )
+    assert moved.status_code == 200, moved.text
+    assert await settle() == []
+
+    async def review_stage(**pick: Any) -> tuple[Any, Any]:
+        saved = await project_client.put(stages, json={"stages": board, **pick})
+        assert saved.status_code == 200, saved.text
+        read = (await project_client.get(stages)).json()
+        return read["review_stage_id"], read["pinned_review_stage_id"]
+
+    assert await review_stage(pinned_review_stage_id="qa") == ("qa", "qa")
+    assert await review_stage() == ("qa", "qa")  # omitted keeps the pin
+    # Sending back what was read changes nothing; the derived ID is ignored.
+    read = (await project_client.get(stages)).json()
+    assert await review_stage(**{**read, "review_stage_id": "open", "stages": board}) == (
+        "qa",
+        "qa",
+    )
+    assert await review_stage(pinned_review_stage_id=None) == (None, None)
+    for outside in ("open", "done", "gone"):
+        refused = await project_client.put(
+            stages, json={"stages": board, "pinned_review_stage_id": outside}
+        )
+        assert refused.status_code in (400, 422), refused.text
+    # Removing the pinned stage drops the pin with it.
+    assert await review_stage(pinned_review_stage_id="qa") == ("qa", "qa")
+    smaller = [board[0], {"id": "doing", "name": "Doing"}, board[2]]
+    removed = await project_client.put(stages, json={"stages": smaller, "moves": {"qa": "doing"}})
+    assert removed.status_code == 200, removed.text
+    assert removed.json()["review_stage_id"] is None
+    project = (await project_client.get(f"/v1/projects/{created['id']}")).json()
+    assert "review" not in (project.get("config") or {})
 
 
 async def test_delete_project(project_client: httpx.AsyncClient) -> None:

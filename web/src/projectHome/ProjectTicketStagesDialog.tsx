@@ -47,6 +47,7 @@ import { useTicketProject, useTicketStages } from "./useProjectTickets";
 
 const stageToken = customAlphabet("abcdefghijklmnopqrstuvwxyz0123456789", 12);
 const NO_MOVE_DESTINATION = "__none__";
+const AUTOMATIC_REVIEW_STAGE = "__automatic__";
 
 export function ProjectTicketStagesDialog({
   projectName,
@@ -136,6 +137,18 @@ function StageEditor({
 }) {
   const [stages, setStages] = useState(() => configuration.stages.map((stage) => ({ ...stage })));
   const [moves, setMoves] = useState<Record<string, string>>({});
+  const pinned = configuration.pinned_review_stage_id ?? null;
+  const [reviewChoice, setReviewChoice] = useState(pinned ?? AUTOMATIC_REVIEW_STAGE);
+  // Servers that predate the choice don't report a review stage, and refuse one.
+  const choosesReviewStage = configuration.review_stage_id !== undefined;
+  const between = stages.slice(1, -1);
+  const reviewStage = between.some((stage) => stage.id === reviewChoice)
+    ? reviewChoice
+    : AUTOMATIC_REVIEW_STAGE;
+  const automaticName =
+    !pinned && configuration.review_stage_id
+      ? stages.find((stage) => stage.id === configuration.review_stage_id)?.name
+      : undefined;
   const removed = configuration.stages.filter(
     (stage) => !stages.some((current) => current.id === stage.id),
   );
@@ -173,6 +186,10 @@ function StageEditor({
             is_complete: index === stages.length - 1,
           })),
           initial_stage_id: stages[0].id,
+          // Automatic unpins, leaving the default.
+          ...(choosesReviewStage && {
+            pinned_review_stage_id: reviewStage === AUTOMATIC_REVIEW_STAGE ? null : reviewStage,
+          }),
           moves: Object.fromEntries(
             removed
               .filter((stage) => stages.some((target) => target.id === moves[stage.id]))
@@ -227,6 +244,35 @@ function StageEditor({
       >
         <PlusIcon aria-hidden /> Add stage
       </Button>
+      {choosesReviewStage && (
+        <div className="space-y-1.5">
+          <p className="text-sm font-medium">Review stage</p>
+          <Select value={reviewStage} disabled={pending} onValueChange={setReviewChoice}>
+            <SelectTrigger aria-label="Review stage" className="w-full">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent position="popper">
+              <SelectItem value={AUTOMATIC_REVIEW_STAGE}>
+                {automaticName
+                  ? `Automatic (${automaticName})`
+                  : pinned
+                    ? "Automatic"
+                    : "Automatic (none found)"}
+              </SelectItem>
+              {between.map((stage) => (
+                <SelectItem key={stage.id} value={stage.id}>
+                  <TicketStageIcon stage={{ ...stage, is_complete: false }} />
+                  {stage.name || "Unnamed stage"}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <p className="text-sm text-muted-foreground">
+            Tickets moved into this stage go to the project's Reviewer. Automatic uses a stage with
+            "review" in its name.
+          </p>
+        </div>
+      )}
       {removed.map((stage) => (
         <div key={stage.id} className="space-y-2 rounded-lg border border-border/60 p-3 text-sm">
           <div className="flex items-center justify-between gap-2">

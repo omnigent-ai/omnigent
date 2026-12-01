@@ -1069,6 +1069,12 @@ def test_a_routed_persons_comment_clears_needs_human_but_keeps_routing_to_the_as
     context = tickets.person_comment_context(project.id, ticket["id"], comment["position"])
     assert context["asker"] == worker.session_id
     assert context["completed"] is False
+    assert context["in_review"] is False
+    # The default board's Review stage routes a person's comment there to the Reviewer.
+    tickets.update(project.id, ticket["id"], UpdateTicket(stage_id="review"), owner)
+    reviewing = tickets.comment(project.id, ticket["id"], CommentOnTicket(text="Looks off"), owner)
+    position = tickets.events(project.id, reviewing["id"], user_id="alice")["data"][-1]["position"]
+    assert tickets.person_comment_context(project.id, ticket["id"], position)["in_review"] is True
     done = default_ticket_stages().stages[-1].id
     tickets.update(project.id, ticket["id"], UpdateTicket(stage_id=done), owner)
     later = tickets.comment(project.id, ticket["id"], CommentOnTicket(text="One more fix"), owner)

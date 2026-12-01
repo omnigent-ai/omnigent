@@ -99,7 +99,6 @@ from omnigent.server.session_orchestration import require_named_source_private
 from omnigent.server.slack_responder import responder_write_guard
 from omnigent.server.ticket_review import (
     APPROVED_LABEL,
-    REVIEW_STAGE_ID,
     RouteLimiter,
     approval_can_be_superseded,
     check_approval_change,
@@ -604,28 +603,31 @@ def create_project_tickets_router(
         text: str | None,
         who: TicketActor,
         *,
-        entered_review: bool,
+        previous_stage_id: str | None,
         context: tuple[PersonaMentionTargets, Any, Mention, bool] | None,
     ) -> dict[str, Any]:
-        """Clear a superseded approval and route Review traffic; returns the latest ticket."""
+        """Clear a superseded approval and route Review traffic; returns the latest ticket.
+
+        :param previous_stage_id: The ticket's stage before this write, so a move into the
+            project's review stage hands it to the Reviewer.
+        """
         if who.session_id is None:
             return ticket
         context = context or await review_context(request, project_id, who)
         if context is None:
             return ticket
         targets, project, reviewer, author_is_reviewer = context
+        board = await asyncio.to_thread(store.stages, project_id, user_id=who.user_id)
+        review_stage = board["review_stage_id"]
+        in_review = review_stage is not None and ticket.get("stage_id") == review_stage
+        entered_review = in_review and previous_stage_id != review_stage
         approved = label_value(ticket.get("labels"), APPROVED_LABEL)
         newer = None if author_is_reviewer else superseding_sha(text, approved)
         if newer is not None:
             assert approved is not None
-            stage_ids = [
-                stage["id"]
-                for stage in (
-                    await asyncio.to_thread(store.stages, project_id, user_id=who.user_id)
-                )["stages"]
-            ]
+            stage_ids = [stage["id"] for stage in board["stages"]]
             if not approval_can_be_superseded(
-                ticket.get("stage_id"), stage_ids
+                ticket.get("stage_id"), stage_ids, review_stage
             ) or not await asyncio.to_thread(could_supersede, project.config, approved, newer):
                 newer = None
         if newer is not None:
@@ -659,7 +661,7 @@ def create_project_tickets_router(
                     ),
                     who,
                 )
-        if entered_review or ticket.get("stage_id") == REVIEW_STAGE_ID:
+        if in_review:
             _spawn_review_routing(
                 request,
                 targets,
@@ -852,7 +854,12 @@ def create_project_tickets_router(
                     if ticket["wait"] is not None
                     else ticket_stall(
                         ticket,
-                        card_stall_after(board.stages, ticket["stage_id"], board.settings),
+                        card_stall_after(
+                            board.stages,
+                            ticket["stage_id"],
+                            board.settings,
+                            getattr(board.project, "config", None),
+                        ),
                         workers,
                         workers_known=known,
                     )
@@ -1517,8 +1524,7 @@ def create_project_tickets_router(
             ticket,
             body.comment,
             who,
-            entered_review=body.stage_id == REVIEW_STAGE_ID
-            and before.get("stage_id") != REVIEW_STAGE_ID,
+            previous_stage_id=before.get("stage_id"),
             context=context,
         )
         # A needs-human ask reaches its responders as a ticket request in their Inbox
@@ -1704,7 +1710,13 @@ def create_project_tickets_router(
             _spawn_mention_delivery(request, targets, project, ticket, body.text, mentions, who)
         if body.kind == "comment":
             ticket = await after_review_activity(
-                request, project_id, ticket, body.text, who, entered_review=False, context=None
+                request,
+                project_id,
+                ticket,
+                body.text,
+                who,
+                previous_stage_id=ticket.get("stage_id"),
+                context=None,
             )
         return ticket
 

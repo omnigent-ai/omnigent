@@ -20547,6 +20547,36 @@
             "title": "Moves",
             "type": "object"
           },
+          "pinned_review_stage_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "pattern": "^[a-z][a-z0-9_-]*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Pin the stage that hands tickets to the project's Reviewer, one between the first and the last. null unpins it, and omitting it keeps the current pin. Unpinned, it is a `code_review` stage, else one with ID `review` or \"review\" in its name.",
+            "title": "Pinned Review Stage Id"
+          },
+          "review_stage_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "pattern": "^[a-z][a-z0-9_-]*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Derived from the stages and the pin; supplied values are ignored.",
+            "title": "Review Stage Id"
+          },
           "stages": {
             "items": {
               "$ref": "#/components/schemas/TicketStage"

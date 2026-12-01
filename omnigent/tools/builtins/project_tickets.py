@@ -109,6 +109,14 @@ class EditTicketStages(BaseModel):
         max_length=20,
         description="Removed stage IDs mapped to surviving destinations for their tickets.",
     )
+    pinned_review_stage_id: TicketStageId | None = Field(
+        default=None,
+        description=(
+            "Pin the stage that hands tickets to the project's Reviewer, one between the "
+            "first and the last. Omit to keep the current pin. Unpinned, it is a "
+            '`code_review` stage, else one with ID `review` or "review" in its name.'
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_configuration(self) -> "EditTicketStages":
@@ -329,7 +337,9 @@ class SysTicketStagesUpdateTool(_TicketTool):
         "initial_stage_id or is_complete. Removing an occupied stage requires moves from "
         "its ID to a surviving stage ID. Configuration and ticket moves commit together "
         "or not at all; tickets, history and session links are preserved. Returns the "
-        "saved definitions. This edits board structure; move individual tickets with "
+        "saved definitions and `review_stage_id`, the stage that hands tickets to the Reviewer; "
+        "do not send it, pin one with `pinned_review_stage_id` instead. "
+        "This edits board structure; move individual tickets with "
         "sys_ticket_update. Stage edits do not start work or grant approvals."
     )
     arguments = EditTicketStages

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit, urlunsplit
@@ -106,6 +107,19 @@ class TicketStages(BaseModel):
 
 class UpdateTicketStages(TicketStages):
     moves: dict[TicketStageId, TicketStageId] = Field(default_factory=dict, max_length=20)
+    review_stage_id: TicketStageId | None = Field(
+        default=None,
+        description="Derived from the stages and the pin; supplied values are ignored.",
+    )
+    pinned_review_stage_id: TicketStageId | None = Field(
+        default=None,
+        description=(
+            "Pin the stage that hands tickets to the project's Reviewer, one between the "
+            "first and the last. null unpins it, and omitting it keeps the current pin. "
+            'Unpinned, it is a `code_review` stage, else one with ID `review` or "review" in '
+            "its name."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_moves(self) -> UpdateTicketStages:
@@ -114,7 +128,45 @@ class UpdateTicketStages(TicketStages):
             source in surviving or target not in surviving for source, target in self.moves.items()
         ):
             raise ValueError("move targets must survive and move sources must be removed stages")
+        between = [stage.id for stage in self.stages[1:-1]]
+        if self.pinned_review_stage_id is not None and self.pinned_review_stage_id not in between:
+            raise ValueError("the review stage must be one between the first and the last")
         return self
+
+
+# Project config ``review.stage`` names the stage that hands tickets to the Reviewer.
+REVIEW_CONFIG_KEY = "review"
+DEFAULT_REVIEW_STAGE_ID = "code_review"
+_REVIEW_NAME = re.compile(r"\breview", re.IGNORECASE)
+
+
+def configured_review_stage(config: Mapping[str, Any] | None) -> str | None:
+    """The stage ID the project picked as its review stage, if it picked one."""
+    raw = (config or {}).get(REVIEW_CONFIG_KEY)
+    stage = raw.get("stage") if isinstance(raw, Mapping) else None
+    return stage if isinstance(stage, str) and stage else None
+
+
+def review_stage_id(
+    stages: Sequence[Mapping[str, Any]], config: Mapping[str, Any] | None = None
+) -> str | None:
+    """The stage that hands tickets to the project's Reviewer, or ``None`` without one.
+
+    Only a stage between the first and the last counts. In order: the project's pick
+    (config ``review.stage``), a ``code_review`` stage, then the first stage with ID
+    ``review`` or the word "review" in its name, like "Agent review".
+    """
+    between = list(stages)[1:-1]
+    ids = [str(stage.get("id")) for stage in between]
+    configured = configured_review_stage(config)
+    if configured in ids:
+        return configured
+    if DEFAULT_REVIEW_STAGE_ID in ids:
+        return DEFAULT_REVIEW_STAGE_ID
+    for stage in between:
+        if stage.get("id") == "review" or _REVIEW_NAME.search(str(stage.get("name") or "")):
+            return str(stage["id"])
+    return None
 
 
 def default_ticket_stages() -> TicketStages:

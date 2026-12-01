@@ -53,7 +53,7 @@ def test_only_a_ticket_before_landing_can_have_its_approval_superseded() -> None
     from omnigent.server.ticket_review import approval_can_be_superseded
 
     stages = ["open", "in_progress", "code_review", "implemented", "done", "merged"]
-    assert [approval_can_be_superseded(stage, stages) for stage in stages] == [
+    assert [approval_can_be_superseded(stage, stages, "code_review") for stage in stages] == [
         True,
         True,
         True,
@@ -61,13 +61,88 @@ def test_only_a_ticket_before_landing_can_have_its_approval_superseded() -> None
         False,
         False,
     ]
-    assert not approval_can_be_superseded(None, stages)
-    assert not approval_can_be_superseded("gone", stages)
-    # Without a Review stage, the last two stages are landed and complete.
-    plain = ["open", "in_progress", "review", "done"]
-    assert [approval_can_be_superseded(stage, plain) for stage in plain] == [
+    assert not approval_can_be_superseded(None, stages, "code_review")
+    assert not approval_can_be_superseded("gone", stages, "code_review")
+    # Any ID works for the review stage, like the default board's `review`.
+    default = ["open", "in_progress", "review", "done"]
+    assert [approval_can_be_superseded(stage, default, "review") for stage in default] == [
+        True,
+        True,
+        True,
+        False,
+    ]
+    # Without a review stage, the last two stages are landed and complete.
+    assert [approval_can_be_superseded(stage, default, None) for stage in default] == [
         True,
         True,
         False,
         False,
     ]
+
+
+def _board(*stages: tuple[str, str]) -> list[dict[str, str]]:
+    return [{"id": stage_id, "name": name} for stage_id, name in stages]
+
+
+@pytest.mark.parametrize(
+    ("stages", "config", "expected"),
+    [
+        # This project's board, and the default one.
+        (
+            _board(("open", "Pending"), ("in_progress", "Working"), ("code_review", "Review"))
+            + _board(("done", "Verified"), ("merged", "Merged")),
+            {},
+            "code_review",
+        ),
+        (_board(("open", "Open"), ("review", "Review"), ("done", "Done")), {}, "review"),
+        # Another project's "Agent review", with ID `review`.
+        (_board(("open", "Open"), ("review", "Agent review"), ("done", "Done")), {}, "review"),
+        # A stage added on the board gets a generated ID; its name finds it.
+        (_board(("open", "Open"), ("stage-x1", "Code Review"), ("done", "Done")), {}, "stage-x1"),
+        # Both IDs: `code_review` wins, as when `review` meant something else.
+        (
+            _board(("open", "Open"), ("code_review", "Review"), ("review", "Implemented"))
+            + _board(
+                ("done", "Done"),
+            ),
+            {},
+            "code_review",
+        ),
+        # The project's pick wins; a pick of a stage that's gone falls back.
+        (
+            _board(("open", "Open"), ("qa", "QA"), ("code_review", "Review"), ("done", "Done")),
+            {"review": {"stage": "qa"}},
+            "qa",
+        ),
+        (
+            _board(("open", "Open"), ("code_review", "Review"), ("done", "Done")),
+            {"review": {"stage": "gone"}},
+            "code_review",
+        ),
+        # Nothing to find, a name that only contains the letters, or only the ends.
+        (_board(("open", "Open"), ("qa", "QA"), ("done", "Done")), {}, None),
+        (_board(("open", "Open"), ("deploy", "Preview deploy"), ("done", "Done")), {}, None),
+        (_board(("review", "Review"), ("doing", "Doing"), ("code_review", "Done")), {}, None),
+        (
+            _board(("open", "Open"), ("qa", "QA"), ("done", "Done")),
+            {"review": {"stage": "open"}},
+            None,
+        ),
+    ],
+)
+def test_the_review_stage_is_the_projects_own(stages, config, expected) -> None:
+    from omnigent.entities.project_ticket import review_stage_id
+
+    assert review_stage_id(stages, config) == expected
+
+
+def test_the_reliability_loop_follows_the_same_review_stage() -> None:
+    from omnigent.server.project_reliability import ship_stage_id
+
+    board = _board(("open", "Open"), ("review", "Agent review"), ("done", "Verified"))
+    board += _board(("merged", "Merged"))
+    # Verified after the review stage holds finished work waiting to ship.
+    assert ship_stage_id(board) == "done"
+    custom = _board(("open", "Open"), ("qa", "QA"), ("done", "Verified"), ("merged", "Merged"))
+    assert ship_stage_id(custom) is None
+    assert ship_stage_id(custom, {"review": {"stage": "qa"}}) == "done"

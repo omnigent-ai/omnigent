@@ -1,5 +1,7 @@
 """Independent review: route a ticket in Review between its worker and the Reviewer persona.
 
+The review stage is the project's own (see
+:func:`omnigent.entities.project_ticket.review_stage_id`), whatever its ID or name.
 Traffic goes through server-delivered ticket turns, never agent-to-agent messages.
 Approval is bound to one commit: only the Reviewer's session may set ``approved``,
 and a new head from anyone else clears it until the approved commit has landed.
@@ -19,8 +21,6 @@ from omnigent.server.github_pr_intake import OWNER_OK_LABEL, is_outside_requeste
 from omnigent.server.persona_mentions import Mention
 from omnigent.server.product_approval import KIND_LABEL, KINDS, PRODUCT_OK_LABEL, ticket_kind
 
-# The Review stage's id; this project's "Implemented" stage already uses ``review``.
-REVIEW_STAGE_ID = "code_review"
 REVIEWER_NAME = "Reviewer"
 APPROVED_LABEL = "approved"
 RISK_LABEL = "risk"
@@ -96,17 +96,20 @@ def superseding_sha(text: str | None, approved: str | None) -> str | None:
     return match.group(0) if match and match.group(0) != approved else None
 
 
-def approval_can_be_superseded(stage_id: str | None, stage_ids: list[str]) -> bool:
+def approval_can_be_superseded(
+    stage_id: str | None, stage_ids: list[str], review_stage: str | None
+) -> bool:
     """Whether a ticket at *stage_id* is still before landing, so a new head clears ``approved``.
 
-    That is Review or any earlier stage; without a Review stage, any stage before the last two
-    (landed and complete). An approval that has landed is a record, never superseded.
+    That is the review stage *review_stage* or any earlier one; without a review stage, any
+    stage before the last two (landed and complete). An approval that has landed is a
+    record, never superseded.
     """
     if stage_id is None or stage_id not in stage_ids:
         return False
     position = stage_ids.index(stage_id)
-    if REVIEW_STAGE_ID in stage_ids:
-        return position <= stage_ids.index(REVIEW_STAGE_ID)
+    if review_stage in stage_ids:
+        return position <= stage_ids.index(review_stage)
     return position < len(stage_ids) - 2
 
 

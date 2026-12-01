@@ -30,8 +30,15 @@ export interface TicketStages {
   stages: TicketStage[];
   initial_stage_id: string;
   occupied_stage_ids?: string[];
+  /** The stage that hands tickets to the Reviewer; `null` without one, absent on older servers. */
+  review_stage_id?: string | null;
+  /** The project's own pick of that stage; `null` when it uses the default. */
+  pinned_review_stage_id?: string | null;
 }
-export interface TicketStageChanges extends Omit<TicketStages, "occupied_stage_ids"> {
+export interface TicketStageChanges extends Omit<
+  TicketStages,
+  "occupied_stage_ids" | "review_stage_id"
+> {
   moves: Record<string, string>;
 }
 

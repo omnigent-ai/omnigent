@@ -1059,3 +1059,37 @@ async def test_a_ticket_nobody_picked_up_wakes_the_lead_once_across_a_restart(
     world.tickets.untriaged_tickets = [{**untriaged, "id": "t10"}]
     await restarted.check_project("p1", None, now=20 * MINUTE)
     assert len(triage_turns()) == 2
+
+
+async def test_the_lead_hears_once_when_its_reviewer_has_no_review_stage(
+    world, monkeypatch
+) -> None:
+    reviewer = SimpleNamespace(id="rv", name="Reviewer", active_session_id="worker")
+    monkeypatch.setattr(world.projects, "list_identities", lambda *a, **k: [reviewer])
+    board = {"stages": STAGES, "review_stage_id": None}
+    world.tickets.stages = lambda project_id, **_: board
+
+    def warnings() -> list[str]:
+        return [
+            text
+            for session_id, text in world.inputs.sent
+            if session_id == "lead" and "none of its stages hands tickets to it" in text
+        ]
+
+    await world.loop.check_project("p1", None, now=MINUTE)
+    await world.loop.check_project("p1", None, now=2 * MINUTE)
+    assert len(warnings()) == 1 and "review_stage_id" in warnings()[0]
+    restarted = world.new_loop()  # a new server process reads the saved state
+    await restarted.check_project("p1", None, now=3 * MINUTE)
+    assert len(warnings()) == 1
+    # Picked, then lost again: the Lead hears about it again.
+    board["review_stage_id"] = "in_progress"
+    await restarted.check_project("p1", None, now=4 * MINUTE)
+    board["review_stage_id"] = None
+    await restarted.check_project("p1", None, now=5 * MINUTE)
+    assert len(warnings()) == 2
+    # Without a Reviewer there's nothing to warn about.
+    monkeypatch.setattr(world.projects, "list_identities", lambda *a, **k: [])
+    await restarted.check_project("p1", None, now=6 * MINUTE)
+    await restarted.check_project("p1", None, now=7 * MINUTE)
+    assert len(warnings()) == 2 and not restarted.state["p1"].review_stage_warned

@@ -293,6 +293,78 @@ describe("Project stage editor", () => {
     ).toEqual(["open", "done", "in_progress"]);
   });
 
+  it("picks the stage that hands tickets to the Reviewer", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.getTicketStages).mockResolvedValue({
+      ...structuredClone(EDITED_STAGES),
+      review_stage_id: "review",
+      pinned_review_stage_id: null,
+    });
+    renderEditor();
+    const picker = await screen.findByRole("combobox", { name: "Review stage" });
+    expect(picker).toHaveTextContent("Automatic (Review)");
+    await user.click(picker);
+    // Only stages between the first and the last can be the review stage.
+    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+      "Automatic (Review)",
+      "Planning",
+      "Working",
+      "Review",
+    ]);
+    await user.click(screen.getByRole("option", { name: "Planning" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save stages" }));
+    await waitFor(() => expect(api.updateTicketStages).toHaveBeenCalledOnce());
+    expect(vi.mocked(api.updateTicketStages).mock.calls[0][1]).toMatchObject({
+      pinned_review_stage_id: "planning",
+    });
+  });
+
+  it("saves Automatic as no pin, and Automatic clears a pin", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.getTicketStages).mockResolvedValue({
+      ...structuredClone(EDITED_STAGES),
+      review_stage_id: null,
+      pinned_review_stage_id: null,
+    });
+    renderEditor();
+    expect(await screen.findByRole("combobox", { name: "Review stage" })).toHaveTextContent(
+      "Automatic (none found)",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save stages" }));
+    await waitFor(() => expect(api.updateTicketStages).toHaveBeenCalledOnce());
+    expect(vi.mocked(api.updateTicketStages).mock.calls[0][1]).toMatchObject({
+      pinned_review_stage_id: null,
+    });
+    cleanup();
+    vi.mocked(api.updateTicketStages).mockClear();
+    vi.mocked(api.getTicketStages).mockResolvedValue({
+      ...structuredClone(EDITED_STAGES),
+      review_stage_id: "planning",
+      pinned_review_stage_id: "planning",
+    });
+    renderEditor();
+    const picker = await screen.findByRole("combobox", { name: "Review stage" });
+    expect(picker).toHaveTextContent("Planning");
+    await user.click(picker);
+    await user.click(screen.getByRole("option", { name: "Automatic" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save stages" }));
+    await waitFor(() => expect(api.updateTicketStages).toHaveBeenCalledOnce());
+    expect(vi.mocked(api.updateTicketStages).mock.calls[0][1]).toMatchObject({
+      pinned_review_stage_id: null,
+    });
+  });
+
+  it("offers no review stage choice on servers that predate it, and sends none", async () => {
+    renderEditor();
+    await screen.findByLabelText("Stage name 1");
+    expect(screen.queryByRole("combobox", { name: "Review stage" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Save stages" }));
+    await waitFor(() => expect(api.updateTicketStages).toHaveBeenCalledOnce());
+    expect(vi.mocked(api.updateTicketStages).mock.calls[0][1]).not.toHaveProperty(
+      "pinned_review_stage_id",
+    );
+  });
+
   it("rejects blank or duplicate names and cancels without persisting drafts", async () => {
     const user = userEvent.setup();
     const { onClose } = renderEditor();

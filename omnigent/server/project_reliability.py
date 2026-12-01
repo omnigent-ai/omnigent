@@ -5,8 +5,8 @@ orchestrator and:
 
 - finds tickets in a working stage (any stage between the first and the
   completed one) whose ticket and linked workers have shown no activity for the
-  stage's threshold, while no linked worker is running. When a review stage
-  comes before the last stage before completion (like Verified after Review),
+  stage's threshold, while no linked worker is running. When the project's review
+  stage comes before the last stage before completion (like Verified after Review),
   that last stage holds finished work waiting to ship: its tickets get no
   ladder, only one reminder to the lead after ``ship_wait_hours`` without
   activity;
@@ -24,7 +24,9 @@ orchestrator and:
 - gives the lead a short periodic review turn every ``review_hours`` when the
   board changed since the last one;
 - wakes the lead once about tickets people filed that are still untriaged a few
-  minutes later (see :mod:`omnigent.server.ticket_triage`).
+  minutes later (see :mod:`omnigent.server.ticket_triage`);
+- tells the lead once when the project has a Reviewer but no stage hands tickets
+  to it, so reviews aren't silently never delivered.
 
 Settings live in project config ``reliability`` (see :func:`settings`). A stage
 whose ``stage_minutes`` is 0 or false gets no stall ladder, for stages like
@@ -52,16 +54,19 @@ from omnigent.entities.project_ticket import (
     TicketActor,
     TicketLabel,
     UpdateTicket,
+    review_stage_id,
 )
 from omnigent.server import project_memory_review as memory_review
 from omnigent.server import ticket_triage
 from omnigent.server.project_identities import ORCHESTRATOR_IDENTITY_ID
 from omnigent.server.project_memory_review import RoleReview
 from omnigent.server.project_router import (
+    project_identities,
     project_router,
     router_session_id,
     router_session_ids,
 )
+from omnigent.server.ticket_review import REVIEWER_NAME
 
 _logger = logging.getLogger(__name__)
 
@@ -87,22 +92,21 @@ WAITING_LABEL = "waiting"
 LOOP_AGENT_ID = uuid.uuid5(uuid.NAMESPACE_URL, "omnigent:project-reliability-loop").hex
 
 
-# Stage ids that mean code review: this project's Review stage, and the default board's.
-REVIEW_STAGE_IDS = ("code_review", "review")
-
-
-def ship_stage_id(stages: list[dict[str, Any]]) -> str | None:
+def ship_stage_id(
+    stages: list[dict[str, Any]], config: dict[str, Any] | None = None
+) -> str | None:
     """The stage holding finished work waiting to ship, or ``None``.
 
-    That is the last stage before completion when a review stage comes before it,
-    like Verified after Review; it's a worker's job nowhere else, including on the
+    That is the last stage before completion when the project's review stage (see
+    :func:`review_stage_id`, read with project *config*) comes before it, like
+    Verified after Review; it's a worker's job nowhere else, including on the
     default board, where the stage before Done is Review itself.
     """
     if len(stages) < 3:
         return None
-    candidate = stages[-2]["id"]
+    review = review_stage_id(stages, config)
     earlier = [stage["id"] for stage in stages[1:-2]]
-    return candidate if any(stage_id in REVIEW_STAGE_IDS for stage_id in earlier) else None
+    return stages[-2]["id"] if review in earlier else None
 
 
 def _loop_actor(project: Any) -> TicketActor:
@@ -364,6 +368,8 @@ class ProjectState:
     overdue_automations: set[str] = field(default_factory=set)
     # Untriaged tickets the Lead was woken about; dropped once they're picked up.
     triage_woken: set[str] = field(default_factory=set)
+    # The Lead was told the project's Reviewer has no review stage; reset once it has one.
+    review_stage_warned: bool = False
 
 
 @dataclass
@@ -402,6 +408,7 @@ def _dump_ladders(state: dict[str, ProjectState]) -> dict[str, Any]:
             "failing_automations": sorted(project.failing_automations),
             "overdue_automations": sorted(project.overdue_automations),
             "triage_woken": sorted(project.triage_woken),
+            "review_stage_warned": project.review_stage_warned,
         }
         for project_id, project in state.items()
         if project.tickets
@@ -411,6 +418,7 @@ def _dump_ladders(state: dict[str, ProjectState]) -> dict[str, Any]:
         or project.failing_automations
         or project.overdue_automations
         or project.triage_woken
+        or project.review_stage_warned
     }
 
 
@@ -456,6 +464,7 @@ def _load_ladders(now: float) -> dict[str, ProjectState]:
                 str(task_id) for task_id in entry.get("overdue_automations") or []
             }
             triage_woken = {str(ticket_id) for ticket_id in entry.get("triage_woken") or []}
+            review_stage_warned = entry.get("review_stage_warned") is True
         except (AttributeError, KeyError, TypeError, ValueError):
             continue
         loaded[str(project_id)] = ProjectState(
@@ -467,6 +476,7 @@ def _load_ladders(now: float) -> dict[str, ProjectState]:
             failing_automations=failing_automations,
             overdue_automations=overdue_automations,
             triage_woken=triage_woken,
+            review_stage_warned=review_stage_warned,
         )
     return loaded
 
@@ -669,6 +679,7 @@ class ReliabilityLoop:
         await self._check_memory_reviews(project, state, now)
         # Not a nudge about stalled work, so it runs even where those are turned off.
         await self._check_automations(project, state, now)
+        await self._check_review_stage(project, state)
         await self._retire_branches(project, now)
         if not config.enabled:
             state.tickets.clear()
@@ -683,7 +694,7 @@ class ReliabilityLoop:
             return
         await self._check_untriaged(project, state, stages[0]["name"], now)
         working = {stage["id"]: stage["name"] for stage in stages[1:-1]}
-        ship_stage = ship_stage_id(stages)
+        ship_stage = ship_stage_id(stages, project.config)
         excluded = await router_session_ids(self.app, project)
         seen: set[str] = set()
         newest = 0
@@ -1648,6 +1659,35 @@ class ReliabilityLoop:
             project.user_id,
         )
         state.ship_reminded[ticket["id"]] = updated
+
+    async def _check_review_stage(self, project: Any, state: ProjectState) -> None:
+        """Tell the router once when the project's Reviewer has no stage to receive from."""
+        identities = await project_identities(self.app, project)
+        has_reviewer = any(
+            identity.name.casefold() == REVIEWER_NAME.casefold() for identity in identities
+        )
+        missing = False
+        if has_reviewer:
+            board = await asyncio.to_thread(
+                self._notifications.tickets.stages, project.id, user_id=project.user_id
+            )
+            missing = board.get("review_stage_id") is None
+        if not missing:
+            state.review_stage_warned = False
+            return
+        router = await router_session_id(self.app, project)
+        if state.review_stage_warned or router is None:
+            return
+        await self._send(
+            router,
+            f"[{NOTE_PREFIX}] This project has a {REVIEWER_NAME}, but none of its stages "
+            "hands tickets to it, so tickets moved to review never reach it. Pin the review "
+            "stage: call sys_ticket_stages_update with the current stages and "
+            "`pinned_review_stage_id` = that stage's ID, or ask the owner to pick it in the "
+            "board's stage settings. Until then, relay reviews by hand.",
+            project.user_id,
+        )
+        state.review_stage_warned = True
 
     async def _check_untriaged(
         self, project: Any, state: ProjectState, stage_name: str, now: float

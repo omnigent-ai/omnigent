@@ -6,10 +6,18 @@ import type { Project } from "@/lib/projectsApi";
 import type * as MandateModule from "./ProjectMandateDialog";
 import { ProjectRules } from "./ProjectRules";
 
+const TWO_STAGES = [
+  { id: "open", name: "Pending", instructions: "", is_complete: false },
+  { id: "done", name: "Verified", instructions: "Attach a demo.", is_complete: true },
+];
 const mocks = vi.hoisted(() => ({
   project: undefined as Project | undefined,
   viewer: "member@example.com" as string | null,
   settings: vi.fn(),
+  stages: undefined as
+    { id: string; name: string; instructions: string; is_complete: boolean }[] | undefined,
+  reviewStageId: undefined as string | null | undefined,
+  identities: [] as { name: string }[],
 }));
 
 vi.mock("@/hooks/useViewerId", () => ({ useViewerId: () => mocks.viewer }));
@@ -20,12 +28,13 @@ vi.mock("./useProjectTickets", () => ({
     supported: true,
     data: {
       initial_stage_id: "open",
-      stages: [
-        { id: "open", name: "Pending", instructions: "", is_complete: false },
-        { id: "done", name: "Verified", instructions: "Attach a demo.", is_complete: true },
-      ],
+      stages: mocks.stages ?? TWO_STAGES,
+      review_stage_id: mocks.reviewStageId,
     },
   }),
+}));
+vi.mock("./useProjectIdentities", () => ({
+  useProjectIdentities: () => ({ data: mocks.identities }),
 }));
 vi.mock("./ProjectMandateDialog", async (importOriginal) => ({
   ...(await importOriginal<typeof MandateModule>()),
@@ -57,6 +66,9 @@ function renderRules() {
 
 beforeEach(() => {
   mocks.viewer = "member@example.com";
+  mocks.stages = undefined;
+  mocks.reviewStageId = undefined;
+  mocks.identities = [];
   mocks.project = {
     id: "project",
     name: "Payments",
@@ -140,6 +152,43 @@ describe("ProjectRules", () => {
     renderRules();
     fireEvent.click(screen.getByTestId("project-rules-mandate-open"));
     expect(screen.getByRole("dialog")).toHaveTextContent("Mandate dialog");
+  });
+
+  it("marks the review stage, and warns when the Reviewer has none", () => {
+    mocks.stages = [
+      TWO_STAGES[0],
+      { id: "review", name: "Agent review", instructions: "", is_complete: false },
+      TWO_STAGES[1],
+    ];
+    mocks.reviewStageId = "review";
+    mocks.identities = [{ name: "Reviewer" }];
+    renderRules();
+    expect(screen.getByTestId("project-rules-review-stage").closest("li")).toHaveTextContent(
+      "Agent review",
+    );
+    expect(screen.queryByTestId("project-rules-review-warning")).toBeNull();
+    cleanup();
+
+    mocks.reviewStageId = null;
+    renderRules();
+    expect(screen.queryByTestId("project-rules-review-stage")).toBeNull();
+    expect(screen.getByTestId("project-rules-review-warning")).toHaveTextContent(
+      "Tickets never reach the Reviewer",
+    );
+    expect(screen.getByTestId("project-rules-review-warning")).toHaveTextContent(
+      "Ask the owner or a product approver to pick the review stage.",
+    );
+  });
+
+  it("doesn't warn without a Reviewer, or on servers that don't report a review stage", () => {
+    mocks.reviewStageId = null;
+    renderRules();
+    expect(screen.queryByTestId("project-rules-review-warning")).toBeNull();
+    cleanup();
+    mocks.identities = [{ name: "Reviewer" }];
+    mocks.reviewStageId = undefined;
+    renderRules();
+    expect(screen.queryByTestId("project-rules-review-warning")).toBeNull();
   });
 
   it("opens the existing stage editor for the owner", () => {

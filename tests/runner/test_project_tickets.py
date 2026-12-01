@@ -442,7 +442,7 @@ def test_tool_schemas_have_no_project_override_delete_or_notification_switch():
             schema = tool().get_schema()["function"]["parameters"]
             assert "TicketLabel" in schema["$defs"] and "TicketTag" not in schema["$defs"]
     schema = TICKET_TOOLS["sys_ticket_stages_update"]().get_schema()["function"]["parameters"]
-    assert set(schema["properties"]) == {"stages", "moves"}
+    assert set(schema["properties"]) == {"stages", "moves", "pinned_review_stage_id"}
     assert schema["required"] == ["stages"]
     assert set(schema["$defs"]["TicketStageDefinition"]["properties"]) == {
         "id",

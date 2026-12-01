@@ -76,17 +76,23 @@ def in_working_stage(stages: Sequence[Mapping[str, Any]], stage_id: str) -> bool
 
 
 def card_stall_after(
-    stages: Sequence[Mapping[str, Any]], stage_id: str, config: Settings
+    stages: Sequence[Mapping[str, Any]],
+    stage_id: str,
+    config: Settings,
+    project_config: Mapping[str, Any] | None = None,
 ) -> float | None:
     """Seconds without activity before a card in *stage_id* reads as stalled.
 
     ``None`` for stages the loop doesn't watch: the first (not started), the
     completed one and any whose ``stage_minutes`` is 0. The stage holding
     finished work waiting to ship uses the loop's ship reminder wait instead.
+
+    :param project_config: The project's config, for which stage is its review stage.
     """
     if not in_working_stage(stages, stage_id) or stage_id in config.unwatched_stages:
         return None
-    if stage_id == ship_stage_id([dict(stage) for stage in stages]):
+    ship = ship_stage_id([dict(stage) for stage in stages], dict(project_config or {}))
+    if stage_id == ship:
         return max(CARD_STALL_MIN_S, config.ship_wait_s)
     return max(CARD_STALL_MIN_S, config.threshold(stage_id))
 
