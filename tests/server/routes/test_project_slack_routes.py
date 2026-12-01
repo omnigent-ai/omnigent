@@ -621,3 +621,23 @@ async def test_a_responder_writes_nothing_and_its_lead_messages_stay_marked_untr
         )
     )
     assert "may message only the project's Lead" in json.dumps(refused), refused
+
+
+async def test_a_manager_signed_in_with_other_letter_case_can_change_the_link(
+    multi_user_app, multi_user_client
+):
+    """The Manager check matches the share whatever letter case the Manager signs in with."""
+    client = multi_user_client
+    project = await _project(client, ALICE, "zz-slack-case (throwaway)")
+    base = f"/v1/projects/{project['id']}/slack"
+    shared = await client.post(
+        f"/v1/projects/{project['id']}/shares",
+        json={"user_id": BOB, "role": "manager"},
+        headers=_as_user(ALICE),
+    )
+    assert shared.status_code == 200, shared.text
+    manager = _as_user(BOB.capitalize())
+    assert (await client.get(base, headers=manager)).json()["can_manage"] is True
+    linked = await client.put(base, json=LINK, headers=manager)
+    assert linked.status_code == 200, linked.text
+    assert (await client.get(base, headers=_as_user("bobby@example.com"))).status_code == 404

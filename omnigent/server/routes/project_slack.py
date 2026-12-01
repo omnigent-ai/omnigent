@@ -22,6 +22,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.product_approval import product_approvers
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.stores.project_slack_store import TEAM_ID, ChannelTakenError, SlackBinding
+from omnigent.stores.project_store.access import same_user_id
 
 if TYPE_CHECKING:
     from omnigent.entities import Project
@@ -196,7 +197,8 @@ def create_project_slack_router(
                 project_store.list_shares, project.id, user_id=user_id
             )
             can_manage = any(
-                share.user_id == user_id and share.role == "manager" for share in shares
+                same_user_id(share.user_id, user_id) and share.role == "manager"
+                for share in shares
             )
         return user_id, project, can_manage
 
