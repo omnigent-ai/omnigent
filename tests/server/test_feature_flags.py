@@ -14,7 +14,6 @@ from omnigent.server.feature_flags import (
     FeatureDefinition,
     FeatureFlags,
     FeatureIntent,
-    factory_beta_enabled,
     factory_enabled,
     harness_install_enabled,
     resolve_effective_features,
@@ -75,7 +74,6 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "shared_session_updates_socket": False,
         "pull_requests_v2": False,
         "factory": False,
-        "factory_beta": False,
     }
 
 
@@ -451,79 +449,24 @@ def test_memory_is_opt_in_and_backend_only() -> None:
     assert "memory" not in resolve_feature_flags({FEATURES_ENV_VAR: "memory"}).frontend_dict()
 
 
-def test_factory_flags_are_off_by_default_and_frontend_visible() -> None:
+def test_factory_is_off_by_default_and_frontend_visible() -> None:
     flags = resolve_feature_flags({})
 
     assert not flags.enabled(Feature.FACTORY)
-    assert not flags.enabled(Feature.FACTORY_BETA)
     assert not factory_enabled(flags)
-    assert not factory_beta_enabled(flags)
     assert flags.frontend_dict()["factory"] is False
-    assert flags.frontend_dict()["factory_beta"] is False
 
 
 @pytest.mark.parametrize(
-    ("override", "factory", "beta"),
-    [
-        ("factory", True, False),
-        ("factory,factory_beta", True, True),
-        ("factory_beta,factory", True, True),
-        ("factory,factory_beta,-factory", False, False),
-        ("factory,factory_beta,-factory_beta", True, False),
-    ],
+    ("override", "enabled"),
+    [("factory", True), ("factory,-factory", False), ("-factory", False)],
 )
-def test_factory_flags_resolve_from_the_environment(
-    override: str, factory: bool, beta: bool
-) -> None:
+def test_factory_resolves_from_the_environment(override: str, enabled: bool) -> None:
     flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
 
-    assert flags.enabled(Feature.FACTORY) is factory
-    assert flags.enabled(Feature.FACTORY_BETA) is beta
-    assert factory_enabled(flags) is factory
-    assert factory_beta_enabled(flags) is beta
-    assert flags.frontend_dict()["factory"] is factory
-    assert flags.frontend_dict()["factory_beta"] is beta
-
-
-def test_factory_beta_named_alone_stays_off_with_a_warning(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    with caplog.at_level(logging.WARNING):
-        flags = resolve_feature_flags({FEATURES_ENV_VAR: "factory_beta"})
-
-    assert flags.enabled_features == resolve_feature_flags({}).enabled_features
-    assert flags.intent(Feature.FACTORY_BETA) is FeatureIntent.ON
-    assert "factory_beta requires factory" in caplog.text
-
-
-def test_a_required_feature_needs_a_definition() -> None:
-    beta = FeatureDefinition(
-        feature=Feature.FACTORY_BETA,
-        description="",
-        owner="server",
-        review_by_release="0.0.0",
-        default_enabled=True,
-        requires=Feature.FACTORY,
-    )
-
-    with pytest.raises(ValueError, match="requires factory, which has no definition"):
-        resolve_effective_features((beta,), {})
-    # An off feature doesn't read what it requires.
-    assert resolve_effective_features((beta,), {Feature.FACTORY_BETA: FeatureIntent.OFF}) == (
-        frozenset()
-    )
-
-
-def test_per_request_factory_beta_override_still_requires_factory() -> None:
-    # An embedded deployment overriding enabled() per caller can't advertise beta alone.
-    class BetaOnly(FeatureFlags):
-        def enabled(self, feature: Feature) -> bool:
-            return feature is Feature.FACTORY_BETA or super().enabled(feature)
-
-    flags = BetaOnly()
-
-    assert not factory_beta_enabled(flags)
-    assert flags.frontend_dict()["factory_beta"] is False
+    assert flags.enabled(Feature.FACTORY) is enabled
+    assert factory_enabled(flags) is enabled
+    assert flags.frontend_dict()["factory"] is enabled
 
 
 def test_factory_gate_fails_closed(caplog: pytest.LogCaptureFixture) -> None:
@@ -533,26 +476,4 @@ def test_factory_gate_fails_closed(caplog: pytest.LogCaptureFixture) -> None:
 
     with caplog.at_level(logging.WARNING):
         assert not factory_enabled(Failing())
-        assert not factory_beta_enabled(Failing())
     assert "factory gate failed" in caplog.text
-
-
-def test_a_feature_cannot_require_itself_directly_or_through_a_cycle() -> None:
-    def definition(feature: Feature, requires: Feature) -> FeatureDefinition:
-        return FeatureDefinition(
-            feature=feature,
-            description="",
-            owner="server",
-            review_by_release="0.0.0",
-            default_enabled=True,
-            requires=requires,
-        )
-
-    with pytest.raises(ValueError, match="factory requires itself"):
-        resolve_effective_features((definition(Feature.FACTORY, Feature.FACTORY),), {})
-    cycle = (
-        definition(Feature.FACTORY, Feature.FACTORY_BETA),
-        definition(Feature.FACTORY_BETA, Feature.FACTORY),
-    )
-    with pytest.raises(ValueError, match="requires itself"):
-        resolve_effective_features(cycle, {})

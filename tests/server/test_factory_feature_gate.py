@@ -1,4 +1,4 @@
-"""The Factory release gates: per-owner helpers and ``GET /v1/info`` exposure."""
+"""The Factory release gate: the per-owner helper and ``GET /v1/info`` exposure."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ class _AllowlistFlags(FeatureFlags):
     """An embedded deployment's per-request read: Factory only for allowlisted callers."""
 
     def enabled(self, feature: Feature) -> bool:
-        if feature in (Feature.FACTORY, Feature.FACTORY_BETA):
+        if feature is Feature.FACTORY:
             return _current_user.get() == "pilot@example.com"
         return super().enabled(feature)
 
@@ -51,29 +51,18 @@ async def _info_features(app: FastAPI) -> dict[str, bool]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("features", "factory", "beta"),
-    [
-        ("", False, False),
-        ("factory_beta", False, False),
-        ("factory", True, False),
-        ("factory,factory_beta", True, True),
-    ],
-)
-async def test_factory_gates_follow_the_deployment_flags(
-    runtime_init: None, db_uri: str, tmp_path: Path, features: str, factory: bool, beta: bool
+@pytest.mark.parametrize(("features", "enabled"), [("", False), ("factory", True)])
+async def test_factory_gate_follows_the_deployment_flags(
+    runtime_init: None, db_uri: str, tmp_path: Path, features: str, enabled: bool
 ) -> None:
     app = _build_app(db_uri, tmp_path, resolve_feature_flags({"OMNIGENT_FEATURES": features}))
 
-    assert app.state.factory_enabled_for("owner@example.com") is factory
-    assert app.state.factory_beta_enabled_for("owner@example.com") is beta
-    info = await _info_features(app)
-    assert info["factory"] is factory
-    assert info["factory_beta"] is beta
+    assert app.state.factory_enabled_for("owner@example.com") is enabled
+    assert (await _info_features(app))["factory"] is enabled
 
 
 @pytest.mark.asyncio
-async def test_factory_gates_are_evaluated_in_the_current_users_scope(
+async def test_factory_gate_is_evaluated_in_the_current_users_scope(
     runtime_init: None, db_uri: str, tmp_path: Path
 ) -> None:
     app = _build_app(db_uri, tmp_path, _AllowlistFlags())
@@ -83,11 +72,9 @@ async def test_factory_gates_are_evaluated_in_the_current_users_scope(
         token = _current_user.set(user)
         try:
             assert app.state.factory_enabled_for(user) is expected
-            assert app.state.factory_beta_enabled_for(user) is expected
             info = await _info_features(app)
         finally:
             _current_user.reset(token)
         assert info["factory"] is expected
-        assert info["factory_beta"] is expected
     # Without a user scope, the gate stays closed.
     assert app.state.factory_enabled_for(None) is False

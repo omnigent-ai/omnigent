@@ -69,7 +69,6 @@ class Feature(StrEnum):
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
     PULL_REQUESTS_V2 = "pull_requests_v2"
     FACTORY = "factory"
-    FACTORY_BETA = "factory_beta"
 
 
 class FeatureIntent(StrEnum):
@@ -92,8 +91,6 @@ class FeatureDefinition:
     default_enabled: bool = False
     # On Automatic the feature takes this feature's resolved value instead of its own default.
     follows: Feature | None = None
-    # The feature is off whenever this feature resolves off, even when named explicitly.
-    requires: Feature | None = None
 
 
 FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
@@ -407,16 +404,9 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     ),
     FeatureDefinition(
         feature=Feature.FACTORY,
-        description="Factory projects: ticket boards, sharing and the project Lead",
+        description="Factory projects (beta): ticket boards, sharing and the project Lead",
         owner="server",
         review_by_release="0.30.0",
-    ),
-    FeatureDefinition(
-        feature=Feature.FACTORY_BETA,
-        description="Factory beta views and tools on the beta storage tier",
-        owner="server",
-        review_by_release="0.30.0",
-        requires=Feature.FACTORY,
     ),
 )
 
@@ -440,14 +430,9 @@ class FeatureFlags:
         return self.intents.get(feature, FeatureIntent.AUTOMATIC)
 
     def frontend_dict(self) -> dict[str, bool]:
-        """Return every frontend-visible feature and its resolved value.
-
-        A feature whose ``requires`` reads off is reported off, so a subclass that
-        overrides :meth:`enabled` per request can't advertise it on its own.
-        """
+        """Return every frontend-visible feature and its resolved value."""
         return {
             definition.feature.value: self.enabled(definition.feature)
-            and (definition.requires is None or self.enabled(definition.requires))
             for definition in FEATURE_DEFINITIONS
             if definition.frontend_visible
         }
@@ -479,13 +464,6 @@ def factory_enabled(features: FeatureFlags) -> bool:
     read, so call this inside the scope of the user it is for.
     """
     return deployment_gate_enabled(lambda: features.enabled(Feature.FACTORY), "factory")
-
-
-def factory_beta_enabled(features: FeatureFlags) -> bool:
-    """Whether Factory beta is on in the current scope; it needs Factory too."""
-    return factory_enabled(features) and deployment_gate_enabled(
-        lambda: features.enabled(Feature.FACTORY_BETA), "factory_beta"
-    )
 
 
 def harness_install_enabled(gate: HarnessInstallGate) -> bool:
@@ -576,11 +554,10 @@ def resolve_effective_features(
     """Return the enabled features: an explicit intent, else the feature's automatic policy.
 
     A feature on Automatic takes the resolved value of the feature it ``follows``, else its
-    ``default_enabled``. A feature whose ``requires`` resolves off is off, whatever its intent.
+    ``default_enabled``.
 
-    :raises ValueError: If a feature on Automatic follows one without a definition, its follows
-        form a cycle, or a feature requires one without a definition or requires itself. A
-        feature with an explicit intent doesn't read what it follows.
+    :raises ValueError: If a feature on Automatic follows one without a definition, or its follows
+        form a cycle. A feature with an explicit intent doesn't read what it follows.
     """
     by_feature = {definition.feature: definition for definition in definitions}
     resolved: dict[Feature, bool] = {}
@@ -600,24 +577,6 @@ def resolve_effective_features(
             value = effective(definition.follows, (*chain, feature))
         else:
             value = definition.default_enabled
-        if value and definition.requires is not None:
-            required = definition.requires
-            if required not in by_feature:
-                raise ValueError(
-                    f"{feature.value} requires {required.value}, which has no definition"
-                )
-            if required is feature or required in chain:
-                raise ValueError(
-                    f"feature {feature.value} requires itself through {(*chain, feature)}"
-                )
-            value = effective(required, (*chain, feature))
-            if not value and intent is FeatureIntent.ON:
-                _logger.warning(
-                    "%s: %s requires %s, which is off; disabling it",
-                    FEATURES_ENV_VAR,
-                    feature.value,
-                    definition.requires.value,
-                )
         resolved[feature] = value
         return value
 

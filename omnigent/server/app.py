@@ -115,7 +115,6 @@ from omnigent.server.feature_flags import (
     Feature,
     FeatureFlags,
     deployment_gate_enabled,
-    factory_beta_enabled,
     factory_enabled,
     harness_install_enabled,
     resolve_feature_flags,
@@ -2855,17 +2854,9 @@ def create_app(
         """
         return factory_enabled(app.state.feature_flags)
 
-    def factory_beta_enabled_for(_owner_id: str | None) -> bool:
-        """Whether Factory beta is on for the user *_owner_id*; it needs Factory too.
-
-        Call it as that user, like :func:`factory_enabled_for`.
-        """
-        return factory_beta_enabled(app.state.feature_flags)
-
     app.state.inbox_items_available = inbox_items_available
     app.state.inbox_items_enabled_for = inbox_items_enabled_for
     app.state.factory_enabled_for = factory_enabled_for
-    app.state.factory_beta_enabled_for = factory_beta_enabled_for
     app.state.proactive_agent_available = proactive_agent_available
     app.state.proactive_agent_enabled_for = proactive_agent_enabled_for
 
