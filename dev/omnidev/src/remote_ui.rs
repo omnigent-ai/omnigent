@@ -1,14 +1,16 @@
 //! `omnidev ui` — run only this checkout's Vite UI in the foreground, proxied
 //! to a remote Omnigent server given by `--server` or picked from recent ones.
 //! `--prod` builds the production bundle and serves it with `vite preview`.
+//! `--https` serves it over TLS, which Vite pairs with HTTP/2.
 //!
 //! Vite's dev proxy (`web/vite.config.ts`) does the server-specific work: it
 //! fills in the workspace API mount, turns a `?o=<org-id>` selector into the
 //! org routing header, and mints tokens from the Databricks CLI profile.
 
 use std::io::{IsTerminal, Write};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
@@ -35,6 +37,7 @@ pub fn run(
     server_url: Option<String>,
     databricks_profile: Option<String>,
     prod: bool,
+    https: bool,
 ) -> Result<()> {
     let repo_root = paths::find_repo_root(&std::env::current_dir()?, false)?;
     let recent_path = paths::recent_servers_path()?;
@@ -109,6 +112,14 @@ pub fn run(
     } else {
         pnpm(&web, &server, &["run", "dev", "--open"])
     };
+    if https {
+        let (cert, key) = dev_tls_files(&paths::cache_home()?.join("omnidev").join("dev-tls"))?;
+        vite.env("OMNIGENT_DEV_TLS_CERT", cert)
+            .env("OMNIGENT_DEV_TLS_KEY", key);
+    } else {
+        vite.env_remove("OMNIGENT_DEV_TLS_CERT")
+            .env_remove("OMNIGENT_DEV_TLS_KEY");
+    }
     eprintln!("Starting this checkout's UI against {}", label(&server));
     // exec so Ctrl-C and Vite's own keyboard shortcuts reach Vite directly.
     Err(vite.exec()).context("starting Vite with pnpm")
@@ -127,6 +138,42 @@ fn pnpm(web: &Path, server: &Server, args: &[&str]) -> Command {
         None => command.env_remove("OMNIGENT_DATABRICKS_PROFILE"),
     };
     command
+}
+
+/// Self-signed localhost certificate and key in `dir`, created on first use.
+fn dev_tls_files(dir: &Path) -> Result<(PathBuf, PathBuf)> {
+    let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+    if cert.exists() && key.exists() {
+        return Ok((cert, key));
+    }
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
+    let output = Command::new("openssl")
+        .args([
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650",
+        ])
+        .args(["-subj", "/CN=localhost"])
+        .args(["-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"])
+        .arg("-keyout")
+        .arg(&key)
+        .arg("-out")
+        .arg(&cert)
+        .output()
+        .context("running openssl to create a localhost certificate")?;
+    if !output.status.success() {
+        bail!(
+            "openssl could not create a localhost certificate:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    eprintln!(
+        "Created a self-signed localhost certificate in {}",
+        dir.display()
+    );
+    Ok((cert, key))
 }
 
 /// Accept only what the dev proxy uses, so no credentials or typos land in the
@@ -351,6 +398,26 @@ mod tests {
         )));
         assert!(envs.contains(&("OMNIGENT_AUTH_TOKEN".as_ref(), None)));
         assert!(envs.contains(&("OMNIGENT_DATABRICKS_PROFILE".as_ref(), None)));
+    }
+
+    #[test]
+    fn dev_tls_files_creates_a_localhost_certificate_once() {
+        let dir = std::env::temp_dir().join(format!("omnidev-dev-tls-test-{}", std::process::id()));
+        let (cert, key) = dev_tls_files(&dir).unwrap();
+        assert!(std::fs::read_to_string(&cert)
+            .unwrap()
+            .contains("BEGIN CERTIFICATE"));
+        assert!(std::fs::read_to_string(&key)
+            .unwrap()
+            .contains("PRIVATE KEY"));
+        // A second run reuses the files, so the browser's certificate exception survives restarts.
+        let created = std::fs::metadata(&cert).unwrap().modified().unwrap();
+        dev_tls_files(&dir).unwrap();
+        assert_eq!(
+            std::fs::metadata(&cert).unwrap().modified().unwrap(),
+            created
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

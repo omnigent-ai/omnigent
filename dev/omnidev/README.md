@@ -195,7 +195,14 @@ omnidev ui                                   # pick a recent server or enter a U
 omnidev ui --server http://localhost:9000    # connect directly
 omnidev ui --server 'https://<workspace-host>/?o=<org-id>' --databricks-profile <name>
 omnidev ui --prod --server http://localhost:9000   # production build via `vite preview`
+omnidev ui --https                           # serve over HTTPS + HTTP/2 (self-signed localhost cert)
 ```
+
+`--https` creates a self-signed localhost certificate once, in
+`${XDG_CACHE_HOME:-~/.cache}/omnidev/dev-tls/`, and serves the UI over HTTPS,
+which Vite pairs with HTTP/2. Accept the browser warning, or swap in a trusted
+`cert.pem`/`key.pem` (e.g. from `mkcert localhost 127.0.0.1`). Vite still talks
+to the server over HTTP/1.1.
 
 - For a Databricks workspace, use the workspace URL. The proxy fills in the
   `/api/2.0/omnigent` mount and sends a `?o=<org-id>` selector as the
