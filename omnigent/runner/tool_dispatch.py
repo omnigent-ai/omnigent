@@ -9266,6 +9266,7 @@ async def _execute_os_env_tool(
                         effective_spec,
                         additional_read_roots=additional_read_roots,
                         model_access=model_access,
+                        disposable_shell=tool_name == SysOsShellTool.name(),
                     )
                 )
                 try:
