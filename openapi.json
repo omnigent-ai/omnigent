@@ -31185,6 +31185,23 @@
               ],
               "title": "Agent Id"
             }
+          },
+          {
+            "in": "query",
+            "name": "base_ref",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Base Ref"
+            }
           }
         ],
         "responses": {
