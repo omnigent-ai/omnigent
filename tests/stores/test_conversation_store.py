@@ -311,6 +311,29 @@ def test_fork_drops_the_automation_source_label(
     assert SCHEDULED_TASK_SOURCE_LABEL_KEY not in fork.labels
 
 
+def test_a_fork_of_a_rolled_over_lead_is_not_rolled_over(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A fork continues a Lead as a session of its own, so it drops the rollover links,
+    which would otherwise lock its composer and point it at the current Lead."""
+    from omnigent.stores.conversation_store import (
+        LEAD_PREDECESSOR_LABEL_KEY,
+        LEAD_SUCCESSOR_LABEL_KEY,
+    )
+
+    lead = conversation_store.create_conversation()
+    conversation_store.set_labels(
+        lead.id,
+        {LEAD_SUCCESSOR_LABEL_KEY: "s" * 32, LEAD_PREDECESSOR_LABEL_KEY: "p" * 32, "kept": "yes"},
+    )
+
+    fork = conversation_store.fork_conversation(lead.id)
+
+    assert fork.labels["kept"] == "yes"
+    assert LEAD_SUCCESSOR_LABEL_KEY not in fork.labels
+    assert LEAD_PREDECESSOR_LABEL_KEY not in fork.labels
+
+
 @pytest.mark.parametrize("closed_by", ["label", "legacy_title"])
 def test_fork_of_a_closed_child_is_open(
     conversation_store: SqlAlchemyConversationStore,

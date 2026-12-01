@@ -1163,6 +1163,23 @@ async def test_list_sessions_excludes_agent_created_workers(
     assert worker.id not in ids
 
 
+async def test_a_new_session_cannot_claim_to_be_a_rolled_over_lead(
+    client: httpx.AsyncClient,
+) -> None:
+    """Only a rollover links Leads, so a create can't seed either rollover label."""
+    agent = await create_test_agent(client, name="rollover-labels")
+    for label_key in (
+        "omnigent.project.successor_session",
+        "omnigent.project.predecessor_session",
+    ):
+        response = await client.post(
+            "/v1/sessions",
+            json={"agent_id": agent["id"], "labels": {label_key: "f" * 32}},
+        )
+        assert response.status_code == 400, response.text
+        assert "server-internal" in response.text
+
+
 @pytest.mark.parametrize(
     "label_key",
     [
@@ -1170,6 +1187,9 @@ async def test_list_sessions_excludes_agent_created_workers(
         "omnigent.scheduled_task_worktree_source_sha256",
         # Deleting a session with this label deletes the automation it names.
         "omnigent.scheduled_task_source",
+        # A rolled-over Lead's links: the web locks a session with a successor.
+        "omnigent.project.successor_session",
+        "omnigent.project.predecessor_session",
     ],
 )
 async def test_patch_rejects_forged_server_owned_labels(

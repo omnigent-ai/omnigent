@@ -281,8 +281,15 @@ _SANDBOX_REPO_LABEL_KEY = "omnigent.sandbox.repo"
 # source's id would route the fork to the wrong host. Mirrors the server's
 # ``REQUESTED_HOST_ID_LABEL_KEY`` (cross-checked by a store test).
 _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY = "omnigent.sandbox.requested_host_id"
+# Set only by a Lead rollover: the old Lead names its successor, the new one its
+# predecessor. The web makes a session with a successor read-only and links onward.
+LEAD_SUCCESSOR_LABEL_KEY = "omnigent.project.successor_session"
+LEAD_PREDECESSOR_LABEL_KEY = "omnigent.project.predecessor_session"
 _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     CREATED_BY_SESSION_LABEL_KEY,
+    # A fork of a Lead is a session of its own, not a step in its rollovers.
+    LEAD_SUCCESSOR_LABEL_KEY,
+    LEAD_PREDECESSOR_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,

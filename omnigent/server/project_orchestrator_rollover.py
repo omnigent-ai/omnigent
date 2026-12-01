@@ -26,6 +26,7 @@ from starlette.requests import Request
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.stores.conversation_store import LEAD_PREDECESSOR_LABEL_KEY, LEAD_SUCCESSOR_LABEL_KEY
 from omnigent.util.uuid import normalize_uuid
 
 if TYPE_CHECKING:
@@ -38,8 +39,8 @@ ROLLOVER_EVENT_TYPE = "rollover_orchestrator"
 ORCHESTRATOR_ALIAS = "orchestrator"
 # Names that address the project's router, the Lead unless the owner chose another.
 ROUTER_ALIASES = frozenset({ORCHESTRATOR_ALIAS, "lead"})
-SUCCESSOR_LABEL_KEY = "omnigent.project.successor_session"
-PREDECESSOR_LABEL_KEY = "omnigent.project.predecessor_session"
+SUCCESSOR_LABEL_KEY = LEAD_SUCCESSOR_LABEL_KEY
+PREDECESSOR_LABEL_KEY = LEAD_PREDECESSOR_LABEL_KEY
 ROLLOVER_CONFIG_KEY = "orchestrator_rollover"
 
 _IDLE_POLL_S = 2.0

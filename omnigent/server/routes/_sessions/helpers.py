@@ -11440,6 +11440,8 @@ def _reject_server_reserved_label_seed(
     from omnigent.stores.conversation_store import (
         CREATED_BY_SESSION_LABEL_KEY,
         FAMILY_PIN_LABEL_PREFIX,
+        LEAD_PREDECESSOR_LABEL_KEY,
+        LEAD_SUCCESSOR_LABEL_KEY,
         SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
         SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
         SCHEDULED_TASK_LAUNCH_LABEL_KEY,
@@ -11476,6 +11478,9 @@ def _reject_server_reserved_label_seed(
         SLACK_RESPONDER_LABEL_KEY,
         # Picks which role's memory a Slack responder may read.
         SLACK_RESPONDER_ROLE_LABEL_KEY,
+        # Make a session read-only, linking to another, as a rolled-over Lead.
+        LEAD_SUCCESSOR_LABEL_KEY,
+        LEAD_PREDECESSOR_LABEL_KEY,
     ):
         if key in labels:
             raise OmnigentError(
