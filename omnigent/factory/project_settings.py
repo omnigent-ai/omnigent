@@ -70,7 +70,8 @@ class SqlAlchemyFactorySettingsStore:
         """Merge *changes* into the project's Factory settings; a ``None`` value removes a key.
 
         Only the project's owner may change a key outside :data:`NON_OWNER_SETTINGS`,
-        checked against the locked row; callers check the actor's access to the rest.
+        checked against the locked row's ``user_id``, never a level, so a Manager can't;
+        callers check the actor's access to the rest.
         Turning ``enabled`` on also creates the project's Lead when it has none, in the
         same transaction.
 

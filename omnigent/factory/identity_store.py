@@ -61,6 +61,7 @@ SESSION_OVERRIDE_KEYS = _STRING_OVERRIDES | {
     "terminal_launch_args",
 }
 #: Keys that choose what runs with the owner's credentials, so only the owner sets them.
+#: Owner-only rules compare ``projects.user_id``, never a level: a Manager holds MANAGE too.
 OWNER_ONLY_OVERRIDE_KEYS = frozenset(
     {"agent_id", "harness", "permission_mode", "terminal_launch_args"}
 )
@@ -195,6 +196,7 @@ def _locked_project(session: Session, project_id: str) -> SqlProject:
 
 
 def _require_owner(project: SqlProject, actor_user_id: str | None, action: str) -> None:
+    """Refuse anyone but the owner (``projects.user_id``), Managers included."""
     if project.user_id != actor_user_id:
         raise OmnigentError(f"Only the project owner can {action}", code=ErrorCode.FORBIDDEN)
 
