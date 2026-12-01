@@ -19,12 +19,15 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.background_session_titles import BackgroundTitleRequest
+from omnigent.server.routes._sessions.helpers import _persist_external_session_title
+from omnigent.server.schemas import SessionEventInput
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store import MANUAL_TITLE_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
-from tests.server.helpers import create_test_agent
+from tests.server.helpers import create_test_agent, start_session_stream_collector
 
 pytestmark = pytest.mark.asyncio
 
@@ -245,6 +248,31 @@ async def test_agent_rename_keeps_terminal_rename(
     generator.assert_not_awaited()
     snapshot = SqlAlchemyConversationStore(db_uri).get_conversation(title_session.id)
     assert snapshot is not None and snapshot.title == terminal_title
+
+
+async def test_terminal_rename_publishes_title_read_before_a_concurrent_rename(
+    title_session: Conversation, db_uri: str
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    earlier_read = store.get_conversation(title_session.id)
+    assert earlier_read is not None
+    store.update_conversation(title_session.id, title="Renamed elsewhere")
+    collector = await start_session_stream_collector(title_session.id)
+    try:
+        await _persist_external_session_title(
+            title_session.id,
+            earlier_read,
+            SessionEventInput(type="external_session_title", data={"title": earlier_read.title}),
+            store,
+        )
+        event = await collector.next_event()
+    finally:
+        await collector.stop()
+
+    assert (event["type"], event["title"]) == ("session.title", earlier_read.title)
+    stored = store.get_conversation(title_session.id)
+    assert stored is not None and stored.title == earlier_read.title
+    assert stored.labels.get(MANUAL_TITLE_LABEL_KEY) == "true"
 
 
 @pytest.mark.parametrize("length", [150, 250])

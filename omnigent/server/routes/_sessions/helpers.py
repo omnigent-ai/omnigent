@@ -2804,8 +2804,7 @@ async def _persist_external_session_title(
 
     No-ops (no write, no event) when the title already matches and is
     marked manual, so a forwarder that re-sends after a cursor rewind, or
-    a rename echoing back a name the web UI just set, costs nothing. A
-    matching title that is not yet marked gets only the mark, with no event.
+    a rename echoing back a name the web UI just set, costs nothing.
 
     Declined for child sessions, whose titles are structural rather than
     display text: ``sys_session_send`` writes them as ``"<agent>:<label>"``
@@ -2846,8 +2845,7 @@ async def _persist_external_session_title(
         )
     if conv.parent_conversation_id is not None:
         return
-    title_changed = conv.title != title
-    if not title_changed and conv.labels.get(MANUAL_TITLE_LABEL_KEY) == "true":
+    if conv.title == title and conv.labels.get(MANUAL_TITLE_LABEL_KEY) == "true":
         return
     await asyncio.to_thread(
         conversation_store.update_conversation_with_changes,
@@ -2855,8 +2853,6 @@ async def _persist_external_session_title(
         title=title,
         label_updates={MANUAL_TITLE_LABEL_KEY: "true"},
     )
-    if not title_changed:
-        return
     event = SessionTitleEvent(
         type="session.title",
         conversation_id=session_id,
