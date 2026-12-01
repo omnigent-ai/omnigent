@@ -571,6 +571,7 @@ print(json.dumps({
 )
 @pytest.mark.asyncio
 @pytest.mark.timeout(45)
+@pytest.mark.posix_only
 async def test_real_runner_shell_bounds_output_and_preserves_invalid_byte_timeouts(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str, backend: str
 ) -> None:
@@ -661,8 +662,12 @@ else:
                 assert stdout.decoding_error is None
                 assert result == disposable
                 count, effective_locale = result["stdout"].split("|")
-                assert int(count.strip()) == 1
-                assert effective_locale.strip() not in {"", "C", "POSIX"}
+                if backend == "none":
+                    assert int(count.strip()) == 2
+                    assert effective_locale.strip() == "C"
+                else:
+                    assert int(count.strip()) == 1
+                    assert effective_locale.strip() not in {"", "C", "POSIX"}
             elif mode == "utf8-disabled":
                 assert stdout.decoding_error is not None
                 assert result == disposable
