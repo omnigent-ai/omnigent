@@ -217,16 +217,20 @@ async def test_agent_rename_keeps_manually_set_title(
     assert snapshot is not None and snapshot.title == "My login investigation"
 
 
+@pytest.mark.parametrize("terminal_title", ["Renamed in terminal", None])
 async def test_agent_rename_keeps_terminal_rename(
     title_app: FastAPI,
     title_client: httpx.AsyncClient,
     title_session: Conversation,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    terminal_title: str | None,
 ) -> None:
+    # None renames to the current title, which still marks it as chosen.
+    terminal_title = terminal_title or title_session.title
     mirrored = await title_client.post(
         f"/v1/sessions/{title_session.id}/events",
-        json={"type": "external_session_title", "data": {"title": "Renamed in terminal"}},
+        json={"type": "external_session_title", "data": {"title": terminal_title}},
     )
     assert mirrored.status_code in (200, 202), mirrored.text
     generator = AsyncMock(return_value="sep-13-PR-123-resolve-conflict")
@@ -236,9 +240,11 @@ async def test_agent_rename_keeps_terminal_rename(
         f"/v1/sessions/{title_session.id}/agent-title", json={"title": "Resolve PR 123 conflict"}
     )
 
+    assert response.status_code == 200, response.text
     assert response.json() == {"renamed": False, "title": None, "reason": "manual_title"}
+    generator.assert_not_awaited()
     snapshot = SqlAlchemyConversationStore(db_uri).get_conversation(title_session.id)
-    assert snapshot is not None and snapshot.title == "Renamed in terminal"
+    assert snapshot is not None and snapshot.title == terminal_title
 
 
 @pytest.mark.parametrize("length", [150, 250])
