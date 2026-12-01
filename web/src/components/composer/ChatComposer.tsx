@@ -103,7 +103,7 @@ export type EngineComposerInput = Omit<ComposerInputProps, "onKeyDown"> & {
 };
 
 /** The engine a ChatComposer renders, for the inputs inside it (the tail and quote blocks). */
-const ComposerEngineContext = createContext<ComposerInputEngine>("textarea");
+export const ComposerEngineContext = createContext<ComposerInputEngine>("textarea");
 
 type ChatComposerInputProps =
   | {
@@ -113,6 +113,7 @@ type ChatComposerInputProps =
       draftKey?: undefined;
       activeInputId?: undefined;
       onActiveInputChange?: undefined;
+      onRenderedEngineChange?: undefined;
     }
   | {
       /** The engine to switch to; the composer hands off once that is safe. */
@@ -126,12 +127,15 @@ type ChatComposerInputProps =
       activeInputId?: string | null;
       /** The active input, on its new engine, after a switch. */
       onActiveInputChange?: (target: ComposerTextTarget) => void;
+      /** The engine rendered, told at mount and in the commit of each switch. */
+      onRenderedEngineChange?: (engine: ComposerInputEngine) => void;
     };
 
 type ChatComposerProps = ChatComposerBaseProps & ChatComposerInputProps;
 
 interface ChatComposerBaseProps extends Omit<ComponentPropsWithoutRef<"div">, "children"> {
-  appearance?: "default" | "glass";
+  /** `panel` fills a window that is itself the card: no border, the input grows, actions at the foot. */
+  appearance?: "default" | "glass" | "panel";
   /** Attachments, mentions, or feedback that need the expanded mobile layout. */
   hasContent?: boolean;
   keyboard: {
@@ -154,6 +158,14 @@ interface ChatComposerBaseProps extends Omit<ComponentPropsWithoutRef<"div">, "c
   };
 }
 
+/** The card's own surface for each appearance; a panel has none, since its window is the card. */
+const COMPOSER_SURFACE_CLASS = {
+  panel: "min-h-0 flex-1",
+  glass: "isolate rounded-[20px] border-0 bg-transparent md:min-h-[105px]",
+  default:
+    "composer-reference-surface rounded-2xl border transition-shadow duration-150 hover:shadow-[var(--composer-shadow)] has-[[data-composer-input]:focus]:shadow-[var(--composer-shadow)] md:min-h-[105px]",
+} as const;
+
 export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(function ChatComposer(
   {
     appearance = "default",
@@ -165,6 +177,7 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
     draftKey,
     activeInputId,
     onActiveInputChange,
+    onRenderedEngineChange,
     keyboard,
     slots,
     actions,
@@ -188,7 +201,7 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
   const renderedEngine = useComposerEngineHandoff(
     engine === "codemirror" && chunkReady ? "codemirror" : "textarea",
     rootRef,
-    { dictating, draftKey, activeInputId, onActiveInputChange },
+    { dictating, draftKey, activeInputId, onActiveInputChange, onRenderedEngineChange },
   );
   const [focusWithin, setFocusWithin] = useState(false);
   const [uncontrolledValue, setUncontrolledValue] = useState(input.defaultValue ?? "");
@@ -198,10 +211,13 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
     Boolean(slots?.inputPrefix) ||
     String(input.value ?? uncontrolledValue).length > 0;
   const needsHintPlaceholder = input.placeholder === "" && Boolean(slots?.inputHint);
+  const panel = appearance === "panel";
   // Shared by both input paths: one row on mobile, and the label as a hint-only placeholder.
+  // In a panel the input takes all the height its area has, and the area scrolls.
   const inputLayout = {
     rows: input.rows ?? (isMobile ? 1 : undefined),
     placeholder: isMobile && needsHintPlaceholder ? input["aria-label"] : input.placeholder,
+    ...(panel && { className: cn(input.className, "max-h-none flex-1") }),
   };
   const trackUncontrolled = (value: string) => {
     if (input.value === undefined) setUncontrolledValue(value);
@@ -217,13 +233,8 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
       data-composer-card
       data-mobile-composer={isMobile ? (expanded ? "expanded" : "collapsed") : undefined}
       data-composer-hint-placeholder={needsHintPlaceholder || undefined}
-      className={cn(
-        "relative flex w-full flex-col rounded-2xl md:min-h-[105px]",
-        appearance === "glass"
-          ? "isolate rounded-[20px] border-0 bg-transparent"
-          : "composer-reference-surface border transition-shadow duration-150 hover:shadow-[var(--composer-shadow)] has-[[data-composer-input]:focus]:shadow-[var(--composer-shadow)]",
-        className,
-      )}
+      data-composer-appearance={panel ? "panel" : undefined}
+      className={cn("relative flex w-full flex-col", COMPOSER_SURFACE_CLASS[appearance], className)}
       {...props}
       onFocusCapture={(event) => {
         // Header controls bubble through React portals outside this card.
@@ -242,11 +253,16 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
         onBlurCapture?.(event);
       }}
     >
-      {appearance === "glass" && <OmniGlassSurface borderRadius={20} className="-z-10" />}
+      {appearance === "glass" && (
+        <OmniGlassSurface variant="composer" borderRadius={20} className="-z-10" />
+      )}
       {slots?.beforeInput}
       <ComposerInputArea
         data-composer-input-area
-        className={slots?.inputPrefix ? "max-h-[320px] overflow-y-auto" : undefined}
+        className={cn(
+          panel && "flex min-h-0 flex-1 flex-col overflow-y-auto",
+          !panel && slots?.inputPrefix && "max-h-[320px] overflow-y-auto",
+        )}
       >
         <ComposerEngineContext.Provider value={renderedEngine}>
           {slots?.inputPrefix}
@@ -270,6 +286,7 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
                 ...input,
                 ...inputLayout,
                 inputId: input.inputId ?? COMPOSER_TAIL_INPUT_ID,
+                ...(panel && { heightMode: "unbounded" as const }),
                 onChange: (event) => {
                   trackUncontrolled(event.currentTarget.value);
                   input.onChange?.(event);
@@ -282,7 +299,12 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
         {slots?.inputHint}
       </ComposerInputArea>
       {slots?.attachments}
-      <ComposerActionRow ref={actionRowRef} data-composer-actions data-testid={actions.testId}>
+      <ComposerActionRow
+        ref={actionRowRef}
+        data-composer-actions
+        data-testid={actions.testId}
+        className={panel ? "shrink-0 border-t border-border py-2" : undefined}
+      >
         {/* Zero-height width probe: resize-observed instead of the row itself,
             whose height the collapse verdict can change. */}
         <div ref={actionWidthRef} className="absolute inset-x-0 top-0 h-0" />
@@ -494,6 +516,7 @@ export function ComposerEngineInput({
     className,
     mentionTokens,
     commandToken,
+    replyQuotes,
     autoFocus,
     ...rest
   } = input;
@@ -520,6 +543,7 @@ export function ComposerEngineInput({
         heightMode={heightMode}
         mentionTokens={mentionTokens}
         commandToken={commandToken}
+        replyQuotes={replyQuotes}
         autoFocus={autoFocusOnMount}
         onKeyDown={handleKeyDown}
       />

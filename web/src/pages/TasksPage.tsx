@@ -26,17 +26,25 @@ import { PageScroll } from "@/components/PageScroll";
 import { PermissionsModal } from "@/components/PermissionsModal";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { showToast } from "@/components/ui/toast";
 import { useOmnigentAnalytics, useOmnigentPageView } from "@/lib/analytics";
 import { CreateScheduledTaskDialog } from "@/components/scheduled/CreateScheduledTaskDialog";
+import { AutomationListPaletteCommands } from "@/components/scheduled/automationListPaletteCommands";
 import { AutomationsIntro } from "@/components/scheduled/AutomationsIntro";
 import { ScheduledTaskRow } from "@/components/scheduled/ScheduledTaskRow";
 import { AUTOMATION_TEMPLATES } from "@/components/scheduled/automationTemplates";
 import { SESSION_LINK_ID_PLACEHOLDER } from "@/components/scheduled/triggerTemplates";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
-import { useNavigate, useRebasePath, useSearchParams } from "@/lib/routing";
+import { useNavigate, useRebasePath, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { getShareableSessionLink } from "@/lib/shareLink";
 import {
   useCloneScheduledTask,
@@ -70,9 +78,17 @@ const FILTER_TABS: { value: FilterTab; label: string }[] = [
   { value: "paused", label: "Paused" },
 ];
 
+type SortOrder = "next_run" | "name";
+
+const SORT_OPTIONS: { value: SortOrder; label: string }[] = [
+  { value: "next_run", label: "Next run" },
+  { value: "name", label: "Name" },
+];
+
 /**
- * The tasks matching the search and Active/Paused filter: ACTIVE first by soonest
- * next run, PAUSED last by name. The server's next run is authoritative (it counts
+ * The tasks matching the search and Active/Paused filter. Sorted by `name`, every
+ * row is alphabetical regardless of state. Sorted by `next_run` (the default):
+ * ACTIVE first by soonest next run, PAUSED last by name. The server's next run is authoritative (it counts
  * COUNT from the task's creation, which the client can't); the local estimate is
  * only a fallback. Active rows with no computable next run sort after the rest.
  */
@@ -80,6 +96,7 @@ function filterAndSortTasks(
   tasks: ScheduledTask[],
   search: string,
   filter: FilterTab,
+  sort: SortOrder = "next_run",
 ): ScheduledTask[] {
   const q = search.trim().toLowerCase();
   const matches = tasks.filter((t) => {
@@ -88,6 +105,9 @@ function filterAndSortTasks(
     if (q && !t.name.toLowerCase().includes(q)) return false;
     return true;
   });
+  if (sort === "name") {
+    return matches.slice().sort((a, b) => a.name.localeCompare(b.name));
+  }
   const nextRunByTaskId = new Map(
     matches
       .filter((t) => t.state === "active")
@@ -129,6 +149,7 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
 
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<FilterTab>("all");
+  const [sort, setSort] = useState<SortOrder>("next_run");
   const [manualOpen, setManualOpen] = useState(false);
   const [editingTask, setEditingTask] = useState<ScheduledTask | null>(null);
   // Kept after closing so the dialog can animate out.
@@ -136,9 +157,16 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
   const [shareOpen, setShareOpen] = useState(false);
   const viewerId = useViewerId();
   const [templateId, setTemplateId] = useState<string | null>(null);
+  // A link (from a gadget, say) that opens New automation filled in.
+  const [linkedDraft, setLinkedDraft] = useState<{
+    name: string;
+    prompt: string;
+    schedule?: string;
+  } | null>(null);
   const selectedTemplate = AUTOMATION_TEMPLATES.find((template) => template.id === templateId);
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
+  const replaceSearchParams = useReplaceSearchParams();
   const info = useServerInfo();
   const sharedListAvailable = sharedAutomationsListed(info);
   const requestedViewParam = searchParams.get("view");
@@ -175,7 +203,25 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
       : "Automation templates are not available on this server. You can still create an automation from scratch.";
   const sessionLink = getShareableSessionLink(SESSION_LINK_ID_PLACEHOLDER, rebasePath);
 
+  // `?new=1&name=…&prompt=…&schedule=<RRULE>` opens New automation filled in, for review.
+  useEffect(() => {
+    if (searchParams.get("new") !== "1") return;
+    setLinkedDraft({
+      name: searchParams.get("name") ?? "",
+      prompt: searchParams.get("prompt") ?? "",
+      schedule: searchParams.get("schedule") ?? undefined,
+    });
+    setTemplateId(null);
+    setEditingTask(null);
+    setManualOpen(true);
+    // Consume the link once, so closing the dialog doesn't reopen it.
+    const remaining = new URLSearchParams(searchParams);
+    for (const key of ["new", "name", "prompt", "schedule"]) remaining.delete(key);
+    replaceSearchParams(remaining);
+  }, [searchParams, replaceSearchParams]);
+
   function openManual() {
+    setLinkedDraft(null);
     setTemplateId(null);
     setEditingTask(null);
     setManualOpen(true);
@@ -183,6 +229,7 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
 
   function openFromTemplate(id: string) {
     trackClick(`tasks.template.${id}`, "button");
+    setLinkedDraft(null);
     setTemplateId(id);
     setEditingTask(null);
     setManualOpen(true);
@@ -207,22 +254,23 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
   function handleManualOpenChange(next: boolean) {
     setManualOpen(next);
     if (!next) {
+      setLinkedDraft(null);
       setTemplateId(null);
       setEditingTask(null);
     }
   }
 
   const filtered = useMemo(
-    () => filterAndSortTasks(tasks ?? [], search, filter),
-    [tasks, search, filter],
+    () => filterAndSortTasks(tasks ?? [], search, filter, sort),
+    [tasks, search, filter, sort],
   );
   const sharedTasks = useMemo(
     () => sharedQuery.data?.pages.flatMap((page) => page.tasks) ?? [],
     [sharedQuery.data],
   );
   const sharedFiltered = useMemo(
-    () => filterAndSortTasks(sharedTasks, search, filter),
-    [sharedTasks, search, filter],
+    () => filterAndSortTasks(sharedTasks, search, filter, sort),
+    [sharedTasks, search, filter, sort],
   );
   const {
     hasNextPage: sharedHasMore,
@@ -323,6 +371,8 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
         trackClick(`tasks.filter_${value}`, "button");
         setFilter(value);
       }}
+      sort={sort}
+      onSortChange={setSort}
       showFilters={hasAny}
     />
   );
@@ -331,8 +381,9 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
     <CreateScheduledTaskDialog
       open={manualOpen}
       onOpenChange={handleManualOpenChange}
-      initialName={selectedTemplate?.prefill.name}
-      initialPrompt={selectedTemplate?.prefill.prompt}
+      initialName={linkedDraft?.name ?? selectedTemplate?.prefill.name}
+      initialPrompt={linkedDraft?.prompt ?? selectedTemplate?.prefill.prompt}
+      initialSchedule={linkedDraft?.schedule}
       initialTrigger={selectedTemplate?.trigger}
       initialTemplateId={selectedTemplate?.id}
       sessionLink={sessionLink}
@@ -567,22 +618,50 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
           onOpenChange={setShareOpen}
         />
       )}
+      {isFeatureEnabled(info, "quick_pick_palette") && (
+        <AutomationListPaletteCommands
+          view={view}
+          tasks={tasks}
+          loadFailed={isError}
+          filter={filter}
+          busyTaskId={busyId}
+          canShare={(task) => canShareAutomation(info, viewerId, task.ownerUserId)}
+          shareDisabledReason={(task) => automationShareDisabledReason(info, task)}
+          cloneAvailable={cloneAvailable}
+          handlers={{
+            newAutomation: openManual,
+            changeFilter: setFilter,
+            runNow: handleRunNow,
+            edit: handleEdit,
+            share: handleShare,
+            clone: handleClone,
+            pauseToggle: handlePauseToggle,
+          }}
+        />
+      )}
     </PageScroll>
   );
 }
 
-/** The search box and, once there are tasks, the All / Active / Paused filter. */
+/**
+ * The search box and, once there are tasks, the All / Active / Paused filter and
+ * the Next run / Name sort order.
+ */
 function TaskListControls({
   search,
   onSearchChange,
   filter,
   onFilterChange,
+  sort,
+  onSortChange,
   showFilters,
 }: {
   search: string;
   onSearchChange: (value: string) => void;
   filter: FilterTab;
   onFilterChange: (value: FilterTab) => void;
+  sort: SortOrder;
+  onSortChange: (value: SortOrder) => void;
   showFilters: boolean;
 }) {
   return (
@@ -599,24 +678,48 @@ function TaskListControls({
         />
       </div>
       {showFilters && (
-        <div aria-label="Filter automations" className="flex items-center gap-1">
-          {FILTER_TABS.map((tab) => (
-            <button
-              key={tab.value}
-              type="button"
-              aria-pressed={filter === tab.value}
-              data-testid={`tasks-filter-${tab.value}`}
-              onClick={() => onFilterChange(tab.value)}
-              className={cn(
-                "rounded-md px-3 py-1 text-ui font-medium transition-colors",
-                filter === tab.value
-                  ? "bg-muted text-foreground"
-                  : "text-muted-foreground hover:bg-muted/50 hover:text-foreground",
-              )}
-            >
-              {tab.label}
-            </button>
-          ))}
+        <div className="flex items-center justify-between gap-2">
+          <div aria-label="Filter automations" className="flex items-center gap-1">
+            {FILTER_TABS.map((tab) => (
+              <button
+                key={tab.value}
+                type="button"
+                aria-pressed={filter === tab.value}
+                data-testid={`tasks-filter-${tab.value}`}
+                onClick={() => onFilterChange(tab.value)}
+                className={cn(
+                  "rounded-md px-3 py-1 text-ui font-medium transition-colors",
+                  filter === tab.value
+                    ? "bg-muted text-foreground"
+                    : "text-muted-foreground hover:bg-muted/50 hover:text-foreground",
+                )}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+          <Select
+            value={sort}
+            onValueChange={(value) => onSortChange(value as SortOrder)}
+            componentId="tasks.sort"
+            valueHasNoPii
+          >
+            <SelectTrigger size="sm" aria-label="Sort automations" data-testid="tasks-sort">
+              <span className="text-muted-foreground">Sort:</span>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent align="end" position="popper">
+              {SORT_OPTIONS.map((option) => (
+                <SelectItem
+                  key={option.value}
+                  value={option.value}
+                  data-testid={`tasks-sort-${option.value}`}
+                >
+                  {option.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
         </div>
       )}
     </div>
