@@ -381,6 +381,34 @@ describe("createScheduledTask", () => {
     expect(bodies[1]).not.toHaveProperty("project_id");
   });
 
+  it("sends a saved workflow in place of a prompt, and reads it back", async () => {
+    const workflowId = "0123456789abcdef0123456789abcdef";
+    fetchMock.mockResolvedValue(
+      mockResponse({ ...TASK_WIRE, workflow_id: workflowId, workflow_details: "Only bugs" }),
+    );
+    const created = await createScheduledTask({
+      name: "n",
+      rrule: "FREQ=DAILY",
+      agentId: "ag_1",
+      workflowId,
+      workflowDetails: "Only bugs",
+    });
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(body).not.toHaveProperty("prompt");
+    expect(body).toMatchObject({ workflow_id: workflowId, workflow_details: "Only bugs" });
+    expect(created).toMatchObject({ workflowId, workflowDetails: "Only bugs" });
+  });
+
+  it("sends notifications only when they are off", async () => {
+    fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
+    const base = { name: "n", prompt: "p", rrule: "FREQ=DAILY", agentId: "ag_1" };
+    await createScheduledTask({ ...base, notifications: false });
+    await createScheduledTask({ ...base, notifications: true });
+    const bodies = fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body));
+    expect(bodies[0].notifications).toBe(false);
+    expect(bodies[1]).not.toHaveProperty("notifications");
+  });
+
   it("sends picked MCP services and omits an empty pick", async () => {
     fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
     const base = { name: "n", prompt: "p", rrule: "FREQ=DAILY", agentId: "ag_1" };
@@ -393,6 +421,17 @@ describe("createScheduledTask", () => {
 });
 
 describe("updateScheduledTask", () => {
+  it("stops running a saved workflow with an explicit null, and leaves it when omitted", async () => {
+    fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
+    await updateScheduledTask("st_1", { workflowId: null, prompt: "Summarize" });
+    await updateScheduledTask("st_1", { workflowDetails: "Only bugs" });
+    await updateScheduledTask("st_1", { workflowDetails: null });
+    const bodies = fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body));
+    expect(bodies[0]).toEqual({ workflow_id: null, prompt: "Summarize" });
+    expect(bodies[1]).toEqual({ workflow_details: "Only bugs" });
+    expect(bodies[2]).toEqual({ workflow_details: null });
+  });
+
   it.each([undefined, null, 2.5])(
     "preserves, clears, or sets the cost limit (%s)",
     async (maxCostUsd) => {
@@ -649,6 +688,20 @@ describe("random worktree setting", () => {
     const task = await updateScheduledTask("st_1", { baseBranch });
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ base_branch: baseBranch });
     expect(task.baseBranch).toBe(baseBranch);
+  });
+});
+
+describe("notifications setting", () => {
+  it.each([false, true])("round trips an explicit %s update", async (notifications) => {
+    fetchMock.mockResolvedValueOnce(mockResponse({ ...TASK_WIRE, notifications }));
+    const task = await updateScheduledTask("st_1", { notifications });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ notifications });
+    expect(task.notifications).toBe(notifications);
+  });
+
+  it("reads a server that omits the field as notifications on", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
+    expect((await updateScheduledTask("st_1", {})).notifications).toBe(true);
   });
 });
 

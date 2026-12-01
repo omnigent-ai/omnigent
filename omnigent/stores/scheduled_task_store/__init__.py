@@ -11,7 +11,7 @@ import builtins
 import json
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -149,9 +149,11 @@ class ScheduledTaskStore(ABC):
         permission_mode: str | None = None,
         mcp_services: tuple[str, ...] = (),
         max_cost_usd: float | None = None,
+        notifications: bool = True,
         session_mode: str = "new",
         session_id: str | None = None,
         source_session_id: str | None = None,
+        workflow_id: str | None = None,
         workspace: str | None = None,
         base_branch: str | None = None,
         host_id: str | None = None,
@@ -182,12 +184,16 @@ class ScheduledTaskStore(ABC):
             (Claude Code), e.g. ``"acceptEdits"``.
         :param mcp_services: MCP service names every fired session starts with.
         :param max_cost_usd: Optional per-firing cost budget in USD.
+        :param notifications: Whether the sessions the task's runs start notify
+            ``user_id``; ``False`` starts them muted.
         :param session_mode: ``"new"`` (default) starts a new session per
             firing; ``"continue"`` sends each firing's prompt into one session.
         :param session_id: The existing session a ``"continue"`` task sends
             its prompt to; ``None`` lets its first firing create one.
         :param source_session_id: The session each firing's new session starts
             as a copy of, or ``None`` for runs that start empty.
+        :param workflow_id: The saved workflow every run starts as a run of, or
+            ``None`` for a task saved without one.
         :param workspace: Runner start path (source repo / working dir).
         :param host_id: The connected host to pin the run to.
         :param project_id: First-class project each fired session is filed
@@ -201,9 +207,12 @@ class ScheduledTaskStore(ABC):
             act as the owner when the task fires; never a credential.
         :param first_run_at: Epoch seconds the first run must fall at, checked
             against the schedule computed from the task's recorded creation timestamp, in
-            the same write. ``None`` skips the check.
-        :param kind: ``"automation"`` (default), or ``"reminder"`` for a one-time
-            (``COUNT=1``) task that continues ``session_id``.
+            the same write. ``None`` skips the check. A timer requires it and saves it as
+            its next run as given.
+        :param kind: ``"automation"`` (default), ``"reminder"`` for a one-time
+            (``COUNT=1``) task that continues ``session_id``, or ``"timer"`` for a
+            ``sys_timer_set`` wake into ``session_id`` (see
+            :func:`omnigent.server.scheduled.schedule.timer_rule`).
         :param schedule_anchor: Epoch seconds recorded as the task's creation
             timestamp, which anchors its interval phase and ``COUNT``; ``None`` uses
             now. A copy passes its original's so it runs on the same occurrences.
@@ -212,7 +221,8 @@ class ScheduledTaskStore(ABC):
         :raises ScheduledTaskFirstRunMismatchError: If ``first_run_at`` is set and
             the first run differs; nothing is saved.
         :raises ValueError: If ``state`` or ``kind`` is not a recognized value, or a
-            reminder's rule, session mode or session doesn't fit one.
+            reminder's rule, session mode or session doesn't fit one, or a timer has no
+            session or first run time.
         """
         ...
 
@@ -244,12 +254,15 @@ class ScheduledTaskStore(ABC):
         *,
         owner_user_id: str | None = None,
         exclude_agent_ids: frozenset[str] = frozenset(),
+        kinds: Collection[str] | None = None,
     ) -> list[ScheduledTask]:
         """
         List non-deleted scheduled tasks ordered by ``created_at ASC, id ASC``.
 
         :param owner_user_id: When given, return only tasks owned by this user.
         :param exclude_agent_ids: Leave out tasks bound to these agents.
+        :param kinds: When given, return only tasks of these kinds, e.g.
+            ``("automation",)``; ``None`` returns every kind.
         :returns: List of :class:`ScheduledTask` instances.
         """
         ...
@@ -326,8 +339,10 @@ class ScheduledTaskStore(ABC):
         permission_mode: str | None = _UNSET,
         mcp_services: tuple[str, ...] | None = None,
         max_cost_usd: float | None = _UNSET,
+        notifications: bool | None = None,
         session_mode: str | None = None,
         session_id: str | None = _UNSET,
+        workflow_id: str | None = _UNSET,
         workspace: str | None = _UNSET,
         base_branch: str | None = _UNSET,
         host_id: str | None = _UNSET,
@@ -342,14 +357,13 @@ class ScheduledTaskStore(ABC):
         """
         Update mutable fields of a task.
 
-        Most parameters use ``None`` to mean "leave unchanged". For the per-task
-        overrides (``model_override``, ``reasoning_effort``,
-        ``permission_mode``), ``base_branch``, ``host_id``, ``project_id``, ``max_cost_usd``,
-        ``session_id``, and ``last_run_conversation_id``, the sentinel default means
-        "not provided / leave unchanged"; passing ``None`` explicitly sets the column to NULL —
-        so resetting an override to the agent default actually clears it (e.g.
-        turning a set ``bypassPermissions`` back off), and clearing a host
-        binding or nulling out a deleted last-run conversation.
+        Most parameters use ``None`` to mean "leave unchanged". For the per-task overrides
+        (``model_override``, ``reasoning_effort``, ``permission_mode``), ``base_branch``,
+        ``host_id``, ``project_id``, ``max_cost_usd``, ``session_id``, ``workflow_id``, and
+        ``last_run_conversation_id``, the sentinel default means "not provided / leave unchanged";
+        passing ``None`` explicitly sets the column to NULL — so resetting an override to the agent
+        default actually clears it (e.g. turning a set ``bypassPermissions`` back off), and
+        clearing a host binding or nulling out a deleted last-run conversation.
 
         Passing ``rrule`` updates the recurring trigger; ``None``
         leaves it unchanged. ``mcp_services`` replaces the task's MCP services

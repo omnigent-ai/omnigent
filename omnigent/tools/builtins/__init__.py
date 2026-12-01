@@ -36,6 +36,7 @@ from omnigent.tools.builtins.async_inbox import (
     SysCancelAsyncTool,
     SysReadInboxTool,
 )
+from omnigent.tools.builtins.gadgets import GADGET_TOOLS
 from omnigent.tools.builtins.journal import (
     SysJournalReadTool,
     SysJournalWriteNoteTool,
@@ -97,6 +98,7 @@ from omnigent.tools.builtins.web_search import WebSearchTool
 
 __all__ = [
     "BUILTIN_NAMES",
+    "GADGET_TOOLS",
     "INSTANTIABLE_BUILTINS",
     "ListCommentsTool",
     "LoadSkillTool",
@@ -269,11 +271,11 @@ _BUILTIN_REGISTRY: dict[str, _BuiltinFactory | None] = {
     "web_fetch": None,
     "list_comments": None,
     "update_comment": None,
-    # Session file tools: auto-registered by ``ToolManager._register_file_tools``
-    # unless the spec sets ``tool_groups.files: false``.
-    "sys_upload_file": None,
-    "sys_list_files": None,
-    "sys_download_file": None,
+    # Session file tools: registered by ``ToolManager._register_file_tools``
+    # only when the spec sets ``tool_groups.files: true``.
+    "sys_files_upload": None,
+    "sys_files_list": None,
+    "sys_files_download": None,
     # ``sys_list_models`` is auto-registered by
     # ``ToolManager._register_sub_agent_tools`` with the dispatch grant
     # and intercepted by name in the runner's tool dispatch — reserved
