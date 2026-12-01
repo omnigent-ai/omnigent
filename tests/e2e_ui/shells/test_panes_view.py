@@ -195,6 +195,56 @@ def test_split_move_between_list_and_close_panes_in_the_terminal_view(
     expect(panes.locator(_AGENT_PANE)).to_be_visible()
 
 
+# A desktop shell that hands the page its menu commands, so the journey can press Close as the
+# Mac app's ⌘W and File > Close do.
+_DESKTOP_COMMANDS = """
+window.omnigentDesktop = {
+  kind: "electron",
+  setBadgeCount: function () {},
+  notify: function () { return Promise.resolve(false); },
+  onNotificationActivated: function () { return function () {}; },
+  getServerPicker: function () { return Promise.resolve(null); },
+  switchServer: function () { return Promise.resolve(); },
+  openServerSetup: function () {},
+  onDesktopCommand: function (callback) {
+    window.__sendDesktopCommand = callback;
+    return function () {};
+  },
+  setDesktopCommandState: function () {},
+};
+"""
+
+_CLOSE = (
+    "() => window.__sendDesktopCommand({command: 'close', browserViewId: null,"
+    " closingQuits: false, quitDetail: null})"
+)
+
+
+def test_close_shuts_the_focused_split_pane_before_leaving_the_session(
+    page: Page, panes_session: tuple[str, str]
+) -> None:
+    """Close (⌘W) in a split's shell closes that pane and keeps the session; once the agent's
+    pane is alone, Close leaves the session."""
+    base_url, session_id = panes_session
+    page.add_init_script(_DESKTOP_COMMANDS)
+    _open(page, base_url, session_id, floating=True)
+    _select_view(page, "terminal")
+    panes = _main_panes(page)
+    agent = _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+    shell = _split_from(page, panes, agent)
+    expect(shell).to_be_focused(timeout=30_000)
+
+    # Once the runner reads the shell idle at its prompt, closing its pane ends it without asking.
+    wait_until_shells_read(base_url, session_id, ["idle"])
+    page.evaluate(_CLOSE)
+    expect(panes.get_by_test_id("terminal-view")).to_have_count(1, timeout=30_000)
+    expect(page).to_have_url(re.compile(f"/c/{session_id}"))
+
+    agent.focus()
+    page.evaluate(_CLOSE)
+    expect(page).not_to_have_url(re.compile(f"/c/{session_id}"), timeout=30_000)
+
+
 def test_chat_keeps_a_split_on_screen_and_splits_from_its_composer(
     page: Page, panes_session: tuple[str, str]
 ) -> None:
