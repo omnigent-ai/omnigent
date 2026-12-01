@@ -21,6 +21,13 @@ class UnlistedAccess(GrantedAccess):
         raise AssertionError("an unlisted store is never asked to list shares")
 
 
+@pytest.fixture(autouse=True)
+def _ticking_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each open a second after the last: the list orders opens by time, and ties by ID."""
+    clock = iter(range(1_000_000, 2_000_000))
+    monkeypatch.setattr(service_module.time, "time", lambda: next(clock))
+
+
 @pytest.fixture
 def unlisted(gadgets: Fixture) -> Fixture:
     gadgets.access = UnlistedAccess(gadgets.store)
@@ -135,3 +142,38 @@ def test_a_shelf_that_cant_be_written_never_fails_an_open(
     assert reader.content(kept["id"])["revision_id"]
     # The prune can't be saved, and the revoked gadget still isn't shown.
     assert [item["id"] for item in reader.shared()["items"]] == [kept["id"]]
+
+
+def test_shared_pages_without_skipping_when_one_is_revoked_between_pages(
+    unlisted: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = unlisted.service(1)
+    apps = [publish_board(owner) for _ in range(3)]
+    for app in apps:
+        unlisted.access.share(app, 2, READ)
+    reader = unlisted.service(2)
+    for app in reversed(apps):  # Opened last is listed first: A, B, C.
+        reader.content(app["id"])
+    a, b, c = (app["id"] for app in apps)
+
+    first = reader.shared(limit=1)
+    assert [item["id"] for item in first["items"]] == [a]
+    del unlisted.access.grants[person(2), a]
+    seen, cursor = [], first["next_cursor"]
+    while cursor is not None:
+        page = reader.shared(limit=1, cursor=cursor)
+        seen += [item["id"] for item in page["items"]]
+        cursor = page["next_cursor"]
+    assert seen == [b, c]
+
+
+@pytest.mark.parametrize(
+    "cursor", ["².abc", "1" * 40 + ".abc", "abc", "12.", ".abc", "12." + "a" * 70, 7]
+)
+def test_a_malformed_cursor_is_invalid_input(unlisted: Fixture, cursor: object) -> None:
+    from omnigent.stores.gadget_store import InvalidInput
+
+    with pytest.raises(InvalidInput):
+        unlisted.service(2).shared(cursor=cursor)
+    with pytest.raises(InvalidInput):
+        unlisted.service(2).templates(cursor=cursor)

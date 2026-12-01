@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import logging
 import os
 import shutil
@@ -563,8 +564,24 @@ class ClaudeNativeExecutor(Executor):
     async def _inject(self, operation: Callable[[], None]) -> None:
         """Drain cancelled delivery workers before releasing the pane's injection lock."""
         cancelled = threading.Event()
+        admitted = threading.Event()
         with cancellable_injection(cancelled):
-            worker = asyncio.create_task(asyncio.to_thread(operation))
+            context = contextvars.copy_context()
+
+        def run_admitted() -> None:
+            admitted.wait()
+            if not cancelled.is_set():
+                context.run(operation)
+
+        try:
+            # A pool can enqueue this job, then fail to start another worker.
+            # Do not type until submit has returned its future successfully.
+            worker = asyncio.get_running_loop().run_in_executor(None, run_admitted)
+        except BaseException:
+            cancelled.set()
+            raise
+        finally:
+            admitted.set()
         try:
             await asyncio.shield(worker)
         except asyncio.CancelledError:

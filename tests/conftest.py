@@ -405,6 +405,14 @@ def _forget_gadget_grants() -> Generator[None, None, None]:
 
 
 @pytest.fixture
+def restore_recursion_limit() -> Generator[None, None, None]:
+    """Undo CEL's process-wide recursion-limit change for tests that opt in."""
+    limit = sys.getrecursionlimit()
+    yield
+    sys.setrecursionlimit(limit)
+
+
+@pytest.fixture
 def frozen_recurrence_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep a slow runner from tripping the RRULE search's CPU-time limit.
 

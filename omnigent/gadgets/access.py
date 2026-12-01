@@ -8,13 +8,17 @@ and everyone else what their grants in the server's
 sessions and workflows are shared. A deployment with its own access model passes
 another implementation to ``create_app(gadget_access=...)``.
 
-"Can use as template" (:data:`TEMPLATE_ONLY`) lets a viewer make their own gadget from
-the gadget's published code without opening it: the server reads the published revision,
-and the starter collections the publisher marked, on their behalf, and nothing else. A
-store backed by folder permissions maps it to read on the code alone (the gadget's
-revisions and publication, never its records, comments, sessions or action ledger); a
-viewer with only that grant gets :data:`TEMPLATE_ONLY` from :meth:`GadgetAccess.permissions`
-and is listed by :meth:`GadgetAccess.shared_with` like any other grantee.
+"Can use as template" (:data:`TEMPLATE_ONLY`) is the only grant a gadget shared in template
+mode takes. It reaches the gadget's ``code/`` alone: its published revisions, publication and
+settings (mode, name, owner), never its metadata or ``data/``. The service reads a template by
+its template ID (:meth:`GadgetStore.template_id`, the gadget's ID in the bundled store, the
+``code/`` folder's on a store backed by folder permissions) and asks
+:meth:`GadgetAccess.can_use_template`, so such a store maps the grant to read on that folder.
+
+Nothing anyone keeps for themselves is in a gadget's files: each user's drafts, records of its
+viewer collections and gadget session are in their own files
+(:meth:`GadgetStore.user_files`), so no grant on a gadget reaches them and a store backed by
+folder permissions grants nothing on those folders.
 """
 
 from __future__ import annotations
@@ -26,13 +30,15 @@ from typing import Literal
 
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, RESERVED_USER_LOCAL
-from omnigent.server.session_sharing import LEVEL_GADGET_TEMPLATE
+from omnigent.server.session_sharing import GADGET_GRANT_LEVELS_BY_MODE, LEVEL_GADGET_TEMPLATE
 from omnigent.stores.gadget_store import Gadget, GadgetStore
 from omnigent.stores.permission_store import MAX_SHARED_GADGETS_PAGE_SIZE, PermissionStore
 
 SharedVia = Literal["user", "group"]
 # The most shared gadgets one page of a viewer's list holds.
 MAX_SHARED_GADGETS = MAX_SHARED_GADGETS_PAGE_SIZE
+# Pages of a gadget's grants the check after a share-mode change reads.
+_MODE_CHECK_PAGES = 4
 
 
 @dataclass(frozen=True)
@@ -142,6 +148,40 @@ class SharedPage:
 class GadgetAccess(ABC):
     """A deployment's access rules for gadgets. Blocking; called off the event loop."""
 
+    def has_grants(self, gadget_id: str) -> bool:
+        """Whether the gadget is shared with anyone, which a change of share mode refuses."""
+        del gadget_id
+        return False
+
+    def has_grants_outside_mode(self, gadget_id: str, mode: str) -> bool:
+        """Whether a grant on the gadget is one share mode *mode* doesn't take (in
+        :data:`GADGET_GRANT_LEVELS_BY_MODE`), checked right after a mode change is saved.
+
+        A store whose grants don't take the gadget's lifecycle lock (one backed by folder
+        permissions) can land a grant of the old mode between a mode change's check and its
+        save; the change is undone when this finds one. The default counts any grant, which
+        undoes a change that raced a grant of the new mode too, never one that raced none.
+        """
+        del mode
+        return self.has_grants(gadget_id)
+
+    def can_use_template(
+        self,
+        viewer_id: str,
+        template_id: str,
+        owner_id: str,
+        owner_registration: str | None = None,
+    ) -> bool:
+        """Whether *viewer_id* may use the gadget whose ``code/`` scope is *template_id* as a
+        template, deciding from the template ID and the owner its settings name, never from
+        the gadget's own metadata (a template grant reaches ``code/`` only).
+
+        The service lets the owner through before asking, so the default, for a deployment
+        that doesn't share gadgets, refuses everyone else.
+        """
+        del viewer_id, template_id, owner_id, owner_registration
+        return False
+
     @property
     def lists_shared(self) -> bool:
         """Whether :meth:`shared_with` can list the gadgets shared with a viewer.
@@ -211,6 +251,50 @@ class PermissionStoreGadgetAccess(GadgetAccess):
     def lists_shared(self) -> bool:
         """Grants in the permission store are listed by grantee, when it keeps any."""
         return self._grants() is not None
+
+    def has_grants(self, gadget_id: str) -> bool:
+        grants = self._grants()
+        return grants is not None and bool(grants.list_for_gadget(gadget_id, limit=1)[0])
+
+    def has_grants_outside_mode(self, gadget_id: str, mode: str) -> bool:
+        """Reads at most :data:`_MODE_CHECK_PAGES` pages of the gadget's grants; more than that
+        count as a mismatch. Grants here take the lifecycle lock, so none is expected."""
+        grants = self._grants()
+        if grants is None:
+            return False
+        allowed = GADGET_GRANT_LEVELS_BY_MODE[mode]
+        cursor: str | None = None
+        for _ in range(_MODE_CHECK_PAGES):
+            page, cursor = grants.list_for_gadget(gadget_id, after_user_id=cursor)
+            if any(grant.level not in allowed for grant in page):
+                return True
+            if cursor is None:
+                return False
+        return True
+
+    def can_use_template(
+        self,
+        viewer_id: str,
+        template_id: str,
+        owner_id: str,
+        owner_registration: str | None = None,
+    ) -> bool:
+        """The owner, or a grant at any level on the gadget the template ID names (in this
+        store, the gadget's own ID)."""
+        registrations = self._registrations([viewer_id, owner_id])
+        if viewer_id == owner_id and registrations.get(viewer_id) == owner_registration:
+            return True
+        grants = self._grants()
+        if grants is None or viewer_id == RESERVED_USER_LOCAL:
+            return False
+        if owner_id in grants.deleted_accounts([owner_id]):
+            return False
+        # Unconditional, as for ordinary access: a username registered again (None included)
+        # never inherits the deleted account's template.
+        if registrations.get(owner_id) != owner_registration:
+            return False
+        level = grants.resolve_gadget_access(grants.caller_principals(viewer_id), template_id)
+        return level is not None and level >= LEVEL_GADGET_TEMPLATE
 
     def permissions(self, viewer_id: str, gadget: Gadget) -> GadgetPermissions:
         return self.permissions_many(viewer_id, [gadget])[gadget.id]

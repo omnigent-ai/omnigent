@@ -12147,7 +12147,7 @@ async def test_native_send_rechecks_runtime_after_upload(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("filename", ["trace.gz", "clip.mp4"])
+@pytest.mark.parametrize("filename", ["trace.gz", "clip.mp4", "Screen Recording.mov"])
 @pytest.mark.parametrize(
     ("retained_history", "host_has_attachments", "status"),
     [(False, True, 409), (True, True, 202), (True, False, 409)],

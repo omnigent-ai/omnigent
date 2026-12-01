@@ -325,12 +325,17 @@ class ServerInfoResponse(BaseModel):
     automations_enabled: bool = False
     # Whether agents can post to this caller's Inbox (``/v1/inbox/items``).
     inbox_items_available: bool = False
+    # Whether ``POST /v1/inbox/items/mark-read`` marks unread items read in bounded
+    # batches; a caller repeats it with the returned cursor until that is null.
+    inbox_mark_all_read: bool = False
     # Whether the deployment offers the proactive agent to this caller; each
     # user's own on/off state is at ``GET /v1/proactive-agent/settings``.
     proactive_agent_available: bool = False
     dictation_available: bool
     # Scheduled tasks accept the optional random-worktree base ref.
     scheduled_task_worktrees: bool = True
+    # Scheduled tasks accept ``notifications``; older servers reject the field.
+    scheduled_task_notifications: bool = True
     # The archive PATCH accepts ``delete_worktree``; older servers reject it.
     archive_worktree_cleanup: bool = True
     # GET /v1/sessions accepts ``search_scope``; older servers ignore it.
@@ -338,6 +343,9 @@ class ServerInfoResponse(BaseModel):
     # PATCH stores the ``omnigent.muted`` label per viewer; older servers would
     # store it as an ordinary label every collaborator sees.
     session_mute: bool = True
+    # POST /v1/sessions stores an ``omnigent.muted`` label the same way; older
+    # servers would create the session unmuted, with a stray label.
+    session_create_mute: bool = True
     # GET /v1/sessions/projects reports ``config.muted``; older servers drop it,
     # so a saved project mute would never read back.
     project_mute: bool = True
@@ -447,6 +455,8 @@ class ServerInfoResponse(BaseModel):
     # (/v1/gadgets/templates, /v1/gadgets/{id}/from-template): needs ``gadget_sharing``.
     # Absent on older servers, which clients treat as unsupported.
     gadget_templates: bool = False
+    # Share modes and template links; absent on older servers, which offer neither.
+    gadget_template_links: bool = False
     # The server can list the gadgets shared with a viewer; without it, "Shared with you"
     # holds the gadgets the viewer has opened. Absent on older servers (clients treat it as
     # listing).
@@ -4243,9 +4253,11 @@ def create_app(
                 "installable_harnesses": installable_harnesses,
                 "dictation_available": dictation_available,
                 "scheduled_task_worktrees": True,
+                "scheduled_task_notifications": True,
                 "archive_worktree_cleanup": True,
                 "session_search_scope": True,
                 "session_mute": True,
+                "session_create_mute": True,
                 "project_mute": True,
                 "session_list_scoped_archives": True,
                 "scripted_sessions": app.state.feature_flags.enabled(Feature.SCRIPTED_SESSIONS),
@@ -4280,6 +4292,15 @@ def create_app(
                 "gadget_copy": app.state.gadgets_available(),
                 "gadget_templates": app.state.gadgets_available()
                 and stores_gadget_grants(permission_store),
+                # Share modes, template links and collection defaults (/v1/gadgets/templates/
+                # {id}, .../use, /v1/gadgets/{id}/share-mode).
+                "gadget_template_links": app.state.gadgets_available()
+                and (
+                    stores_gadget_grants(permission_store)
+                    or not isinstance(
+                        getattr(app.state, "gadget_access", None), PermissionStoreGadgetAccess
+                    )
+                ),
                 "gadget_shared_listing": getattr(app.state, "gadget_access", None) is None
                 or app.state.gadget_access.lists_shared,
                 # Something can reach the viewer as shared: grants in the permission store, or
@@ -4313,6 +4334,7 @@ def create_app(
                 "memory": app.state.memory_available(),
                 "automations_enabled": automations_enabled,
                 "inbox_items_available": app.state.inbox_items_available(),
+                "inbox_mark_all_read": app.state.inbox_items_available(),
                 "proactive_agent_available": app.state.proactive_agent_available(),
                 "automation_trigger_poll_minutes": trigger_poll_minutes,
                 "branding": branding_snapshot.config(),

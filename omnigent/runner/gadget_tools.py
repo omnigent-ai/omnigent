@@ -269,12 +269,14 @@ def _check_scopes_kept(body: dict, created: Any) -> Any:
     the revision with every collection shared; publishing it would put records meant to be
     private where every viewer reads them. Such a server answers without naming the scopes.
     """
+    if not isinstance(created, dict) or "error" in created:
+        return created
     wanted = {
         name: scope
         for name, scope in (body.get("collection_scopes") or {}).items()
         if scope == "viewer"
     }
-    if not wanted or not isinstance(created, dict) or "error" in created:
+    if not wanted:
         return created
     if created.get("collection_scopes") != wanted:
         raise _ToolError(

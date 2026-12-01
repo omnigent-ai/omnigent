@@ -7,6 +7,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SidebarDataContext } from "@/hooks/useSidebarData";
+import type * as SidebarDataModule from "@/hooks/useSidebarData";
 
 import { PULL_REQUEST_NOT_FOUND, QuickPickCommandPalette } from "./QuickPickCommandPalette";
 
@@ -17,6 +18,14 @@ vi.mock("@/lib/routing", () => ({
 }));
 vi.mock("@/lib/CapabilitiesContext", () => ({
   useServerInfo: () => ({ session_search_scope: true }),
+}));
+// The palette reads the sidebar's rows through its selector hooks; feed them the same rows.
+const sidebarPages = vi.hoisted(() => ({
+  current: undefined as { pages: { data: unknown[] }[] } | undefined,
+}));
+vi.mock("@/hooks/useSidebarData", async (importOriginal) => ({
+  ...(await importOriginal<typeof SidebarDataModule>()),
+  ...(await import("@/test/loadedRowsMock")).loadedRowsSelectorMocks(() => sidebarPages.current),
 }));
 const useConversations = vi.fn();
 const useSessionSearch = vi.fn((..._args: unknown[]): unknown => ({ isFetching: false }));
@@ -44,6 +53,7 @@ function sidebarDataWith(loadedRows: Record<string, unknown>[]) {
 
 function renderPalette(sidebarRows?: Record<string, unknown>[]) {
   const sidebarData = sidebarRows ? sidebarDataWith(sidebarRows) : null;
+  sidebarPages.current = sidebarRows ? { pages: [{ data: sidebarRows }] } : undefined;
   const palette = (
     <QuickPickCommandPalette
       open

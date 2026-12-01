@@ -9,6 +9,7 @@ import json
 import logging
 import shutil
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -35,6 +36,7 @@ from omnigent.inner.executor import (
     TurnComplete,
 )
 from omnigent.inner.native_attachments import attachment_cache_dir
+from tests.budgets import budget
 
 # Minimal valid 1x1 white PNG used for multimodal attachment tests.
 _TINY_PNG_B64 = (
@@ -2191,6 +2193,41 @@ async def test_run_turn_logs_a_closed_terminal_below_error(
     assert (records[0].levelno == logging.ERROR) is expect_error_level
     # A traceback only earns its place when something actually broke.
     assert bool(records[0].exc_info) is expect_error_level
+
+
+@pytest.mark.asyncio
+async def test_failed_worker_submission_cannot_deliver_after_reporting_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    pool = ThreadPoolExecutor(max_workers=2)
+    asyncio.get_running_loop().set_default_executor(pool)
+    occupied = threading.Event()
+    release = threading.Event()
+    delivered: list[str] = []
+
+    def occupy_worker() -> None:
+        occupied.set()
+        assert release.wait(budget(10))
+
+    existing = pool.submit(occupy_worker)
+    assert occupied.wait(budget(2))
+    executor = ClaudeNativeExecutor(tmp_path / "bridge")
+    try:
+        with monkeypatch.context() as patch:
+            # submit queues the callback before attempting to grow the pool.
+            patch.setattr(
+                pool,
+                "_adjust_thread_count",
+                Mock(side_effect=RuntimeError("can't start new thread")),
+            )
+            with pytest.raises(RuntimeError, match="can't start new thread"):
+                await executor._inject(lambda: delivered.append("rejected message"))
+    finally:
+        release.set()
+        existing.result(timeout=budget(2))
+        pool.shutdown(wait=True)
+
+    assert delivered == [], "a failed submission must not type into the pane later"
 
 
 @pytest.mark.asyncio

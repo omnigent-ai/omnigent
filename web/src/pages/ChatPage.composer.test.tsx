@@ -8400,7 +8400,7 @@ describe("Composer file-attachment focus", () => {
     ta.blur();
     expect(document.activeElement).not.toBe(ta);
 
-    const bad = new File([new Uint8Array(10)], "clip.webm", { type: "video/webm" });
+    const bad = new File([new Uint8Array(10)], "clip.avi", { type: "video/x-msvideo" });
     fireEvent.change(fileInput(), { target: { files: [bad] } });
 
     expect(document.activeElement).not.toBe(ta);
@@ -8455,7 +8455,7 @@ describe("Composer file-attachment focus", () => {
     // nothing else clears the notice. Left sticky it reads as a blocker on a
     // composer that can actually be submitted.
     render(<Composer {...composerProps()} />);
-    const bad = new File([new Uint8Array(10)], "clip.webm", { type: "video/webm" });
+    const bad = new File([new Uint8Array(10)], "clip.avi", { type: "video/x-msvideo" });
     fireEvent.change(fileInput(), { target: { files: [bad] } });
     expect(screen.getByText(/can't be attached/)).toBeTruthy();
 
@@ -8470,7 +8470,7 @@ describe("Composer file-attachment focus", () => {
     // composer's mixed-drop behavior).
     render(<Composer {...composerProps()} />);
     const ok = new File(["hello"], "notes.txt", { type: "text/plain" });
-    const bad = new File([new Uint8Array(10)], "clip.webm", { type: "video/webm" });
+    const bad = new File([new Uint8Array(10)], "clip.avi", { type: "video/x-msvideo" });
     fireEvent.change(fileInput(), { target: { files: [ok, bad] } });
     expect(screen.getByText("notes.txt")).toBeTruthy();
     expect(screen.getByText(/can't be attached/)).toBeTruthy();
@@ -8583,7 +8583,7 @@ describe("Composer failed-send attachment restore", () => {
   it("restores the retriable files and flags the ones current limits reject", () => {
     render(<Composer {...composerProps()} />);
     const ok = new File(["hello"], "notes.txt", { type: "text/plain" });
-    const bad = new File([new Uint8Array(10)], "clip.webm", { type: "video/webm" });
+    const bad = new File([new Uint8Array(10)], "clip.avi", { type: "video/x-msvideo" });
     act(() =>
       useChatStore.setState({
         failedSendDraft: { conversationId: "conv_test", text: "", files: [ok, bad] },
@@ -8591,7 +8591,7 @@ describe("Composer failed-send attachment restore", () => {
     );
 
     expect(screen.getByText("notes.txt")).toBeTruthy();
-    expect(screen.queryByText("clip.webm")).toBeNull();
+    expect(screen.queryByText("clip.avi")).toBeNull();
     expect(screen.getByText(/can't be attached/)).toBeTruthy();
     // The store entry drained on restore, so the draft can't come back twice.
     expect(useChatStore.getState().failedSendDraft).toBeNull();
@@ -8629,7 +8629,7 @@ describe("Composer failed-send attachment restore", () => {
         failedSendDraft: {
           conversationId: "conv_test",
           text: "",
-          files: [new File([new Uint8Array(10)], "clip.webm", { type: "video/webm" })],
+          files: [new File([new Uint8Array(10)], "clip.avi", { type: "video/x-msvideo" })],
         },
       }),
     );
@@ -8766,12 +8766,11 @@ describe("Composer — queued-message flush gating", () => {
     useChatStore.setState({ queuedMessages: [] });
   });
 
-  // Regression (Polly review 3a): the level-triggered flush effect must NOT
-  // drain the queue while the session is unreachable — flushing would POST
-  // into a void, bypassing onSend's reconnect dialog. It must drain once
-  // reachable again.
+  // A queued follow-up waits through an unreachable terminal settlement and
+  // drains once the runner is reachable again.
   it.each([
     [false, "idle"],
+    [false, "failed"],
     [true, "failed"],
   ] as const)(
     "holds the queue while unreachable (sending reconnects Arca: %s, session %s), then flushes when reachable",
@@ -8781,18 +8780,20 @@ describe("Composer — queued-message flush gating", () => {
         conversationId: "conv_test",
         boundAgentId: "agent_xyz",
         status: "idle",
-        sessionStatus,
+        sessionStatus: "running",
         send: sendSpy,
-        queuedMessages: [{ queueId: "q_1", text: "held", conversationId: "conv_test" }],
+        queuedMessages: [],
       });
 
-      // Idle + a waiting head, but unreachable → the effect must not flush.
-      // Wrapped in TooltipProvider since the queued-message strip renders the
-      // steer button's tooltip.
+      act(() => useChatStore.getState().enqueueMessage("held", undefined, undefined, "conv_test"));
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(useChatStore.getState().queuedMessages).toHaveLength(1);
+
       const { rerender } = renderWithTooltips(
         <Composer {...composerProps({ unreachable: true, sendReconnectsArca })} />,
       );
-      await waitFor(() => expect(sendSpy).not.toHaveBeenCalled());
+      await act(async () => useChatStore.setState({ sessionStatus }));
+      expect(sendSpy).not.toHaveBeenCalled();
       expect(useChatStore.getState().queuedMessages).toHaveLength(1);
 
       // Becomes reachable → the effect re-fires and drains the head.

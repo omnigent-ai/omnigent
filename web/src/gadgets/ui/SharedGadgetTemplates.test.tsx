@@ -51,12 +51,19 @@ describe("templates shared with the viewer", () => {
     expect(await screen.findByRole("button", { name: "Onboarding course" })).toBeInTheDocument();
   });
 
-  it("isn't shown where the server doesn't share gadgets, or nothing is shared", async () => {
+  it("is shown through a deployment's own access rules, with no grants kept here", async () => {
+    vi.mocked(listGadgetTemplateShares).mockResolvedValue([COURSE]);
+    renderWithGadgets(<SharedGadgetTemplates onCreated={vi.fn()} />, {
+      info: { ...GADGETS_INFO, gadget_sharing: false, gadget_template_links: true },
+    });
+    expect(await screen.findByRole("button", { name: "Onboarding course" })).toBeInTheDocument();
+  });
+
+  it("isn't shown where the server has no template links, or nothing is shared", async () => {
     vi.mocked(listGadgetTemplateShares).mockResolvedValue([COURSE]);
     for (const info of [
-      { ...GADGETS_INFO, gadget_sharing: false },
-      // A server that shares gadgets but predates templates.
-      { ...GADGETS_INFO, gadget_templates: undefined },
+      { ...GADGETS_INFO, gadget_template_links: false },
+      { ...GADGETS_INFO, gadget_template_links: undefined },
     ]) {
       const { unmount } = renderWithGadgets(<SharedGadgetTemplates onCreated={vi.fn()} />, {
         info,
