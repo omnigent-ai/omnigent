@@ -147,7 +147,11 @@ fn dev_tls_files(dir: &Path) -> Result<(PathBuf, PathBuf)> {
     }
     // Generate in a fresh private dir, then publish the pair with one rename, so concurrent
     // or interrupted runs can never leave a key next to another run's certificate.
-    let staging = dir.with_extension(format!("tmp-{}", std::process::id()));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let staging = dir.with_extension(format!("tmp-{}-{nanos}", std::process::id()));
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
@@ -168,7 +172,7 @@ fn dev_tls_files(dir: &Path) -> Result<(PathBuf, PathBuf)> {
         .arg(staging.join("cert.pem"))
         .output()
         .context("running openssl to create a localhost certificate");
-    let published = match output {
+    let mut published = match output {
         Ok(output) if output.status.success() => std::fs::rename(&staging, dir),
         Ok(output) => {
             let _ = std::fs::remove_dir_all(&staging);
@@ -182,6 +186,11 @@ fn dev_tls_files(dir: &Path) -> Result<(PathBuf, PathBuf)> {
             return Err(error);
         }
     };
+    if published.is_err() && !(cert.exists() && key.exists()) {
+        // An incomplete dir (e.g. one PEM deleted by hand) blocks the rename; replace it once.
+        let _ = std::fs::remove_dir_all(dir);
+        published = std::fs::rename(&staging, dir);
+    }
     match published {
         Ok(()) => eprintln!(
             "Created a self-signed localhost certificate in {}",
@@ -352,6 +361,7 @@ fn draw(out: &mut impl Write, rows: &[String], selected: usize, width: usize) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn server(url: &str, profile: Option<&str>) -> Server {
         Server {
@@ -428,7 +438,7 @@ mod tests {
 
     #[test]
     fn dev_tls_files_creates_a_localhost_certificate_once() {
-        let dir = std::env::temp_dir().join(format!(
+        let root = std::env::temp_dir().join(format!(
             "omnidev-dev-tls-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -436,10 +446,15 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
+        let dir = root.join("dev-tls");
         let (cert, key) = dev_tls_files(&dir).unwrap();
-        assert!(!dir
-            .with_extension(format!("tmp-{}", std::process::id()))
-            .exists());
+        // Only the published dir remains; no staging dir is left behind.
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        // The private key's dir is owner-only.
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         assert!(std::fs::read_to_string(&cert)
             .unwrap()
             .contains("BEGIN CERTIFICATE"));
@@ -453,7 +468,14 @@ mod tests {
             std::fs::metadata(&cert).unwrap().modified().unwrap(),
             created
         );
-        std::fs::remove_dir_all(dir).unwrap();
+        // An incomplete pair is replaced instead of blocking every later run.
+        let old_cert = std::fs::read_to_string(&cert).unwrap();
+        std::fs::remove_file(&key).unwrap();
+        dev_tls_files(&dir).unwrap();
+        assert!(key.exists());
+        assert_ne!(std::fs::read_to_string(&cert).unwrap(), old_cert);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
