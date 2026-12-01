@@ -26,6 +26,7 @@ class SysSessionRenameTool(Tool):
             "requirements, use 3-6 words, action-first. Strip filler. "
             "Never copy a conversational question or greeting verbatim. "
             "The rename is silent and can be updated again as the work evolves. "
+            "A title the user set is kept (returns manual_title). "
             "Sub-agent sessions cannot rename themselves (returns not_top_level)."
         )
 

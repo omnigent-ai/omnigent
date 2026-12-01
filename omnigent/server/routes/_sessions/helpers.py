@@ -344,6 +344,7 @@ from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
     ARCHIVED_AT_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
+    MANUAL_TITLE_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     ConversationNotFoundError,
@@ -2795,10 +2796,11 @@ async def _persist_external_session_title(
 
     The rename is authoritative — an operator typing ``/rename`` is an
     explicit act, so it overwrites whatever title the session currently
-    carries, including one set from the web UI. This is why it uses a
-    plain ``update_conversation`` rather than the seed-only
-    compare-and-swap behind ``POST /sessions/{id}/auto-title``, which
-    exists to stop an *automatic* titler from clobbering a human's name.
+    carries, including one set from the web UI. This is why it uses an
+    unconditional update rather than the seed-only compare-and-swap
+    behind ``POST /sessions/{id}/auto-title``, which exists to stop an
+    *automatic* titler from clobbering a human's name. Like a web rename,
+    it marks the title as manual so later agent renames keep it.
 
     No-ops (no write, no event) when the title already matches, so a
     forwarder that re-sends after a cursor rewind, or a rename echoing
@@ -2846,9 +2848,10 @@ async def _persist_external_session_title(
     if conv.title == title:
         return
     await asyncio.to_thread(
-        conversation_store.update_conversation,
+        conversation_store.update_conversation_with_changes,
         session_id,
         title=title,
+        label_updates={MANUAL_TITLE_LABEL_KEY: "true"},
     )
     event = SessionTitleEvent(
         type="session.title",

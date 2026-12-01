@@ -224,6 +224,8 @@ _LABEL_SWAP_ATTEMPTS = 5
 
 # Creation provenance only; this does not confer parentage or permissions.
 CREATED_BY_SESSION_LABEL_KEY = "omnigent.created_by_session_id"
+# Set when a person renames the session; automatic and agent renames then keep its title.
+MANUAL_TITLE_LABEL_KEY = "omnigent.manual_title"
 FAMILY_PIN_LABEL_PREFIX = "omnigent.family_pinned."
 MAX_SESSION_FAMILY_MEMBERS = 100
 
@@ -1380,11 +1382,14 @@ class ConversationStore(ABC):
     ) -> Conversation | None:
         """Rename a conversation only while its current title matches.
 
+        Automatic and agent renames use this, so a title a person set
+        (``MANUAL_TITLE_LABEL_KEY``) is never replaced.
+
         :param conversation_id: Conversation to update.
         :param expected_title: Title that must still be stored.
         :param title: Replacement title.
         :returns: The updated conversation, or ``None`` when the row is
-            missing or its title changed before this call.
+            missing, its title changed before this call, or a person set it.
         """
         ...
 

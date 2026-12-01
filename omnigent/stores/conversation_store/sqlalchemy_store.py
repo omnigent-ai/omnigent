@@ -21,6 +21,7 @@ from sqlalchemy import (
     case,
     delete,
     desc,
+    exists,
     func,
     insert,
     literal,
@@ -116,6 +117,7 @@ from omnigent.stores.conversation_store import (
     FORK_CARRY_HISTORY_LABEL_KEY,
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
+    MANUAL_TITLE_LABEL_KEY,
     MAX_PENDING_INPUTS,
     MAX_SESSION_FAMILY_MEMBERS,
     MUTED_LABEL_KEY,
@@ -5295,6 +5297,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                         SqlConversation.workspace_id == current_workspace_id(),
                         SqlConversation.id == conversation_id,
                         SqlConversation.title == expected_title,
+                        ~exists().where(
+                            SqlConversationLabel.workspace_id == SqlConversation.workspace_id,
+                            SqlConversationLabel.conversation_id == SqlConversation.id,
+                            SqlConversationLabel.key == MANUAL_TITLE_LABEL_KEY,
+                            SqlConversationLabel.value == "true",
+                        ),
                     )
                     .values(
                         title=title,

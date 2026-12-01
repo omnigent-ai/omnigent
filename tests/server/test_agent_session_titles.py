@@ -149,13 +149,17 @@ async def test_failed_generation_preserves_existing_title(
     assert snapshot is not None and snapshot.title == title_session.title
 
 
+@pytest.mark.parametrize("manual_title", ["My exact manual title", None])
 async def test_manual_rename_wins_over_in_flight_agent_formatting(
     title_app: FastAPI,
     title_client: httpx.AsyncClient,
     title_session: Conversation,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    manual_title: str | None,
 ) -> None:
+    # None re-saves the current title, which the title comparison alone cannot detect.
+    manual_title = manual_title or title_session.title
     started = asyncio.Event()
     release = asyncio.Event()
 
@@ -174,7 +178,7 @@ async def test_manual_rename_wins_over_in_flight_agent_formatting(
     try:
         await asyncio.wait_for(started.wait(), timeout=5)
         manual = await title_client.patch(
-            f"/v1/sessions/{title_session.id}", json={"title": "My exact manual title"}
+            f"/v1/sessions/{title_session.id}", json={"title": manual_title}
         )
         assert manual.status_code == 200, manual.text
     finally:
@@ -183,7 +187,58 @@ async def test_manual_rename_wins_over_in_flight_agent_formatting(
 
     assert response.json() == {"renamed": False, "title": None, "reason": "title_changed"}
     snapshot = SqlAlchemyConversationStore(db_uri).get_conversation(title_session.id)
-    assert snapshot is not None and snapshot.title == "My exact manual title"
+    assert snapshot is not None and snapshot.title == manual_title
+
+
+async def test_agent_rename_keeps_manually_set_title(
+    title_app: FastAPI,
+    title_client: httpx.AsyncClient,
+    title_session: Conversation,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manual = await title_client.patch(
+        f"/v1/sessions/{title_session.id}", json={"title": "My login investigation"}
+    )
+    assert manual.status_code == 200, manual.text
+    generator = AsyncMock(return_value="runtime#234234")
+    monkeypatch.setattr(title_app.state.background_title_coordinator, "_generator", generator)
+
+    output = await execute_tool(
+        tool_name="sys_session_rename",
+        arguments=json.dumps({"title": "runtime#234234"}),
+        server_client=title_client,
+        conversation_id=title_session.id,
+    )
+
+    assert json.loads(output) == {"renamed": False, "title": None, "reason": "manual_title"}
+    generator.assert_not_awaited()
+    snapshot = SqlAlchemyConversationStore(db_uri).get_conversation(title_session.id)
+    assert snapshot is not None and snapshot.title == "My login investigation"
+
+
+async def test_agent_rename_keeps_terminal_rename(
+    title_app: FastAPI,
+    title_client: httpx.AsyncClient,
+    title_session: Conversation,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mirrored = await title_client.post(
+        f"/v1/sessions/{title_session.id}/events",
+        json={"type": "external_session_title", "data": {"title": "Renamed in terminal"}},
+    )
+    assert mirrored.status_code in (200, 202), mirrored.text
+    generator = AsyncMock(return_value="sep-13-PR-123-resolve-conflict")
+    monkeypatch.setattr(title_app.state.background_title_coordinator, "_generator", generator)
+
+    response = await title_client.post(
+        f"/v1/sessions/{title_session.id}/agent-title", json={"title": "Resolve PR 123 conflict"}
+    )
+
+    assert response.json() == {"renamed": False, "title": None, "reason": "manual_title"}
+    snapshot = SqlAlchemyConversationStore(db_uri).get_conversation(title_session.id)
+    assert snapshot is not None and snapshot.title == "Renamed in terminal"
 
 
 @pytest.mark.parametrize("length", [150, 250])

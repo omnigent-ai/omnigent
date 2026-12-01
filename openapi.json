@@ -712,7 +712,8 @@
                   "not_top_level",
                   "no_seed",
                   "title_changed",
-                  "generation_failed"
+                  "generation_failed",
+                  "manual_title"
                 ],
                 "type": "string"
               },

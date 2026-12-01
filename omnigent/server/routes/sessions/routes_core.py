@@ -297,6 +297,7 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY as _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
 )
 from omnigent.stores.conversation_store import (
+    MANUAL_TITLE_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     PROJECT_LABEL_KEY,
@@ -3631,6 +3632,8 @@ def register_core_routes(
             raise _session_not_found()
         if conv.parent_conversation_id is not None:
             return AutomaticSessionRenameResponse(renamed=False, reason="not_top_level")
+        if conv.labels.get(MANUAL_TITLE_LABEL_KEY) == "true":
+            return AutomaticSessionRenameResponse(renamed=False, reason="manual_title")
 
         title = " ".join(body.title.split())
         if "\n" in body.title or "\r" in body.title or len(title) < 2:
@@ -4585,6 +4588,11 @@ def register_core_routes(
                 body.nest_source_id,
                 user_id=user_id,
             )
+        label_updates: dict[str, str] = {}
+        if defer_side_settings and (clear_effort or effort is not None):
+            label_updates[EFFORT_RESET_LABEL] = "true" if clear_effort else "false"
+        if body.title is not None:
+            label_updates[MANUAL_TITLE_LABEL_KEY] = "true"
         update_result = await asyncio.to_thread(
             conversation_store.update_conversation_with_changes,
             session_id,
@@ -4603,11 +4611,7 @@ def register_core_routes(
             # an omitted field leaves it unchanged; True/False set or clear it.
             share_workspace_files=(body.share_workspace_files if set_share_workspace else None),
             terminal_launch_args=terminal_launch_args,
-            label_updates=(
-                {EFFORT_RESET_LABEL: "true" if clear_effort else "false"}
-                if defer_side_settings and (clear_effort or effort is not None)
-                else None
-            ),
+            label_updates=label_updates or None,
         )
         if update_result is None:
             raise _session_not_found()

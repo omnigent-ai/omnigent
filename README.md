@@ -513,7 +513,8 @@ a trailing ellipsis. Manually assigned titles are also limited to 200
 characters. The setting applies after the local Omnigent server restarts, both
 to new sessions and to later agent-initiated renames through `sys_session_rename`.
 Agent proposals are formatted using the same title requirements; if formatting
-fails, the existing title is preserved. Manual renames remain unchanged.
+fails, the existing title is preserved. Manual renames are kept as typed, and
+later agent renames leave a manually set title in place.
 For longer instructions, edit `~/.omnigent/config.yaml` directly and use a YAML
 block scalar:
 

@@ -86,7 +86,9 @@ async def test_session_rename_dispatches_repeatable_policy_aware_request() -> No
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reason", ["generation_failed", "title_changed", "not_top_level"])
+@pytest.mark.parametrize(
+    "reason", ["generation_failed", "title_changed", "not_top_level", "manual_title"]
+)
 async def test_session_rename_preserves_server_refusal(reason: str) -> None:
     result = {"renamed": False, "title": None, "reason": reason}
 
