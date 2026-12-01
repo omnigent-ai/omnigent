@@ -32,9 +32,9 @@ export function ProjectFiles({ projectId }: { projectId: string | null }) {
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
-        <Button variant="ghost" size={isMobile ? "icon" : "sm"} aria-label="Files">
+        <Button variant="ghost" size={isMobile ? "icon" : "sm"} aria-label="Files" title="Files">
           <FolderOpenIcon />
-          {!isMobile && <span className="@max-[60rem]/topbar:hidden">Files</span>}
+          {!isMobile && <span className="@max-[76rem]/topbar:hidden">Files</span>}
         </Button>
       </PopoverTrigger>
       {/* Opaque so the board behind doesn't compete with filenames. */}

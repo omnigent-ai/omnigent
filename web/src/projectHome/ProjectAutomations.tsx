@@ -80,11 +80,12 @@ function ProjectAutomationsControl({ projectId }: { projectId: string }) {
           variant="ghost"
           size={isMobile ? "icon" : "sm"}
           aria-label={label}
+          title={label}
           data-testid="project-automations-trigger"
           className="relative"
         >
           <CalendarClockIcon />
-          {!isMobile && <span className="@max-[60rem]/topbar:hidden">Automations</span>}
+          {!isMobile && <span className="@max-[76rem]/topbar:hidden">Automations</span>}
           {attention > 0 && (
             <span
               aria-hidden

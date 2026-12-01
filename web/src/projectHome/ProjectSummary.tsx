@@ -665,8 +665,9 @@ export function ProjectHomeTabs({
     <div
       className={cn(
         // Named like the top bar so tools moved here collapse at the same widths.
-        // One line from `sm` up; phones give the filters their own row below the tabs.
-        "@container/topbar mx-4 mb-3 flex shrink-0 items-center gap-3 overflow-x-auto border-b border-border/70 pt-0.5 pb-2.5 [scrollbar-width:none] max-sm:flex-wrap max-sm:gap-y-2.5 [&::-webkit-scrollbar]:hidden",
+        // Labels give way to icons as the row narrows (see the tools' `@max-*/topbar` widths);
+        // anything still too wide wraps to a second line instead of scrolling out of reach.
+        "@container/topbar mx-4 mb-3 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2.5 border-b border-border/70 pt-0.5 pb-2.5",
         className,
       )}
     >
@@ -702,8 +703,8 @@ export function ProjectHomeTabs({
               )}
               onClick={() => onChange(id)}
             >
-              {/* Phones drop the icons so the whole toolbar fits on one line. */}
-              <Icon aria-hidden className="size-3.5 max-sm:hidden" />
+              {/* Narrow rows and phones drop the icons so the tools keep their room. */}
+              <Icon aria-hidden className="size-3.5 @max-[62rem]/topbar:hidden max-sm:hidden" />
               <span className="text-optical">{label}</span>
               {id === "rules" && rulesBadge > 0 && (
                 <span

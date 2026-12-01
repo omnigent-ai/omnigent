@@ -229,10 +229,10 @@ export function ProjectViewTools({
   if (projects.isLoading || projects.isError) return null;
   return (
     <>
-      <div className="shrink-0 @max-[52rem]/topbar:hidden">
+      <div className="shrink-0 @max-[84rem]/topbar:hidden">
         <ProjectCostBadge projectId={projectId} plain />
       </div>
-      <span aria-hidden className="mx-1 h-4 w-px bg-border @max-[52rem]/topbar:hidden" />
+      <span aria-hidden className="mx-1 h-4 w-px bg-border @max-[84rem]/topbar:hidden" />
       <ProjectTicketSources projectId={projectId} projectName={projectName} />
       <ProjectAutomations projectId={projectId} />
       <ProjectFiles projectId={projectId} />

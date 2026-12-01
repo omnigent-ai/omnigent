@@ -178,6 +178,7 @@ function ProjectSourcesControl({ projectId, projectName }: ProjectTicketSourcesP
             variant="outline"
             size="sm"
             aria-label={triggerLabel}
+            title={triggerLabel}
             className="h-8 gap-2 max-md:min-h-10"
           >
             {loading ? (
@@ -192,7 +193,7 @@ function ProjectSourcesControl({ projectId, projectName }: ProjectTicketSourcesP
             ) : (
               <PlugIcon aria-hidden className="size-4 text-muted-foreground" />
             )}
-            <span className="@max-[60rem]/topbar:hidden">
+            <span className="@max-[76rem]/topbar:hidden">
               {linkedCount || loading || loadError ? "Sources" : "Connect source"}
             </span>
             {linkedCount > 0 && (
@@ -244,9 +245,7 @@ function ProjectSourcesControl({ projectId, projectName }: ProjectTicketSourcesP
                 {showPicker ? "Connect a source" : "Ticket sources"}
               </h2>
               {!showPicker && linkedCount > 0 && (
-                <span className="ml-auto text-xs text-muted-foreground">
-                  {linkedCount} linked
-                </span>
+                <span className="ml-auto text-xs text-muted-foreground">{linkedCount} linked</span>
               )}
             </div>
             <p id={descriptionId} className="mt-1 text-sm leading-relaxed text-muted-foreground">

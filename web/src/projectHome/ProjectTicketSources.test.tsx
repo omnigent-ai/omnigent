@@ -149,34 +149,37 @@ afterEach(() => {
 });
 
 describe("project ticket sources", () => {
-  it.each(INTAKE_SOURCES)("opens the %s preset without creating anything", async (id, label, service) => {
-    renderSources();
-    expect(CreateScheduledTaskDialog).not.toHaveBeenCalled();
-    await openSources();
-    const picker = screen.getByRole("dialog", { name: "Connect a source" });
-    expect(within(picker).getAllByRole("button")).toHaveLength(SOURCES.length);
-    expect(picker).toHaveAccessibleDescription("Create tickets from external sources.");
-    expect(screen.queryByText("No sources linked yet.")).not.toBeInTheDocument();
-    expect(screen.queryByText(/You can add multiple boards/)).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: label }));
-    await screen.findByRole("dialog", { name: "New automation" });
-    const props = vi.mocked(CreateScheduledTaskDialog).mock.lastCall?.[0];
-    expect(props).toMatchObject({
-      open: true,
-      initialTrigger: id,
-      initialName: `${service} → Shipping tickets`,
-      initialProject: { id: "proj_1", name: "Shipping" },
-      initialPrompt: expect.stringContaining("sys_ticket_create"),
-      sessionLink: expect.stringContaining("/workspace/c/CONVERSATION_ID"),
-    });
-    expect(props?.initialPrompt).toContain("sys_ticket_comment");
-    expect(props?.initialPrompt).toContain("canonical source URL");
-    expect(props?.initialPrompt).toContain(
-      "preserve its current stage, labels, and human decisions",
-    );
-    expect(props?.initialPrompt?.length).toBeLessThan(LEGACY_MAX_INSTRUCTIONS_CHARS);
-    expect(scheduledTaskCalls()).toEqual([["/v1/scheduled-tasks"]]);
-  });
+  it.each(INTAKE_SOURCES)(
+    "opens the %s preset without creating anything",
+    async (id, label, service) => {
+      renderSources();
+      expect(CreateScheduledTaskDialog).not.toHaveBeenCalled();
+      await openSources();
+      const picker = screen.getByRole("dialog", { name: "Connect a source" });
+      expect(within(picker).getAllByRole("button")).toHaveLength(SOURCES.length);
+      expect(picker).toHaveAccessibleDescription("Create tickets from external sources.");
+      expect(screen.queryByText("No sources linked yet.")).not.toBeInTheDocument();
+      expect(screen.queryByText(/You can add multiple boards/)).not.toBeInTheDocument();
+      await userEvent.click(screen.getByRole("button", { name: label }));
+      await screen.findByRole("dialog", { name: "New automation" });
+      const props = vi.mocked(CreateScheduledTaskDialog).mock.lastCall?.[0];
+      expect(props).toMatchObject({
+        open: true,
+        initialTrigger: id,
+        initialName: `${service} → Shipping tickets`,
+        initialProject: { id: "proj_1", name: "Shipping" },
+        initialPrompt: expect.stringContaining("sys_ticket_create"),
+        sessionLink: expect.stringContaining("/workspace/c/CONVERSATION_ID"),
+      });
+      expect(props?.initialPrompt).toContain("sys_ticket_comment");
+      expect(props?.initialPrompt).toContain("canonical source URL");
+      expect(props?.initialPrompt).toContain(
+        "preserve its current stage, labels, and human decisions",
+      );
+      expect(props?.initialPrompt?.length).toBeLessThan(LEGACY_MAX_INSTRUCTIONS_CHARS);
+      expect(scheduledTaskCalls()).toEqual([["/v1/scheduled-tasks"]]);
+    },
+  );
 
   it("discards a canceled source selection and opens the next preset", async () => {
     renderSources();
@@ -404,6 +407,8 @@ describe("project ticket sources", () => {
   it("opens by keyboard, focuses the picker heading, and returns focus on Escape", async () => {
     renderSources();
     await screen.findByRole("button", { name: "Connect source" });
+    // On a narrow row only the icon shows, so the name is on hover too.
+    expect(sourceButton()).toHaveAttribute("title", "Connect source");
     sourceButton().focus();
     await userEvent.keyboard("{Enter}");
     expect(screen.getByRole("heading", { name: "Connect a source" })).toHaveFocus();
