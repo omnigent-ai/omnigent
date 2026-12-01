@@ -1032,6 +1032,7 @@ describe("the dependency", () => {
     expect(screen.getByRole("button").getAttribute("aria-label")).toBe(
       "Depends on #99: dep · Status unavailable",
     );
+    expect(document.body.textContent).not.toMatch(/merge first/i);
   });
 });
 

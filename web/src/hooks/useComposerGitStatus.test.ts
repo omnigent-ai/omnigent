@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { HostWorktree } from "@/hooks/useHostWorktrees";
 import type { SessionWorktreesResult } from "@/hooks/useSessionWorktrees";
-import { useComposerGitStatus } from "./useComposerGitStatus";
+import { type SessionPullRequestReads, useComposerGitStatus } from "./useComposerGitStatus";
 
 const useSessionWorktreesMock = vi.fn();
 const usePullRequestInfoMock = vi.fn();
@@ -582,5 +582,51 @@ describe("useComposerGitStatus", () => {
     expect(refreshPullRequestsMock).toHaveBeenCalledTimes(1);
     expect(ghRefetch).not.toHaveBeenCalled();
     expect(detailRefetch).not.toHaveBeenCalled();
+  });
+
+  it("reads the session's PRs through the reads it's given, and none of the classic ones", () => {
+    setWorktrees({ status: "ok", worktrees: [wt({ branch: "main" })] });
+    const one = "https://github.com/acme/app/pull/1";
+    const refresh = vi.fn(() => Promise.resolve());
+    const reads: SessionPullRequestReads = {
+      useInfo: vi.fn(() => ({
+        data: {
+          object: "session.github.info",
+          available: true,
+          tracking_available: true,
+          prs: [{ url: one, number: 1, host: "github.com", repository: "acme/app", state: "OPEN" }],
+          pr: null,
+        } as never,
+        dataUpdatedAt: 1,
+        isError: false,
+        isLoading: false,
+        isFetching: false,
+        isEnabled: true,
+      })),
+      useDetails: vi.fn(() => [
+        {
+          data: { pr: { url: one, title: "One", state: "OPEN" } } as never,
+          dataUpdatedAt: 2,
+          isError: false,
+          isEnabled: true,
+          isFetching: false,
+        },
+      ]),
+      useRefresh: () => refresh,
+    };
+    const { result } = renderHook(() =>
+      useComposerGitStatus(
+        { sessionId: "conv-1", hostId: "host-1", workspace: "/home/a/repo" },
+        reads,
+      ),
+    );
+    expect(reads.useInfo).toHaveBeenCalledWith("conv-1");
+    expect(reads.useDetails).toHaveBeenCalledWith("conv-1", [one]);
+    expect(result.current.prs.map((pr) => pr.title)).toEqual(["One"]);
+    result.current.refresh();
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(usePullRequestInfoMock).not.toHaveBeenCalled();
+    expect(usePullRequestInfosMock).not.toHaveBeenCalled();
+    expect(useRefreshPullRequestInfoMock).not.toHaveBeenCalled();
   });
 });

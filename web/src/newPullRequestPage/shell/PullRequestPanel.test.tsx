@@ -888,6 +888,8 @@ afterEach(() => {
 /**
  * A prompt pending in the real chat store, with the chat's approval chord listening:
  * ⌘Enter (Ctrl+Enter off macOS) accepts it unless the focused element owns the chord.
+ * Most rows' tests run on one platform: pullRequestOpenIntent.test.ts and useApproveHotkey.test.tsx
+ * cover each platform's modifier.
  */
 function pendingApproval(mac: boolean) {
   const platform = vi
@@ -2253,7 +2255,9 @@ describe("PullRequestPanel", () => {
       expect(screen.getByRole("combobox", { name: "Filter labels" })).toBeInTheDocument();
     });
 
-    it.each(["listLabels", "updateLabels"])(
+    // Both label methods reach this view through one check; the palette and row menu tests
+    // (pullRequestLabelCommands, usePullRequestListEntries.reviewControls) cover each method.
+    it.each(["updateLabels"])(
       "shows labels read-only where the host doesn't serve %s",
       (method) => {
         routeServes.methods.delete(method);
@@ -4572,22 +4576,13 @@ describe("session PR selection", () => {
     });
   });
 
+  // Each merge state's readiness is mergeButtonState's own table (PullRequestMerge.test.tsx);
+  // these rows cover what the row menu adds: it asks that function, and checks state and checks.
   it.each([
     ["ready", {}, true],
-    ["draft", { is_draft: true }, false],
     ["blocked", { merge_state_status: "BLOCKED" }, false],
-    ["conflicts", { merge_state_status: "DIRTY" }, false],
-    ["behind", { merge_state_status: "BEHIND" }, false],
-    ["hooks", { merge_state_status: "HAS_HOOKS" }, true],
-    ["missing head", { head_sha: undefined }, false],
-    ["unknown", { merge_state_status: "UNKNOWN" }, false],
     ["unsupported checks", { checks_supported: false }, true],
     ["merged", { state: "MERGED" }, false],
-    [
-      "auto merge",
-      { auto_merge: { enabled_at: "today", enabled_by: "ada", merge_method: "SQUASH" } },
-      false,
-    ],
   ] as const)(
     "offers Merge in the row menu only when eligible: %s",
     async (_name, overrides, expected) => {
@@ -5902,7 +5897,7 @@ describe("pull request list", () => {
       platform.mockRestore();
     });
 
-    it.each([true, false])(
+    it.each([true])(
       "⌘Enter on a focused row opens it behind the overview, never accepting a pending prompt (macOS: %s)",
       (mac) => {
         linkThree();
@@ -5922,7 +5917,7 @@ describe("pull request list", () => {
       },
     );
 
-    it.each([true, false])(
+    it.each([false])(
       "⌘Enter on the new list opens its active row behind, never accepting a pending prompt (macOS: %s)",
       async (mac) => {
         pageV2.set(true);
@@ -5955,7 +5950,7 @@ describe("pull request list", () => {
       },
     );
 
-    it.each([true, false])(
+    it.each([true])(
       "⇧⌘-click or ⇧⌘Enter on the new list opens or selects the row's tab in front (macOS: %s)",
       (mac) => {
         pageV2.set(true);
@@ -7335,7 +7330,7 @@ describe("pull request list", () => {
         .filter((row) => row.hasAttribute("data-pull-request-row"))
         .map((row) => within(row).getByRole("button", { name: /^acme/ }).textContent);
 
-    it.each([true, false])(
+    it.each([false])(
       "⌘Enter on a focused table row opens it behind the overview, never accepting a pending prompt (macOS: %s)",
       async (mac) => {
         installShell(STATS_OPERATIONS);
@@ -8478,7 +8473,7 @@ describe("Commits tab", () => {
       );
     });
 
-    it.each([true, false])(
+    it.each([true])(
       "⌘Enter on a focused commit opens it behind the tab, never accepting a pending prompt (macOS: %s)",
       async (mac) => {
         installShell(CAPABLE);

@@ -1400,7 +1400,14 @@ aside[aria-label="Workspace"][data-maximized] {
     > main[data-session-id][data-shell-header="hidden"] {
     margin-top: var(--pane-gap);
   }
-  .dark .app-shell[data-floating-panes] [data-main-view="chat"] > main[data-session-id] {
+  /* A chat shows on the same dark surface alone in its card or as a split's chat pane. */
+  .dark .app-shell[data-floating-panes] [data-main-view="chat"] > main[data-session-id],
+  .dark .app-shell[data-floating-panes] [data-main-view] [data-chat-pane-surface],
+  .dark
+    .app-shell[data-floating-panes]
+    [data-main-view]
+    [data-chat-pane-surface]
+    > [data-chat-pane-body-host] {
     background: var(--floating-card-canvas);
   }
   /* The session header is the top row, not a pane's: it sits on the backdrop with no glass. */

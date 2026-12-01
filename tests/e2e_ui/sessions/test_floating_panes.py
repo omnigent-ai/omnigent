@@ -687,7 +687,16 @@ def test_a_terminal_first_chat_switches_views_from_its_own_row(
     )
     expect(terminal_view).to_be_visible()
     expect(message_composer(page)).to_have_count(0)
-    if floating:
+    if floating and tabs_sidebar:
+        # A lone pane's row takes the switch, where its split buttons are, so the card has one
+        # toolbar: the chat's own row steps aside. ``test_panes_view.py`` checks the buttons.
+        expect(strip).to_be_hidden()
+        pane_row = terminal_view.locator("[data-pane-strip]")
+        expect(pane_row).to_have_count(1)
+        expect(
+            pane_row.get_by_role("group", name="Switch between chat and terminal")
+        ).to_be_visible()
+    elif floating:
         # The row stays over the terminal, which starts below it.
         expect(strip).to_be_visible()
         strip_box, terminal_box = strip.bounding_box(), terminal_view.bounding_box()
@@ -700,8 +709,12 @@ def test_a_terminal_first_chat_switches_views_from_its_own_row(
         assert strip_bottom - 0.5 <= content_top <= strip_bottom + 1.5, (strip_box, content_top)
     _capture(page, f"{name}-terminal")
 
-    view_switch.get_by_role("button", name="Chat view").click()
+    page.get_by_role("group", name="Switch between chat and terminal").get_by_role(
+        "button", name="Chat view"
+    ).click()
     expect(message_composer(page)).to_be_visible()
+    if floating:
+        expect(strip.get_by_role("group", name="Switch between chat and terminal")).to_be_visible()
 
 
 _TOP_ROW_JS = """() => {

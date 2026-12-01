@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it, vi } from "vitest";
 
 const rpc = vi.hoisted(() => ({ answer: undefined as unknown, calls: [] as unknown[][] }));
