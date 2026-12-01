@@ -19,6 +19,7 @@ class RunnerLaunchPricing:
     def __init__(self, server_client: httpx.AsyncClient | None) -> None:
         self._server_client = server_client
         self._admissions: dict[str, str] = {}
+        self._lifetimes: dict[str, object] = {}
         self._accepted: dict[tuple[str, str], str] = {}
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
 
@@ -27,6 +28,7 @@ class RunnerLaunchPricing:
         if admission_id is None:
             self._admissions.pop(session_id, None)
         else:
+            self._lifetimes.setdefault(session_id, object())
             self._admissions[session_id] = admission_id
 
     async def context_for(self, session_id: str, client: httpx.AsyncClient) -> str | None:
@@ -34,11 +36,16 @@ class RunnerLaunchPricing:
         invocation = getattr(client, "launch_pricing_invocation", None)
         if not isinstance(invocation, HarnessInvocation):
             return None
-        admission = self._admissions.get(session_id)
-        if admission is None or self._server_client is None:
+        lifetime = self._lifetimes.get(session_id)
+        if lifetime is None or self._server_client is None:
             return None
         key = (session_id, invocation.id)
         async with self._locks.setdefault(key, asyncio.Lock()):
+            if self._lifetimes.get(session_id) is not lifetime:
+                return None
+            admission = self._admissions.get(session_id)
+            if admission is None:
+                return None
             if key in self._accepted:
                 return self._accepted[key]
             try:
@@ -61,12 +68,18 @@ class RunnerLaunchPricing:
                     extra={"session_id": session_id},
                 )
                 return None
+            if (
+                self._lifetimes.get(session_id) is not lifetime
+                or self._admissions.get(session_id) != admission
+            ):
+                return None
             self._accepted[key] = context_id
             return context_id
 
     def forget_session(self, session_id: str) -> None:
         """Release session-local bookkeeping after its streams have been closed."""
         self._admissions.pop(session_id, None)
+        self._lifetimes.pop(session_id, None)
         for key in [key for key in self._accepted if key[0] == session_id]:
             self._accepted.pop(key, None)
         for key in [key for key in self._locks if key[0] == session_id]:
