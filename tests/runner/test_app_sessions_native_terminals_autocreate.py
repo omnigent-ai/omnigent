@@ -4385,6 +4385,141 @@ async def test_auto_create_claude_side_chat_never_resumes_unfenced_history(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "history_kind", ["empty-message", "meta-message"], ids=["empty-message", "meta-message"]
+)
+async def test_auto_create_claude_side_chat_skips_boundary_without_copied_conversation(
+    history_kind: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Copied history with nothing to fence gets no boundary and the plain outcome.
+
+    The clone is declined (an attachment-only parent), and the rebuild finds
+    no fenceable conversation in the copied items: an empty copied message
+    produces no record at all, so nothing is resumable and the session
+    launches fresh; a meta-only copied message is a hidden note, so its
+    transcript resumes without a boundary rather than carrying one.
+    """
+    from unittest.mock import AsyncMock
+
+    from omnigent.harnesses.claude_native import main as claude_native
+    from omnigent.runner.native import orchestration
+    from omnigent.runner.session_init_protocol import (
+        SESSION_INIT_PROTOCOL_VERSION,
+        RunnerSessionInitSnapshot,
+    )
+
+    session_id = "5cdbea97a2fb0c659bc09605401e2bb2"
+    source_uuid = "11111111-1111-1111-1111-111111111111"
+    workspace = tmp_path / "chosen-workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "bridges")
+    monkeypatch.setattr(
+        claude_native_bridge, "ensure_claude_workspace_trusted", lambda *a, **k: None
+    )
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(orchestration, "resolve_cli_binary", lambda _: None)
+    monkeypatch.setattr("omnigent.config.load_effective_config", lambda **_: {})
+    forwarder = AsyncMock()
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", forwarder
+    )
+
+    # An attachment-only parent declines the clone, so the rebuild decides.
+    source_path = tmp_path / "projects" / "old-workspace" / f"{source_uuid}.jsonl"
+    source_path.parent.mkdir(parents=True)
+    source_path.write_text(
+        json.dumps(
+            {
+                "type": "attachment",
+                "uuid": "source-attachment",
+                "parentUuid": None,
+                "cwd": "/missing-workspace",
+                "sessionId": source_uuid,
+                "attachment": {"type": "queued_command", "prompt": "queue nothing"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    copied_text = "" if history_kind == "empty-message" else "quiet note"
+    copied_item: dict[str, Any] = {
+        "id": session_id[:12] + "0" * 20,
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": copied_text}],
+    }
+    if history_kind == "meta-message":
+        copied_item["is_meta"] = True
+    history_items: list[dict[str, Any]] = [copied_item]
+    patched_ids: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH":
+            external_id = json.loads(request.content).get("external_session_id")
+            if external_id:
+                patched_ids.append(external_id)
+            return httpx.Response(200, json={})
+        assert request.url.path == f"/v1/sessions/{session_id}/items"
+        return httpx.Response(200, json={"data": history_items, "has_more": False})
+
+    captured: dict[str, Any] = {}
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://127.0.0.1:8000"
+    ) as client:
+        await _auto_create_claude_terminal(
+            session_id,
+            _RecordingClaudeRegistry(captured),
+            lambda _sid, _evt: None,
+            server_client=client,
+            session_init=RunnerSessionInitEnvelope(
+                protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+                server_version="test",
+                session_id=session_id,
+                agent_id="agent",
+                snapshot=RunnerSessionInitSnapshot(
+                    created_at=0,
+                    updated_at=0,
+                    workspace=str(workspace),
+                    external_session_id=None,
+                    labels={
+                        "omnigent.fork.source_external_session_id": source_uuid,
+                        "omnigent.fork.carry_history": "1",
+                        SIDE_CHAT_LABEL_KEY: "1",
+                    },
+                ),
+            ),
+            auth_token_factory=lambda: None,
+            resolve_launch_config=AsyncMock(return_value=None),
+        )
+        await asyncio.sleep(0)
+    spec = captured["spec"]
+
+    if history_kind == "empty-message":
+        # No record came of the copied history: nothing to resume, launch fresh.
+        assert "--resume" not in spec.args
+        assert patched_ids == []
+        return
+
+    # The meta note rebuilds to a plain record with no boundary above it.
+    assert "--resume" in spec.args
+    resume_id = spec.args[spec.args.index("--resume") + 1]
+    assert patched_ids == [resume_id]
+    transcript = claude_native._claude_project_dir_for_cwd(workspace) / f"{resume_id}.jsonl"
+    texts = [
+        (record["message"]["content"], record.get("isMeta") is True)
+        for record in map(json.loads, transcript.read_text(encoding="utf-8").splitlines())
+        if "message" in record
+    ]
+    assert texts == [("quiet note", False)]
+
+
+@pytest.mark.asyncio
 async def test_auto_create_claude_terminal_cold_resume_fallback_uses_pre_wipe_bridge_sid(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -11104,6 +11104,126 @@ def test_transcript_records_mark_where_side_chat_history_ends(
     ]
 
 
+@pytest.mark.parametrize(
+    "copied_item",
+    [
+        pytest.param(
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": ""}]},
+            id="empty-message",
+        ),
+        pytest.param(
+            {
+                "type": "message",
+                "role": "user",
+                "is_meta": True,
+                "content": [{"type": "input_text", "text": "quiet note"}],
+            },
+            id="meta-message",
+        ),
+    ],
+)
+def test_transcript_records_skip_boundary_without_fenceable_copied_conversation(
+    copied_item: dict[str, Any],
+) -> None:
+    """
+    Copied items that produce no fenceable record get no boundary.
+
+    An empty message converts to no record at all, and a meta message is a
+    hidden note rather than conversation, so neither leaves anything for the
+    boundary to mark. The outcome matches the nothing-copied case: the side
+    chat's own turns, unfenced.
+    """
+    session_id = "5cdbea97a2fb0c659bc09605401e2bb2"
+    items: list[dict[str, Any]] = [
+        {**copied_item, "id": session_id[:12] + "0" * 4},
+        {
+            "id": "fb499e6b60525e56af49eff99a44dedf",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Hi"}],
+        },
+    ]
+
+    records = claude_native._claude_transcript_records_from_session_items(
+        items,
+        session_id=session_id,
+        external_session_id="02857840-6362-408f-b41f-309e396ed7c6",
+        cwd=Path("/tmp/test"),
+        bridge_dir=Path("/tmp/test-bridge"),
+        reference_boundary="Inherited history is reference only.",
+    )
+
+    assert all(record.get("isMeta") is not True for record in records)
+    expected = (
+        [("quiet note", False), ("Hi", False)]
+        if copied_item.get("is_meta") is True
+        else [("Hi", False)]
+    )
+    assert [
+        (record["message"]["content"], record.get("isMeta") is True) for record in records
+    ] == expected
+    assert [record["parentUuid"] for record in records] == [
+        None,
+        *(record["uuid"] for record in records[:-1]),
+    ]
+
+
+def test_transcript_records_skip_boundary_when_compaction_replaces_copied_history() -> None:
+    """
+    A compaction after the copied conversation leaves the resumed chain unfenced.
+
+    The side chat's own compaction replaces all prior records, copied history
+    included, so the chain that will be resumed carries no inherited
+    conversation and no boundary is kept.
+    """
+    session_id = "5cdbea97a2fb0c659bc09605401e2bb2"
+    summary = "Summary of the conversation so far."
+    items: list[dict[str, Any]] = [
+        {
+            "id": session_id[:12] + "0" * 4,
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Run the migration next."}],
+        },
+        {
+            "id": "cmp_side_chat",
+            "type": "compaction",
+            "token_count": 10,
+            "compacted_messages": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": summary}],
+                }
+            ],
+        },
+        {
+            "id": "b2e5c4f9a0d1e3f5a7b9c1d3e5f7a9b1",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Now list the files."}],
+        },
+    ]
+
+    records = claude_native._claude_transcript_records_from_session_items(
+        items,
+        session_id=session_id,
+        external_session_id="02857840-6362-408f-b41f-309e396ed7c6",
+        cwd=Path("/tmp/test"),
+        bridge_dir=Path("/tmp/test-bridge"),
+        reference_boundary="Inherited history is reference only.",
+    )
+
+    assert all(record.get("isMeta") is not True for record in records)
+    assert [record["type"] for record in records] == ["system", "user", "user"]
+    assert records[0]["subtype"] == "compact_boundary"
+    assert [
+        (record["message"]["content"], record.get("isMeta") is True)
+        for record in records
+        if "message" in record
+    ] == [(summary, False), ("Now list the files.", False)]
+
+
 def test_claude_transcript_records_handles_native_compaction_messages() -> None:
     """Claude-native compacted messages survive cold-resume reconstruction."""
     items: list[dict[str, Any]] = [

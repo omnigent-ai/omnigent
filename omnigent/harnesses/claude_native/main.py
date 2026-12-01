@@ -6428,30 +6428,19 @@ def _side_chat_reference_boundary_record(
     return record
 
 
-# Omnigent item types that become user or assistant records in a rebuilt
-# transcript; copied history without any of them has nothing to fence off.
-_SIDE_CHAT_CONVERSATION_ITEM_TYPES = frozenset(
-    {"message", "function_call", "function_call_output"}
-)
-
-
-def _with_side_chat_reference_boundary(
-    items: list[_JsonObject], session_id: str, text: str
-) -> list[_JsonObject]:
+def _side_chat_copied_item_count(items: list[_JsonObject], session_id: str) -> int:
     """
-    Insert a user note after the items a side chat copied from its parent.
+    How many leading items a side chat copied from its parent.
 
     :param items: The side chat's Omnigent items in chronological order.
     :param session_id: The side chat's id; its copied items' ids start with
         this id's first ``SIDE_CHAT_COPY_ID_PREFIX_LEN`` characters.
-    :param text: The note, e.g. the reference-only instruction.
-    :returns: *items* with the note inserted, or unchanged when none were
-        copied or the copied items carry no conversation to fence off.
+    :returns: Count of leading copied items, ``0`` when none were copied.
     """
     from omnigent.stores.conversation_store import SIDE_CHAT_COPY_ID_PREFIX_LEN
 
     copied_id_prefix = session_id[:SIDE_CHAT_COPY_ID_PREFIX_LEN]
-    copied_count = next(
+    return next(
         (
             index + 1
             for index in range(len(items) - 1, -1, -1)
@@ -6459,15 +6448,50 @@ def _with_side_chat_reference_boundary(
         ),
         0,
     )
-    if not copied_count or not any(
-        item.get("type") in _SIDE_CHAT_CONVERSATION_ITEM_TYPES for item in items[:copied_count]
-    ):
-        return items
-    return [
-        *items[:copied_count],
-        _side_chat_reference_boundary_item(text),
-        *items[copied_count:],
-    ]
+
+
+def _append_side_chat_boundary_record(
+    records: list[_JsonObject],
+    *,
+    text: str,
+    session_id: str,
+    external_session_id: str,
+    parent_uuid: str | None,
+    cwd: Path,
+    bridge_dir: Path,
+) -> str | None:
+    """
+    Append the rebuilt transcript's boundary record after the copied history.
+
+    :param records: Records built so far; the boundary is appended in place.
+    :param text: The boundary text, e.g. the reference-only instruction.
+    :param session_id: Omnigent conversation id, for the stable uuid.
+    :param external_session_id: Claude-native session id for the record.
+    :param parent_uuid: The last copied-history record's uuid.
+    :param cwd: Working directory to record, e.g. ``Path("/home/me/repo")``.
+    :param bridge_dir: Session bridge directory for the attachment cache.
+    :returns: The boundary record's uuid (the next record's chain parent),
+        or *parent_uuid* unchanged when the text produces no record.
+    """
+    item = _side_chat_reference_boundary_item(text)
+    record_uuid = _synthetic_claude_transcript_uuid(
+        session_id=session_id,
+        external_session_id=external_session_id,
+        item=item,
+        index=0,
+    )
+    record = _side_chat_reference_boundary_record(
+        item,
+        session_id=external_session_id,
+        record_uuid=record_uuid,
+        parent_uuid=parent_uuid,
+        cwd=cwd,
+        bridge_dir=bridge_dir,
+    )
+    if record is None:
+        return parent_uuid
+    records.append(record)
+    return record_uuid
 
 
 def _claude_transcript_records_from_session_items(
@@ -6499,6 +6523,9 @@ def _claude_transcript_records_from_session_items(
     :param bridge_dir: Launch bridge path identifying the attachment cache.
     :param reference_boundary: Text for a hidden user record placed after the
         items a side chat copied from its parent; ``None`` adds no record.
+        The record is inserted only when the copied items actually produced
+        conversation worth fencing — a non-meta user or assistant record in
+        the chain that will be resumed, compaction included.
     :returns: Claude JSONL record dictionaries.
     """
     records: list[_JsonObject] = []
@@ -6507,9 +6534,25 @@ def _claude_transcript_records_from_session_items(
     batch_message_id: str | None = None
     snapshot_item_ids: set[str] = set()
     previous_item: _JsonObject | None = None
-    if reference_boundary:
-        items = _with_side_chat_reference_boundary(items, session_id, reference_boundary)
+    # The boundary is decided from the converted records and inserted between
+    # the copied items' records and the side chat's own, so empty or meta-only
+    # copied history is treated exactly like nothing copied.
+    copied_count = _side_chat_copied_item_count(items, session_id) if reference_boundary else 0
+    boundary_pending = copied_count > 0
+    copied_conversation = False
     for index, item in enumerate(items):
+        if boundary_pending and index >= copied_count:
+            boundary_pending = False
+            if copied_conversation:
+                parent_uuid = _append_side_chat_boundary_record(
+                    records,
+                    text=reference_boundary or "",
+                    session_id=session_id,
+                    external_session_id=external_session_id,
+                    parent_uuid=parent_uuid,
+                    cwd=cwd,
+                    bridge_dir=bridge_dir,
+                )
         item_id = item.get("id")
         if isinstance(item_id, str) and item_id in snapshot_item_ids:
             continue
@@ -6568,6 +6611,7 @@ def _claude_transcript_records_from_session_items(
                     compacted_messages
                 )
                 snapshot_item_ids.update(_snapshot_item_ids(session_id, dropped_source_ids))
+                compacted_conversation = False
                 for compacted_index, compacted_message in enumerate(rejoined):
                     cm_uuid = _synthetic_claude_transcript_uuid(
                         session_id=session_id,
@@ -6590,6 +6634,12 @@ def _claude_transcript_records_from_session_items(
                         snapshot_item_ids.update(
                             _snapshot_item_ids(session_id, _snapshot_source_ids(compacted_message))
                         )
+                        if cm_record.get("type") in ("user", "assistant"):
+                            compacted_conversation = True
+                if index < copied_count:
+                    # A compaction the parent ran before the fork: only its
+                    # summarized messages remain of the copied conversation.
+                    copied_conversation = compacted_conversation
             continue
         record_uuid = _synthetic_claude_transcript_uuid(
             session_id=session_id,
@@ -6600,28 +6650,23 @@ def _claude_transcript_records_from_session_items(
         boundary_parent_uuid = tool_parent_by_call_id.get(str(item.get("call_id"))) or (
             parent_uuid
         )
-        record = (
-            _side_chat_reference_boundary_record(
-                item,
-                session_id=external_session_id,
-                record_uuid=record_uuid,
-                parent_uuid=boundary_parent_uuid,
-                cwd=cwd,
-                bridge_dir=bridge_dir,
-            )
-            if item_id == _SIDE_CHAT_REFERENCE_BOUNDARY_ID
-            else _claude_transcript_record_from_session_item(
-                item,
-                session_id=external_session_id,
-                record_uuid=record_uuid,
-                parent_uuid=boundary_parent_uuid,
-                cwd=cwd,
-                bridge_dir=bridge_dir,
-            )
+        record = _claude_transcript_record_from_session_item(
+            item,
+            session_id=external_session_id,
+            record_uuid=record_uuid,
+            parent_uuid=boundary_parent_uuid,
+            cwd=cwd,
+            bridge_dir=bridge_dir,
         )
         if record is None:
             continue
         records.append(record)
+        if (
+            index < copied_count
+            and record.get("type") in ("user", "assistant")
+            and (item.get("is_meta") is not True)
+        ):
+            copied_conversation = True
         message = record.get("message")
         if item.get("type") == "function_call" and isinstance(message, dict):
             batch_message_id = batch_message_id or f"msg_{record_uuid}"
@@ -6632,6 +6677,18 @@ def _claude_transcript_records_from_session_items(
         else:
             batch_message_id = None
         parent_uuid = record_uuid
+    if boundary_pending and copied_conversation:
+        # The copied items were the whole history; the boundary still belongs
+        # after them.
+        _append_side_chat_boundary_record(
+            records,
+            text=reference_boundary or "",
+            session_id=session_id,
+            external_session_id=external_session_id,
+            parent_uuid=parent_uuid,
+            cwd=cwd,
+            bridge_dir=bridge_dir,
+        )
     return records
 
 
