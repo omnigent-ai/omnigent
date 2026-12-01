@@ -202,30 +202,31 @@ describe("markSaved echo dedupe", () => {
     expect(result.current.hasExternalUpdate).toBe(true);
   });
 
-  it("resets the saved marker on a same-path session switch without remounting", () => {
+  it("resets the saved marker on a session switch without remounting", () => {
     const { result, rerender } = renderHook(
-      (props: { content: string; conversationId: string }) =>
+      (props: { content: string; conversationId: string; path: string }) =>
         useMarkdownEditorSync({
           ...props,
-          path: "/file.md",
           isSettled: true,
           onDirtyChange: undefined,
         }),
-      { initialProps: { content: "v1", conversationId: "session-a" } },
+      { initialProps: { content: "v1", conversationId: "session-a", path: "/file.md" } },
     );
 
     act(() => {
       result.current.markSaved("shared");
     });
-    rerender({ content: "b1", conversationId: "session-b" });
+    rerender({ content: "b1", conversationId: "session-b", path: "/file.md" });
     act(() => {
       result.current.setDirty(true);
     });
     // Session A's last save must not mask a real external edit in session B.
-    rerender({ content: "shared", conversationId: "session-b" });
+    rerender({ content: "shared", conversationId: "session-b", path: "/file.md" });
 
     expect(result.current.hasExternalUpdate).toBe(true);
     // The editors remount through their key, so the hook must not bump editorKey too.
+    expect(result.current.editorKey).toBe(0);
+    rerender({ content: "c1", conversationId: "session-c", path: "/other.md" });
     expect(result.current.editorKey).toBe(0);
   });
 });

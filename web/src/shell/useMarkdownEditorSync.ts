@@ -107,11 +107,12 @@ export function useMarkdownEditorSync({
     [onDirtyChange],
   );
 
-  // Path or session change → reset state. A path change also marks a pending remount, not
-  // immediate (content may still be "" while the file loads); a session change remounts by key.
+  // Path or session change → reset state. A path change within a session defers its remount
+  // (content may still be "" while the file loads); a session change already remounts by key.
   useEffect(() => {
     const pathChanged = prevPathRef.current !== path;
-    if (!pathChanged && prevConversationIdRef.current === conversationId) return;
+    const sessionChanged = prevConversationIdRef.current !== conversationId;
+    if (!pathChanged && !sessionChanged) return;
     prevPathRef.current = path;
     prevConversationIdRef.current = conversationId;
     prevContentRef.current = content; // suppress the content-change effect below
@@ -119,7 +120,7 @@ export function useMarkdownEditorSync({
     lastSavedRef.current = null;
     setHasExternalUpdate(false);
     setDirty(false);
-    if (pathChanged) pendingRemountRef.current = true;
+    pendingRemountRef.current = pathChanged && !sessionChanged;
   }, [path, conversationId, content, setDirty]);
 
   // Execute the pending remount once the new file's query is settled.
