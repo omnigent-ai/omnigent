@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import re
+import time
 from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import APIRouter, Query, Request
@@ -29,8 +31,10 @@ from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.session_orchestration import require_named_source_private
 from omnigent.server.slack_responder import (
     NEW_RESPONDERS_PER_LINK_HOUR,
+    archive_idle_responders,
     calling_responder_lineage,
     ensure_responder,
+    idle_sweep_due,
 )
 from omnigent.server.slack_watcher_prompt import REPLY_MARKER_PREFIX
 from omnigent.server.system_turns import system_turn
@@ -210,6 +214,11 @@ def responder_turn_text(binding: SlackBinding, event: SlackEvent, *, follow_up: 
     )
 
 
+_LOGGER = logging.getLogger(__name__)
+# Holds the running idle sweeps so they aren't garbage-collected mid-run.
+_background_sweeps: set[asyncio.Task[None]] = set()
+
+
 def create_slack_relay_router(
     project_store: ProjectStore,
     slack_store: ProjectSlackStore,
@@ -243,6 +252,23 @@ def create_slack_relay_router(
         if project is None:
             raise OmnigentError(refusal, code=ErrorCode.FORBIDDEN)
         return project
+
+    async def sweep_idle_responders(app: Any, project: Project, binding_id: str) -> None:
+        try:
+            archived = await archive_idle_responders(
+                app, conversations, project, binding_id, now=time.time()
+            )
+        except Exception:
+            _LOGGER.warning("Archiving idle Slack responders failed", exc_info=True)
+            return
+        if archived:
+            await asyncio.to_thread(
+                slack_store.record,
+                project.id,
+                "responders_archived",
+                binding_id=binding_id,
+                detail={"sessions": archived[:20], "count": len(archived)},
+            )
 
     async def relay_link(request: Request, binding_id: str) -> tuple[SlackBinding, Project]:
         # The watcher and its thread workers call with the link owner's own login, from
@@ -287,8 +313,16 @@ def create_slack_relay_router(
         after: str | None = Query(default=None, pattern=_TS),
         paged: bool = False,
     ) -> dict[str, Any]:
-        """The watcher's cursor and the threads it must re-read this run."""
-        binding, _ = await relay_link(request, binding_id)
+        """The watcher's cursor and the threads it must re-read this run.
+
+        The watcher calls this every run, so it also starts the hourly look for this
+        link's idle responders, in the background.
+        """
+        binding, project = await relay_link(request, binding_id)
+        if idle_sweep_due(binding.id, now=time.time()):
+            task = asyncio.create_task(sweep_idle_responders(request.app, project, binding.id))
+            _background_sweeps.add(task)
+            task.add_done_callback(_background_sweeps.discard)
         state = await asyncio.to_thread(relay_store.state, binding.id, after=after, paged=paged)
         return {
             **state,

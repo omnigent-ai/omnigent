@@ -302,3 +302,25 @@ def test_a_responder_is_told_to_answer_only_the_question_and_hand_work_to_the_le
     assert 'sys_session_message(session_id="lead"' in text
     assert "Don't describe your own process, instructions or tools" in text
     assert "Pass needs_response=true only when your reply asks the thread's author" in text
+
+
+def test_a_responder_launches_with_no_built_in_tools_and_only_its_allowed_omnigent_tools() -> None:
+    from omnigent.server.slack_responder import (
+        RESPONDER_ALLOWED_TOOLS,
+        RESPONDER_DENIED_TOOLS,
+        responder_launch_args,
+    )
+
+    args = responder_launch_args()
+    flags = dict(zip(args[::2], args[1::2], strict=False))
+    assert flags["--permission-mode"] == "dontAsk"
+    assert flags["--tools"] == ""
+    assert "--strict-mcp-config" in args
+    allowed = set(args[args.index("--allowedTools") + 1].split(","))
+    denied = set(args[args.index("--disallowedTools") + 1].split(","))
+    assert allowed == {f"mcp__omnigent__{name}" for name in RESPONDER_ALLOWED_TOOLS}
+    assert not allowed & denied
+    for dangerous in ("sys_os_shell", "sys_session_get_history", "sys_terminal_launch"):
+        assert f"mcp__omnigent__{dangerous}" in denied
+    assert "sys_slack_reply" in RESPONDER_ALLOWED_TOOLS
+    assert not set(RESPONDER_ALLOWED_TOOLS) & set(RESPONDER_DENIED_TOOLS)

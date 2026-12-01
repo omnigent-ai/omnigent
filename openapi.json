@@ -38947,7 +38947,7 @@
     },
     "/v1/slack-relay/{binding_id}/state": {
       "get": {
-        "description": "The watcher's cursor and the threads it must re-read this run.",
+        "description": "The watcher's cursor and the threads it must re-read this run.\n\nThe watcher calls this every run, so it also starts the hourly look for this\nlink's idle responders, in the background.",
         "operationId": "slack_relay_state_v1_slack_relay__binding_id__state_get",
         "parameters": [
           {

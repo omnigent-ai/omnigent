@@ -31,6 +31,102 @@ if TYPE_CHECKING:
 
 # New responder sessions one Slack link may start per rolling hour.
 NEW_RESPONDERS_PER_LINK_HOUR = 20
+# A responder whose thread has been quiet this long is archived; a later message
+# in the thread starts a fresh one.
+RESPONDER_IDLE_SECONDS = 7 * 24 * 3600
+# How often one link's idle responders are looked for, at most.
+IDLE_SWEEP_INTERVAL_SECONDS = 3600
+_last_idle_sweep: dict[str, float] = {}
+# The Omnigent tools a responder may call, with no person approving each call: read
+# the board, reply in its thread and ask the Lead. Everything else is denied.
+RESPONDER_ALLOWED_TOOLS = (
+    "sys_slack_reply",
+    "sys_ticket_list",
+    "sys_ticket_get",
+    "sys_project_board_read",
+    "sys_project_file_view",
+    "sys_session_message",
+)
+# Denied outright too, so no allow rule in the owner's own settings can turn them on:
+# the host's shell and files, terminals, the browser, other sessions and their history.
+RESPONDER_DENIED_TOOLS = (
+    "sys_os_shell",
+    "sys_os_read",
+    "sys_os_write",
+    "sys_os_edit",
+    "sys_terminal_launch",
+    "sys_terminal_send",
+    "sys_terminal_read",
+    "sys_terminal_list",
+    "sys_terminal_close",
+    "sys_session_create",
+    "sys_session_send",
+    "sys_session_share",
+    "sys_session_close",
+    "sys_session_list",
+    "sys_session_get_history",
+    "sys_session_get_info",
+    "sys_agent_download",
+    "sys_call_async",
+    "sys_add_policy",
+    "sys_workflow_save",
+    "sys_workflow_update",
+    "sys_workflow_delete",
+    "sys_reminder_set",
+    "browser_navigate",
+    "browser_click",
+    "browser_type",
+    "browser_snapshot",
+    "browser_screenshot",
+)
+_OMNIGENT_MCP_PREFIX = "mcp__omnigent__"
+
+
+def responder_launch_args() -> list[str]:
+    """Claude Code args that leave a responder only its allowed Omnigent tools.
+
+    No built-in tools (shell, files, web), no MCP server but Omnigent's, and every
+    other tool denied without asking, since nobody is there to approve one.
+    """
+    return [
+        "--permission-mode",
+        "dontAsk",
+        "--tools",
+        "",
+        "--strict-mcp-config",
+        "--allowedTools",
+        ",".join(_OMNIGENT_MCP_PREFIX + name for name in RESPONDER_ALLOWED_TOOLS),
+        "--disallowedTools",
+        ",".join(_OMNIGENT_MCP_PREFIX + name for name in RESPONDER_DENIED_TOOLS),
+    ]
+
+
+async def responder_agent_id(request: Request, host_id: str | None) -> str:
+    """The built-in Claude agent, the only harness whose tools a responder can be held to.
+
+    :raises OmnigentError: ``RUNNER_UNAVAILABLE`` when the host can't run it.
+    """
+    from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT as claude
+
+    unavailable = OmnigentError(
+        "Slack answers need the Claude agent on the project's host; the watcher will retry",
+        code=ErrorCode.RUNNER_UNAVAILABLE,
+    )
+    if claude.agent_name in getattr(request.app.state, "suppressed_agent_names", ()):
+        raise unavailable
+    registry = getattr(request.app.state, "host_registry", None)
+    host = registry.get(host_id) if registry and host_id else None
+    readiness = (host.hello.configured_harnesses or {}) if host else {}
+    available = readiness.get(claude.harness)
+    if available is not None and available not in (True, "cli-unresponsive"):
+        raise unavailable
+    agents = getattr(request.app.state, "agent_store", None)
+    agent = await asyncio.to_thread(agents.get_by_name, claude.agent_name) if agents else None
+    if agent is None or not agent.operator_authored:
+        raise unavailable
+    return agent.id
+
+
 # How far up a caller's parents and side-chat sources the check looks.
 _MAX_LINEAGE_DEPTH = 32
 # One lock per link, so two deliveries for a new thread start one responder.
@@ -160,10 +256,7 @@ async def ensure_responder(
     :returns: The session id, or ``None`` when *may_start* refused a new one.
     :raises OmnigentError: ``RUNNER_UNAVAILABLE`` when it can't start, so the watcher retries.
     """
-    from omnigent.server.project_main_session import (
-        default_project_agent_id,
-        project_session_payload,
-    )
+    from omnigent.server.project_main_session import project_session_payload
 
     lock = _creation_locks.setdefault(binding.id, asyncio.Lock())
     async with lock:
@@ -188,18 +281,14 @@ async def ensure_responder(
             payload = await project_session_payload(
                 request,
                 project,
-                {
-                    "project_id": project.id,
-                    "title": responder_title(thread_ts),
-                    "agent_id": project.config.get("agent_id"),
-                },
+                {"project_id": project.id, "title": responder_title(thread_ts)},
             )
-            if not payload.get("agent_id"):
-                payload["agent_id"] = await default_project_agent_id(
-                    request,
-                    getattr(request.app.state, "agent_store", None),
-                    payload.get("host_id"),
-                )
+            # Slack text is untrusted: the project's own agent, harness and permission
+            # mode never apply here, only the locked-down Claude agent.
+            for key in ("harness_override", "permission_mode", "sandbox_provider", "git"):
+                payload.pop(key, None)
+            payload["agent_id"] = await responder_agent_id(request, payload.get("host_id"))
+            payload["terminal_launch_args"] = responder_launch_args()
             created = await create(request, project.user_id, payload, label_responder)
         except OmnigentError as exc:
             raise OmnigentError(unavailable, code=ErrorCode.RUNNER_UNAVAILABLE) from exc
@@ -207,3 +296,72 @@ async def ensure_responder(
         if not isinstance(session_id, str):
             raise OmnigentError(unavailable, code=ErrorCode.RUNNER_UNAVAILABLE)
         return normalize_uuid(session_id)
+
+
+async def archive_idle_responders(
+    app: object,
+    conversations: ConversationStore,
+    project: Project,
+    binding_id: str,
+    *,
+    now: float,
+) -> list[str]:
+    """Archive the link's responders whose threads have been quiet for a week.
+
+    A running responder is left alone. Archiving stops its runner the way a retired
+    branch's is stopped; the thread's replies and outbox live in the relay store.
+
+    :returns: The archived session ids.
+    """
+    from omnigent.server.routes._sessions.orchestration import _spawn_archive_stop
+
+    prefix = f"{binding_id}:"
+    cutoff = now - RESPONDER_IDLE_SECONDS
+    archived: list[str] = []
+    after: str | None = None
+    for _ in range(20):
+        page = await asyncio.to_thread(
+            conversations.list_conversations,
+            limit=100,
+            after=after,
+            project=project.name,
+            project_owner=project.user_id,
+            owned_by=project.user_id,
+        )
+        for conversation in page.data:
+            label = (conversation.labels or {}).get(SLACK_RESPONDER_LABEL_KEY) or ""
+            if (
+                conversation.project_id != project.id
+                or not label.startswith(prefix)
+                or conversation.archived
+                or conversation.live_status == "running"
+                or conversation.updated_at > cutoff
+            ):
+                continue
+            await asyncio.to_thread(
+                conversations.update_conversation, conversation.id, archived=True
+            )
+            state = getattr(app, "state", None)
+            _spawn_archive_stop(
+                conversation.id,
+                conversations,
+                getattr(state, "runner_router", None),
+                getattr(state, "host_registry", None),
+                host_store=getattr(state, "host_store", None),
+                sandbox_config=getattr(state, "sandbox_config", None),
+                host_session_recoverer=getattr(state, "host_session_recoverer", None),
+            )
+            archived.append(normalize_uuid(conversation.id))
+        if not page.has_more or not page.data:
+            break
+        after = page.data[-1].id
+    return archived
+
+
+def idle_sweep_due(binding_id: str, *, now: float) -> bool:
+    """Whether this link's idle responders are due a look; marks the look as taken."""
+    last = _last_idle_sweep.get(binding_id)
+    if last is not None and now - last < IDLE_SWEEP_INTERVAL_SECONDS:
+        return False
+    _last_idle_sweep[binding_id] = now
+    return True

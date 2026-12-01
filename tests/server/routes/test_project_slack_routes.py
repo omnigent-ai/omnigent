@@ -179,9 +179,11 @@ class _Responders:
     def __init__(self, db_uri: str) -> None:
         self.db_uri = db_uri
         self.started: list[str] = []
+        self.payloads: list[dict] = []
         self.fail = False
 
     async def create_session(self, request, user_id, payload, before_launch):
+        self.payloads.append(dict(payload))
         if self.fail:
             raise OmnigentError("Project host is offline", code=ErrorCode.INVALID_INPUT)
         session = SqlAlchemyConversationStore(self.db_uri).create_conversation(
@@ -301,6 +303,14 @@ async def test_relay_carries_mentions_follow_ups_and_late_replies_once(
     # It went to a new session for this thread, never to the Lead.
     assert len(responders.started) == 1 and inbox.targets == responders.started
     assert responders.started[0] != project["main_session_id"]
+    # It runs the built-in Claude agent with only its allowed Omnigent tools.
+    from omnigent.server.slack_responder import responder_launch_args
+
+    launched = responders.payloads[0]
+    claude = multi_user_app.state.agent_store.get_by_name("claude-native-ui")
+    assert launched["agent_id"] == claude.id
+    assert launched["terminal_launch_args"] == responder_launch_args()
+    assert not {"permission_mode", "harness_override"} & set(launched)
     assert "report the blocker only in this factory session and stop" in inbox.turns[0][1]
     assert "Never use Slack MCP, chat.postMessage" in inbox.turns[0][1]
 
@@ -641,3 +651,82 @@ async def test_a_manager_signed_in_with_other_letter_case_can_change_the_link(
     linked = await client.put(base, json=LINK, headers=manager)
     assert linked.status_code == 200, linked.text
     assert (await client.get(base, headers=_as_user("bobby@example.com"))).status_code == 404
+
+
+async def test_a_quiet_threads_responder_is_archived_and_a_new_message_starts_a_fresh_one(
+    multi_user_app, multi_user_client, db_uri, monkeypatch
+):
+    """After a week without activity the thread's responder is archived, never a busy one."""
+    import time
+
+    import sqlalchemy
+
+    from omnigent.db.db_models import SqlConversation
+    from omnigent.server import slack_responder
+
+    client = multi_user_client
+    project = await _project(client, ALICE, "zz-slack-idle (throwaway)")
+    base = f"/v1/projects/{project['id']}/slack"
+    assert (await client.put(base, json=LINK, headers=_as_user(ALICE))).status_code == 200
+    slack = multi_user_app.state.project_slack_store
+    binding = slack.set_state(project["id"], "active", actor_user_id=ALICE)
+    slack.pin_bot_identity(
+        binding.id, channel_id="C0ZZTEST1", slack_team_id="T0ZZTEST1", bot_user_id="U0BOT"
+    )
+    inbox = _Inbox()
+    monkeypatch.setattr(multi_user_app.state, "project_ticket_notifications", inbox, raising=False)
+    responders = _responder_sessions(multi_user_app, db_uri, monkeypatch)
+    relay = f"/v1/slack-relay/{binding.id}"
+    quiet, busy, recent = "1790000001.000100", "1790000002.000100", "1790000003.000100"
+    asks = [
+        {"ts": ts, "thread_ts": ts, "user": "UZZANN", "text": "<@U0BOT> hello"}
+        for ts in (quiet, busy, recent)
+    ]
+    sent = await client.post(
+        f"{relay}/events", headers=_as_user(ALICE), json={"cursor": None, "events": asks}
+    )
+    assert sent.json()["delivered"] == 3, sent.text
+    quiet_id, busy_id, recent_id = responders.started
+    now = time.time()
+    week_ago = int(now - slack_responder.RESPONDER_IDLE_SECONDS - 60)
+    engine = sqlalchemy.create_engine(db_uri)
+    with engine.begin() as connection:
+        connection.execute(
+            sqlalchemy.update(SqlConversation)
+            .where(SqlConversation.id.in_([quiet_id, busy_id]))
+            .values(updated_at=week_ago)
+        )
+    sessions = SqlAlchemyConversationStore(db_uri)
+    sessions.set_session_live_status(busy_id, "running")
+
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    owned = SqlAlchemyProjectStore(db_uri).get(project["id"], user_id=ALICE)
+    archived = await slack_responder.archive_idle_responders(
+        multi_user_app, sessions, owned, binding.id, now=now
+    )
+    assert archived == [quiet_id]
+    assert sessions.get_conversation(quiet_id).archived is True
+    assert not sessions.get_conversation(busy_id).archived
+    assert not sessions.get_conversation(recent_id).archived
+
+    # A new message in the quiet thread starts a fresh responder for it.
+    later = {
+        "ts": "1790000009.000100",
+        "thread_ts": quiet,
+        "user": "UZZANN",
+        "text": "still there?",
+    }
+    again = await client.post(f"{relay}/events", headers=_as_user(ALICE), json={"events": [later]})
+    assert again.json()["delivered"] == 1, again.text
+    assert len(responders.started) == 4 and inbox.targets[-1] == responders.started[-1]
+
+
+def test_one_links_idle_sweep_runs_at_most_hourly() -> None:
+    from omnigent.server import slack_responder
+
+    link = "c" * 32
+    assert slack_responder.idle_sweep_due(link, now=1000.0) is True
+    assert slack_responder.idle_sweep_due(link, now=1000.0 + 60) is False
+    later = 1000.0 + slack_responder.IDLE_SWEEP_INTERVAL_SECONDS
+    assert slack_responder.idle_sweep_due(link, now=later) is True
