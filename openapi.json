@@ -21199,7 +21199,7 @@
     },
     "/v1/projects": {
       "get": {
-        "description": "List the caller's projects.\n\nWithout `limit` or `after` this returns every project in the\ncaller's display order, as the sidebar needs. With either, it returns\none creation-ordered page.\n\n**Returns:** `{\"object\": \"list\", \"data\": [...]}`, plus `first_id`, `last_id` and `has_more` for a page.\n\n**Raises**\n\n- `OmnigentError` \u2014 401 if unauthenticated in multi-user mode, 400 for an unknown `after`.",
+        "description": "List the caller's projects.\n\nWithout `limit` or `after` this returns every project in the\ncaller's display order, as the sidebar needs, then the Factory projects\nshared with them by name. With either, it returns one creation-ordered\npage of their own.\n\n**Returns:** `{\"object\": \"list\", \"data\": [...]}`, plus `first_id`, `last_id` and `has_more` for a page.\n\n**Raises**\n\n- `OmnigentError` \u2014 401 if unauthenticated in multi-user mode, 400 for an unknown `after`.",
         "operationId": "list_projects_v1_projects_get",
         "parameters": [
           {
@@ -21419,7 +21419,7 @@
         ]
       },
       "get": {
-        "description": "Return one of the caller's projects.\n\n**Returns:** The project as a serialized dict.\n\n**Raises**\n\n- `OmnigentError` \u2014 401 if unauthenticated, 404 if not found / not owned by the caller.",
+        "description": "Return one of the caller's projects, or a Factory project shared with them.\n\n**Returns:** The project as a serialized dict.\n\n**Raises**\n\n- `OmnigentError` \u2014 401 if unauthenticated, 404 if not found / not owned by or shared with the caller.",
         "operationId": "get_project_v1_projects__project_id__get",
         "parameters": [
           {

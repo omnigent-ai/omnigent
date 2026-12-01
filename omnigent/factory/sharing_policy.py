@@ -1,0 +1,153 @@
+"""The deployment's sharing mode, applied to whichever project access provider is registered.
+
+A project share never gives more than the deployment lets an owner grant on a
+session directly. :class:`SharingPolicyProvider` caps the registered provider's
+answers by the live :class:`~omnigent.server.auth.SharingMode`, read on every
+call, and a mode that can't be read counts as ``off``. Stored grants are kept,
+so relaxing the mode restores them, and listing and revoking work in every mode.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Iterable, Sequence
+from types import SimpleNamespace
+from typing import Any
+
+from omnigent.entities import Project
+from omnigent.server import session_sharing
+from omnigent.server.auth import (
+    LEVEL_READ,
+    SharingMode,
+    level_rank,
+    level_satisfies,
+    workspace_sharing_blocked,
+)
+from omnigent.stores.conversation_store import ConversationStore
+from omnigent.stores.project_store.access import Grant, Page, ProjectAccessProvider
+
+_logger = logging.getLogger(__name__)
+
+#: Whether read-only modes cap project levels too; ``False`` caps only project session access.
+CAP_PROJECT_LEVELS = True
+
+_READ_ONLY_MODES = frozenset({SharingMode.READ_ONLY, SharingMode.RESTRICTED_READ_ONLY})
+
+
+def factory_sharing_mode(state: Any) -> SharingMode:
+    """The mode Factory applies: ``state.factory_sharing_mode`` when set, else
+    ``state.sharing_mode``. A reader that raises or returns an unknown value is ``OFF``."""
+    try:
+        reader = getattr(state, "factory_sharing_mode", None) or state.sharing_mode
+        mode = reader()
+        return mode if isinstance(mode, SharingMode) else SharingMode(mode)
+    except Exception:
+        _logger.warning("Couldn't read the sharing mode; project sharing is off", exc_info=True)
+        return SharingMode.OFF
+
+
+def _capped(level: int | None, allowed: Iterable[int]) -> int | None:
+    """The highest level in *allowed* that *level* reaches by rank, if any."""
+    reached = [candidate for candidate in allowed if level_satisfies(level, candidate)]
+    return max(reached, key=level_rank, default=None)
+
+
+class SharingPolicyProvider:
+    """A :class:`ProjectAccessProvider` that caps *inner* by the sharing mode.
+
+    :param inner: The registered provider.
+    :param state: ``app.state``, which carries the mode readers.
+    :param conversations: Reads the working directories ``restricted_read_only`` checks.
+    """
+
+    def __init__(
+        self,
+        inner: ProjectAccessProvider,
+        *,
+        state: Any,
+        conversations: ConversationStore | None,
+    ) -> None:
+        self.inner = inner
+        self._state = state
+        self._conversations = conversations
+
+    def _project_level(self, level: int | None, mode: SharingMode) -> int | None:
+        if mode == SharingMode.OFF:
+            return None
+        if mode in _READ_ONLY_MODES and CAP_PROJECT_LEVELS:
+            return _capped(level, session_sharing.READ_ONLY_MODE_LEVELS)
+        return level
+
+    def level(self, project: Project, user_id: str | None) -> int | None:
+        level = self.inner.level(project, user_id)
+        if project.user_id == user_id:
+            # The owner is never capped on their own project.
+            return level
+        return self._project_level(level, factory_sharing_mode(self._state))
+
+    def levels(self, project_ids: Sequence[str], user_id: str) -> dict[str, int]:
+        mode = factory_sharing_mode(self._state)
+        if mode == SharingMode.OFF:
+            return {}
+        return {
+            project_id: capped
+            for project_id, level in self.inner.levels(project_ids, user_id).items()
+            if (capped := self._project_level(level, mode)) is not None
+        }
+
+    def shared_with_me(self, user_id: str, *, after: str | None, limit: int) -> Page[str]:
+        if factory_sharing_mode(self._state) == SharingMode.OFF:
+            return Page(items=[])
+        return self.inner.shared_with_me(user_id, after=after, limit=limit)
+
+    def grants(self, project: Project, *, after: str | None, limit: int) -> Page[Grant]:
+        return self.inner.grants(project, after=after, limit=limit)
+
+    def grant(self, project: Project, user_id: str, level: int, *, actor: str) -> None:
+        mode = factory_sharing_mode(self._state)
+        if mode == SharingMode.OFF or CAP_PROJECT_LEVELS:
+            # A project has no working directory; the directory rule applies to sessions.
+            session_sharing.require_sharing_mode_allows_grant(
+                SimpleNamespace(sharing_mode=lambda: mode),
+                level=level,
+                load_workspace=lambda: None,
+            )
+        self.inner.grant(project, user_id, level, actor=actor)
+
+    def revoke(self, project: Project, user_id: str, *, actor: str) -> None:
+        self.inner.revoke(project, user_id, actor=actor)
+
+    def session_levels(self, user_id: str, session_ids: Sequence[str]) -> dict[str, int]:
+        """The inner levels, READ at most under the read-only modes, and none under
+        ``restricted_read_only`` for a session in a home, root or unknown directory."""
+        mode = factory_sharing_mode(self._state)
+        if mode == SharingMode.OFF:
+            return {}
+        levels = self.inner.session_levels(user_id, session_ids)
+        if mode not in _READ_ONLY_MODES:
+            return levels
+        levels = {
+            session_id: LEVEL_READ
+            for session_id, level in levels.items()
+            if level_satisfies(level, LEVEL_READ)
+        }
+        if mode == SharingMode.RESTRICTED_READ_ONLY and levels:
+            found = (
+                self._conversations.get_conversations(list(levels))
+                if self._conversations is not None
+                else {}
+            )
+            levels = {
+                session_id: level
+                for session_id, level in levels.items()
+                if (session := found.get(session_id)) is not None
+                and session.workspace
+                and not workspace_sharing_blocked(session.workspace)
+            }
+        return levels
+
+    def on_project_created(self, project: Project) -> None:
+        self.inner.on_project_created(project)
+
+    def on_project_deleted(self, project: Project) -> None:
+        self.inner.on_project_deleted(project)

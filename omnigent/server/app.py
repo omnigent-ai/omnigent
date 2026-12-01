@@ -70,6 +70,8 @@ from omnigent.extensions.assets import (
 from omnigent.extensions.registry import plugin_state as load_extension_plugin_state
 from omnigent.factory.instructions import FactoryInstructionsProvider
 from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.factory.sharing_policy import SharingPolicyProvider
 from omnigent.harness_plugins import (
     NativeHarnessProvider,
     native_provider_for_key,
@@ -139,7 +141,7 @@ from omnigent.server.performance_metrics import (
     set_request_session_id_for_access_log,
     set_request_user_agent_for_access_log,
 )
-from omnigent.server.permissions import session_owner_id
+from omnigent.server.permissions import ProjectSessionAccessMiddleware, session_owner_id
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
 from omnigent.server.routes._host_launch import routed_slice_key
@@ -2062,7 +2064,10 @@ def create_app(
         everything and everyone else their space grants in ``permission_store``.
     :param project_access_provider: Project access beyond ownership (levels, shares and
         project-derived session access), consulted only while ``factory`` is on for the
-        caller. ``None`` uses the default, which gives the owner MANAGE and shares nothing.
+        caller. ``None`` uses the ``project_shares`` table with a ``project_store``,
+        and otherwise the owner-only default, which keeps projects owner-private.
+        Either is capped by the sharing mode (``factory_sharing_mode`` on
+        ``app.state`` when set, else ``sharing_mode``).
     :param automations: Whether this request's caller can use automations. A static
         bool or a zero-arg callable resolved per request; ``None`` enables them.
         When off, the ``/v1/scheduled-tasks`` routes return 404 and ``GET /v1/info``
@@ -2832,10 +2837,16 @@ def create_app(
     app.state.branding_snapshot = branding_snapshot
     app.state.picker_curation = picker_curation
     app.state.feature_flags = resolved_feature_flags
-    app.state.project_access_provider = (
-        project_access_provider
-        if project_access_provider is not None
-        else DefaultProjectAccessProvider()
+    if project_access_provider is None:
+        # Only consulted under the Factory gate, which also needs a project store.
+        project_access_provider = (
+            SqlProjectShareProvider(project_store.storage_location)
+            if project_store is not None
+            else OwnerOnlyProjectAccessProvider()
+        )
+    # The one place the sharing mode caps project access, for every caller.
+    app.state.project_access_provider = SharingPolicyProvider(
+        project_access_provider, state=app.state, conversations=conversation_store
     )
     app.state.harness_install = app_harness_install
     app.state.mcp_disabled_servers = app_mcp_disabled_servers
@@ -2915,6 +2926,7 @@ def create_app(
             access_provider=app.state.project_access_provider,
             conversation_store=conversation_store,
             session_owner=partial(session_owner_id, conversation_store, permission_store),
+            project_store=project_store,
         )
         if project_store is not None
         else None
@@ -6292,6 +6304,8 @@ def create_app(
 
     app.add_middleware(AccountAuthorityMiddleware, auth_provider=auth_provider)
     app.add_middleware(PublicSharingPolicyMiddleware, max_level=app.state.public_sharing_max_level)
+    if app.state.factory is not None:
+        app.add_middleware(ProjectSessionAccessMiddleware, access=app.state.factory)
     if resolved_base_path:
         # Added last → outermost ASGI layer, so the prefix is stripped before
         # routing and every other middleware sees canonical `/v1/...` paths.

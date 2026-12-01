@@ -105,6 +105,7 @@ from omnigent.server.auth import (
     LEVEL_OWNER,
     LEVEL_READ,
     AuthProvider,
+    level_rank,
 )
 from omnigent.server.background_session_titles import (
     BackgroundSessionTitleCoordinator,
@@ -116,7 +117,7 @@ from omnigent.server.failed_status_diagnostics import bound_runner_connection
 from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostLaunchResult, HostRegistry, RunnerExitReports
 from omnigent.server.openapi_request_bodies import SESSION_CREATE_OPENAPI_EXTRA
-from omnigent.server.permissions import check_session_access
+from omnigent.server.permissions import check_session_access, project_session_levels
 from omnigent.server.proactive_agent import (
     finish_provisioning as finish_proactive_provisioning,
 )
@@ -360,6 +361,25 @@ _SESSION_LIST_BATCH_SIZE = 1000
 # chats. Past this a long run of side chats returns a short page with
 # ``has_more``, and the client continues from ``last_id``.
 _SIDE_CHAT_PAGE_REREADS = 3
+
+
+def _project_levels(
+    user_id: str | None,
+    conversations: Sequence[Conversation],
+    perms_by_conv: Mapping[str, list[SessionPermission]],
+    user_is_admin: bool,
+) -> dict[str, int]:
+    """Levels list rows get through their projects, asked only for rows below MANAGE."""
+    below = [
+        conv
+        for conv in conversations
+        if conv.agent_id is not None
+        and level_rank(
+            _permission_level_from_grants(user_id, perms_by_conv.get(conv.id, []), user_is_admin)
+        )
+        < level_rank(LEVEL_MANAGE)
+    ]
+    return project_session_levels(user_id, below)
 
 
 def _without_side_chats(conversations: list[Conversation]) -> list[Conversation]:
@@ -656,6 +676,7 @@ class _SessionBatchReads:
     child_ids_by_parent: dict[str, list[str]]
     comments_fingerprints: dict[str, CommentsFingerprint]
     pull_request_summaries: dict[str, SessionSummary]
+    project_levels: dict[str, int] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3111,12 +3132,18 @@ def register_core_routes(
                     conv_ids = [conv.id for conv in list_batch if conv.agent_id is not None]
                     if not conv_ids:
                         continue
+                    perms_by_conv = (
+                        permission_store.list_for_sessions(conv_ids)
+                        if permission_store is not None
+                        else {}
+                    )
                     batches.append(
                         _SessionBatchReads(
                             conversations=list(list_batch),
                             conv_ids=conv_ids,
-                            perms_by_conv=(
-                                permission_store.list_for_sessions(conv_ids)
+                            perms_by_conv=perms_by_conv,
+                            project_levels=(
+                                _project_levels(user_id, list_batch, perms_by_conv, user_is_admin)
                                 if permission_store is not None
                                 else {}
                             ),
@@ -3189,6 +3216,7 @@ def register_core_routes(
                         comments_fingerprint=comments_fingerprints.get(conv.id),
                         pull_request=pull_requests.get(conv.id, (None, None))[0],
                         pull_requests_synced=pull_requests.get(conv.id, (None, None))[1],
+                        project_level=batch.project_levels.get(conv.id),
                     )
                     for conv in list_batch
                     if conv.agent_id is not None

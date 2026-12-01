@@ -5,6 +5,7 @@ from __future__ import annotations
 import builtins
 import json
 import re
+from collections.abc import Sequence
 from typing import Any
 
 import zstandard
@@ -25,6 +26,7 @@ from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY, ProjectOrderPreference, ProjectStore
+from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
 
 # Max serialized length of a project's config blob. The value is persisted
 # verbatim and reflected back on every read, so an unbounded blob is a mild
@@ -250,6 +252,19 @@ class SqlAlchemyProjectStore(ProjectStore):
             if row is None or row.user_id != user_id:
                 return None
             return project_entity(row)
+
+    def get_for_access(self, project_ids: Sequence[str]) -> dict[str, Project]:
+        """Up to ``MAX_LEVELS_BATCH`` projects by id, whoever owns them. See base class."""
+        if len(project_ids) > MAX_LEVELS_BATCH:
+            raise ValueError(f"at most {MAX_LEVELS_BATCH} project ids per call")
+        if not project_ids:
+            return {}
+        stmt = select(SqlProject).where(
+            SqlProject.workspace_id == current_workspace_id(),
+            SqlProject.id.in_(list(dict.fromkeys(project_ids))),
+        )
+        with self._session("select_projects_for_access") as session:
+            return {row.id: project_entity(row) for row in session.scalars(stmt)}
 
     def list(self, *, user_id: str | None) -> list[Project]:
         """List the owner's projects ordered by ``created_at ASC, id ASC``."""
