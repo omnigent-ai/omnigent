@@ -15,6 +15,9 @@ keeps Omnigent out of those choices:
    few remaining overrides are written into the private ``config.toml``.
 4. **No model or provider**: no gateway, provider, or model override is set,
    and a per-turn model pick is dropped, so genie runs its own default.
+5. **Approvals**: an admin policy can make genie ask before a command, file
+   change, or MCP elicitation even under ``approvalPolicy: never``; those
+   requests are shown as approval cards in the web UI and the answer is sent back.
 """
 
 from __future__ import annotations
@@ -25,8 +28,9 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from omnigent._platform import resolve_cli_binary
-from omnigent.inner.codex_executor import CodexExecutor
+from omnigent.inner.codex_executor import CodexElicitationHandler, CodexExecutor
 from omnigent.inner.executor import ExecutorConfig, ExecutorEvent, Message, ToolSpec
+from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 
 # Env override for an explicit genie binary, mirroring codex's
 # ``OMNIGENT_CODEX_PATH``. Set this when genie lives on a PATH the host daemon
@@ -78,6 +82,24 @@ class GenieExecutor(CodexExecutor):
         for name in _GENIE_AUTH_SELECTOR_ENV:
             if value := os.environ.get(name):
                 self._env[name] = value
+        # Installed by ExecutorAdapter; forwards an approval card to the web UI.
+        self._form_elicitation_handler: CodexElicitationHandler | None = None
+
+    def _app_server_elicitation_handler(self) -> CodexElicitationHandler | None:
+        return self._relay_approval
+
+    async def _relay_approval(
+        self, elicitation_id: str, params: ElicitationRequestParams
+    ) -> ElicitationResult:
+        """Show one genie approval request in the web UI; decline when no UI is attached."""
+        handler = self._form_elicitation_handler
+        if handler is None:
+            return ElicitationResult(action="decline")
+        if params.message.startswith("Codex "):
+            params = params.model_copy(
+                update={"message": "Genie " + params.message.removeprefix("Codex ")}
+            )
+        return await handler(elicitation_id, params)
 
     async def run_turn(
         self,

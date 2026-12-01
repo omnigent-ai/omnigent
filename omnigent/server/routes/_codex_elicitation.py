@@ -866,3 +866,6 @@ _CODEX_ELICITATION_ADAPTERS: dict[str, _CodexElicitationAdapter] = {
         build_response=_codex_apply_patch_approval_response,
     ),
 }
+
+# App-server request methods that map to an Omnigent approval card.
+CODEX_ELICITATION_METHODS: frozenset[str] = frozenset(_CODEX_ELICITATION_ADAPTERS)

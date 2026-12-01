@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shlex
 import shutil
 import stat
@@ -49,7 +50,7 @@ from omnigent.databricks_ai_gateway import (
     is_databricks_ai_gateway_url,
     with_gateway_attribution,
 )
-from omnigent.errors import HarnessTransportClosedError
+from omnigent.errors import HarnessTransportClosedError, OmnigentError
 from omnigent.harnesses.codex_egress import (
     CERTIFICATE_FAILURE_CODE,
     CERTIFICATE_FAILURE_TITLE,
@@ -73,6 +74,7 @@ from omnigent.models.codex_model_vocabulary import (
 from omnigent.models.model_fallbacks import CODEX_CATALOG_CLONE_SOURCE_SLUG
 from omnigent.native import _native_forwarder_health as native_forwarder_health
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
+from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 from omnigent.spec.repo_scope import repo_scope_dirs
 from omnigent.spec.types import RetryPolicy
 from omnigent.telemetry.surface import harness_client_surface
@@ -174,6 +176,12 @@ CodexEnqueuedContent: TypeAlias = Any  # type: ignore[explicit-any]
 CodexToolExecutor: TypeAlias = Callable[
     [str, ToolArgs],
     Awaitable[CodexToolResult] | CodexToolResult,
+]
+
+# Answers an app-server approval or elicitation request, e.g. by showing the
+# approval card in the web UI. Takes an elicitation id and the card params.
+CodexElicitationHandler: TypeAlias = Callable[
+    [str, ElicitationRequestParams], Awaitable[ElicitationResult]
 ]
 
 # Warn when model/tool progress stops, even if unrelated notifications arrive.
@@ -1158,6 +1166,12 @@ def _resolve_codex_home_config_source(source_dir: Path, home_codex_home: Path) -
             return private_source
         return home_codex_home
     return source_dir
+
+
+def _relayable_elicitation_methods() -> frozenset[str]:
+    from omnigent.server.routes._codex_elicitation import CODEX_ELICITATION_METHODS
+
+    return CODEX_ELICITATION_METHODS
 
 
 def _codex_home_config_source_from_env(
@@ -3144,6 +3158,8 @@ class _CodexAppServerSession:
         self._cwd = cwd
         self._env = env
         self._tool_executor = tool_executor
+        # None leaves app-server approval requests unanswered, as before.
+        self.elicitation_handler: CodexElicitationHandler | None = None
         self._base_codex_config_overrides = tuple(codex_config_overrides or ())
         self._codex_config_overrides = list(self._base_codex_config_overrides)
         self._mcp_active_harnesses = active_harnesses
@@ -4440,6 +4456,15 @@ class _CodexAppServerSession:
                         last_progress_at = time.monotonic()
                     continue
 
+                if (
+                    self.elicitation_handler is not None
+                    and "id" in message
+                    and method in _relayable_elicitation_methods()
+                ):
+                    await self._relay_elicitation_request(message)
+                    last_progress_at = time.monotonic()
+                    continue
+
                 if method == "item/tool/call":
                     if not _event_turn_matches(params):
                         continue
@@ -4804,6 +4829,30 @@ class _CodexAppServerSession:
             title=CERTIFICATE_FAILURE_TITLE,
             remediation=CERTIFICATE_REMEDIATION,
         )
+
+    async def _relay_elicitation_request(self, message: CodexMessage) -> None:
+        """Answer one app-server approval/elicitation request via :attr:`elicitation_handler`."""
+        from omnigent.server.routes._codex_elicitation import parse_codex_elicitation_request
+
+        assert self.elicitation_handler is not None
+        try:
+            request = parse_codex_elicitation_request(message)
+        except OmnigentError as exc:
+            await self._send_message(
+                {"id": message["id"], "error": {"code": -32602, "message": str(exc)}}
+            )
+            return
+        result = await self.elicitation_handler(f"elicit_{secrets.token_hex(16)}", request.params)
+        try:
+            body = request.build_response(result)
+        except OmnigentError as exc:
+            logger.warning("Declining %s: unusable approval reply (%s)", request.method, exc)
+            result = ElicitationResult(action="decline")
+            body = request.build_response(result)
+        await self._send_message({"id": request.request_id, "result": body})
+        if result.action == "decline" and request.interrupts_on_decline:
+            # A rejected approval stops the turn, as it does for codex-native.
+            await self._interrupt_failed_turn("approval-declined")
 
     async def _execute_dynamic_tool(
         self,
@@ -5582,9 +5631,14 @@ class CodexExecutor(Executor):
             home_dir_name=self._home_dir_name,
             cli_owns_config=self._cli_owns_config,
         )
+        app_session.elicitation_handler = self._app_server_elicitation_handler()
         state.app_session = app_session
         state.signature = signature
         return app_session
+
+    def _app_server_elicitation_handler(self) -> CodexElicitationHandler | None:
+        """Return the app-server approval handler; codex runs with ``approvalPolicy: never``."""
+        return None
 
     async def run_turn(
         self,

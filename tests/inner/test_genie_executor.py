@@ -10,6 +10,7 @@ and model to genie's own config. These tests pin those seams plus the
 
 from __future__ import annotations
 
+import asyncio
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,7 @@ from omnigent.inner.genie_executor import (
     GenieExecutor,
     _find_genie_cli,
 )
+from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 
 # What ``genie`` onboarding writes: a Databricks provider on the genie-cli route
 # and no model (genie's catalog picks it).
@@ -256,6 +258,78 @@ class TestConfigOverridesInFile:
         )
         assert argv == ["/usr/bin/codex", "app-server", "-c", 'model="gpt-5.4-mini"']
         assert "model" not in config
+
+
+_APPROVAL_REQUEST = {
+    "id": 9,
+    "method": "item/commandExecution/requestApproval",
+    "params": {
+        "threadId": "thread-1",
+        "turnId": "turn-1",
+        "itemId": "item-1",
+        "command": "touch notes.md",
+        "cwd": "/work",
+    },
+}
+
+
+async def _run_turn_with_approval_request(
+    ex: GenieExecutor,
+) -> tuple[_CodexAppServerSession, AsyncMock]:
+    """Run one turn in which genie asks to approve a command; return the session."""
+    session = _CodexAppServerSession(
+        codex_path="/usr/bin/genie", cwd="/work", env={}, tool_executor=None
+    )
+    session.elicitation_handler = ex._app_server_elicitation_handler()
+    session.start = AsyncMock()  # type: ignore[method-assign]
+    session._proc = _FakeProcess()  # type: ignore[assignment]
+    session.thread_id = "thread-1"
+    session._request = AsyncMock(  # type: ignore[method-assign]
+        return_value={"result": {"turn": {"id": "turn-1"}}}
+    )
+    sent = AsyncMock()
+    session._send_message = sent  # type: ignore[method-assign]
+    session.interrupt_turn = AsyncMock(return_value=True)  # type: ignore[method-assign]
+    session._events.put_nowait(_APPROVAL_REQUEST)
+    session._events.put_nowait({"method": "turn/completed", "params": {"turn": {"id": "turn-1"}}})
+    async for _event in session.run_turn(
+        messages=[{"role": "user", "content": "make notes"}],
+        tools=[],
+        system_prompt="",
+        model=None,
+        cwd="/work",
+        sandbox="workspace-write",
+    ):
+        pass
+    return session, sent
+
+
+class TestApprovalRelay:
+    @pytest.mark.parametrize(("action", "interrupts"), [("accept", False), ("decline", True)])
+    async def test_approval_request_is_shown_in_the_ui_and_answered(
+        self, action: str, interrupts: bool
+    ) -> None:
+        ex = _genie_executor()
+        shown: list[ElicitationRequestParams] = []
+
+        async def _ui(_elicitation_id: str, params: ElicitationRequestParams) -> ElicitationResult:
+            shown.append(params)
+            return ElicitationResult(action=action)  # type: ignore[arg-type]
+
+        ex._form_elicitation_handler = _ui
+        session, sent = await asyncio.wait_for(_run_turn_with_approval_request(ex), timeout=5)
+
+        [card] = shown
+        assert card.message == "Genie wants to run **touch notes.md**"
+        sent.assert_any_await({"id": 9, "result": {"decision": action}})
+        interrupt = session.interrupt_turn
+        assert isinstance(interrupt, AsyncMock)
+        assert interrupt.await_count == (1 if interrupts else 0)
+
+    async def test_approval_request_is_declined_without_a_ui(self) -> None:
+        ex = _genie_executor()
+        _session, sent = await asyncio.wait_for(_run_turn_with_approval_request(ex), timeout=5)
+        sent.assert_any_await({"id": 9, "result": {"decision": "decline"}})
 
 
 class TestWriteCodexConfigOverrides:
