@@ -141,11 +141,11 @@ def drilldown(
             rows.append({**_row(item, series.kind), "counted_in_total": credited.get(key) is item})
     elif series.kind == "weekday_mean":
         # One row per person per day; weekend days are listed as left out.
-        latest: dict[tuple[str | None, str], SeriesItem] = {}
+        per_day: dict[tuple[str | None, str], SeriesItem] = {}
         for item in sorted(in_range, key=lambda entry: item_epoch(entry) or 0):
-            latest[(item_day(item), item.key)] = item
+            per_day[(item_day(item), item.key)] = item
         counted = set(averaged)
-        for (day_utc, _), item in latest.items():
+        for (day_utc, _), item in per_day.items():
             if day_utc is not None and date.fromisoformat(day_utc).weekday() >= 5:
                 weekend.append({**_row(item, series.kind), "reason": "Weekend: not counted"})
             elif day_utc in counted:
