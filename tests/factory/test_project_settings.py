@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Iterator
 
@@ -9,7 +10,7 @@ import pytest
 
 from omnigent.db.db_models import workspace_scope
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory import project_settings, ticket_store
+from omnigent.factory import identity_store, project_settings, ticket_store
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import (
     MAX_BOARD_READERS,
@@ -385,3 +386,100 @@ def test_generic_config_writes_keep_the_factory_namespace(
 def _default_workspace() -> Iterator[None]:
     with workspace_scope(0):
         yield
+
+
+def test_identity_settings_name_the_projects_identities_and_stay_bounded(
+    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore, db_uri: str
+) -> None:
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Board", OWNER)
+    settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    role = identities.create_identity(project_id, actor_user_id=OWNER, name="Docs")
+    retired = {"retired_at": 1, "reason": "Done"}
+
+    def refused(code: str, **changes: object) -> None:
+        with pytest.raises(OmnigentError) as caught:
+            settings.update(project_id, actor_user_id=OWNER, changes=changes)
+        assert caught.value.code == code, changes
+
+    refused(ErrorCode.INVALID_INPUT, router_identity="x")
+    refused(ErrorCode.INVALID_INPUT, retired_roles={role.id: {"retired_at": 1}})
+    refused(ErrorCode.INVALID_INPUT, retired_roles={role.id: {**retired, "reason": "x" * 201}})
+    refused(ErrorCode.INVALID_INPUT, retired_roles={uuid.uuid4().hex: retired for _ in range(21)})
+    refused(ErrorCode.INVALID_INPUT, retired_roles={LEAD_IDENTITY_UUID: retired})
+    refused(ErrorCode.NOT_FOUND, router_identity=uuid.uuid4().hex)
+    refused(ErrorCode.NOT_FOUND, retired_roles={uuid.uuid4().hex: retired})
+
+    # Retiring is the owner's; the identity that receives routed events stays.
+    for actor in (MANAGER, None):
+        with pytest.raises(OmnigentError) as caught:
+            settings.set_retired(project_id, role.id, actor_user_id=actor, retirement=retired)
+        assert caught.value.code == ErrorCode.FORBIDDEN
+    settings.update(project_id, actor_user_id=OWNER, changes={"router_identity": role.id})
+    with pytest.raises(OmnigentError) as caught:
+        settings.set_retired(project_id, role.id, actor_user_id=OWNER, retirement=retired)
+    assert caught.value.code == ErrorCode.CONFLICT
+    settings.update(project_id, actor_user_id=OWNER, changes={"router_identity": None})
+    project = settings.set_retired(project_id, role.id, actor_user_id=OWNER, retirement=retired)
+    assert project is not None and project.config["factory"]["retired_roles"] == {role.id: retired}
+    refused(ErrorCode.INVALID_INPUT, router_identity=role.id)
+
+    # Deleting an identity drops the settings that name it.
+    other = identities.create_identity(project_id, actor_user_id=OWNER, name="Ops")
+    settings.update(project_id, actor_user_id=OWNER, changes={"router_identity": other.id})
+    for identity_id in (role.id, other.id):
+        assert identities.delete_identity(project_id, identity_id, actor_user_id=OWNER)
+    stored = projects.get(project_id, user_id=OWNER)
+    assert stored is not None and stored.config["factory"] == {"enabled": True}
+
+
+def test_a_retired_identity_keeps_its_name_and_slot_and_needs_room_to_be_recorded(
+    projects: SqlAlchemyProjectStore,
+    settings: SqlAlchemyFactorySettingsStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Board", OWNER)
+    settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    docs = identities.create_identity(project_id, actor_user_id=OWNER, name="Docs")
+    ops = identities.create_identity(project_id, actor_user_id=OWNER, name="Ops")
+    retired = {"retired_at": 1, "reason": "Done"}
+    settings.set_retired(project_id, docs.id, actor_user_id=OWNER, retirement=retired)
+
+    # Its name stays taken until it's renamed or deleted.
+    for call in (
+        lambda: identities.create_identity(project_id, actor_user_id=OWNER, name="docs"),
+        lambda: identities.update_identity(project_id, ops.id, actor_user_id=OWNER, name="DOCS"),
+    ):
+        with pytest.raises(OmnigentError) as caught:
+            call()
+        assert caught.value.code == ErrorCode.ALREADY_EXISTS
+    identities.update_identity(project_id, docs.id, actor_user_id=OWNER, name="Old docs")
+    identities.create_identity(project_id, actor_user_id=OWNER, name="Docs")
+
+    # It holds its slot, and the refusal says how to free one.
+    monkeypatch.setattr(identity_store, "IDENTITY_MAX_COUNT", 3)
+    with pytest.raises(OmnigentError) as caught:
+        identities.create_identity(project_id, actor_user_id=OWNER, name="Fourth")
+    assert caught.value.code == ErrorCode.INVALID_INPUT
+    assert "retired ones included" in caught.value.message
+    assert "delete" in caught.value.message
+    assert identities.delete_identity(project_id, docs.id, actor_user_id=OWNER)
+    fourth = identities.create_identity(project_id, actor_user_id=OWNER, name="Fourth")
+
+    # A config with no room left refuses the retirement and says what to do.
+    filler = 1_000
+    projects.update(project_id, user_id=OWNER, config={"notes": "x" * filler})
+    stored = projects.get(project_id, user_id=OWNER)
+    assert stored is not None
+    room = 40
+    filler += 64 * 1024 - room - len(json.dumps(stored.config, separators=(",", ":")))
+    projects.update(project_id, user_id=OWNER, config={"notes": "x" * filler})
+    with pytest.raises(OmnigentError) as caught:
+        settings.set_retired(project_id, fourth.id, actor_user_id=OWNER, retirement=retired)
+    assert caught.value.code == ErrorCode.INVALID_INPUT
+    assert caught.value.message.startswith("Not enough room to record this retirement")
+    assert "shorten the reason or delete an old retired identity" in caught.value.message

@@ -1,13 +1,15 @@
 """A project's Factory settings: the ``factory`` namespace of ``projects.config``.
 
 The namespace is server-owned. The project store keeps it across a client's config
-replace and ignores a client-supplied value, so only this module writes it. A write
+replace and ignores a client-supplied value, so only Factory's stores write it. A write
 changes only the keys it names and keeps the rest, including keys this version
 doesn't know, so a newer server's settings survive an older one's write.
 
 A project is a Factory project only once its owner turns ``enabled`` on.
 
-Known settings are checked before they're stored. ``stages`` changes only through
+Known settings are checked before they're stored, and those naming identities
+(``router_identity``, ``retired_roles``) against the identities under the project
+row's lock. ``stages`` changes only through
 :meth:`SqlAlchemyFactorySettingsStore.update_stages`, which also moves the tickets of
 removed stages.
 """
@@ -32,7 +34,17 @@ from omnigent.db.utils import (
 )
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.identity_store import insert_lead_if_missing
+from omnigent.factory.identity_store import (
+    IDENTITY_MAX_COUNT,
+    LEAD_IDENTITY_UUID,
+    RETIRE_REASON_MAX_CHARS,
+    RETIRED_SETTING,
+    ROUTER_SETTING,
+    effective_router,
+    identity_ids,
+    insert_lead_if_missing,
+    retired_identities,
+)
 from omnigent.factory.stages import (
     STAGE_EDIT_TICKET_MAX,
     STAGES_SETTING,
@@ -70,7 +82,7 @@ NON_OWNER_SETTINGS: Mapping[str, int] = MappingProxyType(
 #: server writes them; ``stages`` changes through
 #: :meth:`SqlAlchemyFactorySettingsStore.update_stages`.
 SETTINGS_KEYS: frozenset[str] = frozenset(
-    {"enabled", "mandate", "board_readers", "landing", "router_identity", "retired_roles"}
+    {"enabled", "mandate", "board_readers", "landing", ROUTER_SETTING, RETIRED_SETTING}
 )
 #: Largest mandate, in UTF-8 bytes.
 PROJECT_MANDATE_MAX_BYTES = 32_000
@@ -132,6 +144,38 @@ def validate_board_readers(value: object, project_id: str) -> list[str]:
     return list(value)
 
 
+def _retirement(value: object) -> dict[str, Any]:
+    if not (
+        isinstance(value, dict)
+        and set(value) == {"retired_at", "reason"}
+        and type(value["retired_at"]) is int
+        and value["retired_at"] >= 0
+        and isinstance(value["reason"], str)
+        and len(value["reason"]) <= RETIRE_REASON_MAX_CHARS
+    ):
+        raise _invalid(
+            "each retired identity needs retired_at and a reason of at most "
+            f"{RETIRE_REASON_MAX_CHARS} characters"
+        )
+    return dict(value)
+
+
+def validate_retired_roles(value: object) -> dict[str, dict[str, Any]]:
+    """*value* as the project's retired identities, by identity id.
+
+    :raises OmnigentError: ``INVALID_INPUT`` unless it maps at most
+        :data:`~omnigent.factory.identity_store.IDENTITY_MAX_COUNT` identity ids to
+        when and why each was retired.
+    """
+    if not isinstance(value, dict) or not all(
+        isinstance(key, str) and _PROJECT_ID.match(key) for key in value
+    ):
+        raise _invalid("retired_roles must map identity ids to their retirement")
+    if len(value) > IDENTITY_MAX_COUNT:
+        raise _invalid(f"At most {IDENTITY_MAX_COUNT} identities can be retired")
+    return {key: _retirement(entry) for key, entry in value.items()}
+
+
 def _checked(key: str, value: object, project_id: str) -> object:
     """*value*, checked, for the known setting *key*; other keys are stored as given."""
     if key == "enabled" and not isinstance(value, bool):
@@ -141,6 +185,26 @@ def _checked(key: str, value: object, project_id: str) -> object:
     if key == "board_readers":
         return validate_board_readers(value, project_id)
     return value
+
+
+def _check_identity_settings(session: Session, project_id: str, settings: dict[str, Any]) -> None:
+    """Refuse identity settings that aren't well formed, name no identity of the
+    project, retire the Lead, or pick a retired identity as the router. The caller
+    holds the project row's lock and has checked the actor may change them."""
+    router = settings.get(ROUTER_SETTING)
+    if router is not None and not (isinstance(router, str) and _PROJECT_ID.match(router)):
+        raise _invalid("router_identity must be an identity id")
+    if RETIRED_SETTING in settings:
+        settings[RETIRED_SETTING] = validate_retired_roles(settings[RETIRED_SETTING])
+    present = set(identity_ids(session, project_id))
+    retired = retired_identities(settings)
+    named = set(retired) | ({router} if router else set())
+    if named - present:
+        raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
+    if LEAD_IDENTITY_UUID in retired:
+        raise _invalid("The Lead can't be retired")
+    if router in retired:
+        raise _invalid("A retired identity can't receive routed events")
 
 
 def _require_allowed(
@@ -248,6 +312,8 @@ class SqlAlchemyFactorySettingsStore:
                     settings.pop(key, None)
                 else:
                     settings[key] = value
+            if {ROUTER_SETTING, RETIRED_SETTING} & checked.keys():
+                _check_identity_settings(session, project_id, settings)
             config[FACTORY_CONFIG_KEY] = settings
             encoded = encode_config(config)
             if encoded != row.config:
@@ -259,6 +325,74 @@ class SqlAlchemyFactorySettingsStore:
             return project_entity(row)
 
         return run_write_transaction(self._session, "update_factory_settings", write)
+
+    def set_retired(
+        self,
+        project_id: str,
+        identity_id: str,
+        *,
+        actor_user_id: str | None,
+        retirement: Mapping[str, Any] | None,
+    ) -> Project | None:
+        """Retire one identity with *retirement* (``retired_at`` and ``reason``), or
+        restore it with ``None``. Only the owner may; the one that receives routed
+        events stays until another is chosen. A retired identity keeps its row, name
+        and settings, counts toward the identity cap, and starts no sessions.
+
+        :returns: The updated project, or ``None`` when it doesn't exist.
+        :raises OmnigentError: ``FORBIDDEN`` for anyone but the owner; ``NOT_FOUND``
+            without the identity; ``INVALID_INPUT`` for the Lead, a bad value or a
+            config with no room left; ``CONFLICT`` for the router.
+        """
+        parsed, identity = parse_id(project_id), parse_id(identity_id)
+        if parsed is None:
+            return None
+        if identity is None:
+            raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
+        project_id = parsed
+        entry = dict(retirement) if retirement is not None else None
+
+        def write(session: Session) -> Project | None:
+            require_active_account(session, actor_user_id)
+            row = session.get(
+                SqlProject, (current_workspace_id(), project_id), with_for_update=True
+            )
+            if row is None:
+                return None
+            _require_allowed(row, [RETIRED_SETTING], actor_user_id, None)
+            config = decode_config(row.config)
+            settings = factory_settings(config)
+            retired = retired_identities(settings)
+            if entry is None:
+                retired.pop(identity, None)
+            elif identity not in retired:
+                if identity == LEAD_IDENTITY_UUID:
+                    raise _invalid("The Lead can't be retired; the owner can delete it instead")
+                if effective_router(settings, identity_ids(session, project_id)) == identity:
+                    raise OmnigentError(
+                        "This identity receives the project's routed events; "
+                        "choose another router first",
+                        code=ErrorCode.CONFLICT,
+                    )
+                retired[identity] = entry
+            settings[RETIRED_SETTING] = retired
+            if not retired:
+                settings.pop(RETIRED_SETTING)
+            _check_identity_settings(session, project_id, settings)
+            config[FACTORY_CONFIG_KEY] = settings
+            try:
+                encoded = encode_config(config)
+            except OmnigentError as exc:
+                raise _invalid(
+                    "Not enough room to record this retirement: shorten the reason or "
+                    "delete an old retired identity"
+                ) from exc
+            if encoded != row.config:
+                row.config = encoded
+                row.updated_at = now_epoch()
+            return project_entity(row)
+
+        return run_write_transaction(self._session, "set_factory_identity_retired", write)
 
     def update_stages(
         self,

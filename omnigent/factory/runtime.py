@@ -27,8 +27,16 @@ from omnigent.db.db_models import SqlProject, current_workspace_id
 from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker
 from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore, parse_id
-from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore, factory_turned_on
+from omnigent.factory.identity_store import (
+    SqlAlchemyProjectIdentityStore,
+    parse_id,
+    retired_identities,
+)
+from omnigent.factory.project_settings import (
+    SqlAlchemyFactorySettingsStore,
+    factory_settings,
+    factory_turned_on,
+)
 from omnigent.factory.session_overlay import identity_create_fields
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
@@ -294,7 +302,8 @@ class FactoryRuntime:
         The caller has already loaded *project* as its owner.
 
         :raises OmnigentError: ``INVALID_INPUT`` when the project hasn't turned Factory
-            on or the overrides can't apply; ``NOT_FOUND`` without the identity.
+            on, the identity is retired or the overrides can't apply; ``NOT_FOUND``
+            without the identity.
         """
         if not self.project_active(project):
             raise OmnigentError(
@@ -303,6 +312,11 @@ class FactoryRuntime:
         identity = self.identities.get_identity(project.id, identity_id)
         if identity is None:
             raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
+        if identity.id in retired_identities(factory_settings(project.config)):
+            raise OmnigentError(
+                f"{identity.name} is retired; restore it to start its sessions",
+                code=ErrorCode.INVALID_INPUT,
+            )
         return identity.id, identity_create_fields(identity.session_overrides, explicit=explicit)
 
     def _sharing_on_for(self, user_id: str | None) -> TypeGuard[str]:
