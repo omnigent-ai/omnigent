@@ -338,7 +338,9 @@ def test_downgrade_drops_only_the_new_tables_and_upgrade_restores_them(tmp_path:
 
     migrate(command.downgrade, _REVISION)
     with_tables = _schema(engine)
-    migrate(command.downgrade, _PREVIOUS)
+    # Only this branch steps back: the sibling branch that also starts at _PREVIOUS
+    # (scheduled-task notifications) stays applied.
+    migrate(command.downgrade, f"{_REVISION}@-1")
     without_tables = _schema(engine)
     assert without_tables == {
         table: shape for table, shape in with_tables.items() if table not in _COLUMNS
