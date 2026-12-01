@@ -74,9 +74,8 @@ class ScheduledTask:
         means no per-firing cost cap (the session runs unconstrained unless the
         agent spec or server-wide defaults impose one).
     :param notifications: Whether the sessions its runs start, and the sessions
-        those runs launch, notify ``user_id``. ``False`` starts them muted and
-        mutes a session picked for the task to continue. Changing it also mutes
-        or unmutes the continued session; other sessions keep their own mute.
+        those runs launch, notify ``user_id``. ``False`` starts them muted;
+        sessions already started keep their own mute.
     :param session_mode: ``"new"`` (default) starts a new session per firing;
         ``"continue"`` sends each firing's prompt into ``session_id``.
     :param session_id: The session a ``"continue"`` task sends its prompt to.

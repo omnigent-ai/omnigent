@@ -2906,6 +2906,8 @@ def test_adopt_session_records_only_an_unchanged_continue_task_without_one(
         ("reasoning_effort", "high"),
         ("permission_mode", "acceptEdits"),
         ("mcp_services", ("github",)),
+        # The first session starts muted or not by this, so a change makes it stale.
+        ("notifications", False),
         ("project_id", _uid("proj")),
     ):
         edited = _session_task(store, f"st_adopt_edit_{name}", session_mode="continue")

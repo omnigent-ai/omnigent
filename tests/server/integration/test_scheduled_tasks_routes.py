@@ -3857,49 +3857,6 @@ async def test_session_mode_round_trips_and_a_null_session_starts_a_new_one(
     assert (to_new.json()["session_mode"], to_new.json()["session_id"]) == ("new", None)
 
 
-async def test_notifications_follow_the_session_an_automation_continues(
-    auth_client: httpx.AsyncClient, db_uri: str
-) -> None:
-    """Only a change to the setting or the session touches it, so a hand mute or unmute sticks."""
-    from omnigent.stores.conversation_store import muted_label_key
-
-    first, second = _owned_session(db_uri), _owned_session(db_uri)
-    created = await auth_client.post(
-        "/v1/scheduled-tasks",
-        json=_create_body(session_mode="continue", session_id=first, notifications=False),
-        headers=_headers(),
-    )
-    assert created.status_code == 200, created.text
-    task_id = created.json()["id"]
-    conversations = SqlAlchemyConversationStore(db_uri)
-    mute_key = muted_label_key("alice@example.com")
-
-    def muted(session_id: str) -> bool:
-        return mute_key in conversations.get_conversation(session_id).labels
-
-    async def patch(body: dict[str, object]) -> None:
-        resp = await auth_client.patch(
-            f"/v1/scheduled-tasks/{task_id}", json=body, headers=_headers()
-        )
-        assert resp.status_code == 200, resp.text
-
-    assert muted(first)
-    conversations.delete_label(first, mute_key)
-    await patch({"name": "renamed"})
-    assert not muted(first)
-    await patch({"session_id": second})
-    assert muted(second)
-    await patch({"notifications": True})
-    assert not muted(second)
-    conversations.set_labels(second, {mute_key: "1"})
-    await patch({"notifications": True, "name": "renamed again"})
-    assert muted(second)
-    await patch({"notifications": False})
-    assert muted(second)
-    await patch({"notifications": True})
-    assert not muted(second) and not muted(first)
-
-
 async def test_create_can_continue_a_session_the_owner_picked(
     auth_client: httpx.AsyncClient, db_uri: str
 ) -> None:

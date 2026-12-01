@@ -110,7 +110,11 @@ import {
 import { WorkspacePickerDialog } from "@/shell/WorkspacePickerDialog";
 import { AgentHarnessPicker } from "@/shell/NewChatDialog";
 import { ProjectPicker, ProjectRowIcon } from "@/shell/ProjectPicker";
-import { useProjects, useResolveOrCreateProjectId } from "@/hooks/useConversations";
+import {
+  useProjects,
+  useResolveOrCreateProjectId,
+  useSetConversationMuted,
+} from "@/hooks/useConversations";
 import { useAvailableAgents, type AvailableAgent } from "@/hooks/useAvailableAgents";
 import { useHosts } from "@/hooks/useHosts";
 import { useHostWorktrees } from "@/hooks/useHostWorktrees";
@@ -314,6 +318,7 @@ export function CreateScheduledTaskDialog({
   const sandboxLabel = sandboxOptionLabel(info !== "loading" ? info.sandbox_provider : null);
   const createMutation = useCreateScheduledTask();
   const updateMutation = useUpdateScheduledTask();
+  const setConversationMuted = useSetConversationMuted();
   const isEdit = editingTask !== null;
   // Runs start from a copy of a session: the one being copied on create, or the
   // saved session copy on edit. They use a schedule and start each run in a new
@@ -1795,7 +1800,7 @@ export function CreateScheduledTaskDialog({
               ...(supportsPermission ? { permissionMode: effectivePermission || null } : {}),
               ...(mcpPickerShown && mcpServicesChanged ? { mcpServices: offeredMcpServices } : {}),
             };
-        await updateMutation.mutateAsync({
+        const updated = await updateMutation.mutateAsync({
           id: editingTask.id,
           input: {
             ...input,
@@ -1813,6 +1818,14 @@ export function CreateScheduledTaskDialog({
             ...(agentChanged && effectiveAgentId !== null ? { agentId: effectiveAgentId } : {}),
           },
         });
+        // The session it keeps isn't started again, so the new setting reaches it here,
+        // the same way as Mute or Unmute in that session's menu.
+        if (input.notifications !== undefined && updated.sessionId) {
+          setConversationMuted.mutate({
+            id: updated.sessionId,
+            muted: updated.notifications === false,
+          });
+        }
       } else {
         if (effectiveAgentId === null) return;
         const scheduleTemplateId = initialTrigger ? undefined : initialTemplateId;

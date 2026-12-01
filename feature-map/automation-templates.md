@@ -105,10 +105,9 @@ to customize.
 - `notifications`: Advanced settings has a Notifications switch, on by default and
   hidden from older servers. When off, every session a run starts, and every session
   a run launches, starts muted for the owner; viewers it is shared with keep their
-  own choice. Changing it applies to later sessions and mutes or unmutes the session
-  the automation continues, such as a trigger's polling session. Picking a session
-  to continue while Notifications is off mutes it too; other existing sessions keep
-  their own mute.
+  own choice. Saving a changed switch in the dialog also mutes or unmutes the session
+  the automation continues, such as a trigger's polling session, as that session's menu
+  does; other existing sessions keep their own mute.
 - `workspace`: connected-host setup disables workspace browsing while the
   selected host is offline and asks the user to connect it. Reconnecting enables
   browsing again; saved paths and sandbox setup are preserved. When the default

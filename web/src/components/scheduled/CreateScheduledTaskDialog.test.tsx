@@ -115,9 +115,11 @@ const projectsQuery = vi.hoisted(() => ({
   current: { data: undefined as unknown, isPending: false, isSuccess: false, isError: false },
 }));
 const resolveOrCreateProjectId = vi.hoisted(() => vi.fn());
+const setConversationMuted = vi.hoisted(() => vi.fn());
 vi.mock("@/hooks/useConversations", () => ({
   useProjects: () => projectsQuery.current,
   useResolveOrCreateProjectId: () => resolveOrCreateProjectId,
+  useSetConversationMuted: () => ({ mutate: setConversationMuted }),
 }));
 vi.mock("@/shell/WorkspacePicker", () => ({
   isNavigablePath: (path: string) => path.startsWith("/"),
@@ -344,6 +346,7 @@ beforeEach(() => {
   mutateAsync.mockReset().mockResolvedValue({ id: "st_new" });
   updateMutateAsync.mockReset().mockResolvedValue({ id: "st_1" });
   resolveOrCreateProjectId.mockReset();
+  setConversationMuted.mockReset();
   vi.mocked(agentsHook.useAvailableAgents).mockReturnValue({
     data: AGENTS,
   } as unknown as ReturnType<typeof agentsHook.useAvailableAgents>);
@@ -617,6 +620,54 @@ describe("notifications", () => {
     const input = updateMutateAsync.mock.calls[0][0].input;
     if (change) expect(input.notifications).toBe(true);
     else expect(input).not.toHaveProperty("notifications");
+  });
+
+  describe("the session the automation keeps", () => {
+    async function saveWith(
+      before: boolean,
+      { change, kept }: { change: boolean; kept: string | null },
+    ) {
+      const after = change ? !before : before;
+      updateMutateAsync.mockResolvedValue({ id: "st_1", sessionId: kept, notifications: after });
+      render(
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={vi.fn()}
+          editingTask={scheduledTask({
+            sessionMode: "continue",
+            sessionId: "conv_kept",
+            notifications: before,
+          })}
+        />,
+        supportsNotifications,
+      );
+      if (change) fireEvent.click(screen.getByRole("switch", { name: "Notifications" }));
+      fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+      await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    }
+
+    it.each([
+      ["off", true, true],
+      ["on", false, false],
+    ])(
+      "is muted or unmuted like its menu does when notifications go %s",
+      async (_, before, muted) => {
+        await saveWith(before, { change: true, kept: "conv_kept" });
+        await waitFor(() =>
+          expect(setConversationMuted).toHaveBeenCalledWith({ id: "conv_kept", muted }),
+        );
+      },
+    );
+
+    it("is left alone when the switch is unchanged", async () => {
+      await saveWith(false, { change: false, kept: "conv_kept" });
+      expect(setConversationMuted).not.toHaveBeenCalled();
+    });
+
+    it("is left alone when the update no longer keeps one", async () => {
+      await saveWith(true, { change: true, kept: null });
+      expect(setConversationMuted).not.toHaveBeenCalled();
+    });
   });
 
   it("is hidden from a server that predates it", () => {
