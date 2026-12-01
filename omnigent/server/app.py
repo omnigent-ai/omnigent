@@ -2847,18 +2847,18 @@ def create_app(
         return all(proactive_agent_settings_store.read(user_id))
 
     def factory_enabled_for(_owner_id: str | None) -> bool:
-        """Whether Factory is on for a project owned by *_owner_id*.
+        """Whether Factory is on for the user *_owner_id*.
 
-        There is no per-user setting: evaluate it in the caller's request scope, or
-        for background work in the project owner's identity scope, since an embedded
-        deployment's ``FeatureFlags.enabled`` may read the current user.
+        Embedded deployments may turn flags on per user, so call this as that user:
+        in their request, or in their identity scope for background work.
+        *_owner_id* is unused here.
         """
         return factory_enabled(app.state.feature_flags)
 
     def factory_beta_enabled_for(_owner_id: str | None) -> bool:
-        """Whether Factory beta is on for *_owner_id*'s project; needs Factory too.
+        """Whether Factory beta is on for the user *_owner_id*; it needs Factory too.
 
-        Evaluated in the same scope as :func:`factory_enabled_for`.
+        Call it as that user, like :func:`factory_enabled_for`.
         """
         return factory_beta_enabled(app.state.feature_flags)
 
