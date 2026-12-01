@@ -2216,7 +2216,7 @@ class ConversationStore(ABC):
         Bind host/profile; stale replacement requires the expected binding on the same host.
 
         :param expected_runner_id: Bind only while the session's runner is still this
-            one (a sandbox launch's claim) and it has no other host.
+            one (a sandbox launch's claim) and it has no other host, even a deleted one.
         :raises ValueError: If the binding no longer matches what the caller expected.
         """
         raise NotImplementedError

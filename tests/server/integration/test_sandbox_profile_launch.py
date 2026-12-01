@@ -331,6 +331,26 @@ async def test_profiled_bind_honors_the_launch_claim(env):
     assert bound is not None and (bound.host_id, bound.runner_id) == (host_id, claim)
 
 
+async def test_profiled_bind_keeps_a_host_the_session_already_has(env):
+    """A launch's claim never replaces another host's binding, even a missing one."""
+    from omnigent.server.managed_hosts import new_move_claim
+
+    session_id = await _hostless_session(env)
+    missing_host = "fedcba9876543210fedcba9876543210"
+    env.conversations.set_host_id(session_id, missing_host, "/elsewhere")
+    claim = new_move_claim()
+    env.conversations.replace_runner_id(session_id, claim)
+    host_id = "0123456789abcdef0123456789abcdef"
+    env.hosts.upsert_on_connect(host_id, "profile-host", _OWNER)
+
+    with pytest.raises(ValueError, match="binding changed"):
+        env.conversations.bind_profiled_host(
+            session_id, host_id, "/workspace", env.profile, expected_runner_id=claim
+        )
+    unchanged = env.conversations.get_conversation(session_id)
+    assert unchanged is not None and unchanged.host_id == missing_host
+
+
 async def test_profile_list_reports_the_default_for_preselection(env):
     response = await env.client.get("/v1/sandbox-profiles", params={"provider": env.provider})
     assert response.status_code == 200, response.text

@@ -9,7 +9,13 @@ import { useHosts } from "@/hooks/useHosts";
 import { useHostFilesystem } from "@/hooks/useHostFilesystem";
 import { useDirectorySessions } from "@/hooks/useDirectorySessions";
 import { useRunnerHealthRegistration } from "@/hooks/RunnerHealthProvider";
-import { getSessionSlim, launchManagedHost, launchRunner } from "@/lib/sessionsApi";
+import {
+  ApiError,
+  getSessionSlim,
+  launchManagedHost,
+  launchRunner,
+  updateSession,
+} from "@/lib/sessionsApi";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import { useChatStore } from "@/store/chatStore";
@@ -72,6 +78,7 @@ vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
   getSessionSlim: vi.fn(),
   launchManagedHost: vi.fn(),
   launchRunner: vi.fn(),
+  updateSession: vi.fn(),
 }));
 // Radix Select uses a portal + pointer events that jsdom can't drive, so
 // stub it to a native <select>; lets tests switch the selected host.
@@ -119,6 +126,7 @@ const useRunnerHealthMock = vi.mocked(useRunnerHealthRegistration);
 const getSessionMock = vi.mocked(getSessionSlim);
 const launchRunnerMock = vi.mocked(launchRunner);
 const launchManagedHostMock = vi.mocked(launchManagedHost);
+const updateSessionMock = vi.mocked(updateSession);
 
 function sourceSession(over: Partial<Session>): Session {
   return {
@@ -156,6 +164,7 @@ beforeEach(() => {
   useRunnerHealthMock.mockReset();
   getSessionMock.mockReset();
   launchRunnerMock.mockReset();
+  updateSessionMock.mockReset().mockResolvedValue({} as Awaited<ReturnType<typeof updateSession>>);
   launchManagedHostMock
     .mockReset()
     .mockResolvedValue({} as Awaited<ReturnType<typeof launchManagedHost>>);
@@ -561,6 +570,16 @@ describe("ResumeWithDirectoryDialog (host-less session)", () => {
         workspace: "https://github.com/example/repo#feature/login",
       });
       expect(launchRunnerMock).not.toHaveBeenCalled();
+      // The earlier machine's model override goes once the launch is accepted.
+      await waitFor(() =>
+        expect(updateSessionMock).toHaveBeenCalledWith("conv_imported", {
+          modelOverride: null,
+          silent: true,
+        }),
+      );
+      expect(updateSessionMock.mock.invocationCallOrder[0]).toBeGreaterThan(
+        launchManagedHostMock.mock.invocationCallOrder[0],
+      );
       await waitFor(() => expect(onBound).toHaveBeenCalledTimes(1));
     });
 
@@ -575,6 +594,26 @@ describe("ResumeWithDirectoryDialog (host-less session)", () => {
       // The machine stays the default; a sandbox is a deliberate choice.
       expect(screen.getByTestId("mock-host-select")).toHaveValue("host_a");
       expect(screen.getByTestId("mock-workspace-input")).toBeInTheDocument();
+    });
+
+    it("explains an older server's refusal, leaves settings alone and stops offering the sandbox", async () => {
+      useHostsMock.mockReturnValue({ data: [] } as unknown as ReturnType<typeof useHosts>);
+      launchManagedHostMock.mockRejectedValue(
+        new ApiError(
+          "This session has no host to move from: it is already moving to a sandbox, or it needs resuming on a machine.",
+          409,
+          "conflict",
+        ),
+      );
+      renderHostless({ workspace: "/repo" }, SANDBOX_SERVER);
+      await screen.findByTestId("resume-dir-sandbox-option-modal");
+      fireEvent.click(screen.getByTestId("resume-dir-bind-button"));
+
+      expect(await screen.findByTestId("resume-dir-legacy-server")).toHaveTextContent(
+        "needs an upgrade",
+      );
+      expect(screen.queryByTestId("resume-dir-sandbox-option-modal")).toBeNull();
+      expect(updateSessionMock).not.toHaveBeenCalled();
     });
 
     it("hides the sandbox while the session is provisioning one", async () => {

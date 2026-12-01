@@ -35,6 +35,12 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { sandboxOptionLabel, sandboxProviderOptions } from "@/lib/capabilities";
 import { sandboxHostChoice, sandboxHostChoiceProvider } from "@/lib/hostPreferences";
 import { managedSandboxHostId } from "@/lib/managedSandboxHost";
+import {
+  isLegacyAttachRefusal,
+  isSandboxMoveClaim,
+  LEGACY_ATTACH_MESSAGE,
+  providerAcceptsSessionMove,
+} from "@/lib/sandboxAttach";
 import { composeSandboxWorkspace, sandboxRepoProblem } from "@/lib/sandboxRepositories";
 import {
   getSessionSlim,
@@ -110,6 +116,8 @@ function SupportedSwitchHostDialog({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [originAvailable, setOriginAvailable] = useState(false);
+  // An older server refused to attach a sandbox to a session with no host.
+  const [attachUnsupported, setAttachUnsupported] = useState(false);
   const [moveState, setMoveState] = useState<"initial" | "stopped" | "released">("initial");
   const stranded = moveState !== "initial";
 
@@ -118,26 +126,24 @@ function SupportedSwitchHostDialog({
   const info = useServerInfo();
   const moveSupported =
     info !== "loading" && info.managed_sandboxes_enabled && info.move_to_managed_sandbox;
-  // A session with no host (a half-finished switch, an import) has nothing to move
-  // from, so any launchable sandbox attaches to it.
+  // A session with no host and no runner (a half-finished switch, an import) has
+  // nothing to move from, so any launchable sandbox attaches to it.
   const { session } = useSession(sessionId);
-  const sessionHostless = session != null && session.hostId === null;
+  const sessionHostless = session != null && session.hostId === null && session.runnerId == null;
   // A launch the server already reports owns the session's binding.
   const sandboxProvisioning = useChatStore(
     (s) => s.conversationId === sessionId && s.sandboxStatus?.stage === "provisioning",
   );
   const sandboxProviderRows = useMemo(() => {
     if (info === "loading" || !moveSupported || sandboxProvisioning) return [];
-    if (sessionHostless) return sandboxProviderOptions(info);
+    if (sessionHostless) return attachUnsupported ? [] : sandboxProviderOptions(info);
     // Only providers the server says take a moved session (not one that manages
     // sandbox profiles): picking another would release the runner for a move it
     // refuses.
-    return sandboxProviderOptions(info).filter(
-      (provider) =>
-        info.sandbox_provider_capabilities?.[provider ?? info.sandbox_provider ?? ""]
-          ?.accepts_session_move === true,
+    return sandboxProviderOptions(info).filter((provider) =>
+      providerAcceptsSessionMove(info, provider),
     );
-  }, [info, moveSupported, sessionHostless, sandboxProvisioning]);
+  }, [info, moveSupported, sessionHostless, sandboxProvisioning, attachUnsupported]);
 
   const { recent, addRecent } = useRecentWorkspaces(selectedHostId);
 
@@ -276,8 +282,11 @@ function SupportedSwitchHostDialog({
       // A launch can land before its response or cache refresh. Resolve the
       // current binding and routing affinity before Stop or an offline exemption.
       let boundHostId: string | null;
+      let boundRunnerId: string | null;
       try {
-        boundHostId = (await getSessionSlim(sessionId)).hostId ?? null;
+        const current = await getSessionSlim(sessionId);
+        boundHostId = current.hostId ?? null;
+        boundRunnerId = current.runnerId ?? null;
       } catch (e) {
         const detail = e instanceof Error ? e.message : "Session lookup failed.";
         throw new Error(
@@ -285,8 +294,25 @@ function SupportedSwitchHostDialog({
           { cause: e },
         );
       }
-      // Nothing to stop or release on a session that has no host: attach the sandbox directly.
-      const attachesSandbox = sandboxSelected && boundHostId === null;
+      if (sandboxSelected && isSandboxMoveClaim(boundRunnerId)) {
+        throw new Error("A sandbox is already starting for this session.");
+      }
+      // The cached session said it had no host, but it has been bound since: a
+      // provider that can't take a moved session would only refuse after the stop.
+      if (
+        sandboxSelected &&
+        boundHostId !== null &&
+        (info === "loading" || !providerAcceptsSessionMove(info, sandboxProvider))
+      ) {
+        throw new Error(
+          "This session now has a host, and that sandbox can't take a moved session. Reopen this dialog and pick another target.",
+        );
+      }
+      // Nothing to stop or release on a session with no host and no runner: attach the
+      // sandbox directly. A runner left behind on a session with no host is released
+      // first, like a bound session's.
+      const attachesSandbox = sandboxSelected && boundHostId === null && boundRunnerId === null;
+      const attachesWithoutHost = sandboxSelected && boundHostId === null;
       const currentHost = hosts?.find((host) => host.host_id === boundHostId);
       let confirmedOffline = false;
       if (currentHost?.status === "offline") {
@@ -324,11 +350,15 @@ function SupportedSwitchHostDialog({
       // may not have access to it". Cleared, the new runner resolves the
       // harness default, which is by definition available there. `silent`
       // keeps this off the transcript: it's part of the move, not a /model.
-      if (attachesSandbox) {
-        // No runner to release, but the override came from an earlier machine's catalog.
-        await updateSession(sessionId, { modelOverride: null, silent: true });
-      } else {
-        await updateSession(sessionId, { runnerId: "", modelOverride: null, silent: true });
+      if (!attachesSandbox) {
+        // Without a host, only the runner is released now; the override is cleared once
+        // the server accepts the attach, so a refusal leaves the session's settings alone.
+        await updateSession(
+          sessionId,
+          attachesWithoutHost
+            ? { runnerId: "", silent: true }
+            : { runnerId: "", modelOverride: null, silent: true },
+        );
         // From here the session is unbound until the launch lands.
         released = true;
         setOriginAvailable(true);
@@ -340,12 +370,25 @@ function SupportedSwitchHostDialog({
         const showLaunch = captureLaunchStatus(sessionId);
         // Route the launch by the new sandbox's host id.
         const sandboxHostId = await managedSandboxHostId(info);
-        const moved = await launchManagedHost(sessionId, {
-          provider: sandboxProvider,
-          workspace: composeSandboxWorkspace(sandboxRepoUrl, sandboxRepoBranch) ?? null,
-          ...(sandboxHostId ? { hostId: sandboxHostId } : {}),
-        });
+        let moved;
+        try {
+          moved = await launchManagedHost(sessionId, {
+            provider: sandboxProvider,
+            workspace: composeSandboxWorkspace(sandboxRepoUrl, sandboxRepoBranch) ?? null,
+            ...(sandboxHostId ? { hostId: sandboxHostId } : {}),
+          });
+        } catch (e) {
+          if (attachesWithoutHost && isLegacyAttachRefusal(e)) {
+            setAttachUnsupported(true);
+            throw new Error(LEGACY_ATTACH_MESSAGE, { cause: e });
+          }
+          throw e;
+        }
         showLaunch(moved);
+        if (attachesWithoutHost) {
+          // The override came from an earlier machine's catalog; the launch is accepted.
+          await updateSession(sessionId, { modelOverride: null, silent: true }).catch(() => {});
+        }
       } else if (selectedHostId !== null) {
         await launchRunner(selectedHostId, sessionId, workspaceTrimmed);
         // The new runner is booting but nothing on the wire says so yet, and
@@ -380,7 +423,10 @@ function SupportedSwitchHostDialog({
   }
 
   const noTargets =
-    hosts !== undefined && targetHosts.length === 0 && sandboxProviderRows.length === 0;
+    hosts !== undefined &&
+    targetHosts.length === 0 &&
+    sandboxProviderRows.length === 0 &&
+    !attachUnsupported;
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>

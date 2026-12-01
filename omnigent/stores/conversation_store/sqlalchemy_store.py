@@ -6096,7 +6096,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise ConversationNotFoundError(f"conversation {conversation_id!r} does not exist")
             if not self._can_bind_profile_host(session, meta.host_id, host_id):
                 raise ValueError("The session binding changed; retry the request")
-            if expected_runner_id is not None and meta.runner_id != expected_runner_id:
+            if expected_runner_id is not None and (
+                meta.runner_id != expected_runner_id
+                or (meta.host_id is not None and meta.host_id != host_id)
+            ):
+                # A deleted or unregistered host passes the profile-affinity check above,
+                # but a launch holding the claim never replaces another host's binding.
                 raise ValueError("The session binding changed; retry the request")
             if runner_id is not None and meta.runner_id is not None:
                 if (

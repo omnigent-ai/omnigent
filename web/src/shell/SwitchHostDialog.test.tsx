@@ -14,6 +14,7 @@ import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import { fetchSandboxProfiles } from "@/lib/sandboxProfilesApi";
 import type * as SandboxProfilesModule from "@/lib/sandboxProfilesApi";
 import {
+  ApiError,
   getSessionSlim,
   launchManagedHost,
   launchRunner,
@@ -816,7 +817,7 @@ describe("SwitchHostDialog", () => {
     });
 
     describe("session with no host", () => {
-      function hostlessSession(): void {
+      function hostlessSession(runnerId: string | null = null): void {
         vi.mocked(useSession).mockReturnValue({
           session: {
             id: "conv_1",
@@ -831,7 +832,7 @@ describe("SwitchHostDialog", () => {
             subAgentName: null,
             kind: "default",
             hostId: null,
-            runnerId: null,
+            runnerId,
             workspace: null,
             labels: {},
           },
@@ -889,6 +890,23 @@ describe("SwitchHostDialog", () => {
         expect(screen.getByTestId("switch-host-sandbox-option-profiled")).toBeInTheDocument();
       });
 
+      it("treats a host-less session that still has a runner as a move, not an attach", () => {
+        hostlessSession("runner_stale");
+        renderDialog(
+          {
+            ...SANDBOX_SERVER,
+            sandbox_providers: ["modal", "profiled"],
+            sandbox_provider_capabilities: {
+              modal: { accepts_session_move: true },
+              profiled: { accepts_session_move: false },
+            },
+          },
+          { currentHostId: null },
+        );
+        expect(screen.getByTestId("switch-host-sandbox-option-modal")).toBeInTheDocument();
+        expect(screen.queryByTestId("switch-host-sandbox-option-profiled")).toBeNull();
+      });
+
       it("attaches a sandbox without stopping or releasing a runner", async () => {
         hostlessSession();
         renderDialog(SANDBOX_SERVER, { currentHostId: null });
@@ -911,6 +929,108 @@ describe("SwitchHostDialog", () => {
           silent: true,
         });
         expect(launchRunnerMock).not.toHaveBeenCalled();
+      });
+
+      it("releases a runner left on a session with no host, then attaches and clears the override", async () => {
+        hostlessSession();
+        getSessionSlimMock.mockResolvedValue({
+          hostId: null,
+          runnerId: "runner_stale",
+          workspace: null,
+        } as Awaited<ReturnType<typeof getSessionSlim>>);
+        renderDialog(SANDBOX_SERVER, { currentHostId: null });
+        fireEvent.change(screen.getByTestId("mock-host-select"), {
+          target: { value: "__sandbox__:modal" },
+        });
+        fireEvent.click(screen.getByTestId("switch-host-button"));
+
+        await waitFor(() => expect(launchManagedHostMock).toHaveBeenCalledTimes(1));
+        expect(stopSessionMock).toHaveBeenCalledWith("conv_1");
+        expect(updateSessionMock.mock.calls).toEqual([
+          ["conv_1", { runnerId: "", silent: true }],
+          ["conv_1", { modelOverride: null, silent: true }],
+        ]);
+        // The override is only cleared once the server accepted the attach.
+        expect(updateSessionMock.mock.invocationCallOrder[1]).toBeGreaterThan(
+          launchManagedHostMock.mock.invocationCallOrder[0],
+        );
+      });
+
+      it("refuses, without changing anything, while a sandbox launch holds the session", async () => {
+        hostlessSession();
+        getSessionSlimMock.mockResolvedValue({
+          hostId: null,
+          runnerId: "runner_token_move_0000deadbeef",
+          workspace: null,
+        } as Awaited<ReturnType<typeof getSessionSlim>>);
+        renderDialog(SANDBOX_SERVER, { currentHostId: null });
+        fireEvent.change(screen.getByTestId("mock-host-select"), {
+          target: { value: "__sandbox__:modal" },
+        });
+        fireEvent.click(screen.getByTestId("switch-host-button"));
+
+        expect(await screen.findByTestId("switch-host-error")).toHaveTextContent(
+          "already starting",
+        );
+        expect(stopSessionMock).not.toHaveBeenCalled();
+        expect(updateSessionMock).not.toHaveBeenCalled();
+        expect(launchManagedHostMock).not.toHaveBeenCalled();
+      });
+
+      it("aborts before any stop when the session was bound meanwhile and the provider can't move it", async () => {
+        hostlessSession();
+        getSessionSlimMock.mockResolvedValue({
+          hostId: "host_old",
+          runnerId: "runner_live",
+          workspace: "/repo",
+        } as Awaited<ReturnType<typeof getSessionSlim>>);
+        renderDialog(
+          {
+            ...SANDBOX_SERVER,
+            sandbox_providers: ["modal", "profiled"],
+            sandbox_provider_capabilities: {
+              modal: { accepts_session_move: true },
+              profiled: { accepts_session_move: false },
+            },
+          },
+          { currentHostId: null },
+        );
+        fireEvent.change(screen.getByTestId("mock-host-select"), {
+          target: { value: "__sandbox__:profiled" },
+        });
+        fireEvent.click(screen.getByTestId("switch-host-button"));
+
+        expect(await screen.findByTestId("switch-host-error")).toHaveTextContent("now has a host");
+        expect(stopSessionMock).not.toHaveBeenCalled();
+        expect(updateSessionMock).not.toHaveBeenCalled();
+        expect(launchManagedHostMock).not.toHaveBeenCalled();
+      });
+
+      it("withdraws the sandbox, leaves settings alone and keeps machines on a server that refuses the attach", async () => {
+        hostlessSession();
+        launchManagedHostMock.mockRejectedValue(
+          new ApiError(
+            "This session has no host to move from: it is already moving to a sandbox, or it needs resuming on a machine.",
+            409,
+            "conflict",
+          ),
+        );
+        renderDialog(SANDBOX_SERVER, { currentHostId: null });
+        fireEvent.change(screen.getByTestId("mock-host-select"), {
+          target: { value: "__sandbox__:modal" },
+        });
+        fireEvent.click(screen.getByTestId("switch-host-button"));
+
+        expect(await screen.findByTestId("switch-host-error")).toHaveTextContent(
+          "needs an upgrade",
+        );
+        expect(updateSessionMock).not.toHaveBeenCalled();
+        expect(stopSessionMock).not.toHaveBeenCalled();
+        await waitFor(() =>
+          expect(screen.queryByTestId("switch-host-sandbox-option-modal")).toBeNull(),
+        );
+        // A machine can still be chosen.
+        expect(screen.getByTestId("switch-host-option-host_new")).toBeInTheDocument();
       });
 
       it("hides the sandbox while the session is provisioning one", () => {

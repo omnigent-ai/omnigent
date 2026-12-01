@@ -34,8 +34,9 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { sandboxOptionLabel, sandboxProviderOptions } from "@/lib/capabilities";
 import { sandboxHostChoice, sandboxHostChoiceProvider } from "@/lib/hostPreferences";
 import { managedSandboxHostId } from "@/lib/managedSandboxHost";
+import { isLegacyAttachRefusal, LEGACY_ATTACH_MESSAGE } from "@/lib/sandboxAttach";
 import { composeSandboxWorkspace, sandboxRepoProblem } from "@/lib/sandboxRepositories";
-import { getSessionSlim, launchManagedHost, launchRunner } from "@/lib/sessionsApi";
+import { getSessionSlim, launchManagedHost, launchRunner, updateSession } from "@/lib/sessionsApi";
 import { captureLaunchStatus, useChatStore } from "@/store/chatStore";
 
 /**
@@ -136,6 +137,8 @@ export function ResumeWithDirectoryDialog({
   // provider is null on a server that names none.
   const [sandboxSelected, setSandboxSelected] = useState(false);
   const [sandboxProvider, setSandboxProvider] = useState<string | null>(null);
+  // An older server refused to attach a sandbox to a session with no host.
+  const [attachUnsupported, setAttachUnsupported] = useState(false);
   const [sandboxRepoUrl, setSandboxRepoUrl] = useState("");
   const [sandboxRepoBranch, setSandboxRepoBranch] = useState("");
   const [workspace, setWorkspace] = useState("");
@@ -154,10 +157,10 @@ export function ResumeWithDirectoryDialog({
     (s) => s.conversationId === sessionId && s.sandboxStatus?.stage === "provisioning",
   );
   const sandboxProviderRows = useMemo(() => {
-    if (hasSource || info === "loading" || sandboxProvisioning) return [];
+    if (hasSource || info === "loading" || sandboxProvisioning || attachUnsupported) return [];
     if (!info.managed_sandboxes_enabled || !info.move_to_managed_sandbox) return [];
     return sandboxProviderOptions(info);
-  }, [hasSource, info, sandboxProvisioning]);
+  }, [hasSource, info, sandboxProvisioning, attachUnsupported]);
 
   // Prefill the host selection once the hosts (and source, if any) load; with
   // no machine online, offer the first sandbox instead.
@@ -292,12 +295,23 @@ export function ResumeWithDirectoryDialog({
       // go to another replica's stream; the response shows where it is.
       const showLaunch = captureLaunchStatus(sessionId);
       const sandboxHostId = await managedSandboxHostId(info);
-      const attached = await launchManagedHost(sessionId, {
-        provider: sandboxProvider,
-        workspace: composeSandboxWorkspace(sandboxRepoUrl, sandboxRepoBranch) ?? null,
-        ...(sandboxHostId ? { hostId: sandboxHostId } : {}),
-      });
+      let attached;
+      try {
+        attached = await launchManagedHost(sessionId, {
+          provider: sandboxProvider,
+          workspace: composeSandboxWorkspace(sandboxRepoUrl, sandboxRepoBranch) ?? null,
+          ...(sandboxHostId ? { hostId: sandboxHostId } : {}),
+        });
+      } catch (e) {
+        if (isLegacyAttachRefusal(e)) {
+          setAttachUnsupported(true);
+          throw new Error(LEGACY_ATTACH_MESSAGE, { cause: e });
+        }
+        throw e;
+      }
       showLaunch(attached);
+      // The override came from an earlier machine's catalog; the launch is accepted.
+      await updateSession(sessionId, { modelOverride: null, silent: true }).catch(() => {});
       await queryClient.invalidateQueries({ queryKey: ["conversations"] });
       void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
       handleOpenChange(false);
@@ -373,11 +387,18 @@ export function ResumeWithDirectoryDialog({
             {hasSource ? "Loading the original session's directory…" : "Loading your machines…"}
           </p>
         ) : noOnlineHosts ? (
-          <p className="text-sm text-muted-foreground" data-testid="resume-dir-no-hosts">
-            None of your machines are online. Start one with{" "}
-            <code className="rounded bg-muted px-1 py-0.5 font-mono">omnigent host</code> from your
-            terminal, then reopen this dialog.
-          </p>
+          <div className="flex flex-col gap-2">
+            {attachUnsupported && (
+              <p className="text-sm text-destructive" data-testid="resume-dir-legacy-server">
+                {LEGACY_ATTACH_MESSAGE}
+              </p>
+            )}
+            <p className="text-sm text-muted-foreground" data-testid="resume-dir-no-hosts">
+              None of your machines are online. Start one with{" "}
+              <code className="rounded bg-muted px-1 py-0.5 font-mono">omnigent host</code> from
+              your terminal, then reopen this dialog.
+            </p>
+          </div>
         ) : showCliFallback ? (
           <div className="flex flex-col gap-2" data-testid="resume-dir-cli-fallback">
             <p className="text-sm text-muted-foreground">

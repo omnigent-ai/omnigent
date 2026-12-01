@@ -3235,6 +3235,30 @@ async def test_model_override_clears_on_a_hostless_session_before_it_attaches(
     assert cleared.json()["model_override"] is None
 
 
+async def test_runner_left_on_a_session_with_no_host_is_released_before_it_attaches(
+    managed_session_env: ManagedSessionEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stale runner on a host-less session refuses the attach until it is released."""
+    env = managed_session_env
+    fake = FakeSandboxLauncher(fail_on_host_start=True)
+    install_fake_modal_launcher(monkeypatch, fake)
+    session_id = await _hostless_session(env, agent_name="attach-stale-runner-agent")
+    assert env.conv_store.set_runner_id(session_id, "runner_stale")
+
+    refused = await env.client.post(f"/v1/sessions/{session_id}/managed-host", json={})
+
+    assert refused.status_code == 409, refused.text
+    assert "runner bound" in refused.json()["error"]["message"]
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv is not None and conv.runner_id == "runner_stale"
+
+    release = await env.client.patch(f"/v1/sessions/{session_id}", json={"runner_id": ""})
+    assert release.status_code == 200, release.text
+    attached = await env.client.post(f"/v1/sessions/{session_id}/managed-host", json={})
+    assert attached.status_code == 202, attached.text
+
+
 async def test_refused_attach_leaves_the_session_without_a_host_or_claim(
     managed_session_env: ManagedSessionEnv,
 ) -> None:
