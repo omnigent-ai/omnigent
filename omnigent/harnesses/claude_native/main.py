@@ -5330,7 +5330,9 @@ def _run_with_remote_server(
             daemon-spawned runner died, the server relaunches it on the
             next message (host-bound auto-relaunch).
             """
-            new_headers = _remote_headers(server_url=base_url, host_id=host_id)
+            new_headers = await asyncio.to_thread(
+                _remote_headers, server_url=base_url, host_id=host_id
+            )
             headers.clear()
             headers.update(new_headers)
 
