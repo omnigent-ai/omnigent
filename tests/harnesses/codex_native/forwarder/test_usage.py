@@ -205,3 +205,64 @@ async def test_usage_coalescer_unseeded_omits_model() -> None:
     assert len(client.posts) == 1
     _url, body = client.posts[0]
     assert "model" not in body["data"]
+
+
+@pytest.mark.asyncio
+async def test_usage_posts_name_the_codex_thread_their_totals_belong_to() -> None:
+    """Every token post carries its Codex thread, so the server credits each thread's growth.
+
+    Codex's cumulative totals restart with a new thread (after a restart) or carry a
+    predecessor's (a continuation); without the thread the server can only keep the
+    session's highest total, and a long-lived session's later threads record nothing.
+    """
+    client = _RecordingClient()
+    coalescer = fwd._SessionUsageCoalescer(client, "conv_main")
+    coalescer.record(
+        {
+            "threadId": "thread_a",
+            "tokenUsage": {"total": {"inputTokens": 900, "outputTokens": 90}},
+        },
+        model="gpt-5.6-luna",
+    )
+    await coalescer.flush()
+    # A fresh thread after a restart reports lower totals; it still names itself.
+    coalescer.record(
+        {"threadId": "thread_b", "tokenUsage": {"total": {"inputTokens": 50, "outputTokens": 5}}}
+    )
+    await coalescer.flush()
+    # A frame without a thread keeps the last one seen.
+    coalescer.record({"tokenUsage": {"total": {"inputTokens": 80, "outputTokens": 8}}})
+    await coalescer.flush()
+
+    posted = [
+        (body["data"]["usage_thread_id"], body["data"]["cumulative_input_tokens"])
+        for _, body in client.posts
+    ]
+    assert posted == [("thread_a", 900), ("thread_b", 50), ("thread_b", 80)]
+    assert all(body["data"]["model"] == "gpt-5.6-luna" for _, body in client.posts)
+
+
+@pytest.mark.asyncio
+async def test_a_usage_post_without_token_totals_names_no_thread() -> None:
+    """Only token-bearing posts carry the thread; a context-only frame has nothing to price."""
+    client = _RecordingClient()
+    coalescer = fwd._SessionUsageCoalescer(client, "conv_main")
+    coalescer.record(
+        {"threadId": "thread_a", "tokenUsage": {"total": {"inputTokens": 900, "outputTokens": 90}}}
+    )
+    await coalescer.flush()
+    coalescer.record(
+        {
+            "threadId": "thread_a",
+            "tokenUsage": {
+                "total": {"inputTokens": 900, "outputTokens": 90},
+                "modelContextWindow": 400_000,
+            },
+        }
+    )
+    await coalescer.flush()
+    assert "usage_thread_id" in client.posts[0][1]["data"]
+    assert len(client.posts) == 2
+    context_only = client.posts[1][1]["data"]
+    assert "cumulative_input_tokens" not in context_only
+    assert "usage_thread_id" not in context_only

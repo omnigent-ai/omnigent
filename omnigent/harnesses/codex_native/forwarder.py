@@ -2212,6 +2212,10 @@ class _SessionUsageCoalescer:
         self._last_posted: dict[str, int] = {}
         self._model: str | None = model
         self._baseline = baseline
+        # The Codex thread the pending totals belong to. Codex's totals restart with
+        # each new thread (after a restart) or carry a predecessor's (a continuation),
+        # so the server credits each thread's own growth by this id.
+        self._thread_id: str | None = None
 
     def record(self, params: _JsonObject, model: str | None = None) -> None:
         """
@@ -2231,6 +2235,9 @@ class _SessionUsageCoalescer:
         data = _session_usage_data_from_params(params)
         if data is None:
             return
+        thread_id = _thread_id_from_params(params)
+        if thread_id is not None:
+            self._thread_id = thread_id
         if self._baseline is not None:
             for key, inherited in zip(_CUMULATIVE_TOKEN_KEYS, self._baseline, strict=True):
                 if key in data:
@@ -2270,6 +2277,10 @@ class _SessionUsageCoalescer:
         payload: _JsonObject = dict(data)
         if self._model:
             payload["model"] = self._model
+        if self._thread_id and data.keys() & _CUMULATIVE_TOKEN_KEYS:
+            # Every token post names its thread, so a new thread's lower totals are
+            # its own spend to the server, not a report below the session's total.
+            payload["usage_thread_id"] = self._thread_id
         response = await _post_session_event(
             self._client,
             self._session_id,

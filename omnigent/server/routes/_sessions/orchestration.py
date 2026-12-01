@@ -2172,6 +2172,47 @@ def _process_cost_growth(
     return max(0.0, reported - float(known_cost))
 
 
+#: The thread a token-priced report came from and the cost already credited for it,
+#: for harnesses whose cumulative totals restart with each thread (codex-native).
+_NATIVE_THREAD_KEY = "native_usage_thread_id"
+_NATIVE_THREAD_COST_KEY = "native_usage_thread_cost_usd"
+_MAX_USAGE_THREAD_ID_LEN = 200
+
+
+def _usage_thread_id(data: dict[str, Any]) -> str | None:
+    """The report's ``usage_thread_id``, or ``None`` when absent or malformed."""
+    value = data.get("usage_thread_id")
+    if isinstance(value, str) and 0 < len(value) <= _MAX_USAGE_THREAD_ID_LEN:
+        return value
+    return None
+
+
+def _thread_cost_growth(
+    current: dict[str, Any], thread_id: str, thread_cost: float, old_cost: float
+) -> float:
+    """New spend in a token-priced report of *thread_id*'s own cumulative cost.
+
+    A Codex thread's totals cover only that thread: a fresh one (after a restart) starts
+    near 0, and a continuation starts from what it inherited. So the same thread adds
+    its growth, and a thread not seen before sets its baseline from its first report and
+    adds nothing for it: that never counts inherited usage twice, at the price of the
+    first report's turn. Before any thread is recorded, a report continues the session
+    total, as reports without a thread do. Updates the thread fields in *current*; the
+    result is never negative, so the session total still never goes down.
+    """
+    known_thread = current.get(_NATIVE_THREAD_KEY)
+    known_cost = current.get(_NATIVE_THREAD_COST_KEY)
+    current[_NATIVE_THREAD_KEY] = thread_id
+    if not isinstance(known_thread, str) or not isinstance(known_cost, (int, float)):
+        current[_NATIVE_THREAD_COST_KEY] = thread_cost
+        return max(0.0, thread_cost - old_cost)
+    if known_thread != thread_id:
+        current[_NATIVE_THREAD_COST_KEY] = thread_cost
+        return 0.0
+    current[_NATIVE_THREAD_COST_KEY] = max(float(known_cost), thread_cost)
+    return max(0.0, thread_cost - float(known_cost))
+
+
 _CONVERSATION_ID_RE = re.compile(r"[0-9a-f]{32}")
 
 
@@ -2254,6 +2295,11 @@ def _persist_native_cumulative_usage(
       a token report that omits it keeps the persisted cached count.
     - ``model`` — LLM model id to price with (e.g. ``"databricks-gpt-5-5"``);
       falls back to the agent spec's model when absent.
+    - ``usage_thread_id`` — the harness thread the cumulative token totals belong
+      to, e.g. codex-native's Codex thread id. Its totals restart with each thread,
+      so token-priced cost then grows by each thread's own growth
+      (:func:`_thread_cost_growth`) instead of only past the session's highest
+      total. Absent: the priced cost is the session total's high-water mark.
     - ``subagent_costs_usd`` — display-only per-child estimates, e.g.
       claude-native's ``{"<child conversation id>": 0.55}``. This session's
       own cost already includes them, so they are stored apart (each child's
@@ -2413,7 +2459,14 @@ def _persist_native_cumulative_usage(
                 # Monotonic, like the explicit-cost branch: token totals are
                 # also client-SET, so a lowered token report can't drop the
                 # priced cost below the persisted figure.
-                current["total_cost_usd"] = max(old_cost, compute_llm_cost(current, pricing))
+                priced_now = compute_llm_cost(current, pricing)
+                thread_id = _usage_thread_id(data)
+                if thread_id is not None:
+                    current["total_cost_usd"] = old_cost + _thread_cost_growth(
+                        current, thread_id, priced_now, old_cost
+                    )
+                else:
+                    current["total_cost_usd"] = max(old_cost, priced_now)
 
     # ADD this report's growth (new - old) to the active model, not the whole
     # cumulative total, so per-model buckets sum to the flat total across model

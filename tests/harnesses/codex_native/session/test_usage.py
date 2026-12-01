@@ -125,15 +125,18 @@ def test_forwarder_posts_codex_usage_live_per_frame(
     ]
     # The first frame posts every value (nothing posted yet); the second posts
     # only the CHANGED keys — context_window was unchanged, so the coalescer's
-    # dedup drops it (proving latest-only diffing, not blind re-posting).
+    # dedup drops it (proving latest-only diffing, not blind re-posting). Each token
+    # post names the Codex thread its totals belong to.
     assert posts_after_usage_updates[0]["data"] == {
         "context_tokens": 100,
         "context_window": 200_000,
         "cumulative_input_tokens": 100,
+        "usage_thread_id": "thread_123",
     }
     assert posts_after_usage_updates[1]["data"] == {
         "context_tokens": 150,
         "cumulative_input_tokens": 150,
+        "usage_thread_id": "thread_123",
     }
     # Text still streams via its own coalescer — the per-frame usage posts
     # neither swallowed nor blocked it.
