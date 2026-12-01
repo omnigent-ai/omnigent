@@ -66,6 +66,7 @@ import type {
 } from "@/newPullRequestPage/hooks/usePullRequests";
 import { draftOwner } from "@/lib/workspaceDraftOwner";
 import { resetPullRequestDescriptionDrafts } from "./PullRequestDetails";
+import { ACTIVITY_HIGHLIGHT_MS } from "@/pullRequestPage/activityReveal";
 
 const state = vi.hoisted(() => ({
   /** The viewer's level in each session's loaded snapshot; `null` while no snapshot has loaded. */
@@ -3328,6 +3329,16 @@ describe("on the new pull request page", () => {
     });
   });
 
+  /** The panel's review-thread read is mounted but switched off, so no read can start later. */
+  function expectReviewThreadsOff(client: QueryClient) {
+    const mounted = client
+      .getQueryCache()
+      .findAll({ queryKey: ["pr-page-github-review-threads"] })
+      .filter((query) => query.getObserversCount() > 0);
+    expect(mounted.length).toBeGreaterThan(0);
+    expect(mounted.map((query) => query.isActive())).not.toContain(true);
+  }
+
   /** Answer the session's review-thread read with one resolved, outdated thread, on `path`. */
   function serveReviewThreads(path = "devtools/server/src/edge.rs") {
     state.info!.data!.capabilities = {
@@ -3496,15 +3507,8 @@ describe("on the new pull request page", () => {
   it("has no Comments tab: the classic page's Comments switches to Overview's Activity as the flag turns on", async () => {
     pageV2.set(false);
     const reads = serveReviewThreads();
-    renderComments();
-    const settle = () =>
-      act(
-        () =>
-          new Promise<void>((resolve) => {
-            setTimeout(resolve, 50);
-          }),
-      );
-    await settle();
+    const { client } = renderComments();
+    expectReviewThreadsOff(client);
     expect(reads).toEqual([]);
 
     act(() => pageV2.set(true));
@@ -3519,22 +3523,15 @@ describe("on the new pull request page", () => {
     act(() => pageV2.set(false));
     expect(screen.queryByRole("region", { name: "Activity" })).toBeNull();
     expect(screen.getByRole("tab", { name: "Summary" })).toHaveAttribute("aria-selected", "true");
-    await settle();
+    expectReviewThreadsOff(client);
     expect(reads).toHaveLength(readsWhileOn);
   });
 
   it("reads review threads on the new page's Overview, for its activity, and not the classic one's", async () => {
-    const settle = () =>
-      act(
-        () =>
-          new Promise<void>((resolve) => {
-            setTimeout(resolve, 50);
-          }),
-      );
     pageV2.set(false);
     const classic = serveReviewThreads();
-    renderPanel();
-    await settle();
+    const { client } = renderPanel();
+    expectReviewThreadsOff(client);
     expect(classic).toEqual([]);
     cleanup();
 
@@ -3551,13 +3548,8 @@ describe("on the new pull request page", () => {
   it("reads no review threads on the classic page's Comments", async () => {
     pageV2.set(false);
     const reads = serveReviewThreads();
-    renderComments();
-    await act(
-      () =>
-        new Promise<void>((resolve) => {
-          setTimeout(resolve, 50);
-        }),
-    );
+    const { client } = renderComments();
+    expectReviewThreadsOff(client);
     expect(reads).toEqual([]);
     expect(screen.queryByRole("navigation", { name: "Views" })).toBeNull();
   });
@@ -3772,6 +3764,11 @@ describe("on the new pull request page", () => {
       await waitFor(() => expect(respond).toHaveLength(1));
       // The PR's next read includes it, as the posted comment's cache update does.
       state.info!.data!.pr!.comments = [...state.info!.data!.pr!.comments!, posted];
+      // The highlight's clock starts with the answer; it still ticks for the page's own waits.
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
       await act(async () => respond[0]!(new Response(JSON.stringify({ comment: posted }))));
 
       const comment = await within(activity()).findByRole("article", { name: "Comment by alice" });
@@ -3783,9 +3780,8 @@ describe("on the new pull request page", () => {
         "aria-pressed",
         "true",
       );
-      await waitFor(() => expect(row).not.toHaveClass("animate-message-highlight"), {
-        timeout: 3000,
-      });
+      await act(() => vi.advanceTimersByTimeAsync(ACTIVITY_HIGHLIGHT_MS + 1));
+      expect(row).not.toHaveClass("animate-message-highlight");
       // The posted comment's composer starts the next one empty.
       await waitFor(async () => expect((await commentBox()).value).toBe(""));
     });
@@ -5435,11 +5431,8 @@ describe("pull request list", () => {
     await waitFor(() =>
       expect(client.getQueryData(sessionPullRequestsKey("conv_1"))).toBeDefined(),
     );
-    await act(async () => {
-      await new Promise((resolve) => {
-        setTimeout(resolve, 20);
-      });
-    });
+    // Any read this settled render starts is in the cache once its effects run.
+    await act(async () => {});
     expect(
       client.getQueryCache().find({ queryKey: ["conversation", "conv_1", "descendants"] }),
     ).toBeUndefined();
@@ -7320,6 +7313,14 @@ describe("pull request list", () => {
 
     const statsCalls = () =>
       githubQuery.mock.calls.filter(([operation]) => operation === "pull_request_list_stats");
+    /** Lets this render's effects run, then shows no stats read is under way and none more was sent. */
+    const expectNoNewStatsRead = async (client: QueryClient, sent: number) => {
+      await act(async () => {});
+      expect(
+        client.isFetching({ queryKey: ["github-fast-track", "pull_request_list_stats"] }),
+      ).toBe(0);
+      expect(statsCalls()).toHaveLength(sent);
+    };
     const headers = () =>
       within(screen.getByRole("table", { name: "Pull requests" }))
         .getAllByRole("columnheader")
@@ -7522,15 +7523,14 @@ describe("pull request list", () => {
           ? ({ isLoading: true, error: null, isFetching: true, data: undefined } as never)
           : loaded(id, options),
       );
-      const { rerender } = renderPanel();
-      // Long enough for the shell to answer which reads it supports.
-      await act(
-        () =>
-          new Promise<void>((resolve) => {
-            setTimeout(resolve, 100);
-          }),
+      const { client, rerender } = renderPanel();
+      // The shell has said which reads it supports, so only the loading row holds the read back.
+      await waitFor(() =>
+        expect(
+          client.getQueryState(["github-fast-track", "support", "pull_request_list_stats"])?.status,
+        ).toBe("success"),
       );
-      expect(statsCalls()).toHaveLength(0);
+      await expectNoNewStatsRead(client, 0);
       draftLoaded = true;
       rerender(<PullRequestPanel conversationId="conv_1" />);
       await screen.findByText("+2.2k");
@@ -7641,14 +7641,7 @@ describe("pull request list", () => {
         }
         return answers.get(key) as never;
       });
-      const pause = () =>
-        act(
-          () =>
-            new Promise<void>((resolve) => {
-              setTimeout(resolve, 100);
-            }),
-        );
-      const { rerender } = renderPanel();
+      const { client, rerender } = renderPanel();
       await screen.findByText("+2.2k");
       expect(statsCalls()).toHaveLength(1);
 
@@ -7656,16 +7649,14 @@ describe("pull request list", () => {
       fetching.add(MERGED);
       heads[OPEN] = "pushed";
       rerender(<PullRequestPanel conversationId="conv_1" />);
-      await pause();
-      expect(statsCalls()).toHaveLength(1);
+      await expectNoNewStatsRead(client, 1);
       heads[MERGED] = "pushed";
       fetching.clear();
       rerender(<PullRequestPanel conversationId="conv_1" />);
       await waitFor(() => expect(statsCalls()).toHaveLength(2));
       // GitHub still answers the old heads; the list doesn't ask again for the same heads.
       rerender(<PullRequestPanel conversationId="conv_1" />);
-      await pause();
-      expect(statsCalls()).toHaveLength(2);
+      await expectNoNewStatsRead(client, 2);
     });
 
     it("reads once when GitHub already answers a newer head than the host reports", async () => {
@@ -7683,36 +7674,29 @@ describe("pull request list", () => {
           },
         };
       });
-      const { rerender } = renderPanel();
+      const { client, rerender } = renderPanel();
       await screen.findByText("+2.2k");
       // Rerenders hand the list fresh arrays, as live host answers do; no host head moved.
-      const rerenderAndWait = async () => {
-        rerender(<PullRequestPanel conversationId="conv_1" />);
-        await act(
-          () =>
-            new Promise<void>((resolve) => {
-              setTimeout(resolve, 100);
-            }),
-        );
-      };
-      await rerenderAndWait();
-      await rerenderAndWait();
-      await rerenderAndWait();
-      expect(statsCalls()).toHaveLength(1);
+      rerender(<PullRequestPanel conversationId="conv_1" />);
+      await expectNoNewStatsRead(client, 1);
+      rerender(<PullRequestPanel conversationId="conv_1" />);
+      await expectNoNewStatsRead(client, 1);
+      rerender(<PullRequestPanel conversationId="conv_1" />);
+      await expectNoNewStatsRead(client, 1);
     });
 
     it("joins the read a stale cache starts after a refresh instead of restarting it", async () => {
       installShell(STATS_OPERATIONS);
       linkThree();
-      // GitHub answers the latest heads, a little later, so a read is in flight for a while.
+      // GitHub answers the latest heads; once held, a read stays in flight until released.
       let githubHead = "head";
+      let held: Promise<void> | null = null;
+      let release = () => {};
       githubQuery.mockImplementation(async (operation, _account, params) => {
         if (operation !== "pull_request_list_stats") {
           return { ok: false, error: { code: "invalid_request", message: "no" } };
         }
-        await new Promise<void>((resolve) => {
-          setTimeout(resolve, 50);
-        });
+        await held;
         const { pull_requests } = params as { pull_requests: { number: number }[] };
         return {
           ok: true,
@@ -7740,16 +7724,14 @@ describe("pull request list", () => {
         }
         return answers.get(key) as never;
       });
-      const pause = () =>
-        act(
-          () =>
-            new Promise<void>((resolve) => {
-              setTimeout(resolve, 200);
-            }),
-        );
       const { client, rerender } = renderPanel();
       await screen.findByText("+2.2k");
       expect(statsCalls()).toHaveLength(1);
+      held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      // A failed check still lets the held read finish.
+      onTestFinished(() => release());
 
       // The cached stats age past the list's 30 seconds, as between polls or on resume.
       for (const query of client
@@ -7761,13 +7743,18 @@ describe("pull request list", () => {
       hostHead = "pushed";
       githubHead = "pushed";
       rerender(<PullRequestPanel conversationId="conv_1" />);
-      await pause();
-      expect(statsCalls()).toHaveLength(1);
+      await expectNoNewStatsRead(client, 1);
       fetching = false;
       rerender(<PullRequestPanel conversationId="conv_1" />);
-      await pause();
+      await waitFor(() => expect(statsCalls()).toHaveLength(2));
       // The read re-enabling starts already covers the new heads: one read, not two.
-      expect(statsCalls()).toHaveLength(2);
+      act(() => release());
+      await waitFor(() =>
+        expect(
+          client.isFetching({ queryKey: ["github-fast-track", "pull_request_list_stats"] }),
+        ).toBe(0),
+      );
+      await expectNoNewStatsRead(client, 2);
     });
 
     it("doesn't read stats while the panel is hidden", async () => {
@@ -8193,10 +8180,16 @@ describe("Commits tab", () => {
     const answers = new Map<string, unknown>();
     const back = () =>
       userEvent.click(screen.getByRole("button", { name: "All pull requests (3)" }));
+    /** Mounted checks of whether a PR's account can read commits, still waiting to learn it. */
+    const commitsChecksAwaitingAccount = (client: QueryClient) =>
+      client
+        .getQueryCache()
+        .findAll({ queryKey: ["github-fast-track", "account_status"] })
+        .filter((check) => check.queryKey[2] === undefined && check.getObserversCount() > 0);
 
     it("keeps Commits asked for while the next PR is still being read", async () => {
       installShell(CAPABLE);
-      const { rerender } = renderPanel();
+      const { client, rerender } = renderPanel();
       await userEvent.click(
         await screen.findByRole("button", { name: "acme/app #6000 — chore: dummy PR" }),
       );
@@ -8206,12 +8199,9 @@ describe("Commits tab", () => {
       const answered = answers.get(NEXT);
       answers.set(NEXT, { isLoading: true, isFetching: true, error: null });
       await userEvent.click(row(6002));
-      await act(
-        () =>
-          new Promise<void>((resolve) => {
-            setTimeout(resolve, 300);
-          }),
-      );
+      // The panel shows the next PR: its Commits check waits for the PR's account, then effects run.
+      await waitFor(() => expect(commitsChecksAwaitingAccount(client)).toHaveLength(1));
+      await act(async () => {});
       if (answered) answers.set(NEXT, answered);
       else answers.delete(NEXT);
       rerender(<PullRequestPanel conversationId="conv_1" />);
@@ -8267,13 +8257,8 @@ describe("Commits tab", () => {
         "aria-selected",
         "true",
       );
-      // Once it's settled that this PR can't show Commits, not while that's still being read.
-      await act(
-        () =>
-          new Promise<void>((resolve) => {
-            setTimeout(resolve, 300);
-          }),
-      );
+      // Summary shows once it's settled that this PR can't show Commits; let that render's effects run.
+      await act(async () => {});
       await back();
       await userEvent.click(row(6002));
       expect(await screen.findByRole("tab", { name: "Summary" })).toHaveAttribute(
