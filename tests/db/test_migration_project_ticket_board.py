@@ -336,7 +336,9 @@ def test_downgrade_drops_only_the_new_tables_and_upgrade_restores_them(tmp_path:
             config.attributes["connection"] = conn
             step(config, target)
 
-    migrate(command.downgrade, _REVISION)
+    # Isolate this branch from later sibling revisions before comparing schemas.
+    migrate(command.downgrade, _PREVIOUS)
+    migrate(command.upgrade, _REVISION)
     with_tables = _schema(engine)
     migrate(command.downgrade, _PREVIOUS)
     without_tables = _schema(engine)
