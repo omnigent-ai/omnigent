@@ -1130,7 +1130,12 @@ describe("Sidebar session list", () => {
       renderSidebar(true, "/settings", undefined, undefined, [], onClose);
 
       expect(screen.getByRole("complementary", { name: "Conversations" })).toHaveClass(
-        "max-md:w-80",
+        "max-md:w-[var(--sidebar-width)]",
+      );
+      // Docked beside the page, the sidebar keeps a finger-sized resize edge.
+      expect(screen.getByRole("separator", { name: "Resize sidebar" })).toHaveClass(
+        "max-md:block",
+        "max-md:w-4",
       );
       fireEvent.click(screen.getByTestId("settings-nav-appearance"));
       expect(onClose).not.toHaveBeenCalled();
@@ -4449,10 +4454,11 @@ describe("Sidebar open/close motion", () => {
     expect(aside).toHaveAttribute("data-sidebar-motion");
     expect(aside).toHaveClass("md:transition-[width,opacity]");
 
-    fireEvent.mouseDown(screen.getByRole("separator", { name: "Resize sidebar" }));
+    const edge = screen.getByRole("separator", { name: "Resize sidebar" });
+    fireEvent.pointerDown(edge, { pointerId: 1, button: 0 });
     expect(aside).not.toHaveAttribute("data-sidebar-motion");
     expect(aside).not.toHaveClass("md:transition-[width,opacity]");
-    fireEvent.mouseUp(window);
+    fireEvent.pointerUp(edge, { pointerId: 1, button: 0 });
     expect(aside).toHaveAttribute("data-sidebar-motion");
   });
 });

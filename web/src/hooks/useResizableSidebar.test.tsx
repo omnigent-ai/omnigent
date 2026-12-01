@@ -28,20 +28,34 @@ function nudge(
   return result.current.width;
 }
 
-// Simulate a drag: press the handle, move the cursor to clientX, release.
-// For a left panel the live width tracks the cursor's distance from the
+// A pointer event on the handle. Pointer events cover mouse, pen and touch, so
+// `pointerType` only labels the input; the hook treats them all the same.
+function pointer(
+  pointerId: number,
+  clientX: number,
+  pointerType = "mouse",
+): React.PointerEvent<HTMLElement> {
+  return {
+    pointerId,
+    pointerType,
+    clientX,
+    button: 0,
+    preventDefault: () => {},
+    currentTarget: document.createElement("div"),
+  } as unknown as React.PointerEvent<HTMLElement>;
+}
+
+// Simulate a drag: press the handle, move the pointer to clientX, release.
+// For a left panel the live width tracks the pointer's distance from the
 // viewport's left edge (clientX).
 function dragTo(
   result: { current: ReturnType<typeof useResizableSidebar> },
   clientX: number,
+  pointerType = "mouse",
 ): void {
-  act(() =>
-    result.current.handleProps.onMouseDown({
-      preventDefault: () => {},
-    } as React.MouseEvent),
-  );
-  act(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX })));
-  act(() => window.dispatchEvent(new MouseEvent("mouseup")));
+  act(() => result.current.handleProps.onPointerDown(pointer(1, 0, pointerType)));
+  act(() => result.current.handleProps.onPointerMove(pointer(1, clientX, pointerType)));
+  act(() => result.current.handleProps.onPointerUp(pointer(1, clientX, pointerType)));
 }
 
 beforeEach(() => {
@@ -96,6 +110,25 @@ describe("useResizableSidebar", () => {
     const restored = renderHook(() => useResizableSidebar());
     expect(restored.result.current.width).toBe(400);
     restored.unmount();
+  });
+
+  it("resizes from a touch drag and ignores a second finger", () => {
+    const { result } = renderHook(() => useResizableSidebar());
+
+    act(() => result.current.handleProps.onPointerDown(pointer(1, 320, "touch")));
+    expect(result.current.resizing).toBe(true);
+    // A second finger neither takes over the drag nor ends it.
+    act(() => result.current.handleProps.onPointerDown(pointer(2, 600, "touch")));
+    act(() => result.current.handleProps.onPointerMove(pointer(2, 600, "touch")));
+    act(() => result.current.handleProps.onPointerUp(pointer(2, 600, "touch")));
+    act(() => result.current.handleProps.onPointerMove(pointer(1, 420, "touch")));
+    expect(result.current.width).toBe(420);
+    expect(result.current.resizing).toBe(true);
+
+    // The system taking the touch away (pointercancel) still keeps the width shown.
+    act(() => result.current.handleProps.onPointerCancel(pointer(1, 420, "touch")));
+    expect(result.current.resizing).toBe(false);
+    expect(readPanelSizePreference("sidebarWidthPx")).toBe(420);
   });
 
   it("clamps down on viewport shrink and springs back to the saved width on widen", () => {

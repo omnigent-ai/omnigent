@@ -85,14 +85,16 @@ export function resetSidebarWidthStoreForTesting(): void {
  * resize so the sidebar can't overflow a shrunken window.
  *
  * Returns the current pixel width and handle props to spread onto the resize
- * handle element. Desktop-only — callers should not render the handle on
- * mobile (where the sidebar is a full-screen overlay).
+ * handle element. Pointer events drive the drag, so mouse, pen and touch all
+ * resize. Callers render the handle on desktop and beside a docked mobile
+ * sidebar, not on the phone overlay drawer.
  */
 export function useResizableSidebar() {
   const raw = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
   const width = clamp(raw ?? DEFAULT_WIDTH_PX);
-  const dragging = useRef(false);
-  // Mirrors `dragging` for rendering, so the open/close width animation can
+  // The pointer driving the current drag, so a second finger can't take it over.
+  const activePointerId = useRef<number | null>(null);
+  // Mirrors the active drag for rendering, so the open/close width animation can
   // stay off while the user drags the edge.
   const [resizing, setResizing] = useState(false);
 
@@ -107,13 +109,45 @@ export function useResizableSidebar() {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  const onMouseDown = useCallback((e: React.MouseEvent) => {
+  const endDrag = useCallback(() => {
+    if (activePointerId.current === null) return;
+    activePointerId.current = null;
+    setResizing(false);
+    // Persist once on release to avoid a synchronous localStorage write per move.
+    persistWidth(storedWidth);
+    document.body.style.cursor = "";
+    document.body.style.userSelect = "";
+  }, []);
+
+  const onPointerDown = useCallback((e: React.PointerEvent<HTMLElement>) => {
+    if (activePointerId.current !== null || e.button !== 0) return;
     e.preventDefault();
-    dragging.current = true;
+    // Capture routes the rest of the drag to the handle even when the finger or
+    // cursor leaves its thin strip. It throws for a pointer the browser no longer
+    // tracks; the drag still works while the pointer stays on the handle.
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    } catch {
+      // Keep dragging without capture.
+    }
+    activePointerId.current = e.pointerId;
     setResizing(true);
     document.body.style.cursor = "col-resize";
     document.body.style.userSelect = "none";
   }, []);
+
+  const onPointerMove = useCallback((e: React.PointerEvent<HTMLElement>) => {
+    if (e.pointerId !== activePointerId.current) return;
+    // Left panel: width is the pointer's distance from the viewport's left edge.
+    setStoredWidth(clamp(e.clientX));
+  }, []);
+
+  const onPointerEnd = useCallback(
+    (e: React.PointerEvent<HTMLElement>) => {
+      if (e.pointerId === activePointerId.current) endDrag();
+    },
+    [endDrag],
+  );
 
   const onKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
@@ -130,36 +164,7 @@ export function useResizableSidebar() {
     [width],
   );
 
-  useEffect(() => {
-    function onMouseMove(e: MouseEvent) {
-      if (!dragging.current) return;
-      // Left panel: width is the cursor's distance from the viewport's left
-      // edge. Update the live width only; persist once on release to avoid a
-      // synchronous localStorage write per mousemove.
-      setStoredWidth(clamp(e.clientX));
-    }
-
-    function onMouseUp() {
-      if (!dragging.current) return;
-      dragging.current = false;
-      setResizing(false);
-      persistWidth(storedWidth);
-      document.body.style.cursor = "";
-      document.body.style.userSelect = "";
-    }
-
-    window.addEventListener("mousemove", onMouseMove);
-    window.addEventListener("mouseup", onMouseUp);
-    return () => {
-      window.removeEventListener("mousemove", onMouseMove);
-      window.removeEventListener("mouseup", onMouseUp);
-      if (dragging.current) {
-        dragging.current = false;
-        document.body.style.cursor = "";
-        document.body.style.userSelect = "";
-      }
-    };
-  }, []);
+  useEffect(() => endDrag, [endDrag]);
 
   return {
     /** Current sidebar width in px (already viewport-clamped). */
@@ -167,7 +172,11 @@ export function useResizableSidebar() {
     /** True while the user drags the resize handle. */
     resizing,
     handleProps: {
-      onMouseDown,
+      onPointerDown,
+      onPointerMove,
+      onPointerUp: onPointerEnd,
+      onPointerCancel: onPointerEnd,
+      onLostPointerCapture: onPointerEnd,
       onKeyDown,
       role: "separator" as const,
       "aria-orientation": "vertical" as const,
