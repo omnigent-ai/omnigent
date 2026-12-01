@@ -154,6 +154,7 @@ from omnigent.server.routes._errors import (
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._host_launch import _deployment_is_sharded, routed_slice_key
 from omnigent.server.routes._origin import require_trusted_origin
+from omnigent.server.routes._session_create_validation import IdentitySessionTaken
 from omnigent.server.routes._sessions.common import (
     _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
     _CLAUDE_NATIVE_PERMISSION_MODES,
@@ -261,6 +262,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _validate_session_model_selection,
     ensure_runner_connected,
 )
+from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.server.sandbox_profile_launch import prepare_profile, record_profile
 from omnigent.server.schemas import (
     AutomaticSessionRenameRequest,
@@ -355,6 +357,9 @@ _INLINE_FILE_DATA = re.compile(
 ClearSessionIntoFreshSession = Callable[
     [Request, Conversation, Callable[[], Awaitable[None]]], Awaitable[str]
 ]
+# Creates a top-level session from a server-built body, as ``POST /v1/sessions`` does
+# for a person's request: ``(request, user_id, body, *, identity_source=None)``.
+PersonSessionCreate = Callable[..., Awaitable[SessionResponse]]
 _SESSION_LIST_BATCH_SIZE = 1000
 # Wider re-reads one session-list page may spend making room for dropped side
 # chats. Past this a long run of side chats returns a short page with
@@ -762,9 +767,12 @@ def register_core_routes(
     project_store: ProjectStore | None = None,
     background_title_coordinator: BackgroundSessionTitleCoordinator | None = None,
     pull_request_refresher: server_prs.PullRequestRefresher | None = None,
+    register_session_create: Callable[[PersonSessionCreate], None] | None = None,
 ) -> ClearSessionIntoFreshSession:
     """Register the core session routes on router.
 
+    :param register_session_create: Receives the JSON create, for server routes that
+        start a session for the person making their request.
     :returns: The claude-sdk ``/clear`` rotation the events route calls.
     """
 
@@ -1946,179 +1954,200 @@ def register_core_routes(
         source: Conversation | None,
         orchestration_source: str | None,
         launching_task: ScheduledTask | None,
+        identity_source: str | None = None,
     ) -> SessionResponse:
-        """Store, grant, and launch a session from a validated JSON create *body*."""
+        """Store, grant, and launch a session from a validated JSON create *body*.
+
+        When another start of the same project identity bound its session first, the
+        new one is retired unstarted, its input goes to that session, and that
+        session is returned.
+
+        :param identity_source: The verified agent session a server route starts a
+            project identity's session for.
+        """
         creation_metadata(parent_session_id=body.parent_session_id, host_type=body.host_type)
         # A create that stops before it is seeded leaves no session. Only a child
         # create stops with its request; a cancelled top-level create runs to its end.
-        async with _create_undone_on_failure(
-            undo_cancelled=body.parent_session_id is not None
-        ) as unreturned:
-            resp, conv, resolved_body = await _create_session_from_existing_agent(
-                conversation_store,
-                agent_store,
-                runner_router,
-                body,
-                request,
-                agent_cache=agent_cache,
-                user_id=user_id,
-                permission_store=permission_store,
-                liveness_lookup=liveness_lookup,
-                file_store=file_store,
-                artifact_store=artifact_store,
-                background_title_coordinator=background_title_coordinator,
-                project_store=project_store,
-                created_by_session_id=source.id if source is not None else None,
-                created_by_project_id=source.project_id if source is not None else None,
-                created_by_scheduled_task_id=(
-                    source.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
-                    if source is not None
-                    else None
-                ),
-                created_by=source,
-                launched_by_scheduled_task_id=(
-                    launching_task.id if launching_task is not None else None
-                ),
-                mute_launched_session=launching_task is not None
-                and not launching_task.notifications,
-                on_persisted=unreturned.persisted,
-            )
-            # Notify the runner about the new session so it can resolve
-            # the spec and cache sub_agent_name before the first turn.
-            # Without this, the runner doesn't know this session exists
-            # until the first forwarded event.
-            # Mark the terminal spin-up flag at creation — the earliest
-            # possible point — for a host-launched terminal-first session
-            # (claude-native / codex-native). The runner's own pending emit
-            # arrives much later (after host launch, runner boot, spec
-            # resolve, and harness spawn — each a round-trip), so the spinner
-            # would otherwise only flash for the sub-second window before the
-            # already-spawned terminal resolves. Gated on host_id because the
-            # runner only auto-creates (and thus only clears) a terminal for
-            # host-launched sessions; a CLI-bound terminal-first session
-            # manages its own terminal and would strand the flag. Clears come
-            # from the runner's finally, the relay's resource.created
-            # self-heal, or the host-launch-failure path below.
-            _terminal_first_create = (
-                conv is not None
-                and body.host_id is not None
-                and conv.labels.get(_CLAUDE_NATIVE_UI_LABEL_KEY) == _CLAUDE_NATIVE_UI_LABEL_VALUE
-            )
-            if _terminal_first_create:
-                _publish_terminal_pending(resp.id, True)
-                unreturned.terminal_pending = True
-            _rc = await _get_runner_client(
-                resp.id,
-                runner_router,
-                conversation=conv,
-            )
-            if _rc is not None and conv is not None:
-                # Send the full session-init envelope (not the legacy id-only body)
-                # so the runner seeds the first spawn from current session state —
-                # notably the persisted /model override and a cross-harness
-                # harness_override — rather than relying on a best-effort reverse
-                # GET whose failure would silently reintroduce the first-turn
-                # respawn. Older runners ignore the extra ``session_init`` key and
-                # still read the top-level id fields.
-                # A session not yet bound to an agent keeps the id-only body: the
-                # envelope builder requires an agent_id.
-                init_body: dict[str, Any] = {
-                    "session_id": resp.id,
-                    "agent_id": conv.agent_id,
-                    "sub_agent_name": conv.sub_agent_name,
-                }
-                if conv.agent_id is not None:
-                    try:
-                        # ``initial_items`` are already persisted and forwarded by
-                        # now, so suppress the runner's recovery turn or they run
-                        # twice.
-                        init_body = await with_session_instructions(
-                            build_runner_session_init_payload(
+        try:
+            async with _create_undone_on_failure(
+                undo_cancelled=body.parent_session_id is not None
+            ) as unreturned:
+                resp, conv, resolved_body = await _create_session_from_existing_agent(
+                    conversation_store,
+                    agent_store,
+                    runner_router,
+                    body,
+                    request,
+                    agent_cache=agent_cache,
+                    user_id=user_id,
+                    permission_store=permission_store,
+                    liveness_lookup=liveness_lookup,
+                    file_store=file_store,
+                    artifact_store=artifact_store,
+                    background_title_coordinator=background_title_coordinator,
+                    project_store=project_store,
+                    created_by_session_id=source.id if source is not None else None,
+                    created_by_project_id=source.project_id if source is not None else None,
+                    created_by_scheduled_task_id=(
+                        source.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
+                        if source is not None
+                        else None
+                    ),
+                    created_by=source,
+                    launched_by_scheduled_task_id=(
+                        launching_task.id if launching_task is not None else None
+                    ),
+                    mute_launched_session=launching_task is not None
+                    and not launching_task.notifications,
+                    on_persisted=unreturned.persisted,
+                    identity_source_session_id=identity_source,
+                )
+                # Notify the runner about the new session so it can resolve
+                # the spec and cache sub_agent_name before the first turn.
+                # Without this, the runner doesn't know this session exists
+                # until the first forwarded event.
+                # Mark the terminal spin-up flag at creation — the earliest
+                # possible point — for a host-launched terminal-first session
+                # (claude-native / codex-native). The runner's own pending emit
+                # arrives much later (after host launch, runner boot, spec
+                # resolve, and harness spawn — each a round-trip), so the spinner
+                # would otherwise only flash for the sub-second window before the
+                # already-spawned terminal resolves. Gated on host_id because the
+                # runner only auto-creates (and thus only clears) a terminal for
+                # host-launched sessions; a CLI-bound terminal-first session
+                # manages its own terminal and would strand the flag. Clears come
+                # from the runner's finally, the relay's resource.created
+                # self-heal, or the host-launch-failure path below.
+                _terminal_first_create = (
+                    conv is not None
+                    and body.host_id is not None
+                    and conv.labels.get(_CLAUDE_NATIVE_UI_LABEL_KEY) == _CLAUDE_NATIVE_UI_LABEL_VALUE
+                )
+                if _terminal_first_create:
+                    _publish_terminal_pending(resp.id, True)
+                    unreturned.terminal_pending = True
+                _rc = await _get_runner_client(
+                    resp.id,
+                    runner_router,
+                    conversation=conv,
+                )
+                if _rc is not None and conv is not None:
+                    # Send the full session-init envelope (not the legacy id-only body)
+                    # so the runner seeds the first spawn from current session state —
+                    # notably the persisted /model override and a cross-harness
+                    # harness_override — rather than relying on a best-effort reverse
+                    # GET whose failure would silently reintroduce the first-turn
+                    # respawn. Older runners ignore the extra ``session_init`` key and
+                    # still read the top-level id fields.
+                    # A session not yet bound to an agent keeps the id-only body: the
+                    # envelope builder requires an agent_id.
+                    init_body: dict[str, Any] = {
+                        "session_id": resp.id,
+                        "agent_id": conv.agent_id,
+                        "sub_agent_name": conv.sub_agent_name,
+                    }
+                    if conv.agent_id is not None:
+                        try:
+                            # ``initial_items`` are already persisted and forwarded by
+                            # now, so suppress the runner's recovery turn or they run
+                            # twice.
+                            init_body = await with_session_instructions(
+                                build_runner_session_init_payload(
+                                    conv,
+                                    server_version=VERSION,
+                                    suppress_recovery_turn=True,
+                                ),
                                 conv,
-                                server_version=VERSION,
-                                suppress_recovery_turn=True,
-                            ),
-                            conv,
-                        )
-                    except Exception:
-                        # Must not fail the create, but the degradation loses the
-                        # seeded override — surface it instead of silently
-                        # downgrading (a bare ValueError catch would swallow a
-                        # pydantic ValidationError here).
+                            )
+                        except Exception:
+                            # Must not fail the create, but the degradation loses the
+                            # seeded override — surface it instead of silently
+                            # downgrading (a bare ValueError catch would swallow a
+                            # pydantic ValidationError here).
+                            _logger.warning(
+                                "session-init envelope build failed for %s; falling back to the "
+                                "id-only body (a model-pinned first turn may respawn)",
+                                resp.id,
+                                exc_info=True,
+                            )
+                    try:
+                        await _rc.post("/v1/sessions", json=init_body, timeout=10.0)
+                    except (httpx.HTTPError, ConnectionError):
                         _logger.warning(
-                            "session-init envelope build failed for %s; falling back to the "
-                            "id-only body (a model-pinned first turn may respawn)",
+                            "Failed to notify runner about session %s",
                             resp.id,
                             exc_info=True,
                         )
-                try:
-                    await _rc.post("/v1/sessions", json=init_body, timeout=10.0)
-                except (httpx.HTTPError, ConnectionError):
-                    _logger.warning(
-                        "Failed to notify runner about session %s",
-                        resp.id,
-                        exc_info=True,
-                    )
-            # Grant the creator ownership BEFORE any host launch so the
-            # launch's session-ownership check (shared with
-            # POST /v1/hosts/{host_id}/runners via resolve_host_launch)
-            # sees the grant.
-            if permission_store is not None and user_id is not None:
-                # Joined, so a create undone after a cancellation deletes the grant too.
-                with creation_stage("create_identity_ms"):
-                    await to_thread_joined(permission_store.ensure_user, user_id)
-                with creation_stage("create_acl_ms"):
-                    grant = await to_thread_joined(
-                        permission_store.grant,
-                        user_id,
-                        resp.id,
-                        LEVEL_OWNER,
-                    )
-                resp.permission_level = grant.level
-            if launching_task is not None and conv is not None and source is not None:
-                from omnigent.server.scheduled.run_sharing import share_launched_session
+                # Grant the creator ownership BEFORE any host launch so the
+                # launch's session-ownership check (shared with
+                # POST /v1/hosts/{host_id}/runners via resolve_host_launch)
+                # sees the grant.
+                if permission_store is not None and user_id is not None:
+                    # Joined, so a create undone after a cancellation deletes the grant too.
+                    with creation_stage("create_identity_ms"):
+                        await to_thread_joined(permission_store.ensure_user, user_id)
+                    with creation_stage("create_acl_ms"):
+                        grant = await to_thread_joined(
+                            permission_store.grant,
+                            user_id,
+                            resp.id,
+                            LEVEL_OWNER,
+                        )
+                    resp.permission_level = grant.level
+                if launching_task is not None and conv is not None and source is not None:
+                    from omnigent.server.scheduled.run_sharing import share_launched_session
 
-                # Before the first input is saved: a sandbox host's recovery may deliver it at
-                # once, and the worker's own launches need these grants. A failed save deletes
-                # the session with its grants, and recipients' lists drop it.
-                await share_launched_session(
-                    launching_task,
-                    conv,
-                    launched_from_root=source.root_conversation_id,
-                    managed=resolved_body.host_type == "managed",
-                    permission_store=permission_store,
-                    app_state=request.app.state,
-                    host_registry=getattr(request.app.state, "host_registry", None),
-                )
-            await _accept_initial_input(request, resp.id, body.initial_input, user_id)
-        # Managed host: schedule a BACKGROUND sandbox provision bound
-        # to this session and return immediately — provisioning takes
-        # tens of seconds and must not block the create POST. The
-        # background task binds host + workspace to the session row
-        # and launches the runner once the sandbox host registers; a
-        # message POST racing the provision rendezvouses on the
-        # tracker entry registered here (see post_event). Config
-        # problems and malformed repo workspaces still fail the POST
-        # synchronously.
-        launch_host_id = body.host_id
-        try:
-            if resolved_body.host_type == "managed" and resp.runner_id is None:
-                await _schedule_managed_launch(
-                    request,
-                    session_id=resp.id,
-                    agent_id=conv.agent_id if conv is not None else None,
-                    user_id=user_id,
-                    sandbox_provider=resolved_body.sandbox_provider,
-                    workspaces=resolved_body.managed_repo_workspaces(),
-                    requested_host_id=resolved_body.requested_host_id,
-                )
-        finally:
-            # Push the new session to this user's other open tabs (see the
-            # multipart path above for the rationale) once its managed labels
-            # are written, so a tab that lists it on this push sees the row the
-            # create returns. Still pushed when the managed guard fails: the
-            # owned row stays visible either way (see the grant above).
-            _announce_session_added(user_id, resp.id)
+                    # Before the first input is saved: a sandbox host's recovery may deliver it at
+                    # once, and the worker's own launches need these grants. A failed save deletes
+                    # the session with its grants, and recipients' lists drop it.
+                    await share_launched_session(
+                        launching_task,
+                        conv,
+                        launched_from_root=source.root_conversation_id,
+                        managed=resolved_body.host_type == "managed",
+                        permission_store=permission_store,
+                        app_state=request.app.state,
+                        host_registry=getattr(request.app.state, "host_registry", None),
+                    )
+                await _accept_initial_input(request, resp.id, body.initial_input, user_id)
+            # Managed host: schedule a BACKGROUND sandbox provision bound
+            # to this session and return immediately — provisioning takes
+            # tens of seconds and must not block the create POST. The
+            # background task binds host + workspace to the session row
+            # and launches the runner once the sandbox host registers; a
+            # message POST racing the provision rendezvouses on the
+            # tracker entry registered here (see post_event). Config
+            # problems and malformed repo workspaces still fail the POST
+            # synchronously.
+            launch_host_id = body.host_id
+            try:
+                if resolved_body.host_type == "managed" and resp.runner_id is None:
+                    await _schedule_managed_launch(
+                        request,
+                        session_id=resp.id,
+                        agent_id=conv.agent_id if conv is not None else None,
+                        user_id=user_id,
+                        sandbox_provider=resolved_body.sandbox_provider,
+                        workspaces=resolved_body.managed_repo_workspaces(),
+                        requested_host_id=resolved_body.requested_host_id,
+                    )
+            finally:
+                # Push the new session to this user's other open tabs (see the
+                # multipart path above for the rationale) once its managed labels
+                # are written, so a tab that lists it on this push sees the row the
+                # create returns. Still pushed when the managed guard fails: the
+                # owned row stays visible either way (see the grant above).
+                _announce_session_added(user_id, resp.id)
+
+        except IdentitySessionTaken as taken:
+            return await _get_session_snapshot(
+                conversation_store,
+                taken.winner_id,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+                liveness_lookup=liveness_lookup,
+                request=request,
+            )
 
         # Host launch: if a host is targeted (caller-supplied or
         # managed) and no runner is bound yet, authorize (caller must
@@ -2175,6 +2204,40 @@ def register_core_routes(
             resp.family = families.get(conv.id)
         add_audit_attrs(session_id=resp.id, agent=resp.agent_id)
         return resp
+
+    async def create_session_for_person(
+        request: Request,
+        user_id: str | None,
+        body: SessionCreateInput,
+        *,
+        identity_source: str | None = None,
+    ) -> SessionResponse:
+        """Create a top-level session from *body* for *user_id*'s own request.
+
+        It takes no creator's placement or mode. A runner's request is refused unless
+        the caller verified its source session and passes it as *identity_source*,
+        to start a project identity's session with only that identity's settings.
+        """
+        if request_from_agent(request) and identity_source is None:
+            raise OmnigentError(
+                "Only a person's request can start this session", code=ErrorCode.FORBIDDEN
+            )
+        reject_proactive_agent_id(body.agent_id)
+        return await _finish_despite_cancellation(
+            _create_validated_session(
+                request,
+                user_id,
+                body,
+                source=None,
+                orchestration_source=None,
+                launching_task=None,
+                identity_source=identity_source,
+            ),
+            name="create-session",
+        )
+
+    if register_session_create is not None:
+        register_session_create(create_session_for_person)
 
     async def _create_bundled_session_from_multipart(
         request: Request,

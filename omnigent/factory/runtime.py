@@ -27,6 +27,7 @@ from omnigent.db.db_models import SqlProject, current_workspace_id
 from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker
 from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.agent_rules import find_agent, require_agent_keeps_approval
 from omnigent.factory.identity_store import (
     SqlAlchemyProjectIdentityStore,
     parse_id,
@@ -41,6 +42,7 @@ from omnigent.factory.session_overlay import identity_create_fields
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.session_hooks import register_session_hooks
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY, ProjectStore
 from omnigent.stores.project_store.access import (
     GRANTABLE_LEVELS,
@@ -51,9 +53,13 @@ from omnigent.stores.project_store.access import (
     ProjectAccessProvider,
 )
 from omnigent.stores.project_store.sqlalchemy_store import project_entity
+from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
+    from omnigent.factory.identity_store import ProjectIdentity
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.stores import AgentStore
     from omnigent.stores.conversation_store import ConversationStore
 
 _logger = logging.getLogger(__name__)
@@ -70,6 +76,43 @@ _SESSION_LEVELS = frozenset({LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE})
 
 
 _EventT = TypeVar("_EventT")
+
+
+#: Create fields that choose what runs with the owner's credentials; an agent that starts
+#: an identity's session leaves them to the identity.
+_RUN_AS_OWNER_FIELDS = frozenset(
+    {"agent_id", "harness_override", "permission_mode", "sub_agent_name", "terminal_launch_args"}
+)
+
+
+class IdentitySessionLive(OmnigentError):
+    """The identity already has a live session; session create doesn't replace it.
+
+    :param name: The identity's name.
+    :param session_id: That session's id.
+    """
+
+    def __init__(self, name: str, session_id: str) -> None:
+        super().__init__(
+            f"{name} is already working in session {session_id}; send it a message instead",
+            code=ErrorCode.CONFLICT,
+        )
+        self.session_id = session_id
+
+
+@dataclass(frozen=True)
+class IdentityStart:
+    """What starting a session as an identity needs.
+
+    :param identity_id: The identity's stored id.
+    :param fields: The create fields its overrides set.
+    :param active_session_id: Its active session when this was read, so binding the
+        new session can check that no other start bound one meanwhile.
+    """
+
+    identity_id: str
+    fields: dict[str, Any]
+    active_session_id: str | None
 
 
 @dataclass(frozen=True)
@@ -144,6 +187,9 @@ class FactoryRuntime:
     :param session_owner: The user a session's gates are checked for.
     :param project_store: Reads the projects a caller's access depends on; without
         one, nothing is shared.
+    :param agent_store: Reads the agents identities run; without one, identity
+        sessions can't start.
+    :param agent_cache: Reads those agents' specs.
     """
 
     def __init__(
@@ -155,8 +201,12 @@ class FactoryRuntime:
         conversation_store: ConversationStore | None = None,
         session_owner: Callable[[Conversation], str | None] | None = None,
         project_store: ProjectStore | None = None,
+        agent_store: AgentStore | None = None,
+        agent_cache: AgentCache | None = None,
     ) -> None:
         self._storage_location = storage_location
+        self.agent_store = agent_store
+        self.agent_cache = agent_cache
         self._enabled_for = enabled_for
         self._access_provider = access_provider
         self._sessions = conversation_store
@@ -294,16 +344,89 @@ class FactoryRuntime:
             except Exception:
                 _logger.exception("A Factory session hook failed")
 
+    def live_identity_session(
+        self, project: Project, identity: ProjectIdentity
+    ) -> Conversation | None:
+        """The identity's active session while it still works as the identity: not
+        deleted, archived or closed, and still in the project under its label."""
+        if identity.active_session_id is None or self._sessions is None:
+            return None
+        session = self._sessions.get_conversation(identity.active_session_id)
+        if (
+            session is None
+            or session.archived
+            or is_session_closed(session.labels, session.title)
+            or session.project_id != project.id
+            or (session.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY) != identity.id
+        ):
+            return None
+        return session
+
+    def check_identity_start(
+        self,
+        project: Project,
+        identity: ProjectIdentity,
+        *,
+        source_session_id: str | None,
+        from_agent: bool,
+    ) -> None:
+        """Refuse a start the caller may not make. The caller is the project's owner:
+        in person, any identity that isn't retired; as a verified agent session in the
+        project, any of those but the Lead.
+
+        :param source_session_id: The verified agent session the request came from.
+        :param from_agent: Whether a runner sent the request, verified or not.
+        :raises OmnigentError: ``INVALID_INPUT`` for a retired identity; ``FORBIDDEN``
+            otherwise.
+        """
+        if identity.id in retired_identities(factory_settings(project.config)):
+            raise OmnigentError(
+                f"{identity.name} is retired; restore it to start its sessions",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        if source_session_id is None:
+            if from_agent:
+                raise OmnigentError(
+                    "An agent must name its own session to start an identity's",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            return
+        if identity.is_lead:
+            raise OmnigentError(
+                "Only the project owner, in person, can start the Lead's session",
+                code=ErrorCode.FORBIDDEN,
+            )
+        source = self._sessions.get_conversation(source_session_id) if self._sessions else None
+        if source is None or source.project_id != project.id:
+            raise OmnigentError(
+                "Only an agent working in this project can start its identities' sessions",
+                code=ErrorCode.FORBIDDEN,
+            )
+
     def identity_session_fields(
-        self, project: Project, identity_id: str, *, explicit: Collection[str]
-    ) -> tuple[str, dict[str, Any]]:
+        self,
+        project: Project,
+        identity_id: str,
+        *,
+        explicit: Collection[str],
+        source_session_id: str | None = None,
+        from_agent: bool = False,
+    ) -> IdentityStart:
         """The identity to start a session as in *project*, and the create fields it sets.
 
-        The caller has already loaded *project* as its owner.
+        The caller has already loaded *project* as its owner. Nobody starts an identity
+        that has a live session, and an agent leaves the run-as-owner fields to the
+        identity. The session's agent, the identity's or else the project's, must keep
+        approval.
 
+        :param explicit: The create fields the request sets itself.
+        :param source_session_id: The verified agent session the request came from.
+        :param from_agent: Whether a runner sent the request, verified or not.
         :raises OmnigentError: ``INVALID_INPUT`` when the project hasn't turned Factory
-            on, the identity is retired or the overrides can't apply; ``NOT_FOUND``
-            without the identity.
+            on, the identity is retired, the overrides can't apply, or the agent opts
+            into skipping approval or can't be read; ``FORBIDDEN`` for a start the
+            caller may not make; :class:`IdentitySessionLive` (``CONFLICT``) when the
+            identity is already working; ``NOT_FOUND`` without the identity.
         """
         if not self.project_active(project):
             raise OmnigentError(
@@ -312,12 +435,31 @@ class FactoryRuntime:
         identity = self.identities.get_identity(project.id, identity_id)
         if identity is None:
             raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
-        if identity.id in retired_identities(factory_settings(project.config)):
+        self.check_identity_start(
+            project, identity, source_session_id=source_session_id, from_agent=from_agent
+        )
+        if source_session_id is not None and (
+            chosen := sorted(_RUN_AS_OWNER_FIELDS & set(explicit))
+        ):
             raise OmnigentError(
-                f"{identity.name} is retired; restore it to start its sessions",
-                code=ErrorCode.INVALID_INPUT,
+                f"An agent can't choose {', '.join(chosen)} for an identity's session",
+                code=ErrorCode.FORBIDDEN,
             )
-        return identity.id, identity_create_fields(identity.session_overrides, explicit=explicit)
+        # Whoever asks, the owner in person too: session create never replaces a live one.
+        if (live := self.live_identity_session(project, identity)) is not None:
+            raise IdentitySessionLive(identity.name, live.id)
+        if self.agent_store is None:
+            raise OmnigentError(
+                "This server can't check the agents identities run", code=ErrorCode.INVALID_INPUT
+            )
+        fields = identity_create_fields(identity.session_overrides, explicit=explicit)
+        agent_id = fields.get("agent_id")
+        if agent_id is None and "agent_id" not in explicit:
+            agent_id = project.config.get("agent_id")
+        agent = find_agent(self, agent_id) if isinstance(agent_id, str) else None
+        if agent is not None:
+            require_agent_keeps_approval(self, agent, identity.name)
+        return IdentityStart(identity.id, fields, identity.active_session_id)
 
     def _sharing_on_for(self, user_id: str | None) -> TypeGuard[str]:
         """Whether *user_id* may get access through others' projects. Runs no query."""
