@@ -28,7 +28,7 @@ from omnigent.db.utils import get_or_create_engine, make_named_managed_session_m
 from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore, parse_id
-from omnigent.factory.project_settings import factory_turned_on
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore, factory_turned_on
 from omnigent.factory.session_overlay import identity_create_fields
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
@@ -38,6 +38,7 @@ from omnigent.stores.project_store.access import (
     GRANTABLE_LEVELS,
     LEVEL_EDIT,
     LEVEL_MANAGE,
+    LEVEL_OWNER,
     LEVEL_READ,
     MAX_LEVELS_BATCH,
     ProjectAccessProvider,
@@ -54,8 +55,10 @@ _logger = logging.getLogger(__name__)
 PROJECT_DELETE_MAX_BATCHES = 50
 #: Seconds between beta retention runs (the expiry purge, then the deleted-project sweep).
 BETA_RETENTION_INTERVAL_SECONDS = 600.0
-#: Most ``shared_with_me`` pages one project list reads.
-SHARED_PROJECT_PAGES = 2
+#: Most project ids one ``shared_with_me`` call asks for.
+SHARED_PROJECT_PAGE = 100
+#: Most ``shared_with_me`` calls one page makes; the rest is left to the next page.
+SHARED_PROJECT_CALLS = 3
 _SESSION_LEVELS = frozenset({LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE})
 
 
@@ -377,26 +380,68 @@ class FactoryRuntime:
                 return False
             after = page.next_cursor
 
+    def project_level(self, project: Project, user_id: str | None) -> int | None:
+        """*user_id*'s level on *project*: OWNER for its owner, else what its shares give.
+
+        The provider is asked only for a user sharing applies to (see
+        :meth:`shared_projects`); everyone else gets ``None``.
+        """
+        if project.user_id == user_id:
+            return LEVEL_OWNER
+        if not self._sharing_on_for(user_id):
+            return None
+        level = self._access_provider.level(project, user_id)
+        return level if level in GRANTABLE_LEVELS else None
+
     def shared_projects(
         self, user_id: str | None, project_ids: Sequence[str] | None = None
     ) -> list[tuple[Project, int]]:
         """Others' Factory projects shared with *user_id*, with its level on each.
 
-        Looks among *project_ids*, or else among up to ``MAX_LEVELS_BATCH`` the
-        provider lists. A named project is read, and must be active, before the
-        provider is asked about it.
+        Looks among *project_ids*, or else among the first page
+        :meth:`shared_projects_page` returns. A named project is read, and must be
+        active, before the provider is asked about it.
         """
+        if project_ids is None:
+            return self.shared_projects_page(user_id)[0]
         if not self._sharing_on_for(user_id):
             return []
-        if project_ids is None:
-            listed: list[str] = []
-            after: str | None = None
-            for _ in range(SHARED_PROJECT_PAGES):
-                page = self._access_provider.shared_with_me(user_id, after=after, limit=100)
-                listed += page.items
-                if (after := page.next_cursor) is None:
-                    break
-            project_ids = listed[:MAX_LEVELS_BATCH]
+        return self._with_levels(user_id, project_ids)
+
+    def shared_projects_page(
+        self, user_id: str | None, *, after: str | None = None, limit: int = MAX_LEVELS_BATCH
+    ) -> tuple[list[tuple[Project, int]], str | None]:
+        """One page of the Factory projects shared with *user_id*, and the next page's cursor.
+
+        Reads up to *limit* (at most ``MAX_LEVELS_BATCH``) of the ids the provider lists
+        after *after*, in at most :data:`SHARED_PROJECT_CALLS` provider calls. Projects
+        that are off, or that the caller owns, are left out, so a page can hold fewer,
+        even none, and still have a next page.
+
+        :raises OmnigentError: ``INVALID_INPUT`` when the provider refuses *after*.
+        """
+        if not self._sharing_on_for(user_id):
+            return [], None
+        limit = max(1, min(limit, MAX_LEVELS_BATCH))
+        listed: list[str] = []
+        cursor = after
+        for call in range(SHARED_PROJECT_CALLS):
+            try:
+                page = self._access_provider.shared_with_me(
+                    user_id, after=cursor, limit=min(SHARED_PROJECT_PAGE, limit - len(listed))
+                )
+            except ValueError as exc:
+                # Only the caller's cursor can be malformed; the provider's own are not.
+                if call or after is None:
+                    raise
+                raise OmnigentError("Invalid cursor", code=ErrorCode.INVALID_INPUT) from exc
+            listed += page.items
+            cursor = page.next_cursor
+            if cursor is None or len(listed) >= limit:
+                break
+        return self._with_levels(user_id, listed), cursor
+
+    def _with_levels(self, user_id: str, project_ids: Sequence[str]) -> list[tuple[Project, int]]:
         projects = [
             project
             for project in self._active_projects(project_ids).values()
@@ -428,6 +473,12 @@ class FactoryRuntime:
         """
         reader = self._store("projects", lambda: _ProjectReader(self._storage_location))
         return reader.get(project_id)
+
+    @property
+    def settings(self) -> SqlAlchemyFactorySettingsStore:
+        return self._store(
+            "settings", lambda: SqlAlchemyFactorySettingsStore(self._storage_location)
+        )
 
     @property
     def tickets(self) -> SqlAlchemyProjectTicketStore:

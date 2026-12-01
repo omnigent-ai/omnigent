@@ -15,6 +15,7 @@ from omnigent.factory.project_settings import (
     MAX_BOARD_READERS,
     NON_OWNER_SETTINGS,
     PROJECT_MANDATE_MAX_BYTES,
+    SETTINGS_KEYS,
     SqlAlchemyFactorySettingsStore,
     factory_settings,
     factory_turned_on,
@@ -69,11 +70,10 @@ def test_the_owner_turns_factory_on_and_that_creates_the_lead(
     project_id = uuid.uuid4().hex
     projects.create(project_id, "Board", OWNER, config={"model": "m1"})
     identities = SqlAlchemyProjectIdentityStore(db_uri)
-    # Every setting is owner-only unless listed, including ones this version doesn't know.
+    # Every setting is owner-only unless listed.
     for changes in (
         {"enabled": True},
         {"board_readers": [uuid.uuid4().hex]},
-        {"readers_v2": [uuid.uuid4().hex]},
         {"mandate": "x"},
     ):
         with pytest.raises(OmnigentError) as refused:
@@ -100,15 +100,31 @@ def test_the_owner_turns_factory_on_and_that_creates_the_lead(
 
 
 def test_writes_change_only_the_keys_they_name(
-    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
+    projects: SqlAlchemyProjectStore,
+    settings: SqlAlchemyFactorySettingsStore,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     project_id = uuid.uuid4().hex
     projects.create(project_id, "Board", OWNER)
+    # A key only another server knows can't be written here, by anyone.
+    for actor in (OWNER, MANAGER):
+        with pytest.raises(OmnigentError) as unknown:
+            settings.update(
+                project_id,
+                actor_user_id=actor,
+                actor_level=LEVEL_MANAGE,
+                changes={"whs_node_id": "123", "mandate": "x"},
+            )
+        assert unknown.value.code == ErrorCode.INVALID_INPUT
+    # ...but one a newer server stored survives this one's writes.
+    newer = SETTINGS_KEYS | {"from_a_newer_server"}
+    monkeypatch.setattr(project_settings, "SETTINGS_KEYS", newer)
     settings.update(
         project_id,
         actor_user_id=OWNER,
         changes={"enabled": True, "from_a_newer_server": {"keep": 1}},
     )
+    monkeypatch.undo()
     # A listed key is open to others at its level; one unlisted key refuses the whole write.
     with pytest.raises(OmnigentError) as refused:
         settings.update(

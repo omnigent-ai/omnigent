@@ -56,7 +56,7 @@ def _to_response(project: Project) -> dict[str, Any]:
     }
 
 
-def _shared_response(project: Project, level: int) -> dict[str, Any]:
+def shared_project_response(project: Project, level: int) -> dict[str, Any]:
     """A project shared with the caller, without its owner's session defaults."""
     return {**_to_response(project), "config": {}, "shared": True, "permission_level": level}
 
@@ -69,7 +69,18 @@ async def _shared_projects(
     if factory is None or not factory.enabled_for(user_id):
         return []
     shared = await asyncio.to_thread(factory.shared_projects, user_id, project_ids)
-    return [_shared_response(project, level) for project, level in shared]
+    return [shared_project_response(project, level) for project, level in shared]
+
+
+async def _shared_page(
+    request: Request, user_id: str | None
+) -> tuple[list[dict[str, Any]], str | None]:
+    """The first page of Factory projects shared with the caller, and the next page's cursor."""
+    factory = getattr(request.app.state, "factory", None)
+    if factory is None or not factory.enabled_for(user_id):
+        return [], None
+    shared, cursor = await asyncio.to_thread(factory.shared_projects_page, user_id)
+    return [shared_project_response(project, level) for project, level in shared], cursor
 
 
 def create_projects_router(
@@ -136,9 +147,11 @@ def create_projects_router(
         """List the caller's projects.
 
         Without ``limit`` or ``after`` this returns every project in the
-        caller's display order, as the sidebar needs, then the Factory projects
-        shared with them by name. With either, it returns one creation-ordered
-        page of their own.
+        caller's display order, as the sidebar needs, then the first page of
+        Factory projects shared with them, by name. When more are shared,
+        ``shared_next_cursor`` continues them through
+        ``GET /v1/factory/shared-projects``. With ``limit`` or ``after``, it
+        returns one creation-ordered page of their own.
 
         :param request: The incoming request, used to identify the user.
         :param limit: Page size, e.g. ``50``.
@@ -176,11 +189,15 @@ def create_projects_router(
             )
 
         projects = await asyncio.to_thread(read_projects)
-        shared = sorted(
-            await _shared_projects(request, user_id),
-            key=lambda entry: (entry["name"].casefold(), entry["id"]),
-        )
-        return {"object": "list", "data": [_to_response(p) for p in projects] + shared}
+        shared, shared_cursor = await _shared_page(request, user_id)
+        shared.sort(key=lambda entry: (entry["name"].casefold(), entry["id"]))
+        listing: dict[str, Any] = {
+            "object": "list",
+            "data": [_to_response(p) for p in projects] + shared,
+        }
+        if shared_cursor is not None:
+            listing["shared_next_cursor"] = shared_cursor
+        return listing
 
     @router.get(
         "/projects/order", response_model=None, responses={200: {"model": ProjectOrderResponse}}
