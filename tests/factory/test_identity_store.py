@@ -437,3 +437,42 @@ def test_every_read_names_a_key_or_carries_a_limit(
 def _default_workspace() -> Iterator[None]:
     with workspace_scope(0):
         yield
+
+
+def test_only_the_owner_in_person_sets_what_runs_as_the_owner(
+    store: SqlAlchemyProjectIdentityStore, project: str, db_uri: str
+) -> None:
+    agent_session = uuid.uuid4().hex
+    _refused(ErrorCode.FORBIDDEN, store.create_identity, project, actor_user_id=None, name="Anon")
+    _refused(
+        ErrorCode.FORBIDDEN,
+        store.create_identity,
+        project,
+        actor_user_id=OWNER,
+        name="Picked",
+        session_overrides={"harness": "codex"},
+        created_by_session_id=agent_session,
+    )
+    made = store.create_identity(
+        project, actor_user_id=OWNER, name="Helper", created_by_session_id=agent_session
+    )
+    _refused(
+        ErrorCode.FORBIDDEN,
+        store.update_identity,
+        project,
+        made.id,
+        actor_user_id=OWNER,
+        by_agent=True,
+        session_overrides={"permission_mode": "plan"},
+    )
+    _refused(
+        ErrorCode.FORBIDDEN, store.update_identity, project, made.id, actor_user_id=None, name="X"
+    )
+    # A single-user server's owner has no user id, and the Lead answers to its API id.
+    solo = uuid.uuid4().hex
+    SqlAlchemyProjectStore(db_uri).create(solo, "Solo", None)
+    assert store.create_identity(
+        solo, actor_user_id=None, name="Solo", session_overrides={"harness": "codex"}
+    )
+    lead = store.ensure_lead(project, actor_user_id=OWNER)
+    assert store.get_identity(project, identity_store.LEAD_IDENTITY_ID) == lead
