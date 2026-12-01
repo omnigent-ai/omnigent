@@ -68,6 +68,8 @@ from omnigent.extensions.assets import (
     parse_dev_bundle_overrides,
 )
 from omnigent.extensions.registry import plugin_state as load_extension_plugin_state
+from omnigent.factory import module as factory_module
+from omnigent.factory.access import FactoryAccess
 from omnigent.factory.instructions import FactoryInstructionsProvider
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -4866,6 +4868,15 @@ def create_app(
             prefix="/v1",
             tags=["projects"],
         )
+    # Mounted on every server; each Factory route answers 404 while Factory is gated off.
+    factory_module.register(
+        app,
+        FactoryAccess(
+            auth_provider=auth_provider,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+        ),
+    )
 
     if user_settings_store is not None:
         app.include_router(

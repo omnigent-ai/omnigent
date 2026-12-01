@@ -7,20 +7,17 @@ import logging
 import queue
 import threading
 import uuid
-from collections.abc import AsyncIterator, Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, cast
 
 import httpx
 import pytest
 import pytest_asyncio
-import sqlalchemy as sa
 from fastapi import FastAPI
 
 from omnigent.db.account_authority import account_authority_scope, current_account_user
 from omnigent.db.db_models import current_workspace_id, workspace_scope
-from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Conversation
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.mcp_selection import FACTORY_MCP_SELECTION, FACTORY_MCP_SERVICE, MCP_SELECTION_HEADER
@@ -40,6 +37,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import create_test_agent, create_test_session
 from tests.server.test_factory_lifecycle import FACTORY_TABLES, _app
 
@@ -119,22 +117,6 @@ async def _rpc(
     )
 
 
-@contextmanager
-def _recorded(db_uri: str) -> Iterator[list[str]]:
-    """The statements the shared engine runs inside the ``with`` block."""
-    statements: list[str] = []
-    engine = get_or_create_engine(db_uri)
-
-    def record(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
-        statements.append(statement)
-
-    sa.event.listen(engine, "before_cursor_execute", record)
-    try:
-        yield statements
-    finally:
-        sa.event.remove(engine, "before_cursor_execute", record)
-
-
 @pytest.mark.asyncio
 @GATES
 @pytest.mark.parametrize("registered", [False, True])
@@ -156,10 +138,10 @@ async def test_a_gated_off_bundle_download_adds_at_most_the_project_read(
     make: Any, db_uri: str, features: str, added: int
 ) -> None:
     app, client, session_id = await make(features, opted_in=False)
-    with _recorded(db_uri) as baseline:
+    with recorded_statements(db_uri) as baseline:
         await _selection(client, session_id)
     app.state.factory.register_tool_provider(_Tools())
-    with _recorded(db_uri) as gated:
+    with recorded_statements(db_uri) as gated:
         await _selection(client, session_id)
     extra = list(gated)
     for statement in baseline:
@@ -257,7 +239,7 @@ async def test_hook_callbacks_run_off_the_path_only_in_factory_sessions(
     events = _hook_events(app)
     conversations = SqlAlchemyConversationStore(db_uri)
     conversation = conversations.get_conversation(session_id)
-    with _recorded(db_uri) as statements:
+    with recorded_statements(db_uri) as statements:
         _record_daily_cost(conversation, 0.25, conversations)
         session_hooks.notify_turn_end(session_id, "completed")
         assert session_hooks.flush_session_hooks()
@@ -325,7 +307,7 @@ async def test_with_permissions_and_the_flag_off_nothing_adds_a_statement(
             conversation = conversations.get_conversation(session_id)
 
             async def download_cost_and_turn_end() -> list[str]:
-                with _recorded(db_uri) as statements:
+                with recorded_statements(db_uri) as statements:
                     response = await client.get(
                         f"/v1/sessions/{session_id}/agent/contents",
                         headers={**alice, MCP_SELECTION_HEADER: "1"},

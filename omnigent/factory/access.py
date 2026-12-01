@@ -1,0 +1,154 @@
+"""The gate every Factory route passes: the caller's flag, the project, its opt-in, a level.
+
+Each check runs only after the one before it passes, so a request where Factory is off
+for the caller runs no query, and one for a project that hasn't turned Factory on reads
+only the project row. Either way the route answers 404, as it would if Factory didn't
+exist, and so does a caller with no access to the project.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+
+from fastapi import Request
+
+from omnigent.entities import Project
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.ticket_store import EventActor
+from omnigent.server.auth import (
+    LEVEL_COMMENT,
+    LEVEL_EDIT,
+    LEVEL_MANAGE,
+    LEVEL_OWNER,
+    LEVEL_READ,
+    AuthProvider,
+    level_satisfies,
+)
+from omnigent.server.routes._agent_origin import require_agent_origin
+from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes.scheduled_task_permissions import request_from_agent
+from omnigent.stores import ConversationStore, PermissionStore
+
+#: How each level is shown to people.
+LEVEL_NAMES = {
+    LEVEL_READ: "Viewer",
+    LEVEL_COMMENT: "Commenter",
+    LEVEL_EDIT: "Editor",
+    LEVEL_MANAGE: "Manager",
+    LEVEL_OWNER: "Owner",
+}
+
+
+@dataclass(frozen=True)
+class FactoryCaller:
+    """Who is calling a Factory route, on which project, at what level.
+
+    :param user_id: The caller, or ``None`` on a single-user server.
+    :param project: The project, read whoever owns it.
+    :param level: The caller's ``LEVEL_*`` on it; ``LEVEL_OWNER`` for its owner.
+    :param source_session_id: The verified agent session the request came from, or
+        ``None`` for a person.
+    """
+
+    user_id: str | None
+    project: Project
+    level: int
+    source_session_id: str | None = None
+
+    @property
+    def is_owner(self) -> bool:
+        return self.level == LEVEL_OWNER
+
+    @property
+    def actor(self) -> EventActor:
+        """The caller as recorded on activity it causes."""
+        return EventActor(user_id=self.user_id, session_id=self.source_session_id)
+
+
+@dataclass(frozen=True)
+class FactoryAccess:
+    """What a Factory router needs to authenticate callers."""
+
+    auth_provider: AuthProvider | None
+    conversation_store: ConversationStore
+    permission_store: PermissionStore | None
+
+
+def not_found() -> OmnigentError:
+    return OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+
+
+def factory_for(request: Request, user_id: str | None) -> FactoryRuntime:
+    """The server's Factory when it's on for *user_id*. Runs no query.
+
+    :raises OmnigentError: ``NOT_FOUND`` otherwise.
+    """
+    factory: FactoryRuntime | None = getattr(request.app.state, "factory", None)
+    if factory is None or not factory.enabled_for(user_id):
+        raise not_found()
+    return factory
+
+
+async def require_project(
+    request: Request,
+    project_id: str,
+    access: FactoryAccess,
+    *,
+    min_level: int = LEVEL_READ,
+    human_only: bool = False,
+    owner_only: bool = False,
+    active: bool = True,
+) -> FactoryCaller:
+    """Pass the Factory gate for *project_id*, or raise.
+
+    :param min_level: The least level the route needs.
+    :param human_only: Refuse requests a runner makes for an agent.
+    :param owner_only: Only the project's owner may call.
+    :param active: Require the project to have turned Factory on; only the opt-in
+        itself is reachable without it.
+    :raises OmnigentError: ``NOT_FOUND`` while Factory is off for the caller or the
+        project, or without access; ``FORBIDDEN`` for a caller who can see the
+        project but lacks the level, or an agent on a route for people.
+    """
+    user_id = require_user(request, access.auth_provider)
+    factory = factory_for(request, user_id)
+
+    def resolve() -> FactoryCaller:
+        project = factory.project(project_id)
+        if project is None or (active and not factory.project_active(project)):
+            raise not_found()
+        if owner_only:
+            level = LEVEL_OWNER if project.user_id == user_id else None
+        else:
+            level = factory.project_level(project, user_id)
+        if level is None:
+            raise not_found()
+        if not level_satisfies(level, min_level):
+            raise OmnigentError(
+                f"This needs {LEVEL_NAMES[min_level]} access to the project",
+                code=ErrorCode.FORBIDDEN,
+            )
+        from_agent = request_from_agent(request)
+        if human_only and from_agent:
+            raise OmnigentError(
+                "Only a person can do this, not an agent", code=ErrorCode.FORBIDDEN
+            )
+        # An agent's request must name the session it came from, bound to its runner.
+        source = (
+            require_agent_origin(
+                request,
+                action="Factory requests from an agent",
+                owner=user_id or "",
+                auth_provider=access.auth_provider,
+                conversation_store=access.conversation_store,
+                permission_store=access.permission_store,
+                required=True,
+            )
+            if from_agent
+            else None
+        )
+        return FactoryCaller(user_id, project, level, source)
+
+    return await asyncio.to_thread(resolve)
