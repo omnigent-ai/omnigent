@@ -247,6 +247,17 @@ def create_projects_router(
         """
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)
+        # Factory data goes first, so a failed cleanup can be retried with the project.
+        factory = getattr(request.app.state, "factory", None)
+        if factory is not None and factory.enabled_for(user_id):
+            project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
+            if project is not None and not await asyncio.to_thread(
+                factory.delete_project_data, project
+            ):
+                raise OmnigentError(
+                    "This project's board is still being removed; try deleting it again",
+                    code=ErrorCode.CONFLICT,
+                )
         deleted = await asyncio.to_thread(project_store.delete, project_id, user_id=user_id)
         if not deleted:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
