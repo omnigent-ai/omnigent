@@ -463,7 +463,7 @@ function installSafeSvgRendering(vega: typeof VegaModule): void {
 const MAX_TOOLTIP_VALUE_CHARS = 500;
 
 function tooltipText(value: unknown): string {
-  const text = typeof value === "string" ? value : JSON.stringify(value);
+  const text = typeof value === "string" ? value : (JSON.stringify(value) ?? "null");
   return text.length > MAX_TOOLTIP_VALUE_CHARS
     ? `${text.slice(0, MAX_TOOLTIP_VALUE_CHARS)}…`
     : text;
