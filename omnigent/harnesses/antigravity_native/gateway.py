@@ -13,6 +13,7 @@ import signal
 import socket
 import sys
 from collections.abc import Iterable
+from urllib.parse import urlsplit
 
 import httpx
 import uvicorn
@@ -22,11 +23,13 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Route
 
+from omnigent.cli_auth import DATABRICKS_ORG_ID_HEADER
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harnesses.antigravity_native.credentials import databricks_token_source
 from omnigent.inner.credential_proxy import DatabricksProfileTokenProvider
 from omnigent.models.databricks_model_discovery import discover_databricks_gemini_models
 from omnigent.onboarding.gemini_gateway import GEMINI_BASE_URL_ENV
+from omnigent.util.uvicorn_server import NoSignalServer
 
 _logger = logging.getLogger(__name__)
 PROFILE_ENV = "OMNIGENT_AGY_DATABRICKS_PROFILE"
@@ -45,7 +48,8 @@ def wrap_agy_gateway_launch(argv: list[str], env: dict[str, str]) -> list[str]:
 
 def _model_key(model: str) -> str:
     return (
-        model.removeprefix("system.ai.")
+        model.lower()
+        .removeprefix("system.ai.")
         .removeprefix("databricks-")
         .removesuffix("-preview")
         .replace(".", "-")
@@ -88,15 +92,15 @@ class GeminiDatabricksGateway:
         try:
             token = await asyncio.to_thread(self.source.resolve)
             url = f"{self.source.workspace_url}/ai-gateway/gemini/v1beta/models/{model}:{match[2]}"
+            headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+            if self.source.workspace_id:
+                headers[DATABRICKS_ORG_ID_HEADER] = self.source.workspace_id
             upstream = await self.client.send(
                 self.client.build_request(
                     "POST",
                     url,
                     params=[(k, v) for k, v in request.query_params.multi_items() if k != "key"],
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "Content-Type": "application/json",
-                    },
+                    headers=headers,
                     content=await request.body(),
                 ),
                 stream=True,
@@ -116,18 +120,15 @@ class GeminiDatabricksGateway:
         )
 
 
-class _Server(uvicorn.Server):
-    @contextlib.contextmanager
-    def capture_signals(self):
-        yield
-
-
 async def run(profile: str, argv: list[str]) -> int:
     """Keep the local gateway alive exactly as long as its agy child."""
     source = await asyncio.to_thread(databricks_token_source, profile)
     token = await asyncio.to_thread(source.resolve)
     models = await asyncio.to_thread(
-        discover_databricks_gemini_models, source.workspace_url, token
+        discover_databricks_gemini_models,
+        source.workspace_url,
+        token,
+        workspace_id=source.workspace_id,
     )
     if not models:
         raise OmnigentError(
@@ -140,7 +141,7 @@ async def run(profile: str, argv: list[str]) -> int:
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
-            server = _Server(uvicorn.Config(gateway.app, log_level="error", lifespan="off"))
+            server = NoSignalServer(uvicorn.Config(gateway.app, log_level="error", lifespan="off"))
             serving = asyncio.create_task(server.serve(sockets=[listener]))
             child: asyncio.subprocess.Process | None = None
             child_wait: asyncio.Task[int] | None = None
@@ -197,6 +198,37 @@ def _signal_child(child: asyncio.subprocess.Process, sig: signal.Signals) -> Non
         child.send_signal(sig)
 
 
+def _gateway_failure_reason(exc: BaseException) -> str:
+    """A short, credential-free cause for the startup failure message.
+
+    HTTP status errors name the failing path — never the query, which echoes
+    caller input — so a routing problem is distinguishable from an outage.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, httpx.HTTPStatusError):
+            response = current.response
+            reason = f"HTTP {response.status_code} for {current.request.url.path}"
+            try:
+                login_redirect = (
+                    300 <= response.status_code < 400
+                    and urlsplit(response.headers.get("location", "")).path == "/login"
+                )
+            except ValueError:
+                # A malformed redirect header must not break the error report.
+                login_redirect = False
+            if login_redirect:
+                reason += (
+                    " (the host redirected to its login page: set workspace_id in "
+                    "the profile or refresh its login)"
+                )
+            return reason
+        current = current.__cause__ or current.__context__
+    return exc.__class__.__name__
+
+
 def main() -> None:
     import argparse
 
@@ -212,10 +244,11 @@ def main() -> None:
     except OmnigentError as exc:
         print(f"Cannot start the Databricks Gemini gateway: {exc.message}", file=sys.stderr)
         code = 1
-    except Exception:
+    except Exception as exc:
         print(
             "Cannot start the Databricks Gemini gateway. "
-            "Check workspace connectivity and profile authentication.",
+            "Check workspace connectivity and profile authentication. "
+            f"({_gateway_failure_reason(exc)})",
             file=sys.stderr,
         )
         code = 1

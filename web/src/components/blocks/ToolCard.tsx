@@ -4,7 +4,7 @@
 
 import { ChevronRightIcon, CircleSlashIcon, Loader2Icon, XCircleIcon } from "lucide-react";
 import type { CSSProperties, ReactNode } from "react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   CodeBlockActions,
   type CodeColorScheme,
@@ -23,6 +23,7 @@ import type { RenderItem, ToolState } from "@/lib/renderItems";
 import { dropTrailingPartialEscape, showControlCharacters, stripAnsi } from "@/lib/ansi";
 import { type ShellOutputFormat, parseShellToolOutput } from "@/lib/shellToolOutput";
 import { terminalSurfaceStyle } from "@/lib/terminalPalette";
+import { toggleCodeBlockWordWrap, useCodeBlockWordWrap } from "@/lib/codeWrapPreferences";
 import { iconForTool } from "@/lib/toolIcon";
 import { mcpServerDisplayName } from "@/lib/mcpServerName";
 import type { LineCounts, ToolCall } from "@/lib/toolResultSummary";
@@ -103,6 +104,23 @@ export function formatToolDuration(seconds: number): string {
   return `${hours}h ${remainingMinutes}m`;
 }
 
+// Skip Radix's hidden content and style reads until first open; keep it mounted
+// afterward. Radix suppresses the enter animation of a body that mounts open, so
+// the owner's layout effect (after Radix's) clears that suppression before paint.
+function useMountOnFirstOpen() {
+  const [bodyMounted, setBodyMounted] = useState(false);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!bodyMounted) return;
+    const node = bodyRef.current;
+    if (node) {
+      node.style.animationName = "";
+      node.style.transitionDuration = "";
+    }
+  }, [bodyMounted]);
+  return [bodyMounted, (next: boolean) => next && setBodyMounted(true), bodyRef] as const;
+}
+
 interface ToolCardProps {
   /** Display name for the tool. For native tools, this is the friendly label. */
   name: string;
@@ -153,8 +171,13 @@ export function ToolCard({
       : (resolveChatFilePath(title.filePath, root, home)?.path ?? null);
   const onBodyClick = openFile && linkPath ? () => openFile(linkPath) : undefined;
 
+  const [bodyMounted, handleOpenChange, bodyRef] = useMountOnFirstOpen();
   return (
-    <Collapsible defaultOpen={false} className="group not-prose w-full">
+    <Collapsible
+      defaultOpen={false}
+      onOpenChange={handleOpenChange}
+      className="group not-prose w-full"
+    >
       <ToolTriggerRow
         title={title}
         displayPath={linkPath}
@@ -166,9 +189,14 @@ export function ToolCard({
         onBodyClick={onBodyClick}
       />
       {/* The whole body, code panels included, sits on the Interface font's caption step. */}
-      <CollapsibleContent className="mt-1 ml-2 space-y-2 border-l pl-3 py-1 text-sm [&_code]:text-sm [&_pre]:text-sm data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=open]:animate-in">
-        <DefaultToolBody call={call} duration={displayDuration} view={view} />
-      </CollapsibleContent>
+      {bodyMounted && (
+        <CollapsibleContent
+          ref={bodyRef}
+          className="mt-1 ml-2 space-y-2 border-l pl-3 py-1 text-sm [&_code]:text-sm [&_pre]:text-sm data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=open]:animate-in"
+        >
+          <DefaultToolBody call={call} duration={displayDuration} view={view} />
+        </CollapsibleContent>
+      )}
     </Collapsible>
   );
 }
@@ -407,47 +435,57 @@ function RawToggleButton({ pressed, onToggle }: { pressed: boolean; onToggle: ()
  */
 export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
   const label = formatToolRunLabel(tools.map(toolRunCall));
+  const [bodyMounted, handleOpenChange, bodyRef] = useMountOnFirstOpen();
   return (
     // Named `group/tool-summary` so this collapsible only rotates its
     // OWN chevron (line 296 in `ToolTriggerRow` uses an unnamed
     // `group-data-[state=open]:rotate-90` that would otherwise match
     // any ancestor `.group[data-state=open]` and incorrectly rotate
     // chevrons of inner tool cards when this outer group is open).
-    <Collapsible defaultOpen={false} className="group/tool-summary not-prose w-full">
+    <Collapsible
+      defaultOpen={false}
+      onOpenChange={handleOpenChange}
+      className="group/tool-summary not-prose w-full"
+    >
       <CollapsibleTrigger className="flex cursor-pointer items-center gap-1.5 py-0.5 text-left text-muted-foreground text-ui transition-colors hover:text-foreground mobile-touch-target">
         <span>{label}</span>
         <ChevronRightIcon className="size-3.5 shrink-0 transition-transform group-data-[state=open]/tool-summary:rotate-90" />
       </CollapsibleTrigger>
-      <CollapsibleContent className="mt-1 ml-2 space-y-1 border-l pl-3 pt-1 pb-0 data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=open]:animate-in">
-        {tools.map((item) => {
-          if (item.kind === "tool") {
-            return (
-              <ToolCard
-                key={`tool:${item.execution.callId}`}
-                name={item.execution.name}
-                arguments={item.execution.arguments}
-                output={item.output}
-                state={item.state}
-                startedAt={item.startedAt}
-                duration={item.duration}
-              />
-            );
-          }
-          if (item.kind === "native_tool") {
-            return (
-              <ToolCard
-                key={`native:${item.itemId ?? item.label}`}
-                name={item.label}
-                nativeToolType={item.toolType}
-                arguments={item.data}
-                output={null}
-                state="output-available"
-              />
-            );
-          }
-          return null;
-        })}
-      </CollapsibleContent>
+      {bodyMounted && (
+        <CollapsibleContent
+          ref={bodyRef}
+          className="mt-1 ml-2 space-y-1 border-l pl-3 pt-1 pb-0 data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=open]:animate-in"
+        >
+          {tools.map((item) => {
+            if (item.kind === "tool") {
+              return (
+                <ToolCard
+                  key={`tool:${item.execution.callId}`}
+                  name={item.execution.name}
+                  arguments={item.execution.arguments}
+                  output={item.output}
+                  state={item.state}
+                  startedAt={item.startedAt}
+                  duration={item.duration}
+                />
+              );
+            }
+            if (item.kind === "native_tool") {
+              return (
+                <ToolCard
+                  key={`native:${item.itemId ?? item.label}`}
+                  name={item.label}
+                  nativeToolType={item.toolType}
+                  arguments={item.data}
+                  output={null}
+                  state="output-available"
+                />
+              );
+            }
+            return null;
+          })}
+        </CollapsibleContent>
+      )}
     </Collapsible>
   );
 }
@@ -588,7 +626,7 @@ function ShellCommandLine({ command }: { command: string }) {
   const { env, rest } = splitEnvPrefix(firstLine);
   return (
     // Only the command truncates, so the line count stays visible.
-    <span className="inline-flex max-w-full items-baseline font-mono text-sm">
+    <span className="literal-code inline-flex max-w-full items-baseline font-mono text-sm">
       <span className="min-w-0 truncate">
         {env.length > 0 && <span className="opacity-60">{env}</span>}
         <span>{rest}</span>
@@ -626,7 +664,7 @@ function ShellTerminalPanel({
   output: string | null;
   state: ToolState;
 }) {
-  const [wrap, setWrap] = useState(true);
+  const wrap = useCodeBlockWordWrap();
   const [showRaw, setShowRaw] = useState(false);
   const inputJson = useMemo(() => JSON.stringify(args, null, 2), [args]);
   const terminalIsDark = useTerminalIsDark();
@@ -652,7 +690,7 @@ function ShellTerminalPanel({
   const actionsBesideCommand = cwd === null;
   const actions = (
     <CodeBlockActions className="my-0 mr-0 ml-auto shrink-0 gap-1 @max-[480px]/shell:-ml-1">
-      <WrapTextButton onToggle={() => setWrap((value) => !value)} wrap={wrap} />
+      <WrapTextButton onToggle={toggleCodeBlockWordWrap} wrap={wrap} />
       <CopyTextButton label="Copy command" caption="command" text={command} />
       {hasOutput && (
         <CopyTextButton label="Copy output" caption="output" text={stripAnsi(parsed.text)} />
@@ -863,7 +901,13 @@ function EmptyOutputState({ state }: { state: "output-error" | "cancelled" | "no
   );
 }
 
-function useElapsedDuration(startedAt: number | null | undefined): number | undefined {
+/**
+ * Live seconds since *startedAt*, ticking twice a second, for a running tool's row.
+ *
+ * :param startedAt: Page-clock seconds the call started, e.g. ``12.5``; ``null`` stops the clock.
+ * :returns: Elapsed seconds, or ``undefined`` without a start.
+ */
+export function useElapsedDuration(startedAt: number | null | undefined): number | undefined {
   const [now, setNow] = useState(() => getNowSeconds());
 
   useEffect(() => {
