@@ -43,6 +43,10 @@ DIGEST_SECONDS_ENV = "OMNIGENT_ORCHESTRATOR_DIGEST_SECONDS"
 DEFAULT_DIGEST_SECONDS = 180.0
 WORKER_REPLY_SECONDS_ENV = "OMNIGENT_TICKET_WORKER_REPLY_SECONDS"
 DEFAULT_WORKER_REPLY_SECONDS = 600.0
+# A person's routine ticket edits reach the router at most this often: the first after
+# a quiet spell goes at once, and the rest of a burst follows together.
+PERSON_EDIT_SECONDS_ENV = "OMNIGENT_TICKET_PERSON_EDIT_SECONDS"
+DEFAULT_PERSON_EDIT_SECONDS = 15.0
 
 
 def _env_seconds(name: str, default: float) -> float:
@@ -88,6 +92,7 @@ class ProjectTicketNotifications:
         *,
         digest_seconds: float | None = None,
         worker_reply_seconds: float | None = None,
+        person_edit_seconds: float | None = None,
     ) -> None:
         self.tickets = tickets
         self.projects = projects
@@ -102,6 +107,14 @@ class ProjectTicketNotifications:
             if worker_reply_seconds is None
             else worker_reply_seconds
         )
+        self.person_edit_seconds = (
+            _env_seconds(PERSON_EDIT_SECONDS_ENV, DEFAULT_PERSON_EDIT_SECONDS)
+            if person_edit_seconds is None
+            else person_edit_seconds
+        )
+        # When each project last delivered a person's edits; in memory, so a restart
+        # only delivers the next one at once.
+        self._person_delivered_at: dict[tuple[str, str], float] = {}
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
 
@@ -136,9 +149,12 @@ class ProjectTicketNotifications:
         pending = await asyncio.to_thread(self.tickets.pending_notification_projects)
         due_before = now - self.digest_seconds
         for project in pending:
-            digest_due = force_digest or project["oldest_at"] <= due_before
+            person_due = self._person_edits_due(project, now)
+            digest_due = force_digest or project["oldest_at"] <= due_before or person_due
             if not (project["urgent"] or digest_due):
                 continue
+            if project.get("person_edits"):
+                self._person_delivered_at[project["workspace_id"], project["project_id"]] = now
             with workspace_scope(project["workspace_id"]):
                 try:
                     await self._deliver_project(app, project["project_id"], digest_due=digest_due)
@@ -147,6 +163,13 @@ class ProjectTicketNotifications:
                     _logger.exception(
                         "Could not deliver ticket events for project %s", project["project_id"]
                     )
+
+    def _person_edits_due(self, project: dict[str, Any], now: float) -> bool:
+        """Whether a person's pending routine edits should reach the router now."""
+        if not project.get("person_edits"):
+            return False
+        last = self._person_delivered_at.get((project["workspace_id"], project["project_id"]))
+        return last is None or last <= now - self.person_edit_seconds
 
     async def deliver_to_session(
         self,

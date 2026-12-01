@@ -356,12 +356,26 @@ def _labeled_event(
     return event
 
 
+def _routine_person_edit(kind: str, payload: dict[str, Any], *, needs_human_changed: bool) -> bool:
+    """A person's create, move or edit that asks nothing of anyone; asks, sign-offs and
+    answers to an ask are not routine."""
+    if needs_human_changed:
+        return False
+    if kind == "created":
+        return not _has_needs_human(payload.get("labels"))
+    if kind == "updated":
+        return not payload.get("gate_labels_added") and not payload.get("answered_ask")
+    return False
+
+
 def _wakes_orchestrator(
     kind: str, payload: dict[str, Any], actor: TicketActor, *, needs_human_changed: bool
 ) -> bool:
     """Whether an event needs an immediate orchestrator turn rather than the next digest."""
     if actor.session_id is None and actor.agent_id is None:
-        return True
+        # A person's routine edits ride the delivery worker's short burst window instead,
+        # so editing many tickets at once is one turn, not one per ticket.
+        return not _routine_person_edit(kind, payload, needs_human_changed=needs_human_changed)
     if needs_human_changed:
         return True
     if kind == "created":
@@ -3098,10 +3112,28 @@ class ProjectTicketStore:
             return [{**_event(row), "workspace_id": row.workspace_id} for row in rows]
 
     def pending_notification_projects(self) -> builtins.list[dict[str, Any]]:
-        """Privileged delivery worker: projects with undelivered events, urgent or batched."""
+        """Privileged delivery worker: projects with undelivered events, urgent or batched.
+
+        ``person_edits`` marks a person's batched creates and edits, which the worker
+        delivers on its own short cadence rather than the digest's.
+        """
         with self._session("pending_ticket_notification_projects") as session:
             urgent = func.max(
                 case((SqlProjectTicketEvent.notification_state.in_(_URGENT), 1), else_=0)
+            )
+            person_edits = func.max(
+                case(
+                    (
+                        and_(
+                            SqlProjectTicketEvent.notification_state == NOTIFICATION_DIGEST,
+                            SqlProjectTicketEvent.session_id.is_(None),
+                            SqlProjectTicketEvent.agent_id.is_(None),
+                            SqlProjectTicketEvent.kind.in_(NEW_UPDATE_KINDS),
+                        ),
+                        1,
+                    ),
+                    else_=0,
+                )
             )
             rows = session.execute(
                 select(
@@ -3109,6 +3141,7 @@ class ProjectTicketStore:
                     SqlProjectTicketEvent.project_id,
                     urgent,
                     func.min(SqlProjectTicketEvent.created_at),
+                    person_edits,
                 )
                 .where(SqlProjectTicketEvent.notification_state.in_(_UNDELIVERED))
                 .group_by(SqlProjectTicketEvent.workspace_id, SqlProjectTicketEvent.project_id)
@@ -3119,8 +3152,9 @@ class ProjectTicketStore:
                     "project_id": project_id,
                     "urgent": bool(has_urgent),
                     "oldest_at": oldest_at,
+                    "person_edits": bool(has_person_edits),
                 }
-                for workspace_id, project_id, has_urgent, oldest_at in rows
+                for workspace_id, project_id, has_urgent, oldest_at, has_person_edits in rows
             ]
 
     def project_pending_notifications(

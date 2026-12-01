@@ -1479,6 +1479,54 @@ async def test_notification_enqueue_survives_crash_without_duplicate_message(
     assert service.tickets.pending_notifications() == []
 
 
+async def test_a_persons_burst_of_ticket_edits_reaches_the_lead_in_one_turn(
+    project_client, project_app, db_uri
+):
+    """A person's first edit wakes the Lead at once, the rest of a burst arrives together,
+    and an ask in the burst still wakes the Lead at once."""
+    project = (await project_client.post("/v1/projects", json={"name": "Bulk"})).json()
+    lead = project["main_session_id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_host_id(lead, uuid4().hex, "/tmp/project")
+    service = project_app.state.project_ticket_notifications
+    service.digest_seconds = 3600
+    service.person_edit_seconds = 3600
+    base = f"/v1/projects/{project['id']}/tickets"
+
+    def turns() -> list[str]:
+        return [item.data.content[0]["text"] for item in store.list_pending_inputs(lead)]
+
+    await project_client.post(base, json={"title": "First of the batch"})
+    await service.flush_page(project_app)
+    assert len(turns()) == 1 and "First of the batch" in turns()[0]
+
+    # Creating and finishing many more tickets wakes nobody while the burst lasts.
+    for number in range(5):
+        created = (await project_client.post(base, json={"title": f"Bulk {number}"})).json()
+        await project_client.patch(f"{base}/{created['id']}", json={"stage_id": "done"})
+        await service.flush_page(project_app)
+    assert len(turns()) == 1
+
+    # An ask is not routine: it wakes the Lead now, carrying the held edits with it.
+    await project_client.patch(
+        f"{base}/{created['id']}", json={"labels": [{"key": "needs-human", "value": "Ship?"}]}
+    )
+    await service.flush_page(project_app)
+    assert len(turns()) == 2
+    assert all(f"Bulk {number}" in turns()[1] for number in range(5))
+    assert service.tickets.pending_notifications() == []
+
+    # The next quiet window delivers what arrived since, in one turn.
+    for number in range(3):
+        await project_client.post(base, json={"title": f"Late {number}"})
+    await service.flush_page(project_app)
+    assert len(turns()) == 2
+    service.person_edit_seconds = 0
+    await service.flush_page(project_app)
+    assert len(turns()) == 3
+    assert all(f"Late {number}" in turns()[2] for number in range(3))
+
+
 async def test_worker_notes_wait_for_digest_until_an_urgent_event_flushes_them(
     project_client, project_app, db_uri
 ):
