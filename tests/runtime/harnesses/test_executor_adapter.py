@@ -2661,6 +2661,53 @@ async def test_executor_adapter_builds_config_from_request() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["complete", "cancelled", "error"])
+async def test_turn_usage_keeps_its_connection_and_legacy_usage_clears_the_binding(
+    outcome: str,
+) -> None:
+    import asyncio
+
+    from omnigent.inner.executor import (
+        ExecutorError,
+        ExecutorRuntimeConnection,
+        MockExecutor,
+        TurnCancelled,
+        TurnComplete,
+    )
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter, _keep_turn_usage
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+
+    connection = ExecutorRuntimeConnection("connected-runtime", "claude-sdk", "session")
+    usage = {"input_tokens": 41, "output_tokens": 9}
+    event = {
+        "complete": TurnComplete(response="ok", usage=usage, runtime_connection=connection),
+        "cancelled": TurnCancelled(usage=usage, runtime_connection=connection),
+        "error": ExecutorError(
+            message="runtime failure", usage=usage, runtime_connection=connection
+        ),
+    }[outcome]
+    executor = MockExecutor()
+    executor.enqueue_events([event])
+    adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="session")
+    ctx = TurnContext("response", asyncio.Queue(), asyncio.Event())
+    try:
+        if outcome == "error":
+            with pytest.raises(RuntimeError, match="runtime failure"):
+                await adapter.run_turn(CreateResponseRequest(model="agent", input="hello"), ctx)
+        else:
+            await adapter.run_turn(CreateResponseRequest(model="agent", input="hello"), ctx)
+        assert ctx.provider_usage is usage
+        assert ctx.runtime_connection is connection
+        assert "runtime_connection" not in ctx.provider_usage
+        legacy_usage = {"input_tokens": 5, "output_tokens": 2}
+        _keep_turn_usage(TurnComplete(usage=legacy_usage), ctx)
+        assert ctx.provider_usage is legacy_usage and ctx.runtime_connection is None
+    finally:
+        await adapter.on_shutdown()
+
+
+@pytest.mark.asyncio
 async def test_executor_adapter_forwards_model_override_to_config() -> None:
     """``request.model_override`` is threaded into ``ExecutorConfig.model``.
 

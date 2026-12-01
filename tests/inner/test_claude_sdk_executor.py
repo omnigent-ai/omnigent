@@ -33,6 +33,12 @@ from tests._helpers.managed_mcp import expand_entry_value
 from tests._helpers.stdio_jsonrpc import read_json_line, write_json_line
 
 
+@pytest.fixture
+def scripted_sdk_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Scripted clients do not discover or prepare an installed native CLI."""
+    monkeypatch.setattr("omnigent.inner.claude_sdk_executor._find_system_claude", lambda: None)
+
+
 class _SDKClient:
     """Quiet SDK lifecycle; scenarios override the interactions they exercise."""
 
@@ -3554,6 +3560,7 @@ class TestStreamEventStreaming(unittest.TestCase):
         first_events, follow_up_events = _run(_t())
         return first_events, follow_up_events, queries, connect_calls, interrupt_calls, disconnect
 
+    @pytest.mark.usefixtures("scripted_sdk_cli")
     def test_interrupted_query_keeps_session_for_next_turn(self):
         """An interrupted query ends as cancelled and the next query resumes the same client.
 
@@ -3567,6 +3574,9 @@ class TestStreamEventStreaming(unittest.TestCase):
         self.assertIsInstance(first_events[-1], TurnCancelled)
         self.assertEqual(first_events[-1].usage["input_tokens"], 2641)
         self.assertEqual(first_events[-1].usage["output_tokens"], 512)
+        self.assertIsNotNone(first_events[-1].runtime_connection)
+        for events in follow_up_events:
+            self.assertIs(events[-1].runtime_connection, first_events[-1].runtime_connection)
         self.assertEqual(len(interrupt_calls), 1)
         self.assertEqual(len(connect_calls), 1)
         disconnect.assert_not_awaited()
@@ -3576,6 +3586,7 @@ class TestStreamEventStreaming(unittest.TestCase):
         self.assertFalse(follow_up_events[0][-1].response)
         self.assertEqual(follow_up_events[1][-1].response, "THANKS")
 
+    @pytest.mark.usefixtures("scripted_sdk_cli")
     def test_interrupted_query_that_compacted_replays_history_in_new_client(self):
         """A compaction the server never received is not resumed; the next turn replays history."""
         first_events, follow_up_events, queries, connect_calls, _, _ = (
@@ -3584,6 +3595,16 @@ class TestStreamEventStreaming(unittest.TestCase):
 
         self.assertIsInstance(first_events[-1], TurnCancelled)
         self.assertEqual(len(connect_calls), 2)
+        self.assertIsNotNone(first_events[-1].runtime_connection)
+        self.assertIsNotNone(follow_up_events[0][-1].runtime_connection)
+        self.assertNotEqual(
+            first_events[-1].runtime_connection.id,
+            follow_up_events[0][-1].runtime_connection.id,
+        )
+        self.assertIs(
+            follow_up_events[0][-1].runtime_connection,
+            follow_up_events[1][-1].runtime_connection,
+        )
         self.assertIn("Conversation so far:", queries[1])
         self.assertIn("Write a long essay.", queries[1])
         self.assertNotIn(INTERRUPTION_MARKER_TEXT, queries[2])
@@ -4272,6 +4293,69 @@ async def test_anthropic_api_key_stripped_during_connect(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("scripted_sdk_cli")
+async def test_runtime_connections_follow_connected_clients_and_survive_model_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.inner import claude_sdk_executor as ex
+
+    connections = Mock(wraps=ex.ExecutorRuntimeConnection)
+    monkeypatch.setattr(ex, "ExecutorRuntimeConnection", connections)
+    connected: list[_SDKClient] = []
+
+    class Client(_SDKClient):
+        def __init__(self, options, transport=None):
+            super().__init__(options, transport)
+            self.set_model = AsyncMock()
+
+        async def connect(self):
+            assert connections.call_count == len(connected)
+            connected.append(self)
+
+    sdk = _sdk_types()
+    sdk.ClaudeSDKClient = Client
+    executor = ex.ClaudeSDKExecutor()
+    replacement = ex.ClaudeSDKExecutor()
+    options = sdk.ClaudeAgentOptions()
+    assert not executor._clients and connections.call_count == 0
+    try:
+        first = await executor._get_or_create_client(
+            sdk, session_key="first", options=options, model=None
+        )
+        original = executor._clients["first"].runtime_connection
+        assert original is not None and original.harness == "claude-sdk"
+        assert original.session_key == "first"
+        assert (
+            await executor._get_or_create_client(
+                sdk, session_key="first", options=options, model="example-model"
+            )
+            is first
+        )
+        assert executor._clients["first"].runtime_connection is original
+        first.set_model.assert_awaited_once_with("example-model")
+
+        await executor._get_or_create_client(
+            sdk, session_key="second", options=options, model=None
+        )
+        sibling = executor._clients["second"].runtime_connection
+        assert sibling is not None and sibling.session_key == "second"
+        await executor.close_session("first")
+        await executor._get_or_create_client(sdk, session_key="first", options=options, model=None)
+        relaunched = executor._clients["first"].runtime_connection
+        await replacement._get_or_create_client(
+            sdk, session_key="first", options=options, model=None
+        )
+        replaced = replacement._clients["first"].runtime_connection
+        assert relaunched is not None and replaced is not None
+        assert len({item.id for item in [original, sibling, relaunched, replaced]}) == 4
+        assert connections.call_count == len(connected) == 4
+    finally:
+        await executor.close()
+        await replacement.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("scripted_sdk_cli")
 async def test_get_or_create_client_surfaces_cli_stderr_on_connect_timeout(monkeypatch):
     """A connect timeout must include the CLI's stderr tail in the
     raised ``TimeoutError`` so CI logs surface what the subprocess was
@@ -4281,6 +4365,8 @@ async def test_get_or_create_client_surfaces_cli_stderr_on_connect_timeout(monke
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
 
     monkeypatch.setattr(cse, "_CONNECT_TIMEOUT_SECONDS", 0.2)
+    connections = Mock(wraps=cse.ExecutorRuntimeConnection)
+    monkeypatch.setattr(cse, "ExecutorRuntimeConnection", connections)
 
     class _StubClient:
         def __init__(self, options, transport=None) -> None:
@@ -4324,6 +4410,8 @@ async def test_get_or_create_client_surfaces_cli_stderr_on_connect_timeout(monke
     # ``_tee_stderr`` must be unwired in the finally so the buffer can be
     # GC'd and post-connect stderr flows directly to the original callback.
     assert options.stderr is None
+    assert not executor._clients
+    connections.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -5790,8 +5878,10 @@ async def test_failed_brokered_cli_client_removes_settings_file(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("scripted_sdk_cli")
 async def test_get_or_create_client_surfaces_cli_stderr_on_connect_error() -> None:
     """A non-timeout connect failure includes captured CLI stderr."""
+    from omnigent.inner import claude_sdk_executor as ex
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
 
     class _StubClient:
@@ -5816,7 +5906,12 @@ async def test_get_or_create_client_surfaces_cli_stderr_on_connect_error() -> No
 
     options = ClaudeAgentOptions()
 
-    with pytest.raises(RuntimeError) as excinfo:
+    with (
+        patch.object(
+            ex, "ExecutorRuntimeConnection", wraps=ex.ExecutorRuntimeConnection
+        ) as connections,
+        pytest.raises(RuntimeError) as excinfo,
+    ):
         await executor._get_or_create_client(
             _StubSDK,  # type: ignore[arg-type]
             session_key="test-session",
@@ -5829,6 +5924,8 @@ async def test_get_or_create_client_surfaces_cli_stderr_on_connect_error() -> No
         f"Stderr not included in connect error.\nExpected 'unknown option' in: {msg!r}"
     )
     assert "Command failed" in msg, msg
+    assert not executor._clients
+    connections.assert_not_called()
 
 
 if __name__ == "__main__":
@@ -5841,7 +5938,9 @@ if __name__ == "__main__":
 
 
 @pytest.mark.asyncio
-async def test_result_message_usage_populates_turn_complete_usage() -> None:
+@pytest.mark.usefixtures("scripted_sdk_cli")
+@pytest.mark.parametrize("replacement", ["none", "policy", "stream"])
+async def test_result_message_usage_populates_turn_complete_usage(replacement: str) -> None:
     """``ResultMessage.usage`` flows through to ``TurnComplete.usage``.
 
     The claude-sdk executor must extract the provider-reported token counts
@@ -5896,21 +5995,54 @@ async def test_result_message_usage_populates_turn_complete_usage() -> None:
 
         class ClaudeSDKClient(_SDKClient):
             async def receive_response(self):
+                if replacement == "stream":
+                    await replace_client()
                 for message in _FakeSDK.messages:
                     yield message
 
     executor = ClaudeSDKExecutor()
-    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=_FakeSDK):
-        events = [
-            e
-            async for e in executor.run_turn(
-                [{"role": "user", "content": "hi"}],
-                [],
-                "",
-            )
-        ]
+    retired = []
+
+    async def replace_client():
+        session_key = next(iter(executor._clients))
+        original = executor._clients.pop(session_key)
+        retired.append(original)
+        await executor._get_or_create_client(
+            _FakeSDK, session_key=session_key, options=original.client.options, model=None
+        )
+
+    async def evaluate_policy(phase, _data):
+        if phase == "PHASE_LLM_REQUEST":
+            await replace_client()
+        return SimpleNamespace(action="POLICY_ACTION_ALLOW")
+
+    if replacement == "policy":
+        executor._policy_evaluator = evaluate_policy
+    try:
+        with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=_FakeSDK):
+            events = [
+                e
+                async for e in executor.run_turn(
+                    [{"role": "user", "content": "hi"}],
+                    [],
+                    "",
+                )
+            ]
+        current = next(iter(executor._clients.values())).runtime_connection
+        assert current is not None
+    finally:
+        for state in retired:
+            await state.client.disconnect()
+        await executor.close()
 
     turn = next(e for e in events if isinstance(e, TurnComplete))
+    assert turn.runtime_connection is not None
+    if replacement == "none":
+        assert turn.runtime_connection is current
+    else:
+        assert len(retired) == 1
+        assert turn.runtime_connection is retired[0].runtime_connection
+        assert turn.runtime_connection.id != current.id
 
     # Provider-reported counts must appear verbatim — if this is None the
     # REPL context ring will never update after the first turn for claude-sdk.
@@ -5966,6 +6098,7 @@ async def test_result_message_usage_populates_turn_complete_usage() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("scripted_sdk_cli")
 async def test_result_message_is_error_yields_executor_error() -> None:
     """``ResultMessage`` with ``is_error=True`` must surface as ``ExecutorError``.
 
@@ -6003,6 +6136,8 @@ async def test_result_message_is_error_yields_executor_error() -> None:
     assert "Not logged in" in errors[0].message, (
         f"ExecutorError.message {errors[0].message!r} does not contain the failure text."
     )
+    assert errors[0].runtime_connection is not None
+    assert errors[0].runtime_connection.harness == "claude-sdk"
 
     # Must not also appear as assistant content
     turns = [e for e in events if isinstance(e, TurnComplete)]
@@ -6660,6 +6795,7 @@ async def test_assistant_message_model_flows_to_turn_usage(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("scripted_sdk_cli")
 async def test_result_message_usage_none_yields_turn_complete_without_usage() -> None:
     """When ``ResultMessage.usage`` is ``None``, ``TurnComplete.usage`` is ``None``.
 
@@ -7543,6 +7679,7 @@ async def test_enqueue_session_message_returns_false_without_queuing() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("scripted_sdk_cli")
 async def test_terminal_error_carries_observed_usage() -> None:
     """A terminal-error turn still reports the usage it observed mid-turn.
 
@@ -7626,6 +7763,8 @@ async def test_terminal_error_carries_observed_usage() -> None:
 
     errors = [e for e in events if isinstance(e, ExecutorError)]
     assert errors, "Expected an ExecutorError for the terminal failure"
+    assert errors[0].runtime_connection is not None
+    assert errors[0].runtime_connection.harness == "claude-sdk"
     usage = errors[0].usage
     assert usage is not None, (
         "ExecutorError.usage is None — the observed message_start usage was "

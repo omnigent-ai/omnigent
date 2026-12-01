@@ -38,6 +38,7 @@ import shutil
 import sys
 import tempfile
 import time
+import uuid
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -104,6 +105,7 @@ from .executor import (
     ExecutorConfig,
     ExecutorError,
     ExecutorEvent,
+    ExecutorRuntimeConnection,
     LiveMcpHarnessNotRunning,
     LiveMcpReconnectRefused,
     LiveMcpServerStatus,
@@ -1091,6 +1093,7 @@ class _ManagedMcpRelay:
 class _ClaudeClientState:
     client: _ClaudeClient
     model: str | None
+    runtime_connection: ExecutorRuntimeConnection | None = field(default=None, kw_only=True)
     static_key_file: PrivateStaticKeyFile | None = None
     settings_file: pathlib.Path | None = None
     loop: asyncio.AbstractEventLoop | None = None
@@ -2982,6 +2985,9 @@ class ClaudeSDKExecutor(Executor):
                             _unset_env_var("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
                         )
                     await asyncio.wait_for(client.connect(), timeout=_CONNECT_TIMEOUT_SECONDS)
+                runtime_connection = ExecutorRuntimeConnection(
+                    id=uuid.uuid4().hex, harness="claude-sdk", session_key=session_key
+                )
                 connected = True
             except TimeoutError as exc:
                 tail = "\n".join(line.rstrip() for line in connect_stderr[-40:])
@@ -3032,6 +3038,7 @@ class ClaudeSDKExecutor(Executor):
             state = _ClaudeClientState(
                 client=client,
                 model=model,
+                runtime_connection=runtime_connection,
                 static_key_file=key_file,
                 settings_file=settings_file,
                 loop=asyncio.get_running_loop(),
@@ -4468,6 +4475,10 @@ class ClaudeSDKExecutor(Executor):
         except BaseException:
             await asyncio.to_thread(_release_client_cli, mcp_relay, cli_launcher)
             raise
+        client_state = self._clients.get(session_key)
+        if client_state is not None and client_state.client is not client:
+            client_state = None
+        runtime_connection = client_state.runtime_connection if client_state is not None else None
         if mcp_relay is not None or cli_launcher is not None:
             state = self._clients[session_key]
             state.mcp_relay, state.cli_launcher = mcp_relay, cli_launcher
@@ -4502,7 +4513,11 @@ class ClaudeSDKExecutor(Executor):
                 yield ExecutorError(message=f"LLM call denied by policy: {_deny_reason}")
                 return
 
-        transcript = self._clients[session_key].transcript
+        transcript = (
+            client_state.transcript
+            if client_state is not None
+            else self._clients[session_key].transcript
+        )
         compaction_generation = transcript.generation
 
         notice_messages = messages
@@ -4520,7 +4535,6 @@ class ClaudeSDKExecutor(Executor):
             if message.get("role") == "user"
             for notice in framework_notices(message.get("content"))
         )
-        client_state = self._clients.get(session_key)
         if client_state is not None:
             client_state.interrupted = False
         try:
@@ -4947,6 +4961,7 @@ class ClaudeSDKExecutor(Executor):
                 usage=turn_usage
                 if turn_usage is not None
                 else _usage_from_observed_call(last_call_usage, observed_model or model),
+                runtime_connection=runtime_connection,
             )
             return
         finally:
@@ -4971,7 +4986,7 @@ class ClaudeSDKExecutor(Executor):
             # never reaches the server, so drop the compacted client and replay history next turn.
             if compaction_occurred:
                 self._evict_client_on_cancel(session_key)
-            yield TurnCancelled(usage=turn_usage)
+            yield TurnCancelled(usage=turn_usage, runtime_connection=runtime_connection)
             return
 
         if terminal_error:
@@ -4986,9 +5001,14 @@ class ClaudeSDKExecutor(Executor):
                     code=CLAUDE_AUTH_FAILED_CODE,
                     title=CLAUDE_AUTH_FAILED_TITLE,
                     remediation=auth_remediation,
+                    runtime_connection=runtime_connection,
                 )
             else:
-                yield ExecutorError(message=terminal_error, usage=turn_usage)
+                yield ExecutorError(
+                    message=terminal_error,
+                    usage=turn_usage,
+                    runtime_connection=runtime_connection,
+                )
             return
 
         # ── LLM_RESPONSE policy evaluation ───────────────────────
@@ -5020,7 +5040,9 @@ class ClaudeSDKExecutor(Executor):
                 yield compaction_event
 
         logger.info("ClaudeSDKExecutor: turn complete")
-        yield TurnComplete(response=response_text, usage=turn_usage)
+        yield TurnComplete(
+            response=response_text, usage=turn_usage, runtime_connection=runtime_connection
+        )
 
     async def _spec_or_default_model(self) -> str | None:
         """
