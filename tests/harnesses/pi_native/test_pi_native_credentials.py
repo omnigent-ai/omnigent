@@ -3108,7 +3108,7 @@ def _databricks_provider_without_catalog(
         ("system.ai.glm-5-2", "omnigent-openai", "openai-responses"),
         ("databricks-kimi-k3", "omnigent-completions", "openai-completions"),
         ("databricks-gpt-5-5", "omnigent-openai", "openai-responses"),
-        ("system.ai.gemini-3-5-flash", "omnigent-mlflow", "openai-completions"),
+        ("system.ai.gemini-3-5-flash", "omnigent-mlflow", "google-generative-ai"),
         ("databricks-gemini-3-5-flash", "omnigent-completions", "openai-completions"),
         ("databricks-llama-4-maverick", "omnigent-completions", "openai-completions"),
         ("databricks-deepseek-v3", "omnigent-completions", "openai-completions"),
@@ -3388,6 +3388,7 @@ def test_databricks_builders_carry_reachable_surfaces(monkeypatch: pytest.Monkey
         creds.DatabricksPiSurface.RESPONSES: "https://wkspc.example.com/ai-gateway/codex/v1",
         creds.DatabricksPiSurface.COMPLETIONS: "https://wkspc.example.com/serving-endpoints",
         creds.DatabricksPiSurface.MLFLOW: "https://wkspc.example.com/ai-gateway/mlflow/v1",
+        creds.DatabricksPiSurface.GEMINI: "https://wkspc.example.com/ai-gateway/gemini/v1beta",
     }
 
 
