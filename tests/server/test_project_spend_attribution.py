@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Any
 from uuid import uuid4
 
 import httpx
+import pytest
 
 from omnigent.server.project_spend_attribution import (
     FINISHED_GRACE_S,
@@ -686,3 +688,103 @@ def test_recording_a_turn_cost_never_blocks_or_fails_the_turn(db_uri: str) -> No
         "created_at": written[0]["created_at"],
     }
     assert usage_events.record_turn_cost(conversations, child.id, root.id, None, 1) is None
+
+
+async def test_per_ticket_spend_nests_across_the_24h_7d_and_30d_windows(
+    project_client: httpx.AsyncClient,  # noqa: F811 - imported fixture
+    project_app: Any,  # noqa: F811 - imported fixture
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each window attributes a session-day from that whole day, so the windows nest.
+
+    The 24h window starts mid-yesterday but its spend covers yesterday whole. Read from
+    its start time, yesterday's earlier turns and ticket activity were missing, so their
+    spend went by the whole-day fallback to whatever was worked on later, finished tickets
+    included, or to unattributed: 24h could report more than 7d and 30d.
+    """
+    import sqlalchemy as sa
+
+    from omnigent.db.db_models import SqlProjectTicketEvent
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.server.routes import project_telemetry
+    from omnigent.stores.project_ticket_store import _identifier
+
+    now = int(datetime(2026, 6, 11, 12, tzinfo=UTC).timestamp())
+    monkeypatch.setattr(project_telemetry, "now_epoch", lambda: now)
+
+    def at(hour: int) -> int:
+        return int(datetime(2026, 6, 10, hour, tzinfo=UTC).timestamp())
+
+    created = (await project_client.post("/v1/projects", json={"name": "zz-nest"})).json()
+    path = f"/v1/projects/{created['id']}"
+    roles = [
+        (
+            await project_client.post(
+                f"{path}/identities", json={"name": name, "instructions": "x"}
+            )
+        ).json()
+        for name in ("PM", "QA")
+    ]
+    pm, qa = (role["active_session_id"] for role in roles)
+    done = next(
+        stage["id"]
+        for stage in (await project_client.get(f"{path}/tickets")).json()["stages"]
+        if stage["is_complete"]
+    )
+
+    async def ticket(title: str, session: str, secret: str, hours: list[int], finish: bool):
+        made = (await project_client.post(f"{path}/tickets", json={"title": title})).json()
+        headers = _bind_runner(db_uri, session, secret)
+        said = await project_client.post(
+            f"{path}/tickets/{made['id']}/comments", json={"text": "On it"}, headers=headers
+        )
+        assert said.status_code < 300, said.text
+        if finish:
+            await project_client.patch(f"{path}/tickets/{made['id']}", json={"stage_id": done})
+        # Created, commented on and (when finished) moved, at these hours yesterday.
+        with get_or_create_engine(db_uri).begin() as connection:
+            for position, hour in enumerate(hours):
+                connection.execute(
+                    sa.update(SqlProjectTicketEvent)
+                    .where(
+                        SqlProjectTicketEvent.ticket_id == _identifier(made["id"]),
+                        SqlProjectTicketEvent.position == position,
+                    )
+                    .values(created_at=at(hour))
+                )
+        return made["id"]
+
+    # PM works on A in the early morning and finishes it at 03:00, then on B in the evening.
+    a = await ticket("A", pm, "pm-secret", [0, 1, 3], finish=True)
+    b = await ticket("B", pm, "pm-secret", [18, 19], finish=False)
+    # QA works on C before the 24h window's start (12:00 yesterday).
+    c = await ticket("C", qa, "qa-secret", [4, 4], finish=False)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    usage = project_app.state.usage_events
+    for session, hour, usd in ((pm, 2, 3.0), (pm, 20, 1.0), (qa, 5, 2.0)):
+        usage.record(
+            "cost.recorded",
+            project_id=created["id"],
+            session_id=session,
+            props={"micros": int(usd * 1_000_000)},
+            created_at=at(hour),
+        )
+    conversations.add_session_daily_cost(pm, "2026-06-10", 4.0)
+    conversations.add_session_daily_cost(qa, "2026-06-10", 2.0)
+
+    split: dict[str, dict[str, float]] = {}
+    for window in ("24h", "7d", "30d"):
+        spend = (await project_client.get(f"{path}/telemetry", params={"window": window})).json()[
+            "spend"
+        ]["by_ticket"]
+        split[window] = {row["ticket_id"]: row["spend_usd"] for row in spend["tickets"]}
+        split[window]["unattributed"] = spend["unattributed_usd"]
+    for key in (a, b, c, "unattributed"):
+        assert split["24h"].get(key, 0) <= split["7d"].get(key, 0) <= split["30d"].get(key, 0), (
+            key,
+            split,
+        )
+    # Every window credits the same turns: A's morning, B's evening, C's before noon.
+    expected = {a: 3.0, b: 1.0, c: 2.0, "unattributed": 0.0}
+    assert split["24h"] == split["7d"] == split["30d"] == expected

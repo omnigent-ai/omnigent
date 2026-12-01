@@ -542,8 +542,13 @@ def create_project_telemetry_router(
         if rows is None:
             return None
         sessions = {root for root, _, _, _ in rows}
+        # Spend rows cover whole UTC days, so a day's turns and ticket activity are read
+        # from its start: a rolling window (24h) starting mid-day would otherwise lose that
+        # day's earlier turns to the whole-day fallback, and attribute differently from the
+        # 7d and 30d windows that contain it.
+        since = None if period.since_day_utc is None else day_start(period.since_day_utc)
         activity = ticket_store.session_ticket_events(
-            project.id, user_id=user_id, since_epoch=period.since_epoch
+            project.id, user_id=user_id, since_epoch=since
         )
         links = ticket_store.ticket_session_links(project.id, user_id=user_id)
         turns = (
@@ -551,9 +556,7 @@ def create_project_telemetry_router(
             if usage is None
             else [
                 (event.session_id, event.created_at, int((event.props or {}).get("micros") or 0))
-                for event in usage.events(
-                    project.id, since_epoch=period.since_epoch, names=(COST_EVENT,)
-                )
+                for event in usage.events(project.id, since_epoch=since, names=(COST_EVENT,))
                 if event.session_id
             ]
         )
