@@ -304,6 +304,7 @@ class _CreateParams:
         before Daytona deletes it (``None`` = provider default: never).
     :param resources: The ``Resources`` instance passed.
     :param outbound_proxy_url: Sandbox HTTP(S) proxy URL, or ``None``.
+    :param secrets: Sandbox environment variable names mapped to Daytona secret names, or ``None``.
     """
 
     image: str
@@ -313,6 +314,7 @@ class _CreateParams:
     auto_delete_interval: int | None
     resources: _FakeResources
     outbound_proxy_url: str | None
+    secrets: dict[str, str] | None = None
 
 
 @dataclass
@@ -504,6 +506,7 @@ def test_provision_defaults_official_image_and_disables_autostop(
     assert create.params.auto_stop_interval == 0
     assert create.params.env_vars is None
     assert create.params.outbound_proxy_url is None
+    assert create.params.secrets is None
     assert create.params.labels == {"omnigent-name": "managed-abc"}
     assert create.params.resources == _FakeResources(cpu=2, memory=4, disk=None)
     # None = Daytona's default (auto-delete disabled), i.e. unchanged
@@ -581,6 +584,40 @@ def test_provision_outbound_proxy_url_empty_string_treated_as_unset(
 
     [create] = fake_daytona.create_calls
     assert create.params.outbound_proxy_url is None
+
+
+def test_provision_secrets_forwarded_to_create(fake_daytona: _FakeDaytonaState) -> None:
+    """
+    Named Daytona secrets reach the SDK's sandbox creation params, and the
+    host is told to forward the proxy variables that substitution needs.
+    """
+    DaytonaSandboxLauncher(secrets={"MY_API_KEY": "my-secret-name"}).provision("a")
+
+    [create] = fake_daytona.create_calls
+    assert create.params.secrets == {"MY_API_KEY": "my-secret-name"}
+    assert create.params.env_vars == {
+        "OMNIGENT_RUNNER_ENV_PASSTHROUGH": (
+            "HTTP_PROXY,HTTPS_PROXY,NO_PROXY,http_proxy,https_proxy,no_proxy"
+        )
+    }
+
+
+def test_provision_secrets_keep_configured_runner_passthrough(
+    fake_daytona: _FakeDaytonaState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Passthrough names injected through ``env`` stay first and are not repeated."""
+    monkeypatch.setenv("OMNIGENT_RUNNER_ENV_PASSTHROUGH", "MY_API_KEY, HTTP_PROXY")
+
+    DaytonaSandboxLauncher(
+        env=["OMNIGENT_RUNNER_ENV_PASSTHROUGH"], secrets={"MY_API_KEY": "my-secret-name"}
+    ).provision("a")
+
+    [create] = fake_daytona.create_calls
+    assert create.params.env_vars == {
+        "OMNIGENT_RUNNER_ENV_PASSTHROUGH": (
+            "MY_API_KEY,HTTP_PROXY,HTTPS_PROXY,NO_PROXY,http_proxy,https_proxy,no_proxy"
+        )
+    }
 
 
 def test_provision_env_passthrough_resolves_from_server_env(
