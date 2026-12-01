@@ -354,7 +354,10 @@ def test_seatbelt_accepts_symlinked_codex_launcher_under_home(
         native = platform_package / "vendor" / "aarch64-apple-darwin" / "bin" / "codex"
         platform_package.mkdir(parents=True)
         install_root.mkdir(parents=True, exist_ok=True)
-        platform_packages = {"@openai/codex-darwin-arm64": "1", "@openai/codex-linux-x64": "1"}
+        platform_packages = dict.fromkeys(
+            ("@openai/codex-darwin-arm64", "@openai/codex-darwin-x64", "@openai/codex-linux-x64"),
+            "1",
+        )
         for package_root, manifest in (
             (
                 install_root,
@@ -367,8 +370,13 @@ def test_seatbelt_accepts_symlinked_codex_launcher_under_home(
             (platform_package, {"name": "@openai/codex"}),
         ):
             (package_root / "package.json").write_text(json.dumps(manifest))
-        for decoy in ("codex-linux-x64", "codex-backup"):
-            (node_modules / "@openai" / decoy).symlink_to(private, target_is_directory=True)
+        # Declared packages with a missing or foreign manifest and undeclared siblings stay hidden.
+        for decoy, target in (
+            ("codex-linux-x64", private),
+            ("codex-darwin-x64", unrelated_package),
+            ("codex-backup", private),
+        ):
+            (node_modules / "@openai" / decoy).symlink_to(target, target_is_directory=True)
     for executable in (entry_point, native):
         executable.parent.mkdir(parents=True, exist_ok=True)
         executable.touch()
