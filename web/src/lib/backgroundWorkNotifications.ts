@@ -2,68 +2,28 @@
 // session's background work (`background_work_running`) outlives its turn.
 // Off by default; approvals, questions and failures are never held.
 
-import { useSyncExternalStore } from "react";
+import { createStoredPreference } from "./storedChoicePreference";
 
 export const HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY =
   "omnigent:hold-notifications-for-background-work";
 
-const listeners = new Set<() => void>();
-
-function notifyListeners(): void {
-  for (const listener of listeners) listener();
-}
+const holdPreference = createStoredPreference<boolean>(
+  HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY,
+  (stored) => (stored === "true" ? true : undefined),
+  false,
+);
 
 /** Whether notifications wait for a session's background work to finish. */
-export function readHoldNotificationsForBackgroundWork(): boolean {
-  if (typeof window === "undefined") return false;
-  try {
-    return window.localStorage.getItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY) === "on";
-  } catch {
-    return false;
-  }
-}
-
-if (typeof window !== "undefined") {
-  // Another tab's change applies here too, since each tab raises its own notifications.
-  window.addEventListener("storage", (event) => {
-    if (event.key === null || event.key === HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY) {
-      notifyListeners();
-    }
-  });
-}
+export const readHoldNotificationsForBackgroundWork = holdPreference.read;
 
 /** Persist the preference, clearing the key for the default; false if storage refused it. */
-export function writeHoldNotificationsForBackgroundWork(enabled: boolean): boolean {
-  if (typeof window === "undefined") return false;
-  try {
-    if (enabled) {
-      window.localStorage.setItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY, "on");
-    } else {
-      window.localStorage.removeItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY);
-    }
-  } catch {
-    return false;
-  }
-  notifyListeners();
-  return true;
-}
+export const writeHoldNotificationsForBackgroundWork = holdPreference.write;
 
-/** Subscribe to preference changes from this tab or another; returns the unsubscribe. */
-export function subscribeHoldNotificationsForBackgroundWork(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
-}
+/** Subscribe to changes from this tab or another; returns the unsubscribe. */
+export const subscribeHoldNotificationsForBackgroundWork = holdPreference.subscribe;
 
 /** The preference, re-rendering the caller when it changes. */
-export function useHoldNotificationsForBackgroundWork(): boolean {
-  return useSyncExternalStore(
-    subscribeHoldNotificationsForBackgroundWork,
-    readHoldNotificationsForBackgroundWork,
-    () => false,
-  );
-}
+export const useHoldNotificationsForBackgroundWork = holdPreference.use;
 
 /** Held: the setting is on and background work outlives a turn that did not fail. */
 export function isHeldForBackgroundWork(row: {

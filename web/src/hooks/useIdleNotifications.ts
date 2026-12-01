@@ -68,7 +68,10 @@ import {
   isSessionMuted,
   useMutedProjects,
 } from "@/lib/sessionMute";
-import { isHeldForBackgroundWork } from "@/lib/backgroundWorkNotifications";
+import {
+  isHeldForBackgroundWork,
+  useHoldNotificationsForBackgroundWork,
+} from "@/lib/backgroundWorkNotifications";
 
 const IDLE_BODY = "Agent finished and is ready for your input.";
 const ELICITATION_BODY = "Agent is asking for your input.";
@@ -230,6 +233,68 @@ export function useIdleNotifications(activeConversationId?: string): void {
     else void setBadgeCount(count);
   };
 
+  // Defer: a turn-end notifies only if the session is STILL idle after the
+  // settle window (a step-by-step agent resumes before then, which the list
+  // effect's resume loop cancels). Re-arm if one was already pending.
+  const scheduleTurnEnd = (conversation: Conversation) => {
+    const id = conversation.id;
+    const timers = idleNotifyTimers.current;
+    const existing = timers.get(id);
+    if (existing !== undefined) clearTimeout(existing);
+    timers.set(
+      id,
+      setTimeout(() => {
+        timers.delete(id);
+        const latestRow = () =>
+          latestConversations.current?.find((row) => row.id === id) ?? conversation;
+        // Re-check suppression at fire time — the user may have opened the
+        // session (or refocused the window), or muted it, during the settle window.
+        // A project mute changes no row, so it's read live for the session's latest row.
+        if (windowFocusedRef.current && id === activeIdRef.current) return;
+        const mutedNow = () => mutedSessions.current.has(id) || isInMutedProject(latestRow());
+        if (mutedNow()) return;
+        // Background work started during the settle window: wait for it too.
+        if (isHeldForBackgroundWork(latestRow())) {
+          heldTurnEnds.current.add(id);
+          return;
+        }
+        // Mark it beeped so a later finish stays silent until the user has
+        // viewed this session.
+        notifiedSessions.current.add(id);
+        // Agent's final words as the body when fetchable, else IDLE_BODY.
+        // Muting while the preview loads still silences it.
+        notifyWithPreview(conversation, navigateRef.current, mutedNow, notifiedSessions.current);
+      }, IDLE_SETTLE_MS),
+    );
+  };
+
+  // Drop held turn-ends whose session resumed, left the list, or is muted, viewed
+  // or offline (an offline runner's background flag reads false); deliver the
+  // rest once their background work ends.
+  const settleHeldTurnEnds = () => {
+    const conversations = latestConversations.current;
+    if (conversations === null) return;
+    const rows = new Map(conversations.map((conversation) => [conversation.id, conversation]));
+    const viewedId = windowFocusedRef.current ? activeIdRef.current : undefined;
+    for (const id of heldTurnEnds.current) {
+      const row = rows.get(id);
+      if (
+        row === undefined ||
+        row.archived ||
+        row.status === "running" ||
+        row.runner_online === false ||
+        isConversationMuted(row) ||
+        notifiedSessions.current.has(id) ||
+        id === viewedId
+      ) {
+        heldTurnEnds.current.delete(id);
+      } else if (!isHeldForBackgroundWork(row)) {
+        heldTurnEnds.current.delete(id);
+        scheduleTurnEnd(row);
+      }
+    }
+  };
+
   // Refocusing the window (focused on the open conversation) marks that
   // conversation read: recompute from the latest list with windowFocused
   // true, which drops the actively-viewed id from the count. The persistent
@@ -238,6 +303,7 @@ export function useIdleNotifications(activeConversationId?: string): void {
   useEffect(() => {
     const onFocus = () => {
       windowFocusedRef.current = true;
+      settleHeldTurnEnds();
       const convs = latestConversations.current;
       if (convs === null) return;
       const next = computeUnreadBadgeIds(convs, activeIdRef.current, true, isConversationUnseen);
@@ -271,7 +337,10 @@ export function useIdleNotifications(activeConversationId?: string): void {
   const unseenTick = useUnseenTick();
   // Muting a project changes no row, so the badge recomputes on it directly.
   const mutedProjects = useMutedProjects();
+  // Turning the hold off, or muting a project, changes no row either.
+  const holdForBackgroundWork = useHoldNotificationsForBackgroundWork();
   useEffect(() => {
+    settleHeldTurnEnds();
     const convs = latestConversations.current;
     if (convs === null) return;
     const next = computeUnreadBadgeIds(
@@ -281,8 +350,8 @@ export function useIdleNotifications(activeConversationId?: string): void {
       isConversationUnseen,
     );
     pushBadge(next, convs);
-    // pushBadge and the focus state are refs; rerun only when the map or mutes change.
-  }, [unseenTick, mutedProjects]);
+    // These helpers and the focus state are refs; rerun when the map, mutes or hold change.
+  }, [unseenTick, mutedProjects, holdForBackgroundWork]);
 
   useEffect(() => {
     // Still loading — don't compute a badge from an absent list (and don't
@@ -343,64 +412,10 @@ export function useIdleNotifications(activeConversationId?: string): void {
       }
     }
 
-    // Defer: a turn-end notifies only if the session is STILL idle after the
-    // settle window (a step-by-step agent resumes before then, which the resume
-    // loop above cancels). Re-arm if one was already pending.
-    const scheduleTurnEnd = (conversation: Conversation) => {
-      const id = conversation.id;
-      const existing = timers.get(id);
-      if (existing !== undefined) clearTimeout(existing);
-      timers.set(
-        id,
-        setTimeout(() => {
-          timers.delete(id);
-          const latestRow = () =>
-            latestConversations.current?.find((row) => row.id === id) ?? conversation;
-          // Re-check suppression at fire time — the user may have opened the
-          // session (or refocused the window), or muted it, during the settle window.
-          // A project mute changes no row, so it's read live for the session's latest row.
-          if (windowFocusedRef.current && id === activeIdRef.current) return;
-          const mutedNow = () => mutedSessions.current.has(id) || isInMutedProject(latestRow());
-          if (mutedNow()) return;
-          // Background work started during the settle window: wait for it too.
-          if (isHeldForBackgroundWork(latestRow())) {
-            heldTurnEnds.current.add(id);
-            return;
-          }
-          // Mark it beeped so a later finish stays silent until the user has
-          // viewed this session.
-          notifiedSessions.current.add(id);
-          // Agent's final words as the body when fetchable, else IDLE_BODY.
-          // Muting while the preview loads still silences it.
-          notifyWithPreview(conversation, navigateRef.current, mutedNow, notifiedSessions.current);
-        }, IDLE_SETTLE_MS),
-      );
-    };
-
     // A session is "actively viewed" — and thus suppressed — only when the
     // window is focused AND it's the open conversation.
     if (grantedOrNative) {
-      // Release a held turn-end once its background work ends, unless the session
-      // resumed, left the list, or is muted, viewed or offline (an offline runner's
-      // background flag reads false).
-      const rows = new Map(conversations.map((conversation) => [conversation.id, conversation]));
-      for (const id of heldTurnEnds.current) {
-        const row = rows.get(id);
-        if (isHeldForBackgroundWork(row ?? {})) continue;
-        heldTurnEnds.current.delete(id);
-        if (
-          row === undefined ||
-          row.archived ||
-          row.status === "running" ||
-          row.runner_online === false ||
-          isConversationMuted(row) ||
-          notifiedSessions.current.has(id) ||
-          (windowFocused && id === activeConversationId)
-        ) {
-          continue;
-        }
-        scheduleTurnEnd(row);
-      }
+      settleHeldTurnEnds();
       for (const conversation of idle) {
         if (windowFocused && conversation.id === activeConversationId) continue;
         // Skip sessions whose runner is offline. When nothing is actively
@@ -428,13 +443,14 @@ export function useIdleNotifications(activeConversationId?: string): void {
         // Same offline-runner guard: a prompt on a dead-runner session can't be
         // acted on and is almost always stale reconciliation.
         if (conversation.runner_online === false) continue;
-        // "Needs response" is surfaced immediately. Drop any deferred turn-end
-        // cue for this session — it's awaiting input, not quietly finishing.
+        // "Needs response" is surfaced immediately. Drop any deferred or held
+        // turn-end cue for this session — it's awaiting input, not quietly finishing.
         const pending = timers.get(conversation.id);
         if (pending !== undefined) {
           clearTimeout(pending);
           timers.delete(conversation.id);
         }
+        heldTurnEnds.current.delete(conversation.id);
         notify(conversation, ELICITATION_BODY, navigate);
       }
     }

@@ -773,27 +773,32 @@ describe("SettingsPage", () => {
   });
 
   it("notifies for every finished turn by default and persists waiting for background work", () => {
-    renderPage("/settings/general");
-    const toggle = screen.getByTestId("hold-notifications-for-background-work-toggle");
-    expect(screen.getByTestId("settings-group-notifications")).toContainElement(toggle);
-    expect(toggle).toHaveAccessibleName("Wait for background work before notifying");
+    const firstVisit = renderPage("/settings/general");
+    const toggleOf = () => screen.getByTestId("hold-notifications-for-background-work-toggle");
+    expect(screen.getByTestId("settings-group-notifications")).toContainElement(toggleOf());
+    expect(toggleOf()).toHaveAccessibleName("Wait for background work before notifying");
     expect(screen.getByText(/Approvals and questions still notify/)).toBeInTheDocument();
-    expect(toggle).not.toBeChecked();
+    expect(toggleOf()).not.toBeChecked();
 
-    fireEvent.click(toggle);
-    expect(toggle).toBeChecked();
-    expect(localStorage.getItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY)).toBe("on");
+    fireEvent.click(toggleOf());
+    expect(toggleOf()).toBeChecked();
+    expect(localStorage.getItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY)).toBe("true");
 
-    fireEvent.click(toggle);
-    expect(toggle).not.toBeChecked();
+    // A later visit reads the saved choice.
+    firstVisit.unmount();
+    renderPage("/settings/general");
+    expect(toggleOf()).toBeChecked();
+
+    fireEvent.click(toggleOf());
+    expect(toggleOf()).not.toBeChecked();
     expect(localStorage.getItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY)).toBeNull();
 
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new DOMException("Quota exceeded", "QuotaExceededError");
     });
     const toastError = vi.spyOn(toast, "error").mockImplementation(() => "");
-    fireEvent.click(toggle);
-    expect(toggle).not.toBeChecked();
+    fireEvent.click(toggleOf());
+    expect(toggleOf()).not.toBeChecked();
     expect(toastError).toHaveBeenCalledTimes(1);
   });
 

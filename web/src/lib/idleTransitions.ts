@@ -88,7 +88,7 @@ export function detectNewElicitations(
  * window wasn't open.
  *
  * Muted sessions never count, and output held for background work (see
- * \`showsUnreadFor\`) counts once that work ends. Otherwise a session counts
+ * `showsUnreadFor`) counts once that work ends. Otherwise a session counts
  * as unread when it is NOT actively viewed (the window is
  * focused AND it's the open conversation — the one suppression rule; a
  * blurred window means even the open conversation counts) AND either:

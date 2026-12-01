@@ -575,14 +575,17 @@ describe("useIdleNotifications background-work hold", () => {
     writeHoldNotificationsForBackgroundWork(true);
     setConversations([withBackground(conv("a", "running"))]);
     const { rerender } = renderHook(() => useIdleNotifications());
-    setConversations([withBackground(conv("a", "idle"))]);
+    const idle = [withBackground(conv("a", "idle"))];
+    serverRowsOverride.rows = idle;
+    setConversations(idle);
     rerender();
     await settle();
     expect(showMock).not.toHaveBeenCalled();
 
-    writeHoldNotificationsForBackgroundWork(false);
-    setConversations([withBackground(conv("a", "idle"))]);
-    rerender();
+    // Only the setting changes: no new list or server rows land.
+    act(() => {
+      writeHoldNotificationsForBackgroundWork(false);
+    });
     await settle();
     expect(showMock).toHaveBeenCalledOnce();
   });
@@ -634,22 +637,72 @@ describe("useIdleNotifications background-work hold", () => {
     expect(showMock).not.toHaveBeenCalled();
   });
 
-  it("drops a held turn-end once the viewer opens the session", async () => {
+  it.each(["opening it", "refocusing the window on it"] as const)(
+    "drops a held turn-end the viewer reads by %s before the work ends",
+    async (how) => {
+      writeHoldNotificationsForBackgroundWork(true);
+      setConversations([withBackground(conv("a", "running"))]);
+      const initialActive = how === "opening it" ? undefined : "a";
+      const { rerender } = renderHook(({ active }) => useIdleNotifications(active), {
+        initialProps: { active: initialActive as string | undefined },
+      });
+      const idle = [withBackground(conv("a", "idle"))];
+      serverRowsOverride.rows = idle;
+      setConversations(idle);
+      rerender({ active: initialActive });
+      await settle();
+
+      setWindowFocused(true);
+      act(() => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      if (how === "opening it") rerender({ active: "a" });
+      // The viewer leaves while the work still runs, then it ends.
+      setWindowFocused(false);
+      act(() => {
+        window.dispatchEvent(new Event("blur"));
+      });
+      rerender({ active: undefined });
+      setConversations([withBackground(conv("a", "idle"), false)]);
+      rerender({ active: undefined });
+      await settle();
+      expect(showMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it("drops a held turn-end whose project is muted, even if unmuted before the work ends", async () => {
     writeHoldNotificationsForBackgroundWork(true);
-    setConversations([withBackground(conv("a", "running"))]);
-    const { rerender } = renderHook(({ active }) => useIdleNotifications(active), {
-      initialProps: { active: undefined as string | undefined },
-    });
-    setConversations([withBackground(conv("a", "idle"))]);
-    rerender({ active: undefined });
-    setWindowFocused(true);
-    act(() => {
-      window.dispatchEvent(new Event("focus"));
-    });
-    setConversations([withBackground(conv("a", "idle"), false)]);
-    rerender({ active: "a" });
+    const filed = (status: Conversation["status"], running = true) =>
+      withBackground({ ...conv("a", status), project_id: "p" }, running);
+    setConversations([filed("running")]);
+    const { rerender } = renderHook(() => useIdleNotifications());
+    const idle = [filed("idle")];
+    serverRowsOverride.rows = idle;
+    setConversations(idle);
+    rerender();
+
+    act(() => setMutedProjects([{ id: "p", name: "Factory", muted: true }], null));
+    act(() => setMutedProjects([{ id: "p", name: "Factory", muted: false }], null));
+    setConversations([filed("idle", false)]);
+    rerender();
     await settle();
     expect(showMock).not.toHaveBeenCalled();
+  });
+
+  it("sends only the prompt when a held turn ends with a question", async () => {
+    writeHoldNotificationsForBackgroundWork(true);
+    setConversations([withBackground(conv("a", "running"))]);
+    const { rerender } = renderHook(() => useIdleNotifications());
+    setConversations([withBackground(conv("a", "idle", 1))]);
+    rerender();
+    expect(showMock).toHaveBeenCalledOnce();
+
+    // The question stays unanswered while the background work ends.
+    setConversations([withBackground(conv("a", "idle", 1), false)]);
+    rerender();
+    await settle();
+    expect(showMock).toHaveBeenCalledOnce();
+    expect(showMock.mock.calls[0][0]).toMatchObject({ body: "Agent is asking for your input." });
   });
 
   it("still notifies prompts and failures while background work runs", async () => {

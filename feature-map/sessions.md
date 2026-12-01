@@ -1160,11 +1160,10 @@ plain `uv run pytest`, which starts a private server for the test.
   actions need a manual check: mark an idle row unread, expect its dot, then
   choose Mark as read and expect it cleared.
 - **`background-work-notifications`:**
-  `tests/e2e_ui/sessions/test_background_work_notifications.py::test_wait_for_background_work_defaults_off_and_persists`,
-  `tests/e2e_ui/sessions/test_background_work_notifications.py::test_turn_end_waits_for_background_work`.
-  The second posts `external_background_work` reports for the session, the way a
-  native runner does. Release, drop and prompt cases are in
-  `web/src/hooks/useIdleNotifications.test.tsx`.
+  `tests/e2e_ui/sessions/test_background_work_notifications.py::test_turn_end_waits_for_background_work`
+  posts `external_background_work` reports for the session, the way a native
+  runner does. The setting's persistence is in `web/src/pages/SettingsPage.test.tsx`;
+  release, drop and prompt cases are in `web/src/hooks/useIdleNotifications.test.tsx`.
 - **`unread`, bulk selection:** coverage in
   `web/src/shell/Sidebar.readStateActions.test.tsx`, without a browser test. Select
   idle sessions with at least one unread row, choose Mark as read, and expect

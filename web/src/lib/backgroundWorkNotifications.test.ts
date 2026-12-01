@@ -19,7 +19,7 @@ describe("hold notifications for background work preference", () => {
     expect(readHoldNotificationsForBackgroundWork()).toBe(false);
 
     expect(writeHoldNotificationsForBackgroundWork(true)).toBe(true);
-    expect(localStorage.getItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY)).toBe("on");
+    expect(localStorage.getItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY)).toBe("true");
     expect(readHoldNotificationsForBackgroundWork()).toBe(true);
 
     expect(writeHoldNotificationsForBackgroundWork(false)).toBe(true);

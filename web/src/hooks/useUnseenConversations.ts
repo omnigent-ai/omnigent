@@ -20,7 +20,10 @@
 
 import { useEffect, useRef, useSyncExternalStore } from "react";
 
-import { subscribeHoldNotificationsForBackgroundWork } from "@/lib/backgroundWorkNotifications";
+import {
+  readHoldNotificationsForBackgroundWork,
+  subscribeHoldNotificationsForBackgroundWork,
+} from "@/lib/backgroundWorkNotifications";
 import { authenticatedFetch } from "@/lib/identity";
 
 // Bumped whenever the local mirror is written, so in-tab subscribers (the
@@ -36,7 +39,7 @@ function notifySubscribers(): void {
 }
 
 // Holding notifications for background work changes which rows read as unread.
-subscribeHoldNotificationsForBackgroundWork(notifySubscribers);
+if (typeof window !== "undefined") subscribeHoldNotificationsForBackgroundWork(notifySubscribers);
 
 type LastSeenMap = Record<string, number>;
 
@@ -383,9 +386,11 @@ export function useConversationReadState(
   updatedAt: number,
   status: string | undefined,
 ): { unseen: boolean; explicitlyUnread: boolean } {
+  // The hold preference bit re-renders memoized rows whose unread dot it gates.
   const read = () =>
     (isConversationUnseen(conversationId, updatedAt, status) ? 1 : 0) |
-    (isExplicitlyUnread(conversationId) ? 2 : 0);
+    (isExplicitlyUnread(conversationId) ? 2 : 0) |
+    (readHoldNotificationsForBackgroundWork() ? 4 : 0);
   const state = useSyncExternalStore(
     (onChange) => {
       subscribers.add(onChange);
