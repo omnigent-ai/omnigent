@@ -369,6 +369,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `host-offline-hold`: a message sent to a native session whose host is offline
   waits in the queue as "Waiting for host", ahead of other queued messages, and
   sends once the host reconnects; no failed turn is recorded.
+- `offline-draft`: while a session is unreachable (host offline or runner
+  stranded, and not a host that reconnects on send), the message box stays
+  editable and keeps its draft; only Send is disabled, and Enter, Mod+Enter and
+  slash-menu commands refuse to send until the session reconnects.
 - `browser-pointer-queue`: desktop Design-mode instructions (older shells) follow
   the same queue and always-steer preference, keeping their element screenshots.
   Annotate/Draw requests skip the queue: they wait in their own outbox, saved in
@@ -515,6 +519,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   (or the last queued message). While writing a draft, Up stops at the top.
 - With a native session's host offline, send a message; it waits in the queue
   as "Waiting for host" until the host reconnects.
+- With an unreachable session, type a message: the box accepts it, Send
+  stays disabled, Enter shows "The session is offline. Reconnect it to send."
+  and the draft remains; once reconnected, Send delivers it.
 - Type `/n`, press Tab to complete `/new`, then Enter to open the new-session
   page in the same project. Selecting **/new** in Commands also opens it.
 - In a claude-sdk session, type `/cl` and click **/clear**, or type the whole
