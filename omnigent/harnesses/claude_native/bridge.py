@@ -3399,6 +3399,20 @@ def _merge_allowed_tools(args: list[str], extra: tuple[str, ...]) -> list[str]:
     return args
 
 
+def _resumes_transcript(args: list[str]) -> bool:
+    """Whether Claude args resume a saved transcript, before any bare ``--``.
+
+    ``--resume`` (``-r``) and ``--continue`` (``-c``) both pick up an existing
+    transcript.
+    """
+    for arg in args:
+        if arg == "--":
+            return False
+        if arg in ("--resume", "-r", "--continue", "-c") or arg.startswith(("--resume=", "-r=")):
+            return True
+    return False
+
+
 def _merge_append_system_prompt(
     args: list[str], extra: str | None, *, bridge_dir: Path
 ) -> list[str]:
@@ -3408,6 +3422,9 @@ def _merge_append_system_prompt(
     value in place, or a new flag carries it. The scan stops at a bare ``--``.
     Caller prompt files stay in Claude's sandbox. With a file flag, deliver only
     ``extra`` through SessionStart so older CLIs do not receive a second flag.
+    A resumed transcript may keep the system prompt it was created with, so a
+    ``--resume`` launch also delivers ``extra`` only through SessionStart, and it
+    arrives once whether or not the CLI applies the flag on resume.
 
     :param args: Claude CLI argument list to mutate-and-return.
     :param extra: Instructions Omnigent appends, e.g. the agent's instructions.
@@ -3435,7 +3452,7 @@ def _merge_append_system_prompt(
             location = (idx + 1, 0)
             idx += 1
         idx += 1
-    if has_prompt_file:
+    if has_prompt_file or _resumes_transcript(args):
         _write_private_file(startup_context, extra)
         return args
     startup_context.unlink(missing_ok=True)

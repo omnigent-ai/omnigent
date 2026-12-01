@@ -4629,6 +4629,40 @@ def test_session_start_hook_preserves_generated_startup_context(
 
 
 @pytest.mark.parametrize(
+    "resume_args",
+    (
+        ("--resume", "claude-session"),
+        ("--resume=claude-session",),
+        ("-r", "claude-session"),
+        ("--continue",),
+        ("-c",),
+        ("--resume", "claude-session", "--append-system-prompt", "Caller text."),
+    ),
+)
+def test_a_resumed_launch_delivers_its_prompt_only_through_session_start(
+    tmp_path: Path, resume_args: tuple[str, ...]
+) -> None:
+    """A resumed transcript may keep its first system prompt, so this launch's
+    instructions ride the SessionStart hook alone and reach the session exactly once."""
+    startup_context = tmp_path / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE
+    args = augment_claude_args(
+        resume_args, bridge_dir=tmp_path, append_system_prompt="## Side chat\nYou are a fork."
+    )
+    assert startup_context.read_text(encoding="utf-8") == "## Side chat\nYou are a fork."
+    # The caller's own flag, if any, is left as it was, without Omnigent's text.
+    flagged = [
+        args[index + 1] for index, arg in enumerate(args) if arg == "--append-system-prompt"
+    ]
+    assert flagged == (["Caller text."] if "--append-system-prompt" in resume_args else [])
+    # A bare `--` ends Claude's own args, so this is a fresh launch: the flag carries the
+    # instructions and the stale startup context is cleared.
+    fresh = augment_claude_args(
+        ("--", "--resume", "x"), bridge_dir=tmp_path, append_system_prompt="Fresh."
+    )
+    assert "Fresh." in fresh and not startup_context.exists()
+
+
+@pytest.mark.parametrize(
     "api_key_helper",
     (
         "printf %s sk-sentinel-do-not-use",
