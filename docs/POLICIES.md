@@ -71,8 +71,8 @@ After starting, you can also add or remove policies at runtime through the REST 
 
 The upload, copy, and fork routes apply additional server settings to files
 delivered through the harness's filesystem tools: by default `.zip`, `.docx`,
-`.xlsx`, `.pptx`, `.db`, `.sqlite`, `.sqlite3`, and `.mp4` files. These files require
-an updated execution host/runner and a supported native coding agent for their
+`.xlsx`, `.pptx`, `.db`, `.sqlite`, `.sqlite3`, `.mp4`, `.mov`, and `.webm` files.
+These files require an updated execution host/runner and a supported native coding agent for their
 delivery. They are stored without extraction; the harness
 reads a local copy outside the working checkout. See
 [attached files and sandbox access](DATA_DIR_LAYOUT.md#attached-files).
@@ -83,7 +83,7 @@ filesystem attachments. Forking sent file history requires Claude Code or Codex.
 
 | Server config key | Default | Scope |
 |-------------------|---------|-------|
-| `filesystem_attachment_allowed_extensions` | the eight extensions above | Which files are delivered as files (see below) |
+| `filesystem_attachment_allowed_extensions` | the ten extensions above | Which files are delivered as files (see below) |
 | `filesystem_attachment_max_bytes` | `52428800` (50 MiB) | Bytes per file |
 | `filesystem_attachment_max_files` | `20` | Stored files of these types per session |
 | `filesystem_attachment_max_total_bytes` | `209715200` (200 MiB) | Combined bytes of these types per session |
@@ -107,16 +107,16 @@ filesystem attachments. Forking sent file history requires Claude Code or Codex.
   beside `"*"`: `["*", ".log"]` also delivers `.log` files as files.
 
 The server reads this key at startup. Each upload records how it is delivered,
-so changing the setting does not change files a session already holds. MP4
-videos and formats beyond the original archive, Office, and database extensions
-need a host and runner that advertise
+so changing the setting does not change files a session already holds. MP4,
+MOV, and WebM videos and formats beyond the original archive, Office, and
+database extensions need a host and runner that advertise
 `filesystem_attachment_delivery`; older builds refuse them with an update
 message. `GET /v1/info` reports the effective setting as
 `filesystem_attachments`, which the web composer uses to accept files before
 uploading them.
 
-MP4 videos are delivered as files, without decoding or frame extraction. The
-agent can inspect them with local tools such as `ffmpeg`; Claude Code's `Read`
+MP4, MOV, and WebM videos are delivered as files, without decoding, conversion,
+or frame extraction. The agent can inspect them with local tools such as `ffmpeg`; Claude Code's `Read`
 tool cannot read the video directly.
 
 These are filename-based admission and storage limits, not content inspection.

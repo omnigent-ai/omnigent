@@ -28,6 +28,7 @@ from omnigent.runner import (
     github_lifecycle,
     github_lookup,
     github_merge_queue,
+    github_native_stack,
     github_resource,
     github_reviews,
     github_search,
@@ -304,7 +305,10 @@ def _naming_the_pr(method: str) -> Any:
         return request_type(pr_url=_PR)
     if "pr_urls" in request_type.DESCRIPTOR.fields_by_name:
         return request_type(pr_urls=[_PR])
-    return request_type(pull_requests=[{"pr_url": _PR}])
+    if "pull_requests" in request_type.DESCRIPTOR.fields_by_name:
+        return request_type(pull_requests=[{"pr_url": _PR}])
+    # A branch list names none; it is served only with the server's call frame all the same.
+    return request_type(branch="feature/login")
 
 
 async def _stream_error(
@@ -394,7 +398,7 @@ _OWNER_CALLS: dict[str, tuple[Any, str, dict[str, Any]]] = {
     "SetPullRequestAccount": (
         pb.SetPullRequestAccountRequest(pr_url=_PR, account="octocat"),
         "set_pr_preference",
-        _pr_target(account="octocat", remote=None),
+        _pr_target(account="octocat", remote=None, account_rights=False),
     ),
     "MergePullRequest": (
         pb.MergePullRequestRequest(pr_url=_PR, merge_method="squash", expected_head_oid=_HEAD),
@@ -561,9 +565,14 @@ _QUEUE_CALLS: dict[str, tuple[Any, str, dict[str, Any]]] = {
     ),
     "DequeuePullRequest": (pb.DequeuePullRequestRequest(pr_url=_PR), "dequeue", {}),
 }
-# The stack read: a valid request, the github_stack function it runs, and its arguments.
+# The stack reads: a valid request, the function it runs, and its arguments.
 _STACK_CALLS: dict[str, tuple[Any, str, dict[str, Any]]] = {
     "GetPullRequestStack": (pb.GetPullRequestStackRequest(pr_url=_PR), "pull_request_stack", {}),
+    "GetPullRequestNativeStack": (
+        pb.GetPullRequestNativeStackRequest(pr_url=_PR),
+        "pull_request_native_stack",
+        {},
+    ),
 }
 # The searches for the owner's reviewer picker and editor: a request, its function, arguments.
 _SEARCH_CALLS: dict[str, tuple[Any, str, dict[str, Any]]] = {
@@ -580,7 +589,7 @@ _SEARCH_CALLS: dict[str, tuple[Any, str, dict[str, Any]]] = {
 }
 # The methods that act on GitHub for the session's selected pull request.
 _SELECTED_PR_CALLS = {**_GITHUB_CHANGE_CALLS, **_QUEUE_CALLS, **_STACK_CALLS, **_SEARCH_CALLS}
-# The methods that read pull requests by URL alone: a request, its function and arguments.
+# The methods that read pull requests by URL or branch alone: a request, its function, arguments.
 _FINDER_CALLS: dict[str, tuple[Any, str, dict[str, Any]]] = {
     "LookupPullRequest": (
         pb.LookupPullRequestRequest(pr_url=_OTHER_PR),
@@ -592,20 +601,46 @@ _FINDER_CALLS: dict[str, tuple[Any, str, dict[str, Any]]] = {
         "pull_request_list_stats",
         {"pr_urls": [_PR, _OTHER_PR]},
     ),
+    "ListBranchPullRequests": (
+        pb.ListBranchPullRequestsRequest(branch="feature/login"),
+        "branch_pull_requests",
+        {"branch": "feature/login"},
+    ),
 }
+
+
+class RealGhReached(AssertionError):
+    """A call got past the recorded GitHub functions to ``gh`` itself."""
+
+
+def refuse_real_gh(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Make ``gh`` fail closed; returns the entry points a call reached."""
+    reached: list[str] = []
+    for name in ("_gh", "_run", "_pr_json_write"):
+
+        def refuse(*_args: Any, _name: str = name, **_kwargs: Any) -> Any:
+            reached.append(_name)
+            raise RealGhReached(f"real gh reached through github_resource.{_name}")
+
+        monkeypatch.setattr(github_resource, name, refuse)
+    return reached
 
 
 def record_github_changes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> list[tuple[str, str, str, dict[str, Any]]]:
-    """Each GitHub call a method made: the function, its root, PR and arguments."""
+    """Each GitHub call a method made: the function, its root, PR and arguments.
+
+    Anything that gets past the recorded functions to ``gh`` fails (:func:`refuse_real_gh`).
+    """
+    refuse_real_gh(monkeypatch)
     calls: list[tuple[str, str, str, dict[str, Any]]] = []
     for table in (_GITHUB_CHANGE_CALLS, _QUEUE_CALLS, _STACK_CALLS, _SEARCH_CALLS):
         for function in {name for _request, name, _kwargs in table.values()}:
             if table is _QUEUE_CALLS:
                 module = github_merge_queue
             elif table is _STACK_CALLS:
-                module = github_stack
+                module = github_stack if hasattr(github_stack, function) else github_native_stack
             elif table is _SEARCH_CALLS:
                 module = github_search
             else:
@@ -1035,7 +1070,8 @@ def record_finder_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str,
             calls.append((_function, root, kwargs))
             return {"object": "test"}
 
-        monkeypatch.setattr(github_lookup, function, record)
+        module = github_search if function == "branch_pull_requests" else github_lookup
+        monkeypatch.setattr(module, function, record)
     return calls
 
 
@@ -1100,6 +1136,36 @@ async def test_a_finder_naming_no_usable_url_is_refused_with_nothing_read(
 
     assert (code, message) == (Code.INVALID_ARGUMENT.value, refusal)
     assert finder_calls == []
+
+
+async def test_a_branch_list_naming_no_branch_is_refused_with_nothing_read(
+    tmp_path: Path, finder_calls: list[tuple[str, str, dict[str, Any]]]
+) -> None:
+    """The host refuses a malformed branch itself; the rules are in the input tests."""
+    request = pb.ListBranchPullRequestsRequest(branch="a..b")
+    _messages, code, message = await _answer(
+        _frame(tmp_path, "ListBranchPullRequests", request.SerializeToString(), vouch=_VOUCHED)
+    )
+
+    assert code == Code.INVALID_ARGUMENT.value
+    assert message is not None and message.startswith("branch name must not contain '..'")
+    assert finder_calls == []
+
+
+async def test_a_branch_list_github_cant_answer_is_a_precondition_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unlisted(_root: str, **_kwargs: Any) -> dict[str, Any]:
+        raise PullRequestError("GitHub couldn't list this branch's pull requests. Try again.")
+
+    monkeypatch.setattr(github_search, "branch_pull_requests", unlisted)
+    request = pb.ListBranchPullRequestsRequest(branch="main")
+    _messages, code, message = await _answer(
+        _frame(tmp_path, "ListBranchPullRequests", request.SerializeToString())
+    )
+
+    assert code == Code.FAILED_PRECONDITION.value
+    assert message == "GitHub couldn't list this branch's pull requests. Try again."
 
 
 @pytest.mark.parametrize("method", sorted(_SELECTED_PR_CALLS))
@@ -1171,6 +1237,53 @@ async def test_a_malformed_review_change_is_refused_as_invalid_input_before_gith
 ) -> None:
     request = _MALFORMED_REVIEWS[case]
     method = request.DESCRIPTOR.name.removesuffix("Request")
+    code, reason = await _reason(
+        _frame(tmp_path, method, request.SerializeToString(), vouch=_VOUCHED)
+    )
+
+    assert (code, reason) == (Code.INVALID_ARGUMENT.value, "invalid_input")
+    assert github_changes == []
+
+
+async def test_a_change_the_recorder_skips_reaches_the_failing_gh_not_github(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from omnigent.runner import github_reviews
+
+    real_edit = github_reviews.edit_comment
+    record_github_changes(monkeypatch)
+    monkeypatch.setattr(github_reviews, "edit_comment", real_edit)
+    request, _function, _kwargs = _GITHUB_CHANGE_CALLS["EditComment"]
+
+    code, _refusal = await _reason(
+        _frame(tmp_path, "EditComment", request.SerializeToString(), vouch=_VOUCHED)
+    )
+
+    assert code is not None
+    assert "real gh reached through github_resource._gh" in caplog.text
+
+
+# The review and comment changes that carry Markdown, which GitHub caps at 65,536 characters.
+_BODY_METHODS = (
+    "AddPendingReviewComment",
+    "EditComment",
+    "SubmitPendingReview",
+    "SubmitReview",
+    "SubmitReviewVerdict",
+    "UpdatePendingReviewComment",
+)
+
+
+@pytest.mark.parametrize("method", _BODY_METHODS)
+async def test_a_body_over_githubs_limit_is_refused_as_invalid_input_before_github(
+    tmp_path: Path, method: str, github_changes: list[tuple[str, str, str, dict[str, Any]]]
+) -> None:
+    """The host checks the length (``pr_resource._comment_body``) before it reads or sends."""
+    valid, _function, _kwargs = _GITHUB_CHANGE_CALLS[method]
+    request = type(valid)()
+    request.CopyFrom(valid)
+    request.body = "x" * 65_537
+
     code, reason = await _reason(
         _frame(tmp_path, method, request.SerializeToString(), vouch=_VOUCHED)
     )
@@ -1431,7 +1544,12 @@ async def test_merge_as_an_account_needs_one(
 
 # Each read: a request, the reader method it runs, and the arguments that method gets.
 _READ_CALLS: dict[str, tuple[Any, str, tuple[Any, ...], dict[str, Any]]] = {
-    "GetPullRequest": (pb.GetPullRequestRequest(pr_url=_PR), "github_info", (_SESSION, _PR), {}),
+    "GetPullRequest": (
+        pb.GetPullRequestRequest(pr_url=_PR),
+        "github_info",
+        (_SESSION, _PR),
+        {"account_rights": False},
+    ),
     "ListPullRequestFiles": (
         pb.ListPullRequestFilesRequest(pr_url=_PR, head_sha=_HEAD, base_sha=_BASE),
         "github_changes",
@@ -1612,7 +1730,9 @@ async def test_a_review_read_carries_the_accounts_rights_only_when_the_server_as
         assert comment["reactions"] == [{"content": "HEART", "count": 2}]
 
 
-@pytest.mark.parametrize("case", ["ListReviewThreads", "ListReviewThreadComments"])
+@pytest.mark.parametrize(
+    "case", ["GetPullRequest", "ListReviewThreads", "ListReviewThreadComments"]
+)
 async def test_the_servers_account_rights_reach_the_review_reader(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
@@ -1632,3 +1752,15 @@ async def test_the_servers_account_rights_reach_the_review_reader(
 
     assert code is None, message
     assert calls == [(reader_method, args, {"account_rights": True})]
+
+
+async def test_the_servers_account_rights_reach_the_overview_an_account_change_answers_with(
+    tmp_path: Path, owner_calls: list[tuple[str, str, dict[str, Any]]]
+) -> None:
+    request, function, kwargs = _OWNER_CALLS["SetPullRequestAccount"]
+    _messages, code, message = await _answer(
+        _frame(tmp_path, "SetPullRequestAccount", request.SerializeToString(), account_rights=True)
+    )
+
+    assert code is None, message
+    assert owner_calls == [(function, str(tmp_path.resolve()), {**kwargs, "account_rights": True})]

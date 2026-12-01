@@ -9,6 +9,7 @@ the PR reads that get past the host's scope check. The callers' gates are in
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -465,6 +466,59 @@ async def test_a_non_owners_upload_is_refused_before_any_body_is_read(
     assert host_calls == []
 
 
+_OWNER = "owner@example.com"
+_EDITOR = "editor@example.com"
+_ADMIN = "admin@example.com"
+_ADMIN_NO_GRANT = "admin-no-grant@example.com"
+
+
+def _access() -> dict[str, Any]:
+    """Header sign-in with real grants: the owner, an editor, and admins with read or no grant."""
+    from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
+    from tests.server.routes.test_shell_permission_gate import _StubPermissionStore
+
+    permissions = _StubPermissionStore()
+    permissions.add_grant(_OWNER, _SESSION, LEVEL_OWNER)
+    permissions.add_grant(_EDITOR, _SESSION, LEVEL_EDIT)
+    permissions.add_grant(_ADMIN, _SESSION, LEVEL_READ)
+    for admin in (_ADMIN, _ADMIN_NO_GRANT):
+        permissions.add_admin(admin)
+    provider = UnifiedAuthProvider(source="header", local_single_user=False)
+    return {"auth_provider": provider, "permission_store": permissions}
+
+
+@pytest.mark.parametrize("method", ["SubmitPendingReview", "DeleteComment"])
+@pytest.mark.parametrize(
+    ("caller", "status"),
+    [(_EDITOR, 403), (_ADMIN, 403), (_ADMIN_NO_GRANT, 403), (_OWNER, 200)],
+    ids=["editor", "admin", "admin-without-a-grant", "owner"],
+)
+async def test_only_the_owner_s_review_change_reaches_the_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    host_calls: list[HostWorkspaceCallFrame],
+    method: str,
+    caller: str,
+    status: int,
+) -> None:
+    github_changes = host_tests.record_github_changes(monkeypatch)
+    monkeypatch.setattr(server_prs, "open_store", lambda _conversations: _Store(_linked(_PR)))
+    app = service_tests._server_app(tmp_path, monkeypatch, access=_access())
+    request, function, _kwargs = host_tests._GITHUB_CHANGE_CALLS[method]
+    headers = {"Content-Type": "application/proto", "X-Forwarded-Email": caller}
+
+    response = await _post(app, method, request.SerializeToString(), headers)
+
+    assert response.status_code == status, response.text
+    if status == 403:
+        assert "Only the session's owner" in response.text
+        assert host_calls == []
+        assert github_changes == []
+    else:
+        assert [call.method for call in host_calls] == [method]
+        assert [change[0] for change in github_changes] == [function]
+
+
 async def test_any_other_call_keeps_the_default_read_limit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -508,7 +562,7 @@ _OVERVIEW = {"pr": None, "prs": [{"url": _PR}], "count": 2}
 
 def _get_answers_the_overview(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        WorkspaceReader, "github_info", lambda _self, _session, _url: dict(_OVERVIEW)
+        WorkspaceReader, "github_info", lambda _self, _session, _url, **_kwargs: dict(_OVERVIEW)
     )
 
 
@@ -662,6 +716,7 @@ def _tunnel(
     viewer: PullRequestViewer = PullRequestViewer.VIEWER,
     vouch: Callable[[str], Any] = _no_vouch,
     read_only_code_hosts: tuple[str, ...] = (),
+    overview: Callable[[dict[str, Any], float], Any] = _as_reported,
 ) -> _Tunnel:
     registry = HostRegistry()
     hello = HostHelloFrame(version="t", frame_protocol_version=1, name="ws")
@@ -682,7 +737,7 @@ def _tunnel(
         pull_requests=workspace_api.PullRequestRoute(
             _SESSION,
             vouch=vouch,
-            overview=_as_reported,
+            overview=overview,
             viewer=viewer,
             read_only_code_hosts=read_only_code_hosts,
         ),
@@ -969,7 +1024,9 @@ async def test_only_owner_gated_calls_look_up_the_owner_and_never_on_the_event_l
 ) -> None:
     """With permissions on, the lookup reads the database."""
     monkeypatch.setattr(
-        WorkspaceReader, "github_info", lambda _self, _session, _url: {"pr": None, "prs": []}
+        WorkspaceReader,
+        "github_info",
+        lambda _self, _session, _url, **_kwargs: {"pr": None, "prs": []},
     )
     client = _client(tmp_path, monkeypatch, None)
 
@@ -1269,6 +1326,23 @@ async def test_a_finder_naming_no_url_is_refused_before_the_host(
     assert finder_calls == []
 
 
+async def test_a_branch_list_naming_no_branch_is_refused_before_the_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    host_calls: list[HostWorkspaceCallFrame],
+    finder_calls: list[tuple[str, str, dict[str, Any]]],
+) -> None:
+    client = _client(tmp_path, monkeypatch, _Store(_linked(_PR)))
+
+    with pytest.raises(ConnectError) as refused:
+        await client.list_branch_pull_requests(pb.ListBranchPullRequestsRequest(branch="a..b"))
+
+    assert refused.value.code == Code.INVALID_ARGUMENT
+    assert _failure_reasons(refused.value) == ["invalid_input"]
+    assert host_calls == []
+    assert finder_calls == []
+
+
 @pytest.fixture
 def auto_merges(monkeypatch: pytest.MonkeyPatch) -> list[list[tuple[str, str, str]]]:
     """Each auto-merge batch the host sent: its pull requests, methods and heads."""
@@ -1396,6 +1470,31 @@ async def test_a_malformed_review_change_is_refused_before_the_vouch_as_invalid_
         )
 
     assert refused.value.code == Code.INVALID_ARGUMENT
+    assert _failure_reasons(refused.value) == ["invalid_input"]
+    assert store.reads == 0
+    assert host_calls == []
+
+
+@pytest.mark.parametrize("method", host_tests._BODY_METHODS)
+async def test_a_body_over_githubs_limit_is_refused_before_the_vouch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    host_calls: list[HostWorkspaceCallFrame],
+    method: str,
+) -> None:
+    store = _Store(_linked(_PR))
+    client = _client(tmp_path, monkeypatch, store)
+    valid, _function, _kwargs = host_tests._GITHUB_CHANGE_CALLS[method]
+    request = type(valid)()
+    request.CopyFrom(valid)
+    request.body = "x" * 65_537
+    call = getattr(client, re.sub(r"(?<!^)(?=[A-Z])", "_", method).lower())
+
+    with pytest.raises(ConnectError) as refused:
+        await call(request)
+
+    assert refused.value.code == Code.INVALID_ARGUMENT
+    assert refused.value.message == "A comment can be at most 65536 characters"
     assert _failure_reasons(refused.value) == ["invalid_input"]
     assert store.reads == 0
     assert host_calls == []
@@ -1594,7 +1693,10 @@ async def test_anyone_else_reads_threads_through_the_api_without_the_rights(
     assert (comment["database_id"], comment["can_update"]) == (2**53 - 1, False)
 
 
-@pytest.mark.parametrize("method", ["ListReviewThreads", "ListReviewThreadComments"])
+@pytest.mark.parametrize(
+    "method",
+    ["GetPullRequest", "SetPullRequestAccount", "ListReviewThreads", "ListReviewThreadComments"],
+)
 @pytest.mark.parametrize(
     ("viewer", "asks"),
     [
@@ -1608,11 +1710,14 @@ async def test_the_frame_asks_for_the_accounts_rights_for_the_owner_alone(
 ) -> None:
     """The ask is the server's, in the frame; a request message can't carry it."""
     tunnel = _tunnel(tmp_path, viewer=viewer)
-    request = (
-        pb.ListReviewThreadsRequest(pr_url=_PR)
-        if method == "ListReviewThreads"
-        else pb.ListReviewThreadCommentsRequest(pr_url=_PR, thread_id="PRRT_1", page_token="c")
-    )
+    request = {
+        "GetPullRequest": pb.GetPullRequestRequest(pr_url=_PR),
+        "SetPullRequestAccount": pb.SetPullRequestAccountRequest(pr_url=_PR, account="octocat"),
+        "ListReviewThreads": pb.ListReviewThreadsRequest(pr_url=_PR),
+        "ListReviewThreadComments": pb.ListReviewThreadCommentsRequest(
+            pr_url=_PR, thread_id="PRRT_1", page_token="c"
+        ),
+    }[method]
     call = asyncio.create_task(tunnel.call(method, request))
     await tunnel.frame_sent()
     call.cancel()
@@ -1623,7 +1728,8 @@ async def test_the_frame_asks_for_the_accounts_rights_for_the_owner_alone(
 
 async def test_no_other_pull_request_call_asks_for_the_accounts_rights(tmp_path: Path) -> None:
     tunnel = _tunnel(tmp_path, viewer=PullRequestViewer.OWNER)
-    call = asyncio.create_task(tunnel.call("GetPullRequest", pb.GetPullRequestRequest(pr_url=_PR)))
+    request = pb.ListPullRequestFilesRequest(pr_url=_PR)
+    call = asyncio.create_task(tunnel.call("ListPullRequestFiles", request))
     await tunnel.frame_sent()
     call.cancel()
 
@@ -1634,7 +1740,12 @@ async def test_no_other_pull_request_call_asks_for_the_accounts_rights(tmp_path:
 def test_the_route_takes_the_reader_to_be_the_least_trusted_unless_told() -> None:
     route = workspace_api.PullRequestRoute(_SESSION, vouch=_no_vouch, overview=_as_reported)
     assert route.viewer is PullRequestViewer.VIEWER
-    assert {"ListReviewThreads", "ListReviewThreadComments"} == workspace_api.VIEWER_SHAPED_METHODS
+    assert {
+        "GetPullRequest",
+        "SetPullRequestAccount",
+        "ListReviewThreads",
+        "ListReviewThreadComments",
+    } == workspace_api.VIEWER_SHAPED_METHODS
 
 
 @pytest.mark.parametrize("method", ["ListReviewThreads", "ListReviewThreadComments"])
@@ -1741,7 +1852,7 @@ async def test_the_overview_of_a_pr_on_a_read_only_host_offers_no_changes(
     monkeypatch.setattr(server_prs, "ingest_info", ingest)
     monkeypatch.setattr(server_prs, "answer", lambda info, _stored: dict(info))
     monkeypatch.setattr(
-        WorkspaceReader, "github_info", lambda _self, _session, _url: dict(overview)
+        WorkspaceReader, "github_info", lambda _self, _session, _url, **_kwargs: dict(overview)
     )
     store = None if fault == "no-store" else _Store(stored)
     client = _client(tmp_path, monkeypatch, store, read_only_code_hosts=read_only_code_hosts)
@@ -2085,3 +2196,46 @@ async def test_a_caller_that_leaves_an_image_read_ends_its_call(tmp_path: Path) 
     await stream.aclose()
 
     assert tunnel.host.pending_workspace_calls == {}
+
+
+_HOST_OVERVIEW: dict[str, Any] = {
+    "object": "session.github.info",
+    "pr": {"number": 42, "comments": [{"id": "IC_1", "database_id": 501, "can_update": True}]},
+}
+
+
+async def _overview_through(tmp_path: Path, viewer: PullRequestViewer) -> dict[str, Any]:
+    """GetPullRequest's answer from a host that sends its account's rights unasked."""
+
+    async def with_server_list(payload: dict[str, Any], _sent_at: float) -> dict[str, Any]:
+        return {**payload, "prs": ["the server's list"]}
+
+    tunnel = _tunnel(tmp_path, viewer=viewer, overview=with_server_list)
+    call = asyncio.create_task(tunnel.call("GetPullRequest", pb.GetPullRequestRequest(pr_url=_PR)))
+    await tunnel.frame_sent()
+    answer = pb.GetPullRequestResponse(payload=payload_struct(_HOST_OVERVIEW))
+    deliver_workspace_reply(
+        tunnel.host,
+        HostWorkspaceReplyFrame(
+            request_id=tunnel.sent[0].request_id, message=answer.SerializeToString(), done=True
+        ),
+    )
+    return payload_dict((await call).payload)
+
+
+async def test_the_owner_reads_the_overview_with_the_host_accounts_rights(tmp_path: Path) -> None:
+    overview = await _overview_through(tmp_path, PullRequestViewer.OWNER)
+    assert overview["prs"] == ["the server's list"]
+    assert overview["pr"]["comments"] == _HOST_OVERVIEW["pr"]["comments"]
+
+
+@pytest.mark.parametrize("viewer", [PullRequestViewer.EDITOR, PullRequestViewer.VIEWER])
+async def test_anyone_elses_overview_has_the_servers_list_and_no_rights(
+    tmp_path: Path, viewer: PullRequestViewer
+) -> None:
+    """GetPullRequest is the owner's alone today; were it not, this is what anyone else sees."""
+    overview = await _overview_through(tmp_path, viewer)
+    assert overview["prs"] == ["the server's list"]
+    [comment] = overview["pr"]["comments"]
+    assert (comment["id"], comment["database_id"], comment["can_update"]) == ("IC_1", 501, False)
+    assert overview["owner_only_changes"] is True

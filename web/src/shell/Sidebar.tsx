@@ -18,6 +18,8 @@ import { GridSidebar } from "@/grid/GridWorkspace";
 import { GridDropTargets, SPLIT_EDGES, type GridDropTarget } from "@/grid/GridDropTargets";
 import { gridSessionIds, splitGrid } from "@/grid/gridLayout";
 import { getCurrentUserId } from "@/lib/identity";
+import { withBasePath } from "@/lib/basePath";
+import { sessionIdAtPath } from "@/lib/sessionRoutes";
 import { switchSessionBeforeNavigate } from "@/lib/warmSessionSwitch";
 import { PinCapacityContext, SidebarConfigContext } from "@/lib/sidebarConfig";
 import {
@@ -140,13 +142,19 @@ import { useIsMutating, useQueries, useQueryClient } from "@tanstack/react-query
 import { PIN_WRITE_MUTATION_KEY } from "@/lib/sessionListCache";
 import {
   canFlagUnread,
-  isConversationMuted,
   isInMutedProject,
   isSessionMuted,
   showsUnreadFor,
   useMutedProjects,
 } from "@/lib/sessionMute";
-import { Link, useLocation, useNavigate, useParams, useRebasePath } from "@/lib/routing";
+import {
+  Link,
+  ScopedStableNavigation,
+  useLocation,
+  useNavigate,
+  useParams,
+  useRebasePath,
+} from "@/lib/routing";
 import { SidebarHeaderActions, SidebarSearchButton } from "./SidebarHeaderActions";
 import omnigentWordmark from "@/assets/omnigent-wordmark.svg";
 import { Button } from "@/components/ui/button";
@@ -255,7 +263,7 @@ import {
 } from "./sidebarViewCommands";
 import { unpinWithUndo } from "./unpinUndoToast";
 import { useArchivePrompt } from "./ArchivePrompt";
-import { useSessionActions } from "./useSessionActions";
+import { SessionActionsProvider, useSessionActions } from "./useSessionActions";
 import {
   useBulkSessionPaletteCommands,
   useSessionSelectionPaletteCommands,
@@ -277,13 +285,13 @@ import { hasSessionDraft, useHasSessionDraft, useSessionDraftIds } from "@/lib/s
 import { useOptimisticTitle } from "@/lib/optimisticTitles";
 import { withUnreadState, type SessionState } from "@/hooks/useSessionState";
 import { useSessionBadgeStates } from "@/hooks/useSessionBadgeStates";
+import { useSessionIndicatorState } from "@/hooks/useSessionIndicatorState";
 import { useChatStore } from "@/store/chatStore";
 import {
   isConversationUnseen,
   isExplicitlyUnread,
   markConversationRead,
   markConversationUnread,
-  useConversationReadState,
   useReadStateSnapshot,
   useUnseenTick,
 } from "@/hooks/useUnseenConversations";
@@ -336,6 +344,7 @@ import {
 } from "@/lib/sidebarViewPreferences";
 import { ExtensionPrimaryNavigation } from "@/extensions/ExtensionPrimaryNavigation";
 import { PrimaryNavLink } from "@/shell/PrimaryNavLink";
+import { GadgetSidebarNav, useFullScreenGadgetId } from "@/gadgets/ui/GadgetSidebarNav";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useExtensions } from "@/extensions/ExtensionProvider";
 import { extensionPathParts, resolveExtensionPageFromPath } from "@/extensions/catalog";
@@ -542,6 +551,20 @@ function useStableCallback<A extends unknown[], R>(fn: (...args: A) => R): (...a
   return useCallback((...args: A) => ref.current(...args), []);
 }
 
+// Keep the previous array while a recompute holds the same elements, so a
+// context value derived from it doesn't change on unrelated row updates.
+function useStableArray<T>(next: T[]): T[] {
+  const ref = useRef(next);
+  const previous = ref.current;
+  if (
+    previous !== next &&
+    (previous.length !== next.length || next.some((item, index) => item !== previous[index]))
+  ) {
+    ref.current = next;
+  }
+  return ref.current;
+}
+
 function SidebarRowDataProvider({
   projectNamesById,
   projectIconsById,
@@ -578,7 +601,9 @@ function SidebarRowDataProvider({
                   <RowActivationContext.Provider value={onActivate}>
                     <SessionReorderContext.Provider value={onReorder}>
                       <NestMoveContext.Provider value={nestMoves}>
-                        {children}
+                        <ScopedStableNavigation>
+                          <SessionActionsProvider>{children}</SessionActionsProvider>
+                        </ScopedStableNavigation>
                       </NestMoveContext.Provider>
                     </SessionReorderContext.Provider>
                   </RowActivationContext.Provider>
@@ -662,6 +687,7 @@ function useActiveNavItem(): {
   isCanvasPage: boolean;
   isTasksPage: boolean;
   isWorkflowsPage: boolean;
+  isGadgetPage: boolean;
   isUsagePage: boolean;
   activeExtensionPageId: string | null;
   newSessionProjectName: string | null;
@@ -687,6 +713,8 @@ function useActiveNavItem(): {
   // Likewise /workflows (list) and /workflows/:workflowId (a workflow's page).
   const isWorkflowsPage =
     !isExtensionRoute && (leaf === "workflows" || segments.at(-2) === "workflows");
+  // /gadget (list), /gadget/new and /gadget/:gadgetId.
+  const isGadgetPage = !isExtensionRoute && (leaf === "gadget" || segments.at(-2) === "gadget");
   const isUsagePage = !isExtensionRoute && leaf === "usage";
   const activeExtensionPageId =
     resolveExtensionPageFromPath(extensions, location.pathname)?.page.id ?? null;
@@ -701,6 +729,7 @@ function useActiveNavItem(): {
     !isCanvasPage &&
     !isTasksPage &&
     !isWorkflowsPage &&
+    !isGadgetPage &&
     !isUsagePage &&
     !isExtensionRoute;
   const searchParams = new URLSearchParams(location.search);
@@ -718,6 +747,7 @@ function useActiveNavItem(): {
     isCanvasPage,
     isTasksPage,
     isWorkflowsPage,
+    isGadgetPage,
     isUsagePage,
     activeExtensionPageId,
     newSessionProjectName,
@@ -864,7 +894,10 @@ function inboxBadgeLabel(count: number, incomplete: boolean, capped: boolean): s
   return incomplete ? `${label}; more automations not yet checked` : label;
 }
 
-function isPlainPrimaryClick(event: MouseEvent<HTMLAnchorElement>): boolean {
+const BROWSER_DETACH_WAIT_MS = 2000;
+const replayedSidebarClicks = new WeakSet<Event>();
+
+function isPlainPrimaryClick(event: MouseEvent<HTMLElement>): boolean {
   return (
     !event.defaultPrevented &&
     event.button === 0 &&
@@ -1023,6 +1056,106 @@ function SidebarImpl({
     setHasScrolled((node?.scrollTop ?? 0) > 0);
   }, []);
 
+  const rebasePath = useRebasePath();
+  const pendingNavigation = useRef<{ element: HTMLElement; restore: () => void } | null>(null);
+  useEffect(
+    () => () => {
+      const request = pendingNavigation.current;
+      pendingNavigation.current = null;
+      request?.element.removeAttribute("data-browser-pending");
+      request?.restore();
+    },
+    [],
+  );
+  const deferBrowserNavigation = useStableCallback(async (event: MouseEvent<HTMLElement>) => {
+    if (
+      replayedSidebarClicks.has(event.nativeEvent) ||
+      !isPlainPrimaryClick(event) ||
+      !(event.target instanceof Element)
+    )
+      return;
+    const clicked = event.target;
+    if (clicked.closest("[data-section-toggle]")) return;
+    const element = clicked.closest<HTMLElement>("a[href], [data-sidebar-href]");
+    const anchorHref = element?.getAttribute("href");
+    const href = anchorHref ?? element?.dataset.sidebarHref;
+    if (
+      !element ||
+      !href ||
+      href.startsWith("#") ||
+      element.matches('a[download], a[target]:not([target="_self"])')
+    )
+      return;
+    const url = new URL(anchorHref ? href : withBasePath(rebasePath(href)), window.location.href);
+    if (url.origin !== window.location.origin) return;
+    const previous = pendingNavigation.current;
+    previous?.element.removeAttribute("data-browser-pending");
+    pendingNavigation.current = null;
+    if (url.pathname === window.location.pathname) {
+      previous?.restore();
+      return;
+    }
+    const bridge = window as unknown as {
+      omnigentDesktop?: { browserSetActive?: (id: string | null) => Promise<unknown> };
+    };
+    const setActive = bridge.omnigentDesktop?.browserSetActive;
+    const viewId = document
+      .querySelector("[data-native-browser-view]")
+      ?.getAttribute("data-native-browser-view");
+    if (!setActive || !viewId) return;
+    const replay = new window.MouseEvent("click", event.nativeEvent);
+    event.preventDefault();
+    event.stopPropagation();
+    const source = window.location.pathname;
+    const sourceSessionId = sessionIdAtPath(source, rebasePath);
+    const request = {
+      element,
+      restore: () => {
+        void Promise.resolve()
+          .then(() => {
+            const pathname = window.location.pathname;
+            const sameOwner =
+              pathname === source ||
+              (sourceSessionId !== null &&
+                sessionIdAtPath(pathname, rebasePath) === sourceSessionId);
+            if (
+              sameOwner &&
+              !pendingNavigation.current &&
+              document
+                .querySelector("[data-native-browser-view]")
+                ?.getAttribute("data-native-browser-view") === viewId
+            )
+              return setActive(viewId);
+            return undefined;
+          })
+          .catch((error) => console.warn("[Sidebar] native browser restore failed:", error));
+      },
+    };
+    pendingNavigation.current = request;
+    element.dataset.browserPending = "";
+    await new Promise<void>((resolve) => {
+      const timer = window.setTimeout(resolve, BROWSER_DETACH_WAIT_MS);
+      const finish = () => {
+        window.clearTimeout(timer);
+        resolve();
+      };
+      void Promise.resolve()
+        .then(() => setActive(null))
+        .then(finish, (error) => {
+          console.warn("[Sidebar] native browser detach failed:", error);
+          finish();
+        });
+    });
+    if (pendingNavigation.current !== request) return;
+    pendingNavigation.current = null;
+    element.removeAttribute("data-browser-pending");
+    if (window.location.pathname === source && clicked.isConnected) {
+      replayedSidebarClicks.add(replay);
+      clicked.dispatchEvent(replay);
+    }
+    request.restore();
+  });
+
   // Row-Link click handler. The Link navigates natively (so modifier/middle
   // clicks open tabs); we only close the drawer on a plain primary click on
   // mobile. Stable identity (useStableCallback) so it doesn't defeat the row memo.
@@ -1030,6 +1163,10 @@ function SidebarImpl({
     if (!isPlainPrimaryClick(e)) return;
     if (isMobileViewport() && !isSideBySideSidebarViewport()) onClose();
   });
+  // onOpen is optional (the sidebar renders standalone in tests), so fall back to
+  // a no-op rather than widening the child's contract. Stable so the memoized
+  // header actions skip the sidebar's re-renders.
+  const toggleSidebar = useStableCallback(() => (peek ? onOpen?.() : onClose()));
   // A search result that opens its row closes the phone's menu, as a section link does.
   const onSearchNavigate = useStableCallback(() => {
     if (isMobileViewport() && !isSideBySideSidebarViewport()) onClose();
@@ -1037,16 +1174,20 @@ function SidebarImpl({
 
   // Which top-level nav button to highlight for the current route.
   const {
-    isNewChatPage,
+    isNewChatPage: isNewChatRoute,
     isInboxPage,
     isCanvasPage,
     isTasksPage,
     isWorkflowsPage,
+    isGadgetPage,
     isUsagePage,
     activeExtensionPageId,
     newSessionProjectName,
     projectHomeName,
   } = useActiveNavItem();
+  // A gadget filling the screen beside New session is what the sidebar marks, not New session.
+  const fullScreenGadgetId = useFullScreenGadgetId();
+  const isNewChatPage = isNewChatRoute && fullScreenGadgetId === null;
   const navigate = useNavigate();
   const projectKanban = useProjectKanbanEnabled();
   const openProjectHome = useStableCallback((projectName: string) => {
@@ -1323,6 +1464,7 @@ function SidebarImpl({
       <aside
         ref={sidebarInertRef}
         aria-label="Conversations"
+        onClickCapture={deferBrowserNavigation}
         onAnimationEnd={(event) => {
           if (event.target === event.currentTarget) setPeekInteractive(true);
         }}
@@ -1347,6 +1489,7 @@ function SidebarImpl({
           // shell, where it pushes the card below the traffic lights
           // (see the [data-electron-mac] rules in index.css).
           "conversations-sidebar flex flex-col md:bg-card md:select-none",
+          "[&_[data-browser-pending]]:bg-[var(--sidebar-active)] [&_[data-browser-pending]]:text-[var(--sidebar-active-foreground)]",
           nativeSidebarSurface ? "omnigent-native-sidebar-surface" : "omnigent-sidebar-panel",
           !isElectronShell() && !nativeSidebarSurface && (open || peek) && "md:pl-1",
           // Mobile (default): a fixed drawer that slides in via translate-x
@@ -1497,9 +1640,7 @@ function SidebarImpl({
                 // Side by side, the chat stays in view with no dismiss strip,
                 // so the collapse toggle is the tap-to-close affordance.
                 showMobileToggle={sideBySide}
-                // onOpen is optional (the sidebar renders standalone in tests), so
-                // fall back to a no-op rather than widening the child's contract.
-                onToggle={peek ? () => onOpen?.() : onClose}
+                onToggle={toggleSidebar}
                 onOpenSearch={onOpenSearch}
                 showSettings={false}
               />
@@ -1654,6 +1795,7 @@ function SidebarImpl({
                   )}
                 </Link>
               </Button>
+              <GadgetSidebarNav active={isGadgetPage} onNavigate={onNavClick} />
               {canvasEnabled && (
                 <PrimaryNavLink
                   to={navDestinations.canvas.to}
@@ -3172,19 +3314,28 @@ function ConversationList({
     moveToNest.mutate({ id, destination });
   });
   const canJoinNests = serverInfo !== "loading" && serverInfo.sibling_sessions === true;
+  // Every row reads this context, so it must not change when an unrelated row
+  // does (a background turn edge): keep the destinations array while its rows are the same.
+  const ownedNestRows = useStableArray(
+    useMemo(
+      () =>
+        allConversations.filter(
+          (row) => row.family && !row.archived && isOwnedByViewer(row, viewerId),
+        ),
+      [allConversations, viewerId],
+    ),
+  );
   const nestMoveValue = useMemo(
     () =>
       nestMovesSupported
         ? {
-            destinations: allConversations.filter(
-              (row) => row.family && !row.archived && isOwnedByViewer(row, viewerId),
-            ),
+            destinations: ownedNestRows,
             move: moveNest,
             canJoin: canJoinNests,
             saving: moveToNest.isPending,
           }
         : null,
-    [nestMovesSupported, allConversations, viewerId, moveNest, canJoinNests, moveToNest.isPending],
+    [nestMovesSupported, ownedNestRows, moveNest, canJoinNests, moveToNest.isPending],
   );
   // The session currently being dragged (id + source project + pinned state), or
   // null. Set on drag start, cleared on end/cancel; drives the DragOverlay
@@ -3759,60 +3910,75 @@ function ConversationList({
     ) : undefined;
   // The filter stays reachable while bulk-selecting; switching scope just exits
   // selection. Only the "select" entry point hides, being already active.
-  const selectSessionsButton = (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-xs"
-          aria-label={SELECT_SESSIONS.menuLabel}
-          data-testid="toggle-selection-mode"
-          className="text-muted-foreground mobile-touch-target"
-          onClick={(event) => {
-            event.stopPropagation();
-            onEnterSelectionMode("sessions");
-          }}
-        >
-          <ListChecksIcon className="size-3.5" />
-        </Button>
-      </TooltipTrigger>
-      <TooltipContent side="bottom">{SELECT_SESSIONS.menuLabel}</TooltipContent>
-    </Tooltip>
-  );
-  // A unified selection puts "Select sessions" on the Projects header instead.
-  const sessionsHeaderActions = !selectionMode ? (
-    <div className="flex items-center gap-0.5">
+  // Memoized, as is the header below: the list re-renders on every row update (a
+  // background turn edge), and the same element lets React skip these buttons.
+  const selectSessionsButton = useMemo(
+    () => (
       <Tooltip>
         <TooltipTrigger asChild>
           <Button
-            asChild
+            type="button"
             variant="ghost"
             size="icon-xs"
-            aria-label="New session"
-            data-testid="sessions-new-session"
+            aria-label={SELECT_SESSIONS.menuLabel}
+            data-testid="toggle-selection-mode"
             className="text-muted-foreground mobile-touch-target"
+            onClick={(event) => {
+              event.stopPropagation();
+              onEnterSelectionMode("sessions");
+            }}
           >
-            <Link
-              to="/"
-              componentId="sidebar.sessions_new_chat"
-              onClick={(event) => {
-                event.stopPropagation();
-                onActiveTabChange("mine");
-                onRowClick(event);
-              }}
-            >
-              <MessageCirclePlusIcon className="size-3.5" />
-            </Link>
+            <ListChecksIcon className="size-3.5" />
           </Button>
         </TooltipTrigger>
-        <TooltipContent side="bottom" shortcut={newSessionShortcutKeys()}>
-          New session
-        </TooltipContent>
+        <TooltipContent side="bottom">{SELECT_SESSIONS.menuLabel}</TooltipContent>
       </Tooltip>
-      {selectEntry.sessionsHeaderButton && selectSessionsButton}
-    </div>
-  ) : undefined;
+    ),
+    [onEnterSelectionMode],
+  );
+  // A unified selection puts "Select sessions" on the Projects header instead.
+  const sessionsHeaderActions = useMemo(
+    () =>
+      !selectionMode ? (
+        <div className="flex items-center gap-0.5">
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                asChild
+                variant="ghost"
+                size="icon-xs"
+                aria-label="New session"
+                data-testid="sessions-new-session"
+                className="text-muted-foreground mobile-touch-target"
+              >
+                <Link
+                  to="/"
+                  componentId="sidebar.sessions_new_chat"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onActiveTabChange("mine");
+                    onRowClick(event);
+                  }}
+                >
+                  <MessageCirclePlusIcon className="size-3.5" />
+                </Link>
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="bottom" shortcut={newSessionShortcutKeys()}>
+              New session
+            </TooltipContent>
+          </Tooltip>
+          {selectEntry.sessionsHeaderButton && selectSessionsButton}
+        </div>
+      ) : undefined,
+    [
+      selectionMode,
+      onActiveTabChange,
+      onRowClick,
+      selectEntry.sessionsHeaderButton,
+      selectSessionsButton,
+    ],
+  );
   const sessionsFilterMenu = (
     <SessionFilterMenu
       value={activeTab}
@@ -4507,6 +4673,7 @@ function SectionHeader({
       }}
       data-project-order-name={headerDrag ? title : undefined}
       type="button"
+      data-sidebar-href={onActivate ? projectHomePath(title) : undefined}
       aria-expanded={!collapsed}
       aria-current={active ? "page" : undefined}
       onClick={(event) => {
@@ -4711,7 +4878,8 @@ function FilterMenuSub({
   );
 }
 
-function SessionFilterMenu({
+// Memoized: the list owner re-renders on every row update, which never changes the menu.
+const SessionFilterMenu = memo(function SessionFilterMenu({
   value,
   onChange,
   multiUser,
@@ -4862,7 +5030,7 @@ function SessionFilterMenu({
       )}
     </DropdownMenu>
   );
-}
+});
 
 function ProjectHeaderActions({
   hostId,
@@ -6507,42 +6675,11 @@ function ConversationRowImpl({
   const isProvisionalLabel =
     pendingTitle === null && conversation.title == null && optimisticTitle !== undefined;
   const hasDraft = useHasSessionDraft(conversation.id);
-  // A write for another conversation leaves this primitive snapshot unchanged,
-  // so useSyncExternalStore skips the heavy row render.
-  const readState = useConversationReadState(
-    conversation.id,
-    conversation.updated_at,
-    conversation.status,
+  const { sessionState, unread, hasUnseenMessages, isMuted } = useSessionIndicatorState(
+    conversation,
+    isActive,
   );
-  // Explicit unread overrides active-row suppression; running turns remain
-  // hidden through readState.unseen. Muting hides the dot without marking read.
-  useMutedProjects();
-  const isMuted = isConversationMuted(conversation);
-  const unread = readState.unseen && (!isActive || readState.explicitlyUnread);
-  const hasUnseenMessages = showsUnreadFor(conversation, unread);
   const canMarkUnread = !unread;
-  // Approvals, turns and failures outrank the unread dot without clearing read
-  // state; background work alone yields to it.
-  const badgeConversations = useMemo(() => [conversation], [conversation]);
-  const [derivedState] = useSessionBadgeStates(badgeConversations);
-  const badgeState = withUnreadState(derivedState, hasUnseenMessages);
-  // The bound session's launch/relaunch window: a send is in flight (local
-  // status "streaming") or the runner is auto-creating the PTY
-  // (`terminalPending`), but the server hasn't confirmed `running` yet — a
-  // cold boot, or a send waking a disconnected runner. Without this the row
-  // shows nothing while the session is visibly "Starting up…" in the chat.
-  // Only the bound (open) conversation has this store state; other rows read
-  // false, and the server-derived states above win once they land.
-  const isStartingUp = useChatStore(
-    (s) => s.conversationId === conversation.id && (s.status === "streaming" || s.terminalPending),
-  );
-  // A send waking the session shows its startup spinner over background work.
-  const sessionState =
-    badgeState?.kind === "awaiting" || (badgeState?.kind === "running" && !badgeState.background)
-      ? badgeState
-      : isStartingUp
-        ? { kind: "starting" as const }
-        : badgeState;
   // Drafts share the row's trailing indicator slot, but the active session's
   // composer already makes its draft visible. Live session state wins while
   // present; otherwise only an inactive row needs the draft marker.
