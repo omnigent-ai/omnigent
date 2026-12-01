@@ -141,6 +141,10 @@ SIDE_CHAT_LABEL_KEY = "omnigent.side_chat"
 # Server-owned routing ancestry; it does not require a workspace or own a runner.
 SIDE_CHAT_SOURCE_LABEL_KEY = "omnigent.side_chat.source_id"
 
+# Server-owned: "<slack link id>:<thread ts>" for the session that answers one Slack
+# thread. It may reply only in that thread, so clients can't set it and forks drop it.
+SLACK_RESPONDER_LABEL_KEY = "omnigent.slack_responder"
+
 # Items a generic side chat copies from its parent get ids starting with the side
 # chat's own first 12 id characters, so any device can hide exactly that history.
 # A side chat's own items get random ids, which match by chance once in 16**12.
@@ -289,6 +293,7 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     CLOSED_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    SLACK_RESPONDER_LABEL_KEY,
     _SANDBOX_REPO_LABEL_KEY,
     _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY,
     # A truncated fork's newest item differs; its next append recomputes it.

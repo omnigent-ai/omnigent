@@ -16,7 +16,11 @@ from omnigent.server.role_side_chat import (
     refuse_role_side_chat_message,
     role_side_chat_of,
 )
-from omnigent.stores.conversation_store import SIDE_CHAT_SOURCE_LABEL_KEY
+from omnigent.server.slack_responder import calling_responder_lineage
+from omnigent.stores.conversation_store import (
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+    SLACK_RESPONDER_LABEL_KEY,
+)
 
 PROJECT = "a" * 32
 LEAD, PM, OTHER = "1" * 32, "2" * 32, "3" * 32
@@ -103,3 +107,29 @@ def test_refusals_spare_the_role_and_lead_targets() -> None:
         refuse_role_side_chat_message(_request("5" * 32), target, **stores)
     with pytest.raises(OmnigentError, match="may message only"):
         refuse_role_side_chat_message(_request("5" * 32), OTHER, **stores)
+
+
+RESPONDER = "9" * 32
+RESPONDER_SESSIONS = _Conversations(
+    *SESSIONS.rows.values(),
+    _session(RESPONDER, labels={SLACK_RESPONDER_LABEL_KEY: f"{'b' * 32}:1790000001.000100"}),
+    _session("c" * 32, parent_conversation_id=RESPONDER),  # its sub-agent
+    _side_chat("d" * 32, RESPONDER),  # a side chat of it
+)
+
+
+@pytest.mark.parametrize("caller", [RESPONDER, "c" * 32, "d" * 32])
+def test_a_slack_responder_reads_and_asks_the_lead_but_writes_nothing(caller: str) -> None:
+    stores = {"user_id": None, "conversations": RESPONDER_SESSIONS, "projects": _Projects()}
+    found = calling_responder_lineage(_request(caller), RESPONDER_SESSIONS)
+    assert found is not None
+    assert (found.session_id, found.thread_ts) == (RESPONDER, "1790000001.000100")
+    with pytest.raises(OmnigentError, match="refused for a Slack thread's responder"):
+        refuse_role_side_chat(_request(caller), action="Creating tickets", **stores)
+    refuse_role_side_chat_message(_request(caller), LEAD, **stores)
+    for target in (PM, OTHER, RESPONDER):
+        with pytest.raises(OmnigentError, match="may message only the project's Lead"):
+            refuse_role_side_chat_message(_request(caller), target, **stores)
+    # Sessions outside a responder's lineage are untouched.
+    assert calling_responder_lineage(_request(OTHER), RESPONDER_SESSIONS) is None
+    refuse_role_side_chat(_request(OTHER), action="Creating tickets", **stores)

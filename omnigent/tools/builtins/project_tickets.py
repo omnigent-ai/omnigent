@@ -1079,11 +1079,11 @@ class ReplyInSlack(BaseModel):
 class SysSlackReplyTool(_TicketTool):
     tool_name = "sys_slack_reply"
     help_text = (
-        "As the project's Lead, reply in a Slack thread this project was asked in through "
-        "its linked channel. The reply is queued and posted as @omni by the channel "
-        "watcher on its next run. Use it only for threads you were handed; it can't start "
-        "new threads or post anywhere else. Pass needs_response=true only when you need the "
-        "thread's author to answer you."
+        "As a Slack thread's responder, or the project's Lead, reply in a Slack thread this "
+        "project was asked in through its linked channel. The reply is queued and posted as "
+        "@omni by the channel watcher on its next run. Use it only for the thread you were "
+        "handed; it can't start new threads or post anywhere else. Pass needs_response=true "
+        "only when you need the thread's author to answer you."
     )
     arguments = ReplyInSlack
 

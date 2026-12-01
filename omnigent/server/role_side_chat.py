@@ -17,6 +17,7 @@ from omnigent.entities.project import PROJECT_IDENTITY_LABEL_KEY, Project
 from omnigent.entities.project_routing import LEAD_IDENTITY_ID, LEAD_NAME
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.server.slack_responder import SlackResponder, calling_responder_lineage
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import SIDE_CHAT_SOURCE_LABEL_KEY
 from omnigent.stores.project_store import ProjectStore
@@ -137,6 +138,12 @@ def refuse_role_side_chat(
     """
     if projects is None or ORCHESTRATION_SOURCE_HEADER not in request.headers:
         return
+    if calling_responder_lineage(request, conversations) is not None:
+        raise OmnigentError(
+            f"{action} is refused for a Slack thread's responder. Ask the project's Lead "
+            'with sys_session_message(session_id="lead") and say what the person wants.',
+            code=ErrorCode.FORBIDDEN,
+        )
     found = role_side_chat_of(
         request, user_id=user_id, conversations=conversations, projects=projects
     )
@@ -165,10 +172,18 @@ def refuse_role_side_chat_message(
     """
     if projects is None or ORCHESTRATION_SOURCE_HEADER not in request.headers:
         return
+    target = normalize_uuid(target_id)
+    responder = calling_responder_lineage(request, conversations)
+    if responder is not None:
+        if target not in _responder_leads(responder, conversations, projects, user_id):
+            raise OmnigentError(
+                "A Slack thread's responder may message only the project's Lead.",
+                code=ErrorCode.FORBIDDEN,
+            )
+        return
     found = role_side_chat_of(
         request, user_id=user_id, conversations=conversations, projects=projects
     )
-    target = normalize_uuid(target_id)
     if found is None or target in {found.role_session_id, found.lead_session_id}:
         return
     raise OmnigentError(
@@ -176,3 +191,21 @@ def refuse_role_side_chat_message(
         f"(session {found.role_session_id}) or the Lead.",
         code=ErrorCode.FORBIDDEN,
     )
+
+
+def _responder_leads(
+    responder: SlackResponder,
+    conversations: ConversationStore,
+    projects: ProjectStore,
+    user_id: str | None,
+) -> set[str]:
+    """The Lead session a responder may message: its project's main session."""
+    session = conversations.get_conversation(responder.session_id)
+    project = (
+        projects.get(session.project_id, user_id=user_id)
+        if session is not None and session.project_id
+        else None
+    )
+    if project is None or not project.main_session_id:
+        return set()
+    return {normalize_uuid(project.main_session_id)}

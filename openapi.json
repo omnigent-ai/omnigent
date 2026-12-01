@@ -28423,7 +28423,7 @@
     },
     "/v1/projects/{project_id}/slack/replies": {
       "post": {
-        "description": "As the project's Lead, answer in a Slack thread the project was asked in.\n\nThe thread's author is tagged only when the reply sets `needs_response`, at most\nonce per new request; every reply ends with an italic \"via <project> \u00b7 Lead\" footer.",
+        "description": "As a thread's responder, or the project's Lead, answer in a Slack thread.\n\nA responder replies only in the thread it was started for; the Lead may still\nanswer threads it was handed before responders. The thread's author is tagged\nonly when the reply sets `needs_response`, at most once per new request; every\nreply ends with an italic \"via <project> \u00b7 Lead\" footer.",
         "operationId": "reply_in_slack_v1_projects__project_id__slack_replies_post",
         "parameters": [
           {
@@ -38648,7 +38648,7 @@
     },
     "/v1/slack-relay/{binding_id}/events": {
       "post": {
-        "description": "Hand new Slack messages to the project's Lead, then advance the cursor.\n\nBots, system messages and the project's own replies are dropped. Repeats\nare skipped. If the Lead can't be reached nothing is recorded, so the\nwatcher keeps its cursor and the next run sends them again.",
+        "description": "Hand new Slack messages to each thread's responder, then advance the cursor.\n\nA thread's first message starts its responder session; later ones reach the\nsame session. Bots, system messages and the project's own replies are dropped.\nRepeats are skipped. If a responder can't be reached nothing is recorded, so\nthe watcher keeps its cursor and the next run sends them again.",
         "operationId": "slack_relay_events_v1_slack_relay__binding_id__events_post",
         "parameters": [
           {

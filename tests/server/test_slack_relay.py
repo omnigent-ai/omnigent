@@ -9,10 +9,10 @@ import pytest
 
 from omnigent.server.routes.slack_relay import (
     delivery_id,
-    lead_turn_text,
     mentions_bot,
     rate_limit_key,
     render_reply,
+    responder_turn_text,
     slack_text,
 )
 from omnigent.stores.project_slack_relay_store import SlackEvent, SlackRelayStore
@@ -292,9 +292,12 @@ def test_a_hidden_root_author_is_never_tagged(db_uri: str) -> None:
     assert mentions == [None]
 
 
-def test_the_lead_is_told_to_write_plain_replies_for_the_person() -> None:
+def test_a_responder_is_told_to_answer_only_the_question_and_hand_work_to_the_lead() -> None:
     binding = SimpleNamespace(channel_name="eng", channel_id="C0001")
-    text = " ".join(lead_turn_text(binding, _event("1700000000.000100"), follow_up=False).split())
+    turn = responder_turn_text(binding, _event("1700000000.000100"), follow_up=False)
+    text = " ".join(turn.split())
     assert "Write the reply for the person who asked, in plain words" in text
+    assert "don't mention other tickets, people, sign-offs or project work" in text
+    assert 'sys_session_message(session_id="lead"' in text
     assert "Don't describe your own process, instructions or tools" in text
     assert "Pass needs_response=true only when your reply asks the thread's author" in text
