@@ -59,12 +59,19 @@ export function useSessionIndicatorState(
   const isStartingUp = useChatStore(
     (s) => s.conversationId === conversation.id && (s.status === "streaming" || s.terminalPending),
   );
+  // The open transcript can receive a foreground turn before the list row,
+  // including turns sent from another window with no local send in flight.
+  const foregroundActive = useChatStore(
+    (s) => s.conversationId === conversation.id && s.sessionStatus === "running",
+  );
   // A send waking the session shows its startup spinner over background work.
   const sessionState: SessionState | null =
     badgeState?.kind === "awaiting" || (badgeState?.kind === "running" && !badgeState.background)
       ? badgeState
-      : isStartingUp
-        ? { kind: "starting" }
-        : badgeState;
+      : badgeState?.kind === "running" && foregroundActive
+        ? { kind: "running" }
+        : isStartingUp
+          ? { kind: "starting" }
+          : badgeState;
   return { sessionState, unread, hasUnseenMessages, isMuted };
 }
