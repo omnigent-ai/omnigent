@@ -357,6 +357,25 @@ def session_has_live_process(session_id: str, *, config_dir: Path | None = None)
     return next(_live_session_records(session_id, config_dir), None) is not None
 
 
+def session_working(session_id: str, *, config_dir: Path | None = None) -> bool:
+    """Whether a live interactive Claude process reports *session_id* mid-turn.
+
+    :param session_id: Claude session uuid, matched case-insensitively.
+    :param config_dir: Explicit Claude config dir override (tests).
+    :returns: ``True`` when its status is ``busy`` or ``waiting``; ``False``
+        when it is idle, no live process has it open, or the registry cannot be read.
+    """
+    for _pid, record in _live_session_records(session_id, config_dir):
+        status = record.get("status")
+        if (
+            record.get("kind") == "interactive"
+            and isinstance(status, str)
+            and _STATUS_TO_RUNNER.get(status) == RUNNING
+        ):
+            return True
+    return False
+
+
 def session_pids(session_id: str, *, config_dir: Path | None = None) -> list[int]:
     """Return the live Claude processes the registry names for *session_id*.
 
