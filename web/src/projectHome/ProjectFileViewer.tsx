@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { ArrowLeftIcon, Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { ESC_KEY, KeyboardShortcutTooltip } from "@/components/KeyboardShortcut";
@@ -8,9 +8,11 @@ import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
 import { getProjectFile, OPEN_PROJECT_FILE_EVENT } from "@/lib/projectTicketsApi";
 import {
-  parseProjectFileContentPath,
+  parseProjectContentLink,
   projectFileApiPath,
   projectFileScopeId,
+  type ProjectContentKind,
+  type ProjectContentTarget,
 } from "@/lib/projectFileScope";
 import { useLocation, useNavigate, useRebasePath, useSearchParams } from "@/lib/routing";
 import { FileViewer } from "@/shell/FileViewer";
@@ -20,21 +22,48 @@ import { projectHomePath } from "./projectHomeNavigation";
 
 /** The project home's query parameter naming the project file open in the viewer. */
 export const PROJECT_FILE_PARAM = "artifact";
+/** The project home's query parameter naming the ticket attachment open in the viewer. */
+export const PROJECT_ATTACHMENT_PARAM = "attachment";
 /** Opens the viewer full screen, as Open in new tab does; a copied link leaves it out. */
 export const PROJECT_FILE_FULL_SCREEN_PARAM = "full";
 const FULL_SCREEN_STORAGE_KEY = "omnigent:project-file-full-screen";
+const CONTENT_PARAM: Record<ProjectContentKind, string> = {
+  file: PROJECT_FILE_PARAM,
+  attachment: PROJECT_ATTACHMENT_PARAM,
+};
 
-/** The app address that opens a project file in its project; it grants no access by itself. */
+/** What the viewer has open: a project file or a ticket attachment. */
+interface OpenContent {
+  kind: ProjectContentKind;
+  fileId: string;
+}
+
+/**
+ * The app address that opens a project file or ticket attachment in its project; it
+ * grants no access by itself. An attachment opens over its ticket when that's known.
+ */
 export function projectFileLink(
   projectId: string,
   fileId: string,
   rebasePath: (path: string) => string,
-  { fullScreen = false }: { fullScreen?: boolean } = {},
+  {
+    fullScreen = false,
+    kind = "file",
+    ticketId = null,
+  }: { fullScreen?: boolean; kind?: ProjectContentKind; ticketId?: string | null } = {},
 ): string {
-  const search = new URLSearchParams({ [PROJECT_FILE_PARAM]: fileId });
+  const search = new URLSearchParams();
+  if (kind === "attachment" && ticketId) search.set("ticket", ticketId);
+  search.set(CONTENT_PARAM[kind], fileId);
   if (fullScreen) search.set(PROJECT_FILE_FULL_SCREEN_PARAM, "1");
   const path = rebasePath(`${projectHomePath(projectId)}?${search}`);
   return new URL(path, window.location.origin).toString();
+}
+
+function projectContentQueryKey(projectId: string, fileId: string, kind: ProjectContentKind) {
+  return kind === "file"
+    ? ["project-file", projectId, fileId]
+    : ["project-file", projectId, fileId, kind];
 }
 
 function readFullScreenPreference(): boolean {
@@ -54,25 +83,27 @@ function writeFullScreenPreference(on: boolean): void {
 }
 
 /**
- * Opens project files in the session FileViewer, with review comments.
- * Project file links anywhere on the page, and `openProjectFile` calls, open here.
+ * Opens project files, with review comments, and ticket attachments in the session
+ * FileViewer. Their links anywhere on the page, and `openProjectFile` calls, open here.
  */
 export function ProjectFileViewerHost({ projectId }: { projectId: string | null }) {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const location = useLocation();
-  const fileId = searchParams.get(PROJECT_FILE_PARAM);
+  const fileParam = searchParams.get(PROJECT_FILE_PARAM);
+  const attachmentParam = searchParams.get(PROJECT_ATTACHMENT_PARAM);
+  const openKind: ProjectContentKind = fileParam ? "file" : "attachment";
+  const openId = fileParam ?? attachmentParam;
   const openFullScreen = searchParams.get(PROJECT_FILE_FULL_SCREEN_PARAM) === "1";
-  const backToFileId = projectFileBackTarget(location.state);
+  const backTo = projectFileBackTarget(location.state);
 
-  const setFile = useCallback(
-    (id: string | null, options: { push: boolean; backTo?: string }) => {
+  const setContent = useCallback(
+    (content: OpenContent | null, options: { push: boolean; backTo?: OpenContent }) => {
       const next = new URLSearchParams(location.search);
-      if (id) next.set(PROJECT_FILE_PARAM, id);
-      else {
-        next.delete(PROJECT_FILE_PARAM);
-        next.delete(PROJECT_FILE_FULL_SCREEN_PARAM);
-      }
+      next.delete(PROJECT_FILE_PARAM);
+      next.delete(PROJECT_ATTACHMENT_PARAM);
+      if (content) next.set(CONTENT_PARAM[content.kind], content.fileId);
+      else next.delete(PROJECT_FILE_FULL_SCREEN_PARAM);
       next.delete("comment");
       const state = options.backTo ? { [PROJECT_FILE_BACK_STATE]: options.backTo } : null;
       navigate({ search: next.toString(), hash: location.hash }, { replace: !options.push, state });
@@ -80,28 +111,30 @@ export function ProjectFileViewerHost({ projectId }: { projectId: string | null 
     [navigate, location.search, location.hash],
   );
   // A link from one open file to another is a step forward, so Back returns to the first.
-  const openFile = useCallback(
-    (id: string) => {
-      if (id === fileId) return;
-      if (fileId) setFile(id, { push: true, backTo: fileId });
-      else setFile(id, { push: false });
+  const openContent = useCallback(
+    (content: OpenContent) => {
+      if (content.fileId === openId && content.kind === openKind) return;
+      if (openId) setContent(content, { push: true, backTo: { kind: openKind, fileId: openId } });
+      else setContent(content, { push: false });
     },
-    [setFile, fileId],
+    [setContent, openId, openKind],
   );
-  const close = useCallback(() => setFile(null, { push: false }), [setFile]);
+  const close = useCallback(() => setContent(null, { push: false }), [setContent]);
   const back = useCallback(() => navigate(-1), [navigate]);
 
   useEffect(() => {
     if (!projectId) return;
-    const ownFile = (href: string) => {
-      const target = parseProjectFileContentPath(href);
-      return target?.projectId === projectId ? target.fileId : null;
+    const ownContent = (href: string): OpenContent | null => {
+      const target = parseProjectContentLink(href);
+      return target?.projectId === projectId ? { kind: target.kind, fileId: target.fileId } : null;
     };
     function onOpenRequest(event: Event) {
-      const id = ownFile((event as CustomEvent<{ contentPath: string }>).detail.contentPath);
-      if (!id) return;
+      const content = ownContent(
+        (event as CustomEvent<{ contentPath: string }>).detail.contentPath,
+      );
+      if (!content) return;
       event.preventDefault();
-      openFile(id);
+      openContent(content);
     }
     // Markdown links to a file's raw content open the viewer instead; a link
     // marked `download` (the viewer's own Download) still saves the file.
@@ -110,10 +143,10 @@ export function ProjectFileViewerHost({ projectId }: { projectId: string | null 
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       const anchor = (event.target as Element | null)?.closest?.("a[href]");
       if (!anchor || anchor.hasAttribute("download")) return;
-      const id = ownFile(anchor.getAttribute("href")!);
-      if (!id) return;
+      const content = ownContent(anchor.getAttribute("href")!);
+      if (!content) return;
       event.preventDefault();
-      openFile(id);
+      openContent(content);
     }
     window.addEventListener(OPEN_PROJECT_FILE_EVENT, onOpenRequest);
     document.addEventListener("click", onClick, true);
@@ -121,41 +154,77 @@ export function ProjectFileViewerHost({ projectId }: { projectId: string | null 
       window.removeEventListener(OPEN_PROJECT_FILE_EVENT, onOpenRequest);
       document.removeEventListener("click", onClick, true);
     };
-  }, [projectId, openFile]);
+  }, [projectId, openContent]);
 
-  if (!projectId || !fileId) return null;
+  if (!projectId || !openId) return null;
   return (
     <ProjectFileDialog
       projectId={projectId}
-      fileId={fileId}
+      fileId={openId}
+      kind={openKind}
       onClose={close}
-      backToFileId={backToFileId}
+      backTo={backTo}
       onBack={back}
       initialFullScreen={openFullScreen}
+      ticketId={searchParams.get("ticket")}
     />
   );
 }
 
+/**
+ * Opens a project file or ticket attachment in the project page's viewer, or, off
+ * that page, in a dialog of its own. Render `dialog` where the opener lives.
+ */
+export function useProjectContentViewer(): {
+  open: (target: ProjectContentTarget) => void;
+  dialog: ReactNode;
+} {
+  const [target, setTarget] = useState<ProjectContentTarget | null>(null);
+  const open = useCallback((next: ProjectContentTarget) => {
+    const request = new CustomEvent(OPEN_PROJECT_FILE_EVENT, {
+      cancelable: true,
+      detail: { contentPath: next.contentPath },
+    });
+    if (window.dispatchEvent(request)) setTarget(next);
+  }, []);
+  const dialog = target ? (
+    <ProjectFileDialog
+      projectId={target.projectId}
+      fileId={target.fileId}
+      kind={target.kind}
+      onClose={() => setTarget(null)}
+    />
+  ) : null;
+  return { open, dialog };
+}
+
 const PROJECT_FILE_BACK_STATE = "projectFileBack";
 
-function projectFileBackTarget(state: unknown): string | null {
+function projectFileBackTarget(state: unknown): OpenContent | null {
   const value = (state as Record<string, unknown> | null)?.[PROJECT_FILE_BACK_STATE];
-  return typeof value === "string" ? value : null;
+  // Entries from before attachments opened here name a project file by its ID alone.
+  if (typeof value === "string") return { kind: "file", fileId: value };
+  const content = value as Partial<OpenContent> | null | undefined;
+  return typeof content?.fileId === "string" &&
+    (content.kind === "file" || content.kind === "attachment")
+    ? { kind: content.kind, fileId: content.fileId }
+    : null;
 }
 
 /** "Back to <file>", shown after following a link from one project file to another. */
 function ProjectFileBackBar({
   projectId,
-  fileId,
+  content,
   onBack,
 }: {
   projectId: string;
-  fileId: string;
+  content: OpenContent;
   onBack: () => void;
 }) {
+  const { fileId, kind } = content;
   const previous = useQuery({
-    queryKey: ["project-file", projectId, fileId],
-    queryFn: () => getProjectFile(projectFileApiPath({ projectId, fileId })),
+    queryKey: projectContentQueryKey(projectId, fileId, kind),
+    queryFn: () => getProjectFile(projectFileApiPath({ projectId, fileId, kind })),
     retry: false,
   });
   return (
@@ -166,7 +235,9 @@ function ProjectFileBackBar({
         className="inline-flex min-w-0 items-center gap-1.5 rounded-md px-2 py-1 text-sm text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
       >
         <ArrowLeftIcon className="size-4 shrink-0" aria-hidden />
-        <span className="truncate">Back to {previous.data?.title ?? "previous file"}</span>
+        <span className="truncate">
+          Back to {previous.data?.title || previous.data?.filename || "previous file"}
+        </span>
       </button>
     </div>
   );
@@ -176,25 +247,31 @@ function ProjectFileBackBar({
 export function ProjectFileDialog({
   projectId,
   fileId,
+  kind = "file",
   onClose,
-  backToFileId = null,
+  backTo = null,
   onBack,
   initialFullScreen = false,
+  ticketId = null,
 }: {
   projectId: string;
   fileId: string;
+  kind?: ProjectContentKind;
   onClose: () => void;
-  backToFileId?: string | null;
+  backTo?: OpenContent | null;
   onBack?: () => void;
   /** Open full screen whatever the viewer last used, as a new tab does. */
   initialFullScreen?: boolean;
+  /** The ticket open beneath an attachment, so its link reopens that ticket too. */
+  ticketId?: string | null;
 }) {
   const file = useQuery({
-    queryKey: ["project-file", projectId, fileId],
-    queryFn: () => getProjectFile(projectFileApiPath({ projectId, fileId })),
+    queryKey: projectContentQueryKey(projectId, fileId, kind),
+    queryFn: () => getProjectFile(projectFileApiPath({ projectId, fileId, kind })),
     retry: false,
   });
   const rebasePath = useRebasePath();
+  const linkOptions = { kind, ticketId };
   // The last choice sticks, so someone who likes files big gets them big.
   const [fullScreen, setFullScreen] = useState(
     () => initialFullScreen || readFullScreenPreference(),
@@ -204,7 +281,10 @@ export function ProjectFileDialog({
     setFullScreen(!fullScreen);
   };
   const openInNewTab = () => {
-    const link = projectFileLink(projectId, fileId, rebasePath, { fullScreen: true });
+    const link = projectFileLink(projectId, fileId, rebasePath, {
+      ...linkOptions,
+      fullScreen: true,
+    });
     window.open(link, "_blank", "noopener");
   };
   const fullScreenLabel = fullScreen ? "Exit full screen" : "Full screen";
@@ -241,9 +321,13 @@ export function ProjectFileDialog({
             : "h-[85vh] max-h-[85vh] w-[min(72rem,95vw)]",
         )}
       >
-        <DialogTitle className="sr-only">{file.data?.title ?? "Project file"}</DialogTitle>
-        {backToFileId && onBack ? (
-          <ProjectFileBackBar projectId={projectId} fileId={backToFileId} onBack={onBack} />
+        <DialogTitle className="sr-only">
+          {file.data?.title ||
+            file.data?.filename ||
+            (kind === "attachment" ? "Ticket attachment" : "Project file")}
+        </DialogTitle>
+        {backTo && onBack ? (
+          <ProjectFileBackBar projectId={projectId} content={backTo} onBack={onBack} />
         ) : null}
         {file.data ? (
           <FileViewer
@@ -251,11 +335,11 @@ export function ProjectFileDialog({
             frameless
             syncUrl
             agentId={null}
-            conversationId={projectFileScopeId(projectId, fileId)}
+            conversationId={projectFileScopeId(projectId, fileId, kind)}
             path={file.data.filename}
             title={file.data.title || file.data.filename}
             labelledActions
-            fileLink={projectFileLink(projectId, fileId, rebasePath)}
+            fileLink={projectFileLink(projectId, fileId, rebasePath, linkOptions)}
             onOpenInNewTab={openInNewTab}
             headerEnd={headerEnd}
             onClose={onClose}

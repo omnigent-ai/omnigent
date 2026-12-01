@@ -5,16 +5,22 @@ import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type * as ProjectTicketsApi from "@/lib/projectTicketsApi";
 import { ProjectFileViewerHost } from "./ProjectFileViewer";
+import { TicketMarkdown } from "./ticketImages";
 
 const PROJECT = "a".repeat(32);
 const REPORT = "b".repeat(32);
 const APPENDIX = "c".repeat(32);
+const SHOT = "d".repeat(32);
+const TICKET = "e".repeat(32);
 const TITLES: Record<string, string> = { [REPORT]: "Weekly report", [APPENDIX]: "Appendix" };
+const SHOT_PATH = `/v1/projects/${PROJECT}/ticket-attachments/${SHOT}/content`;
 
 vi.mock("@/lib/projectTicketsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof ProjectTicketsApi>()),
   getProjectFile: vi.fn(async (path: string) => {
     const id = path.split("/").pop()!;
+    // A ticket attachment has a filename and no title.
+    if (path.includes("/ticket-attachments/")) return { id, filename: "shot.png" };
     return { id, title: TITLES[id], filename: `${TITLES[id]}.md` };
   }),
 }));
@@ -23,17 +29,20 @@ vi.mock("@/lib/projectTicketsApi", async (importOriginal) => ({
 vi.mock("@/shell/FileViewer", () => ({
   FileViewer: ({
     path,
+    conversationId,
     fileLink,
     onOpenInNewTab,
     headerEnd,
   }: {
     path: string;
+    conversationId: string;
     fileLink?: string;
     onOpenInNewTab?: () => void;
     headerEnd?: ReactNode;
   }) => (
     <div>
       <p>Viewing {path}</p>
+      <p data-testid="scope">{conversationId}</p>
       <p data-testid="file-link">{fileLink}</p>
       <button type="button" onClick={onOpenInNewTab}>
         Open in new tab
@@ -51,11 +60,12 @@ function SearchDisplay() {
   return <p data-testid="search">{useLocation().search}</p>;
 }
 
-function renderHost(search = `?artifact=${REPORT}`) {
+function renderHost(search = `?artifact=${REPORT}`, page?: ReactNode) {
   return render(
     <QueryClientProvider client={new QueryClient()}>
       <MemoryRouter initialEntries={[`/projects/${PROJECT}${search}`]}>
         <ProjectFileViewerHost projectId={PROJECT} />
+        {page}
         <SearchDisplay />
       </MemoryRouter>
     </QueryClientProvider>,
@@ -71,6 +81,39 @@ afterEach(() => {
 });
 
 describe("ProjectFileViewerHost", () => {
+  it("opens a ticket image in the viewer, over its ticket, with a link to both", async () => {
+    renderHost(
+      `?ticket=${TICKET}`,
+      <TicketMarkdown>{`Sign-in fails.\n\n![shot.png](${SHOT_PATH})`}</TicketMarkdown>,
+    );
+    expect(screen.getByRole("img", { name: "shot.png" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Open image: shot.png" }));
+    expect(await screen.findByText("Viewing shot.png")).toBeInTheDocument();
+    expect(screen.getByTestId("search")).toHaveTextContent(`?ticket=${TICKET}&attachment=${SHOT}`);
+    expect(screen.getByTestId("scope")).toHaveTextContent(`${PROJECT}:${SHOT}:attachment`);
+    const link = new URL(screen.getByTestId("file-link").textContent!);
+    expect(link.pathname).toBe(`/projects/${PROJECT}`);
+    expect([...link.searchParams]).toEqual([
+      ["ticket", TICKET],
+      ["attachment", SHOT],
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.getByTestId("search")).toHaveTextContent(`?ticket=${TICKET}`);
+  });
+
+  it("opens a copied attachment link straight into the viewer", async () => {
+    renderHost(`?ticket=${TICKET}&attachment=${SHOT}`);
+    expect(await screen.findByText("Viewing shot.png")).toBeInTheDocument();
+    // A file link from inside it steps forward, and Back names the attachment.
+    fireEvent.click(screen.getByText("appendix link"));
+    expect(await screen.findByText("Viewing Appendix.md")).toBeInTheDocument();
+    expect(screen.getByTestId("search")).toHaveTextContent(
+      `?ticket=${TICKET}&artifact=${APPENDIX}`,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Back to shot.png" }));
+    expect(await screen.findByText("Viewing shot.png")).toBeInTheDocument();
+  });
+
   it("links to the file on its project page, with no other page state", async () => {
     renderHost(`?tab=files&folder=reports&artifact=${REPORT}`);
     const link = new URL((await screen.findByTestId("file-link")).textContent!);

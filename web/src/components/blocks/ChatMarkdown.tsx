@@ -13,7 +13,7 @@
 import type React from "react";
 import { useInRouterContext } from "react-router-dom";
 import { Link } from "@/lib/routing";
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 import {
   BotIcon,
   CopyIcon,
@@ -47,8 +47,7 @@ import { isRemoteVideoUrl, isVideoFile } from "@/lib/video";
 import { useThrottledValue } from "@/hooks/useThrottledValue";
 import { withBasePath } from "@/lib/basePath";
 import { parseProjectContentLink, type ProjectContentTarget } from "@/lib/projectFileScope";
-import { OPEN_PROJECT_FILE_EVENT, openProjectFile } from "@/lib/projectTicketsApi";
-import { ProjectFileDialog, projectFileErrorText } from "@/projectHome/ProjectFileViewer";
+import { useProjectContentViewer } from "@/projectHome/ProjectFileViewer";
 import { copyText } from "@/lib/clipboard";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
@@ -541,8 +540,7 @@ function ProjectContentLink({
   title?: string;
   children: React.ReactNode;
 }) {
-  const [dialogOpen, setDialogOpen] = useState(false);
-  const label = typeof children === "string" ? children : "file";
+  const viewer = useProjectContentViewer();
   return (
     <>
       <a
@@ -556,28 +554,12 @@ function ProjectContentLink({
           if (event.defaultPrevented || event.button !== 0) return;
           if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
           event.preventDefault();
-          if (target.kind === "file") {
-            const request = new CustomEvent(OPEN_PROJECT_FILE_EVENT, {
-              cancelable: true,
-              detail: { contentPath: target.contentPath },
-            });
-            if (window.dispatchEvent(request)) setDialogOpen(true);
-            return;
-          }
-          openProjectFile(target.contentPath, label).catch((error: unknown) =>
-            showToast(projectFileErrorText(error)),
-          );
+          viewer.open(target);
         }}
       >
         {children}
       </a>
-      {dialogOpen && (
-        <ProjectFileDialog
-          projectId={target.projectId}
-          fileId={target.fileId}
-          onClose={() => setDialogOpen(false)}
-        />
-      )}
+      {viewer.dialog}
     </>
   );
 }

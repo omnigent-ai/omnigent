@@ -878,15 +878,18 @@ describe("links to project files and ticket attachments", () => {
     expect(String(fetchMock.mock.calls[0][0])).toContain("/v1/projects/p1/files/f1");
   });
 
-  it("fetches a ticket attachment with the viewer's credentials, with a clear no-access toast", async () => {
+  it("opens a ticket attachment link in the file viewer, saying so when there's no access", async () => {
     fetchMock.mockResolvedValue(jsonResponse({ error: { message: "Project not found" } }, 404));
     renderMarkdown(`[shot.png](${ATTACHMENT})`);
     fireEvent.click(screen.getByRole("link", { name: "shot.png" }));
-    await waitFor(() =>
-      expect(toastMock).toHaveBeenCalledWith(
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    expect(
+      await screen.findByText(
         "You don't have access to this project's files, or the file was removed.",
       ),
-    );
-    expect(String(fetchMock.mock.calls[0][0])).toContain(ATTACHMENT);
+    ).toBeInTheDocument();
+    // The viewer asks for the attachment's name and type, with the viewer's credentials.
+    expect(String(fetchMock.mock.calls[0][0])).toContain("/v1/projects/p1/ticket-attachments/a1");
+    expect(toastMock).not.toHaveBeenCalled();
   });
 });

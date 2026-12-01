@@ -219,6 +219,7 @@ import {
   writeFileViewPreferences,
 } from "@/lib/fileViewPreferences";
 import type { ChangedSort } from "./FlatFileList";
+import { projectFileScopeId } from "@/lib/projectFileScope";
 
 const useCommentsMock = vi.mocked(useComments);
 const useOptionalCommentSenderMock = vi.mocked(useOptionalCommentSender);
@@ -282,6 +283,7 @@ interface RenderProps {
   fileLink?: string;
   onOpenInNewTab?: () => void;
   headerEnd?: ReactNode;
+  conversationId?: string;
 }
 
 /**
@@ -314,6 +316,7 @@ function viewerTree({
   fileLink,
   onOpenInNewTab,
   headerEnd,
+  conversationId = "conv_1",
 }: RenderProps = {}) {
   const url = initialSearch ? `/?${initialSearch}` : "/";
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -329,7 +332,7 @@ function viewerTree({
           open={open}
           mediaActive={mediaActive}
           viewport={viewport}
-          conversationId="conv_1"
+          conversationId={conversationId}
           path={path}
           onClose={onClose}
           onCloseTab={onCloseTab ?? (escapeCloses ? onClose : undefined)}
@@ -2140,6 +2143,21 @@ describe("FileViewer view-settings menu", () => {
     openSettingsMenu();
     expect(screen.queryByRole("menuitem", { name: "Copy link" })).toBeNull();
     expect(screen.queryByRole("menuitem", { name: "Download file" })).toBeNull();
+  });
+
+  it("a ticket attachment has no comments and names itself once", () => {
+    render(
+      viewerTree({
+        open: true,
+        conversationId: projectFileScopeId("p1", "a1", "attachment"),
+        path: "shot.png",
+        title: "shot.png",
+        labelledActions: true,
+      }),
+    );
+    expect(screen.getByTestId("file-viewer-title")).toHaveTextContent(/^shot\.png$/);
+    expect(screen.queryByRole("button", { name: "Show comments" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Copy link" })).toBeInTheDocument();
   });
 
   it("a file with its own link copies that link and opens it in a new tab", async () => {

@@ -17,6 +17,8 @@ export interface SessionImageProps {
   className?: string;
   /** Compact square preview used by user message attachments. */
   variant?: "preview" | "userAttachment";
+  /** Opens the image somewhere other than the lightbox, such as a file viewer. */
+  onOpen?: () => void;
 }
 
 // Size the box to the image so short screenshots don't leave empty rows.
@@ -98,7 +100,7 @@ function UnavailableImage({
  * bytes through the host fetcher — which handles both — and render an object
  * URL, with explicit loading and error states.
  */
-export function SessionImage({ path, alt, className, variant }: SessionImageProps) {
+export function SessionImage({ path, alt, className, variant, onOpen }: SessionImageProps) {
   // Host config is installed once at embed startup and never changes, so it's
   // safe to branch on it before any hooks. Hooks live in the embedded child.
   if (!getOmnigentHostConfig().fetcher) {
@@ -109,10 +111,19 @@ export function SessionImage({ path, alt, className, variant }: SessionImageProp
         alt={alt}
         className={className}
         variant={variant}
+        onOpen={onOpen}
       />
     );
   }
-  return <EmbeddedSessionImage path={path} alt={alt} className={className} variant={variant} />;
+  return (
+    <EmbeddedSessionImage
+      path={path}
+      alt={alt}
+      className={className}
+      variant={variant}
+      onOpen={onOpen}
+    />
+  );
 }
 
 /**
@@ -127,11 +138,13 @@ export function InlineImage({
   alt,
   className,
   variant = "preview",
+  onOpen,
 }: {
   src?: string;
   alt: string;
   className?: string;
   variant?: SessionImageProps["variant"];
+  onOpen?: () => void;
 }) {
   // Tracked by source rather than as a bare flag, so a later block swapping in a
   // different `src` on the same slot retries instead of staying stuck failed.
@@ -165,6 +178,7 @@ export function InlineImage({
           className,
         )}
         buttonClassName={variant === "userAttachment" ? USER_ATTACHMENT_BUTTON : undefined}
+        onOpen={onOpen}
         // Offscreen history images cost nothing until scrolled to, and decoding
         // off the main thread keeps the swap from blocking paint.
         loading="lazy"
@@ -237,7 +251,13 @@ function loadBlobUrl(path: string): Promise<string> {
   return request;
 }
 
-function EmbeddedSessionImage({ path, alt, className, variant = "preview" }: SessionImageProps) {
+function EmbeddedSessionImage({
+  path,
+  alt,
+  className,
+  variant = "preview",
+  onOpen,
+}: SessionImageProps) {
   // Seed from cache so a revisited image paints on the first frame instead of
   // flashing the placeholder.
   const [blobUrl, setBlobUrl] = useState<string | null>(() =>
@@ -307,6 +327,7 @@ function EmbeddedSessionImage({ path, alt, className, variant = "preview" }: Ses
           className,
         )}
         buttonClassName={variant === "userAttachment" ? USER_ATTACHMENT_BUTTON : undefined}
+        onOpen={onOpen}
         decoding="async"
       />
     </div>

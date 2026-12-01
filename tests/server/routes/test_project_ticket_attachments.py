@@ -45,6 +45,38 @@ async def test_images_and_videos_upload_and_serve_inline(
     assert served.content == b"media-bytes"
 
 
+async def test_attachment_metadata_names_it_for_the_viewer(
+    project_client: httpx.AsyncClient,
+) -> None:
+    project = await _project(project_client)
+    uploaded = (
+        await project_client.post(
+            f"/v1/projects/{project}/ticket-attachments",
+            files={"file": ("shot.png", b"image-bytes", "image/png")},
+        )
+    ).json()
+    described = await project_client.get(
+        f"/v1/projects/{project}/ticket-attachments/{uploaded['id']}"
+    )
+    assert described.status_code == 200, described.text
+    body = described.json()
+    assert {key: body[key] for key in ("id", "filename", "bytes", "content_type", "url")} == {
+        "id": uploaded["id"],
+        "filename": "shot.png",
+        "bytes": len(b"image-bytes"),
+        "content_type": "image/png",
+        "url": uploaded["url"],
+    }
+    # Another project's ID doesn't reach it, and a malformed ID is just missing.
+    other = (await project_client.post("/v1/projects", json={"name": "Other"})).json()["id"]
+    for path in (
+        f"/v1/projects/{other}/ticket-attachments/{uploaded['id']}",
+        f"/v1/projects/{project}/ticket-attachments/not-an-id",
+    ):
+        missing = await project_client.get(path)
+        assert missing.status_code == 404, missing.text
+
+
 async def test_other_types_are_refused(project_client: httpx.AsyncClient) -> None:
     project = await _project(project_client)
     refused = await project_client.post(

@@ -6,7 +6,7 @@ import {
   type DragEvent,
   type ReactNode,
 } from "react";
-import { PaperclipIcon } from "lucide-react";
+import { Maximize2Icon, PaperclipIcon } from "lucide-react";
 import { ProseMarkdown } from "@/components/blocks/ChatMarkdown";
 import { ComposerAttachments } from "@/components/ComposerAttachments";
 import { SessionImage } from "@/components/SessionImage";
@@ -15,6 +15,8 @@ import { clipboardFiles } from "@/lib/attachments";
 import { authenticatedFetch } from "@/lib/identity";
 import { readVideoResponse } from "@/lib/videoFetch";
 import { uploadTicketImage } from "@/lib/projectTicketsApi";
+import { parseProjectContentLink } from "@/lib/projectFileScope";
+import { useProjectContentViewer } from "./ProjectFileViewer";
 
 const TICKET_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 const TICKET_VIDEO_TYPES = new Set(["video/mp4", "video/webm", "video/quicktime"]);
@@ -53,7 +55,16 @@ export function ticketImageMarkdown(filename: string, url: string, contentType?:
 }
 
 /** A ticket video, fetched with the viewer's credentials and played inline. */
-export function TicketVideo({ path, alt }: { path: string; alt: string }) {
+export function TicketVideo({
+  path,
+  alt,
+  onOpen,
+}: {
+  path: string;
+  alt: string;
+  /** Opens the video in the file viewer, for full screen and a link. */
+  onOpen?: () => void;
+}) {
   const [source, setSource] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
@@ -87,7 +98,7 @@ export function TicketVideo({ path, alt }: { path: string; alt: string }) {
         className="h-40 w-64 max-w-full animate-pulse rounded-lg bg-muted"
       />
     );
-  return (
+  const video = (
     <video
       src={source}
       controls
@@ -96,10 +107,28 @@ export function TicketVideo({ path, alt }: { path: string; alt: string }) {
       className="max-h-80 max-w-full rounded-lg border border-border bg-black"
     />
   );
+  if (!onOpen) return video;
+  return (
+    <div className="relative inline-block max-w-full">
+      {video}
+      <Button
+        type="button"
+        variant="secondary"
+        size="icon-sm"
+        aria-label={`Open video: ${alt}`}
+        title="Open in viewer"
+        onClick={onOpen}
+        className="absolute top-2 right-2 bg-background/80 backdrop-blur-sm hover:bg-background"
+      >
+        <Maximize2Icon className="size-4" />
+      </Button>
+    </div>
+  );
 }
 
 /** Ticket markdown with uploaded images rendered through the authenticated image path. */
 export function TicketMarkdown({ children, className }: { children: string; className?: string }) {
+  const viewer = useProjectContentViewer();
   const segments = splitTicketImages(children);
   if (segments.length === 1 && segments[0].kind === "markdown")
     return <ProseMarkdown className={className}>{children}</ProseMarkdown>;
@@ -112,6 +141,11 @@ export function TicketMarkdown({ children, className }: { children: string; clas
     seen.set(base, repeat + 1);
     return { segment, key: `${base}#${repeat}` };
   });
+  // Clicking an attachment opens it in the file viewer, with full screen and a link.
+  const opener = (path: string) => {
+    const target = parseProjectContentLink(path);
+    return target ? () => viewer.open(target) : undefined;
+  };
   return (
     <div className="space-y-2">
       {keyed.map(({ segment, key }): ReactNode =>
@@ -120,11 +154,22 @@ export function TicketMarkdown({ children, className }: { children: string; clas
             {segment.text}
           </ProseMarkdown>
         ) : segment.kind === "video" ? (
-          <TicketVideo key={key} path={segment.path} alt={segment.alt} />
+          <TicketVideo
+            key={key}
+            path={segment.path}
+            alt={segment.alt}
+            onOpen={opener(segment.path)}
+          />
         ) : (
-          <SessionImage key={key} path={segment.path} alt={segment.alt} />
+          <SessionImage
+            key={key}
+            path={segment.path}
+            alt={segment.alt}
+            onOpen={opener(segment.path)}
+          />
         ),
       )}
+      {viewer.dialog}
     </div>
   );
 }

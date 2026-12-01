@@ -5,10 +5,25 @@ import {
   parseProjectContentLink,
   parseProjectFileContentPath,
   parseProjectFileScope,
+  projectFileApiPath,
   projectFileScopeId,
+  scopeHasComments,
 } from "./projectFileScope";
 
 describe("project file scope", () => {
+  it("names a ticket attachment apart from a project file, with no comments", () => {
+    const id = projectFileScopeId("p1", "a1", "attachment");
+    expect(isTempConvId(id)).toBe(true);
+    const scope = parseProjectFileScope(id);
+    expect(scope).toEqual({ projectId: "p1", fileId: "a1", kind: "attachment" });
+    expect(projectFileApiPath(scope!)).toBe("/v1/projects/p1/ticket-attachments/a1");
+    expect(projectFileApiPath({ projectId: "p1", fileId: "f1" })).toBe("/v1/projects/p1/files/f1");
+    expect(scopeHasComments(id)).toBe(false);
+    expect(scopeHasComments(projectFileScopeId("p1", "f1"))).toBe(true);
+    expect(scopeHasComments("sess_1")).toBe(true);
+    expect(parseProjectFileScope(`${projectFileScopeId("p1", "f1")}:other`)).toBeNull();
+  });
+
   it("round-trips and stays a client-only ID", () => {
     const id = projectFileScopeId("p1", "f1");
     expect(isTempConvId(id)).toBe(true);

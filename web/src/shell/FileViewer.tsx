@@ -124,6 +124,7 @@ import { isFileComment } from "@/lib/localReviewComments";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { readFileViewPreferences, writeFileViewPreferences } from "@/lib/fileViewPreferences";
 import { hasCommandModifier } from "@/lib/hotkeys";
+import { scopeHasComments } from "@/lib/projectFileScope";
 import { type ChangedSort, groupChangedFiles } from "./FlatFileList";
 import { CodeViewer } from "./CodeViewer";
 import {
@@ -474,6 +475,7 @@ function FileViewerBody({
   // effects below only force it open, never closed, so a restored-open value
   // survives and a restored-closed value can still be opened by ?comment=.
   const [commentsOpen, setCommentsOpen] = useState(false);
+  const hasComments = scopeHasComments(conversationId);
   // In frameless mode the panel is embedded in the parent aside — no own
   // width or slide animation. Still call the hook unconditionally to
   // satisfy Rules of Hooks; just pass false so it never animates.
@@ -1414,17 +1416,19 @@ function FileViewerBody({
     });
   }
   // PDFs render through PdfViewer with text-layer comment anchors.
-  toolbarActions.push({
-    key: "comments",
-    label: commentsOpen ? "Hide comments" : "Show comments",
-    textLabel: labelledActions ? "Comments" : undefined,
-    icon: <MessageSquareTextIcon className="size-4" />,
-    active: commentsOpen,
-    onSelect: () => {
-      commentsInitializedRef.current = true;
-      setCommentsOpen((prev) => !prev);
-    },
-  });
+  if (hasComments) {
+    toolbarActions.push({
+      key: "comments",
+      label: commentsOpen ? "Hide comments" : "Show comments",
+      textLabel: labelledActions ? "Comments" : undefined,
+      icon: <MessageSquareTextIcon className="size-4" />,
+      active: commentsOpen,
+      onSelect: () => {
+        commentsInitializedRef.current = true;
+        setCommentsOpen((prev) => !prev);
+      },
+    });
+  }
   if (!isPdf && !isDeletedFile && isDiffAvailable) {
     toolbarActions.push({
       key: "diff",
@@ -1794,9 +1798,11 @@ function FileViewerBody({
               title={`${title} · ${path}`}
             >
               <span className="truncate text-[15px] font-semibold text-foreground">{title}</span>
-              <span className="hidden min-w-0 truncate text-xs font-normal text-muted-foreground sm:inline">
-                {path}
-              </span>
+              {path !== title && (
+                <span className="hidden min-w-0 truncate text-xs font-normal text-muted-foreground sm:inline">
+                  {path}
+                </span>
+              )}
             </div>
           ) : (
             <TooltipProvider>
@@ -2129,7 +2135,7 @@ function FileViewerBody({
             />
           )}
         </div>
-        {commentsOpen && (
+        {commentsOpen && hasComments && (
           <CommentsPanel
             comments={openComments}
             addressedComments={addressedComments}

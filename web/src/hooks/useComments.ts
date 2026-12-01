@@ -20,7 +20,7 @@ import { isFeatureEnabled } from "@/lib/capabilities";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { authenticatedFetch } from "@/lib/identity";
 import { useChatStore } from "@/store/chatStore";
-import { commentsApiBase, parseProjectFileScope } from "@/lib/projectFileScope";
+import { commentsApiBase, parseProjectFileScope, scopeHasComments } from "@/lib/projectFileScope";
 
 export interface Comment {
   id: string;
@@ -94,7 +94,7 @@ export function useComments(sessionId: string | undefined, path?: string) {
   return useQuery({
     queryKey: commentsQueryKey(sessionId ?? "", path),
     queryFn: ({ signal }) => fetchComments(sessionId!, path, signal),
-    enabled: !!sessionId,
+    enabled: !!sessionId && scopeHasComments(sessionId),
     staleTime: 2_000,
   });
 }
@@ -112,14 +112,11 @@ export async function createComment(
   sessionId: string,
   payload: AddCommentPayload,
 ): Promise<Comment> {
-  const response = await authenticatedFetch(
-    `${commentsApiBase(sessionId)}/comments`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    },
-  );
+  const response = await authenticatedFetch(`${commentsApiBase(sessionId)}/comments`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
   if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
   const comment: Comment = await response.json();
   if (
@@ -233,14 +230,11 @@ export function useSendCommentsToAgent(sessionId: string, agentId: string) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (payload: { comment_ids: string[]; instruction?: string }) => {
-      const res = await authenticatedFetch(
-        `${commentsApiBase(sessionId)}/comments/send`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        },
-      );
+      const res = await authenticatedFetch(`${commentsApiBase(sessionId)}/comments/send`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
       if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
       return (await res.json()) as {
         formatted_message: string;

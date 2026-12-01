@@ -29051,6 +29051,60 @@
         ]
       }
     },
+    "/v1/projects/{project_id}/ticket-attachments/{file_id}": {
+      "get": {
+        "description": "An attachment's name and type, so the file viewer can open a link to it.",
+        "operationId": "ticket_attachment_v1_projects__project_id__ticket_attachments__file_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "file_id",
+            "required": true,
+            "schema": {
+              "title": "File Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Ticket Attachment V1 Projects  Project Id  Ticket Attachments  File Id  Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Ticket Attachment",
+        "tags": [
+          "project tickets"
+        ]
+      }
+    },
     "/v1/projects/{project_id}/ticket-attachments/{file_id}/content": {
       "get": {
         "operationId": "ticket_image_content_v1_projects__project_id__ticket_attachments__file_id__content_get",

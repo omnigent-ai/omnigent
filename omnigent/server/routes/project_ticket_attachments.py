@@ -102,8 +102,7 @@ def create_project_ticket_attachments_router(
             "url": ticket_attachment_content_path(project, stored.id),
         }
 
-    @router.get("/{file_id}/content")
-    async def ticket_image_content(request: Request, project_id: str, file_id: str) -> Response:
+    async def stored_attachment(request: Request, project_id: str, file_id: str) -> Any:
         project = await require_project(request, project_id)
         try:
             file_id = uuid_to_bytes(file_id).hex()
@@ -118,6 +117,25 @@ def create_project_ticket_attachments_router(
             or stored.content_type not in TICKET_IMAGE_TYPES | TICKET_VIDEO_TYPES
         ):
             raise OmnigentError("Attachment not found", code=ErrorCode.NOT_FOUND)
+        return stored
+
+    @router.get("/{file_id}")
+    async def ticket_attachment(request: Request, project_id: str, file_id: str) -> dict[str, Any]:
+        """An attachment's name and type, so the file viewer can open a link to it."""
+        stored = await stored_attachment(request, project_id, file_id)
+        project = stored.source_metadata[PROJECT_METADATA_KEY]
+        return {
+            "id": stored.id,
+            "filename": stored.filename,
+            "bytes": stored.bytes,
+            "content_type": stored.content_type,
+            "created_at": stored.created_at,
+            "url": ticket_attachment_content_path(project, stored.id),
+        }
+
+    @router.get("/{file_id}/content")
+    async def ticket_image_content(request: Request, project_id: str, file_id: str) -> Response:
+        stored = await stored_attachment(request, project_id, file_id)
         content = await asyncio.to_thread(artifact_store.get, stored.blob_key or stored.id)
         return Response(
             content,

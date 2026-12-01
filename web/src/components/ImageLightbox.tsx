@@ -52,6 +52,8 @@ export interface ZoomableImageProps extends React.ComponentProps<"img"> {
   alt: string;
   /** Optional sizing for the button around the image. */
   buttonClassName?: string;
+  /** Opens the image somewhere other than the lightbox, such as a file viewer. */
+  onOpen?: () => void;
 }
 
 /**
@@ -67,19 +69,23 @@ export function ZoomableImage({
   alt,
   className,
   buttonClassName,
+  onOpen,
   ...imgProps
 }: ZoomableImageProps) {
   const { open } = useLightbox();
+  const verb = onOpen ? "Open" : "Zoom";
   return (
     <button
       type="button"
-      aria-label={alt ? `Zoom image: ${alt}` : "Zoom image"}
+      aria-label={alt ? `${verb} image: ${alt}` : `${verb} image`}
       className={cn(
         "m-0 inline-flex max-w-full cursor-zoom-in appearance-none border-0 bg-transparent p-0 leading-none",
         buttonClassName,
       )}
       onClick={() => {
-        if (src) open({ src, alt });
+        if (!src) return;
+        if (onOpen) onOpen();
+        else open({ src, alt });
       }}
     >
       <img {...imgProps} src={src} alt={alt} className={className} />

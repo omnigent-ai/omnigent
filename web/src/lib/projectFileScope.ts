@@ -5,23 +5,43 @@ import { TEMP_CONV_ID_PREFIX } from "./tempConversationId";
 // The `temp:` prefix keeps session-bound hooks from calling session APIs for it.
 const PROJECT_FILE_SCOPE_PREFIX = `${TEMP_CONV_ID_PREFIX}project-file:`;
 
+/** A project file, or a ticket attachment (an image or video in ticket text, without comments). */
+export type ProjectContentKind = "file" | "attachment";
+
 export interface ProjectFileScope {
   projectId: string;
   fileId: string;
+  /** Omitted for a project file. */
+  kind?: ProjectContentKind;
 }
 
-export function projectFileScopeId(projectId: string, fileId: string): string {
-  return `${PROJECT_FILE_SCOPE_PREFIX}${projectId}:${fileId}`;
+const ATTACHMENT_SCOPE_SUFFIX = ":attachment";
+
+export function projectFileScopeId(
+  projectId: string,
+  fileId: string,
+  kind: ProjectContentKind = "file",
+): string {
+  const suffix = kind === "attachment" ? ATTACHMENT_SCOPE_SUFFIX : "";
+  return `${PROJECT_FILE_SCOPE_PREFIX}${projectId}:${fileId}${suffix}`;
 }
 
 export function parseProjectFileScope(id: string | null | undefined): ProjectFileScope | null {
   if (!id?.startsWith(PROJECT_FILE_SCOPE_PREFIX)) return null;
-  const [projectId, fileId] = id.slice(PROJECT_FILE_SCOPE_PREFIX.length).split(":");
-  return projectId && fileId ? { projectId, fileId } : null;
+  const [projectId, fileId, kind] = id.slice(PROJECT_FILE_SCOPE_PREFIX.length).split(":");
+  if (!projectId || !fileId) return null;
+  if (kind === undefined) return { projectId, fileId };
+  return kind === "attachment" ? { projectId, fileId, kind } : null;
 }
 
-export function projectFileApiPath({ projectId, fileId }: ProjectFileScope): string {
-  return `/v1/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(fileId)}`;
+export function projectFileApiPath({ projectId, fileId, kind }: ProjectFileScope): string {
+  const collection = kind === "attachment" ? "ticket-attachments" : "files";
+  return `/v1/projects/${encodeURIComponent(projectId)}/${collection}/${encodeURIComponent(fileId)}`;
+}
+
+/** Ticket attachments have no review comments; project files and sessions do. */
+export function scopeHasComments(scopeId: string | null | undefined): boolean {
+  return parseProjectFileScope(scopeId)?.kind !== "attachment";
 }
 
 /** The comments API base for a session, or for a project file's scope ID. */
