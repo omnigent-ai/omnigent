@@ -687,7 +687,7 @@ class _HelperProcessClient:
                         shell_path=self.shell_path,
                         cwd=prepared.cwd,
                     )
-                except OSError as exc:
+                except (OSError, subprocess.SubprocessError) as exc:
                     if not request.admitted:
                         return {"error": f"Failed to start shell request: {exc}"}
                     return {

@@ -385,7 +385,7 @@ def test_unresponsive_normal_retirement_falls_back_to_teardown_without_replay(
     ]
 
 
-@pytest.mark.parametrize("ending", ["complete", "not-admitted", "uncertain"])
+@pytest.mark.parametrize("ending", ["complete", "not-admitted", "uncertain", "retirement"])
 def test_disposable_shell_resources_do_not_borrow_the_warm_helper_state(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ending: str
 ) -> None:
@@ -414,17 +414,23 @@ def test_disposable_shell_resources_do_not_borrow_the_warm_helper_state(
     try:
         for _ in range(2):
             request = Mock(spec=StandaloneShellRequest)
-            request.admitted = ending == "uncertain"
+            request.admitted = ending in {"uncertain", "retirement"}
             request.run.return_value = ShellRequestResult(
                 CapturedOutput("ok"), CapturedOutput(""), 0, False, "utf-8"
             )
             if ending != "complete":
-                request.run.side_effect = OSError("lost")
+                request.run.side_effect = (
+                    subprocess.TimeoutExpired("bootstrap", 2)
+                    if ending == "retirement"
+                    else OSError("lost")
+                )
             result = warm.standalone_shell("true", 7, 99, request)
             if ending == "complete":
                 assert result["stdout"] == "ok"
             else:
-                assert ("may already have run" in result["error"]) is (ending == "uncertain")
+                assert ("may already have run" in result["error"]) is (
+                    ending in {"uncertain", "retirement"}
+                )
             assert request.run.call_count == 1
             values = request.run.call_args.kwargs
             assert (

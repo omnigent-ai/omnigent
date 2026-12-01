@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import os
 import shlex
 import socket
 import subprocess
@@ -35,23 +34,6 @@ _BACKENDS = [
         marks=pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS Seatbelt"),
     ),
 ]
-
-
-@pytest.fixture(autouse=True)
-def _record_group_signal_errors(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest):
-    signal_group = os.killpg
-    errors: list[int | None] = []
-
-    def observe(pid: int, signum: int) -> None:
-        try:
-            signal_group(pid, signum)
-        except OSError as exc:
-            errors.append(exc.errno)
-            raise
-
-    monkeypatch.setattr("omnigent.inner._posix_shell_request.os.killpg", observe)
-    yield
-    request.node.user_properties.append(("group_signal_errnos", json.dumps(errors)))
 
 
 def _spec(cwd: Path, backend: str) -> AgentSpec:
