@@ -1,7 +1,6 @@
-// Tracks whether the command modifier (⌘ on macOS, Ctrl elsewhere) is held, so shortcut hints
-// can show. Shift, Control beside ⌘ on macOS, and Alt (the session chords ⌘⌥digit in a browser
-// and ⌘⌥⇧digit everywhere) may join the hold; any other key, including AltGraph, ends it.
-// The desktop app has no ⌘⌥digit chord, so there ⌥ without ⇧ hides the hints until ⇧ joins.
+// Tracks whether ⌘ (macOS) or Ctrl is held, so shortcut hints can show. Shift, Control beside ⌘
+// on macOS, and Alt (for ⌘⌥digit and ⌘⌥⇧digit) may join the hold; any other key, AltGraph
+// included, ends it. The desktop app has no ⌘⌥digit chord, so there ⌥ without ⇧ hides the hints.
 
 import { useEffect } from "react";
 import { create } from "zustand";

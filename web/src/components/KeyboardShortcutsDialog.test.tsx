@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 
@@ -237,31 +237,11 @@ describe("KeyboardShortcutsDialog", () => {
     expect(await screen.findByText("Send message")).toBeTruthy();
   });
 
-  it("shows the pinned-session shortcut with the Alt chord in a plain browser", () => {
-    render(<KeyboardShortcutsDialog />);
-    toggleViaHotkey();
-    const row = screen.getByText("Jump to a sidebar session (1–9)").closest("li");
-    expect(row).toBeTruthy();
-    // Browser chord adds Alt (jsdom navigator is non-mac → "Alt") + the 1…9 chip.
-    expect(within(row!).getByText("Alt")).toBeTruthy();
-    expect(within(row!).getByText("1…9")).toBeTruthy();
-  });
-
-  it("shows the pinned-session shortcut without Alt in the Electron shell", () => {
-    isNativeShell.mockReturnValue(true);
-    render(<KeyboardShortcutsDialog />);
-    toggleViaHotkey();
-    const row = screen.getByText("Jump to a sidebar session (1–9)").closest("li");
-    expect(row).toBeTruthy();
-    expect(within(row!).queryByText("Alt")).toBeNull();
-    expect(within(row!).getByText("1…9")).toBeTruthy();
-  });
-
   it.each([
     ["a plain browser", false, ["Ctrl", "Alt", "1…9"]],
     ["the Electron shell", true, ["Ctrl", "1…9"]],
   ])(
-    "lists the next nine sessions' chord, the same Alt+Shift one, in %s",
+    "lists the first nine sessions' chord, and the next nine's same Alt+Shift one, in %s",
     (_shell, native, firstNineKeys) => {
       isNativeShell.mockReturnValue(native);
       render(<KeyboardShortcutsDialog />);

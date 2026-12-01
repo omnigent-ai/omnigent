@@ -288,10 +288,12 @@ describe("useCommandHoldTracking on macOS", () => {
   );
 
   it.each([
-    ["Shift", "Shift", { shiftKey: true }],
-    ["Control", "Control", { ctrlKey: true }],
-  ])("reveals when %s was already down before ⌘", (_case, joining, modifiers) => {
-    const { result } = renderTracking(true);
+    ["Shift in a browser tab", "Shift", { shiftKey: true }, false],
+    ["Shift in the desktop app", "Shift", { shiftKey: true }, true],
+    ["Control in a browser tab", "Control", { ctrlKey: true }, false],
+    ["Control in the desktop app", "Control", { ctrlKey: true }, true],
+  ])("reveals when %s was already down before ⌘", (_case, joining, modifiers, nativeShell) => {
+    const { result } = renderTracking(true, nativeShell);
     key("keydown", joining, modifiers);
     key("keydown", "Meta", { metaKey: true, ...modifiers });
 
