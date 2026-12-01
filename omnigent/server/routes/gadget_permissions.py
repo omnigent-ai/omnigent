@@ -28,6 +28,7 @@ from omnigent.server.routes.scheduled_task_permissions import (
     request_from_agent,
 )
 from omnigent.server.session_sharing import (
+    GADGET_EXTRA_READ_ONLY_LEVELS,
     GADGET_GRANT_LEVELS,
     GADGET_GRANT_LEVELS_BY_MODE,
     is_reserved_grantee,
@@ -217,6 +218,8 @@ def register_gadget_permissions_routes(
             request.app.state,
             level=body.level,
             load_workspace=lambda: None,
+            # Template use gives less than Can view, so read-only sharing allows it too.
+            also_read_only=GADGET_EXTRA_READ_ONLY_LEVELS,
         )
         [(grantee, level)] = await asyncio.to_thread(
             store.validate_grants, [(user_id, body.level)]
