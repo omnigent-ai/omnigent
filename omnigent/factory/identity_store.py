@@ -33,9 +33,8 @@ from omnigent.db.utils import (
     run_write_transaction,
 )
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.ticket_store import DELETE_BATCH, Page
+from omnigent.factory.ticket_store import DELETE_BATCH, Page, parse_id
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
-from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 #: The Lead's reserved id. Its version digit is 0, so no generated (uuid4) id equals it.
 LEAD_IDENTITY_UUID = "00000000000000000000000000000001"
@@ -106,16 +105,6 @@ def _identity(row: SqlProjectIdentity) -> ProjectIdentity:
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
-
-
-def parse_id(value: str | None) -> str | None:
-    """The bare hex form of a uuid in any accepted spelling, or ``None`` if *value* isn't one."""
-    if not value:
-        return None
-    try:
-        return uuid_to_bytes(value).hex()
-    except InvalidUuidError:
-        return None
 
 
 def _project_not_found() -> OmnigentError:
