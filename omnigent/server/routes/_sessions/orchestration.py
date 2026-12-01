@@ -1448,6 +1448,7 @@ def _build_session_list_item(
         status=_list_status_with_starting(
             _session_status_with_child_rollup(conv.id, child_session_ids, conv.live_status),
             conv.id,
+            conv.labels,
         ),
         created_at=conv.created_at,
         updated_at=conv.updated_at,
@@ -9244,15 +9245,19 @@ def _session_is_starting(conversation_id: str) -> bool:
 def _list_status_with_starting(
     status: Literal["idle", "running", "failed"],
     conversation_id: str,
+    labels: Mapping[str, str] | None = None,
 ) -> Literal["idle", "running", "failed"]:
     """
     Promote an idle session with a message still waiting on its runner to running.
 
     :param status: Rolled-up list status for the session.
     :param conversation_id: Session/conversation identifier.
+    :param labels: The session's labels, when loaded. A ``pending`` startup
+        label marks a sandbox launch that every replica can see.
     :returns: ``"running"`` for a booting session, else *status* unchanged.
     """
-    if status == "idle" and _session_is_starting(conversation_id):
+    launching = labels is not None and labels.get(STARTUP_LABEL) == "pending"
+    if status == "idle" and (launching or _session_is_starting(conversation_id)):
         return "running"
     return status
 
