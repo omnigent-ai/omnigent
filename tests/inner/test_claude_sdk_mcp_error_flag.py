@@ -214,11 +214,7 @@ def _turn_context(response_id: str) -> TurnContext:
 
 
 async def test_interrupted_tool_call_keeps_sdk_mcp_server_serving() -> None:
-    """An Interrupt that cancels a parked tool dispatch must not stop the in-process MCP server.
-
-    The server is served as ``SdkMcpBridge`` (claude-agent-sdk 0.2.173+) serves it, so a
-    stopped ``Server.run`` fails every later call with "SDK MCP server ... stopped".
-    """
+    """An interrupted tool dispatch must not stop the server, served as SdkMcpBridge serves it."""
     interrupted, follow_up = _turn_context("resp_interrupted"), _turn_context("resp_follow_up")
     current_turn = interrupted
 
