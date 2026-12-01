@@ -525,3 +525,68 @@ def test_discover_gemini_models_uses_supported_api_types_with_prefix_fallback() 
         "system.ai.google-model-2",
         "system.ai.google-model-3",
     )
+
+
+def test_discovery_sends_workspace_selector_only_when_known() -> None:
+    """Listings against a unified host carry the org id; single-workspace ones do not."""
+    from omnigent.models.databricks_model_discovery import (
+        discover_databricks_claude_catalog,
+        discover_databricks_codex_models,
+        discover_databricks_gemini_models,
+    )
+
+    services = [
+        {
+            "name": "model-services/system.ai.gemini-3-1-pro",
+            "supported_api_types": ["gemini"],
+        },
+        {
+            "name": "model-services/system.ai.gpt-5-6-sol",
+            "supported_api_types": ["codex/v1/responses"],
+        },
+    ]
+    headers_seen: list[dict[str, str]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        headers_seen.append(dict(request.headers))
+        if request.url.path.endswith("/model-services"):
+            return httpx.Response(200, json={"model_services": services}, request=request)
+        return httpx.Response(200, json={"data": []}, request=request)
+
+    transport = httpx.MockTransport(_handler)
+    discovery = (
+        discover_databricks_gemini_models,
+        discover_databricks_codex_models,
+        discover_databricks_claude_catalog,
+    )
+    for discover in discovery:
+        headers_seen.clear()
+        discover(
+            "https://workspace.example.com",
+            "token",
+            transport=transport,
+            workspace_id="1234567890123456",
+        )
+        assert headers_seen, "no listing was issued"
+        assert all(
+            headers.get("x-databricks-org-id") == "1234567890123456" for headers in headers_seen
+        )
+        headers_seen.clear()
+        discover("https://workspace.example.com", "token", transport=transport)
+        assert all(
+            "x-databricks-org-id" not in headers and headers.get("authorization") == "Bearer token"
+            for headers in headers_seen
+        )
+
+    gemini = discover_databricks_gemini_models(
+        "https://workspace.example.com", "token", transport=transport, workspace_id="1"
+    )
+    codex = discover_databricks_codex_models(
+        "https://workspace.example.com", "token", transport=transport, workspace_id="1"
+    )
+    catalog = discover_databricks_claude_catalog(
+        "https://workspace.example.com", "token", transport=transport, workspace_id="1"
+    )
+    assert gemini == ("system.ai.gemini-3-1-pro",)
+    assert codex == ("system.ai.gpt-5-6-sol",)
+    assert catalog.families == {} and catalog.model_ids == ()
