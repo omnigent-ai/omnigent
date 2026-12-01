@@ -132,14 +132,22 @@ export function setSessionDraft(
   notifyListeners();
 }
 
-/** Replace a session draft's tags, keeping its text, attachments and review comments. */
+/**
+ * Replace a session draft's tags, keeping its text, attachments and review comments. Only
+ * composers away from the session's page (grid cells, a gadget's reply dock) tag this way, so the
+ * write is shared and the session's own composer takes in the tags with the text.
+ */
 export function setSessionMentions(
   conversationId: string,
   mentions: TaggedMentions | undefined,
 ): void {
   const tagged = mentions && (mentions.files.length > 0 || mentions.sessions.length > 0);
   const draft = sessionDrafts.get(conversationId) ?? { text: "", files: [] };
-  setSessionDraft(conversationId, { ...draft, mentions: tagged ? mentions : undefined });
+  setSessionDraft(
+    conversationId,
+    { ...draft, mentions: tagged ? mentions : undefined },
+    { shared: true },
+  );
 }
 
 /** Remove a draft and ignore any late cleanup write for the retired id. */

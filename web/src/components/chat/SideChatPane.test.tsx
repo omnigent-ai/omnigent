@@ -19,6 +19,7 @@ import type { ComposerMicButtonProps } from "@/components/ComposerMicButton";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { writeAlwaysSteer } from "@/lib/alwaysSteerPreferences";
+import { writeSubmitWithModEnter } from "@/lib/composerSendShortcutPreferences";
 import * as filesApi from "@/lib/filesApi";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
@@ -38,6 +39,7 @@ import type * as ChatStoreModule from "@/store/chatStore";
 import type * as AgentLabelsModule from "@/lib/agentLabels";
 import type * as UseChildSessionsModule from "@/hooks/useChildSessions";
 import type * as UseConversationsModule from "@/hooks/useConversations";
+import type * as UseIsMobileViewportModule from "@/hooks/useIsMobileViewport";
 import type * as UseWorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import { gridCellComposerKey, useChatStore, type ChatState } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
@@ -62,6 +64,12 @@ vi.mock("@/store/chatStore", async (importOriginal) => ({
 }));
 
 vi.mock("@/components/composer/ComposerAddMenu", () => ({ ComposerAddMenu: () => null }));
+// Whether the viewport is a phone's; a test sets it.
+const device = vi.hoisted(() => ({ mobile: false }));
+vi.mock("@/hooks/useIsMobileViewport", async (importOriginal) => ({
+  ...(await importOriginal<typeof UseIsMobileViewportModule>()),
+  useIsMobileViewport: () => device.mobile,
+}));
 const mic = vi.hoisted(() => ({ current: null as ComposerMicButtonProps | null }));
 vi.mock("@/components/ComposerMicButton", () => ({
   ComposerMicButton: (props: ComposerMicButtonProps) => {
@@ -241,6 +249,7 @@ afterEach(() => {
   conversationRegistry.clear();
   useChatStore.setState(initialStoreState);
   localStorage.clear();
+  device.mobile = false;
 });
 
 describe("undelivered startup messages", () => {
@@ -1822,6 +1831,92 @@ describe("grid cell composer shares its session's draft", () => {
     expect(useChatStore.getState().sideChatComposers[dockKey]?.text).toBe("From the dock, edited");
     expect(input).toHaveValue("From the dock, edited");
     expect(getSessionDraft(childId)?.text).toBe("From the dock, edited");
+  });
+
+  /** The dock's composer over this session's shared draft, under the dock's own key. */
+  function dockComposer(onSend = vi.fn()) {
+    const dockKey = `gadget-dock:${childId}`;
+    renderHook(() => useSharedSessionDraft(childId, dockKey));
+    renderPane(
+      <SessionDraftComposer
+        sessionId={childId}
+        composerKey={dockKey}
+        placeholder="Reply about this gadget..."
+        onSend={onSend}
+      />,
+    );
+    return { dockKey, input: screen.getByPlaceholderText("Reply about this gadget...") };
+  }
+
+  it("sends from the dock's composer on Return only where the session composer does", () => {
+    device.mobile = true;
+    const phone = dockComposer();
+    fireEvent.change(phone.input, { target: { value: "On a phone" } });
+    fireEvent.keyDown(phone.input, { key: "Enter" });
+    expect(send).not.toHaveBeenCalled();
+    cleanup();
+
+    device.mobile = false;
+    writeSubmitWithModEnter(true);
+    const desktop = dockComposer();
+    fireEvent.change(desktop.input, { target: { value: "With Mod+Return" } });
+    fireEvent.keyDown(desktop.input, { key: "Enter" });
+    expect(send).not.toHaveBeenCalled();
+    fireEvent.keyDown(desktop.input, { key: "Enter", ctrlKey: true });
+    expect(send).toHaveBeenCalledExactlyOnceWith("With Mod+Return", "agent_side", undefined, {
+      pinnedConversationId: childId,
+    });
+  });
+
+  it("keeps a grid cell sending on Return whatever the session composer's shortcut", () => {
+    writeSubmitWithModEnter(true);
+    gridCell();
+    const input = screen.getByTestId("side-chat-input");
+    fireEvent.change(input, { target: { value: "From the cell" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("reports a reply the dock's composer queues while the session works", () => {
+    writeAlwaysSteer(false);
+    conversationRegistry.acquire(childId).setState({ sessionStatus: "running" });
+    const onSend = vi.fn();
+    const { input } = dockComposer(onSend);
+    fireEvent.change(input, { target: { value: "After this turn" } });
+    fireEvent.click(screen.getByTestId("side-chat-send"));
+
+    expect(onSend).toHaveBeenCalledExactlyOnceWith("queued");
+    expect(send).not.toHaveBeenCalled();
+    expect(useChatStore.getState().queuedMessages).toEqual([
+      expect.objectContaining({ conversationId: childId, text: "After this turn" }),
+    ]);
+  });
+
+  it("gives a failed send's quote, comment and attachment back to the dock's composer", () => {
+    const shot = new File(["a"], "shot.png", { type: "image/png" });
+    const replyDraft = {
+      version: 1 as const,
+      quotes: [{ before: "", text: "Signups climbed" }],
+      text: "Make it bars",
+    };
+    const text = serializeReplyDraft(replyDraft);
+    setSessionDraft(childId, { text, replyDraft, files: [shot] });
+    const { dockKey } = dockComposer();
+    fireEvent.click(screen.getByTestId("side-chat-send"));
+    expect(send).toHaveBeenCalledOnce();
+    expect(getSessionDraft(childId)).toBeUndefined();
+
+    act(() =>
+      conversationRegistry.acquire(childId).setState({
+        sessionStatus: "idle",
+        abortController: new AbortController(),
+        failedSendDraft: { conversationId: childId, text, files: [shot], replyDraft },
+      }),
+    );
+    const restored = useChatStore.getState().sideChatComposers[dockKey]!;
+    expect(serializeReplyDraft({ quotes: restored.quotes ?? [], text: restored.text })).toBe(text);
+    expect(restored.files).toEqual([shot]);
+    expect(getSessionDraft(childId)).toMatchObject({ text, files: [shot] });
   });
 
   it("sends a pasted chip's file with the cell's message, directly", () => {

@@ -68,6 +68,7 @@ import {
   getSessionDraft,
   hasSessionDraft,
   setSessionDraft,
+  setSessionMentions,
 } from "@/lib/sessionDrafts";
 import { setOmnigentHostConfig } from "@/lib/host";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -636,6 +637,27 @@ describe("Composer session drafts", () => {
     // The composer didn't edit it since, so switching away keeps the dock's text.
     act(() => useChatStore.setState({ conversationId: "conv_other" }));
     expect(getSessionDraft("conv_draft")?.text).toBe("edited in the dock");
+  });
+
+  it("takes in a tag picked in the dock after its token, so sending keeps the target", async () => {
+    useChatStore.setState({ sessionHarness: "codex-native" });
+    const props = composerProps();
+    render(<Composer {...props} />);
+
+    // The dock's picker writes the token first, then the tag's target.
+    act(() =>
+      setSessionDraft("conv_draft", { text: "Compare @src/app.ts", files: [] }, { shared: true }),
+    );
+    act(() =>
+      setSessionMentions("conv_draft", {
+        files: [{ path: "src/app.ts", isDir: false, token: "@src/app.ts" }],
+        sessions: [],
+      }),
+    );
+    await waitFor(() => expect(textarea()).toHaveValue("Compare @src/app.ts"));
+
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(vi.mocked(props.onSend).mock.calls[0]?.[0]).toContain("[Attached file: src/app.ts]");
   });
 
   it("leaves its own text for other writers of the draft", async () => {

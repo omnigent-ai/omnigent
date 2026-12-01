@@ -12,6 +12,7 @@ import {
 } from "react";
 import { MessagesSquareIcon, TriangleAlertIcon } from "lucide-react";
 import { toast } from "sonner";
+import { readSubmitWithModEnter } from "@/lib/composerSendShortcutPreferences";
 import { useIsMutating, useQueryClient } from "@tanstack/react-query";
 import { orderedTranscriptItemIds } from "@/lib/blocks";
 import { getCurrentAuthorId } from "@/lib/identity";
@@ -281,6 +282,16 @@ interface GridComposerSlots {
   /** Steps the cell's permission mode; returns whether it took the key. */
   cyclePermissionMode?: () => boolean;
 }
+
+interface ComposerKeyboardPolicy {
+  submitWithModEnter: boolean;
+  preventsKeyboardSubmit: boolean;
+}
+
+const SIDE_CHAT_KEYBOARD: ComposerKeyboardPolicy = {
+  submitWithModEnter: false,
+  preventsKeyboardSubmit: false,
+};
 
 /** Whether a composer's message went out now or waits in the session's queue for its turn. */
 export type ComposerDelivery = "sent" | "queued";
@@ -897,6 +908,7 @@ function SideChatComposer({
   gridComposer,
   composerKey: composerKeyOverride,
   placeholder,
+  keyboard = SIDE_CHAT_KEYBOARD,
 }: {
   fullSession: boolean;
   childId: string;
@@ -917,6 +929,8 @@ function SideChatComposer({
   /** The composer entry it edits, for one outside a side chat or grid cell. */
   composerKey?: string;
   placeholder?: string;
+  /** How Return and Mod+Return send; side chats and grid cells always send on Return. */
+  keyboard?: ComposerKeyboardPolicy;
 }) {
   const send = useChatStore((s) => s.send);
   const sendSlashCommand = useChatStore((s) => s.sendSlashCommand);
@@ -1575,7 +1589,7 @@ function SideChatComposer({
         onActiveInputChange={rebindActiveInput}
         hasContent={!pending && files.length > 0}
         data-side-chat="true"
-        keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+        keyboard={keyboard}
         className={highlight.cardClassName}
         input={{
           ref: bindTailTextarea,
@@ -1645,7 +1659,7 @@ function SideChatComposer({
               <ReplyDraftBlocks
                 quotes={quotes}
                 activeTextId={activeTextId}
-                keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+                keyboard={keyboard}
                 disabled={!ready}
                 inputFor={(replyQuote) => ({
                   onChange: (event) => editText(replyQuote.id, event.currentTarget.value),
@@ -1778,6 +1792,14 @@ export function SessionDraftComposer({
   }, [sessionId]);
   const { session } = useSession(sessionId);
   const state = useConversationEntryState(sessionId);
+  // Sends the way the session's own composer does: the viewer's Mod+Return preference, and on
+  // phones Return makes a new line.
+  const [submitWithModEnter] = useState(() => readSubmitWithModEnter());
+  const preventsKeyboardSubmit = useIsMobileViewport();
+  const keyboard = useMemo(
+    () => ({ submitWithModEnter, preventsKeyboardSubmit }),
+    [submitWithModEnter, preventsKeyboardSubmit],
+  );
   const busy = computeIsTurnActive(state.sessionStatus, state.status === "streaming");
   const interruptReady =
     !usesNativeSideChatFork(state.sessionHarness) || state.activeResponse?.state === "streaming";
@@ -1798,6 +1820,7 @@ export function SessionDraftComposer({
       gridComposer={NO_GRID_SLOTS}
       composerKey={composerKey}
       placeholder={placeholder}
+      keyboard={keyboard}
     />
   );
 }
