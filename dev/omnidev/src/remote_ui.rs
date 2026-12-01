@@ -469,6 +469,44 @@ mod tests {
     }
 
     #[test]
+    fn dev_tls_files_waits_for_the_lock_and_keeps_the_winners_pair() {
+        let root = std::env::temp_dir().join(format!(
+            "omnidev-dev-tls-lock-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir = root.join("dev-tls");
+        let (cert, key) = dev_tls_files(&dir).unwrap();
+        let (winner_cert, winner_key) =
+            (std::fs::read(&cert).unwrap(), std::fs::read(&key).unwrap());
+        // Play the run that holds the lock: the cache is incomplete when the waiter arrives,
+        // and complete again by the time the lock is released.
+        std::fs::remove_file(&key).unwrap();
+        let lock = std::fs::File::create(dir.with_extension("lock")).unwrap();
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn({
+            let dir = dir.clone();
+            move || done_tx.send(dev_tls_files(&dir).map(|_| ())).unwrap()
+        });
+        // Without the lock the waiter would see the incomplete cache now and regenerate.
+        assert!(matches!(
+            done_rx.recv_timeout(std::time::Duration::from_millis(300)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        std::fs::write(&key, &winner_key).unwrap();
+        drop(lock);
+        done_rx.recv().unwrap().unwrap();
+        // The waiter checked completeness under the lock, so it reused the pair untouched.
+        assert_eq!(std::fs::read(&cert).unwrap(), winner_cert);
+        assert_eq!(std::fs::read(&key).unwrap(), winner_key);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn check_url_accepts_only_what_the_dev_proxy_uses() {
         for good in [
             "https://a.example.com/?o=1",
