@@ -21,6 +21,7 @@ import json
 import os
 import re
 import subprocess
+import time
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -333,11 +334,28 @@ def _viewer_unread(base_url: str, session_id: str) -> bool:
     raise AssertionError(f"session {session_id} not present in /v1/sessions")
 
 
+def _mark_other_sessions_read(base_url: str, kept_session_id: str) -> None:
+    """Mark every other session read, so ones earlier tests left unread stay out of the count."""
+    response = httpx.get(
+        f"{base_url}/v1/sessions", params={"visibility": "all", "limit": 1000}, timeout=10.0
+    )
+    response.raise_for_status()
+    seen_now = int(time.time()) + 1
+    for item in response.json()["data"]:
+        if item["id"] != kept_session_id:
+            httpx.put(
+                f"{base_url}/v1/sessions/{item['id']}/read-state",
+                json={"last_seen": seen_now, "unread": False},
+                timeout=10.0,
+            ).raise_for_status()
+
+
 def test_quick_pick_marks_all_read_and_filters_the_inbox(
     request: pytest.FixtureRequest, seeded_session: tuple[str, str]
 ) -> None:
     """Mark all as read clears an unread dot and tells the server; the Inbox filter picks a tab."""
     base_url, session_id = seeded_session
+    _mark_other_sessions_read(base_url, session_id)
     page: Page = request.getfixturevalue("page")
     enable_quick_pick_palette(page)
     page.goto(f"{base_url}/c/{session_id}")
