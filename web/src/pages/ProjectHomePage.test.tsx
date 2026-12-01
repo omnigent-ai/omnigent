@@ -406,10 +406,29 @@ describe("ProjectHomePage links by project ID", () => {
     expect(screen.getByTestId("ticket-board")).toBeInTheDocument();
   });
 
-  it("says a project isn't there instead of showing an empty board", () => {
+  function serveProjectList(list: ProjectSummary[]) {
+    return vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () => new Response(JSON.stringify(list), { status: 200 }));
+  }
+
+  it("says a project isn't there, after rechecking the list, instead of an empty board", async () => {
     mocks.ticketsEnabled = true;
+    const fetchList = serveProjectList(projects);
     renderPage(`/projects/${"d".repeat(32)}?ticket=ticket-1`, projects);
-    expect(screen.getByRole("alert")).toHaveTextContent("Project not found");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Project not found");
+    expect(fetchList).toHaveBeenCalledTimes(1);
     expect(screen.queryByTestId("ticket-board")).toBeNull();
+    fetchList.mockRestore();
+  });
+
+  it("opens a project shared after the list was cached", async () => {
+    mocks.ticketsEnabled = true;
+    const justShared = { id: "e".repeat(32), name: "Just shared" };
+    const fetchList = serveProjectList([...projects, justShared]);
+    renderPage(`/projects/${justShared.id}`, projects);
+    expect(await screen.findByTestId("ticket-board")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+    fetchList.mockRestore();
   });
 });

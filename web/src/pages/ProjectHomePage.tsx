@@ -100,11 +100,20 @@ export function ProjectHomePage({ orchestrator = false }: { orchestrator?: boole
     const suffix = orchestrator ? "/orchestrator" : "";
     navigate(`${projectHomePath(redirectId)}${suffix}${search}`, { replace: true });
   }, [redirectId, orchestrator, search, navigate]);
+  // A cached list can predate a share or a new project, so check once more before "not found".
+  const missing = match?.kind === "missing";
+  const [rechecked, setRechecked] = useState<string | null>(null);
+  const { refetch } = projects;
+  useEffect(() => {
+    if (!missing || rechecked === routeRef) return;
+    setRechecked(routeRef);
+    void refetch();
+  }, [missing, rechecked, routeRef, refetch]);
 
   if (match?.kind === "ambiguous")
     return <ProjectNameChooser name={routeRef} matches={match.matches} search={search} />;
   if (match?.kind === "missing")
-    return projects.isFetching ? (
+    return projects.isFetching || rechecked !== routeRef ? (
       <div className="flex flex-1 items-center justify-center">
         <Spinner aria-label="Loading project" />
       </div>
