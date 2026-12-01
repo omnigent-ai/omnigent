@@ -73,6 +73,7 @@ from omnigent.server.schemas import (
     ReasoningSummaryTextDeltaEvent,
     ReasoningTextDeltaEvent,
 )
+from omnigent.util.dedicated_executor import submit_thread_call
 
 _logger = logging.getLogger(__name__)
 
@@ -1242,7 +1243,7 @@ class ExecutorAdapter(HarnessApp):
                 raise RuntimeError("Executor adapter is shutting down")
             if self._executor is not None:
                 return self._executor
-            build_task = asyncio.create_task(asyncio.to_thread(self._executor_factory))
+            build_task = submit_thread_call(self._executor_factory)
             try:
                 executor = await asyncio.shield(build_task)
             except BaseException:
