@@ -64,6 +64,12 @@ from omnigent.stores.project_store.sqlalchemy_store import (
 NON_OWNER_SETTINGS: Mapping[str, int] = MappingProxyType(
     {STAGES_SETTING: LEVEL_EDIT, "mandate": LEVEL_MANAGE}
 )
+#: The settings a write may name. Keys a newer server stored are kept, but only that
+#: server writes them; ``stages`` changes through
+#: :meth:`SqlAlchemyFactorySettingsStore.update_stages`.
+SETTINGS_KEYS: frozenset[str] = frozenset(
+    {"enabled", "mandate", "board_readers", "landing", "router_identity", "retired_roles"}
+)
 #: Largest mandate, in UTF-8 bytes.
 PROJECT_MANDATE_MAX_BYTES = 32_000
 #: Largest mandate as stored, JSON-escaped. Non-ASCII text escapes to up to six
@@ -195,8 +201,9 @@ class SqlAlchemyFactorySettingsStore:
 
         :returns: The updated project, or ``None`` when it doesn't exist.
         :raises OmnigentError: ``FORBIDDEN`` for a change the actor may not make;
-            ``INVALID_INPUT`` for an invalid value, a ``stages`` change (use
-            :meth:`update_stages`) or an oversized config.
+            ``INVALID_INPUT`` for a key outside :data:`SETTINGS_KEYS`, an invalid
+            value, a ``stages`` change (use :meth:`update_stages`) or an oversized
+            config.
         """
         parsed = parse_id(project_id)
         if parsed is None:
@@ -204,6 +211,9 @@ class SqlAlchemyFactorySettingsStore:
         project_id = parsed
         if STAGES_SETTING in changes:
             raise _invalid("Change stages with their own edit, which moves their tickets")
+        unknown = sorted(set(changes) - SETTINGS_KEYS)
+        if unknown:
+            raise _invalid(f"Unknown Factory settings: {', '.join(unknown)}")
         checked = {
             key: None if value is None else _checked(key, value, project_id)
             for key, value in changes.items()
