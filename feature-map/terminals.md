@@ -132,6 +132,15 @@ with their own terminal retain the switcher.
   Equalize Panes, Move Pane…, the Swap and Focus commands, and Close Pane. A close that
   can't end its shells keeps their tabs and says so once, naming each, such as "Couldn't
   close zsh and bash. They're still running."
+- Tabs as panes: in a terminal-first session's panes view, a session owner can show a
+  workspace sidebar tab as a pane beside the chat and the agent's terminal. Right-click the tab
+  and choose **Open as Pane**, or run ⌘K's **Open workspace tab as pane** for the selected tab;
+  an ended shell or a split with no room left says why it can't. Or drag the tab out of the
+  strip onto the panes: a preview marks the spot under the pointer, the release opens it there,
+  and Escape puts it back. A shell opens as the same running shell. While a tab is a pane it
+  leaves the strip, All tabs and ⌘K's tab rows; its pane can close it or move it back to the
+  sidebar. When the sidebar's last tab becomes a pane, a New tab takes its place. Elsewhere, a
+  shell the panes view split keeps its sidebar tab, which says it's open in the Terminal view.
 
 **After the session moves:** open the host badge, choose "Switch host…", pick
 another host or a new sandbox, then look at both the terminal strip and the
@@ -197,6 +206,9 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
   It also splits a sidebar shell with ⌘D, keeps both shells connected across a reload,
   and closes the split's strip entry whole; it checks the entry leaves the strip, not
   that the runner deleted both shells.
+  `tests/e2e_ui/shells/test_sidebar_tab_as_pane.py` opens a sidebar shell as a pane from its
+  tab menu, and drags a shell's tab over a split and over a lone chat, where it previews and
+  opens beside them.
 - **`agent-terminal-view`, `user-shell`, `split-panes`, keyboard:** no e2e
   coverage; component tests `web/src/hooks/useViewModeToggleHotkey.test.tsx`,
   `web/src/hooks/useNewShellHotkey.test.tsx`,
