@@ -431,16 +431,19 @@ function FileRow({
           </>
         )}
       </button>
-      {file.ticket_id && (
-        <Link
-          to={ticketPanelSearch(file.ticket_id, search)}
-          aria-label="Open its ticket"
-          title="Open its ticket"
-          className="shrink-0 rounded-sm p-1 text-muted-foreground hover:text-foreground"
-        >
-          <TicketIcon aria-hidden className="size-3.5" />
-        </Link>
-      )}
+      {/* A fixed slot keeps the time and size columns aligned whether or not it's linked. */}
+      <span className="flex w-6 shrink-0 justify-center">
+        {file.ticket_id && (
+          <Link
+            to={ticketPanelSearch(file.ticket_id, search)}
+            aria-label="Open its ticket"
+            title="Open its ticket"
+            className="shrink-0 rounded-sm p-1 text-muted-foreground hover:text-foreground"
+          >
+            <TicketIcon aria-hidden className="size-3.5" />
+          </Link>
+        )}
+      </span>
       <RowMenu label={`Actions for ${name}`}>
         <DropdownMenuItem onSelect={onRename}>Rename…</DropdownMenuItem>
         <DropdownMenuItem onSelect={onMove}>Move to…</DropdownMenuItem>
@@ -483,6 +486,9 @@ function FilesDialogs({
   onDone: (openPath?: string) => void;
   onCancel: () => void;
 }) {
+  const queryClient = useQueryClient();
+  // An open ticket panel reads each file under its URL; keep its "In Files" state current.
+  const changed = (file: ProjectFile) => queryClient.setQueryData(["project-file", file.url], file);
   switch (dialog.kind) {
     case "new-folder":
       return (
@@ -550,7 +556,7 @@ function FilesDialogs({
           initial={dialog.file.folder ?? ""}
           onCancel={onCancel}
           onPick={async (path) => {
-            await updateProjectFile(projectId, dialog.file.id, { folder: path });
+            changed(await updateProjectFile(projectId, dialog.file.id, { folder: path }));
             onDone();
           }}
         />
@@ -563,7 +569,7 @@ function FilesDialogs({
           confirm="Keep on ticket only"
           onCancel={onCancel}
           onConfirm={async () => {
-            await updateProjectFile(projectId, dialog.file.id, { in_project: false });
+            changed(await updateProjectFile(projectId, dialog.file.id, { in_project: false }));
             onDone();
           }}
         />
