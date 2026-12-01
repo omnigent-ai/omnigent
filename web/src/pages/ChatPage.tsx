@@ -2973,8 +2973,8 @@ function ComposerImpl(
   // header; a session with no host still reconnects from the banner below.
   const offlinePlaceholder =
     isMobile && composerSession?.hostId
-      ? "Session offline — reconnect from the host menu"
-      : "Session offline — reconnect below to continue";
+      ? "Session offline — draft now, reconnect from the host menu to send"
+      : "Session offline — draft now, reconnect below to send";
 
   // Ctrl+Shift+L focuses the composer input from anywhere in the session view.
   // No-op on mobile, where programmatic focus would pop the software keyboard.
@@ -3081,11 +3081,16 @@ function ComposerImpl(
     attachmentsRef.current.replaceFiles(rewindPrefill.files);
   }, [rewindPrefill, conversationId, settledConversationId, replaceText]);
 
-  // An Arca send waits in the queue for the host, so typing reopens; other gates stay.
-  const inputDisabled =
+  // Locked for typing or for sending. An unreachable session only blocks sending, so
+  // its draft stays editable; a host that reconnects on send takes both.
+  const composerLocked =
     ((disabled || (unreachable && !sendReconnectsArca)) && sendDisabledReason === null) ||
     isReadOnly ||
     composerLockedByBtw;
+  const inputDisabled =
+    (disabled && sendDisabledReason === null) || isReadOnly || composerLockedByBtw;
+  const sendBlockedOffline = composerLocked && !inputDisabled;
+  const offlineSendReason = "The session is offline. Reconnect it to send.";
   // A disabled textarea can't take focus, so the focus above is lost while the
   // session starts. Focus it once it enables, unless the user focused something else.
   const inputDisabledRef = useRef(inputDisabled);
@@ -3794,6 +3799,9 @@ function ComposerImpl(
     } else if (sendReconnectsArca) {
       completeMenuSelection(cmd);
       holdCommandForArca();
+    } else if (sendBlockedOffline) {
+      completeMenuSelection(cmd);
+      toast.error(offlineSendReason);
     } else {
       // Execute immediately — no argument needed.
       // /compact clears its draft only after the busy guard accepts it.
@@ -4063,7 +4071,7 @@ function ComposerImpl(
       return settledConversationId === conversationId && !composerLockedByBtw;
     },
     appendReplyQuote(text) {
-      const blocked = disabled || isReadOnly || (unreachable && !sendReconnectsArca);
+      const blocked = disabled || isReadOnly;
       if (blocked || composerLockedByBtw || !text.trim()) return false;
       appendQuote(text);
       textareaRef.current = tailTextareaRef.current;
@@ -4153,6 +4161,11 @@ function ComposerImpl(
       hasPendingElicitation
     )
       return;
+    // Offline drafting: Enter and Mod+Enter land here too, so nothing sends until reconnect.
+    if (sendBlockedOffline) {
+      toast.error(offlineSendReason);
+      return;
+    }
     if (highlight.refusal !== null) {
       setCommandError(highlight.refusal);
       return;
@@ -4731,7 +4744,7 @@ function ComposerImpl(
               ? readOnlyReason
               : isReadOnly
                 ? "You have read-only access to this session"
-                : unreachable && !sendReconnectsArca && sendDisabledReason === null
+                : sendBlockedOffline && sendDisabledReason === null
                   ? offlinePlaceholder
                   : hasPendingElicitation
                     ? "Respond to the pending request above to continue"
@@ -4758,12 +4771,7 @@ function ComposerImpl(
                 quotes={draft.quotes}
                 activeTextId={activeTextId}
                 keyboard={{ submitWithModEnter, preventsKeyboardSubmit }}
-                disabled={
-                  disabled ||
-                  isReadOnly ||
-                  (unreachable && !sendReconnectsArca) ||
-                  composerLockedByBtw
-                }
+                disabled={disabled || isReadOnly || composerLockedByBtw}
                 onGrowth={onViewportShrinkPinScroll}
                 onRemove={(id) => {
                   removeQuote(id);
@@ -5099,10 +5107,16 @@ function ComposerImpl(
                           : !hasDraft ||
                             disabled ||
                             isReadOnly ||
+                            sendBlockedOffline ||
                             sendDisabledReason !== null ||
                             hasPendingElicitation
                       }
-                      title={showInterruptButton ? undefined : (sendDisabledReason ?? undefined)}
+                      title={
+                        showInterruptButton
+                          ? undefined
+                          : (sendDisabledReason ??
+                            (sendBlockedOffline ? offlineSendReason : undefined))
+                      }
                       label={showInterruptButton ? "Interrupt" : "Send"}
                     />
                   </TooltipTrigger>
