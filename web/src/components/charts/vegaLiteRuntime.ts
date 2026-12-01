@@ -220,6 +220,49 @@ export const CONTAINED_EVENTS = {
 
 const CSS_KEYWORD = /^[a-z-]+$/i;
 
+const CHART_BINDING_INPUTS = new Set([
+  "checkbox",
+  "color",
+  "date",
+  "datetime-local",
+  "email",
+  "month",
+  "number",
+  "radio",
+  "range",
+  "search",
+  "select",
+  "tel",
+  "text",
+  "time",
+  "url",
+  "week",
+]);
+const CHART_BINDING_KEYS = new Set([
+  "input",
+  "element",
+  "name",
+  "debounce",
+  "options",
+  "labels",
+  "min",
+  "max",
+  "step",
+  "placeholder",
+]);
+
+function unsafeBindingReason(binding: unknown): string | null {
+  if (typeof binding !== "object" || binding === null || Array.isArray(binding)) {
+    return "Chart bindings must use a supported input control.";
+  }
+  const input = binding as Record<string, unknown>;
+  if (typeof input.input !== "string" || !CHART_BINDING_INPUTS.has(input.input)) {
+    return "Chart bindings must use a supported input control.";
+  }
+  const unsupported = Object.keys(input).find((key) => !CHART_BINDING_KEYS.has(key));
+  return unsupported ? `Chart input bindings can't set \`${unsupported}\`.` : null;
+}
+
 /**
  * *text* as CSS reads it: newlines normalized (CRLF, CR and form feed become LF,
  * so CRLF after a hex escape counts as one whitespace) and escapes decoded
@@ -278,6 +321,11 @@ export function unsafeCompiledReason(spec: unknown): string | null {
     if (typeof node !== "object" || node === null) continue;
     for (const [childKey, value] of Object.entries(node)) {
       if (childKey === "values") continue;
+      if (key === "signals" && childKey === "bind") {
+        // Vega copies binding attributes into native inputs, outside its loader.
+        const reason = unsafeBindingReason(value);
+        if (reason) return reason;
+      }
       if (childKey === "cursor" && !isKeywordCursor(value)) {
         return "A mark's cursor must be a CSS keyword such as `pointer`.";
       }
@@ -598,11 +646,11 @@ export async function renderVegaLiteChart(
     throw error;
   }
 
-  // A spec that sets its own background keeps it in downloads too.
-  const shownBackground = view.background();
-  const exportBackground =
-    shownBackground && shownBackground !== "transparent" ? shownBackground : colors.background;
   const exportImage = async (format: "png" | "svg"): Promise<Blob> => {
+    // A spec that changes its background keeps the current one in downloads too.
+    const shownBackground = view.background();
+    const exportBackground =
+      shownBackground && shownBackground !== "transparent" ? shownBackground : colors.background;
     view.background(exportBackground);
     try {
       return format === "svg"

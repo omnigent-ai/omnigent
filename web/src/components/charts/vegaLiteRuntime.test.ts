@@ -8,6 +8,7 @@ import {
   chartThemeConfig,
   createChartTooltip,
   renderVegaLiteChart,
+  unsafeCompiledReason,
   withContainerWidth,
   type ChartColors,
 } from "./vegaLiteRuntime";
@@ -141,13 +142,65 @@ describe("renderVegaLiteChart confinement", () => {
     const container = mountContainer();
     const spec = {
       ...BAR_SPEC,
-      params: [{ name: "size", value: 1, bind: { input: "range", element: "#outside" } }],
+      mark: { type: "bar", opacity: { expr: "size" } },
+      params: [
+        {
+          name: "size",
+          value: 1,
+          bind: { input: "range", element: "#outside", min: 0, max: 1, step: 0.5 },
+        },
+      ],
     };
 
     const chart = await renderVegaLiteChart(container, spec, () => COLORS);
 
     expect(outside.textContent).toBe("app content");
-    expect(container.querySelector('input[type="range"]')).not.toBeNull();
+    const slider = container.querySelector<HTMLInputElement>('input[type="range"]')!;
+    expect(slider).not.toBeNull();
+    slider.value = "0.5";
+    slider.dispatchEvent(new Event("input"));
+    await vi.waitFor(() =>
+      expect(container.querySelector("g.mark-rect path")?.getAttribute("opacity")).toBe("0.5"),
+    );
+    chart.finalize();
+  });
+
+  it.each([
+    ["an unsupported input type", { input: "custom-control" }],
+    ["an attribute overriding the input type", { input: "text", type: "text" }],
+  ])("refuses %s before creating binding controls", async (_label, bind) => {
+    const container = mountContainer();
+    const spec = { ...BAR_SPEC, params: [{ name: "size", value: 1, bind }] };
+
+    await expect(renderVegaLiteChart(container, spec, () => COLORS)).rejects.toThrow(/binding/);
+    expect(container.querySelector("input, select, form")).toBeNull();
+  });
+
+  it("keeps legend selection bindings working", async () => {
+    const container = mountContainer();
+    const spec = {
+      ...BAR_SPEC,
+      params: [
+        { name: "selected", select: { type: "point", fields: ["category"] }, bind: "legend" },
+      ],
+      encoding: {
+        ...BAR_SPEC.encoding,
+        color: { field: "category", type: "nominal" },
+        opacity: { condition: { param: "selected", value: 1 }, value: 0.2 },
+      },
+    };
+    const chart = await renderVegaLiteChart(container, spec, () => COLORS);
+
+    container
+      .querySelector("g.role-legend-symbol path")!
+      .dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await vi.waitFor(() =>
+      expect(
+        [...container.querySelectorAll("g.mark-rect path")].map((bar) =>
+          bar.getAttribute("opacity"),
+        ),
+      ).toEqual(["1", "0.2", "0.2"]),
+    );
     chart.finalize();
   });
 
@@ -434,6 +487,38 @@ describe("renderVegaLiteChart confinement", () => {
     expect(container.innerHTML).not.toContain(COLORS.background);
     chart.finalize();
   });
+
+  it.each([
+    { input: "select", options: ["white", "navy"] },
+    { input: "text", placeholder: "Chart color" },
+  ])("exports and restores the current interactive background from $input", async (bind) => {
+    const container = mountContainer();
+    const spec = {
+      ...BAR_SPEC,
+      params: [
+        {
+          name: "background",
+          value: "white",
+          bind,
+        },
+      ],
+    };
+    const chart = await renderVegaLiteChart(container, spec, () => COLORS);
+    const selector = container.querySelector<HTMLInputElement | HTMLSelectElement>(
+      "input, select",
+    )!;
+    selector.value = "navy";
+    selector.dispatchEvent(new Event(bind.input === "select" ? "change" : "input"));
+    await vi.waitFor(() =>
+      expect(container.querySelector("svg")?.style.backgroundColor).toBe("navy"),
+    );
+
+    const svg = await (await chart.toBlob("svg")).text();
+
+    expect(svg).toContain('fill="navy"');
+    expect(container.querySelector("svg")?.style.backgroundColor).toBe("navy");
+    chart.finalize();
+  });
 });
 
 describe("clearRemoteSceneValues", () => {
@@ -485,6 +570,16 @@ describe("clearRemoteSceneValues", () => {
     clearRemoteSceneValues(scene);
 
     expect(hadRemoteSceneValues(scene)).toBe(false);
+  });
+});
+
+describe("unsafeCompiledReason", () => {
+  it("allows object-valued signal data with a bind field", () => {
+    expect(
+      unsafeCompiledReason({
+        signals: [{ name: "settings", value: { bind: "local" } }],
+      }),
+    ).toBeNull();
   });
 });
 
