@@ -114,6 +114,18 @@ export function isHeadlessCliHarness(
   return HEADLESS_CLI_HARNESSES.has(agent.harness);
 }
 
+/**
+ * Whether an agent is the built-in Genie Code CLI agent, not another agent that
+ * runs on the genie harness.
+ *
+ * @param agent - Agent to classify (only `name` and `harness` are read).
+ */
+export function isBuiltInGenie(
+  agent: Pick<AvailableAgent, "name" | "harness"> | null | undefined,
+): boolean {
+  return agent?.harness === "genie" && agent.name === "genie";
+}
+
 // Hidden from session-creation pickers. `nessie` is superseded by polly.
 // `kimi` / `kimi-code` are the headless SDK harness (kept for sub-agent /
 // `run --harness kimi` use) — pickers offer only the native TUI
