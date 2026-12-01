@@ -24,11 +24,13 @@ import click
 
 from omnigent.host.identity import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR, HOST_TOKEN_ENV_VAR
 from omnigent.onboarding.sandboxes.base import (
+    CloneCredentials,
     OwnerCredentialMissingError,
     RemoteCommandResult,
     RemoteProcess,
     SandboxGoneError,
     SandboxLauncher,
+    render_clone_credentials_command,
     render_host_config_write_command,
     supervise_host_command,
 )
@@ -629,6 +631,17 @@ class DatabricksSandboxLauncher(SandboxLauncher):
             return False
         return True
 
+    def run_clone_credentials_command(
+        self, sandbox_id: str, credentials: CloneCredentials
+    ) -> RemoteCommandResult:
+        """Run the clone-credential step with the launch token in ``envs``, not argv."""
+        return self.run(
+            sandbox_id,
+            render_clone_credentials_command(credentials.server_url, credentials.host_id),
+            check=False,
+            envs={HOST_TOKEN_ENV_VAR: credentials.token},
+        )
+
     def start_host(
         self,
         sandbox_id: str,
@@ -665,7 +678,12 @@ class DatabricksSandboxLauncher(SandboxLauncher):
             if on_stage is not None:
                 on_stage("starting")
             self.run(sandbox_id, self._bootstrap_command)
-        workspace = self.prepare_workspace(sandbox_id, repos=repos, on_stage=on_stage)
+        workspace = self.prepare_workspace(
+            sandbox_id,
+            repos=repos,
+            on_stage=on_stage,
+            clone_credentials=CloneCredentials(server_url, host_id, token),
+        )
         if on_stage is not None:
             on_stage("starting")
         # Resumable: always (re)write, so a removed host_config is cleaned up.
