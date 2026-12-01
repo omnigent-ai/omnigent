@@ -892,6 +892,8 @@ function SideChatComposer({
   onStart,
   onSend,
   gridComposer,
+  composerKey: composerKeyOverride,
+  placeholder,
 }: {
   fullSession: boolean;
   childId: string;
@@ -909,6 +911,9 @@ function SideChatComposer({
   /** Called when a live tab sends or queues a follow-up. */
   onSend: () => void;
   gridComposer?: GridComposerSlots;
+  /** The composer entry it edits, for one outside a side chat or grid cell. */
+  composerKey?: string;
+  placeholder?: string;
 }) {
   const send = useChatStore((s) => s.send);
   const sendSlashCommand = useChatStore((s) => s.sendSlashCommand);
@@ -921,7 +926,8 @@ function SideChatComposer({
   // component state: this pane mounts in the desktop rail or the mobile
   // drawer's portal, so crossing the `md` breakpoint (a phone rotating) moves
   // it between subtrees and unmounts it, and so does switching rail tabs.
-  const composerKey = gridComposer !== undefined ? gridCellComposerKey(childId) : childId;
+  const composerKey =
+    composerKeyOverride ?? (gridComposer !== undefined ? gridCellComposerKey(childId) : childId);
   const composer = useChatStore((s) => s.sideChatComposers[composerKey]);
   const { text, files } = composer ?? EMPTY_SIDE_CHAT_COMPOSER;
   // A grid cell's tags and review comments come from its session's shared draft.
@@ -1594,7 +1600,8 @@ function SideChatComposer({
             setInputFocused(false);
             dismissMention();
           },
-          placeholder: fullSession ? "Reply to this session..." : "Ask a side question...",
+          placeholder:
+            placeholder ?? (fullSession ? "Reply to this session..." : "Ask a side question..."),
           rows: gridComposer ? 1 : undefined,
           heightMode: quotes.length ? "unbounded" : "compact",
           disabled: !ready,
@@ -1743,5 +1750,88 @@ function SideChatComposer({
         }}
       />
     </>
+  );
+}
+
+/**
+ * A session's composer away from its page, such as the reply dock of a gadget filling the
+ * screen: a grid cell's composer without the cell's host, permission and harness pickers. It
+ * edits the entry `composerKey`, which `useSharedSessionDraft` keeps one with the session's draft,
+ * and sends what the session's own composer would.
+ */
+export function SessionDraftComposer({
+  sessionId,
+  composerKey,
+  placeholder,
+  onSend,
+}: {
+  sessionId: string;
+  composerKey: string;
+  placeholder?: string;
+  onSend: () => void;
+}) {
+  useEffect(() => {
+    void ensureConversationStreamed(sessionId);
+  }, [sessionId]);
+  const { session } = useSession(sessionId);
+  const state = useConversationEntryState(sessionId);
+  const busy = computeIsTurnActive(state.sessionStatus, state.status === "streaming");
+  const interruptReady =
+    !usesNativeSideChatFork(state.sessionHarness) || state.activeResponse?.state === "streaming";
+  return (
+    <SideChatComposer
+      fullSession
+      childId={sessionId}
+      harness={state.sessionHarness}
+      session={session}
+      settingsSession={session}
+      agentId={state.boundAgentId}
+      responseId={state.activeResponse?.responseId}
+      interruptReady={interruptReady}
+      busy={busy}
+      pending={false}
+      starting={false}
+      onSend={onSend}
+      gridComposer={NO_GRID_SLOTS}
+      composerKey={composerKey}
+      placeholder={placeholder}
+    />
+  );
+}
+
+const NO_GRID_SLOTS: GridComposerSlots = {};
+
+/**
+ * A composer for a message whose session doesn't exist yet: `onStart` gets the text, quotes
+ * included, and starts it. It edits the entry `composerKey`, a `pending:` id.
+ */
+export function StartSessionComposer({
+  composerKey,
+  placeholder,
+  starting,
+  onStart,
+}: {
+  composerKey: string;
+  placeholder?: string;
+  starting: boolean;
+  onStart: (text: string) => Promise<void>;
+}) {
+  return (
+    <SideChatComposer
+      fullSession={false}
+      childId={composerKey}
+      harness={null}
+      session={null}
+      settingsSession={null}
+      agentId={null}
+      responseId={undefined}
+      interruptReady={false}
+      busy={false}
+      pending
+      starting={starting}
+      onStart={onStart}
+      onSend={() => undefined}
+      placeholder={placeholder}
+    />
   );
 }

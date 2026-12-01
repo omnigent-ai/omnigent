@@ -19,6 +19,9 @@ const listeners = new Set<() => void>();
 const retiredDraftIds = new Set<string>();
 // How many times this tab has written each id's draft, emptied ones included.
 const draftRevisions = new Map<string, number>();
+// How many of those writes came from a composer away from the session's page (a grid cell, a
+// full-screen gadget's reply dock), which the session's own composer takes in.
+const sharedRevisions = new Map<string, number>();
 
 function noteDraftWrite(conversationId: string): void {
   draftRevisions.set(conversationId, (draftRevisions.get(conversationId) ?? 0) + 1);
@@ -111,9 +114,14 @@ export function getSessionDraft(conversationId: string): SessionDraft | undefine
   return sessionDrafts.get(conversationId);
 }
 
-export function setSessionDraft(conversationId: string, draft: SessionDraft): void {
+export function setSessionDraft(
+  conversationId: string,
+  draft: SessionDraft,
+  { shared = false }: { shared?: boolean } = {},
+): void {
   if (retiredDraftIds.has(conversationId)) return;
   noteDraftWrite(conversationId);
+  if (shared) sharedRevisions.set(conversationId, (sharedRevisions.get(conversationId) ?? 0) + 1);
   const reviewComments = draft.reviewComments ?? sessionDrafts.get(conversationId)?.reviewComments;
   if (draft.text === "" && draft.files.length === 0 && !reviewComments?.length) {
     sessionDrafts.delete(conversationId);
@@ -186,6 +194,14 @@ export function promoteSessionDraft(
  */
 export function sessionDraftWasWritten(conversationId: string): boolean {
   return draftRevisions.has(conversationId);
+}
+
+/**
+ * How many times a composer away from the session's page has written *conversationId*'s draft
+ * (`setSessionDraft` with `shared`); a change means the session's composer should take it in.
+ */
+export function sharedSessionDraftRevision(conversationId: string): number {
+  return sharedRevisions.get(conversationId) ?? 0;
 }
 
 /**

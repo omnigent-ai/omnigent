@@ -624,6 +624,29 @@ describe("Composer session drafts", () => {
     }
   });
 
+  it("takes in the draft a composer away from the page edits, such as a gadget's reply dock", async () => {
+    render(<Composer {...composerProps()} />);
+    fireEvent.change(textarea(), { target: { value: "typed here first" } });
+    await waitFor(() => expect(getSessionDraft("conv_draft")?.text).toBe("typed here first"));
+
+    act(() =>
+      setSessionDraft("conv_draft", { text: "edited in the dock", files: [] }, { shared: true }),
+    );
+    await waitFor(() => expect(textarea()).toHaveValue("edited in the dock"));
+    // The composer didn't edit it since, so switching away keeps the dock's text.
+    act(() => useChatStore.setState({ conversationId: "conv_other" }));
+    expect(getSessionDraft("conv_draft")?.text).toBe("edited in the dock");
+  });
+
+  it("leaves its own text for other writers of the draft", async () => {
+    render(<Composer {...composerProps()} />);
+    fireEvent.change(textarea(), { target: { value: "mine" } });
+    await waitFor(() => expect(getSessionDraft("conv_draft")?.text).toBe("mine"));
+
+    act(() => setSessionDraft("conv_draft", { text: "someone else", files: [] }));
+    expect(textarea()).toHaveValue("mine");
+  });
+
   it("restores attached files when switching back to a conversation", async () => {
     render(<Composer {...composerProps()} />);
     fireEvent.change(document.querySelector('input[type="file"]') as HTMLInputElement, {

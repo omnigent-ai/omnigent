@@ -444,6 +444,17 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   comment on it in the gadget's Comments. New session opened from a full screen
   gadget keeps the gadget full screen; its **Create session** menu holds the
   host, permission and harness pickers in one row and starts the session there.
+  While a gadget fills the screen, **Reply** stays there: the first one opens a
+  reply dock at the bottom of the gadget, the session composer without host,
+  permission or harness pickers, and each later Reply adds a quote card to it.
+  Over a session the dock edits that session's own draft, so leaving full screen
+  (the dock's exit button, or **Ask in side chat**) shows the same draft in its
+  composer. With no gadget session yet, the dock says it starts one, and **Send**
+  hands the message to New session's **Create session** menu. Escape, or going
+  back into the gadget, folds the dock into a `Draft · N quotes` pill; after
+  **Send** it shows Sent, Working… and Replied with an **Open session** link.
+  Viewers who can't write in the session, or can't start the gadget's session,
+  get the composer or New session as before.
 
 ## How to get to it (user POV)
 
@@ -1253,7 +1264,11 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   composer accepting a queued quote, `web/src/components/chat/SelectionPopup.test.tsx`
   the Reply / Ask in side chat buttons, and `web/src/shell/NewChatDialog.flow.test.tsx`
   ("starts the session from a full screen gadget's Create session menu as Start does")
-  the Create session menu.
+  the Create session menu. `web/src/gadgets/host/GadgetReplyDock.test.tsx` covers the
+  full-screen reply dock (where Reply goes, quotes in the session's draft, the pill,
+  leaving full screen with the draft, Send and its status), and
+  `web/src/pages/ChatPage.composer.test.tsx` the session composer taking in the
+  dock's edits.
 
 ## Gotchas
 
