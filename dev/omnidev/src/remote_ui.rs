@@ -9,7 +9,7 @@
 
 use std::fs::OpenOptions;
 use std::io::{IsTerminal, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -165,7 +165,15 @@ fn dev_tls_files(dir: &Path, openssl: &str) -> Result<(PathBuf, PathBuf)> {
     lock.lock()
         .with_context(|| format!("locking {}", lock_path.display()))?;
     // cert.pem is always published last, so it only ever sits next to its own finished key.
-    if cert.exists() && key.exists() {
+    // Renew a day early, so a cert never expires in the middle of a session.
+    let unexpired = || {
+        Command::new(openssl)
+            .args(["x509", "-noout", "-checkend", "86400", "-in"])
+            .arg(&cert)
+            .output()
+            .is_ok_and(|output| output.status.success())
+    };
+    if cert.exists() && key.exists() && unexpired() {
         return Ok((cert, key));
     }
 
@@ -195,10 +203,12 @@ fn dev_tls_files(dir: &Path, openssl: &str) -> Result<(PathBuf, PathBuf)> {
         .with_context(|| format!("creating {}", staging.display()))?;
     let output = Command::new(openssl)
         .args([
-            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650",
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "825",
         ])
         .args(["-subj", "/CN=localhost"])
         .args(["-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"])
+        // macOS rejects even trusted server certs valid over 825 days or without this usage.
+        .args(["-addext", "extendedKeyUsage=serverAuth"])
         .arg("-keyout")
         .arg(staging.join("key.pem"))
         .arg("-out")
@@ -221,6 +231,11 @@ fn dev_tls_files(dir: &Path, openssl: &str) -> Result<(PathBuf, PathBuf)> {
         .mode(0o700)
         .create(dir)
         .with_context(|| format!("creating {}", dir.display()))?;
+    // Not left to openssl's defaults or the umask, and a pre-existing dir may be looser.
+    for (path, mode) in [(dir.to_path_buf(), 0o700), (staging.join("key.pem"), 0o600)] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+            .with_context(|| format!("restricting {}", path.display()))?;
+    }
     // Drop any old cert first, so an interruption below leaves no cert rather than a stale one.
     match std::fs::remove_file(&cert) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -394,7 +409,6 @@ fn draw(out: &mut impl Write, rows: &[String], selected: usize, width: usize) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn server(url: &str, profile: Option<&str>) -> Server {
         Server {
@@ -515,15 +529,36 @@ mod tests {
             std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        assert!(openssl(&[
+        assert_eq!(
+            std::fs::metadata(&key).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let extensions = openssl(&[
             "x509",
             "-noout",
             "-ext",
-            "subjectAltName",
+            "subjectAltName,extendedKeyUsage",
             "-in",
-            cert.to_str().unwrap()
-        ])
-        .contains("DNS:localhost, IP Address:127.0.0.1"));
+            cert.to_str().unwrap(),
+        ]);
+        assert!(extensions.contains("DNS:localhost, IP Address:127.0.0.1"));
+        assert!(extensions.contains("TLS Web Server Authentication"));
+        // Within macOS's 825-day limit for trusted server certs.
+        let expires_within = |days: u32| {
+            !Command::new("openssl")
+                .args([
+                    "x509",
+                    "-noout",
+                    "-checkend",
+                    &(days * 86400).to_string(),
+                    "-in",
+                ])
+                .arg(&cert)
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(expires_within(826) && !expires_within(824));
         assert_matching_pair(&cert, &key);
         assert!(leftovers(&root).is_empty());
 
@@ -538,6 +573,24 @@ mod tests {
         assert_ne!(std::fs::read(&cert).unwrap(), created);
         assert_matching_pair(&cert, &key);
         assert!(leftovers(&root).is_empty());
+
+        // A pair that expires within a day is renewed.
+        let expiring = Command::new("openssl")
+            .args([
+                "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            ])
+            .args(["-subj", "/CN=localhost", "-keyout"])
+            .arg(&key)
+            .arg("-out")
+            .arg(&cert)
+            .output()
+            .unwrap();
+        assert!(expiring.status.success());
+        let expiring_cert = std::fs::read(&cert).unwrap();
+        dev_tls_files(&dir, "openssl").unwrap();
+        assert_ne!(std::fs::read(&cert).unwrap(), expiring_cert);
+        assert!(!expires_within(824));
+        assert_matching_pair(&cert, &key);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -584,7 +637,7 @@ mod tests {
         let root = unique_temp_dir("dev-tls-orphan-test");
         let dir = root.join("dev-tls");
         std::fs::create_dir_all(&root).unwrap();
-        let (go, done) = (root.join("go"), root.join("done"));
+        let (started, go, done) = (root.join("started"), root.join("go"), root.join("done"));
         // Stands in for an openssl whose omnidev was killed: it fails the run, but a detached
         // child keeps going and writes to its -keyout path later.
         let fake = root.join("fake-openssl");
@@ -592,10 +645,13 @@ mod tests {
             &fake,
             format!(
                 "#!/bin/sh\n\
+                 : > '{started}'\n\
                  while [ $# -gt 0 ]; do [ \"$1\" = -keyout ] && key=$2; shift; done\n\
-                 (while [ ! -e '{go}' ]; do sleep 0.05; done; printf orphan > \"$key\" 2>/dev/null; \
+                 (i=0; while [ ! -e '{go}' ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done; \
+                 [ -e '{go}' ] || exit 0; printf orphan > \"$key\" 2>/dev/null; \
                  touch '{done}') >/dev/null 2>&1 &\n\
                  exit 1\n",
+                started = started.display(),
                 go = go.display(),
                 done = done.display()
             ),
@@ -603,7 +659,16 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        assert!(dev_tls_files(&dir, fake.to_str().unwrap()).is_err());
+        // Running a just-written script fails with "Text file busy" while another test
+        // thread's fork still holds it open, so retry until the fake has actually run.
+        for _ in 0..50 {
+            assert!(dev_tls_files(&dir, fake.to_str().unwrap()).is_err());
+            if started.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(started.exists(), "the fake openssl never ran");
         let (cert, key) = dev_tls_files(&dir, "openssl").unwrap();
         std::fs::write(&go, "").unwrap();
         for _ in 0..200 {
@@ -615,7 +680,7 @@ mod tests {
         assert!(done.exists(), "the orphan never ran");
 
         assert_matching_pair(&cert, &key);
-        assert_eq!(leftovers(&root), ["done", "fake-openssl", "go"]);
+        assert_eq!(leftovers(&root), ["done", "fake-openssl", "go", "started"]);
         std::fs::remove_dir_all(root).unwrap();
     }
 
