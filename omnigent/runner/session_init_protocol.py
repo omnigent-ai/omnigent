@@ -88,6 +88,9 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # Whether the server can route. The runner holds no routing backends of
     # its own, so this is how it learns to advertise ``sys_advise_models``.
     smart_routing_available: bool = False
+    # Registered features' text, which a native launch adds to its instructions. The
+    # server sends the key only when there is some, so the message is otherwise unchanged.
+    session_instructions: str | None = None
 
 
 def build_runner_session_init_payload(
@@ -150,7 +153,10 @@ def build_runner_session_init_payload(
         "session_id": conversation.id,
         "agent_id": conversation.agent_id,
         "sub_agent_name": conversation.sub_agent_name,
-        SESSION_INIT_PAYLOAD_KEY: envelope.model_dump(mode="json"),
+        # The server adds session_instructions itself when a provider has text.
+        SESSION_INIT_PAYLOAD_KEY: envelope.model_dump(
+            mode="json", exclude={"session_instructions"}
+        ),
     }
 
 

@@ -921,3 +921,13 @@ def pinned_runner_log(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     monkeypatch.setattr("omnigent.process_logging._current_process_log_path", log_path)
     monkeypatch.setenv(PROCESS_LOG_FILE_ENV_VAR, str(log_path))
     return log_path
+
+
+@pytest.fixture
+def latest_instructions(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    """A fresh map of the session instructions native launches read, by session id."""
+    from omnigent.runner import session_instructions
+
+    latest: dict[str, str] = {}
+    monkeypatch.setattr(session_instructions, "_latest", latest)
+    return latest
