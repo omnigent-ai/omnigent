@@ -7,7 +7,9 @@
 //! fills in the workspace API mount, turns a `?o=<org-id>` selector into the
 //! org routing header, and mints tokens from the Databricks CLI profile.
 
+use std::fs::OpenOptions;
 use std::io::{IsTerminal, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -85,6 +87,14 @@ pub fn run(
     if std::env::var_os("OMNIGENT_AUTH_TOKEN").is_some() {
         eprintln!("omnidev: ignoring OMNIGENT_AUTH_TOKEN; use --databricks-profile instead");
     }
+    // Before any build, so a missing or too-old openssl fails fast.
+    let tls = if https {
+        Some(dev_tls_files(
+            &paths::cache_home()?.join("omnidev").join("dev-tls"),
+        )?)
+    } else {
+        None
+    };
     let mut vite = if prod {
         // Outside omnigent/server/static; per server, since the bundle inlines the workspace flag
         // and a build empties its dir under any preview still serving it.
@@ -112,8 +122,7 @@ pub fn run(
     } else {
         pnpm(&web, &server, &["run", "dev", "--open"])
     };
-    if https {
-        let (cert, key) = dev_tls_files(&paths::cache_home()?.join("omnidev").join("dev-tls"))?;
+    if let Some((cert, key)) = tls {
         vite.env("OMNIGENT_DEV_TLS_CERT", cert)
             .env("OMNIGENT_DEV_TLS_KEY", key);
     }
@@ -142,24 +151,31 @@ fn pnpm(web: &Path, server: &Server, args: &[&str]) -> Command {
 /// Self-signed localhost certificate and key in `dir`, created on first use.
 fn dev_tls_files(dir: &Path) -> Result<(PathBuf, PathBuf)> {
     let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+    let parent = dir.parent().context("certificate dir has no parent")?;
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    // Concurrent runs queue here, so only one ever writes the pair; released on drop.
+    let lock_path = dir.with_extension("lock");
+    let lock = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("opening {}", lock_path.display()))?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("locking {}", lock_path.display()));
+    }
     if cert.exists() && key.exists() {
         return Ok((cert, key));
     }
-    // Generate in a fresh private dir, then publish the pair with one rename, so concurrent
-    // or interrupted runs can never leave a key next to another run's certificate.
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let staging = dir.with_extension(format!("tmp-{}-{nanos}", std::process::id()));
-    if let Some(parent) = dir.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
+    // Missing or incomplete (a PEM deleted by hand, or a run killed mid-write): start over.
+    let _ = std::fs::remove_dir_all(dir);
     std::fs::DirBuilder::new()
         .mode(0o700)
-        .create(&staging)
-        .with_context(|| format!("creating {}", staging.display()))?;
+        .create(dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
+    // The cert lands last, so an existing cert.pem always means its key is complete.
+    let partial_cert = dir.join("cert.pem.partial");
     let output = Command::new("openssl")
         .args([
             "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650",
@@ -167,45 +183,22 @@ fn dev_tls_files(dir: &Path) -> Result<(PathBuf, PathBuf)> {
         .args(["-subj", "/CN=localhost"])
         .args(["-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"])
         .arg("-keyout")
-        .arg(staging.join("key.pem"))
+        .arg(&key)
         .arg("-out")
-        .arg(staging.join("cert.pem"))
+        .arg(&partial_cert)
         .output()
-        .context("running openssl to create a localhost certificate");
-    let mut published = match output {
-        Ok(output) if output.status.success() => std::fs::rename(&staging, dir),
-        Ok(output) => {
-            let _ = std::fs::remove_dir_all(&staging);
-            bail!(
-                "openssl could not create a localhost certificate:\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        Err(error) => {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err(error);
-        }
-    };
-    if published.is_err() && !(cert.exists() && key.exists()) {
-        // An incomplete dir (e.g. one PEM deleted by hand) blocks the rename; replace it once.
-        let _ = std::fs::remove_dir_all(dir);
-        published = std::fs::rename(&staging, dir);
+        .context("running openssl to create a localhost certificate")?;
+    if !output.status.success() {
+        bail!(
+            "openssl could not create a localhost certificate:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
-    match published {
-        Ok(()) => eprintln!(
-            "Created a self-signed localhost certificate in {}",
-            dir.display()
-        ),
-        // Another run published first; its complete pair wins.
-        Err(_) if cert.exists() && key.exists() => {
-            let _ = std::fs::remove_dir_all(&staging);
-        }
-        Err(error) => {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err(error)
-                .with_context(|| format!("saving the certificate to {}", dir.display()));
-        }
-    }
+    std::fs::rename(&partial_cert, &cert).with_context(|| format!("saving {}", cert.display()))?;
+    eprintln!(
+        "Created a self-signed localhost certificate in {}",
+        dir.display()
+    );
     Ok((cert, key))
 }
 
@@ -448,8 +441,6 @@ mod tests {
         ));
         let dir = root.join("dev-tls");
         let (cert, key) = dev_tls_files(&dir).unwrap();
-        // Only the published dir remains; no staging dir is left behind.
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
         // The private key's dir is owner-only.
         assert_eq!(
             std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
@@ -474,7 +465,6 @@ mod tests {
         dev_tls_files(&dir).unwrap();
         assert!(key.exists());
         assert_ne!(std::fs::read_to_string(&cert).unwrap(), old_cert);
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
         std::fs::remove_dir_all(root).unwrap();
     }
 
