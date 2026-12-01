@@ -349,7 +349,7 @@ describe("Create automation", () => {
     expect(within(dialog).getByTestId("automation-schedule")).toHaveTextContent(/^$/);
   });
 
-  it("isn't offered to viewers who can't ask for the gadget's actions, or with automations off", async () => {
+  it("isn't offered to viewers who can't ask for its actions, before it loads, or with automations off", async () => {
     const { unmount } = renderWithGadgets(
       <GadgetActions
         gadget={VIEW_ONLY}
@@ -362,6 +362,15 @@ describe("Create automation", () => {
     expect(await screen.findByRole("menuitem", { name: "Gadget details" })).toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Create automation" })).toBeNull();
     unmount();
+
+    // Not before the published revision, and the automation it suggests, has loaded.
+    const loading = renderWithGadgets(
+      <GadgetActions gadget={EDITOR} onDeleted={vi.fn()} shareInMenu={false} />,
+    );
+    openMenu();
+    expect(await screen.findByRole("menuitem", { name: "Gadget details" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Create automation" })).toBeNull();
+    loading.unmount();
 
     renderWithGadgets(
       <GadgetActions gadget={EDITOR} content={CONTENT} onDeleted={vi.fn()} shareInMenu={false} />,

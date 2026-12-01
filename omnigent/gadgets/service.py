@@ -77,6 +77,7 @@ from omnigent.gadgets.progress import (
     derive_ledger_progress,
     session_tree_status,
 )
+from omnigent.server.scheduled.rrule import RRuleValidationError, validate_rrule
 from omnigent.stores.gadget_store import (
     MAX_FILE_BYTES,
     MAX_GADGET_NAME_CHARS,
@@ -1870,6 +1871,12 @@ class GadgetService:
         if actions:
             value["actions"] = actions
         if automation is not None:
+            # Only on upload, so a stored revision never stops loading over a stricter check.
+            if "schedule" in automation:
+                try:
+                    validate_rrule(automation["schedule"])
+                except RRuleValidationError as exc:
+                    raise InvalidInput(f"automation schedule can't be used: {exc}") from exc
             value["automation"] = automation
         scopes = _collection_scopes(body.get("collection_scopes"), collections, constraints)
         if scopes:

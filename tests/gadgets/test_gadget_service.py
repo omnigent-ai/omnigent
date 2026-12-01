@@ -2971,6 +2971,9 @@ def test_a_revision_without_an_automation_suggests_none(gadgets: Fixture) -> Non
         {"name": "Refresh", "prompt": "x" * 4001},
         {"name": "Refresh", "prompt": "Refresh it.", "schedule": "every monday"},
         {"name": "Refresh", "prompt": "Refresh it.", "schedule": 7},
+        {"name": "Refresh", "prompt": "Refresh it.", "schedule": "FREQ=INVALID"},
+        {"name": "Refresh", "prompt": "Refresh it.", "schedule": "BYHOUR=8"},
+        {"name": "Refresh", "prompt": "Refresh it.", "schedule": "FREQ=DAILY;BYHOUR=99"},
     ],
 )
 def test_an_invalid_automation_is_refused_at_upload(gadgets: Fixture, automation: object) -> None:
