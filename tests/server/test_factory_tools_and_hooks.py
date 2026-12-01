@@ -65,6 +65,8 @@ class _Tools:
         name: str,
         arguments: dict[str, Any],
         actor: dict[str, str] | None,
+        *,
+        request: Any = None,
     ) -> dict[str, Any]:
         self.calls.append((conversation.id, name, arguments, actor))
         return {"result": {"output": "2 tickets"}, "isError": False}

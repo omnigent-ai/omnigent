@@ -74,6 +74,7 @@ from omnigent.factory.instructions import FactoryInstructionsProvider
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.sharing_policy import SharingPolicyProvider
+from omnigent.factory.tools import FactoryTools
 from omnigent.harness_plugins import (
     NativeHarnessProvider,
     native_provider_for_key,
@@ -2706,12 +2707,22 @@ def create_app(
             if app.state.factory is not None
             else None
         )
+        # Offered only to Factory sessions; the gateway asks the gate on every call.
+        unregister_factory_tools = (
+            app.state.factory.register_tool_provider(
+                FactoryTools(app.state.factory, conversation_store)
+            )
+            if app.state.factory is not None
+            else None
+        )
         try:
             with monitor_event_loop():
                 yield
         finally:
             if unregister_factory_instructions is not None:
                 unregister_factory_instructions()
+            if unregister_factory_tools is not None:
+                unregister_factory_tools()
             install_background_title_coordinator(None)
             session_pull_requests.install_refresher(None)
             await pull_request_refresher.aclose()
