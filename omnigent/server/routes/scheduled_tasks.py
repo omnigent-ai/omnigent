@@ -2227,7 +2227,10 @@ def create_scheduled_tasks_router(
                 if name in fields
             },
         )
-        if {"session_id", "session_mode", "max_cost_usd"}.intersection(fields):
+        # Unbinding a role makes its task continue the role's session itself, so it counts.
+        if {"session_id", "session_mode", "max_cost_usd", "project_identity_id"}.intersection(
+            fields
+        ):
             runs_as_role = fields.get("project_identity_id", existing.project_identity_id)
             _require_one_budget_per_session(
                 existing.id,
