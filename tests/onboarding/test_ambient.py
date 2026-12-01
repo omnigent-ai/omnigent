@@ -629,6 +629,30 @@ def test_codex_config_provider_transport_reads_base_url_and_auth(
     assert not codex_config_uses_databricks_gateway(config_path, "openai")
 
 
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        pytest.param("https://gateway.example.com/codex/v1", id="unrelated-endpoint"),
+        pytest.param("https://workspace.ai-gateway.example.test/anthropic", id="wrong-surface"),
+        pytest.param("http://workspace.ai-gateway.example.test/codex/v1", id="http"),
+        pytest.param("https://[invalid/codex/v1", id="malformed-url"),
+    ],
+)
+def test_codex_config_rejects_incompatible_gateway(
+    clean_env: Path, endpoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    _write_codex_config(
+        clean_env,
+        f'[model_providers.Databricks]\nbase_url = "{endpoint}"\n',
+    )
+    assert not ambient.codex_config_uses_databricks_gateway(
+        ambient._codex_config_path(), "Databricks"
+    )
+
+
 def test_codex_config_provider_transport_missing_table_returns_none(clean_env) -> None:
     """An absent / unnamed ``[model_providers.X]`` table → ``None``."""
     from omnigent.onboarding.ambient import (

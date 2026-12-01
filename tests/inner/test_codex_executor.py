@@ -6701,12 +6701,26 @@ def test_run_turn_cli_config_preserves_databricks_model_selection(
     compatible_provider: bool,
     expected_model: str | None,
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """Explicit Databricks models survive the provider pin; native aliases use CLI defaults."""
 
+    monkeypatch.setenv("HOME", str(tmp_path))
+    codex_home = tmp_path / "custom-codex"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
     monkeypatch.setattr(
-        "omnigent.inner.codex_executor.codex_config_uses_databricks_gateway",
-        lambda config_path, provider_id: compatible_provider,
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    endpoint = (
+        "https://workspace.ai-gateway.example.test/codex/v1"
+        if compatible_provider
+        else "https://gateway.example.com/codex/v1"
+    )
+    (codex_home / "config.toml").write_text(
+        'model_provider = "Other"\n'
+        '[model_providers.Other]\nbase_url = "https://gateway.example.com/codex/v1"\n'
+        f'[model_providers.Databricks]\nbase_url = "{endpoint}"\n'
     )
 
     async def run() -> None:

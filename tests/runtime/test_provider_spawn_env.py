@@ -2341,9 +2341,6 @@ def test_codex_undismissed_config_provider_routes_via_detection(
     [
         "dismissed",
         "unrelated-endpoint",
-        "wrong-surface",
-        "http",
-        "malformed-url",
         "missing-config",
         "missing-auth",
         "subscription",
@@ -2362,14 +2359,8 @@ def test_codex_model_does_not_adopt_incompatible_detection(
     config_path = config_home / ".codex/config.toml"
     text = config_path.read_text()
     endpoint = tomllib.loads(text)["model_providers"]["Databricks"]["base_url"]
-    replacements = {
-        "unrelated-endpoint": "https://gateway.example.com/codex/v1",
-        "wrong-surface": endpoint.replace("/codex/v1", "/anthropic"),
-        "http": endpoint.replace("https:", "http:"),
-        "malformed-url": "https://[invalid/codex/v1",
-    }
-    if scenario in replacements:
-        config_path.write_text(text.replace(endpoint, replacements[scenario]))
+    if scenario == "unrelated-endpoint":
+        config_path.write_text(text.replace(endpoint, "https://gateway.example.com/codex/v1"))
     elif scenario == "dismissed":
         _write_config(config_home, {"dismissed_detections": ["codex-databricks"]})
     elif scenario == "missing-config":
