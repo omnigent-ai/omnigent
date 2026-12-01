@@ -1294,3 +1294,13 @@ def test_stranded_wake_rescue_has_nothing_for_a_codex_only_parent() -> None:
     ]
 
     assert subagent_work.latest_wake_eligible_subagent_work(entries) is None
+
+
+def test_stranded_wake_rescue_skips_results_the_parent_interrupt_silenced() -> None:
+    """A result the parent's interrupt silenced must not come back as a stranded wake."""
+    owed = _wake_candidate("conv_worker", wrapper_label=None, completed_at=100.0)
+    silenced = _wake_candidate("conv_stopped", wrapper_label=None, completed_at=200.0)
+    silenced.wake_suppressed = True
+
+    assert subagent_work.latest_wake_eligible_subagent_work([owed, silenced]) is owed
+    assert subagent_work.latest_wake_eligible_subagent_work([silenced]) is None

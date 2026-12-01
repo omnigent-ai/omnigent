@@ -15386,7 +15386,8 @@ async def test_send_by_session_id_reuses_running_child_without_restamp() -> None
     into its in-flight turn without a re-stamp or a new entry, rather than bounced
     with "already has a launching or running turn". Keeping the single existing
     entry is what keeps the turn's one completion deliverable and correctly
-    attributed (review issue #1).
+    attributed (review issue #1). A child the parent's interrupt silenced wakes
+    the parent again once steered.
     """
     from omnigent.runner.tool_dispatch import execute_tool
 
@@ -15425,6 +15426,7 @@ async def test_send_by_session_id_reuses_running_child_without_restamp() -> None
         title="merge-task",
     )
     entry.status = "running"
+    entry.wake_suppressed = True
     original_work_id = entry.work_id
 
     async with httpx.AsyncClient(
@@ -15454,6 +15456,7 @@ async def test_send_by_session_id_reuses_running_child_without_restamp() -> None
     assert stamped == [], "reusing a tracked in-flight turn must not re-stamp a new id"
     assert work is not None and work.work_id == original_work_id
     assert work.status == "running"
+    assert not work.wake_suppressed
     assert len(event_posts) == 1
     assert event_posts[0]["created_by"] == "alice@example.com"
     assert event_posts[0]["data"]["content"][0]["text"] == "please stop and report"

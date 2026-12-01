@@ -104,6 +104,8 @@ _WAKE_POST_RETRY_MAX_DELAY_S = 4.0
 # classification): everything else in 4xx is a permanent client-side rejection.
 _WAKE_POST_TRANSIENT_4XX = frozenset({408, 409, 425, 429})
 
+_SUBAGENT_INTERRUPT_TIMEOUT_S = 30.0
+
 
 @dataclasses.dataclass
 class _SubagentWorkEntry:
@@ -152,6 +154,8 @@ class _SubagentWorkEntry:
     :param awaiting_child_start_since: Unix timestamp when runner delivery
         finalization first recorded a validated native receipt, or ``None``
         when no turn-start report is awaited.
+    :param wake_suppressed: Whether the parent's interrupt cancelled this
+        dispatch, so its result reaches the inbox without waking the parent.
     """
 
     parent_session_id: str
@@ -173,6 +177,7 @@ class _SubagentWorkEntry:
     child_start_response_id: str | None = None
     awaiting_child_start_since: float | None = None
     native_acceptance: NativeTurnAcceptance | None = None
+    wake_suppressed: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -689,6 +694,62 @@ def list_subagent_work(parent_session_id: str) -> list[_SubagentWorkEntry]:
     return sorted(entries, key=lambda entry: entry.created_at)
 
 
+def suppress_running_subagent_wakes(parent_session_id: str) -> list[str]:
+    """
+    Stop a parent's running dispatches from waking it once the parent is interrupted.
+
+    Codex-native threads are skipped: Codex owns them and never wakes the parent.
+
+    :param parent_session_id: Interrupted parent session id, e.g.
+        ``"conv_parent123"``.
+    :returns: Child session ids whose dispatches were suppressed, oldest first.
+    """
+    child_session_ids: list[str] = []
+    for entry in list_subagent_work(parent_session_id):
+        if (
+            entry.status not in ("launching", "running", "waiting")
+            or entry.child_session_id == parent_session_id
+            or is_codex_native_subagent_wrapper(entry.wrapper_label)
+        ):
+            continue
+        entry.wake_suppressed = True
+        child_session_ids.append(entry.child_session_id)
+    return child_session_ids
+
+
+async def interrupt_subagent_sessions(
+    server_client: httpx.AsyncClient, child_session_ids: list[str]
+) -> None:
+    """
+    Interrupt each child session through the server, logging any that fail.
+
+    The server forwards each interrupt to the child's runner, which interrupts
+    that child's own running sub-agents in turn.
+
+    :param server_client: Omnigent HTTP client for the runner subprocess.
+    :param child_session_ids: Child sessions to interrupt, e.g.
+        ``["conv_child456"]``.
+    """
+
+    async def _interrupt(child_session_id: str) -> None:
+        try:
+            resp = await server_client.post(
+                f"/v1/sessions/{child_session_id}/events",
+                json={"type": "interrupt", "data": {}},
+                timeout=_SUBAGENT_INTERRUPT_TIMEOUT_S,
+            )
+            resp.raise_for_status()
+        except (TimeoutError, httpx.HTTPError) as exc:
+            _logger.warning(
+                "Could not interrupt sub-agent %s with its parent: %r",
+                child_session_id,
+                exc,
+                extra={"session_id": runner_primary_session_id()},
+            )
+
+    await asyncio.gather(*(_interrupt(child_id) for child_id in child_session_ids))
+
+
 # Harness whose sub-agents live as threads inside the parent's own app-server.
 _CODEX_NATIVE_HARNESS = "codex-native"
 
@@ -717,16 +778,19 @@ def latest_wake_eligible_subagent_work(
     The most recently completed entry that still owes the parent an inbox wake.
 
     Stranded-wake recovery nudges an idle parent to drain its inbox, so it must
-    skip codex-native sub-agents: a suppressed thread completing after an
-    independent child would otherwise shadow the child's stranded wake, which
-    the ownership guard then drops.
+    skip dispatches the parent's interrupt cancelled, and codex-native
+    sub-agents: a suppressed thread completing after an independent child would
+    otherwise shadow the child's stranded wake, which the ownership guard then
+    drops.
 
     :param entries: Candidate work entries for one parent.
-    :returns: The latest wake-eligible entry, or ``None`` when every entry is a
-        codex-native sub-agent.
+    :returns: The latest wake-eligible entry, or ``None`` when no entry owes a
+        wake.
     """
     eligible = [
-        entry for entry in entries if not is_codex_native_subagent_wrapper(entry.wrapper_label)
+        entry
+        for entry in entries
+        if not entry.wake_suppressed and not is_codex_native_subagent_wrapper(entry.wrapper_label)
     ]
     if not eligible:
         return None
@@ -1104,6 +1168,7 @@ def _deliver_corrected_completion(
     entry.output = output
     entry.completed_at = time.time()
     entry.corrected_status = cancelled_entry.status
+    entry.wake_suppressed = cancelled_entry.wake_suppressed
     return _deliver_subagent_completion(entry)
 
 

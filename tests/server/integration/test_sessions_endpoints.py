@@ -11755,13 +11755,19 @@ async def test_interrupt_forward_success_keeps_stop_fence(
     Counterpart of the forward-failure test: it proves the failure-path
     unfence is failure-scoped. If this fence were missing, the cancelled
     turn's trailing deltas would leak into the transcript and live stream
-    (the original stop-mid-stream bug).
+    (the original stop-mid-stream bug). The forward also asks the runner to
+    interrupt the session's running sub-agents.
     """
     from omnigent.server.routes.sessions import _interrupt_fenced_sessions
 
+    forwarded_interrupts: list[dict[str, Any]] = []
+
     def _handler(request: httpx.Request) -> httpx.Response:
         """Accept the interrupt POST (2xx) and all other requests."""
-        del request
+        if request.method == "POST" and request.url.path.endswith("/events"):
+            body = json.loads(request.content)
+            if body.get("type") == "interrupt":
+                forwarded_interrupts.append(body)
         return httpx.Response(202)
 
     async with httpx.AsyncClient(
@@ -11785,6 +11791,7 @@ async def test_interrupt_forward_success_keeps_stop_fence(
             assert session_id in _interrupt_fenced_sessions, (
                 "a delivered interrupt must keep the fence installed"
             )
+            assert forwarded_interrupts == [{"type": "interrupt", "interrupt_subagents": True}]
         finally:
             if session_id is not None:
                 _interrupt_fenced_sessions.discard(session_id)

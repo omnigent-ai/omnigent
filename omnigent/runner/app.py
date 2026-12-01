@@ -211,6 +211,7 @@ from omnigent.runner.subagent_work import (
     _truncate_child_preview,
     arm_subagent_child_start_timeout,
     get_subagent_work,
+    interrupt_subagent_sessions,
     is_codex_native_subagent_wrapper,
     latest_wake_eligible_subagent_work,
     list_subagent_work,
@@ -218,6 +219,7 @@ from omnigent.runner.subagent_work import (
     mark_subagent_work_terminal,
     note_subagent_child_start_reported,
     note_subagent_child_turn_settled,
+    suppress_running_subagent_wakes,
     unregister_child_session,
     unregister_subagent_work_for_session,
     wrapper_label_from_labels,
@@ -4961,6 +4963,7 @@ def create_runner_app(
                 has_running_children = any(
                     (entry := _subagent_work_by_child.get(child_id)) is not None
                     and entry.status in ("launching", "running", "waiting")
+                    and not entry.wake_suppressed
                     for child_id in children
                 )
                 waiting = has_running_children or conv_id in _subagent_wake_pending
@@ -5691,7 +5694,7 @@ def create_runner_app(
         _background_tasks.add(_wake_task)
 
     def _schedule_subagent_wake(entry: _SubagentWorkEntry, *, is_rewake: bool = False) -> None:
-        if entry.parent_session_id == entry.child_session_id:
+        if entry.parent_session_id == entry.child_session_id or entry.wake_suppressed:
             return
         # Codex owns its internal threads and /side chats. Independent Omnigent
         # workers still owe an inbox wake, even when their parent runs Codex.
@@ -5894,6 +5897,17 @@ def create_runner_app(
     _recover_sub_agent_name = _subagent_recovery.recover_sub_agent_name
     _recover_undrained_subagent_results = _subagent_recovery.recover_undrained_subagent_results
     _start_subagent_recovery = _subagent_recovery.start_subagent_recovery
+
+    def _interrupt_running_subagents(parent_session_id: str) -> None:
+        child_session_ids = suppress_running_subagent_wakes(parent_session_id)
+        if not child_session_ids:
+            return
+        task = asyncio.create_task(
+            interrupt_subagent_sessions(server_client, child_session_ids),
+            name=f"interrupt-subagents-{parent_session_id}",
+        )
+        task.add_done_callback(_background_tasks.discard)
+        _background_tasks.add(task)
 
     def _subagent_work_id_for_session(conv_id: str) -> str | None:
         entry = get_subagent_work(conv_id)
@@ -8549,6 +8563,9 @@ def create_runner_app(
         if body_type == "interrupt":
             # Stop fences even recovery initialization that has not arrived yet.
             _recovery_blocked_sessions.add(conversation_id)
+            # Only a user's interrupt names this; a declined approval stops just the turn.
+            if body.get("interrupt_subagents") is True:
+                _interrupt_running_subagents(conversation_id)
             _cancel_claude_prompt_waiter(conversation_id)
             _harness = _session_harness_name(conversation_id)
             resource_registry.note_terminal_control_request(conversation_id, "interrupt")
