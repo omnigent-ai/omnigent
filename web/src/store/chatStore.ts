@@ -2762,7 +2762,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     const target = queueTarget(get, targetId);
     if (target === null) return;
     const s = target.state;
-    if (targetId !== undefined && targetId !== get().conversationId) {
+    // Explicit targets may be active, but their composers can still unmount.
+    if (targetId !== undefined) {
       watchEntryQueue(targetId);
     }
     // Flush once the agent loop is free to take a turn. `waiting` is NOT busy:
