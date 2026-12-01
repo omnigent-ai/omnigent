@@ -61,6 +61,8 @@ from omnigent.stores.project_store.sqlalchemy_store import project_entity
 from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
+    from fastapi import Request
+
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
     from omnigent.factory.identity_store import ProjectIdentity
     from omnigent.runtime.agent_cache import AgentCache
@@ -144,10 +146,14 @@ class FactoryToolProvider(Protocol):
         name: str,
         arguments: dict[str, Any],
         actor: dict[str, str] | None,
+        *,
+        request: Request | None = None,
     ) -> dict[str, Any]:
         """Run one of its tools for *actor*, the caller policies see (``{"run_as": ...}``).
 
-        Returns ``{"result": {"output": str}, "isError": bool}``.
+        :param request: The gateway request the call arrived on, for tools that go
+            through the server's own request handling, such as session create.
+        :returns: ``{"result": {"output": str}, "isError": bool}``.
         """
         ...
 
@@ -262,10 +268,12 @@ class FactoryRuntime:
         name: str,
         arguments: dict[str, Any],
         actor: dict[str, str] | None = None,
+        *,
+        request: Request | None = None,
     ) -> dict[str, Any]:
         for provider in tuple(self._tool_providers):
             if any(tool.get("name") == name for tool in provider.tools()):
-                return await provider.call(conversation, name, arguments, actor)
+                return await provider.call(conversation, name, arguments, actor, request=request)
         return {"result": {"output": f"Unknown Factory tool {name!r}"}, "isError": True}
 
     # ── Session hooks ───────────────────────────────────────────────────────
