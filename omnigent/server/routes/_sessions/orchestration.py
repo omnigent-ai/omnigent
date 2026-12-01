@@ -26,6 +26,7 @@ from fastapi import (
 )
 from fastapi.responses import Response
 from pydantic import ValidationError
+from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.cli_invocation import cli_invocation
 from omnigent.db.utils import (
@@ -458,6 +459,7 @@ from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
@@ -13219,14 +13221,17 @@ async def _create_session_from_existing_agent(
             permission_store=getattr(request.app.state, "permission_store", None),
         )
 
+    factory = getattr(request.app.state, "factory", None)
     project_resolution = await resolve_project_session_create(
         body=body,
         user_id=user_id,
         project_store=project_store,
         launchable_sandbox_providers=server_sandbox_providers(request),
+        factory=factory,
     )
     body = project_resolution.body
     project_id = project_resolution.project_id
+    project_identity_id = project_resolution.project_identity_id
     if (
         project_id is None
         and created_by_project_id is not None
@@ -13906,6 +13911,8 @@ async def _create_session_from_existing_agent(
         requested_labels=initial_labels,
     )
     initial_labels[CLIENT_SURFACE_LABEL_KEY] = client_surface
+    if project_identity_id is not None:
+        initial_labels[PROJECT_IDENTITY_LABEL_KEY] = project_identity_id
     if created_by_session_id is not None:
         initial_labels[CREATED_BY_SESSION_LABEL_KEY] = created_by_session_id
     if launched_by_scheduled_task_id is not None:
@@ -14024,6 +14031,21 @@ async def _create_session_from_existing_agent(
                     await asyncio.to_thread(conversation_store.get_conversation, conv.id)
                 ) or conv
             await record_profile(request, conv.id, sandbox_profile, conversation_store)
+            if project_identity_id is not None and project_id is not None and factory is not None:
+                # The newest session started as an identity is the one working as it.
+                try:
+                    await asyncio.to_thread(
+                        factory.identities.set_active_session,
+                        project_id,
+                        project_identity_id,
+                        conv.id,
+                    )
+                except SQLAlchemyError:
+                    _logger.warning(
+                        "Couldn't record session %s as its identity's active session",
+                        conv.id,
+                        exc_info=True,
+                    )
     except NameAlreadyExistsError as exc:
         if (
             created_worktree_path is not None
