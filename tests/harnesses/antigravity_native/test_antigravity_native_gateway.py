@@ -562,24 +562,32 @@ def test_gateway_startup_failure_is_sanitized(monkeypatch, capsys, expected_erro
 
 
 @pytest.mark.parametrize(
-    ("status", "location", "hint"),
+    ("status", "location", "hint", "wrap"),
     [
-        (303, "/login?next_url=%2F", True),
-        (302, "/login", True),
-        (503, "", False),
-        (303, "https://[", False),
+        (303, "/login?next_url=%2F", True, False),
+        (302, "/login", True, False),
+        (503, "", False, False),
+        (303, "https://[", False, False),
+        (303, "/login", True, True),
     ],
-    ids=["login-redirect", "bare-login-redirect", "outage", "malformed-location"],
+    ids=["login-redirect", "bare-login-redirect", "outage", "malformed-location", "wrapped-cause"],
 )
-def test_gateway_startup_failure_names_http_cause(monkeypatch, capsys, status, location, hint):
+def test_gateway_startup_failure_names_http_cause(
+    monkeypatch, capsys, status, location, hint, wrap
+):
     from omnigent.harnesses.antigravity_native import gateway
 
     def fail(*args, **kwargs):
         request = httpx.Request(
-            "GET", "https://unified.example.com/api/2.1/unity-catalog/model-services?parent=x"
+            "GET",
+            "https://unified.example.com/api/2.1/unity-catalog/model-services"
+            "?parent=private-query-marker",
         )
         response = httpx.Response(status, headers={"location": location}, request=request)
-        raise httpx.HTTPStatusError("redirected", request=request, response=response)
+        error = httpx.HTTPStatusError("private-status-marker", request=request, response=response)
+        if wrap:
+            raise RuntimeError("private-wrap-marker") from error
+        raise error
 
     monkeypatch.setattr(gateway, "run", fail)
     monkeypatch.setattr(sys, "argv", ["gateway", "--profile", "test", "--", "agy"])
@@ -589,11 +597,10 @@ def test_gateway_startup_failure_names_http_cause(monkeypatch, capsys, status, l
     stderr = capsys.readouterr().err
     assert "Cannot start the Databricks Gemini gateway" in stderr
     assert f"HTTP {status} for /api/2.1/unity-catalog/model-services" in stderr
-    # The host name and query stay out of the message.
+    # The host name, query, and exception messages stay out of the report.
     assert "unified.example.com" not in stderr
-    assert "parent=x" not in stderr
-    assert ("workspace_id" in stderr) is hint
     assert "private-" not in stderr
+    assert ("workspace_id" in stderr) is hint
     assert "Traceback" not in stderr
 
 
