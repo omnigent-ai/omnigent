@@ -173,18 +173,38 @@ def test_target_environment_is_read_after_activation_for_final_spawn(
 
 
 @pytest.mark.parametrize("backend_name", ["linux_bwrap", "darwin_seatbelt"])
+@pytest.mark.parametrize("retained", [False, True])
 def test_reexec_transports_payload_path_without_reading_values(
-    tmp_path: Path, inert_launcher, backend_name: str, caplog: pytest.LogCaptureFixture
+    tmp_path: Path,
+    inert_launcher,
+    monkeypatch: pytest.MonkeyPatch,
+    backend_name: str,
+    retained: bool,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     policy = _policy(True)
     policy.backend_type = backend_name
     payload = _payload(tmp_path)
+    lifetime = "inert-lifetime" if retained else None
+
+    def supervise(ownership, command):
+        assert ownership == lifetime
+        assert inert_launcher.environment["KEEP"] == "bootstrap"
+        assert _SENTINEL not in inert_launcher.environment.values()
+        return inert_launcher.execute(command[0], command)
+
+    supervisor = Mock(side_effect=supervise)
+    monkeypatch.setattr("omnigent.inner.process_lifetime.run_guard", supervisor)
     for active in (False, True):
         source_policy = _policy(active)
         source_policy.backend_type = backend_name
         path = Path(
             sb.create_exec_launcher(
-                _TARGET, source_policy, cwd="/fixture", target_environment_path=str(payload)
+                _TARGET,
+                source_policy,
+                cwd="/fixture",
+                target_environment_path=str(payload),
+                process_lifetime=lifetime,
             )
         )
         try:
@@ -204,7 +224,7 @@ def test_reexec_transports_payload_path_without_reading_values(
                 ["doctor"],
                 cwd="/fixture/workspace",
                 target_environment_path=str(payload),
-                process_lifetime="inert-lifetime",
+                process_lifetime=lifetime,
             )
     inert_launcher.run.assert_not_called()
     assert "payload-read" not in inert_launcher.events
@@ -222,9 +242,15 @@ def test_reexec_transports_payload_path_without_reading_values(
     )
     keywords = {item.arg: ast.literal_eval(item.value) for item in call.keywords}
     assert keywords["target_environment_path"] == str(payload)
-    assert keywords["process_lifetime"] == "inert-lifetime"
+    assert "process_lifetime" not in keywords
     assert keywords["cwd"] == "/fixture/workspace"
     assert keywords["_spawn_wrapped"] is True
+    wrapped = ["inert-wrap", *argv]
+    inert_launcher.execute.assert_called_once_with(wrapped[0], wrapped)
+    if retained:
+        supervisor.assert_called_once_with(lifetime, wrapped)
+    else:
+        supervisor.assert_not_called()
     assert _SENTINEL not in json.dumps(inert_launcher.execute.call_args.args)
     assert _SENTINEL not in caplog.text
     inert_launcher.cleanup.assert_called_once_with(inert_launcher.scratch)
