@@ -342,3 +342,28 @@ describe("phone menu with a harness that can't start side chats", () => {
     expect(within(drawer).getByTestId("subagent-tab-pane")).toBeInTheDocument();
   });
 });
+
+describe("desktop rail opened for a sub-agent tab", () => {
+  const initialStoreState = useChatStore.getState();
+  beforeEach(() => writeSessionWorkspaceState("conv_ws", { open: false }));
+  afterEach(() => useChatStore.setState(initialStoreState));
+
+  it("hides again when the user closes that tab, its last", () => {
+    renderShell();
+    const rail = () => document.querySelector('aside[aria-label="Workspace"]');
+    expect(rail()).toHaveAttribute("data-state", "closed");
+
+    // The rail opens for the sub-agent's tab, which the rail adds a render later.
+    act(() => {
+      useChatStore.setState({
+        sideChatToOpen: { childId: subagentTabId("conv_child"), parentId: "conv_ws" },
+      });
+    });
+    expect(rail()).toHaveAttribute("data-state", "open");
+    const close = within(rail() as HTMLElement).getAllByRole("button", { name: /^Close / });
+    expect(close).toHaveLength(1);
+
+    fireEvent.click(close[0]);
+    expect(rail()).toHaveAttribute("data-state", "closed");
+  });
+});

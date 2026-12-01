@@ -2617,8 +2617,23 @@ describe("Chat-mode terminal panel layout", () => {
       return Promise.resolve();
     });
     renderShell("/c/conv_abc", undefined, { rerenderable: true });
+    const previousTab = () =>
+      act(() => sendCommand({ command: "previous-tab", browserViewId: null, closingQuits: false }));
+
+    // Opened by hand, the rail stays the user's when Previous Tab then shows the shell, so
+    // closing the shell leaves the rail open.
+    fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
+    previousTab();
+    fireEvent.click(screen.getByRole("button", { name: "Close main · u-1" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Close shell" }));
+    await waitFor(() => expect(screen.queryByTitle("main · u-1")).toBeNull());
+    expect(screen.queryByRole("button", { name: "Expand right panel" })).toBeNull();
+    listShells([shell]);
+    fireEvent.click(screen.getByTestId("rerender-shell"));
+    fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
+
     // Previous Tab wraps from Files to the shell, the last tab, and shows the hidden rail for it.
-    act(() => sendCommand({ command: "previous-tab", browserViewId: null, closingQuits: false }));
+    previousTab();
     expect(await screen.findByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
 
     const closeShell = async () => {

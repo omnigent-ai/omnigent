@@ -981,12 +981,12 @@ interface WorkspacePanelProps {
   showTasksTab?: boolean;
   /** Whether Browser soft tabs are available — hidden without a browser bridge. */
   showBrowserTab: boolean;
-  /** Reveal the workspace when a global shortcut opens a tab. */
-  onReveal?: () => void;
+  /** Reveal the workspace when a global shortcut opens a tab, keyed like the strip. */
+  onReveal?: (openedFor?: string) => void;
   /** Hide the rail; desktop Close uses it when no tab on screen can close. */
   onHide?: () => void;
-  /** The user opened the rail with its toggle, so it didn't open to show a tab. */
-  openedByUser?: boolean;
+  /** The tab the rail last opened to show, keyed like the strip; null when the user opened it. */
+  railOpenedFor?: string | null;
   /** Count of changed files, shown as the Changes tab badge. */
   changedCount: number;
   /** How many child agents are actively working (Agents tab badge). */
@@ -1173,7 +1173,7 @@ function WorkspacePanelImpl({
   showBrowserTab,
   onReveal,
   onHide,
-  openedByUser = false,
+  railOpenedFor = null,
   changedCount,
   subagentsWorking,
   agentCount,
@@ -1707,38 +1707,31 @@ function WorkspacePanelImpl({
   const openTabsSignature = JSON.stringify(openTabKeys);
   // The user closing the tab the rail opened to show, as the last open tab, hides the rail;
   // any other last close leaves it on a fixed page.
-  const previousTabsRef = useRef({ conversationId, signature: openTabsSignature, open });
-  // Keyed like the strip; a shell counts by its selection before the shell list has it.
-  const railOpenedForRef = useRef<string | null>(null);
+  const previousTabsRef = useRef({ conversationId, signature: openTabsSignature, railOpenedFor });
+  // The tab the rail opened to show, until it closes; reopened inside the rail, it doesn't count.
+  const railOpenedForRef = useRef(railOpenedFor);
   // Shells whose close hid the rail. A shell closed while still launching leaves the strip
   // before its kill is sent; if that kill fails the shell is listed again, still running,
   // and the rail comes back to show it. Any other tab opening ends the wait.
   const hiddenForShellsRef = useRef<string[]>([]);
   useEffect(() => {
     const previous = previousTabsRef.current;
-    previousTabsRef.current = { conversationId, signature: openTabsSignature, open };
+    previousTabsRef.current = { conversationId, signature: openTabsSignature, railOpenedFor };
     const intents = closeIntentsRef.current;
     if (previous.conversationId !== conversationId) {
       intents.clear();
-      railOpenedForRef.current = null;
+      railOpenedForRef.current = railOpenedFor;
       hiddenForShellsRef.current = [];
       return;
     }
     const current: string[] = JSON.parse(openTabsSignature);
     const before: string[] = JSON.parse(previous.signature);
     const added = current.filter((key) => !before.includes(key));
-    if (open && !previous.open) {
-      railOpenedForRef.current = openedByUser
-        ? null
-        : (selectedTerminalKey ??
-          panelOptionsRef.current.find((option) => option.active)?.key ??
-          null);
-    }
+    if (railOpenedFor !== previous.railOpenedFor) railOpenedForRef.current = railOpenedFor;
     if (added.length > 0) {
       const returned = added.find((key) => hiddenForShellsRef.current.includes(key));
       hiddenForShellsRef.current = [];
-      // Showing the shell again opens the rail for it, so closing it hides the rail again.
-      if (returned !== undefined) openTerminalTab(returned, { focus: false });
+      if (returned !== undefined) onReveal?.(returned);
     }
     const removed = before.filter((key) => !current.includes(key));
     if (removed.length === 0) return;
@@ -1752,15 +1745,7 @@ function WorkspacePanelImpl({
       hiddenForShellsRef.current = removed.filter((key) => key.startsWith("terminal:"));
       onHide();
     }
-  }, [
-    conversationId,
-    openTabsSignature,
-    open,
-    openedByUser,
-    selectedTerminalKey,
-    onHide,
-    openTerminalTab,
-  ]);
+  }, [conversationId, openTabsSignature, railOpenedFor, onHide, onReveal]);
   const showOpenTabs =
     !pending &&
     (visibleOpenPanels.length > 0 ||

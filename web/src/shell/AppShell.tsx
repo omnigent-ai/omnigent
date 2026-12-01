@@ -910,8 +910,8 @@ function AppShellImpl() {
         (canvasMode ? false : readDefaultWorkspacePanelOpen()))
       : false,
   );
-  // The user opened the rail with its toggle, rather than it opening to show a tab.
-  const [rightPanelOpenedByUser, setRightPanelOpenedByUser] = useState(false);
+  // The tab the rail last opened to show, keyed like its strip; null when the user opened it.
+  const [railOpenedFor, setRailOpenedFor] = useState<string | null>(null);
   const workspaceTabListRef = useRef<HTMLDivElement>(null);
   const focusWorkspaceTabsOnOpenRef = useRef(false);
   const rightPanelOpenRef = useRef(rightPanelOpen);
@@ -939,6 +939,7 @@ function AppShellImpl() {
     setRightPanelOpen(
       headerConversationId ? restoredRailOpen(headerConversationId, canvasMode, params) : false,
     );
+    setRailOpenedFor(null);
     setRightPanelVisibilityAnimating(false);
   }
   const rightPanelMotionTimerRef = useRef<number | null>(null);
@@ -950,9 +951,9 @@ function AppShellImpl() {
     setRightPanelVisibilityAnimating(false);
   }, []);
   const setRightPanelOpenImmediately = useCallback(
-    (open: boolean) => {
+    (open: boolean, openedFor: string | null = null) => {
       cancelRightPanelVisibilityMotion();
-      if (open) setRightPanelOpenedByUser(false);
+      if (rightPanelOpenRef.current !== open) setRailOpenedFor(open ? openedFor : null);
       rightPanelOpenRef.current = open;
       setRightPanelOpen(open);
     },
@@ -963,24 +964,28 @@ function AppShellImpl() {
   useEffect(() => {
     resetRightSidebarWindowTracking();
   }, [conversationId]);
-  const setRightPanelOpenAnimated = useCallback((open: boolean) => {
-    if (open) setRightPanelOpenedByUser(false);
-    if (rightPanelOpenRef.current === open) return;
-    rightPanelOpenRef.current = open;
-    // Only in-session opens and closes resize the window; a session switch restores its rail.
-    const rail = rightSidebarWindowRef.current;
-    if (rail.canShow) reportRightSidebarVisibility(open, open ? rail.width() : 0);
-    if (rightPanelMotionTimerRef.current !== null) {
-      window.clearTimeout(rightPanelMotionTimerRef.current);
-    }
-    setRightPanelVisibilityAnimating(true);
-    setRightPanelOpen(open);
-    rightPanelMotionTimerRef.current = window.setTimeout(() => {
-      rightPanelMotionTimerRef.current = null;
-      setRightPanelVisibilityAnimating(false);
-      // Just past the rail's 200 ms transition in index.css.
-    }, 250);
-  }, []);
+  // `openedFor` names the tab a closed rail opens to show; the toggle and restores name none.
+  const setRightPanelOpenAnimated = useCallback(
+    (open: boolean, openedFor: string | null = null) => {
+      if (rightPanelOpenRef.current === open) return;
+      setRailOpenedFor(open ? openedFor : null);
+      rightPanelOpenRef.current = open;
+      // Only in-session opens and closes resize the window; a session switch restores its rail.
+      const rail = rightSidebarWindowRef.current;
+      if (rail.canShow) reportRightSidebarVisibility(open, open ? rail.width() : 0);
+      if (rightPanelMotionTimerRef.current !== null) {
+        window.clearTimeout(rightPanelMotionTimerRef.current);
+      }
+      setRightPanelVisibilityAnimating(true);
+      setRightPanelOpen(open);
+      rightPanelMotionTimerRef.current = window.setTimeout(() => {
+        rightPanelMotionTimerRef.current = null;
+        setRightPanelVisibilityAnimating(false);
+        // Just past the rail's 200 ms transition in index.css.
+      }, 250);
+    },
+    [],
+  );
   /** Show the tabs sidebar: its drawer in a narrow window, else the rail. */
   const revealTabsSidebar = useCallback(() => {
     if (isMobileViewport()) setTabsDrawerOpen(true);
@@ -1750,7 +1755,7 @@ function AppShellImpl() {
         setSelectedTerminalKey(null);
         setOpenFiles((prev) => (prev.includes(urlFilePath) ? prev : [...prev, urlFilePath]));
         setRightRailTab((prev) => (prev === "files" || prev === "changes" ? prev : "files"));
-        setRightPanelOpenImmediately(true);
+        setRightPanelOpenImmediately(true, `file:${urlFilePath}`);
         setFilesPanelOpen(false);
         setSubagentsPanelOpen(false);
         setShellsPanelOpen(false);
@@ -1883,7 +1888,7 @@ function AppShellImpl() {
     setContentSearchPanelOpen(false);
     selectRightRailTab("subagents");
     if (tabsModeRef.current) revealTabsSidebar();
-    else setRightPanelOpenImmediately(true);
+    else setRightPanelOpenImmediately(true, "subagents");
     setSubagentsPanelOpen(classicDrawers());
   }, [conversationId, agentsPanelRequested, setRightPanelOpenImmediately, selectRightRailTab]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -1959,7 +1964,7 @@ function AppShellImpl() {
       // would otherwise route the file into an invisible panel. Persist
       // open=true so the rail stays in sync with the open file on the next
       // visit (mirroring the header toggle's persistence).
-      setRightPanelOpenAnimated(true);
+      setRightPanelOpenAnimated(true, `file:${path}`);
       if (conversationId) writeSessionWorkspaceState(conversationId, { open: true });
       // Set URL in the callback (not a useEffect) to avoid racing with
       // FileViewer's diff-sync effect which can clobber it on mount.
@@ -2153,7 +2158,6 @@ function AppShellImpl() {
       }
     }
     setRightPanelOpenAnimated(next);
-    if (next) setRightPanelOpenedByUser(true);
   }, [
     rightPanelOpen,
     conversationId,
@@ -2171,28 +2175,30 @@ function AppShellImpl() {
     // The rail is still sliding in from past the window edge; scrolling to it would shift the page.
     (visibleSelectedTab ?? tabList)?.focus({ preventScroll: true });
   }, []);
-  const revealRightPanel = useCallback(() => {
-    if (!headerConversationId) return;
-    pendingRailCollapseRef.current = null;
-    if (tabsModeRef.current && isMobileViewport()) {
-      setTabsDrawerOpen(true);
-      return;
-    }
-    if (!terminalFirst) setPanelInitialKey(null);
-    setExecutionLogsKey(null);
-    setFilesPanelOpen(false);
-    setRightPanelOpenedByUser(false);
-    if (rightPanelOpen) return;
-    writeSessionWorkspaceState(headerConversationId, { open: true });
-    writeDefaultWorkspacePanelOpen(true);
-    setRightPanelOpenAnimated(true);
-  }, [
-    headerConversationId,
-    rightPanelOpen,
-    setPanelInitialKey,
-    setRightPanelOpenAnimated,
-    terminalFirst,
-  ]);
+  const revealRightPanel = useCallback(
+    (openedFor: string | null = null) => {
+      if (!headerConversationId) return;
+      pendingRailCollapseRef.current = null;
+      if (tabsModeRef.current && isMobileViewport()) {
+        setTabsDrawerOpen(true);
+        return;
+      }
+      if (!terminalFirst) setPanelInitialKey(null);
+      setExecutionLogsKey(null);
+      setFilesPanelOpen(false);
+      if (rightPanelOpen) return;
+      writeSessionWorkspaceState(headerConversationId, { open: true });
+      writeDefaultWorkspacePanelOpen(true);
+      setRightPanelOpenAnimated(true, openedFor);
+    },
+    [
+      headerConversationId,
+      rightPanelOpen,
+      setPanelInitialKey,
+      setRightPanelOpenAnimated,
+      terminalFirst,
+    ],
+  );
   // One press toggles: a rail on screen closes, a closed or covered one opens
   // with focus on its tabs.
   const toggleRightPanelFromHotkey = useCallback(() => {
@@ -2202,7 +2208,6 @@ function AppShellImpl() {
       focusWorkspaceTabsOnOpenRef.current = !!conversationId && hasRailContent;
       restoreSelectedFileUrl();
       revealRightPanel();
-      setRightPanelOpenedByUser(true);
       return;
     }
     focusWorkspaceTabsOnOpenRef.current = !rightPanelOpen && !!conversationId && hasRailContent;
@@ -2582,7 +2587,7 @@ function AppShellImpl() {
       if (sourceConversationId !== conversationId) openBrowserTab(sourceConversationId, tabId);
       if (sourceConversationId === conversationId) {
         handleRightRailTabChange("browser");
-        setRightPanelOpenAnimated(true);
+        setRightPanelOpenAnimated(true, `browser:${tabId}`);
       }
     };
     const unsubscribeLink = onInAppLinkOpen(surfaceBrowserTab);
@@ -2606,7 +2611,10 @@ function AppShellImpl() {
       return;
     }
     handleRightRailTabChange("browser");
-    setRightPanelOpenAnimated(true);
+    setRightPanelOpenAnimated(
+      true,
+      request.action === "select" && request.tabId !== null ? `browser:${request.tabId}` : null,
+    );
   });
 
   // Mobile FAB → "Side chats" opens the session's side chats as a full-screen
@@ -2642,7 +2650,7 @@ function AppShellImpl() {
       revealTabsSidebar();
       return;
     }
-    setRightPanelOpenAnimated(true);
+    setRightPanelOpenAnimated(true, `sidechat:${sideChatToOpen.childId}`);
     // Phones hide the rail, so the side chat opens in its drawer instead.
     if (isMobileViewport()) openSideChatsPanel();
   }, [
@@ -2656,7 +2664,7 @@ function AppShellImpl() {
   const gadgetRailRequest = useGadgetRailRequest((state) => state.requested);
   useEffect(() => {
     if (gadgetRailRequest !== null && gadgetRailRequest.conversationId === conversationId)
-      setRightPanelOpenAnimated(true);
+      setRightPanelOpenAnimated(true, `gadget:${gadgetRailRequest.key}`);
   }, [gadgetRailRequest, conversationId, setRightPanelOpenAnimated]);
   // A session started beside a gadget shows that gadget once it is created.
   useAdoptStartedGadgetSession();
@@ -2697,7 +2705,7 @@ function AppShellImpl() {
     // The rail keeps the session's saved open state, else the Workspace panel default.
     if (requestedBy === "session-open") return;
     if (tabsModeRef.current) revealTabsSidebar();
-    else setRightPanelOpenAnimated(true);
+    else setRightPanelOpenAnimated(true, "tasks");
   });
   const canStartSideChat = useCanStartSideChat(serverConversationId, permissionLevel);
   const showSideChats = supportsSideChat(
@@ -2722,7 +2730,7 @@ function AppShellImpl() {
       ) {
         return false;
       }
-      revealRightPanel();
+      revealRightPanel(`sidechat:${subagentTabId(childSessionId)}`);
       useChatStore.setState({
         sideChatToOpen: { childId: subagentTabId(childSessionId), parentId: conversationId },
       });
@@ -2786,7 +2794,7 @@ function AppShellImpl() {
       setFilesPanelOpen(false);
       setSubagentsPanelOpen(false);
       setShellsPanelOpen(false);
-      setRightPanelOpenAnimated(true);
+      setRightPanelOpenAnimated(true, key);
       if (conversationId) writeSessionWorkspaceState(conversationId, { open: true });
     },
     [clearFileViewerUrl, conversationId, setRightPanelOpenAnimated, revealTabsSidebar],
@@ -3144,7 +3152,7 @@ function AppShellImpl() {
       setFilesPanelOpen(false);
       setSubagentsPanelOpen(false);
       selectRightRailTab("github");
-      setRightPanelOpenAnimated(true);
+      setRightPanelOpenAnimated(true, "github");
       if (conversationId) writeSessionWorkspaceState(conversationId, { open: true });
     },
     [
@@ -3201,7 +3209,7 @@ function AppShellImpl() {
         setSubagentsPanelOpen(false);
         selectRightRailTab("files");
         if (tabsModeRef.current) revealTabsSidebar();
-        else setRightPanelOpenAnimated(true);
+        else setRightPanelOpenAnimated(true, "files");
         writeSessionWorkspaceState(conversationId, { open: true });
       }),
     [
@@ -3972,7 +3980,7 @@ function AppShellImpl() {
                     showBrowserTab={railTabsAvailable.browser}
                     onReveal={revealRightPanel}
                     onHide={rightPanelOpen ? toggleRightPanel : undefined}
-                    openedByUser={rightPanelOpenedByUser}
+                    railOpenedFor={railOpenedFor}
                     changedCount={changedCount}
                     subagentsWorking={subagentsWorking}
                     agentCount={agentCount}
