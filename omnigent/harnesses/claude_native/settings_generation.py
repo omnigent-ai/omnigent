@@ -191,7 +191,7 @@ def prepare_claude_settings_lifecycle(
     try:
         lifecycle = _read_lifecycle(bridge_dir)
     except _ClaudeSettingsLifecycleFormatError:
-        if not reactivate:
+        if not reactivate or not allow_deleted_reactivation:
             raise
         # Fresh metadata fences admissions without removing any ownership files.
         lifecycle = None

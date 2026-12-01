@@ -320,7 +320,15 @@ def test_old_owners_cannot_remove_or_refresh_reactivated_credentials(bridge_dir:
 @pytest.mark.parametrize("reactivate", [False, True])
 @pytest.mark.parametrize(
     "binding_fault",
-    [None, "missing", "damaged", "tombstone-write", "session-rotation", "authority-read"],
+    [
+        None,
+        "missing",
+        "damaged",
+        "tombstone-write",
+        "session-rotation",
+        "authority-read",
+        "authority-malformed",
+    ],
 )
 def test_cached_local_handlers_refuse_a_deleted_bridge_activation(
     bridge_dir: Path,
@@ -366,12 +374,16 @@ def test_cached_local_handlers_refuse_a_deleted_bridge_activation(
             handler.do_POST()
             handler.send_error.assert_not_called()
         successful_calls = handler._send_json.call_count
-        if binding_fault == "authority-read":
+        if binding_fault in {"authority-read", "authority-malformed"}:
             read = bridge._read_caller_settings
+            original_lifecycle = (bridge_dir / ".claude-settings-lifecycle.json").read_bytes()
+            original_config = (bridge_dir / "bridge.json").read_bytes()
 
             def unreadable_authority(path, **kwargs):
                 if path == bridge_dir / ".claude-settings-lifecycle.json":
-                    raise OSError("synthetic authority read failure")
+                    if binding_fault == "authority-read":
+                        raise OSError("synthetic authority read failure")
+                    return "{"
                 return read(path, **kwargs)
 
             with monkeypatch.context() as fault:
@@ -385,6 +397,14 @@ def test_cached_local_handlers_refuse_a_deleted_bridge_activation(
                     {"Authorization": "Bearer synthetic-late"},
                     credential_binding=binding,
                 )
+                with pytest.raises(OSError if binding_fault == "authority-read" else ValueError):
+                    bridge.write_active_session_id(bridge_dir, "conv_late")
+                with pytest.raises(ValueError, match="expired"):
+                    bridge.build_hook_settings(bridge_dir, ap_server_url="https://example.test")
+            assert (
+                bridge_dir / ".claude-settings-lifecycle.json"
+            ).read_bytes() == original_lifecycle
+            assert (bridge_dir / "bridge.json").read_bytes() == original_config
             handler.send_error.reset_mock()
         if binding_fault == "tombstone-write":
             config_path = bridge_dir / "bridge.json"

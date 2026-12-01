@@ -375,6 +375,8 @@ def test_claude_settings_reactivation_preserves_unrecoverable_metadata(
     message = (
         "compatible Omnigent runner"
         if state in {"future-schema", "unknown-field"}
+        else "lifecycle metadata is invalid"
+        if state == "write-failure" and switch == "write_active_session_id"
         else "lifecycle write failed"
         if state == "write-failure"
         else None
@@ -6915,11 +6917,16 @@ def test_claude_settings_session_rotation_preserves_ownership(
             lifecycle_path.write_text(json.dumps(damaged))
 
         if switch == "write_active_session_id":
-            if pending_deletion:
+            if pending_deletion or lifecycle_state != "valid":
                 before_rotation = lifecycle_path.read_bytes()
-                with pytest.raises(ValueError, match="expired"):
+                before_config = (bridge_dir / "bridge.json").read_bytes()
+                with pytest.raises(
+                    ValueError,
+                    match="expired" if pending_deletion else "lifecycle metadata is invalid",
+                ):
                     claude_native_bridge.write_active_session_id(bridge_dir, "conv_new")
                 assert lifecycle_path.read_bytes() == before_rotation
+                assert (bridge_dir / "bridge.json").read_bytes() == before_config
                 prepare_bridge_dir("conv_new", bridge_id="bridge_rotation", workspace=tmp_path)
             else:
                 claude_native_bridge.write_active_session_id(bridge_dir, "conv_new")
@@ -6932,7 +6939,7 @@ def test_claude_settings_session_rotation_preserves_ownership(
         assert "delete_for_session" not in json.loads(rotated)
         assert bridge_dir.stat().st_ino == bridge_inode
         assert (json.loads((bridge_dir / "bridge.json").read_text())["token"] != token) is (
-            pending_deletion
+            pending_deletion or lifecycle_state != "valid"
         )
         with pytest.raises(ValueError, match="expired"):
             acquire_claude_settings_request(bridge_dir, request.generation)
