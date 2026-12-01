@@ -162,19 +162,41 @@ fn dev_tls_files(dir: &Path, openssl: &str) -> Result<(PathBuf, PathBuf)> {
         .truncate(false)
         .open(&lock_path)
         .with_context(|| format!("opening {}", lock_path.display()))?;
-    lock.lock()
-        .with_context(|| format!("locking {}", lock_path.display()))?;
-    // cert.pem is always published last, so it only ever sits next to its own finished key.
-    // Renew a day early, so a cert never expires in the middle of a session.
-    let unexpired = || {
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            eprintln!("Waiting for another omnidev to finish creating the localhost certificate…");
+            lock.lock()
+                .with_context(|| format!("locking {}", lock_path.display()))?;
+        }
+        Err(std::fs::TryLockError::Error(error)) => {
+            return Err(error).with_context(|| format!("locking {}", lock_path.display()));
+        }
+    }
+    // Reuse only a pair Vite can serve: the cert matches the key and has a day to spare, so it
+    // never expires mid-session. Anything else (corrupt, swapped, expiring) is regenerated.
+    let stdout_of = |args: &[&str], file: &Path| {
         Command::new(openssl)
-            .args(["x509", "-noout", "-checkend", "86400", "-in"])
-            .arg(&cert)
+            .args(args)
+            .arg(file)
             .output()
-            .is_ok_and(|output| output.status.success())
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| output.stdout)
     };
-    if cert.exists() && key.exists() && unexpired() {
-        return Ok((cert, key));
+    if cert.exists() || key.exists() {
+        let cert_key = stdout_of(&["x509", "-noout", "-pubkey", "-in"], &cert);
+        let usable = cert_key.is_some()
+            && cert_key == stdout_of(&["pkey", "-pubout", "-in"], &key)
+            && stdout_of(&["x509", "-noout", "-checkend", "86400", "-in"], &cert).is_some();
+        if usable {
+            restrict_permissions(dir, &key)?;
+            return Ok((cert, key));
+        }
+        eprintln!(
+            "Replacing the incomplete, mismatched or expiring certificate in {}",
+            dir.display()
+        );
     }
 
     // Each attempt gets its own dir, so an openssl orphaned by a killed omnidev writes only
@@ -231,11 +253,7 @@ fn dev_tls_files(dir: &Path, openssl: &str) -> Result<(PathBuf, PathBuf)> {
         .mode(0o700)
         .create(dir)
         .with_context(|| format!("creating {}", dir.display()))?;
-    // Not left to openssl's defaults or the umask, and a pre-existing dir may be looser.
-    for (path, mode) in [(dir.to_path_buf(), 0o700), (staging.join("key.pem"), 0o600)] {
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
-            .with_context(|| format!("restricting {}", path.display()))?;
-    }
+    restrict_permissions(dir, &staging.join("key.pem"))?;
     // Drop any old cert first, so an interruption below leaves no cert rather than a stale one.
     match std::fs::remove_file(&cert) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -255,6 +273,16 @@ fn dev_tls_files(dir: &Path, openssl: &str) -> Result<(PathBuf, PathBuf)> {
         dir.display()
     );
     Ok((cert, key))
+}
+
+/// Owner-only access to the private key and its dir, whatever openssl, the umask or a
+/// user-supplied pair left behind.
+fn restrict_permissions(dir: &Path, key: &Path) -> Result<()> {
+    for (path, mode) in [(dir, 0o700), (key, 0o600)] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .with_context(|| format!("restricting {}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// Accept only what the dev proxy uses, so no credentials or typos land in the
@@ -591,6 +619,33 @@ mod tests {
         assert_ne!(std::fs::read(&cert).unwrap(), expiring_cert);
         assert!(!expires_within(824));
         assert_matching_pair(&cert, &key);
+
+        // A corrupt key, or a valid key that isn't the cert's, is replaced with a fresh pair.
+        let other_key = root.join("other-key.pem");
+        let generated = Command::new("openssl")
+            .args(["genpkey", "-algorithm", "RSA", "-out"])
+            .arg(&other_key)
+            .output()
+            .unwrap();
+        assert!(generated.status.success());
+        for replacement in [b"not a key".to_vec(), std::fs::read(&other_key).unwrap()] {
+            let before = std::fs::read(&cert).unwrap();
+            std::fs::write(&key, replacement).unwrap();
+            dev_tls_files(&dir, "openssl").unwrap();
+            assert_ne!(std::fs::read(&cert).unwrap(), before);
+            assert_matching_pair(&cert, &key);
+        }
+        std::fs::remove_file(other_key).unwrap();
+
+        // A usable pair, e.g. one swapped in by hand, is kept but made owner-only.
+        let kept = std::fs::read(&cert).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        dev_tls_files(&dir, "openssl").unwrap();
+        assert_eq!(std::fs::read(&cert).unwrap(), kept);
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&dir), mode(&key)), (0o700, 0o600));
+        assert!(leftovers(&root).is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 

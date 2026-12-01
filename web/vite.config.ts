@@ -385,9 +385,10 @@ export default defineConfig(({ command, mode }) => ({
     },
   },
   server: {
-    // Set by `omnidev ui --https`; with https on, Vite serves HTTP/2 even through the proxy.
+    // Set by `omnidev ui --https`. Vite 8 serves HTTP/2 whenever https is set, proxy included
+    // (resolveHttpServer ignores the proxy; the "downgrades to TLS" note in its d.ts is stale).
     https:
-      devTlsCert && devTlsKey
+      command === "serve" && devTlsCert && devTlsKey
         ? { cert: readFileSync(devTlsCert), key: readFileSync(devTlsKey) }
         : undefined,
     proxy: createProxyConfig(OMNIGENT_URL, useAuth),
