@@ -26,7 +26,7 @@ from omnigent.db.db_models import SqlProject, current_workspace_id
 from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker
 from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
+from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore, parse_id
 from omnigent.factory.project_settings import factory_turned_on
 from omnigent.factory.session_overlay import identity_create_fields
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
@@ -89,6 +89,23 @@ class FactoryToolProvider(Protocol):
         ...
 
 
+class _ProjectReader:
+    """Reads a project by id in the current workspace, whoever owns it."""
+
+    def __init__(self, storage_location: str) -> None:
+        self._session = make_named_managed_session_maker(
+            get_or_create_engine(storage_location), query_name_prefix="omnigent.factory.runtime"
+        )
+
+    def get(self, project_id: str) -> Project | None:
+        parsed = parse_id(project_id)
+        if parsed is None:
+            return None
+        with self._session("select_factory_project") as session:
+            row = session.get(SqlProject, (current_workspace_id(), parsed))
+            return project_entity(row) if row is not None else None
+
+
 def _beta_closed(_project_id: str) -> bool:
     """Beta reads and writes stay off until their hooks land; retention isn't gated."""
     return False
@@ -145,19 +162,6 @@ class FactoryRuntime:
             return False
         project = self.project(conversation.project_id)
         return project is not None and self.project_active(project)
-
-    def project(self, project_id: str) -> Project | None:
-        """The project *project_id* in this workspace, whoever owns it, or ``None``."""
-        session_maker = self._store(
-            "projects",
-            lambda: make_named_managed_session_maker(
-                get_or_create_engine(self._storage_location),
-                query_name_prefix="omnigent.factory.runtime",
-            ),
-        )
-        with session_maker("select_project") as session:
-            row = session.get(SqlProject, (current_workspace_id(), project_id))
-            return project_entity(row) if row is not None else None
 
     # ── Tools ───────────────────────────────────────────────────────────────
 
@@ -291,6 +295,15 @@ class FactoryRuntime:
                 if store is None:
                     store = self._stores[name] = build()
         return store
+
+    def project(self, project_id: str) -> Project | None:
+        """The project with *project_id* in the current workspace, whoever owns it.
+
+        For server-side hooks that start from a session rather than an owner. Runs one
+        primary-key query.
+        """
+        reader = self._store("projects", lambda: _ProjectReader(self._storage_location))
+        return reader.get(project_id)
 
     @property
     def tickets(self) -> SqlAlchemyProjectTicketStore:
