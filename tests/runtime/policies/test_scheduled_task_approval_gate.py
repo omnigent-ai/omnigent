@@ -144,7 +144,8 @@ class _Agents:
     """Agents by id, each with a native harness and an optional configured default mode."""
 
     def __init__(self) -> None:
-        self.default_modes: dict[str, str | None] = {_AGENT_ID: None}
+        # The owner set this agent's default to one that prompts a person.
+        self.default_modes: dict[str, str | None] = {_AGENT_ID: "default"}
 
     def get(self, agent_id: str) -> SimpleNamespace | None:
         if agent_id not in self.default_modes:
@@ -328,7 +329,7 @@ async def test_another_projects_or_another_owners_agent_still_asks(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("agent_default", ["auto", "unresolvable"])
+@pytest.mark.parametrize("agent_default", ["auto", "host_cli", "unresolvable"])
 async def test_a_new_prompt_on_a_task_that_inherits_an_unchecked_agent_default_asks(
     tmp_path: Path,
     conversation_store: SqlAlchemyConversationStore,
@@ -339,8 +340,9 @@ async def test_a_new_prompt_on_a_task_that_inherits_an_unchecked_agent_default_a
     """A task with no mode of its own runs in its agent's default, which must be checked."""
     tasks, project_id = project_task_facts
     agent_id = "d4" * 16
-    if agent_default == "auto":
-        agents.default_modes[agent_id] = "auto"
+    if agent_default != "unresolvable":
+        # A native agent with no mode of its own launches in what the host's CLI picks.
+        agents.default_modes[agent_id] = "auto" if agent_default == "auto" else None
     task_id = _project_task(tasks, project_id, agent_id=agent_id)
     base = {"scheduled_task_id": task_id, "permission_mode": None, "agent_id": agent_id}
     timing = {**base, "prompt": _STORED_PROMPT, "rrule": "FREQ=HOURLY"}
@@ -350,9 +352,9 @@ async def test_a_new_prompt_on_a_task_that_inherits_an_unchecked_agent_default_a
     rewritten = {**base, "prompt": "Delete the old branches."}
     action, reason = await _decide(tmp_path, conversation_store, project_id, rewritten)
     assert action == PolicyAction.ASK
-    expected = (
-        "the task's runs use its agent's default, auto"
-        if agent_default == "auto"
-        else "the task's agent's default permission mode couldn't be checked"
-    )
+    expected = {
+        "auto": "the task's runs use its agent's default, auto",
+        "host_cli": "its agent's effective mode depends on the host's CLI settings",
+        "unresolvable": "the task's agent's default permission mode couldn't be checked",
+    }[agent_default]
     assert expected in (reason or "")

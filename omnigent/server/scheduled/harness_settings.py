@@ -98,23 +98,26 @@ async def _scheduled_agent_executor(agent: Any, agent_cache: Any) -> tuple[str |
     return await asyncio.to_thread(load_scheduled_agent_executor, agent, agent_cache)
 
 
-def resolved_default_permission_mode(agent: Any, agent_cache: Any) -> str | None:
-    """The mode a fresh run with no task override starts in, or ``None`` when unknown.
+def resolved_default_permission_mode(agent: Any, agent_cache: Any) -> tuple[str | None, bool]:
+    """The mode a fresh run with no task override starts in, as far as the server can tell.
 
-    The agent's own configured mode wins. Without one, a native harness starts in its
-    CLI's default mode and an SDK harness runs in ``auto``. ``None`` when the agent or
-    its harness can't be resolved, which callers treat as no person approving.
+    The agent's own configured mode wins, and an SDK harness without one runs in ``auto``.
+    A native harness without one launches with no mode, so the host's own CLI settings
+    pick it, which the server can't see.
+
+    :returns: ``(mode, set_by_host)``: the mode, or ``None`` when unknown, and whether
+        the host's CLI settings decide it. Callers treat an unknown mode as no person
+        approving.
     """
     harness, executor = load_scheduled_agent_executor(agent, agent_cache)
     if harness is None or executor is None:
-        return None
+        return None, False
     configured = executor.config.get("permission_mode")
     if configured is not None:
-        return str(configured)
+        return str(configured), False
     if not is_native_harness(harness):
-        return "auto"
-    modes = PERMISSION_LAUNCH_ARGS.get(harness, {})
-    return next((mode for mode in ("default", "normal") if mode in modes), None)
+        return "auto", False
+    return None, True
 
 
 async def scheduled_agent_harness(agent: Any, agent_cache: Any) -> str | None:

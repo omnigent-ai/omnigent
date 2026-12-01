@@ -621,9 +621,9 @@ def scheduled_task_update_approval_reason(
     asking. A new prompt, or resuming the task, applies without asking only while a
     person still approves what the task's runs do: a fresh session in a mode in
     :data:`PERSON_APPROVAL_PERMISSION_MODES`. A task with no mode of its own runs in its
-    agent's default, ``stored["agent_default_permission_mode"]``; an unknown default
-    counts as no person approving. Any other changed setting asks, so an agent can't
-    widen what a task may do.
+    agent's default, ``stored["agent_default_permission_mode"]``; an unknown default,
+    including one the host's CLI settings pick, counts as no person approving. Any other
+    changed setting asks, so an agent can't widen what a task may do.
 
     :param args: The update's arguments, with ``clear`` already applied.
     :param stored: The stored task, from :data:`SCHEDULED_TASK_FACTS_KEY`.
@@ -642,7 +642,10 @@ def scheduled_task_update_approval_reason(
     elif stored_mode is None:
         # The runs start in the agent's own default, which the server looked up.
         default = stored.get("agent_default_permission_mode")
-        if not isinstance(default, str) or not default:
+        known = isinstance(default, str) and bool(default)
+        if not known and stored.get("agent_default_set_by_host") is True:
+            runs_unchecked = "its agent's effective mode depends on the host's CLI settings"
+        elif not known:
             runs_unchecked = "the task's agent's default permission mode couldn't be checked"
         elif default not in PERSON_APPROVAL_PERMISSION_MODES:
             runs_unchecked = (

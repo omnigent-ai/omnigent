@@ -72,15 +72,17 @@ def _session_project(conversations: ConversationStore, conversation_id: str) -> 
     return None
 
 
-def _agent_default_mode(agents: AgentStore | None, agent_cache: Any, agent_id: str) -> str | None:
-    """The mode the task's agent starts a fresh run in, or ``None`` when it can't be told."""
+def _agent_default_mode(
+    agents: AgentStore | None, agent_cache: Any, agent_id: str
+) -> tuple[str | None, bool]:
+    """The mode the task's agent starts a fresh run in, and whether the host's CLI picks it."""
     if agents is None:
-        return None
+        return None, False
     try:
         agent = agents.get(agent_id)
     except Exception:
         _logger.warning("Could not load scheduled task agent %s", agent_id, exc_info=True)
-        return None
+        return None, False
     return resolved_default_permission_mode(agent, agent_cache)
 
 
@@ -97,7 +99,8 @@ def scheduled_task_tool_facts(
     """The stored task an agent's update would change, when it's one of its own project's.
 
     A task with no permission mode of its own runs in its agent's default, so that
-    default is looked up too, as ``agent_default_permission_mode`` (``None`` when unknown).
+    default is looked up too, as ``agent_default_permission_mode`` (``None`` when unknown)
+    and ``agent_default_set_by_host`` (the host's CLI settings pick it).
 
     :param tasks: Scheduled task store.
     :param conversations: Conversation store, for the calling session's project and owner.
@@ -127,9 +130,9 @@ def scheduled_task_tool_facts(
         return None
     snapshot = _snapshot(task)
     if task.permission_mode is None:
-        snapshot["agent_default_permission_mode"] = _agent_default_mode(
-            agents, agent_cache, task.agent_id
-        )
+        mode, set_by_host = _agent_default_mode(agents, agent_cache, task.agent_id)
+        snapshot["agent_default_permission_mode"] = mode
+        snapshot["agent_default_set_by_host"] = set_by_host
     return {SCHEDULED_TASK_FACTS_KEY: snapshot}
 
 
