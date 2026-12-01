@@ -665,11 +665,20 @@ describe("data story revision", () => {
     );
     expect(guarded).not.toBeNull();
     const rules = guarded![1];
-    expect(rules).toContain(".view .section {");
-    expect(rules).toContain(".view .chart-box .chart .draw {");
+    // Zero-specificity selectors, so a design's own rules replace the kit's motion.
+    expect(rules).toContain(":where(.view .section) {");
+    expect(rules).toContain(":where(.view .chart-box .chart .draw) {");
     const ranges = [...rules.matchAll(/animation-range: ([^;]+);/g)].map((match) => match[1]);
     expect(ranges).toEqual(["entry 0% entry 60%", "entry 0% entry 100%"]);
-    expect(DATA_STORY_HTML.replace(guarded![0], "")).not.toContain("animation-timeline:");
+    const unguarded = DATA_STORY_HTML.replace(guarded![0], "");
+    expect(unguarded).not.toContain("animation-timeline:");
+    // Without scroll-driven support, lines still draw on a timer.
+    expect(unguarded).toContain(
+      ":where(.chart .draw) { animation: draw 900ms ease-out forwards; }",
+    );
+    // The reveal starts from a readable state, never fully transparent.
+    const reveal = DATA_STORY_HTML.match(/@keyframes story-reveal \{ from \{ opacity: ([\d.]+);/);
+    expect(Number(reveal?.[1])).toBeGreaterThanOrEqual(0.3);
   });
 
   it("fits the server's limits", () => {

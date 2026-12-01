@@ -244,15 +244,17 @@ input[type='text']:focus-visible { outline: 2px solid var(--focus); outline-offs
 .chart .note-line { stroke: var(--muted); stroke-dasharray: 3 4; }
 .chart .note-text { fill: var(--text); font-size: 11.5px; font-weight: 600; paint-order: stroke; stroke: var(--surface); stroke-width: 4px; stroke-linejoin: round; }
 .chart .note-dot { fill: var(--accent); }
-.chart .draw { stroke-dasharray: var(--len); stroke-dashoffset: var(--len); animation: draw 900ms ease-out forwards; }
+.chart .draw { stroke-dasharray: var(--len); stroke-dashoffset: var(--len); }
+/* The kit's motion has zero specificity (:where), so any rule in a design overrides it. */
+:where(.chart .draw) { animation: draw 900ms ease-out forwards; }
 @keyframes draw { to { stroke-dashoffset: 0; } }
 /* Where supported, sections ease in and lines draw as the reader scrolls. Both end within "entry", which
    scrolling to the bottom always reaches, so the last chart finishes drawing. */
 @supports (animation-timeline: view()) {
   @media (prefers-reduced-motion: no-preference) {
-    .view .section { animation: story-reveal linear both; animation-timeline: view(); animation-range: entry 0% entry 60%; }
-    .view .chart-box { view-timeline: --story-chart block; }
-    .view .chart-box .chart .draw { animation: draw linear both; animation-timeline: --story-chart; animation-range: entry 0% entry 100%; }
+    :where(.view .section) { animation: story-reveal linear both; animation-timeline: view(); animation-range: entry 0% entry 60%; }
+    :where(.view .chart-box) { view-timeline: --story-chart block; }
+    :where(.view .chart-box .chart .draw) { animation: draw linear both; animation-timeline: --story-chart; animation-range: entry 0% entry 100%; }
   }
 }
 @keyframes story-reveal { from { opacity: 0.3; transform: translateY(14px); } to { opacity: 1; transform: none; } }
@@ -1326,7 +1328,7 @@ export const DATA_STORY_GUIDE = [
   "- Make it readable in the docked side panel (about 400 px wide) and full screen, respect `kit.calm`, and use inline SVG and CSS only: the frame's CSP blocks external requests, fonts included, so use system font stacks (`ui-monospace`, `ui-serif`, `system-ui`). Keep the HTML well under 1 MiB.",
   "- Give the page one clear visual style that suits the story, never the generic look of a dashboard or a template. Pick one and commit to it in type, color, shape and layout: for example Pixel art (a stepped grid, crisp edges, `shape-rendering: crispEdges`), Japandi (warm neutrals, generous space, thin rules), Bauhaus (primary colors, circles and bars, strong geometry), Utilitarian (monospace, labeled fields, rules and tables), Mid-century modern (warm palette, organic shapes, playful type), Rebus (pictograms that stand in for words and numbers), Modular typography (a strict grid where type is the visual) or Neo-brutalism (flat bold colors, thick borders, hard shadows). These are examples, not a menu. Name the style and why it fits in the `layout` record's `why`.",
   "- Restyle the whole page, the kit's parts included, by overriding the kit's color variables (`--bg`, `--surface`, `--text`, `--muted`, `--line`, `--accent`, `--s1` to `--s6`, ...) on `body[data-theme='light']` and `body[data-theme='dark']`, so both themes keep readable contrast. Do not hide or redraw the kit's parts.",
-  "- Where the story unfolds as the reader scrolls, use scroll-driven animation: CSS `animation-timeline: view()` or a named `view-timeline`, such as revealing each section, drawing a line up to its turning point, or moving a marker along a timeline. Put it inside `@supports (animation-timeline: view())` and `@media (prefers-reduced-motion: no-preference)`, and keep everything readable without it: start from a visible state (never `opacity: 0`), never hide content until it scrolls in, and end each animation within its element's `entry` range (for example `animation-range: entry 0% entry 100%`), which scrolling to the bottom always reaches, so the last section still finishes. The kit's plain view already reveals its sections this way. Skip it for a one-screen story.",
+  "- Where the story unfolds as the reader scrolls, use scroll-driven animation: CSS `animation-timeline: view()` or a named `view-timeline`, such as revealing each section, drawing a line up to its turning point, or moving a marker along a timeline. Put it inside `@supports (animation-timeline: view())` and `@media (prefers-reduced-motion: no-preference)`, and keep everything readable without it: start from a visible state (never `opacity: 0`), never hide content until it scrolls in, and end each animation within its element's `entry` range (for example `animation-range: entry 0% entry 100%`), which scrolling to the bottom always reaches, so the last section still finishes. `kit.section` and `kit.chart` already reveal and draw this way, in the plain view and in a design that uses them; the kit's rules have zero specificity, so any rule of yours replaces them (`animation: none` turns them off). Skip it for a one-screen story.",
   "- Give it at least one visual that carries the point beyond the kit's chart: an annotated before and after, a highlighted turning point, a reveal as the reader scrolls, an interactive breakdown. `kit.chart`, `kit.headline` and `kit.section` are there to reuse; restyle them with CSS to match the page's style.",
   "- The story ideas, build and refresh progress, Refresh data, the look line, sources and the guide are the kit's: do not draw them again.",
   "- `kit.section` already draws its heading, words, chart and takeaway: place it as it is, not inside another card with a second title. Each chart gets one title.",
