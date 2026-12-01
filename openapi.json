@@ -6855,6 +6855,18 @@
             "default": null,
             "title": "Project Id"
           },
+          "project_identity_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Project Identity Id"
+          },
           "reasoning_effort": {
             "anyOf": [
               {
@@ -9743,6 +9755,18 @@
             ],
             "default": null,
             "title": "Project Id"
+          },
+          "project_identity_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Project Identity Id"
           },
           "reasoning_effort": {
             "anyOf": [
