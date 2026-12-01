@@ -755,6 +755,26 @@
         "title": "AgentObject",
         "type": "object"
       },
+      "AnsweringRoleBody": {
+        "additionalProperties": false,
+        "description": "Which role's setup answers the project's Slack threads; `None` means the Lead.",
+        "properties": {
+          "role_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Role Id"
+          }
+        },
+        "title": "AnsweringRoleBody",
+        "type": "object"
+      },
       "AutomaticSessionRenameRequest": {
         "additionalProperties": false,
         "description": "Proposed title for a framework or agent-initiated rename.",
@@ -28335,6 +28355,61 @@
           }
         },
         "summary": "Link Project Slack",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/slack/answering-role": {
+      "put": {
+        "description": "Choose the role whose setup (not its conversation) answers Slack threads.\n\nPeople who may change the link choose it; `null` or the Lead's id restores the\ndefault. New threads pick it up; a thread's existing responder keeps its role.",
+        "operationId": "set_answering_role_v1_projects__project_id__slack_answering_role_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnsweringRoleBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Set Answering Role V1 Projects  Project Id  Slack Answering Role Put",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Answering Role",
         "tags": [
           "projects"
         ]

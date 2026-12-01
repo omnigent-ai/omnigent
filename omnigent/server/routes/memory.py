@@ -42,6 +42,7 @@ from omnigent.server.session_orchestration import (
     require_bound_source,
     require_private_bound_source,
 )
+from omnigent.server.slack_responder import calling_responder_lineage, responder_memory_prefixes
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.memory_store import (
     ACTOR_TYPE_USER,
@@ -56,6 +57,9 @@ from omnigent.stores.memory_store import (
     MemoryActor,
     MemoryEntry,
     MemoryStore,
+    path_in_prefix,
+    validate_path,
+    validate_path_prefix,
 )
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectStore
@@ -368,6 +372,13 @@ def create_memory_router(
             raise missing
         return caller_for(project, source, root)
 
+    def read_scope(request: Request) -> ReadScope:
+        """The read scope of a Slack responder lineage calling, or ``None`` for anyone else."""
+        if ORCHESTRATION_SOURCE_HEADER not in request.headers:
+            return None
+        responder = calling_responder_lineage(request, conversation_store)
+        return None if responder is None else responder_memory_prefixes(responder)
+
     def scoped(request: Request) -> tuple[MemoryActor, ProjectMemoryCaller | None]:
         scope = resolve_scope(request)
         if isinstance(scope, ProjectMemoryCaller):
@@ -415,7 +426,8 @@ def create_memory_router(
         request: Request, path: Annotated[str, Query(max_length=MAX_PATH_LENGTH)]
     ) -> MemoryEntryResponse:
         actor, caller = await asyncio.to_thread(scoped, request)
-        entry = await asyncio.to_thread(memory_store.get, actor, at(caller, path))
+        path = require_readable(await asyncio.to_thread(read_scope, request), at(caller, path))
+        entry = await asyncio.to_thread(memory_store.get, actor, path)
         if entry is None:
             raise OmnigentError(f"No memory at {path!r}", code=ErrorCode.NOT_FOUND)
         return _entry_response(entry)
@@ -440,9 +452,10 @@ def create_memory_router(
         page_size: Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)] = DEFAULT_PAGE_SIZE,
     ) -> MemoryEntryList:
         actor, caller = await asyncio.to_thread(scoped, request)
-        page = await asyncio.to_thread(
-            memory_store.list, actor, under(caller, prefix), page_token, page_size
+        prefix = readable_prefix(
+            await asyncio.to_thread(read_scope, request), under(caller, prefix)
         )
+        page = await asyncio.to_thread(memory_store.list, actor, prefix, page_token, page_size)
         return MemoryEntryList(
             entries=[_entry_response(entry) for entry in page.entries],
             next_page_token=page.next_page_token,
@@ -451,11 +464,12 @@ def create_memory_router(
     @router.post("/memory/search", response_model=MemorySearchResponse)
     async def search_entries(request: Request, body: MemorySearchRequest) -> MemorySearchResponse:
         actor, caller = await asyncio.to_thread(scoped, request)
+        prefix = readable_prefix(
+            await asyncio.to_thread(read_scope, request), under(caller, body.path_prefix)
+        )
         if not memory_store.supports_search:
             raise OmnigentError(MEMORY_SEARCH_UNSUPPORTED, code=ErrorCode.NOT_FOUND)
-        hits = await asyncio.to_thread(
-            memory_store.search, actor, body.query, under(caller, body.path_prefix), body.limit
-        )
+        hits = await asyncio.to_thread(memory_store.search, actor, body.query, prefix, body.limit)
         return MemorySearchResponse(
             hits=[
                 MemoryHitResponse(entry=_entry_response(hit.entry), score=hit.score)
@@ -464,14 +478,47 @@ def create_memory_router(
         )
 
     if project_store is not None:
-        _add_project_memory_routes(router, memory_store, resolve_project_caller)
+        _add_project_memory_routes(router, memory_store, resolve_project_caller, read_scope)
     return router
+
+
+# A Slack thread's responder reads only the shared area and its role's, whatever path
+# or prefix it asks for; ``None`` means the caller isn't one and reads as before.
+ReadScope = tuple[str, ...] | None
+_RESPONDER_READ_REFUSAL = (
+    "A Slack thread's responder reads only the project's shared memory (/project) and "
+    "its role's area (/identities/<role>)"
+)
+
+
+def require_readable(scope: ReadScope, path: str) -> str:
+    """*path*, checked against a responder's read scope; unchanged for other callers."""
+    if scope is None:
+        return path
+    normalized = validate_path(path)
+    if not any(path_in_prefix(normalized, allowed) for allowed in scope):
+        raise OmnigentError(_RESPONDER_READ_REFUSAL, code=ErrorCode.FORBIDDEN)
+    return normalized
+
+
+def readable_prefix(scope: ReadScope, prefix: str | None) -> str | None:
+    """A listing or search prefix inside a responder's read scope, which it must name."""
+    if scope is None:
+        return prefix
+    normalized = validate_path_prefix(prefix)
+    if normalized is None:
+        raise OmnigentError(
+            _RESPONDER_READ_REFUSAL + "; pass one of them as the prefix",
+            code=ErrorCode.FORBIDDEN,
+        )
+    return require_readable(scope, normalized)
 
 
 def _add_project_memory_routes(
     router: APIRouter,
     memory_store: MemoryStore,
     resolve_caller: Callable[[Request, str], ProjectMemoryCaller],
+    read_scope: Callable[[Request], ReadScope],
 ) -> None:
     """``/projects/{project_id}/memory``: the same operations on a project's memory."""
     base = "/projects/{project_id}/memory"
@@ -505,6 +552,7 @@ def _add_project_memory_routes(
         path: Annotated[str, Query(max_length=MAX_PATH_LENGTH)],
     ) -> MemoryEntryResponse:
         caller = await asyncio.to_thread(resolve_caller, request, project_id)
+        path = require_readable(await asyncio.to_thread(read_scope, request), path)
         entry = await asyncio.to_thread(memory_store.get, caller.actor, path)
         if entry is None:
             raise OmnigentError(f"No memory at {path!r}", code=ErrorCode.NOT_FOUND)
@@ -531,6 +579,7 @@ def _add_project_memory_routes(
         page_size: Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)] = DEFAULT_PAGE_SIZE,
     ) -> MemoryEntryList:
         caller = await asyncio.to_thread(resolve_caller, request, project_id)
+        prefix = readable_prefix(await asyncio.to_thread(read_scope, request), prefix)
         page = await asyncio.to_thread(
             memory_store.list, caller.actor, prefix, page_token, page_size
         )
@@ -544,10 +593,11 @@ def _add_project_memory_routes(
         request: Request, project_id: str, body: MemorySearchRequest
     ) -> MemorySearchResponse:
         caller = await asyncio.to_thread(resolve_caller, request, project_id)
+        prefix = readable_prefix(await asyncio.to_thread(read_scope, request), body.path_prefix)
         if not memory_store.supports_search:
             raise OmnigentError(MEMORY_SEARCH_UNSUPPORTED, code=ErrorCode.NOT_FOUND)
         hits = await asyncio.to_thread(
-            memory_store.search, caller.actor, body.query, body.path_prefix, body.limit
+            memory_store.search, caller.actor, body.query, prefix, body.limit
         )
         return MemorySearchResponse(
             hits=[

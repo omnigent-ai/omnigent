@@ -247,6 +247,21 @@ def _refuse_member_session_config_write(
         )
 
 
+def _refuse_answering_role_write(
+    requested: dict[str, Any] | None, current: dict[str, Any] | None
+) -> None:
+    """Which role answers Slack changes only in Slack settings, where its checks run."""
+    from omnigent.server.slack_responder import ANSWERING_ROLE_CONFIG_KEY
+
+    if requested is None:
+        return
+    if requested.get(ANSWERING_ROLE_CONFIG_KEY) != (current or {}).get(ANSWERING_ROLE_CONFIG_KEY):
+        raise OmnigentError(
+            "Change which role answers Slack in Project settings → Slack",
+            code=ErrorCode.FORBIDDEN,
+        )
+
+
 def _refuse_member_agent_choice(project: Project, user_id: str | None, changed: bool) -> None:
     """A member can't choose the agent of the Lead or a persona, which run as the owner."""
     if changed and project.user_id != user_id:
@@ -694,6 +709,7 @@ def create_projects_router(
             _refuse_agent_memory_setting_write(
                 request, body.config, stored.config if stored else None
             )
+            _refuse_answering_role_write(body.config, stored.config if stored else None)
             validate_board_readers(body.config, project_id)
         session_id = None
         if body.main_session_id is not None:

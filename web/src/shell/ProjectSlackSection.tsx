@@ -9,13 +9,25 @@ import { type FormEvent, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { useProjectIdentities } from "@/projectHome/useProjectIdentities";
+import {
   getProjectSlack,
   linkProjectSlack,
   type ProjectSlackLink,
   type ProjectSlackState,
+  setProjectSlackAnsweringRole,
   setProjectSlackEnabled,
   unlinkProjectSlack,
 } from "@/lib/projectSlackApi";
+
+// The Lead in the answering-role menu; saving it clears the setting.
+const LEAD_ROLE_ID = "orchestrator";
 
 export const SLACK_STATE_TEXT: Record<ProjectSlackState, string> = {
   claimed: "Setting up the channel watcher",
@@ -82,10 +94,20 @@ export function ProjectSlackSection({ projectId }: { projectId: string }) {
     mutationFn: () => unlinkProjectSlack(projectId),
     onSuccess: onDone,
   });
+  const chooseRole = useMutation({
+    mutationFn: (roleId: string | null) => setProjectSlackAnsweringRole(projectId, roleId),
+    onSuccess: (role) =>
+      queryClient.setQueryData<ProjectSlackLink>(projectSlackQueryKey(projectId), (current) =>
+        current ? { ...current, answering_role: role } : current,
+      ),
+  });
   const data = link.data;
   const canManage = data?.can_manage === true;
-  const busy = save.isPending || toggle.isPending || unlink.isPending;
-  const failure = [save, toggle, unlink].find((mutation) => mutation.isError)?.error as
+  const identities = useProjectIdentities(canManage ? projectId : null);
+  const answering = data?.answering_role;
+  const roleName = answering?.name ?? "Lead";
+  const busy = save.isPending || toggle.isPending || unlink.isPending || chooseRole.isPending;
+  const failure = [save, toggle, unlink, chooseRole].find((mutation) => mutation.isError)?.error as
     Error | undefined;
   const retry = data?.state !== undefined && RETRY_STATES.has(data.state);
   const onSubmit = (event: FormEvent) => {
@@ -95,10 +117,42 @@ export function ProjectSlackSection({ projectId }: { projectId: string }) {
   return (
     <section className="flex flex-col gap-3" data-testid="project-slack">
       <p className="text-muted-foreground text-sm">
-        Anyone in the channel can <code className="text-xs">@omni</code> the project&apos;s Lead,
-        which answers, delegates or files a ticket. Follow-ups in the thread need no mention, and
-        replies stay in the thread marked <em>via this project · Lead</em>.
+        Anyone in the channel can <code className="text-xs">@omni</code> the project. Each thread is
+        answered as the project&apos;s {roleName}, in a fresh session that sees only that thread;
+        real work goes to the Lead. Follow-ups in the thread need no mention, and replies stay in
+        the thread marked <em>via this project · Lead</em>.
       </p>
+      {canManage ? (
+        <label className="flex items-center gap-2 text-sm" data-testid="project-slack-role">
+          <span className="text-muted-foreground shrink-0">Answers as</span>
+          <Select
+            value={answering?.id ?? LEAD_ROLE_ID}
+            onValueChange={(roleId) => chooseRole.mutate(roleId === LEAD_ROLE_ID ? null : roleId)}
+            disabled={busy}
+          >
+            <SelectTrigger aria-label="Role that answers Slack" className="h-8 w-56 text-ui">
+              <SelectValue placeholder="Lead" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value={LEAD_ROLE_ID}>Lead</SelectItem>
+              {(identities.data ?? [])
+                .filter((identity) => !identity.builtin)
+                .map((identity) => (
+                  <SelectItem key={identity.id} value={identity.id}>
+                    {identity.name}
+                  </SelectItem>
+                ))}
+            </SelectContent>
+          </Select>
+        </label>
+      ) : (
+        answering &&
+        !answering.is_default && (
+          <p className="text-muted-foreground text-sm" data-testid="project-slack-role">
+            Answers as the {answering.name}.
+          </p>
+        )
+      )}
       {link.isError && (
         <p className="text-destructive text-sm" role="alert">
           {(link.error as Error).message}

@@ -11450,6 +11450,7 @@ def _reject_server_reserved_label_seed(
         SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
         SIDE_CHAT_SOURCE_LABEL_KEY,
         SLACK_RESPONDER_LABEL_KEY,
+        SLACK_RESPONDER_ROLE_LABEL_KEY,
     )
 
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
@@ -11473,6 +11474,8 @@ def _reject_server_reserved_label_seed(
         PROJECT_IDENTITY_LABEL_KEY,
         # Lets a session reply in one Slack thread.
         SLACK_RESPONDER_LABEL_KEY,
+        # Picks which role's memory a Slack responder may read.
+        SLACK_RESPONDER_ROLE_LABEL_KEY,
     ):
         if key in labels:
             raise OmnigentError(

@@ -326,3 +326,24 @@ def test_a_responder_launches_with_no_built_in_tools_and_only_its_allowed_omnige
         assert f"mcp__omnigent__{dangerous}" in denied
     assert "sys_slack_reply" in RESPONDER_ALLOWED_TOOLS
     assert not set(RESPONDER_ALLOWED_TOOLS) & set(RESPONDER_DENIED_TOOLS)
+
+
+def test_a_responder_answers_as_its_role_on_the_first_message_only() -> None:
+    from omnigent.server.slack_responder import AnsweringRole
+
+    binding = SimpleNamespace(channel_name="eng", channel_id="C0001")
+    role = AnsweringRole("a" * 32, "PM", "You plan the work.")
+    first = responder_turn_text(binding, _event("1700000000.000100"), follow_up=False, role=role)
+    assert first.startswith("[Slack: ")
+    assert "You answer this thread as the project's PM" in first
+    assert "<<<ROLE\nYou plan the work.\nROLE>>>" in first
+    assert f"/identities/{'a' * 32}" in first and "/project" in first
+    later = responder_turn_text(binding, _event("1700000000.000200"), follow_up=True, role=role)
+    assert "as the project's PM" not in later
+
+
+def test_a_responder_may_read_memory_but_never_write_it() -> None:
+    from omnigent.server.slack_responder import RESPONDER_ALLOWED_TOOLS, RESPONDER_DENIED_TOOLS
+
+    assert {"memory_get", "memory_list", "memory_search"} <= set(RESPONDER_ALLOWED_TOOLS)
+    assert {"memory_write", "memory_delete"} <= set(RESPONDER_DENIED_TOOLS)

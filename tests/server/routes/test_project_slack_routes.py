@@ -730,3 +730,84 @@ def test_one_links_idle_sweep_runs_at_most_hourly() -> None:
     assert slack_responder.idle_sweep_due(link, now=1000.0 + 60) is False
     later = 1000.0 + slack_responder.IDLE_SWEEP_INTERVAL_SECONDS
     assert slack_responder.idle_sweep_due(link, now=later) is True
+
+
+async def test_the_role_that_answers_slack_is_chosen_in_slack_settings(
+    multi_user_app, multi_user_client, db_uri, monkeypatch
+):
+    """New threads answer with the chosen role's setup, never holding the role itself."""
+    from tests.server.routes.test_project_intake import CAROL
+
+    client = multi_user_client
+    responders = _responder_sessions(multi_user_app, db_uri, monkeypatch)
+    project = await _project(client, ALICE, "zz-slack-role (throwaway)")
+    pid = project["id"]
+    base = f"/v1/projects/{pid}/slack"
+    assert (await client.put(base, json=LINK, headers=_as_user(ALICE))).status_code == 200
+    pm = (
+        await client.post(
+            f"/v1/projects/{pid}/identities",
+            json={
+                "name": "PM",
+                "instructions": "You plan the work.",
+                "model": "m-pm",
+                "effort": "low",
+            },
+            headers=_as_user(ALICE),
+        )
+    ).json()
+    for user, role in ((BOB, "manager"), (CAROL, "member")):
+        await client.post(
+            f"/v1/projects/{pid}/shares",
+            json={"user_id": user, "role": role},
+            headers=_as_user(ALICE),
+        )
+    lead = {"id": "orchestrator", "name": "Lead", "is_default": True}
+    assert (await client.get(base, headers=_as_user(ALICE))).json()["answering_role"] == lead
+    role_route = f"{base}/answering-role"
+    assert (
+        await client.put(role_route, json={"role_id": pm["id"]}, headers=_as_user(CAROL))
+    ).status_code == 403
+    assert (
+        await client.put(role_route, json={"role_id": "f" * 32}, headers=_as_user(BOB))
+    ).status_code == 404
+    chosen = await client.put(role_route, json={"role_id": pm["id"]}, headers=_as_user(BOB))
+    assert chosen.status_code == 200, chosen.text
+    assert chosen.json()["name"] == "PM" and chosen.json()["is_default"] is False
+    # Only Slack settings change it, not the project's general config.
+    patched = await client.patch(
+        f"/v1/projects/{pid}",
+        json={"config": {"slack_answering_role": None}},
+        headers=_as_user(ALICE),
+    )
+    assert patched.status_code == 403, patched.text
+
+    slack = multi_user_app.state.project_slack_store
+    binding = slack.set_state(pid, "active", actor_user_id=ALICE)
+    slack.pin_bot_identity(
+        binding.id, channel_id="C0ZZTEST1", slack_team_id="T0ZZTEST1", bot_user_id="U0BOT"
+    )
+    inbox = _Inbox()
+    monkeypatch.setattr(multi_user_app.state, "project_ticket_notifications", inbox, raising=False)
+    started = len(responders.started)
+    ask = {"ts": THREAD, "thread_ts": THREAD, "user": "UZZANN", "text": "<@U0BOT> plan?"}
+    sent = await client.post(
+        f"/v1/slack-relay/{binding.id}/events", headers=_as_user(ALICE), json={"events": [ask]}
+    )
+    assert sent.json()["delivered"] == 1, sent.text
+    launched = responders.payloads[started]
+    assert (launched["model_override"], launched["reasoning_effort"]) == ("m-pm", "low")
+    labels = (
+        SqlAlchemyConversationStore(db_uri).get_conversation(responders.started[started]).labels
+    )
+    from omnigent.entities.project import PROJECT_IDENTITY_LABEL_KEY
+    from omnigent.stores.conversation_store import SLACK_RESPONDER_ROLE_LABEL_KEY
+
+    assert labels[SLACK_RESPONDER_ROLE_LABEL_KEY] == pm["id"]
+    assert PROJECT_IDENTITY_LABEL_KEY not in labels
+    turn = inbox.turns[-1][1]
+    assert "as the project's PM" in turn and "You plan the work." in turn
+    assert f"/identities/{pm['id']}" in turn
+
+    back = await client.put(role_route, json={"role_id": None}, headers=_as_user(ALICE))
+    assert back.json() == {"object": "project.slack.answering_role", **lead}

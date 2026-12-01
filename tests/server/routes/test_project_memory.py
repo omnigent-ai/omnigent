@@ -79,9 +79,7 @@ def _session_headers(db_uri: str, session_id: str, user: str) -> dict[str, str]:
 
 async def test_roles_write_their_own_and_the_shared_area_and_read_everything(client, db_uri):
     project = (
-        await client.post(
-            "/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE)
-        )
+        await client.post("/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE))
     ).json()
     base = f"/v1/projects/{project['id']}/memory"
     await client.post(
@@ -155,9 +153,7 @@ async def test_roles_write_their_own_and_the_shared_area_and_read_everything(cli
     # Strangers, sessions of another project and unbound runners are refused.
     assert (await client.get(f"{base}/entries", headers=_as_user(CAROL))).status_code == 404
     other = (
-        await client.post(
-            "/v1/projects", json={"name": "Other"}, headers=_as_user(ALICE)
-        )
+        await client.post("/v1/projects", json={"name": "Other"}, headers=_as_user(ALICE))
     ).json()
     outsider = _session_headers(db_uri, other["main_session_id"], ALICE)
     assert (await client.get(f"{base}/entries", headers=outsider)).status_code == 404
@@ -171,9 +167,7 @@ async def test_roles_write_their_own_and_the_shared_area_and_read_everything(cli
 
 async def test_a_project_sessions_memory_tools_use_the_projects_memory(client, db_uri):
     project = (
-        await client.post(
-            "/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE)
-        )
+        await client.post("/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE))
     ).json()
     identities = f"/v1/projects/{project['id']}/identities"
     pm = (
@@ -245,9 +239,7 @@ async def test_a_project_sessions_memory_tools_use_the_projects_memory(client, d
 
 async def test_a_role_sessions_sub_agent_uses_project_memory_not_personal(client, db_uri):
     project = (
-        await client.post(
-            "/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE)
-        )
+        await client.post("/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE))
     ).json()
     pm = (
         await client.post(
@@ -280,9 +272,7 @@ async def test_a_role_sessions_sub_agent_uses_project_memory_not_personal(client
 
 async def test_a_runner_call_without_its_session_never_reaches_personal_memory(client, db_uri):
     project = (
-        await client.post(
-            "/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE)
-        )
+        await client.post("/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE))
     ).json()
     token_only = {
         key: value
@@ -296,9 +286,7 @@ async def test_a_runner_call_without_its_session_never_reaches_personal_memory(c
 
 async def test_only_the_roles_own_session_updates_its_working_state(client, db_uri):
     project = (
-        await client.post(
-            "/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE)
-        )
+        await client.post("/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE))
     ).json()
     pm = (
         await client.post(
@@ -330,9 +318,7 @@ async def test_only_the_roles_own_session_updates_its_working_state(client, db_u
 
 async def test_a_roles_branch_keeps_its_own_working_state(client, db_uri):
     project = (
-        await client.post(
-            "/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE)
-        )
+        await client.post("/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE))
     ).json()
     pm = (
         await client.post(
@@ -390,9 +376,7 @@ async def test_branching_a_role_starts_a_side_chat_with_a_copy_of_its_working_st
     client, db_uri
 ):
     project = (
-        await client.post(
-            "/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE)
-        )
+        await client.post("/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE))
     ).json()
     identities = f"/v1/projects/{project['id']}/identities"
     pm = (
@@ -530,7 +514,9 @@ async def test_each_project_can_turn_its_own_agent_memory_off(
             # The deployment's -memory turns memory off for every project, whatever its
             # switch: the memory routes are gone, and branching and the tools with them.
             assert (await write(pm_agent)).status_code == 404
-            assert (await client.get(f"{base}/entries", headers=_as_user(ALICE))).status_code == 404
+            assert (
+                await client.get(f"{base}/entries", headers=_as_user(ALICE))
+            ).status_code == 404
             branched = await client.post(
                 f"{identities}/{pm['id']}/branches", json={}, headers=_as_user(ALICE)
             )
@@ -574,3 +560,79 @@ async def test_each_project_can_turn_its_own_agent_memory_off(
         assert f"/identities/{pm['id']}/working-state" in [entry["path"] for entry in kept]
         listed = (await client.get(identities, headers=_as_user(ALICE))).json()["data"]
         assert len(next(r for r in listed if r["id"] == pm["id"])["branches"]) == 1
+
+
+async def test_a_slack_responder_reads_only_the_shared_area_and_its_roles(client, db_uri):
+    """A Slack thread's responder reads the shared notes and its role's, never another role's."""
+    from omnigent.stores.conversation_store import (
+        SLACK_RESPONDER_LABEL_KEY,
+        SLACK_RESPONDER_ROLE_LABEL_KEY,
+    )
+
+    project = (
+        await client.post("/v1/projects", json={"name": "Mem"}, headers=_as_user(ALICE))
+    ).json()
+    identities = f"/v1/projects/{project['id']}/identities"
+    pm, designer = [
+        (
+            await client.post(
+                identities, json={"name": name, "instructions": "x"}, headers=_as_user(ALICE)
+            )
+        ).json()
+        for name in ("PM", "Designer")
+    ]
+    base = f"/v1/projects/{project['id']}/memory"
+    for path in (
+        "/project/stack",
+        f"/identities/{pm['id']}/plan",
+        f"/identities/{designer['id']}/x",
+    ):
+        written = await client.put(
+            f"{base}/entry", json={"path": path, "content": "x"}, headers=_as_user(ALICE)
+        )
+        assert written.status_code == 200, written.text
+
+    def responder(role: str | None) -> dict[str, str]:
+        labels = {SLACK_RESPONDER_LABEL_KEY: f"{'b' * 32}:1790000001.000100"}
+        if role is not None:
+            labels[SLACK_RESPONDER_ROLE_LABEL_KEY] = role
+        session = SqlAlchemyConversationStore(db_uri).create_conversation(
+            project_id=project["id"], labels=labels
+        )
+        SqlAlchemyPermissionStore(db_uri).grant(ALICE, session.id, LEVEL_OWNER)
+        return _session_headers(db_uri, session.id, ALICE)
+
+    answering = responder(pm["id"])
+
+    async def get(path: str, headers=answering, route="/v1/memory/entry"):
+        return await client.get(route, params={"path": path}, headers=headers)
+
+    assert (await get("/project/stack")).status_code == 200
+    assert (await get(f"/identities/{pm['id']}/plan")).status_code == 200
+    assert (await get(f"/identities/{designer['id']}/x")).status_code == 403
+    assert (await get(f"/identities/{designer['id']}/x", route=f"{base}/entry")).status_code == 403
+    # Path tricks can't climb out of the allowed areas.
+    sneaky = await get(f"/project/../identities/{designer['id']}/x")
+    assert sneaky.status_code in (400, 422), sneaky.text
+    # Listing needs a prefix inside its scope; the shared area lists alone.
+    assert (await client.get("/v1/memory/entries", headers=answering)).status_code == 403
+    listed = await client.get(
+        "/v1/memory/entries", params={"prefix": "/project"}, headers=answering
+    )
+    assert [entry["path"] for entry in listed.json()["entries"]] == ["/project/stack"]
+    other = await client.get(
+        f"{base}/entries", params={"prefix": f"/identities/{designer['id']}"}, headers=answering
+    )
+    assert other.status_code == 403
+    searched = await client.post(
+        "/v1/memory/search",
+        json={"query": "x", "path_prefix": f"/identities/{designer['id']}"},
+        headers=answering,
+    )
+    assert searched.status_code == 403
+    # It writes nothing, and a responder whose role is unknown reads nothing.
+    wrote = await client.put(
+        "/v1/memory/entry", json={"path": "/project/y", "content": "x"}, headers=answering
+    )
+    assert wrote.status_code == 403
+    assert (await get("/project/stack", headers=responder(None))).status_code == 403

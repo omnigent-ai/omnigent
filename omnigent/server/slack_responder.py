@@ -19,6 +19,7 @@ from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.stores.conversation_store import (
     SIDE_CHAT_SOURCE_LABEL_KEY,
     SLACK_RESPONDER_LABEL_KEY,
+    SLACK_RESPONDER_ROLE_LABEL_KEY,
 )
 from omnigent.util.uuid import normalize_uuid
 
@@ -26,7 +27,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from omnigent.entities import Conversation, Project
-    from omnigent.stores import ConversationStore
+    from omnigent.stores import ConversationStore, ProjectStore
     from omnigent.stores.project_slack_store import SlackBinding
 
 # New responder sessions one Slack link may start per rolling hour.
@@ -46,6 +47,10 @@ RESPONDER_ALLOWED_TOOLS = (
     "sys_project_board_read",
     "sys_project_file_view",
     "sys_session_message",
+    # Project memory, read only; the server limits it to the shared and the role's areas.
+    "memory_get",
+    "memory_list",
+    "memory_search",
 )
 # Denied outright too, so no allow rule in the owner's own settings can turn them on:
 # the host's shell and files, terminals, the browser, other sessions and their history.
@@ -73,6 +78,8 @@ RESPONDER_DENIED_TOOLS = (
     "sys_workflow_update",
     "sys_workflow_delete",
     "sys_reminder_set",
+    "memory_write",
+    "memory_delete",
     "browser_navigate",
     "browser_click",
     "browser_type",
@@ -139,11 +146,62 @@ _creation_locks: dict[str, asyncio.Lock] = {}
 
 @dataclass(frozen=True)
 class SlackResponder:
-    """The session answering one Slack thread of a project's link."""
+    """The session answering one Slack thread of a project's link.
+
+    :param role_id: The role whose setup it answers with: an identity id, or
+        ``"orchestrator"`` for the Lead; ``None`` when unknown.
+    """
 
     session_id: str
     binding_id: str
     thread_ts: str
+    role_id: str | None = None
+
+
+# Project config naming the role whose setup answers Slack; absent means the Lead.
+ANSWERING_ROLE_CONFIG_KEY = "slack_answering_role"
+
+
+@dataclass(frozen=True)
+class AnsweringRole:
+    """The role a project's Slack responders answer as: its setup, never its conversation."""
+
+    role_id: str
+    name: str
+    instructions: str = ""
+    model: str | None = None
+    effort: str | None = None
+
+
+def lead_answering_role(project: Project) -> AnsweringRole:
+    from omnigent.entities.project_routing import LEAD_IDENTITY_ID, LEAD_NAME
+
+    return AnsweringRole(LEAD_IDENTITY_ID, LEAD_NAME, project.lead_charter or "")
+
+
+def answering_role(project: Project, projects: ProjectStore) -> AnsweringRole:
+    """The configured role, or the Lead when none is set or it no longer exists."""
+    configured = (project.config or {}).get(ANSWERING_ROLE_CONFIG_KEY)
+    if isinstance(configured, str) and configured:
+        identity = projects.get_identity(project.id, configured, user_id=project.user_id)
+        if identity is not None:
+            return AnsweringRole(
+                identity.id,
+                identity.name,
+                identity.instructions or "",
+                identity.model,
+                identity.effort,
+            )
+    return lead_answering_role(project)
+
+
+def responder_memory_prefixes(responder: SlackResponder) -> tuple[str, ...]:
+    """The memory a responder may read: the shared area and its role's; none if unknown."""
+    from omnigent.server.project_memory import SHARED_AREA, identity_area
+
+    if not responder.role_id:
+        return ()
+    return (SHARED_AREA, identity_area(responder.role_id))
 
 
 def responder_label(binding_id: str, thread_ts: str) -> str:
@@ -157,11 +215,13 @@ def responder_title(thread_ts: str) -> str:
 
 def responder_of(conversation: Conversation) -> SlackResponder | None:
     """The thread *conversation* answers, from its server-owned label, else ``None``."""
-    value = (conversation.labels or {}).get(SLACK_RESPONDER_LABEL_KEY) or ""
+    labels = conversation.labels or {}
+    value = labels.get(SLACK_RESPONDER_LABEL_KEY) or ""
     binding_id, _, thread_ts = value.partition(":")
     if not binding_id or not thread_ts:
         return None
-    return SlackResponder(normalize_uuid(conversation.id), binding_id, thread_ts)
+    role_id = labels.get(SLACK_RESPONDER_ROLE_LABEL_KEY) or None
+    return SlackResponder(normalize_uuid(conversation.id), binding_id, thread_ts, role_id)
 
 
 def calling_responder_lineage(
@@ -252,6 +312,7 @@ async def ensure_responder(
     *,
     conversations: ConversationStore,
     may_start: Callable[[], bool],
+    role: AnsweringRole,
 ) -> str | None:
     """The thread's responder session, starting it on the project's agent and host if needed.
 
@@ -277,8 +338,12 @@ async def ensure_responder(
 
         async def label_responder(session_id: str) -> None:
             # Server-owned, so it is written here before launch, never seeded by a client.
+            # Not the role's identity label: the responder answers as the role but never
+            # holds it, so it can't act for the role on the board.
             await asyncio.to_thread(
-                conversations.set_labels, session_id, {SLACK_RESPONDER_LABEL_KEY: label}
+                conversations.set_labels,
+                session_id,
+                {SLACK_RESPONDER_LABEL_KEY: label, SLACK_RESPONDER_ROLE_LABEL_KEY: role.role_id},
             )
 
         try:
@@ -293,6 +358,10 @@ async def ensure_responder(
                 payload.pop(key, None)
             payload["agent_id"] = await responder_agent_id(request, payload.get("host_id"))
             payload["terminal_launch_args"] = responder_launch_args()
+            if role.model:
+                payload["model_override"] = role.model
+            if role.effort:
+                payload["reasoning_effort"] = role.effort
             created = await create(request, project.user_id, payload, label_responder)
         except OmnigentError as exc:
             raise OmnigentError(unavailable, code=ErrorCode.RUNNER_UNAVAILABLE) from exc

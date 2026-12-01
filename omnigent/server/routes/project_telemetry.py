@@ -610,8 +610,15 @@ def create_project_telemetry_router(
         )
         spend_parts: dict[str, str] = {}
         if spend_rows is not None:
+            # Slack responders count for the role that answers Slack, the Lead by default.
+            from omnigent.server.slack_responder import ANSWERING_ROLE_CONFIG_KEY
+
+            answering = (project.config or {}).get(ANSWERING_ROLE_CONFIG_KEY)
+            slack_role = {}
+            if any(item.id == answering for item in identities):
+                slack_role = {"slack_member": identity_member_key(answering)}
             spend_rows, spend_parts = credit_roles(
-                spend_rows, parents, lambda ids: members(project, ids)
+                spend_rows, parents, lambda ids: members(project, ids), **slack_role
             )
         role = None
         if identity is not None:

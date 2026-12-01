@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.product_approval import product_approvers
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.slack_responder import ANSWERING_ROLE_CONFIG_KEY, answering_role
 from omnigent.stores.project_slack_store import TEAM_ID, ChannelTakenError, SlackBinding
 from omnigent.stores.project_store.access import same_user_id
 
@@ -42,6 +43,14 @@ _DESTINATION_KEYS = ("automation_url", "agent", "model", "mcp_services")
 _RETIRED_DESTINATION_KEYS = frozenset({"org", "repo", "username"})
 # These run the owner's automation with the owner's login and connections.
 _OWNER_ONLY_KEYS = ("automation_url", "agent", "mcp_services", "relay_url")
+
+
+class AnsweringRoleBody(BaseModel):
+    """Which role's setup answers the project's Slack threads; ``None`` means the Lead."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    role_id: str | None = Field(default=None, max_length=64)
 
 
 class SlackLinkBody(BaseModel):
@@ -238,10 +247,55 @@ def create_project_slack_router(
         _, project, can_manage = await load(request, project_id)
         binding = await asyncio.to_thread(slack_store.get, project.id)
         body = view(request, binding, can_manage=can_manage)
+        body["answering_role"] = await answering_role_json(project)
         active = provisioner(request)
         if binding is not None and can_manage and active is not None:
             body["overlaps"] = await active.overlaps(project, binding)
         return body
+
+    async def answering_role_json(project: Project) -> dict[str, Any]:
+        role = await asyncio.to_thread(answering_role, project, project_store)
+        configured = (project.config or {}).get(ANSWERING_ROLE_CONFIG_KEY)
+        return {"id": role.role_id, "name": role.name, "is_default": configured is None}
+
+    @router.put("/answering-role")
+    async def set_answering_role(
+        request: Request, project_id: str, body: AnsweringRoleBody
+    ) -> dict[str, Any]:
+        """Choose the role whose setup (not its conversation) answers Slack threads.
+
+        People who may change the link choose it; ``null`` or the Lead's id restores the
+        default. New threads pick it up; a thread's existing responder keeps its role.
+        """
+        from omnigent.entities.project_routing import LEAD_IDENTITY_ID
+
+        actor, project = await load_manager(request, project_id)
+        config = dict(project.config or {})
+        role_id = body.role_id
+        if role_id in (None, "", LEAD_IDENTITY_ID):
+            config.pop(ANSWERING_ROLE_CONFIG_KEY, None)
+            role_id = None
+        else:
+            identity = await asyncio.to_thread(
+                project_store.get_identity, project.id, role_id, user_id=project.user_id
+            )
+            if identity is None:
+                raise OmnigentError("No such role in this project", code=ErrorCode.NOT_FOUND)
+            role_id = identity.id
+            config[ANSWERING_ROLE_CONFIG_KEY] = role_id
+        updated = await asyncio.to_thread(
+            project_store.update, project.id, user_id=project.user_id, config=config
+        )
+        if updated is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        await asyncio.to_thread(
+            slack_store.record,
+            project.id,
+            "answering_role_changed",
+            actor_user_id=actor,
+            detail={"role_id": role_id or LEAD_IDENTITY_ID},
+        )
+        return {"object": "project.slack.answering_role", **await answering_role_json(updated)}
 
     @router.put("")
     async def link_project_slack(

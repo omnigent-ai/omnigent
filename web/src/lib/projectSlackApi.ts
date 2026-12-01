@@ -22,6 +22,14 @@ export interface ProjectSlackLink {
   updated_by_user_id?: string;
   updated_at?: number;
   overlaps?: string[];
+  /** The role whose setup answers Slack threads; the Lead unless one is chosen. */
+  answering_role?: ProjectSlackAnsweringRole;
+}
+
+export interface ProjectSlackAnsweringRole {
+  id: string;
+  name: string;
+  is_default: boolean;
 }
 
 export interface ProjectSlackLinkInput {
@@ -72,4 +80,18 @@ export async function setProjectSlackEnabled(
 
 export async function unlinkProjectSlack(projectId: string): Promise<ProjectSlackLink> {
   return readLink(await authenticatedFetch(slackPath(projectId), { method: "DELETE" }));
+}
+
+/** Choose the role whose setup answers Slack threads; `null` restores the Lead. */
+export async function setProjectSlackAnsweringRole(
+  projectId: string,
+  roleId: string | null,
+): Promise<ProjectSlackAnsweringRole> {
+  const res = await authenticatedFetch(slackPath(projectId, "/answering-role"), {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ role_id: roleId }),
+  });
+  if (!res.ok) throw await apiErrorFromResponse(res);
+  return (await res.json()) as ProjectSlackAnsweringRole;
 }
