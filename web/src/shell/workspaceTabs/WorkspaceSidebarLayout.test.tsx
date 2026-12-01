@@ -10,6 +10,7 @@ import { readPanelSharePreference, writePanelSizePreference } from "@/lib/panelS
 
 import { FILES_TREE_DEFAULT_WIDTH, FILES_TREE_WIDTH } from "./placeViews/filesTreeWidth";
 import {
+  SIDEBAR_HANDLES_ESCAPE,
   WORKSPACE_SIDEBAR_LAYOUT,
   WorkspaceSidebarLayout,
   WorkspaceSidebarToggle,
@@ -108,6 +109,29 @@ describe("WorkspaceSidebarToggle", () => {
     expect(window.localStorage.getItem(STORAGE_KEY)).toBeNull();
   });
 
+  it("stays open for Escape in a field that handles it, and closes for Escape elsewhere", async () => {
+    page.width = 500;
+    render(
+      <Page
+        sidebar={
+          <>
+            <input aria-label="Name contains" {...{ [SIDEBAR_HANDLES_ESCAPE]: "" }} />
+            <button type="button">Reveal Active File</button>
+          </>
+        }
+      />,
+    );
+    screen.getByRole("button", { name: "Show tree" }).focus();
+    await userEvent.keyboard("{Enter}");
+    screen.getByRole("textbox", { name: "Name contains" }).focus();
+    await userEvent.keyboard("{Escape}");
+    expect(screen.getByRole("dialog", { name: "Workspace files" })).toBeInTheDocument();
+
+    screen.getByRole("button", { name: "Reveal Active File" }).focus();
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog", { name: "Workspace files" })).toBeNull();
+  });
+
   it("starts the popover on the control the sidebar marks, past the ones before it", async () => {
     page.width = 500;
     render(
@@ -158,7 +182,11 @@ describe("WorkspaceSidebarLayout resize", () => {
     const sidebar = screen.getByRole("button", { name: "Folder" }).parentElement!;
     expect(sidebar).toHaveStyle({ width: `${FILES_TREE_DEFAULT_WIDTH}px` });
 
-    fireEvent.keyDown(handle()!, { key: "ArrowLeft" });
+    // The sidebar docks at the page's right: its handle is its left edge, and the arrow
+    // pointing into the sidebar narrows it.
+    expect(handle()?.parentElement).toBe(sidebar);
+    expect(sidebar).toHaveClass("col-start-2", "border-l");
+    fireEvent.keyDown(handle()!, { key: "ArrowRight" });
     expect(sidebar).toHaveStyle({ width: `${FILES_TREE_DEFAULT_WIDTH - 16}px` });
   });
 
@@ -166,7 +194,7 @@ describe("WorkspaceSidebarLayout resize", () => {
     page.width = 720;
     const view = render(<ResizablePage />);
     const sidebar = () => screen.getByRole("button", { name: "Folder" }).parentElement!;
-    fireEvent.keyDown(handle()!, { key: "ArrowRight" });
+    fireEvent.keyDown(handle()!, { key: "ArrowLeft" });
     expect(sidebar()).toHaveStyle({ width: "272px" });
 
     page.width = 900;

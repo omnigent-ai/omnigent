@@ -106,11 +106,24 @@ _LEGACY_FILESYSTEM_ATTACHMENT_EXTENSIONS: frozenset[str] = frozenset(
 )
 # Match by extension because browsers can mislabel binary files.
 DEFAULT_FILESYSTEM_ATTACHMENT_EXTENSIONS: frozenset[str] = (
-    _LEGACY_FILESYSTEM_ATTACHMENT_EXTENSIONS | {".mp4"}
+    _LEGACY_FILESYSTEM_ATTACHMENT_EXTENSIONS | {".mp4", ".mov", ".webm"}
 )
 
 # Harnesses supporting uploads and history restoration for these file formats.
 FILESYSTEM_ATTACHMENT_HARNESSES: frozenset[str] = frozenset({"claude-native", "codex-native"})
+
+# These adapters already render uploaded attachments as local file paths.
+FILESYSTEM_ATTACHMENT_UPLOAD_HARNESSES: frozenset[str] = FILESYSTEM_ATTACHMENT_HARNESSES | {
+    "pi-native",
+    "cursor-native",
+    "kiro-native",
+    "goose-native",
+    "antigravity-native",
+    "qwen-native",
+    "kimi-native",
+    "hermes-native",
+    "devin-native",
+}
 
 # Advertised by builds that can deliver and restore these attachments.
 CAP_FILESYSTEM_ATTACHMENTS = "filesystem_attachments"
@@ -153,7 +166,8 @@ def requires_filesystem(filename: str | None) -> bool:
     Whether an attachment needs a harness that can open local files.
 
     :param filename: The original filename, e.g. ``"report.docx"``.
-    :returns: True for supported archives, Office documents, databases, and MP4 videos.
+    :returns: True for supported archives, Office documents, databases, and
+        MP4, MOV, and WebM videos.
     """
     return DEFAULT_FILESYSTEM_ATTACHMENT_POLICY.matches(filename)
 

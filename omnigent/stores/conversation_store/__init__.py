@@ -26,6 +26,9 @@ from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY
 # Pending inputs share the item store, but are not harness transcript history yet.
 PENDING_INPUT_RESPONSE_ID = "pending_input"
 MAX_PENDING_INPUTS = 100
+# Most sub-agents of one spawn tree read in a single bounded read; a bigger
+# tree is read in pages or not at all, depending on the reader.
+SPAWN_TREE_READ_CAP = 2000
 
 if TYPE_CHECKING:
     from omnigent.db.account_authority import AccountAuthority
@@ -189,6 +192,16 @@ def muted_label_key(user_id: str | None) -> str:
     :returns: ``"omnigent.muted.<suffix>"``.
     """
     return _scoped_pin_key(MUTED_LABEL_KEY + ".", user_id)
+
+
+def muted_labels(user_id: str | None) -> dict[str, str]:
+    """
+    The label that mutes a new session for ``user_id``, valued as the web client writes it.
+
+    :param user_id: The user to mute it for, as in :func:`muted_label_key`.
+    :returns: ``{"omnigent.muted.<suffix>": "1"}``.
+    """
+    return {muted_label_key(user_id): "1"}
 
 
 # Epoch-SECONDS time a session was archived, written on archive and deleted on

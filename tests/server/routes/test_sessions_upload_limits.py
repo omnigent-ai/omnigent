@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -20,6 +21,7 @@ from omnigent.inner.native_attachments import (
     MAX_FILESYSTEM_ATTACHMENT_UPLOAD_BYTES,
     FilesystemAttachmentPolicy,
 )
+from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.runtime.content_resolver import (
     MAX_TEXT_UPLOAD_BYTES,
 )
@@ -122,6 +124,9 @@ def _upload(
         ("clip.mp4", "video/mp4", "filesystem"),
         ("clip.MP4", "application/octet-stream", "filesystem"),
         ("clip.mp4", "text/plain", "filesystem"),
+        ("Screen Recording.mov", "video/quicktime", "filesystem"),
+        ("clip.MOV", "application/octet-stream", "filesystem"),
+        ("demo.webm", "video/webm", "filesystem"),
     ],
 )
 def test_upload_supported_types(
@@ -144,9 +149,32 @@ def test_upload_supported_types(
 def test_upload_rejects_unsupported_type(upload_client: tuple[TestClient, str]) -> None:
     """Unsupported formats are rejected with 415."""
     client, session_id = upload_client
-    resp = _upload(client, session_id, "clip.webm", b"\x00\x00\x00 fake video bytes", "video/webm")
+    resp = _upload(
+        client, session_id, "clip.avi", b"\x00\x00\x00 fake video bytes", "video/x-msvideo"
+    )
     assert resp.status_code == 415, resp.text
     assert "Unsupported attachment type" in resp.text
+
+
+@pytest.mark.parametrize(
+    "key", ["pi", "cursor", "kiro", "goose", "antigravity", "qwen", "kimi", "hermes", "devin"]
+)
+@pytest.mark.parametrize("filename", ["archive.zip", "clip.mp4"])
+def test_native_harness_uploads_files(
+    upload_client: tuple[TestClient, str], db_uri: str, key: str, filename: str
+) -> None:
+    """Other local-file native adapters admit recorded binary uploads, including MP4."""
+    client, session_id = upload_client
+    native = native_coding_agent_for_harness(f"{key}-native")
+    assert native is not None
+    SqlAlchemyConversationStore(db_uri).set_labels(session_id, native.presentation_labels)
+    response = _upload(
+        client, session_id, filename, b"synthetic binary", "application/octet-stream"
+    )
+    assert response.status_code == 201, response.text
+    stored = SqlAlchemyFileStore(db_uri).get(response.json()["id"])
+    assert stored is not None
+    assert stored.source_metadata["delivery"] == "filesystem"
 
 
 @pytest.fixture
@@ -185,7 +213,14 @@ def test_all_types_policy_records_filesystem_delivery(
 
 
 @pytest.mark.parametrize(
-    "filename,status", [("trace.gz", 409), ("bundle.zip", 201), ("clip.mp4", 409)]
+    "filename,status",
+    [
+        ("trace.gz", 409),
+        ("bundle.zip", 201),
+        ("clip.mp4", 409),
+        ("Screen Recording.mov", 409),
+        ("demo.webm", 409),
+    ],
 )
 @pytest.mark.usefixtures("all_types_policy")
 def test_host_without_delivery_support_refuses_only_new_types(
@@ -208,6 +243,8 @@ def test_host_without_delivery_support_refuses_only_new_types(
         ("bundle.zip", "text/plain"),
         ("clip.mp4", "video/mp4"),
         ("clip.mp4", "text/plain"),
+        ("Screen Recording.mov", "video/quicktime"),
+        ("demo.webm", "text/plain"),
     ],
 )
 def test_empty_policy_refuses_default_filesystem_types(
@@ -225,7 +262,13 @@ def test_empty_policy_refuses_default_filesystem_types(
     client, session_id = upload_client
     response = _upload(client, session_id, filename, content_type=content_type)
     assert response.status_code == 415, response.text
-    assert ("'video/mp4'" if filename.endswith(".mp4") else "'application/zip'") in response.text
+    refused_type = {
+        ".zip": "application/zip",
+        ".mp4": "video/mp4",
+        ".mov": "video/quicktime",
+        ".webm": "video/webm",
+    }[Path(filename).suffix]
+    assert f"'{refused_type}'" in response.text
     assert "Claude Code or Codex" not in response.text
     assert SqlAlchemyFileStore(db_uri).list(session_id).data == []
 
@@ -241,7 +284,7 @@ def test_unsupported_type_message_names_the_configured_extensions(
     client, session_id = upload_client
     response = _upload(client, session_id, "clip.mp4", content_type="video/mp4")
     assert response.status_code == 415, response.text
-    assert "use Claude Code or Codex for .gz, .har files." in response.text
+    assert "use a supported native coding agent for .gz, .har files." in response.text
 
 
 _GZ_BYTES = "data:application/gzip;base64,H4s="
@@ -318,11 +361,13 @@ def test_quota_counts_files_recorded_for_filesystem_delivery(
     [
         ("archive.zip", "application/zip", None),
         ("clip.mp4", "video/mp4", None),
+        ("Screen Recording.mov", "video/quicktime", None),
         # Configured types are still delivered as files, so they need native tools too.
         ("trace.gz", "application/gzip", FilesystemAttachmentPolicy(all_types=True)),
     ],
-    ids=["default-type", "mp4", "all-types"],
+    ids=["default-type", "mp4", "mov", "all-types"],
 )
+@pytest.mark.parametrize("harness", ["openai-agents", "opencode-native"])
 def test_upload_rejects_filesystem_types_for_an_unsupported_harness(
     upload_client: tuple[TestClient, str],
     db_uri: str,
@@ -330,6 +375,7 @@ def test_upload_rejects_filesystem_types_for_an_unsupported_harness(
     filename: str,
     content_type: str,
     policy: FilesystemAttachmentPolicy | None,
+    harness: str,
 ) -> None:
     """An SDK session refuses formats requiring native filesystem tools."""
     if policy is not None:
@@ -340,9 +386,12 @@ def test_upload_rejects_filesystem_types_for_an_unsupported_harness(
     sdk_session = SqlAlchemyConversationStore(db_uri).create_conversation(
         title="sdk session", agent_id="087b7cb7ac30abf4debfaa578d052ec6"
     )
+    native = native_coding_agent_for_harness(harness)
+    if native is not None:
+        SqlAlchemyConversationStore(db_uri).set_labels(sdk_session.id, native.presentation_labels)
     resp = _upload(client, sdk_session.id, filename, b"PK\x03\x04 fake", content_type)
     assert resp.status_code == 415, resp.text
-    assert "Claude Code or Codex" in resp.text
+    assert "local file attachments" in resp.text
 
 
 @pytest.mark.parametrize(
@@ -383,10 +432,12 @@ def test_message_cannot_inline_a_filesystem_attachment(
 @pytest.mark.parametrize(
     "filename,target_harness,event_type,block_type,status",
     [
-        ("archive.zip", "cursor-native", "message", "input_file", 415),
+        ("archive.zip", "cursor-native", "message", "input_file", 202),
         ("archive.zip", "openai-agents", "message", "input_file", 415),
         ("archive.zip", "openai-agents", "message", "input_image", 415),
-        ("archive.zip", "cursor-native", "slash_command", "input_file", 415),
+        ("archive.zip", "cursor-native", "slash_command", "input_file", 202),
+        ("archive.zip", "pi-native", "message", "input_file", 202),
+        ("archive.zip", "opencode-native", "message", "input_file", 415),
         ("archive.zip", "claude-native", "message", "input_file", 202),
         ("archive.zip", "codex-native", "message", "input_file", 202),
         ("notes.txt", "openai-agents", "message", "input_file", 202),
@@ -438,6 +489,7 @@ def test_send_rechecks_unsent_upload_after_fork_into_another_harness(
         json={
             "type": event_type,
             "data": {
+                "name": "inspect",
                 "role": "user",
                 "content": [
                     {"type": block_type, "file_id": files[0].id, "filename": "renamed.txt"}
@@ -448,7 +500,7 @@ def test_send_rechecks_unsent_upload_after_fork_into_another_harness(
     assert response.status_code == status, response.text
     if status == 415:
         assert filename in response.text
-        assert "Claude Code or Codex" in response.text
+        assert "local file attachments" in response.text
         policy.assert_not_awaited()
     else:
         assert response.json()["denied"] is True
@@ -457,7 +509,7 @@ def test_send_rechecks_unsent_upload_after_fork_into_another_harness(
     assert conversations.list_items(session_id).data == before
 
 
-@pytest.mark.parametrize("filename", ["huge.zip", "huge.mp4"])
+@pytest.mark.parametrize("filename", ["huge.zip", "huge.mp4", "huge.mov"])
 def test_upload_rejects_oversized_filesystem_file(
     upload_client: tuple[TestClient, str],
     filename: str,

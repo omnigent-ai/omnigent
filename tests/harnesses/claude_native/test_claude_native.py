@@ -14,6 +14,9 @@ import os
 import queue
 import re
 import shlex
+import shutil
+import signal
+import socket
 import ssl
 import subprocess
 import sys
@@ -182,6 +185,44 @@ def test_claude_terminal_request_pins_launch_cwd(tmp_path, monkeypatch) -> None:
         "TaskCreated",
         "UserPromptSubmit",
     ]
+
+
+@pytest.mark.parametrize("shell", ["bash", "zsh"])
+def test_claude_tool_env_gives_heredoc_commands_eof_on_stdin(shell: str) -> None:
+    """
+    A stdin reader after a heredoc in one Bash call must not wait on Claude's pipe.
+
+    Claude Code inlines the env script ahead of each command, spawns the shell
+    with a stdin pipe it never closes, and skips its own ``< /dev/null`` when the
+    command has a heredoc. A pathless ``rg`` then hangs reading that pipe.
+    """
+    shell_path = shutil.which(shell)
+    if shell_path is None:
+        pytest.skip(f"{shell} is not installed")
+    script = Path(claude_native.claude_tool_env_file()).read_text(encoding="utf-8").strip()
+    command = "python3 - <<'EOF'\nprint('heredoc ran')\nEOF\ncat; echo stdin-closed"
+    # Mirrors how Claude Code assembles the Bash tool command line.
+    command_line = f"{script}\n: && eval {shlex.quote(command)}"
+
+    held_stdin, child_stdin = socket.socketpair()
+    with held_stdin, child_stdin:
+        process = subprocess.Popen(
+            [shell_path, "-c", command_line],
+            stdin=child_stdin.fileno(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            stdout, stderr = process.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            # The blocked reader is a grandchild holding stdout open; end the group.
+            os.killpg(process.pid, signal.SIGKILL)
+            process.communicate()
+            pytest.fail("stdin reader blocked on the shell's open stdin socket")
+
+    assert process.returncode == 0, stderr.decode()
+    assert stdout.decode().splitlines() == ["heredoc ran", "stdin-closed"]
 
 
 def test_claude_terminal_request_omits_mcp_flags_under_managed_mcp_config(
@@ -2398,7 +2439,7 @@ async def test_prepare_daemon_terminal_reports_progress_steps(
         headers={},
         session_id=None,
         session_bundle=b"bundle",
-        claude_args=("--resume", "abc", "--print", "hi"),
+        claude_args=("--resume", "-r", "--resume", "-r", "abc", "--print", "hi"),
         host_id="host_progress",
         workspace="/workspace",
         startup_progress=progress,
@@ -5807,6 +5848,12 @@ async def _noop_async() -> None:
         # only the ``--resume`` token itself is stripped.
         (("--resume", "--print"), ("--print",)),
         (("-r", "--dangerously-skip-permissions"), ("--dangerously-skip-permissions",)),
+        # An adjacent resume flag is still an option, not the preceding
+        # optional value. Strip each occurrence before interpreting a value.
+        (("--resume", "--resume", "conv_x", "--verbose"), ("--verbose",)),
+        (("--resume", "-r=conv_x", "--model", "sonnet"), ("--model", "sonnet")),
+        (("-r", "--resume=conv_x"), ()),
+        (("--resume", "-r", "--resume", "-r", "conv_x"), ()),
         # Empty input is a no-op.
         ((), ()),
     ],
@@ -6223,6 +6270,147 @@ async def test_resolve_cold_resume_args_replaces_existing_local_claude_transcrip
         if line.strip()
     ]
     assert [record["message"]["content"] for record in records] == ["fresh Omnigent text"]
+
+
+@pytest.mark.parametrize("resume_cost_usd", [1.25, None], ids=["cost", "no-cost"])
+@pytest.mark.asyncio
+async def test_ensure_local_claude_resume_transcript_restores_the_session_cost(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    resume_cost_usd: float | None,
+) -> None:
+    """
+    The rebuilt transcript ends with the record Claude restores its cost from.
+
+    ``claude --resume`` reads its running cost back only from a ``cost-state``
+    record and skips a partial one. Without the record a cold-resumed session
+    counts from zero, and its reports stay below the session's stored total,
+    which only moves up. The bridge dir records the seeded cost for the
+    forwarder's check, replacing an earlier launch's, and drops the previous
+    process's statusLine snapshot, which would read as the new process's cost.
+    """
+    from omnigent.harnesses.claude_native import bridge as claude_bridge
+
+    monkeypatch.setattr(claude_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", tmp_path / "bridges")
+    bridge_dir = claude_bridge.bridge_dir_for_conversation_id("conv_abc")
+    claude_bridge.record_resume_cost_baseline(
+        bridge_dir, claude_session_id="sid-earlier", cost_usd=0.5
+    )
+    snapshots = [bridge_dir / "context.json", bridge_dir / "context_raw.json"]
+    for snapshot in snapshots:
+        snapshot.write_text('{"total_cost_usd": 0.5}', encoding="utf-8")
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", tmp_path / "projects")
+    client = await _httpx_client_with_canned_response(None, 200)
+    async with client:
+        written = await claude_native._ensure_local_claude_resume_transcript(
+            client,
+            session_id="conv_abc",
+            external_session_id="sid123",
+            workspace=tmp_path / "workspace",
+            resume_cost_usd=resume_cost_usd,
+        )
+
+    assert written is not None
+    records = [json.loads(line) for line in written.read_text(encoding="utf-8").splitlines()]
+    cost_states = [record for record in records if record.get("type") == "cost-state"]
+    if resume_cost_usd is None:
+        assert cost_states == []
+        assert claude_bridge.read_resume_cost_baseline(bridge_dir) is None
+        assert all(snapshot.exists() for snapshot in snapshots)
+        return
+    assert claude_bridge.read_resume_cost_baseline(bridge_dir) == (
+        claude_bridge.ResumeCostBaseline(claude_session_id="sid123", cost_usd=1.25)
+    )
+    assert not any(snapshot.exists() for snapshot in snapshots)
+    assert cost_states == [records[-1]]
+    assert set(records[-1]) == {
+        "type",
+        "sessionId",
+        "totalCostUSD",
+        "totalAPIDuration",
+        "totalAPIDurationWithoutRetries",
+        "totalToolDuration",
+        "totalLinesAdded",
+        "totalLinesRemoved",
+        "totalDuration",
+        "startTime",
+        "hasUnknownModelCost",
+        "modelUsage",
+    }
+    assert records[-1]["sessionId"] == "sid123"
+    assert records[-1]["totalCostUSD"] == 1.25
+
+
+@pytest.mark.asyncio
+async def test_resolve_cold_resume_args_restores_the_session_cost(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A CLI cold resume carries the server's own-session cost into the transcript."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    projects = tmp_path / "projects"
+    monkeypatch.chdir(workspace)
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", projects)
+    snapshot = _conversation_response_body(
+        labels={"omnigent.wrapper": "claude-code-native-ui"},
+        external_session_id="claude-uuid-abc",
+    )
+    snapshot["native_usage_baseline"] = {"cumulative_cost_usd": 2.5}
+    client = await _httpx_client_with_canned_response(snapshot, 200)
+    async with client:
+        args = await claude_native._resolve_cold_resume_args(client, "conv_abc")
+
+    assert args == ("--resume", "claude-uuid-abc")
+    transcript = (
+        projects
+        / claude_native._sanitize_claude_project_name(str(workspace.resolve()))
+        / "claude-uuid-abc.jsonl"
+    )
+    last_record = json.loads(transcript.read_text(encoding="utf-8").splitlines()[-1])
+    assert last_record["type"] == "cost-state"
+    assert last_record["totalCostUSD"] == 2.5
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "expected"),
+    [
+        ({"native_usage_baseline": {"cumulative_cost_usd": 2.5}}, 2.5),
+        ({"native_usage_baseline": {"cumulative_cost_usd": 3}}, 3.0),
+        ({"native_usage_baseline": {"cumulative_cost_usd": 0}}, None),
+        ({"native_usage_baseline": {"cumulative_cost_usd": -1.0}}, None),
+        ({"native_usage_baseline": {"cumulative_cost_usd": float("nan")}}, None),
+        ({"native_usage_baseline": {"cumulative_cost_usd": float("inf")}}, None),
+        ({"native_usage_baseline": {"cumulative_cost_usd": 10**400}}, None),
+        ({"native_usage_baseline": {"cumulative_cost_usd": True}}, None),
+        ({"native_usage_baseline": {"cumulative_cost_usd": "2.5"}}, None),
+        ({"native_usage_baseline": {"cumulative_cost_usd": None}}, None),
+        ({"native_usage_baseline": None}, None),
+        ({}, None),
+        (None, None),
+    ],
+    ids=[
+        "float",
+        "int",
+        "zero",
+        "negative",
+        "nan",
+        "inf",
+        "overflow",
+        "bool",
+        "string",
+        "null-cost",
+        "null-baseline",
+        "older-server",
+        "not-a-dict",
+    ],
+)
+def test_claude_resume_cost_from_snapshot_accepts_only_a_positive_cost(
+    snapshot: object, expected: float | None
+) -> None:
+    """Only a positive, finite own-session cost is restored into Claude."""
+    assert claude_native._claude_resume_cost_from_snapshot(snapshot) == expected
 
 
 @pytest.mark.asyncio
@@ -8459,6 +8647,57 @@ def test_copy_transcript_with_cwd_keeps_background_handles_for_the_same_session(
     assert moved["cwd"] == str(tmp_path)
 
 
+def test_clone_claude_transcript_drops_the_source_cost(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    A fork counts its own spend, so its clone drops the source's ``cost-state``.
+
+    Claude restores its running cost from that record on ``--resume``; a clone
+    that kept it would start the fork at the source's total and count that
+    spend twice. Moving a session's own transcript keeps the record.
+    """
+    projects_dir = tmp_path / ".claude" / "projects"
+    source_workspace = tmp_path / "source"
+    source_workspace.mkdir()
+    clone_workspace = tmp_path / "clone"
+    clone_workspace.mkdir()
+    source_uuid = "11111111-1111-1111-1111-111111111111"
+    source_path = (
+        projects_dir
+        / claude_native._sanitize_claude_project_name(str(source_workspace.resolve()))
+        / f"{source_uuid}.jsonl"
+    )
+    source_path.parent.mkdir(parents=True)
+    turn = {
+        "type": "user",
+        "cwd": str(source_workspace.resolve()),
+        "sessionId": source_uuid,
+        "uuid": "u1",
+        "parentUuid": None,
+    }
+    cost_state = claude_native._claude_cost_state_record(source_uuid, 2.5)
+    source_path.write_text(
+        "".join(json.dumps(record) + "\n" for record in (turn, cost_state)), encoding="utf-8"
+    )
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", projects_dir)
+
+    clone = claude_native._clone_claude_transcript(
+        source_external_session_id=source_uuid,
+        target_external_session_id="22222222-2222-2222-2222-222222222222",
+        clone_workspace=clone_workspace.resolve(),
+    )
+    moved = tmp_path / "moved.jsonl"
+    claude_native._copy_transcript_with_cwd(source=source_path, target=moved, current=tmp_path)
+
+    assert clone is not None
+    cloned_types = [json.loads(line)["type"] for line in clone.read_text().splitlines()]
+    assert cloned_types == ["user"]
+    moved_records = [json.loads(line) for line in moved.read_text().splitlines()]
+    assert moved_records[-1] == cost_state
+
+
 def test_clone_claude_transcript_repairs_stale_image_duplication(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -10221,6 +10460,65 @@ def test_transcript_records_keep_genuine_repeats_across_turns() -> None:
         bridge_dir=Path("/tmp/test-bridge"),
     )
     assert len(records) == 2, f"Genuine repeats must both survive: {records}"
+
+
+def test_transcript_records_give_each_run_of_tool_calls_one_message_id() -> None:
+    """Parallel tool calls share a ``message.id``, so ``--resume`` keeps every call.
+
+    Each result hangs off its own call, as Claude Code writes them. Claude Code finds
+    a batch's earlier calls through the shared id; without it, a resume keeps only the
+    batch's last call. A call after the batch's results is a new model response.
+    """
+
+    def call(name: str) -> dict[str, Any]:
+        return {
+            "type": "function_call",
+            "name": "Read",
+            "call_id": f"toolu_{name}",
+            "arguments": json.dumps({"file_path": f"{name}.txt"}),
+            "response_id": "resp_1",
+        }
+
+    def output(name: str) -> dict[str, Any]:
+        return {
+            "type": "function_call_output",
+            "call_id": f"toolu_{name}",
+            "output": f"contents of {name}.txt",
+            "response_id": "resp_1",
+        }
+
+    items: list[dict[str, Any]] = [
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Read a, b and c."}],
+            "response_id": "resp_1",
+        },
+        call("a"),
+        call("b"),
+        output("a"),
+        output("b"),
+        call("c"),
+        output("c"),
+    ]
+    records = claude_native._claude_transcript_records_from_session_items(
+        items,
+        session_id="conv_test",
+        external_session_id="02857840-6362-408f-b41f-309e396ed7c6",
+        cwd=Path("/tmp/test"),
+        bridge_dir=Path("/tmp/test-bridge"),
+    )
+    blocks = [(record, record["message"]["content"][0]) for record in records[1:]]
+    calls = {block["id"]: record for record, block in blocks if block["type"] == "tool_use"}
+    results = {
+        block["tool_use_id"]: record for record, block in blocks if block["type"] == "tool_result"
+    }
+    batch_id = calls["toolu_a"]["message"]["id"]
+    assert batch_id
+    assert calls["toolu_b"]["message"]["id"] == batch_id
+    assert calls["toolu_c"]["message"]["id"] not in (None, batch_id)
+    assert results["toolu_a"]["parentUuid"] == calls["toolu_a"]["uuid"]
+    assert results["toolu_b"]["parentUuid"] == calls["toolu_b"]["uuid"]
 
 
 def test_claude_transcript_records_handles_native_compaction_messages() -> None:

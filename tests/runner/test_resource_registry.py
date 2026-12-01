@@ -1404,9 +1404,13 @@ async def test_hook_status_resyncs_watcher_dedup(tmp_path: Path) -> None:
 @pytest.mark.parametrize("intervening_event", ["none", "failed-hook", "idle-hook", "new-turn"])
 @pytest.mark.parametrize("with_detail", [False, True])
 async def test_queued_fallback_failure_preserves_newer_turn_state(
-    tmp_path: Path, intervening_event: str, with_detail: bool
+    tmp_path: Path,
+    intervening_event: str,
+    with_detail: bool,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A pending watcher failure must not replace a hook or end a newer turn."""
+    caplog.set_level(logging.INFO, logger="omnigent.runner.resource_registry")
     session_id = "conv_queued_failure"
     failures: list[tuple[str, str]] = []
     _, statuses, pollers, registry = await _observe_native_with_fake_poller(
@@ -1415,10 +1419,12 @@ async def test_queued_fallback_failure_preserves_newer_turn_state(
     poller = pollers[0]
     poller.emit("running")
     await asyncio.sleep(0)
+    poller._last = SimpleNamespace(state="error")
     if with_detail:
         poller.emit_failure("API Error: 499")
     else:
         poller.emit("failed")
+    poller._last = SimpleNamespace(state="blocked")
     if intervening_event != "none":
         registry.note_external_session_status(
             session_id, "idle" if intervening_event == "idle-hook" else "failed"
@@ -1433,6 +1439,16 @@ async def test_queued_fallback_failure_preserves_newer_turn_state(
         [(session_id, "API Error: 499")] if intervening_event == "none" and with_detail else []
     )
     assert registry.session_turn_is_active(session_id) == (intervening_event == "new-turn")
+
+    rows = [
+        r.getMessage()
+        for r in caplog.records
+        if str(r.msg).startswith("Claude native status published:")
+        and "status=failed" in r.getMessage()
+    ]
+    assert len(rows) == (1 if intervening_event == "none" else 0)
+    if rows:
+        assert "source=osc replay=False raw=error" in rows[0]
 
 
 @pytest.mark.asyncio
@@ -4368,3 +4384,91 @@ async def test_tool_environment_reuse_checks_session_spec_and_resolved_paths(
     await registry.cleanup_session("other")
     assert first.environment._closed
     assert isinstance(rebuilt.environment, _FakeOSEnvironment) and rebuilt.environment._closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["status_file", "osc"])
+@pytest.mark.parametrize("logging_fails", [False, True])
+async def test_status_publication_logs_cached_report_once_per_edge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    source: str,
+    logging_fails: bool,
+) -> None:
+    caplog.set_level(logging.INFO, logger="omnigent.runner.resource_registry")
+    report = tmp_path / "osc.json" if source == "osc" else None
+    on_tick, statuses, registry, status_file = await _observe_native_with_real_poller(
+        tmp_path, monkeypatch, "conv_logs", program_status_path=report
+    )
+    status_file.write_text(
+        json.dumps(
+            {
+                "kind": "interactive",
+                "status": "busy",
+                "statusUpdatedAt": 123,
+                "updatedAt": 456,
+            }
+        )
+    )
+    if report is not None:
+        report.write_text(
+            json.dumps(
+                {
+                    "relay_pid": os.getpid(),
+                    "pid": 123,
+                    "status": {
+                        "state": "working",
+                        "app": "claude-code",
+                        "message": "private text",
+                    },
+                }
+            )
+        )
+    from omnigent.runner import resource_registry
+
+    original = resource_registry._logger.info
+
+    def info(message: str, *args: object, **kwargs: object) -> None:
+        if logging_fails and message.startswith("Claude native status published"):
+            raise OSError("log destination unavailable")
+        original(message, *args, **kwargs)
+
+    monkeypatch.setattr(resource_registry._logger, "info", info)
+    on_tick()
+    await asyncio.sleep(0)
+    on_tick()  # Neither an unchanged poll nor a same-status resync publishes.
+    registry._status_pollers["conv_logs"].resync()
+    on_tick()
+    await asyncio.sleep(0)
+    assert statuses == ["running"]
+    registry.note_external_session_status("conv_logs", "idle")
+    on_tick()  # Claude is still busy inside its Stop hooks.
+    if report is None:
+        # Metadata can change without invalidating this already-queued status replay.
+        modified = status_file.stat().st_mtime_ns + 1_000_000_000
+        record = json.loads(status_file.read_text())
+        record["updatedAt"] = 789
+        status_file.write_text(json.dumps(record))
+        os.utime(status_file, ns=(modified, modified))
+        on_tick()
+    await asyncio.sleep(0)
+    assert statuses == ["running", "running"]
+    rows = [
+        r.getMessage()
+        for r in caplog.records
+        if r.msg.startswith("Claude native status published")
+    ]
+    assert "private text" not in " ".join(rows)
+    if logging_fails:
+        assert rows == []
+    else:
+        assert len(rows) == 2
+        for row, replay in zip(rows, [False, True], strict=True):
+            assert "session=conv_logs status=running" in row
+            assert f"source={source} replay={replay}" in row
+            assert (
+                "raw=working statusUpdatedAt=None updatedAt=None"
+                if report
+                else "raw=busy statusUpdatedAt=123 updatedAt=456"
+            ) in row

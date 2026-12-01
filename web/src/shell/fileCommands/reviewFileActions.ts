@@ -3,6 +3,7 @@
 
 import type { DiffReviewFileAction } from "@/components/diff-review/diffReviewFileAction";
 import { followLinkWithPopupFallback, openLink } from "@/lib/openLinkInApp";
+import { HIDDEN } from "@/store/paletteCommands";
 import type { CodeHostFileLink } from "./codeHostFileLink";
 import { copyWithToast } from "./copyWithToast";
 import { requestFileAction } from "./fileActionStore";
@@ -13,8 +14,12 @@ import { type FileCommandEnvironment, fileCommandFacts } from "./useFileCommandF
 
 /** Where a pull request's files live: in a repository, not on any host the app reaches. */
 export const REPOSITORY_FILE_ENVIRONMENT: FileCommandEnvironment = {
+  local: false,
   sshTarget: null,
   linkable: false,
+  revealSupported: false,
+  fileManager: "",
+  share: HIDDEN,
 };
 
 /**

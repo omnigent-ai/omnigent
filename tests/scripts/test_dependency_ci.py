@@ -923,8 +923,7 @@ def test_workflows_connect_selection_to_jobs():
     seatbelt_test = next(
         step
         for step in seatbelt_job["steps"]
-        if step.get("name")
-        == "Test Seatbelt process, CLI skill/hook, hardlink, and Keychain boundaries"
+        if step.get("name") == "Test Seatbelt containment and standalone shell ownership"
     )
     assert seatbelt_test["env"]["OMNIGENT_CLAUDE_CLI_E2E"] == "1"
     assert "--reruns 0" in seatbelt_test["run"]
@@ -934,7 +933,21 @@ def test_workflows_connect_selection_to_jobs():
     assert "test_real_cli_bash_tool_round_trip_and_inline_skill_finish" in seatbelt_test["run"]
     assert "test_real_cli_hook_cannot_retrieve_login_keychain_canary" in seatbelt_test["run"]
     assert any(step.get("with", {}).get("harness") == "claude" for step in seatbelt_job["steps"])
-    assert "len(cases) != 8 or skipped" in seatbelt_test["run"]
+    assert "test_standalone_shell_dispatch.py" in seatbelt_test["run"]
+    assert (
+        "test_real_claude_sdk_requests_have_private_relays_and_parent_owned_credentials[darwin-seatbelt]"
+        in seatbelt_test["run"]
+    )
+    assert (
+        "test_high_numbered_control_sockets_support_both_startup_directions"
+        in seatbelt_test["run"]
+    )
+    assert "len(cases) != 40 or skipped" in seatbelt_test["run"]
+    assert "-k 'not linux-bwrap'" in seatbelt_test["run"]
+    assert (
+        "test_real_runner_shell_bounds_output_and_preserves_invalid_byte_timeouts"
+        in seatbelt_test["run"]
+    )
     for name in ("pytest", "stores-postgres", "stores-cockroachdb", "stores-mysql"):
         assert jobs[name]["needs"] == "scope"
         output = "backend" if name == "pytest" else "database"

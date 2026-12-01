@@ -47,8 +47,11 @@ export interface ScheduledTask {
   id: string;
   name: string;
   prompt: string;
-  /** RFC-5545 recurrence rule, e.g. `FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=8;BYMINUTE=0`. */
-  rrule: string;
+  /**
+   * RFC-5545 recurrence rule, e.g. `FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=8;BYMINUTE=0`.
+   * Null for a trigger automation when the server decides when it polls (automations v2).
+   */
+  rrule: string | null;
   /** Owning user, or `null` in single-user / auth-disabled deployments. */
   ownerUserId: string | null;
   agentId: string;
@@ -66,6 +69,8 @@ export interface ScheduledTask {
   permissionMode: string | null;
   /** Per-run cost limit in USD; null/absent adds no automation-specific cap. */
   maxCostUsd?: number | null;
+  /** Whether new run sessions, and sessions runs launch, notify the owner; false mutes them. */
+  notifications?: boolean;
   /** MCP services every session the automation creates starts with. */
   mcpServices: string[];
   /** `"continue"` sends every run's prompt into `sessionId` instead of a new session. */
@@ -88,6 +93,13 @@ export interface ScheduledTask {
    * with this session's history. `null`/absent for ordinary automations.
    */
   sourceSessionId?: string | null;
+  /**
+   * The saved workflow every run starts as a run of, whose run message `prompt` holds.
+   * `null` for other automations, and from servers that don't store it.
+   */
+  workflowId?: string | null;
+  /** The specifics each run of `workflowId` carries; `null` without a workflow. */
+  workflowDetails?: string | null;
   state: ScheduledTaskState;
   /** Epoch seconds of the last fire, or `null` if it has never fired. */
   lastRunAt: number | null;
@@ -176,7 +188,15 @@ export interface CreateScheduledTaskInput {
   /** Diagnostic creation attribution, sent as headers for older-server compatibility. */
   templateId?: AutomationTemplateId;
   name: string;
-  prompt: string;
+  /** Required unless `workflowId` names the saved workflow to run. */
+  prompt?: string;
+  /**
+   * A saved workflow every run starts as a run of, on a server that advertises
+   * `scheduled_task_workflow_id`; the server writes the prompt that runs it. `null` names none.
+   */
+  workflowId?: string | null;
+  /** This run's specifics for `workflowId`. */
+  workflowDetails?: string;
   rrule: string;
   agentId: string;
   timezone?: string;
@@ -186,6 +206,8 @@ export interface CreateScheduledTaskInput {
   permissionMode?: string | null;
   /** Optional per-run cost limit in USD; omit for no automation-specific cap. */
   maxCostUsd?: number | null;
+  /** False mutes the sessions runs start for the owner; omit to keep notifications on. */
+  notifications?: boolean;
   /** MCP services every run starts with; omit for none. */
   mcpServices?: string[];
   /** `"continue"` keeps one session across runs; omit for a new session per run. */
@@ -234,6 +256,8 @@ export interface UpdateScheduledTaskInput {
   permissionMode?: string | null;
   /** Omit to preserve the cost limit; null removes it for future runs. */
   maxCostUsd?: number | null;
+  /** Applies to sessions started afterward; existing sessions keep their mute preference. */
+  notifications?: boolean;
   /** Replaces the MCP services; `[]` clears them. */
   mcpServices?: string[];
   sessionMode?: ScheduledTaskSessionMode;
@@ -250,6 +274,10 @@ export interface UpdateScheduledTaskInput {
    */
   executionTarget?: ScheduledTaskExecutionTarget;
   state?: ScheduledTaskState;
+  /** Run this saved workflow from now on; `null` stops running one and needs a `prompt`. */
+  workflowId?: string | null;
+  /** New specifics for each run of the task's saved workflow; `null` clears them. */
+  workflowDetails?: string | null;
   /** File future fired sessions into this existing project; `null` unfiles them. */
   projectId?: string | null;
 }
@@ -259,7 +287,7 @@ interface ScheduledTaskWire {
   id: string;
   name: string;
   prompt: string;
-  rrule: string;
+  rrule: string | null;
   owner_user_id: string | null;
   agent_id: string;
   timezone: string;
@@ -269,6 +297,8 @@ interface ScheduledTaskWire {
   reasoning_effort: string | null;
   permission_mode: string | null;
   max_cost_usd?: number | null;
+  // Absent on servers that predate the automation notifications setting.
+  notifications?: boolean;
   mcp_services?: string[];
   session_mode?: ScheduledTaskSessionMode;
   session_id?: string | null;
@@ -279,6 +309,9 @@ interface ScheduledTaskWire {
   // Absent on servers that predate task projects.
   project_id?: string | null;
   source_session_id?: string | null;
+  // Absent on servers that don't store the saved workflow a task runs.
+  workflow_id?: string | null;
+  workflow_details?: string | null;
   state: ScheduledTaskState;
   last_run_at: number | null;
   last_run_status: ScheduledTaskRunStatus | null;
@@ -365,6 +398,7 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
     reasoningEffort: wire.reasoning_effort,
     permissionMode: wire.permission_mode,
     maxCostUsd: wire.max_cost_usd ?? null,
+    notifications: wire.notifications !== false,
     mcpServices: wire.mcp_services ?? [],
     sessionMode: wire.session_mode ?? "new",
     sessionId: wire.session_id ?? null,
@@ -374,6 +408,8 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
     executionTarget: wire.execution_target,
     projectId: wire.project_id ?? null,
     sourceSessionId: wire.source_session_id ?? null,
+    workflowId: wire.workflow_id ?? null,
+    workflowDetails: wire.workflow_details ?? null,
     state: wire.state,
     lastRunAt: wire.last_run_at,
     lastRunStatus: wire.last_run_status,
@@ -578,15 +614,18 @@ export async function listScheduledTaskRunPullRequests(
 export async function createScheduledTask(input: CreateScheduledTaskInput): Promise<ScheduledTask> {
   const body: Record<string, unknown> = {
     name: input.name,
-    prompt: input.prompt,
     rrule: input.rrule,
     agent_id: input.agentId,
   };
+  if (input.prompt !== undefined) body.prompt = input.prompt;
+  if (input.workflowId) body.workflow_id = input.workflowId;
+  if (input.workflowDetails) body.workflow_details = input.workflowDetails;
   if (input.timezone !== undefined) body.timezone = input.timezone;
   if (input.modelOverride != null) body.model_override = input.modelOverride;
   if (input.reasoningEffort != null) body.reasoning_effort = input.reasoningEffort;
   if (input.permissionMode != null) body.permission_mode = input.permissionMode;
   if (input.maxCostUsd != null) body.max_cost_usd = input.maxCostUsd;
+  if (input.notifications === false) body.notifications = false;
   if (input.mcpServices?.length) body.mcp_services = input.mcpServices;
   if (input.sessionMode !== undefined) body.session_mode = input.sessionMode;
   if (input.baseBranch !== undefined) body.base_branch = input.baseBranch;
@@ -656,6 +695,7 @@ export async function updateScheduledTask(
   if (input.reasoningEffort !== undefined) body.reasoning_effort = input.reasoningEffort;
   if (input.permissionMode !== undefined) body.permission_mode = input.permissionMode;
   if (input.maxCostUsd !== undefined) body.max_cost_usd = input.maxCostUsd;
+  if (input.notifications !== undefined) body.notifications = input.notifications;
   if (input.mcpServices !== undefined) body.mcp_services = input.mcpServices;
   if (input.sessionMode !== undefined) body.session_mode = input.sessionMode;
   if (input.baseBranch !== undefined) body.base_branch = input.baseBranch;
@@ -664,6 +704,8 @@ export async function updateScheduledTask(
   if (input.hostId !== undefined) body.host_id = input.hostId;
   if (input.executionTarget !== undefined) body.execution_target = input.executionTarget;
   if (input.state !== undefined) body.state = input.state;
+  if (input.workflowId !== undefined) body.workflow_id = input.workflowId;
+  if (input.workflowDetails !== undefined) body.workflow_details = input.workflowDetails;
   if (input.projectId !== undefined) body.project_id = input.projectId;
   const res = await authenticatedFetch(`/v1/scheduled-tasks/${encodeURIComponent(id)}`, {
     method: "PATCH",

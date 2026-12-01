@@ -2,6 +2,7 @@
 
 With the flag on, a desktop client's sidebar is the tabs panel: a New Tab page, Files with
 the tree and editor, each pull request as its own page, and Back and Forward through them.
+A Files row's menu copies its path and a link to it.
 A narrow desktop window shows the tabs in its Workspace drawer. A touch client, such as a
 phone, keeps the classic drawers with the flag on, as every client does with the flag off;
 there the tabs code never loads.
@@ -10,20 +11,27 @@ The flag is turned on by answering ``/v1/info`` with it added to the server's ow
 the server side of the flag is covered by ``tests/server/test_feature_flags.py``. Pull
 requests come from the same stubs as ``test_github_tab.py``, so no ``gh`` runs. The Changes
 journey runs on its own server and host, with ``workspace_api_server_access`` on, so its Git
-reads go through the workspace API.
+reads go through the workspace API; there, Files shows a chain of only-child folders as one row
+before any of them is opened. A reopened shell tab says it's connecting until the session
+lists its shell, then shows its terminal.
 """
 
 from __future__ import annotations
 
+import contextlib
 import re
+import shutil
 import subprocess
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
 import pytest
 from playwright.sync_api import Locator, Page, Request, Route, expect
 
+from tests._helpers.polling import poll_until
 from tests._helpers.pull_request_ui import open_session_pull_requests
 from tests._helpers.server_runner import server_runner
 from tests.e2e_ui.conftest import _BUILD_OUTPUT, open_right_rail
@@ -45,15 +53,15 @@ _VIEWPORTS = {
 _TABS_CHUNK = re.compile(
     r"/assets/(?:WorkspaceTabsHost|workspaceTabsSessions|featurePaletteRows)-[^/]*\.js"
 )
-# Text only the tabs sidebar's code carries: its CodeMirror token class, history group,
-# New Tab picker and shortcut list. A chunk rule that pulled that code into an eager chunk,
-# or a lazy branch that loaded it, would bring one of them here.
+# Text only the tabs sidebar's code carries (token class, history group, New Tab picker); an
+# eager chunk or lazy load of that code would bring one here. Shortcut labels aren't markers:
+# they live in the shared registry every page loads.
 _TABS_CODE_MARKERS = (
     "cm-shiki-token",
     "Workspace history",
     "Open an app in this tab",
-    "Reopen closed workspace tab",
 )
+_PINNED_PAGES_KEY = "omnigent:pinned-workspace-tabs"
 _FILE = "tabs_sidebar_notes.py"
 _EDIT = "# saved from the tabs sidebar"
 _PR_TITLE = "Add the GitHub tab"
@@ -70,8 +78,19 @@ def workspace_session(seeded_session: tuple[str, str]) -> Iterator[tuple[str, st
         _cleanup_session_workdir(session_id)
 
 
-def _set_flag(page: Page, enabled: bool) -> None:
-    """Answer ``/v1/info`` with the server's own payload and the flag set to ``enabled``."""
+def _start_with_no_pinned_pages(page: Page) -> None:
+    """Start the session's strips with nothing pinned, for a journey that opens its own tabs."""
+    page.add_init_script(f"window.localStorage.setItem({_PINNED_PAGES_KEY!r}, JSON.stringify([]))")
+
+
+def _set_flag(page: Page, enabled: bool, *, settings_pins: bool = False) -> None:
+    """Answer ``/v1/info`` with the server's own payload and the flag set to ``enabled``.
+
+    With the flag on, a journey opens the tabs it needs, so its strips start with nothing
+    pinned unless ``settings_pins`` keeps Settings as shipped.
+    """
+    if enabled and not settings_pins:
+        _start_with_no_pinned_pages(page)
 
     def answer(route: Route) -> None:
         response = route.fetch()
@@ -216,6 +235,19 @@ def test_tabs_sidebar_files_history_and_pull_request(
         "aria-selected", "true"
     )
 
+    # The PR's page and ⌘K both show the session's list in a tab of its own.
+    list_tab = sidebar.get_by_role("tab", name=re.compile(r"^Pull requests"))
+    sidebar.get_by_role("button", name="All pull requests").click()
+    expect(list_tab).to_have_attribute("aria-selected", "true", timeout=30_000)
+    pr_tab.click()
+    page.keyboard.press("ControlOrMeta+k")
+    palette = page.get_by_test_id("command-palette-input")
+    expect(palette).to_be_focused(timeout=10_000)
+    palette.fill("Show all pull requests")
+    page.get_by_role("option", name=re.compile("Show all pull requests")).click()
+    expect(list_tab).to_have_attribute("aria-selected", "true")
+    expect(list_tab).to_have_count(1)
+
     # From another tab, the composer's link to its one PR shows that PR's tab again; it
     # waits for the selection to move, so the click's effect has landed.
     file_tab.click()
@@ -231,6 +263,225 @@ def test_tabs_sidebar_files_history_and_pull_request(
     bodies = _script_bodies(page, scripts).values()
     for marker in _TABS_CODE_MARKERS:
         assert any(marker in body for body in bodies), marker
+
+
+def test_all_tabs_groups_the_tabs_and_closes_them_by_row_and_by_group(
+    page: Page, workspace_session: tuple[str, str]
+) -> None:
+    """A file tab, a PR tab, then a new tab → All tabs lists them under Pull requests, Files
+    and Other, the new one marked Current → ⌘⌫ closes the file → Close all closes the PR's tab.
+    """
+    base_url, session_id = workspace_session
+    _stub_github(page)
+    _set_flag(page, True)
+    _open_session(page, base_url, session_id, "desktop")
+    open_right_rail(page)
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
+
+    _open_app(page, sidebar, "Files")
+    sidebar.get_by_role("treeitem", name=re.compile(re.escape(_FILE))).click()
+    expect(sidebar.locator(".cm-content")).to_contain_text("print('hello')", timeout=30_000)
+    file_tab = sidebar.get_by_role("tab", name=re.compile(rf"^{re.escape(_FILE)}"))
+    _open_app(page, sidebar, "Pull Requests")
+    sidebar.get_by_role("button", name=re.compile(rf"#{_PR_NUMBER}\b")).first.click()
+    pr_tab = sidebar.get_by_role("tab", name=re.compile(rf"#{_PR_NUMBER}"))
+    expect(pr_tab).to_have_attribute("aria-selected", "true", timeout=30_000)
+    sidebar.get_by_role("button", name="New tab", exact=True).click()
+    expect(sidebar.get_by_role("combobox", name="Open an app in this tab")).to_be_focused()
+
+    sidebar.get_by_role("button", name="All tabs").click()
+    tab_list = page.get_by_role("listbox", name="Search tabs")
+    other = tab_list.get_by_role("group", name=re.compile(r"^Other"))
+    expect(other.get_by_role("option", name=re.compile("Current"))).to_have_count(1)
+    files = tab_list.get_by_role("group", name=re.compile(r"^Files 1"))
+    file_row = files.get_by_role("option", name=re.compile(re.escape(_FILE)))
+    expect(file_row).to_be_visible()
+    pulls = tab_list.get_by_role("group", name=re.compile(r"^Pull requests 1"))
+    pr_row = pulls.get_by_role("option", name=re.compile(rf"#{_PR_NUMBER} {_PR_TITLE}"))
+    expect(pr_row).to_contain_text("octocat")
+    expect(pr_row).to_contain_text("Checks failing")
+
+    # The pointer picks the file's row; the query keeps the keys, and ⌘⌫ closes that tab.
+    file_row.hover()
+    expect(file_row).to_have_attribute("aria-selected", "true")
+    page.keyboard.press("ControlOrMeta+Backspace")
+    expect(file_tab).to_have_count(0)
+    expect(files).to_have_count(0)
+
+    page.get_by_role("button", name="Close all pull request tabs").click()
+    expect(pr_tab).to_have_count(0)
+    expect(pulls).to_have_count(0)
+    # The list stays open on what's left, with the new tab on screen.
+    expect(other.get_by_role("option", name=re.compile("Current"))).to_have_count(1)
+
+
+def test_a_new_strip_starts_on_the_settings_pinned_pages(
+    page: Page, workspace_session: tuple[str, str]
+) -> None:
+    """With Settings as shipped, a session's first strip shows its pinned pages, on Files."""
+    base_url, session_id = workspace_session
+    _set_flag(page, True, settings_pins=True)
+    _open_session(page, base_url, session_id, "desktop")
+    open_right_rail(page)
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
+    files_tab = sidebar.get_by_role("tab", name=re.compile(r"^Files"))
+    expect(files_tab).to_have_attribute("aria-selected", "true", timeout=30_000)
+    # Pull Requests and Tasks join only where the session offers them.
+    for page_name in ("Diffs", "Agents"):
+        expect(sidebar.get_by_role("tab", name=re.compile(rf"^{page_name}"))).to_have_count(1)
+    expect(sidebar.get_by_role("tab", name="New tab", exact=True)).to_have_count(0)
+
+
+def test_full_screen_chord_opens_the_sidebar_full_screen_and_leaves_it(
+    page: Page, workspace_session: tuple[str, str]
+) -> None:
+    """⇧⌘F opens a closed sidebar straight into full screen, and leaves it again."""
+    base_url, session_id = workspace_session
+    _set_flag(page, True)
+    _open_session(page, base_url, session_id, "desktop")
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    collapse = sidebar.get_by_role("button", name="Collapse right panel")
+    expect(collapse).to_be_visible(timeout=60_000)
+    collapse.click()
+    expect(sidebar).to_have_count(0)
+    # The session remembers the closed rail, so it reloads without the sidebar ever showing.
+    page.reload()
+    expect(page.get_by_role("button", name="Expand right panel")).to_be_visible(timeout=60_000)
+    expect(sidebar).to_have_count(0)
+
+    maximized = page.locator("[data-maximized]")
+    # The chord binds once its code loads, which the closed rail doesn't wait for.
+    deadline = time.monotonic() + 60
+    while maximized.count() == 0:
+        assert time.monotonic() < deadline, "⇧⌘F never opened the sidebar"
+        page.keyboard.press("ControlOrMeta+Shift+F")
+        with contextlib.suppress(AssertionError):
+            expect(maximized).to_have_count(1, timeout=1_000)
+    expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
+    full_screen = page.get_by_role("button", name=re.compile(r"full screen", re.IGNORECASE))
+    expect(full_screen).to_have_attribute("aria-pressed", "true")
+
+    page.keyboard.press("ControlOrMeta+Shift+F")
+    expect(full_screen).to_have_attribute("aria-pressed", "false")
+    expect(maximized).to_have_count(0)
+
+
+def test_files_menu_copies_the_path_and_a_link_to_the_file(
+    page: Page, workspace_session: tuple[str, str]
+) -> None:
+    """A Files row's menu puts the file's path, then a link into the session, on the clipboard."""
+    base_url, session_id = workspace_session
+    page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+    _set_flag(page, True)
+    _open_session(page, base_url, session_id, "desktop")
+    open_right_rail(page)
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
+    _open_app(page, sidebar, "Files")
+    file_row = sidebar.get_by_role("treeitem", name=re.compile(re.escape(_FILE)))
+    expect(file_row).to_be_visible(timeout=30_000)
+
+    file_row.click(button="right")
+    page.get_by_role("menuitem", name="Copy path", exact=True).click()
+    expect(page.get_by_text("Copied path", exact=True)).to_be_visible(timeout=10_000)
+    copied = page.evaluate("() => navigator.clipboard.readText()")
+    assert copied.startswith("/") and copied.endswith(f"/{_FILE}"), copied
+
+    file_row.click(button="right")
+    page.get_by_role("menuitem", name="Copy link to file", exact=True).click()
+    expect(page.get_by_text("Link copied", exact=True)).to_be_visible(timeout=10_000)
+    link = page.evaluate("() => navigator.clipboard.readText()")
+    assert re.search(rf"/c/{re.escape(session_id)}\?(?:.*&)?file={re.escape(_FILE)}", link), link
+
+
+def test_file_link_opens_its_comment_in_a_full_screen_sidebar(
+    page: Page, workspace_session: tuple[str, str]
+) -> None:
+    """A ``?file=`` link with ``comment`` and ``fullscreen=1`` shows that thread, full screen.
+
+    Settings stay as shipped, so the strip takes its pinned pages as the link opens; the
+    linked file keeps the selection.
+    """
+    base_url, session_id = workspace_session
+    anchor = "hello"
+    response = httpx.post(
+        f"{base_url}/v1/sessions/{session_id}/comments",
+        json={
+            "path": _FILE,
+            "body": "Say goodbye too",
+            "start_index": "print('hello')".index(anchor),
+            "end_index": "print('hello')".index(anchor) + len(anchor),
+            "anchor_content": anchor,
+        },
+        timeout=10.0,
+    )
+    response.raise_for_status()
+    comment_id = response.json()["id"]
+    _set_flag(page, True, settings_pins=True)
+    page.set_viewport_size(_VIEWPORTS["desktop"])
+    page.goto(f"{base_url}/c/{session_id}?file={_FILE}&comment={comment_id}&fullscreen=1")
+
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    viewer = sidebar.get_by_test_id("file-viewer")
+    expect(viewer).to_contain_text("Say goodbye too", timeout=60_000)
+    expect(page.locator("[data-maximized]")).to_have_count(1)
+    # The link is handed to the tab, so a reload doesn't open it again.
+    expect(page).not_to_have_url(re.compile(r"[?&](?:file|comment|fullscreen)="))
+    expect(sidebar.get_by_role("tab", name=re.compile(r"^Agents"))).to_have_count(1)
+    file_tab = sidebar.get_by_role("tab", name=re.compile(rf"^{re.escape(_FILE)}"))
+    expect(file_tab).to_have_attribute("aria-selected", "true")
+    expect(viewer).to_contain_text("Say goodbye too")
+
+
+def test_tabs_sidebar_shell_tab_connects_then_shows_its_terminal(
+    page: Page, terminal_session: tuple[str, str]
+) -> None:
+    """A reopened shell tab spins and says Connecting… until its shell is listed, then shows it."""
+    base_url, session_id = terminal_session
+    _set_flag(page, True)
+    _open_session(page, base_url, session_id, "desktop")
+    open_right_rail(page)
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
+    _open_app(page, sidebar, "Terminal")
+    terminal = sidebar.get_by_test_id("terminal-view").last
+    expect(terminal).to_have_attribute("data-state", "connected", timeout=60_000)
+
+    # Reopen the session while its shell list is held: the restored tab can't know its shell yet.
+    # The page's clock stands still meanwhile, so the list read's deadline can't fire however
+    # long the hold takes.
+    held: list[Route] = []
+    holding = True
+
+    def hold_list(route: Route) -> None:
+        if holding and route.request.method == "GET":
+            held.append(route)
+        else:
+            route.continue_()
+
+    page.route(re.compile(r"/v1/sessions/[^/]+/resources/terminals(?:\?.*)?$"), hold_list)
+    page.clock.install()
+    page.clock.pause_at(datetime.now(UTC) + timedelta(seconds=1))
+    try:
+        page.reload()
+        open_right_rail(page)
+        connecting = sidebar.get_by_test_id("terminal-tab-connecting")
+        expect(connecting).to_contain_text("Connecting…", timeout=60_000)
+        selected = sidebar.get_by_role("tab", selected=True)
+        expect(selected.get_by_role("status", name="Loading")).to_be_visible()
+        expect(sidebar.get_by_test_id("terminal-view")).to_have_count(0)
+        assert held, "the shell list was never requested"
+    finally:
+        page.clock.resume()
+        holding = False
+        for route in held:
+            route.continue_()
+
+    expect(terminal).to_have_attribute("data-state", "connected", timeout=30_000)
+    expect(connecting).to_have_count(0)
+    expect(selected.get_by_role("status", name="Loading")).to_have_count(0)
 
 
 def _press_palette(page: Page) -> Locator:
@@ -318,8 +569,10 @@ def test_flag_off_keeps_the_classic_sidebar(
     _expect_no_tabs_code(page, scripts)
 
 
-def _commit(repository: Path, path: str, subject: str) -> None:
-    (repository / path).write_text(f"{subject}\n")
+def _commit(repository: Path, path: str, subject: str, extra_lines: int = 0) -> None:
+    (repository / path).write_text(
+        f"{subject}\n" + "".join(f"line {index}\n" for index in range(extra_lines))
+    )
     for args in (("add", path), ("commit", "-q", "-m", subject)):
         subprocess.run(
             ["git", "-c", "user.name=Example", "-c", "user.email=dev@example.com", *args],
@@ -333,13 +586,16 @@ def git_session(built_spa: None, tmp_path: Path) -> Iterator[tuple[str, str]]:
     """A session on a real host whose workspace is a repository on a feature branch.
 
     ``main`` has one commit, tagged ``v1.0``, and is ``origin``'s default branch;
-    ``feature`` adds two more.
+    ``feature`` adds two more, the last with the longer file.
     """
     repository = tmp_path / "repository"
     repository.mkdir()
     origin = tmp_path / "origin.git"
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
     subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repository, check=True)
+    # Otherwise the host's untracked-cache probe briefly writes mtime-test-*/ files into the
+    # repository, and a listing that lands then shows a file that's gone when its diff loads.
+    subprocess.run(["git", "config", "core.untrackedCache", "true"], cwd=repository, check=True)
     _commit(repository, "base.txt", "Add the base")
     subprocess.run(["git", "tag", "v1.0"], cwd=repository, check=True)
     # All branch changes compares with the merge base of origin's default branch.
@@ -351,7 +607,7 @@ def git_session(built_spa: None, tmp_path: Path) -> Iterator[tuple[str, str]]:
         subprocess.run(["git", *args], cwd=repository, check=True)
     subprocess.run(["git", "checkout", "-q", "-b", "feature"], cwd=repository, check=True)
     _commit(repository, "feature_first.txt", "Add the first feature file")
-    _commit(repository, "feature_last.txt", "Add the last feature file")
+    _commit(repository, "feature_last.txt", "Add the last feature file", extra_lines=5)
     server_env = {
         "OMNIGENT_FEATURES": "workspace_api_server_access",
         "OMNIGENT_WEB_UI_DIST": str(_BUILD_OUTPUT),
@@ -379,10 +635,40 @@ def git_session(built_spa: None, tmp_path: Path) -> Iterator[tuple[str, str]]:
         yield stack.base_url, created.json()["id"]
 
 
+def test_a_rich_files_show_changes_opens_the_changes_review(
+    page: Page, git_session: tuple[str, str]
+) -> None:
+    """A changed Markdown file's Show changes opens the Diffs tab, as a text file's does."""
+    base_url, session_id = git_session
+    httpx.put(
+        f"{base_url}/v1/sessions/{session_id}/resources/environments/default/filesystem/notes.md",
+        json={"content": "# Notes\n", "encoding": "utf-8"},
+        timeout=10.0,
+        trust_env=False,
+    ).raise_for_status()
+    _set_flag(page, True)
+    _open_session(page, base_url, session_id, "desktop")
+    open_right_rail(page)
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
+    _open_app(page, sidebar, "Files")
+    sidebar.locator('[role="treeitem"][data-item-path="notes.md"]').click(timeout=30_000)
+    viewer = sidebar.get_by_test_id("file-viewer").filter(visible=True)
+    expect(viewer).to_be_visible(timeout=30_000)
+    expect(viewer.get_by_role("button", name="Show diff")).to_have_count(0)
+    viewer.get_by_role("button", name="Show changes").click(timeout=30_000)
+    expect(sidebar.get_by_test_id("workspace-changes-place").filter(visible=True)).to_be_visible(
+        timeout=30_000
+    )
+
+
 def test_changes_compare_branches_and_tags_through_the_workspace_api(
     page: Page, git_session: tuple[str, str]
 ) -> None:
-    """The picker suggests branches and tags; All branch changes and Last commit list files."""
+    """The picker suggests branches and tags; each comparison lists its files and is a step.
+
+    Diff options then sorts the files by size, and the order outlasts a reload.
+    """
     base_url, session_id = git_session
     _set_flag(page, True)
     _open_session(page, base_url, session_id, "desktop")
@@ -428,3 +714,397 @@ def test_changes_compare_branches_and_tags_through_the_workspace_api(
         timeout=30_000
     )
     expect(sidebar.get_by_text("Not available on this host yet.")).to_have_count(0)
+
+    # Each pick is a step: Back shows All branch changes again, and Forward the last commit.
+    history = sidebar.get_by_role("group", name="Workspace history")
+    trigger = sidebar.get_by_role("button", name="Change compared revisions")
+    history.get_by_role("button", name="Back").click()
+    expect(trigger).to_contain_text("All branch changes", timeout=30_000)
+    expect(changed("feature_first.txt")).to_be_visible(timeout=30_000)
+    history.get_by_role("button", name="Forward").click()
+    expect(trigger).to_contain_text("Last commit", timeout=30_000)
+    expect(changed("feature_first.txt")).to_have_count(0, timeout=30_000)
+
+    # A reload keeps the visit and what it compares.
+    page.reload()
+    open_right_rail(page)
+    expect(trigger).to_contain_text("Last commit", timeout=60_000)
+    history.get_by_role("button", name="Back").click()
+    expect(trigger).to_contain_text("All branch changes", timeout=30_000)
+
+    # Diff options sorts by size: the longer file moves above the one before it by path.
+    def shows_above(name: str, other: str) -> bool:
+        first = changed(name).bounding_box()
+        second = changed(other).bounding_box()
+        return first is not None and second is not None and first["y"] < second["y"]
+
+    def expect_first(name: str, other: str) -> None:
+        try:
+            poll_until(lambda: shows_above(name, other), timeout_s=10, interval_s=0.1)
+        except AssertionError:
+            raise AssertionError(f"{name}'s diff never showed above {other}'s") from None
+
+    expect_first("feature_first.txt", "feature_last.txt")
+    sidebar.get_by_role("button", name="Diff options").click()
+    page.get_by_role("menuitemradio", name="By size, largest first").click()
+    expect(page.get_by_role("menu", name="Diff options")).to_have_count(0)
+    expect_first("feature_last.txt", "feature_first.txt")
+    page.reload()
+    open_right_rail(page)
+    expect(changed("feature_first.txt")).to_be_visible(timeout=60_000)
+    expect_first("feature_last.txt", "feature_first.txt")
+
+
+def test_files_shows_a_folder_chain_as_one_row_through_the_workspace_api(
+    page: Page, git_session: tuple[str, str], tmp_path: Path
+) -> None:
+    """The host reports ``com/example/app`` with the root listing, so no folder needs opening."""
+    base_url, session_id = git_session
+    chain = tmp_path / "repository" / "com" / "example" / "app"
+    chain.mkdir(parents=True)
+    (chain / "Main.java").write_text("class Main {}\n")
+    _set_flag(page, True)
+    _open_session(page, base_url, session_id, "desktop")
+    open_right_rail(page)
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    # The tabs sidebar loads lazily; a cold start can outlast the click's default timeout.
+    expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
+    _open_app(page, sidebar, "Files")
+
+    merged = sidebar.get_by_role("treeitem", name="com / example / app", exact=True)
+    expect(merged).to_be_visible(timeout=30_000)
+    expect(sidebar.get_by_role("treeitem", name="com", exact=True)).to_have_count(0)
+    merged.click()
+    expect(sidebar.get_by_role("treeitem", name="Main.java", exact=True)).to_be_visible(
+        timeout=15_000
+    )
+
+
+_BIG_FOLDER_FILES = 1200
+# Scroll the tree that holds `row` to its end.
+_SCROLL_TREE_TO_END = """(row) => {
+  for (let node = row.parentElement; node; node = node.parentElement) {
+    const scrolls = /(auto|scroll)/.test(getComputedStyle(node).overflowY);
+    if (scrolls && node.scrollHeight > node.clientHeight + 4) {
+      node.scrollTop = node.scrollHeight;
+      return;
+    }
+  }
+}"""
+
+
+def test_files_lists_a_folder_longer_than_one_listing_page_to_its_last_file(
+    page: Page, seeded_session: tuple[str, str]
+) -> None:
+    """A folder past one REST listing page of 1,000 entries lists all of them."""
+    # The runner's listing answers 1,000 entries a page, as a session's usually does.
+    base_url, session_id = seeded_session
+    environment = httpx.get(
+        f"{base_url}/v1/sessions/{session_id}/resources/environments/default", timeout=10.0
+    )
+    environment.raise_for_status()
+    # Nothing may have written to the workspace yet, so its root is made along with the folder.
+    big = Path(environment.json()["metadata"]["root"]) / "big"
+    big.mkdir(parents=True)
+    try:
+        _list_big_folder_to_its_end(page, base_url, session_id, big)
+    finally:
+        shutil.rmtree(big, ignore_errors=True)
+
+
+def _list_big_folder_to_its_end(page: Page, base_url: str, session_id: str, big: Path) -> None:
+    for index in range(_BIG_FOLDER_FILES):
+        (big / f"f{index:04d}.txt").write_text(f"file {index}\n")
+    # Listed over REST, whose endpoint answers 1,000 entries a page; the workspace API's host
+    # may list a whole folder in one page.
+    page.route(
+        "**/workspace/omnigent.api.workspace.v1alpha1.WorkspaceService/ListDirectory",
+        lambda route: route.fulfill(
+            status=404,
+            content_type="application/json",
+            body='{"code": "not_found", "message": "listed over REST"}',
+        ),
+    )
+    _set_flag(page, True)
+    _open_session(page, base_url, session_id, "desktop")
+    open_right_rail(page)
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
+    _open_app(page, sidebar, "Files")
+
+    sidebar.get_by_role("treeitem", name="big", exact=True).click()
+    # Rows are virtualized and the host may list in any order, so a row's set size says how
+    # many entries the folder holds.
+    listed_file = sidebar.get_by_role("treeitem", name=re.compile(r"^f\d{4}\.txt$")).first
+    expect(listed_file).to_have_attribute("aria-setsize", str(_BIG_FOLDER_FILES), timeout=30_000)
+    # Scrolled to its end, the tree reaches the folder's last file.
+    last = sidebar.get_by_role("treeitem", name=f"f{_BIG_FOLDER_FILES - 1:04d}.txt", exact=True)
+    for _ in range(20):
+        if last.count():
+            break
+        listed_file.evaluate(_SCROLL_TREE_TO_END)
+        page.wait_for_timeout(200)
+    expect(last).to_be_visible(timeout=15_000)
+
+
+def test_files_lists_git_ignored_files_marked_as_ignored_only_once_switched_on(
+    page: Page, git_session: tuple[str, str], tmp_path: Path
+) -> None:
+    """Files leaves out what Git ignores; the options switch lists it, marked, until it's off."""
+    base_url, session_id = git_session
+    repository = tmp_path / "repository"
+    (repository / ".gitignore").write_text("build/\n")
+    (repository / "build").mkdir()
+    (repository / "build" / "app.bin").write_text("x")
+    _set_flag(page, True)
+    _open_session(page, base_url, session_id, "desktop")
+    open_right_rail(page)
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
+    _open_app(page, sidebar, "Files")
+    # A full-screen workspace docks the tree, with its options in the tree's header.
+    page.get_by_role("button", name="Full screen", exact=True).click()
+    build = sidebar.get_by_role("treeitem", name=re.compile(r"^build\b"))
+    expect(sidebar.get_by_role("treeitem", name="base.txt", exact=True)).to_be_visible(
+        timeout=30_000
+    )
+    expect(build).to_have_count(0)
+
+    def switch_ignored_files() -> None:
+        sidebar.get_by_test_id("files-page-tree-header").get_by_role(
+            "button", name="Tree options", exact=True
+        ).click()
+        page.get_by_role("menuitemcheckbox", name="Show git-ignored files").click()
+
+    switch_ignored_files()
+    expect(build).to_have_attribute("data-item-git-status", "ignored", timeout=30_000)
+    expect(sidebar.get_by_role("treeitem", name="base.txt", exact=True)).not_to_have_attribute(
+        "data-item-git-status", "ignored"
+    )
+
+    switch_ignored_files()
+    expect(build).to_have_count(0, timeout=30_000)
+
+
+def _add_worktree(tmp_path: Path) -> None:
+    """A worktree `.worktrees/wt` with its own change, beside one in the workspace."""
+    repository = tmp_path / "repository"
+    # Kept out of the workspace's own changes, as a project's ignore file would.
+    with (repository / ".git" / "info" / "exclude").open("a") as exclude:
+        exclude.write(".worktrees/\n")
+    subprocess.run(
+        ["git", "worktree", "add", "-q", "-b", "wt", ".worktrees/wt"], cwd=repository, check=True
+    )
+    (repository / ".worktrees" / "wt" / "only_in_worktree.txt").write_text("worktree\n")
+    (repository / "only_in_workspace.txt").write_text("workspace\n")
+
+
+def _changed(sidebar: Locator, name: str) -> Locator:
+    return sidebar.get_by_role("button", name=f"Copy path {name}", exact=True)
+
+
+def _pick_comparison(page: Page, sidebar: Locator, choice: str) -> None:
+    sidebar.get_by_role("button", name="Change compared revisions").click()
+    picker = page.get_by_role("dialog", name="Compared revisions")
+    picker.get_by_role("group", name="Compare").get_by_role("button", name=choice).click()
+    expect(picker).to_have_count(0)
+
+
+def _pick_worktree_in_diffs(page: Page, sidebar: Locator) -> Locator:
+    """Diffs' folder name → the worktree `.worktrees/wt`; returns the folder name."""
+    folder = sidebar.get_by_test_id("changes-review-folder")
+    expect(folder).to_have_text("repository", timeout=30_000)
+    expect(_changed(sidebar, "only_in_workspace.txt")).to_be_visible(timeout=30_000)
+    folder.click()
+    picker = page.get_by_test_id("workspace-picker")
+    expect(picker).to_be_visible(timeout=15_000)
+    # The browser hides dot-folders until asked to show them.
+    picker.get_by_test_id("workspace-picker-show-hidden").click()
+    picker.get_by_test_id("workspace-picker-entry-.worktrees").click()
+    picker.get_by_test_id("workspace-picker-entry-wt").click()
+    expect(picker.get_by_test_id("workspace-picker-breadcrumbs")).to_contain_text("wt")
+    picker.get_by_test_id("workspace-picker-select").click()
+    expect(folder).to_have_text("wt", timeout=30_000)
+    return folder
+
+
+def test_diffs_folder_name_picks_a_worktree_that_files_follows(
+    page: Page, git_session: tuple[str, str], tmp_path: Path
+) -> None:
+    """Diffs' folder name → pick a worktree inside the workspace → Diffs lists the worktree's
+    own change; a comparison changed there and Back keep the worktree; Files shows its folder →
+    the workspace again from ⌘K moves both back."""
+    base_url, session_id = git_session
+    _add_worktree(tmp_path)
+    _set_flag(page, True)
+    _open_session(page, base_url, session_id, "desktop")
+    open_right_rail(page)
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
+    _open_app(page, sidebar, "Diffs")
+
+    folder = _pick_worktree_in_diffs(page, sidebar)
+
+    # Diffs reviews the worktree on its own: its change, and none of the workspace's.
+    expect(_changed(sidebar, "only_in_worktree.txt")).to_be_visible(timeout=30_000)
+    expect(_changed(sidebar, "only_in_workspace.txt")).to_have_count(0)
+    expect(sidebar.get_by_text("Not available on this host yet.")).to_have_count(0)
+
+    # A comparison changed in the worktree is a step there: Back returns to the worktree's
+    # previous comparison, not to the workspace's.
+    trigger = sidebar.get_by_role("button", name="Change compared revisions")
+    _pick_comparison(page, sidebar, "All branch changes")
+    expect(trigger).to_contain_text("All branch changes", timeout=30_000)
+    _pick_comparison(page, sidebar, "Last commit")
+    expect(trigger).to_contain_text("Last commit", timeout=30_000)
+    sidebar.get_by_role("group", name="Workspace history").get_by_role(
+        "button", name="Back"
+    ).click()
+    expect(trigger).to_contain_text("All branch changes", timeout=30_000)
+    expect(folder).to_have_text("wt")
+    expect(_changed(sidebar, "only_in_worktree.txt")).to_be_visible(timeout=30_000)
+
+    # Files moved with it.
+    _open_app(page, sidebar, "Files")
+    expect(sidebar.get_by_test_id("files-page-tree-header")).to_contain_text("wt", timeout=30_000)
+    expect(sidebar.get_by_role("treeitem", name="only_in_worktree.txt", exact=True)).to_be_visible(
+        timeout=30_000
+    )
+
+    # Back to the workspace from ⌘K while Diffs is on screen, and Files follows.
+    strip = sidebar.get_by_role("tablist", name="Workspace tabs")
+    strip.get_by_role("tab", name=re.compile(r"^Diffs")).click()
+    page.keyboard.press("ControlOrMeta+k")
+    palette = page.get_by_test_id("command-palette-input")
+    expect(palette).to_be_focused(timeout=10_000)
+    palette.fill("Show repository in Diffs")
+    page.get_by_role("option", name=re.compile("Show repository in Diffs")).first.click()
+    expect(folder).to_have_text("repository", timeout=30_000)
+    expect(_changed(sidebar, "only_in_workspace.txt")).to_be_visible(timeout=30_000)
+    strip.get_by_role("tab", name="Files", exact=True).click()
+    expect(
+        sidebar.get_by_role("treeitem", name="only_in_workspace.txt", exact=True)
+    ).to_be_visible(timeout=30_000)
+
+
+def test_back_and_reload_bring_diffs_back_to_a_visits_worktree(
+    page: Page, git_session: tuple[str, str], tmp_path: Path
+) -> None:
+    """A worktree's comparison in Diffs → Files returns to the workspace → Back, then a reload,
+    each show Diffs in that worktree with that comparison → a folder Files picks afterwards
+    stays."""
+    base_url, session_id = git_session
+    _add_worktree(tmp_path)
+    _set_flag(page, True)
+    _open_session(page, base_url, session_id, "desktop")
+    open_right_rail(page)
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    history = sidebar.get_by_role("group", name="Workspace history")
+    expect(history).to_be_visible(timeout=60_000)
+    _open_app(page, sidebar, "Diffs")
+    folder = _pick_worktree_in_diffs(page, sidebar)
+    trigger = sidebar.get_by_role("button", name="Change compared revisions")
+    _pick_comparison(page, sidebar, "All branch changes")
+    expect(trigger).to_contain_text("All branch changes", timeout=30_000)
+
+    # Files moves back to the workspace, and takes the session's folder with it.
+    _open_app(page, sidebar, "Files")
+    expect(sidebar.get_by_test_id("files-page-tree-header")).to_contain_text("wt", timeout=30_000)
+    sidebar.get_by_role("button", name="Back to working folder").click()
+    expect(
+        sidebar.get_by_role("treeitem", name="only_in_workspace.txt", exact=True)
+    ).to_be_visible(timeout=30_000)
+
+    # Back onto the Diffs visit shows its worktree again, with its comparison.
+    history.get_by_role("button", name="Back").click()
+    expect(folder).to_have_text("wt", timeout=30_000)
+    expect(trigger).to_contain_text("All branch changes", timeout=30_000)
+    expect(_changed(sidebar, "only_in_worktree.txt")).to_be_visible(timeout=30_000)
+
+    # A reload forgets the session's folder; the saved Diffs visit brings it back.
+    page.reload()
+    expect(folder).to_have_text("wt", timeout=60_000)
+    expect(trigger).to_contain_text("All branch changes", timeout=30_000)
+    expect(_changed(sidebar, "only_in_worktree.txt")).to_be_visible(timeout=30_000)
+
+    # A folder Files picks afterwards stays: Diffs follows it, and nothing pulls it back.
+    strip = sidebar.get_by_role("tablist", name="Workspace tabs")
+    strip.get_by_role("tab", name="Files", exact=True).click()
+    sidebar.get_by_role("button", name="Back to working folder").click()
+    expect(
+        sidebar.get_by_role("treeitem", name="only_in_workspace.txt", exact=True)
+    ).to_be_visible(timeout=30_000)
+    strip.get_by_role("tab", name=re.compile(r"^Diffs")).click()
+    expect(folder).to_have_text("repository", timeout=30_000)
+    expect(_changed(sidebar, "only_in_workspace.txt")).to_be_visible(timeout=30_000)
+
+
+@pytest.mark.parametrize("slow_server", [False, True], ids=["prompt-server", "slow-server"])
+def test_diff_file_link_opens_its_diff_in_diffs(
+    page: Page, git_session: tuple[str, str], tmp_path: Path, slow_server: bool
+) -> None:
+    """A ``?file=`` link with ``diff=1`` to a changed file opens Diffs on that file's diff,
+    also when the server says the tabs sidebar is on only after the page has loaded."""
+    base_url, session_id = git_session
+    (tmp_path / "repository" / "base.txt").write_text("Add the base\nedited for the link\n")
+    _set_flag(page, True)
+    # Until the server answers, the classic sidebar shows the file, and its viewer takes
+    # ``diff`` off the URL while the file's diff loads. A slow server answers only once it has,
+    # and the classic file's diff and changes stay unanswered until the link is handed over,
+    # so ``diff`` can't come back first.
+    held: dict[str, list[Route]] = {"info": [], "changes": []}
+    released: set[str] = set()
+
+    def hold(kind: str) -> Callable[[Route], None]:
+        def handle(route: Route) -> None:
+            if kind in released:
+                route.fallback()
+            else:
+                held[kind].append(route)
+
+        return handle
+
+    def release(kind: str) -> None:
+        released.add(kind)
+        for route in held[kind]:
+            route.fallback()
+
+    if slow_server:
+        page.route("**/v1/info", hold("info"))
+        page.route("**/resources/environments/default/changes", hold("changes"))
+        page.route("**/resources/environments/default/diff/**", hold("changes"))
+    page.set_viewport_size(_VIEWPORTS["desktop"])
+    page.goto(f"{base_url}/c/{session_id}?file=base.txt&diff=1")
+    if slow_server:
+        page.wait_for_function(
+            """() => {
+              const params = new URLSearchParams(location.search);
+              return params.get("file") === "base.txt" && !params.has("diff");
+            }""",
+            timeout=30_000,
+        )
+        assert held["info"], "the app asked the server nothing before the viewer took diff off"
+        # The router writes the URL at once but renders it in a transition; let that render
+        # land before the answer, so the shell reads the rewritten link.
+        page.evaluate(
+            """async () => {
+              for (let frame = 0; frame < 30; frame += 1) {
+                await new Promise((resolve) => requestAnimationFrame(resolve));
+              }
+            }"""
+        )
+        assert "diff=" not in page.evaluate("location.search")
+        release("info")
+        expect(page).not_to_have_url(re.compile(r"[?&]file="), timeout=60_000)
+        release("changes")
+
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    strip = sidebar.get_by_role("tablist", name="Workspace tabs")
+    diffs = strip.get_by_role("tab", name=re.compile(r"^Diffs"))
+    expect(diffs).to_have_attribute("aria-selected", "true", timeout=60_000)
+    expect(sidebar.get_by_role("button", name="Copy path base.txt", exact=True)).to_be_visible(
+        timeout=30_000
+    )
+    expect(sidebar.get_by_text("edited for the link")).to_be_visible(timeout=30_000)
+    # The link is handed to the tab, so a reload doesn't open it again.
+    expect(page).not_to_have_url(re.compile(r"[?&](?:file|diff)="))
