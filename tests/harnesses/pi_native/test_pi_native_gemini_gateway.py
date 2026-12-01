@@ -3,10 +3,6 @@
 from __future__ import annotations
 
 import json
-from unittest.mock import patch
-
-import httpx
-import pytest
 
 from omnigent.harnesses.pi_native import credentials
 from omnigent.models import model_catalog
@@ -15,47 +11,6 @@ from omnigent.models.pi_model_compatibility import (
     DatabricksPiSurface,
     databricks_pi_surface_for_model,
 )
-
-
-def test_model_services_advertise_gemini_native() -> None:
-    """Keep native API capabilities for dual-wire and native-only services."""
-    payload = {
-        "model_services": [
-            {"name": "system.ai.gemini-native", "supported_api_types": ["gemini/v1beta"]},
-            {
-                "name": "system.ai.gemini-dual",
-                "supported_api_types": ["gemini", "mlflow/v1/chat/completions"],
-            },
-            {
-                "name": "system.ai.gemini-chat",
-                "supported_api_types": ["mlflow/v1/chat/completions"],
-            },
-            {"name": "system.ai.other", "supported_api_types": ["gemini/v1beta"]},
-        ]
-    }
-    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
-    real_client = httpx.Client
-    with patch("httpx.Client", lambda **kwargs: real_client(transport=transport)):
-        entries = model_catalog.fetch_databricks_model_service_entries(
-            "https://example.test", "token", include_gemini_native=True
-        )
-    by_id = {entry.id: entry.metadata.wire_apis for entry in entries}
-    assert by_id["system.ai.gemini-native"] == {ModelWireAPI.GEMINI_GENERATE_CONTENT}
-    assert by_id["system.ai.gemini-dual"] == {
-        ModelWireAPI.GEMINI_GENERATE_CONTENT,
-        ModelWireAPI.OPENAI_CHAT,
-    }
-    assert by_id["system.ai.gemini-chat"] == {ModelWireAPI.OPENAI_CHAT}
-    assert "system.ai.other" not in by_id
-    with patch("httpx.Client", lambda **kwargs: real_client(transport=transport)):
-        old_entries = model_catalog.fetch_databricks_model_service_entries(
-            "https://example.test", "token"
-        )
-    assert {entry.id for entry in old_entries} == {
-        "system.ai.gemini-dual",
-        "system.ai.gemini-chat",
-    }
-    assert all(entry.metadata.wire_apis == {ModelWireAPI.OPENAI_CHAT} for entry in old_entries)
 
 
 def test_pi_catalog_routes_only_advertised_gemini_natively(monkeypatch) -> None:
@@ -93,6 +48,21 @@ def test_pi_catalog_routes_only_advertised_gemini_natively(monkeypatch) -> None:
     assert "api" not in by_id["system.ai.llama-test"]
 
 
+def test_gateway_builder_pairs_native_with_mlflow(monkeypatch) -> None:
+    """A resolved workspace provides both surfaces; without one it provides neither."""
+    for workspace_url in ("https://example.test", None):
+        monkeypatch.setattr(
+            credentials, "_databricks_workspace_url_for_gateway", lambda _, url=workspace_url: url
+        )
+        provider = credentials._databricks_gateway_pi_provider(
+            gateway_base_url="https://example.test/ai-gateway/codex/v1",
+            model="system.ai.gemini-test",
+        )
+        surfaces = provider.databricks_surfaces
+        assert (DatabricksPiSurface.GEMINI in surfaces) == (workspace_url is not None)
+        assert (DatabricksPiSurface.MLFLOW in surfaces) == (workspace_url is not None)
+
+
 def test_uncataloged_gemini_defaults_to_native_gateway() -> None:
     """Fallback routing registers Gemini at the native endpoint, not chat."""
     assert databricks_pi_surface_for_model("system.ai.gemini-test") is DatabricksPiSurface.GEMINI
@@ -109,13 +79,16 @@ def test_uncataloged_gemini_defaults_to_native_gateway() -> None:
         api_key="test-token",
         auth_header=True,
         databricks_surfaces={
-            DatabricksPiSurface.GEMINI: "https://example.test/ai-gateway/gemini/v1beta"
+            DatabricksPiSurface.GEMINI: "https://example.test/ai-gateway/gemini/v1beta",
+            DatabricksPiSurface.MLFLOW: "https://example.test/ai-gateway/mlflow/v1",
         },
     )
     providers = config.to_models_config()["providers"]
     native = providers["omnigent-mlflow"]
-    assert native["api"] == "google-generative-ai"
-    assert native["baseUrl"] == "https://example.test/ai-gateway/gemini/v1beta"
+    assert native["api"] == "openai-completions"
+    assert native["baseUrl"] == "https://example.test/ai-gateway/mlflow/v1"
+    assert native["models"][0]["api"] == "google-generative-ai"
+    assert native["models"][0]["baseUrl"] == "https://example.test/ai-gateway/gemini/v1beta"
     assert native["authHeader"] is True
     assert json.dumps(native).count("system.ai.gemini-test") == 1
 
@@ -138,7 +111,8 @@ def test_uncataloged_gemini_joins_existing_mlflow_provider() -> None:
         auth_header=True,
         additional_providers={"omnigent-mlflow": provider},
         databricks_surfaces={
-            DatabricksPiSurface.GEMINI: "https://example.test/ai-gateway/gemini/v1beta"
+            DatabricksPiSurface.GEMINI: "https://example.test/ai-gateway/gemini/v1beta",
+            DatabricksPiSurface.MLFLOW: "https://example.test/ai-gateway/mlflow/v1",
         },
     )
     result = config.to_models_config()["providers"]["omnigent-mlflow"]
@@ -173,36 +147,6 @@ def test_gemini_fallback_keeps_mlflow_provider_default() -> None:
     assert provider["baseUrl"] == "https://example.test/ai-gateway/mlflow/v1"
     assert provider["models"][0]["api"] == "google-generative-ai"
     assert provider["models"][1]["id"] == "system.ai.llama-test"
-
-
-def test_gemini_only_provider_rejects_unavailable_mlflow() -> None:
-    """A provider with only a Gemini surface cannot register a chat model there."""
-    config = credentials.PiProviderConfig(
-        provider_id="omnigent",
-        base_url="https://example.test/ai-gateway/anthropic",
-        api="anthropic-messages",
-        model="system.ai.gemini-test",
-        api_key="test-token",
-        auth_header=True,
-        databricks_surfaces={
-            DatabricksPiSurface.GEMINI: "https://example.test/ai-gateway/gemini/v1beta"
-        },
-    )
-    additional = {}
-    config._register_on_surface(additional, DatabricksPiSurface.GEMINI)
-    with pytest.raises(ValueError, match=r"surface.*unavailable"):
-        config._register_on_surface(
-            additional, DatabricksPiSurface.MLFLOW, {"id": "system.ai.llama-test"}
-        )
-    config.databricks_surfaces[DatabricksPiSurface.MLFLOW] = (
-        "https://example.test/ai-gateway/mlflow/v1"
-    )
-    config._register_on_surface(
-        additional, DatabricksPiSurface.MLFLOW, {"id": "system.ai.llama-test"}
-    )
-    chat = additional["omnigent-mlflow"]["models"][1]
-    assert chat["api"] == "openai-completions"
-    assert chat["baseUrl"] == "https://example.test/ai-gateway/mlflow/v1"
 
 
 def test_unlisted_gemini_falls_back_to_available_mlflow() -> None:

@@ -305,6 +305,37 @@ def test_inline_databricks_gateway_keeps_configured_model_when_listing_fails(
     assert not provider.additional_providers
 
 
+def test_inline_mlflow_gemini_keeps_chat_route_when_discovery_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inline gateways keep their configured wire when discovery is unavailable."""
+    monkeypatch.setattr(creds, "_fetch_pi_model_lists", lambda *_: ([], [], [], []))
+    monkeypatch.setattr(creds, "_is_databricks_ai_gateway_url", lambda _: True)
+    base_url = "https://workspace.example.test/ai-gateway/mlflow/v1"
+    config = {
+        "providers": {
+            "gateway": {
+                "kind": "gateway",
+                "default": "pi",
+                "openai": {
+                    "base_url": base_url,
+                    "api_key": "synthetic-key",
+                    "wire_api": "chat",
+                    "models": {"default": "system.ai.gemini-example"},
+                },
+            }
+        }
+    }
+
+    provider = creds.resolve_pi_native_provider(config_loader=lambda: config)
+
+    assert provider is not None
+    assert provider.api == "openai-completions"
+    assert provider.base_url == base_url
+    assert provider.model == "system.ai.gemini-example"
+    assert not provider.additional_providers
+
+
 def test_inline_databricks_gateway_respects_curated_tiers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

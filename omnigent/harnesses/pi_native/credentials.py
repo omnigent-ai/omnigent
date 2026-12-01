@@ -423,8 +423,6 @@ class PiProviderConfig:
         :param entry: A prebuilt entry for the model (e.g. carrying configured
             limits); a bare entry is built when omitted.
         """
-        if surface not in self.databricks_surfaces:
-            raise ValueError(f"Databricks surface {surface.value} is unavailable")
         provider_id = _SURFACE_PROVIDER_IDS[surface]
         if entry is None:
             entry = {"id": self.model, "input": ["text", "image"]}
@@ -440,43 +438,21 @@ class PiProviderConfig:
             }
         existing = additional.get(provider_id)
         if existing is not None:
-            if surface is DatabricksPiSurface.MLFLOW and (
-                existing["api"] != "openai-completions"
-                or existing["baseUrl"] != self.databricks_surfaces[surface]
-            ):
-                entry = {
-                    **entry,
-                    "api": "openai-completions",
-                    "baseUrl": self.databricks_surfaces[surface],
-                }
             # Copy rather than mutate: the payload is shared with
             # ``additional_providers``, and this renders more than once.
             additional[provider_id] = {**existing, "models": [*existing["models"], entry]}
             return
-        if (
-            surface is DatabricksPiSurface.GEMINI
-            and DatabricksPiSurface.MLFLOW in self.databricks_surfaces
-        ):
-            additional[provider_id] = _databricks_openai_provider(
-                self.api_key,
-                self.databricks_surfaces[DatabricksPiSurface.MLFLOW],
-                [entry],
-                api_type="openai-completions",
-            )
-        elif surface is DatabricksPiSurface.GEMINI:
-            additional[provider_id] = {
-                "api": "google-generative-ai",
-                "baseUrl": self.databricks_surfaces[surface],
-                "apiKey": self.api_key,
-                "authHeader": True,
-                "models": [entry],
-            }
-        else:
-            responses = surface is DatabricksPiSurface.RESPONSES
-            api_type = "openai-responses" if responses else "openai-completions"
-            additional[provider_id] = _databricks_openai_provider(
-                self.api_key, self.databricks_surfaces[surface], [entry], api_type=api_type
-            )
+        provider_surface = (
+            DatabricksPiSurface.MLFLOW if surface is DatabricksPiSurface.GEMINI else surface
+        )
+        api_type = (
+            "openai-responses"
+            if provider_surface is DatabricksPiSurface.RESPONSES
+            else "openai-completions"
+        )
+        additional[provider_id] = _databricks_openai_provider(
+            self.api_key, self.databricks_surfaces[provider_surface], [entry], api_type=api_type
+        )
         _LOGGER.info(
             "pi-native: %r was not in the workspace model catalog; routing it to the %s "
             "surface by model family.",
