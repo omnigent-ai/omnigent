@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import json
 import logging
 import os
@@ -38,7 +39,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import DEFAULT, AsyncMock, Mock
 
 import httpx
 import pytest
@@ -46,6 +47,7 @@ import pytest
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
 from omnigent.native.owner_claim import current_pid_namespace, read_owner_claim, write_owner_claim
 from omnigent.runtime.harnesses import _HARNESS_MODULES
+from omnigent.runtime.harnesses import process_manager as process_manager_module
 from omnigent.runtime.harnesses.paths import resolve_harness_tmp_parent
 from omnigent.runtime.harnesses.process_manager import (
     _AP_PID_FILE,
@@ -349,10 +351,16 @@ async def _ping_health(client) -> None:  # type: ignore[no-untyped-def]
     assert response.json() == {"status": "ok"}
 
 
-@pytest.mark.parametrize("removed_directory", [None, "instance", "root"])
+@pytest.mark.parametrize(
+    ("removed_directory", "spawn_error"),
+    [(None, None), ("instance", None), ("root", None), (None, errno.EAGAIN)],
+    ids=["normal", "instance-removed", "root-removed", "process-pressure"],
+)
 async def test_get_client_spawns_and_serves(
     manager: HarnessProcessManager,
     removed_directory: str | None,
+    spawn_error: int | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """First get_client spawns the runner; /health round-trips.
 
@@ -364,6 +372,14 @@ async def test_get_client_spawns_and_serves(
     """
     await manager.start()
     try:
+        spawn = AsyncMock(wraps=asyncio.create_subprocess_exec)
+        if spawn_error is not None:
+            spawn.side_effect = [OSError(spawn_error, "process allocation refused"), DEFAULT]
+        monkeypatch.setattr(
+            process_manager_module,
+            "asyncio",
+            SimpleNamespace(**(vars(asyncio) | {"create_subprocess_exec": spawn})),
+        )
         if removed_directory is not None:
             shutil.rmtree(
                 manager.instance_dir
@@ -372,6 +388,7 @@ async def test_get_client_spawns_and_serves(
             )
         client = await manager.get_client("conv_a", _TEST_HARNESS_NAME)
         await _ping_health(client)
+        assert spawn.await_count == (2 if spawn_error is not None else 1)
         claim = read_owner_claim(manager.instance_dir, filename=_AP_PID_FILE)
         assert claim is not None and claim.pid == os.getpid()
         if removed_directory is not None and os.name == "posix":
