@@ -22,6 +22,7 @@ import {
 import { formatMessageTimestamp } from "@/lib/relativeTime";
 import { cn } from "@/lib/utils";
 import { projectHomePath, ticketPanelSearch } from "./projectHomeNavigation";
+import { useProjectRef } from "./projectRoute";
 import { TicketLoadError } from "./TicketControls";
 
 /** What opened the drill-down: the metric, its range and, for a member cell, the member. */
@@ -290,6 +291,7 @@ function ItemTable({
 }
 
 function ItemLink({ row, projectName }: { row: ProjectStatusItem; projectName: string }) {
+  const projectRef = useProjectRef(projectName);
   const className = "min-w-0 wrap-anywhere text-foreground underline-offset-4 hover:underline";
   if (row.kind === "pull_request" && row.url)
     return (
@@ -305,7 +307,7 @@ function ItemLink({ row, projectName }: { row: ProjectStatusItem; projectName: s
       </Link>
     );
   return (
-    <Link to={`${projectHomePath(projectName)}${ticketPanelSearch(row.id)}`} className={className}>
+    <Link to={`${projectHomePath(projectRef)}${ticketPanelSearch(row.id)}`} className={className}>
       {row.title || "Untitled ticket"}
     </Link>
   );

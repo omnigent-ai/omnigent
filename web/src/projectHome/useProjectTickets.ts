@@ -8,6 +8,7 @@ import {
 import { useProjects } from "@/hooks/useConversations";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { createProject } from "@/lib/projectsApi";
+import { useProjectIdForName } from "@/projectHome/projectRoute";
 import {
   commentOnTicket,
   getTicket,
@@ -65,7 +66,8 @@ export function useTicketStages(projectId: string | null, includeUsage = false) 
 
 export function useTicketProject(projectName: string) {
   const projects = useProjects();
-  const projectId = projects.data?.find((project) => project.name === projectName)?.id ?? null;
+  // The open project's own ID, so a same-named project never stands in for it.
+  const projectId = useProjectIdForName(projectName);
   const client = useQueryClient();
   const ensure = useMutation({
     mutationFn: async () => projectId ?? (await createProject(projectName)).id,

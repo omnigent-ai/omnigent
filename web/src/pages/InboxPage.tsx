@@ -1790,12 +1790,12 @@ function SuggestionLinks({ item }: { item: Suggestion }) {
 
 /** Board route with the ticket's panel open, scrolled to activity *askPosition* when given. */
 function ticketLocation(
-  ticket: Pick<SessionTicket, "project_name" | "ticket_id">,
+  ticket: Pick<SessionTicket, "project_id" | "ticket_id">,
   askPosition?: number | null,
 ): string {
   const search = new URLSearchParams(ticketPanelSearch(ticket.ticket_id).slice(1));
   if (askPosition != null) search.set(TICKET_ASK_PARAM, String(askPosition));
-  return `${projectHomePath(ticket.project_name)}?${search}`;
+  return `${projectHomePath(ticket.project_id)}?${search}`;
 }
 
 function OpenTicketButton({

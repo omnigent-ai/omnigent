@@ -304,13 +304,14 @@ function useCardView(projectId: string, card: TicketUpdateCard): CardView {
   });
   const projects = useProjects();
   const projectName = projects.data?.find((project) => project.id === projectId)?.name ?? null;
+  // Linked by ID once the viewer's list has the project, so a same-named one can't stand in.
   const currentStage =
     stages.data?.stages.find((stage) => stage.id === ticket.data?.stage_id) ?? null;
   return {
     card,
     title: ticket.data?.title ?? card.title ?? "Ticket",
     stage: card.movedTo ?? currentStage,
-    href: projectName ? `${projectHomePath(projectName)}${ticketPanelSearch(card.ticketId)}` : null,
+    href: projectName ? `${projectHomePath(projectId)}${ticketPanelSearch(card.ticketId)}` : null,
   };
 }
 

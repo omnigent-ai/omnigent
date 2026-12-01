@@ -34,10 +34,10 @@ function sharesKey(projectId: string) {
 }
 
 /** Copies the project's absolute URL; shows "Copied" for 2 seconds, or the URL when copying fails. */
-function CopyProjectLinkButton({ projectName }: { projectName: string }) {
+function CopyProjectLinkButton({ projectId }: { projectId: string }) {
   const rebasePath = useRebasePath();
   const { status, copy } = useCopyLink();
-  const url = getShareableProjectLink(projectName, rebasePath);
+  const url = getShareableProjectLink(projectId, rebasePath);
 
   return (
     <>
@@ -121,7 +121,7 @@ export function ProjectSharingSection({ projectId }: { projectId: string }) {
       <div className="flex flex-wrap items-center gap-2">
         <UsersIcon className="size-4 text-muted-foreground" />
         <h3 className="font-medium text-ui">Sharing</h3>
-        {project.data && <CopyProjectLinkButton projectName={project.data.name} />}
+        {project.data && <CopyProjectLinkButton projectId={project.data.id} />}
       </div>
       <p className="text-muted-foreground text-sm">
         {isOwner

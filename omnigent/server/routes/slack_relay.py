@@ -15,7 +15,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
-import urllib.parse
 from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import APIRouter, Query, Request
@@ -25,6 +24,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.agent_session_scope import is_agent_connection
 from omnigent.server.persona_mentions import MentionRateLimiter
+from omnigent.server.project_links import project_web_path
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.session_orchestration import require_named_source_private
 from omnigent.server.slack_responder import (
@@ -154,7 +154,7 @@ def render_reply(
     The footer links to the project and carries the reply's marker, so the
     watcher recognises its own posts and can check for one before reposting.
     """
-    project_url = f"{base_url.rstrip('/')}/projects/{urllib.parse.quote(project.name)}"
+    project_url = f"{base_url.rstrip('/')}{project_web_path(project.id)}"
     footer = f"_<{project_url}{REPLY_MARKER_PREFIX}{reply_id}|via {project.name} · Lead>_"
     body = slack_text(message.strip())
     if mention_user:

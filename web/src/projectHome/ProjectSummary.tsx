@@ -177,7 +177,7 @@ function ProjectCharter({
           About this project
         </h2>
         <Button asChild variant="ghost" size="sm" data-testid="project-summary-rules-link">
-          <Link to={projectRulesPath(projectName)}>
+          <Link to={projectRulesPath(projectId)}>
             <ScrollTextIcon aria-hidden />
             How this project works
           </Link>

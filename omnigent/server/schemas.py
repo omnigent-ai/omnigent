@@ -6641,20 +6641,25 @@ class ProjectList(BaseModel):
 class SessionProjectSummary(BaseModel):
     """One entry of ``GET /v1/sessions/projects`` — a sidebar project folder.
 
-    Dual-read union of first-class projects and legacy ``omni_project``
-    label-projects, keyed by name.
+    Every first-class project the caller can open, plus legacy
+    ``omni_project`` label-projects whose name no first-class project has.
+    Names need not be unique: links and lookups go by ``id``.
 
     :param id: First-class project id when one exists, or ``None`` for a
         label-only project not yet promoted to the ``projects`` table.
-    :param name: Project name (the folder's display name and union key).
+    :param name: Project name (the folder's display name).
     :param icon: The project's chosen emoji icon (a unicode grapheme), read
         from its ``config``; ``None`` when unset or for a label-only folder,
         so the sidebar falls back to the default folder glyph.
+    :param owner_user_id: The owner of a first-class project, which tells
+        same-named projects apart; ``None`` for a label-only folder or a
+        single-user server.
     """
 
     id: str | None = None
     name: str
     icon: str | None = None
+    owner_user_id: str | None = None
 
 
 class CreateProjectRequest(BaseModel):

@@ -139,7 +139,8 @@ import { useResizableInlinePanel } from "@/hooks/useResizableInlinePanel";
 import { useResizableSidebar } from "@/hooks/useResizableSidebar";
 import { ChatHeader } from "./ChatHeader";
 import { ProjectHomeHeaderActions, ProjectHomeTitle } from "@/projectHome/ProjectHomeHeader";
-import { projectNameFromHomePath } from "@/projectHome/projectHomeNavigation";
+import { projectRefFromHomePath } from "@/projectHome/projectHomeNavigation";
+import { useRoutedProject } from "@/projectHome/projectRoute";
 import { MobileHeaderControlsProvider } from "./MobileHeaderControlsSlot";
 import { CREATED_BY_SESSION_LABEL_KEY } from "./CreatedBySession";
 import {
@@ -861,11 +862,14 @@ function AppShellImpl() {
       ? `/c/${activeSession.parentSessionId}`
       : undefined;
   const projectKanban = useProjectKanbanEnabled();
-  const projectHomeName =
-    extensionId === undefined && projectKanban ? projectNameFromHomePath(location.pathname) : null;
+  const projectHomeRef =
+    extensionId === undefined && projectKanban ? projectRefFromHomePath(location.pathname) : null;
+  // The header names and acts on the project only once the path resolves to one.
+  const routedProject = useRoutedProject();
+  const projectHomeName = projectHomeRef === null ? null : (routedProject?.name ?? null);
   // Beside a docked tablet sidebar the header is empty on plain pages, so they skip its clearance.
   const headerClearanceHidden =
-    sideBySideSidebar && sidebarOpen && !conversationId && projectHomeName === null && !canvasMode;
+    sideBySideSidebar && sidebarOpen && !conversationId && projectHomeRef === null && !canvasMode;
   // Positive "this is a top-level session" signal for the top-level-only
   // actions (Share/Clone). Gating those on ``!isChildSession`` flickered:
   // while the snapshot loads ``activeSession`` is null, so ``isChildSession``
@@ -3517,7 +3521,7 @@ function AppShellImpl() {
             allConversations={allConversations}
             serverConversationId={serverConversationId}
             updateOverlayHeight={updateOverlayHeight}
-            projectPage={projectHomeName !== null}
+            projectPage={projectHomeRef !== null}
             inboxPage={location.pathname.replace(/\/$/, "") === rebasePath("/inbox")}
           />
         </ForkDialogContextProvider>

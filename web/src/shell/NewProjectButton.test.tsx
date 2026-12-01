@@ -194,7 +194,7 @@ beforeEach(() => {
 
 describe("NewProjectButton", () => {
   it.each([
-    [true, true, "/projects/Garden%20%26%20Tools/orchestrator"],
+    [true, true, "/projects/garden-id/orchestrator"],
     [false, true, "/c/current"],
     [true, false, "/c/current"],
   ])(
@@ -211,7 +211,9 @@ describe("NewProjectButton", () => {
       expect(screen.getByTestId("location")).toHaveTextContent(/^\/c\/current$/);
       expect(mocks.onCreated).not.toHaveBeenCalled();
 
-      act(() => mocks.createProject.mock.calls[0][1].onSuccess({ name: "Garden & Tools" }));
+      act(() =>
+        mocks.createProject.mock.calls[0][1].onSuccess({ id: "garden-id", name: "Garden & Tools" }),
+      );
       expect(screen.getByTestId("location").textContent).toBe(expectedPath);
       expect(mocks.onCreated).toHaveBeenCalledExactlyOnceWith("Garden & Tools");
       expect(screen.queryByRole("dialog")).toBeNull();

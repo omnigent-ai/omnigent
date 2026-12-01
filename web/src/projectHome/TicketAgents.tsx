@@ -13,15 +13,7 @@ import { ticketPersonaAgents } from "./ticketPersonaAgents";
 import { useProjectIdentities } from "./useProjectIdentities";
 import { useTicketEvents, useTicketSessions } from "./useProjectTickets";
 
-export function TicketAgents({
-  projectId,
-  projectName,
-  ticket,
-}: {
-  projectId: string;
-  projectName: string;
-  ticket: ProjectTicket;
-}) {
+export function TicketAgents({ projectId, ticket }: { projectId: string; ticket: ProjectTicket }) {
   const project = useProjectAgentSession(projectId);
   const query = useTicketSessions(projectId, ticket.id);
   const activity = useTicketEvents(projectId, ticket.id);
@@ -79,7 +71,7 @@ export function TicketAgents({
             />
           ) : (
             <Link
-              to={projectOrchestratorPath(projectName)}
+              to={projectOrchestratorPath(projectId)}
               aria-label="Open the Lead"
               className="flex items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
             >

@@ -24,6 +24,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useProjectConfig, useProjects } from "@/hooks/useConversations";
+import { useProjectIdForName } from "@/projectHome/projectRoute";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useIsPhoneViewport } from "@/hooks/useIsPhoneViewport";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -69,8 +70,8 @@ export const useProjectBoardSearchStore = create<ProjectBoardSearchState>((set) 
 }));
 
 function useProjectHomeConfig(projectName: string) {
-  const { data: projects, isLoading: projectsLoading, error: projectsError } = useProjects();
-  const projectId = projects?.find((project) => project.name === projectName)?.id ?? null;
+  const { isLoading: projectsLoading, error: projectsError } = useProjects();
+  const projectId = useProjectIdForName(projectName);
   const { data: config } = useProjectConfig(projectId);
   return { projectId, config, projectsLoading, projectsError };
 }
@@ -166,7 +167,8 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
     projectName,
     projectId,
     config?.icon,
-    (_oldName, newName) => navigate(projectHomePath(newName), { replace: true }),
+    // A project's link is its ID; only a label-only folder's name link follows the rename.
+    (_oldName, newName) => navigate(projectHomePath(projectId ?? newName), { replace: true }),
     () => navigate("/", { replace: true }),
   );
   const buttonClass = cn("text-muted-foreground", isMobile && "mobile-touch-target");
@@ -186,7 +188,9 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
               data-testid="project-home-settings"
               className={buttonClass}
               onClick={
-                rulesPage ? () => navigate(projectRulesPath(projectName)) : actions.openSettings
+                rulesPage
+                  ? () => navigate(projectRulesPath(projectId ?? projectName))
+                  : actions.openSettings
               }
             >
               <Settings2Icon className={iconClass} />
@@ -236,7 +240,9 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
               className={itemClass}
               data-testid="project-home-settings"
               onSelect={
-                rulesPage ? () => navigate(projectRulesPath(projectName)) : actions.openSettings
+                rulesPage
+                  ? () => navigate(projectRulesPath(projectId ?? projectName))
+                  : actions.openSettings
               }
             >
               <Settings2Icon className="size-3.5" />

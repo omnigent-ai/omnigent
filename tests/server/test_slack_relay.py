@@ -208,7 +208,7 @@ def test_slack_reply_tool_and_route_share_the_bot_message_limit() -> None:
 
 
 def test_reply_formatting() -> None:
-    project = SimpleNamespace(name="Payments Web")
+    project = SimpleNamespace(id="0f3c", name="Payments Web")
     text = render_reply(
         "See **this** [ticket](https://factory.example.com/t/1).",
         project=project,
@@ -218,7 +218,7 @@ def test_reply_formatting() -> None:
     )
     assert text.startswith("<@U1> See *this* <https://factory.example.com/t/1|ticket>.")
     footer = "#omni-reply-abc|via Payments Web · Lead>_"
-    assert text.endswith(f"_<https://factory.example.com/projects/Payments%20Web{footer}")
+    assert text.endswith(f"_<https://factory.example.com/projects/0f3c{footer}")
     assert slack_text("plain") == "plain"
     assert len(delivery_id("b", "1.2")) == 32 and delivery_id("b", "1.2") != delivery_id(
         "b", "1.3"

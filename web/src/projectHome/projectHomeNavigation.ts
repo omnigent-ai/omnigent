@@ -1,5 +1,6 @@
-export function projectHomePath(projectName: string): string {
-  return `/projects/${encodeURIComponent(projectName)}`;
+/** A project's board; *projectRef* is its ID, or a label-only project's name. */
+export function projectHomePath(projectRef: string): string {
+  return `/projects/${encodeURIComponent(projectRef)}`;
 }
 
 export function projectOrchestratorPath(
@@ -104,8 +105,11 @@ export function ticketPanelSearch(ticketId: string, search = new URLSearchParams
   return `?${next}`;
 }
 
-/** Resolve a project's board or orchestrator-panel route under any mount path. */
-export function projectNameFromHomePath(pathname: string): string | null {
+/**
+ * The project segment of a board or orchestrator-panel route under any mount path: the
+ * project's ID, or a name in older links. Resolve it with `resolveProjectRef`.
+ */
+export function projectRefFromHomePath(pathname: string): string | null {
   const match = /\/projects\/([^/]+)(?:\/orchestrator)?\/?$/.exec(pathname);
   if (!match) return null;
   try {

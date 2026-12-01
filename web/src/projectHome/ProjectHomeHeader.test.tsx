@@ -231,7 +231,7 @@ describe("ProjectHomeTitle", () => {
     const actions = within(header).getByRole("group", { name: "Project actions" });
     expect(within(actions).getByRole("link", { name: "Lead" })).toHaveAttribute(
       "href",
-      "/projects/Billing%20%26%20Payments/orchestrator",
+      "/projects/project-2/orchestrator",
     );
     // Sources sit in the view toolbar on desktop; New session in New ticket's menu.
     expect(within(actions).queryByRole("button", { name: "Connect source" })).toBeNull();
@@ -298,7 +298,7 @@ describe("ProjectHomeTitle", () => {
   it("opens the project's Rules page and offers only rename and delete in the overflow menu", () => {
     renderTitle();
     fireEvent.click(screen.getByRole("button", { name: "Project rules and settings" }));
-    expect(screen.getByTestId("location")).toHaveTextContent("/projects/Payments?tab=rules");
+    expect(screen.getByTestId("location")).toHaveTextContent("/projects/project-1?tab=rules");
     expect(mocks.actions.openSettings).not.toHaveBeenCalled();
 
     fireEvent.pointerDown(screen.getByRole("button", { name: "Project actions for Payments" }), {
@@ -326,7 +326,7 @@ describe("ProjectHomeTitle", () => {
     expect(screen.getByTestId("location")).not.toHaveTextContent("tab=rules");
   });
 
-  it("follows a rename to the new project home and leaves after a delete", () => {
+  it("keeps the project's ID link through a rename and leaves after a delete", () => {
     renderTitle();
     const [, , , onRenamed, onDeleted] = mocks.menuArgs as [
       unknown,
@@ -337,7 +337,7 @@ describe("ProjectHomeTitle", () => {
     ];
 
     act(() => onRenamed("Payments", "Billing & Payments"));
-    expect(screen.getByTestId("location")).toHaveTextContent("/projects/Billing%20%26%20Payments");
+    expect(screen.getByTestId("location")).toHaveTextContent("/projects/project-1");
 
     act(() => onDeleted());
     expect(screen.getByTestId("location")).toHaveTextContent(/^\/$/);
@@ -452,7 +452,7 @@ describe("ProjectNewSessionButton", () => {
     renderNavigation();
     expect(screen.getByRole("link", { name: "Lead" })).toHaveAttribute(
       "href",
-      "/projects/Billing%20%26%20Payments/orchestrator",
+      "/projects/project-2/orchestrator",
     );
     const newTicket = screen.getByRole("link", { name: "New ticket" });
     expect(newTicket).toHaveAttribute(

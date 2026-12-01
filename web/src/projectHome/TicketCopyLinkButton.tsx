@@ -11,15 +11,15 @@ import { getShareableTicketLink } from "@/lib/shareLink";
  * copying; when the clipboard is unavailable a popover offers the URL to copy by hand.
  */
 export function TicketCopyLinkButton({
-  projectName,
+  projectId,
   ticketId,
 }: {
-  projectName: string;
+  projectId: string;
   ticketId: string;
 }) {
   const rebasePath = useRebasePath();
   const { status, copy, reset } = useCopyLink();
-  const url = getShareableTicketLink(projectName, ticketId, rebasePath);
+  const url = getShareableTicketLink(projectId, ticketId, rebasePath);
   const label = status === "copied" ? "Copied" : "Copy URL";
 
   return (

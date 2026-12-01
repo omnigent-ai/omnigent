@@ -6,11 +6,12 @@ import hashlib
 import logging
 import re
 import time
-import urllib.parse
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+
+from omnigent.server.project_links import ticket_web_path
 
 if TYPE_CHECKING:
     from omnigent.entities import Project
@@ -149,7 +150,7 @@ def mention_message(
     author = "the project owner" if author_session_id is None else f"session `{author_session_id}`"
     excerpt = text if len(text) <= _COMMENT_EXCERPT_CHARS else text[:_COMMENT_EXCERPT_CHARS] + "…"
     quoted = "\n".join(f"> {line}" for line in excerpt.splitlines() or [""])
-    link = f"/projects/{urllib.parse.quote(project.name)}?ticket={ticket['id']}"
+    link = ticket_web_path(project.id, ticket["id"])
     if author_session_id is None:
         return (
             f'A person addressed you on ticket "{ticket["title"]}" (`{ticket["id"]}`):\n\n'

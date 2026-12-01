@@ -3262,7 +3262,7 @@ describe("Sidebar project sections", () => {
 
     expect(screen.queryByRole("link", { name: "New session in Customer X" })).toBeNull();
     const shortcut = screen.getByRole("link", { name: "New ticket in Customer X" });
-    expect(shortcut).toHaveAttribute("href", "/projects/Customer%20X?ticket=new");
+    expect(shortcut).toHaveAttribute("href", "/projects/p_Customer%20X?ticket=new");
     expect(shortcut).toHaveClass("hidden", "md:flex");
     fireEvent.pointerDown(screen.getByRole("button", { name: "Project actions for Customer X" }), {
       button: 0,

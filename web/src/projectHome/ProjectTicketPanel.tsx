@@ -544,7 +544,7 @@ function TicketDetails({
           <Panel
             title={ticket.title}
             heading={`Ticket · ${stages.find((stage) => stage.id === ticket.stage_id)?.name ?? ticket.stage_id}`}
-            actions={<TicketCopyLinkButton projectName={projectName} ticketId={ticketId} />}
+            actions={<TicketCopyLinkButton projectId={projectId} ticketId={ticketId} />}
             onClose={onClose}
             expanded={expanded}
             onExpandedChange={onExpandedChange}
@@ -733,7 +733,7 @@ function TicketDetails({
                 />
               )}
               <div className="space-y-1">
-                <TicketAgents projectId={projectId} projectName={projectName} ticket={ticket} />
+                <TicketAgents projectId={projectId} ticket={ticket} />
                 {ticket.requested_by && (
                   <p className="text-xs text-muted-foreground" data-testid="ticket-panel-requester">
                     Requested by{" "}

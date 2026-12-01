@@ -4,7 +4,18 @@ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useIsPhoneViewport } from "@/hooks/useIsPhoneViewport";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { isKeyOwningOverlayOpen } from "@/lib/hotkeys";
-import { useNavigate, useParams, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
+import {
+  Link,
+  useNavigate,
+  useParams,
+  useReplaceSearchParams,
+  useSearchParams,
+} from "@/lib/routing";
+import { Button } from "@/components/ui/button";
+import { Spinner } from "@/components/ui/spinner";
+import { useProjects, type ProjectSummary as ProjectListEntry } from "@/hooks/useConversations";
+import { useViewerId } from "@/hooks/useViewerId";
+import { projectRef, resolveProjectRef } from "@/projectHome/projectRoute";
 import { cn } from "@/lib/utils";
 import {
   projectNewSessionPath,
@@ -71,9 +82,110 @@ const SESSION_PANEL_MIN_WIDTH_PX = 360;
 
 /**
  * Tickets are the project home; the saved orchestrator can open beside them.
+ *
+ * The path names the project by ID; an older link by name still opens it, and moves to
+ * the ID once the name picks out one project.
  */
 export function ProjectHomePage({ orchestrator = false }: { orchestrator?: boolean }) {
-  const { projectName = "" } = useParams<{ projectName: string }>();
+  const { projectName: routeRef = "" } = useParams<{ projectName: string }>();
+  const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const projects = useProjects();
+  const match = projects.data ? resolveProjectRef(projects.data, routeRef) : null;
+  const routed = match?.kind === "found" ? match.project : null;
+  const redirectId = match?.kind === "found" && match.byName ? match.project.id : null;
+  const search = searchParams.size ? `?${searchParams}` : "";
+  useEffect(() => {
+    if (redirectId === null) return;
+    const suffix = orchestrator ? "/orchestrator" : "";
+    navigate(`${projectHomePath(redirectId)}${suffix}${search}`, { replace: true });
+  }, [redirectId, orchestrator, search, navigate]);
+
+  if (match?.kind === "ambiguous")
+    return <ProjectNameChooser name={routeRef} matches={match.matches} search={search} />;
+  if (match?.kind === "missing")
+    return projects.isFetching ? (
+      <div className="flex flex-1 items-center justify-center">
+        <Spinner aria-label="Loading project" />
+      </div>
+    ) : (
+      <ProjectNotFound />
+    );
+  return (
+    <ProjectHomeContent
+      orchestrator={orchestrator}
+      projectName={routed?.name ?? routeRef}
+      linkRef={routed ? projectRef(routed) : routeRef}
+    />
+  );
+}
+
+/** The project a link names doesn't exist, or isn't shared with the viewer. */
+function ProjectNotFound() {
+  return (
+    <div className="flex flex-1 items-center justify-center px-6">
+      <div className="flex max-w-sm flex-col items-center gap-3 text-center" role="alert">
+        <h1 className="font-medium text-foreground text-lg">Project not found</h1>
+        <p className="text-muted-foreground text-ui">
+          It may have been deleted, or it isn&apos;t shared with you. Ask its owner to add you.
+        </p>
+        <Button asChild variant="outline">
+          <Link to="/">Back to home</Link>
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/** An older link names a project by a name several of the viewer's projects share. */
+function ProjectNameChooser({
+  name,
+  matches,
+  search,
+}: {
+  name: string;
+  matches: readonly ProjectListEntry[];
+  search: string;
+}) {
+  const viewerId = useViewerId();
+  return (
+    <div className="flex flex-1 items-center justify-center px-6">
+      <div className="flex max-w-sm flex-col items-center gap-3 text-center">
+        <h1 className="font-medium text-foreground text-lg">
+          Several projects are called “{name}”
+        </h1>
+        <p className="text-muted-foreground text-ui">Choose the one this link is for.</p>
+        <ul className="flex w-full flex-col gap-2" data-testid="project-name-chooser">
+          {matches.map((project) => (
+            <li key={projectRef(project)}>
+              <Button asChild variant="outline" className="w-full justify-between">
+                <Link to={`${projectHomePath(projectRef(project))}${search}`}>
+                  <span className="truncate">{project.name}</span>
+                  <span className="text-muted-foreground">
+                    {project.owner_user_id == null || project.owner_user_id === viewerId
+                      ? "Yours"
+                      : `Owned by ${project.owner_user_id}`}
+                  </span>
+                </Link>
+              </Button>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </div>
+  );
+}
+
+function ProjectHomeContent({
+  orchestrator,
+  projectName,
+  linkRef,
+}: {
+  orchestrator: boolean;
+  projectName: string;
+  /** The path segment naming this project in links: its ID, or a label-only project's name. */
+  linkRef: string;
+}) {
   const navigate = useNavigate();
   const isMobile = useIsMobileViewport();
   const tickets = useProjectTicketsEnabled();
@@ -122,9 +234,9 @@ export function ProjectHomePage({ orchestrator = false }: { orchestrator?: boole
     next.delete("agent");
     next.delete("view");
     if (orchestrator) {
-      navigate(`${projectHomePath(projectName)}${next.size ? `?${next}` : ""}`, { replace: true });
+      navigate(`${projectHomePath(linkRef)}${next.size ? `?${next}` : ""}`, { replace: true });
     } else replaceSearchParams(next);
-  }, [searchParams, replaceSearchParams, orchestrator, navigate, projectName]);
+  }, [searchParams, replaceSearchParams, orchestrator, navigate, linkRef]);
   const { panelWidth, handleProps } = useResizablePanel(
     hasPanel,
     SESSION_PANEL_DEFAULT_WIDTH_VW,
@@ -189,7 +301,7 @@ export function ProjectHomePage({ orchestrator = false }: { orchestrator?: boole
     else if (nextView === "files") next.set(PROJECT_TAB_PARAM, PROJECT_FILES_TAB);
     else if (nextView === "rules") next.set(PROJECT_TAB_PARAM, PROJECT_RULES_TAB);
     else next.delete(PROJECT_TAB_PARAM);
-    navigate(`${projectHomePath(projectName)}${next.size ? `?${next}` : ""}`);
+    navigate(`${projectHomePath(linkRef)}${next.size ? `?${next}` : ""}`);
   };
 
   // Ticket boards reuse the session board's search store, so each project starts empty.

@@ -372,7 +372,7 @@ import { MAIN_CANVAS_ID } from "@/canvas/canvasLayout";
 import { CANVAS_QUERY_PARAM, canvasLocation, isCanvasPathname } from "@/canvas/canvasNavigation";
 import {
   projectHomePath,
-  projectNameFromHomePath,
+  projectRefFromHomePath,
   ticketPanelSearch,
 } from "@/projectHome/projectHomeNavigation";
 import { useProjectTicketsEnabled } from "@/projectHome/useProjectTickets";
@@ -621,7 +621,8 @@ function useActiveNavItem(): {
   isUsagePage: boolean;
   activeExtensionPageId: string | null;
   newSessionProjectName: string | null;
-  projectHomeName: string | null;
+  /** The open project home's path segment: its ID, or a name in older links. */
+  projectHomeRef: string | null;
 } {
   const { conversationId: activeConversationId, gridId } = useParams<{
     conversationId: string;
@@ -647,11 +648,11 @@ function useActiveNavItem(): {
   const activeExtensionPageId =
     resolveExtensionPageFromPath(extensions, location.pathname)?.page.id ?? null;
   const projectKanban = useProjectKanbanEnabled();
-  const projectHomeName =
-    !isExtensionRoute && projectKanban ? projectNameFromHomePath(location.pathname) : null;
+  const projectHomeRef =
+    !isExtensionRoute && projectKanban ? projectRefFromHomePath(location.pathname) : null;
   const isNewSessionRoute =
     activeConversationId == null &&
-    projectHomeName == null &&
+    projectHomeRef == null &&
     (gridId == null || !isFeatureEnabled(serverInfo, "grid_sessions_display_ui")) &&
     !isInboxPage &&
     !isCanvasPage &&
@@ -677,7 +678,7 @@ function useActiveNavItem(): {
     isUsagePage,
     activeExtensionPageId,
     newSessionProjectName,
-    projectHomeName,
+    projectHomeRef,
   };
 }
 
@@ -983,12 +984,12 @@ function SidebarImpl({
     isUsagePage,
     activeExtensionPageId,
     newSessionProjectName,
-    projectHomeName,
+    projectHomeRef,
   } = useActiveNavItem();
   const navigate = useNavigate();
   const projectKanban = useProjectKanbanEnabled();
-  const openProjectHome = useStableCallback((projectName: string) => {
-    if (projectName !== projectHomeName) navigate(projectHomePath(projectName));
+  const openProjectHome = useStableCallback((projectRef: string) => {
+    if (projectRef !== projectHomeRef) navigate(projectHomePath(projectRef));
     if (isMobileViewport() && !isSideBySideSidebarViewport()) onClose();
   });
   const automationsEnabled = useAutomationsEnabled();
@@ -1660,7 +1661,7 @@ function SidebarImpl({
                     onRowClick={onNavClick}
                     searchQuery=""
                     newSessionProjectName={newSessionProjectName}
-                    projectHomeName={projectHomeName}
+                    projectHomeRef={projectHomeRef}
                     onOpenProjectHome={projectKanban ? openProjectHome : undefined}
                     activeTab={availableTab}
                     onActiveTabChange={switchTab}
@@ -2180,6 +2181,7 @@ function ProjectFolder({
           placeholder ? undefined : (
             <ProjectFolderActions
               projectName={name}
+              projectRef={projectId ?? name}
               onNavigate={onRowClick}
               actions={orderedMenuActions}
             />
@@ -2307,10 +2309,10 @@ interface ConversationListProps {
   searchQuery: string;
   /** Project selected on the new-session composer route, if any. */
   newSessionProjectName: string | null;
-  /** Project whose home page is open, if any. */
-  projectHomeName: string | null;
-  /** Opens a project's home; when set, clicking a project row opens it instead of toggling. */
-  onOpenProjectHome?: (projectName: string) => void;
+  /** The open project home's path segment (its ID, or a name in older links), if any. */
+  projectHomeRef: string | null;
+  /** Opens a project's home by ID or name; when set, clicking a row opens it instead of toggling. */
+  onOpenProjectHome?: (projectRef: string) => void;
   activeTab: SidebarTab;
   onActiveTabChange: (tab: SidebarTab) => void;
   /** Multi-user server; gates the "Shared" filter option. */
@@ -2354,7 +2356,7 @@ function ConversationList({
   onRowClick,
   searchQuery,
   newSessionProjectName,
-  projectHomeName,
+  projectHomeRef,
   onOpenProjectHome,
   activeTab,
   onActiveTabChange,
@@ -3804,7 +3806,7 @@ function ConversationList({
                           const index = projects.findIndex((p) => p.name === group.name);
                           return (
                             <ProjectFolder
-                              key={group.name}
+                              key={group.id ?? group.name}
                               placeholder={group.placeholder}
                               includeSharedRuns={includeSharedRuns}
                               ordering={{
@@ -3836,11 +3838,13 @@ function ConversationList({
                               activeConversationId={displayedActiveId}
                               expanded={expandedProjects.includes(group.name)}
                               active={newSessionProjectName === group.name}
-                              homeActive={projectHomeName === group.name}
+                              homeActive={
+                                projectHomeRef === group.id || projectHomeRef === group.name
+                              }
                               onToggleCollapsed={() => toggleProjectExpanded(group.name)}
                               onActivate={
                                 onOpenProjectHome && !group.placeholder
-                                  ? () => onOpenProjectHome(group.name)
+                                  ? () => onOpenProjectHome(group.id ?? group.name)
                                   : undefined
                               }
                               collapsedFamilies={collapsedFamilies}
@@ -5189,46 +5193,46 @@ function ConversationSection({
                   <ul ref={ref} className={cn("flex flex-col gap-px", indentRows && "pl-6")}>
                     {groupRows.map((conv) => (
                       <Fragment key={nestedSessionSidebarKey(conv.id)}>
-                      <ConversationRow
-                        conversation={conv}
-                        familyIndented={isNestedFamilyRow(conv)}
-                        familyNestedCount={familyNestedCount(conv)}
-                        familyParentTitle={familyParentTitle(conv)}
-                        familyExpanded={familyExpandedState(conv)}
-                        onToggleFamily={() => onToggleFamily(conv.family!.id)}
-                        isActive={
-                          conv.id === activeConversationId ||
-                          !!conv.nested_draft_source_id ||
-                          conv.project_draft_name !== undefined
-                        }
-                        inActiveGrid={gridMembers.has(conv.id)}
-                        gridSelected={conv.id === grids?.selectedSessionId}
-                        gridsEnabled={grids?.enabled ?? false}
-                        isPinned={isSessionPinned(conv, new Set(pinnedConversationIds))}
-                        shortcutSlot={sessionShortcutSlots?.get(conv.id)}
-                        onClick={onRowClick}
-                        onTogglePinned={onTogglePinned}
-                        selectionMode={selectionMode}
-                        isSelected={selectedIds.has(conv.id)}
-                        onToggleSelected={onToggleSelected}
-                        onProjectAssigned={onProjectAssigned}
-                        reorderGroup={isNestedFamilyRow(conv) ? undefined : reorderGroup}
-                        previousId={reorderNeighbour(
-                          groupReorderRows[groupReorderRows.indexOf(conv) - 1],
-                        )}
-                        nextId={reorderNeighbour(
-                          groupReorderRows[groupReorderRows.indexOf(conv) + 1],
-                        )}
-                        reorderIndex={reorderGroup ? groupReorderRows.indexOf(conv) : undefined}
-                      />
-                      {roleBranches?.has(conv.id) && (
-                        <SidebarBranchRows
-                          role={roleBranches.get(conv.id)!.role}
-                          branches={roleBranches.get(conv.id)!.branches}
-                          activeConversationId={activeConversationId}
+                        <ConversationRow
+                          conversation={conv}
+                          familyIndented={isNestedFamilyRow(conv)}
+                          familyNestedCount={familyNestedCount(conv)}
+                          familyParentTitle={familyParentTitle(conv)}
+                          familyExpanded={familyExpandedState(conv)}
+                          onToggleFamily={() => onToggleFamily(conv.family!.id)}
+                          isActive={
+                            conv.id === activeConversationId ||
+                            !!conv.nested_draft_source_id ||
+                            conv.project_draft_name !== undefined
+                          }
+                          inActiveGrid={gridMembers.has(conv.id)}
+                          gridSelected={conv.id === grids?.selectedSessionId}
+                          gridsEnabled={grids?.enabled ?? false}
+                          isPinned={isSessionPinned(conv, new Set(pinnedConversationIds))}
+                          shortcutSlot={sessionShortcutSlots?.get(conv.id)}
                           onClick={onRowClick}
+                          onTogglePinned={onTogglePinned}
+                          selectionMode={selectionMode}
+                          isSelected={selectedIds.has(conv.id)}
+                          onToggleSelected={onToggleSelected}
+                          onProjectAssigned={onProjectAssigned}
+                          reorderGroup={isNestedFamilyRow(conv) ? undefined : reorderGroup}
+                          previousId={reorderNeighbour(
+                            groupReorderRows[groupReorderRows.indexOf(conv) - 1],
+                          )}
+                          nextId={reorderNeighbour(
+                            groupReorderRows[groupReorderRows.indexOf(conv) + 1],
+                          )}
+                          reorderIndex={reorderGroup ? groupReorderRows.indexOf(conv) : undefined}
                         />
-                      )}
+                        {roleBranches?.has(conv.id) && (
+                          <SidebarBranchRows
+                            role={roleBranches.get(conv.id)!.role}
+                            branches={roleBranches.get(conv.id)!.branches}
+                            activeConversationId={activeConversationId}
+                            onClick={onRowClick}
+                          />
+                        )}
                       </Fragment>
                     ))}
                   </ul>
@@ -7287,10 +7291,13 @@ export function ProjectNewSessionButton({
 
 function ProjectFolderActions({
   projectName,
+  projectRef,
   onNavigate,
   actions,
 }: {
   projectName: string;
+  /** The project's ID, or a label-only project's name. */
+  projectRef: string;
   onNavigate: (e: MouseEvent<HTMLAnchorElement>) => void;
   actions: ProjectFolderMenuActions;
 }) {
@@ -7311,7 +7318,7 @@ function ProjectFolderActions({
             <Link
               to={
                 tickets
-                  ? `${projectHomePath(projectName)}${ticketPanelSearch("new")}`
+                  ? `${projectHomePath(projectRef)}${ticketPanelSearch("new")}`
                   : `/?project=${encodeURIComponent(projectName)}`
               }
               onClick={(e) => {

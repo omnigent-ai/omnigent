@@ -6,6 +6,7 @@ import { ProjectHomePage } from "./ProjectHomePage";
 import { resetSharedWidthStoreForTesting } from "@/hooks/useResizablePanel";
 import { writePanelSizePreference } from "@/lib/panelSizePreferences";
 import { useProjectComposerStore } from "@/projectHome/ProjectHomeHeader";
+import type { ProjectSummary } from "@/hooks/useConversations";
 
 const mocks = vi.hoisted(() => ({ isMobile: false, ticketsEnabled: false }));
 const originalInnerWidth = window.innerWidth;
@@ -109,9 +110,10 @@ function LocationProbe() {
   return <output data-testid="location">{`${location.pathname}${location.search}`}</output>;
 }
 
-function renderPage(entry: string) {
+function renderPage(entry: string, projects?: ProjectSummary[]) {
   // The page reads project data through React Query, as in the app.
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  if (projects) client.setQueryData(["projects"], projects);
   render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[entry]}>
@@ -364,4 +366,50 @@ describe("ProjectHomePage session navigation", () => {
       expect(screen.queryByRole("link", { name: "Back to ticket" })).toBeNull();
     },
   );
+});
+
+describe("ProjectHomePage links by project ID", () => {
+  const solo = { id: "c".repeat(32), name: "Solo" };
+  const mine = { id: "a".repeat(32), name: "Same", owner_user_id: null };
+  const theirs = { id: "b".repeat(32), name: "Same", owner_user_id: "ann@example.com" };
+  const projects = [solo, mine, theirs];
+
+  afterEach(() => cleanup());
+
+  it("moves an older name link to the project's ID, keeping the open ticket", () => {
+    mocks.ticketsEnabled = true;
+    renderPage("/projects/Solo?ticket=ticket-1", projects);
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      `/projects/${solo.id}?ticket=ticket-1`,
+    );
+    expect(screen.getByRole("button", { name: "Close ticket ticket-1" })).toBeInTheDocument();
+  });
+
+  it("asks which project a name several projects share means", () => {
+    mocks.ticketsEnabled = true;
+    renderPage("/projects/Same?ticket=ticket-1", projects);
+    const chooser = screen.getByTestId("project-name-chooser");
+    const links = within(chooser).getAllByRole("link");
+    expect(links.map((link) => link.getAttribute("href"))).toEqual([
+      `/projects/${mine.id}?ticket=ticket-1`,
+      `/projects/${theirs.id}?ticket=ticket-1`,
+    ]);
+    expect(links.map((link) => link.textContent)).toEqual([
+      "SameYours",
+      "SameOwned by ann@example.com",
+    ]);
+    expect(screen.queryByTestId("ticket-board")).toBeNull();
+    fireEvent.click(links[1]);
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      `/projects/${theirs.id}?ticket=ticket-1`,
+    );
+    expect(screen.getByTestId("ticket-board")).toBeInTheDocument();
+  });
+
+  it("says a project isn't there instead of showing an empty board", () => {
+    mocks.ticketsEnabled = true;
+    renderPage(`/projects/${"d".repeat(32)}?ticket=ticket-1`, projects);
+    expect(screen.getByRole("alert")).toHaveTextContent("Project not found");
+    expect(screen.queryByTestId("ticket-board")).toBeNull();
+  });
 });

@@ -40,6 +40,9 @@ vi.mock("@/pages/ProjectHomePage", () => ({
   ),
 }));
 vi.mock("@/pages/NotFoundPage", () => ({ NotFoundPage: () => <div>not found</div> }));
+vi.mock("@/hooks/useConversations", () => ({
+  useProjects: () => ({ data: [{ id: "a".repeat(32), name: "My Project" }] }),
+}));
 vi.mock("@/pages/UsagePage", () => ({ UsagePage: () => <div>usage page</div> }));
 vi.mock("@/pages/TaskDetailPage", () => ({ TaskDetailPage: () => <div>task detail page</div> }));
 vi.mock("@/pages/WorkflowsPage", () => ({ WorkflowsPage: () => <div>workflows page</div> }));
@@ -301,6 +304,11 @@ describe("Project home route", () => {
     renderRoute("/projects/My%20Project", { project_kanban: true });
     expect(await screen.findByTestId("chat-location")).toHaveTextContent("/?project=My%20Project");
     expect(screen.queryByText("project home page")).toBeNull();
+    cleanup();
+
+    // A link by ID opens the composer under the project's name.
+    renderRoute(`/projects/${"a".repeat(32)}`, { project_kanban: true });
+    expect(await screen.findByTestId("chat-location")).toHaveTextContent("/?project=My%20Project");
   });
 
   it.each(["true", "false"])(

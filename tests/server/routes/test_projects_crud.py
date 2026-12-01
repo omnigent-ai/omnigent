@@ -997,9 +997,14 @@ async def test_session_projects_unions_first_class_and_labels(
     resp = await project_client.get("/v1/sessions/projects")
     assert resp.status_code == 200
     assert resp.json() == [
-        {"id": both["id"], "name": "Both", "icon": None},
-        {"id": empty["id"], "name": "Empty FC", "icon": None},
-        {"id": None, "name": "Label Only", "icon": None},
+        {"id": both["id"], "name": "Both", "icon": None, "owner_user_id": both["owner_user_id"]},
+        {
+            "id": empty["id"],
+            "name": "Empty FC",
+            "icon": None,
+            "owner_user_id": empty["owner_user_id"],
+        },
+        {"id": None, "name": "Label Only", "icon": None, "owner_user_id": None},
     ]
 
 
@@ -1021,8 +1026,13 @@ async def test_session_projects_surfaces_config_icon(
     resp = await project_client.get("/v1/sessions/projects")
     assert resp.status_code == 200
     assert resp.json() == [
-        {"id": fire["id"], "name": "Fire", "icon": "🔥"},
-        {"id": plain["id"], "name": "Plain", "icon": None},
+        {"id": fire["id"], "name": "Fire", "icon": "🔥", "owner_user_id": fire["owner_user_id"]},
+        {
+            "id": plain["id"],
+            "name": "Plain",
+            "icon": None,
+            "owner_user_id": plain["owner_user_id"],
+        },
     ]
 
 

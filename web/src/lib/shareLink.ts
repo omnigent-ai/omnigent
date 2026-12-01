@@ -36,26 +36,27 @@ export function getShareableSessionLink(
  * so embedded hosts and base-path deployments get a link others can open.
  */
 export function getShareableProjectLink(
-  projectName: string,
+  projectRef: string,
   rebasePath: (path: string) => string,
 ): string {
-  return shareableLink(rebasePath(projectPath(projectName)));
+  return shareableLink(rebasePath(projectPath(projectRef)));
 }
 
 /** The absolute URL that opens a project's board with one ticket's detail panel. */
 export function getShareableTicketLink(
-  projectName: string,
+  projectRef: string,
   ticketId: string,
   rebasePath: (path: string) => string,
 ): string {
   return shareableLink(
-    rebasePath(projectPath(projectName)),
+    rebasePath(projectPath(projectRef)),
     new URLSearchParams({ ticket: ticketId }),
   );
 }
 
-function projectPath(projectName: string): string {
-  return `/projects/${encodeURIComponent(projectName)}`;
+/** *projectRef* is the project's ID, or a label-only project's name. */
+function projectPath(projectRef: string): string {
+  return `/projects/${encodeURIComponent(projectRef)}`;
 }
 
 /**

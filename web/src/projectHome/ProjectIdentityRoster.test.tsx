@@ -108,6 +108,8 @@ describe("ProjectIdentityRoster side chat", () => {
       </QueryClientProvider>,
     );
     fireEvent.click(screen.getByRole("button", { name: "Talk to Reviewer" }));
-    expect(await screen.findByText("/projects/P?tickets=a&persona=s-reviewer")).toBeInTheDocument();
+    expect(
+      await screen.findByText("/projects/p1?tickets=a&persona=s-reviewer"),
+    ).toBeInTheDocument();
   });
 });

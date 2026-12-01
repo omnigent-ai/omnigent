@@ -10,6 +10,8 @@ import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import { Outlet, useLocation, useNavigate, useParams } from "@/lib/routing";
 import { isFeatureEnabled, type FeatureKey } from "@/lib/capabilities";
 import { useProjectKanbanBoardPreference } from "@/lib/projectKanbanPreferences";
+import { useProjects } from "@/hooks/useConversations";
+import { useRoutedProject } from "@/projectHome/projectRoute";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { AppShell } from "@/shell/AppShell";
 import { ExtensionPageRoute } from "@/extensions/ExtensionPageRoute";
@@ -105,12 +107,16 @@ function FeatureGatedPage({ feature, children }: { feature: FeatureKey; children
 // With the board turned off in Settings, a project link opens that project's composer.
 function ProjectHomeRoute({ orchestrator = false }: { orchestrator?: boolean }) {
   const boardEnabled = useProjectKanbanBoardPreference();
-  const { projectName = "" } = useParams<{ projectName: string }>();
+  const { projectName: projectRef = "" } = useParams<{ projectName: string }>();
+  // The composer filters by name; the path names the project by ID.
+  const routed = useRoutedProject();
+  const projectsLoaded = useProjects().data !== undefined;
+  const projectName = routed?.name ?? projectRef;
   const navigate = useNavigate();
   useEffect(() => {
-    if (!boardEnabled && !orchestrator)
+    if (!boardEnabled && !orchestrator && projectsLoaded)
       navigate(`/?project=${encodeURIComponent(projectName)}`, { replace: true });
-  }, [boardEnabled, navigate, projectName, orchestrator]);
+  }, [boardEnabled, navigate, projectName, orchestrator, projectsLoaded]);
   return boardEnabled || orchestrator ? <ProjectHomePage orchestrator={orchestrator} /> : null;
 }
 

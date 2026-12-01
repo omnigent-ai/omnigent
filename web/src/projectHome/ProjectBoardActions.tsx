@@ -47,7 +47,9 @@ export function ProjectBoardActions({
   const { projectId, projects } = useTicketProject(projectName);
   const leadRemoved = useProjectRecord(projectId).data?.lead_removed;
   const rosterReady = !projects.isLoading && !projects.isError && projectId !== null;
-  const leadPath = leadRemoved ? undefined : projectOrchestratorPath(projectName, search);
+  const leadPath = leadRemoved
+    ? undefined
+    : projectOrchestratorPath(projectId ?? projectName, search);
   // The Lead is drawn like every other persona, by its own name.
   const leadName =
     useProjectIdentities(projectId).data?.find((identity) => identity.builtin)?.name ?? "Lead";

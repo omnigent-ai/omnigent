@@ -143,7 +143,7 @@ describe("InsightsPage", () => {
     renderPage();
     const table = await screen.findByRole("region", { name: "By project" });
     const link = within(table).getByRole("link", { name: "Alpha" });
-    expect(link.getAttribute("href")).toBe("/projects/Alpha?tab=summary");
+    expect(link.getAttribute("href")).toBe("/projects/alpha?tab=summary");
     expect(within(table).getAllByText("2 of 3")).toHaveLength(2);
     expect(telemetryApi.getTelemetryOverview).toHaveBeenCalledWith("30d", expect.anything());
     await userEvent.click(screen.getByRole("button", { name: "7 days" }));

@@ -2325,6 +2325,8 @@ export interface ProjectSummary {
   /** Chosen emoji icon (a unicode grapheme), or null/absent for the default
       folder glyph. Sourced from the project's `config.icon`. */
   icon?: string | null;
+  /** Owner of a first-class project, telling same-named projects apart. */
+  owner_user_id?: string | null;
 }
 
 /**

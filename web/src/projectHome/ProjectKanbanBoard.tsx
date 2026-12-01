@@ -44,13 +44,9 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import {
-  useMoveToProject,
-  useProjectSessions,
-  useProjects,
-  type Conversation,
-} from "@/hooks/useConversations";
+import { useMoveToProject, useProjectSessions, type Conversation } from "@/hooks/useConversations";
 import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
+import { useProjectIdForName } from "@/projectHome/projectRoute";
 import { useHosts, type Host } from "@/hooks/useHosts";
 import { getSessionState } from "@/hooks/useSessionState";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
@@ -184,8 +180,7 @@ export function ProjectKanbanBoard({
 }) {
   const viewerId = useViewerId();
   const isMobile = useIsMobileViewport();
-  const { data: projects } = useProjects();
-  const projectId = projects?.find((project) => project.name === projectName)?.id ?? null;
+  const projectId = useProjectIdForName(projectName);
   const query = useProjectSessions(projectName, true);
   const loaded = useOptionalLoadedConversations();
   // Read marks and drafts live outside the query cache; re-render when they change.

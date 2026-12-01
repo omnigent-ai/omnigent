@@ -485,7 +485,7 @@ export function NewProjectButton({
             serverInfo.project_tickets === true &&
             isFeatureEnabled(serverInfo, "project_kanban")
           ) {
-            navigate(projectOrchestratorPath(project.name));
+            navigate(projectOrchestratorPath(project.id));
           }
         },
         onError: (error) => {

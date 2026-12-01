@@ -327,6 +327,22 @@ def test_owner_can_file_own_session_into_own_project(db_uri: str) -> None:
     assert [s["id"] for s in listed.json()["data"]] == [conv_id]
 
 
+def test_a_shared_project_lists_beside_a_same_named_one_of_your_own(db_uri: str) -> None:
+    """Two projects may share a name; the list keeps both, told apart by ID and owner."""
+    client = TestClient(_multi_user_app(db_uri))
+    shared = client.post("/v1/projects", json={"name": "Same"}, headers=_hdr(ALICE)).json()
+    client.post(f"/v1/projects/{shared['id']}/shares", json={"user_id": BOB}, headers=_hdr(ALICE))
+    own = client.post("/v1/projects", json={"name": "Same"}, headers=_hdr(BOB)).json()
+
+    listed = client.get("/v1/sessions/projects", headers=_hdr(BOB)).json()
+    assert sorted((entry["id"], entry["owner_user_id"]) for entry in listed) == sorted(
+        [(shared["id"], ALICE), (own["id"], BOB)]
+    )
+    assert {entry["name"] for entry in listed} == {"Same"}
+    alice_sees = client.get("/v1/sessions/projects", headers=_hdr(ALICE)).json()
+    assert [entry["id"] for entry in alice_sees] == [shared["id"]]
+
+
 def test_cannot_file_into_another_owners_project(db_uri: str) -> None:
     """Alice owns the session but the target project is Bob's — rejected 404,
     and the session stays unfiled."""

@@ -6,12 +6,12 @@ import { TicketCopyLinkButton } from "./TicketCopyLinkButton";
 
 vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn() }));
 
-const ticketUrl = `${window.location.origin}/projects/Demo%20board?ticket=tkt_1`;
+const ticketUrl = `${window.location.origin}/projects/proj_1?ticket=tkt_1`;
 
 function renderButton() {
   return render(
     <TooltipProvider>
-      <TicketCopyLinkButton projectName="Demo board" ticketId="tkt_1" />
+      <TicketCopyLinkButton projectId="proj_1" ticketId="tkt_1" />
     </TooltipProvider>,
   );
 }

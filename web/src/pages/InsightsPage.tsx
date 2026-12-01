@@ -160,7 +160,7 @@ function ByProjectTable({ projects }: { projects: ProjectTelemetry[] }) {
                 <tr key={project.project_id}>
                   <th scope="row" className="px-3 py-2 text-left font-normal">
                     <Link
-                      to={`${projectHomePath(project.project_name)}?${PROJECT_TAB_PARAM}=${PROJECT_SUMMARY_TAB}`}
+                      to={`${projectHomePath(project.project_id)}?${PROJECT_TAB_PARAM}=${PROJECT_SUMMARY_TAB}`}
                       className="underline-offset-4 hover:underline"
                     >
                       {project.project_name}

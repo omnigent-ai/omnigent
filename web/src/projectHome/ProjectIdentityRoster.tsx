@@ -52,7 +52,7 @@ export function ProjectIdentityRoster({
     onSuccess: ({ session_id }) => {
       void client.invalidateQueries({ queryKey: projectIdentitiesKey(projectId) });
       // Open beside the board, like the Lead, rather than leaving the project.
-      navigate(personaPanelPath(projectName, session_id, search));
+      navigate(personaPanelPath(projectId ?? projectName, session_id, search));
     },
     onError: () => void client.invalidateQueries({ queryKey: projectIdentitiesKey(projectId) }),
   });

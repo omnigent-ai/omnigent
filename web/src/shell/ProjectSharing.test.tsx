@@ -15,7 +15,7 @@ vi.mock("@/lib/projectsApi", () => ({
 }));
 vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn() }));
 
-const projectUrl = `${window.location.origin}/projects/Demo%20board`;
+const projectUrl = `${window.location.origin}/projects/proj_1`;
 
 function renderSection() {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });

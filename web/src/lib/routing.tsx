@@ -38,6 +38,7 @@ import {
   type NavigateOptions,
   Outlet as RROutlet,
   type To,
+  useInRouterContext as useRRInRouterContext,
   useLocation as useRRLocation,
   useNavigate as useRRNavigate,
   useNavigationType as useRRNavigationType,
@@ -205,6 +206,15 @@ export const useSearchParams: typeof useRRSearchParams = (defaultInit) =>
   useRouting().useSearchParams(defaultInit);
 
 export const useLocation: typeof useRRLocation = () => useRouting().useLocation();
+
+/** The current pathname, or `null` for a component rendered outside any router. */
+export function usePathnameIfRouted(): string | null {
+  const provided = useContext(RoutingContext);
+  const inRouter = useRRInRouterContext();
+  // Fixed for a component's lifetime, so the location hook runs on every render or on none.
+  if (provided === null && !inRouter) return null;
+  return (provided ?? reactRouterRouting).useLocation().pathname;
+}
 export const useNavigationType: typeof useRRNavigationType = () => useRouting().useNavigationType();
 
 /** Replace this page's query without host navigation, which may reload the app. */
