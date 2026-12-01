@@ -254,7 +254,8 @@ def test_startup_recovers_an_interrupted_pricing_reference_upgrade(
 
     baseline_revision = None
     try:
-        # Keep unrelated schema branches applied while isolating this upgrade.
+        # Unmerge first, then remove only the pricing branch.
+        _migrate(db_uri, engine, "downgrade", _REVISION)
         _migrate(db_uri, engine, "downgrade", f"{_REVISION}@-1")
         baseline_revision = _get_current_db_revision(engine)
         assert isinstance(baseline_revision, str)
@@ -343,6 +344,7 @@ def test_startup_preserves_an_incompatible_existing_pricing_reference(
 ) -> None:
     engine = get_or_create_engine(db_uri)
     head = _get_head_db_revision(db_uri)
+    _migrate(db_uri, engine, "downgrade", _REVISION)
     _migrate(db_uri, engine, "downgrade", f"{_REVISION}@-1")
     baseline_revision = _get_current_db_revision(engine)
     assert isinstance(baseline_revision, str)
