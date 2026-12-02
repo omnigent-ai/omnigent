@@ -192,8 +192,7 @@ async def test_worker_is_filed_in_the_project_of_the_session_that_started_it(
         assert response.status_code == 201, response.text
         sender = response.json()
         child = SqlAlchemyConversationStore(db_uri).get_conversation(sender["id"])
-        if factory:
-            assert child.project_id == project_id
+        assert child.project_id is None
         assert child.workspace != "/project-default"
         assert child.git_branch is None
     worker_id = await _start_worker(
@@ -219,8 +218,7 @@ async def test_worker_is_filed_in_the_project_of_the_session_that_started_it(
         from tests.server.integration.test_sessions_permissions import _register_online_host
 
         store = SqlAlchemyConversationStore(db_uri)
-        # A human-created child may have no direct filing; its parent supplies the scope.
-        store.set_conversation_project(sender["id"], None)
+        assert store.get_conversation(sender["id"]).project_id is None
         host_id = uuid.uuid4().hex
         _register_online_host(auth_app, host_id, "alice")
         monkeypatch.setattr(
@@ -248,6 +246,23 @@ async def test_worker_is_filed_in_the_project_of_the_session_that_started_it(
             headers={ORCHESTRATION_SOURCE_HEADER: sender["id"]},
         )
         assert changed.status_code == 200, changed.text
+
+    if factory and filed and child_sender:
+        for key in runner_headers or {}:
+            auth_client.headers.pop(key, None)
+        auth_client.headers.pop(ORCHESTRATION_SOURCE_HEADER, None)
+        moved_project = await _project(auth_client, "Moved")
+        await _file(auth_client, db_uri, source["id"], moved_project)
+        auth_client.headers.update(runner_headers or {})
+        changed = await auth_client.patch(
+            f"/v1/sessions/{sender['id']}",
+            json={"title": "Follow the parent"},
+            headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
+        )
+        assert changed.status_code == 200, changed.text
+        child = SqlAlchemyConversationStore(db_uri).get_conversation(sender["id"])
+        assert child.project_id is None
+        assert child.title == "Follow the parent"
 
 
 async def test_worker_handles_unavailable_source_project(
