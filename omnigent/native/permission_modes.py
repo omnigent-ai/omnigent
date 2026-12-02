@@ -68,6 +68,40 @@ APPROVAL_SKIPPING_PERMISSION_MODES: frozenset[str] = frozenset(
 )
 
 
+# Launch flags that start a native CLI without an approval gate. Codex's full bypass is
+# what spec-derived args emit for ``yolo``.
+APPROVAL_SKIPPING_LAUNCH_ARGS: tuple[tuple[str, ...], ...] = (
+    *(
+        tuple(args)
+        for modes in PERMISSION_LAUNCH_ARGS.values()
+        for mode, args in modes.items()
+        if mode in APPROVAL_SKIPPING_PERMISSION_MODES and args
+    ),
+    ("--dangerously-skip-permissions",),
+    ("--dangerously-bypass-approvals-and-sandbox",),
+    ("--ask-for-approval", "never"),
+)
+
+
+def approval_skipping_launch_flag(launch_args: list[str] | tuple[str, ...]) -> str | None:
+    """The first flag in *launch_args* that starts a native CLI without an approval gate.
+
+    :param launch_args: A session's CLI args, e.g. ``["--permission-mode", "auto"]``.
+    :returns: The matched flag, e.g. ``"--dangerously-skip-permissions"``, or ``None``.
+    """
+    args = list(launch_args)
+    for needle in APPROVAL_SKIPPING_LAUNCH_ARGS:
+        width = len(needle)
+        if any(tuple(args[i : i + width]) == needle for i in range(len(args) - width + 1)):
+            return " ".join(needle)
+    return None
+
+
+def launch_args_skip_approval(launch_args: list[str] | tuple[str, ...]) -> bool:
+    """Whether *launch_args* start a native CLI without an approval gate."""
+    return approval_skipping_launch_flag(launch_args) is not None
+
+
 # Modes in which a person approves what the harness asks about before it runs. Every
 # other mode, an unknown one included, may act with no person in the loop: it skips
 # approval, lets a classifier or reviewer approve, or runs some actions unasked.

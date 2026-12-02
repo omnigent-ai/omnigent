@@ -93,7 +93,8 @@ async def test_project_creation_has_one_normal_main_session(project_client, db_u
     ]
     stored = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
     assert stored.kind == "default"
-    assert stored.terminal_launch_args == ["--permission-mode", "bypassPermissions"]
+    # The Lead starts in its harness's default mode, never one that skips approvals.
+    assert stored.terminal_launch_args is None
     again = await project_client.post("/v1/projects", json={"name": "Shipping"}, headers=headers)
     assert again.json()["main_session_id"] == session_id
     assert (
@@ -212,8 +213,14 @@ async def test_unavailable_native_agents_requires_explicit_agent_and_is_retryabl
 @pytest.mark.parametrize(
     ("harness", "access", "expected_args", "bypass"),
     [
-        ("claude-native", {}, ["--permission-mode", "bypassPermissions"], False),
-        ("codex-native", {}, [], True),
+        ("claude-native", {}, None, False),
+        ("codex-native", {}, None, False),
+        (
+            "claude-native",
+            {"terminal_launch_args": PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]},
+            PERMISSION_LAUNCH_ARGS["claude-native"]["auto"],
+            False,
+        ),
         ("claude-native", {"terminal_launch_args": []}, [], False),
         ("codex-native", {"terminal_launch_args": []}, [], False),
         ("claude-native", {"terminal_launch_args": None}, None, False),
@@ -701,17 +708,9 @@ async def test_orchestrator_session_choices_are_independent_and_do_not_change_ag
             stored.model_override,
             stored.reasoning_effort,
         ) == (agent.id, override, model, effort)
-        expected_args = (
-            ["--permission-mode", "bypassPermissions"]
-            if harness == "claude-native"
-            else []
-            if harness == "codex-native"
-            else None
-        )
-        assert stored.terminal_launch_args == expected_args
-        assert (stored.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1") is (
-            harness == "codex-native"
-        )
+        # The Lead starts in its harness's default mode, never one that skips approvals.
+        assert stored.terminal_launch_args is None
+        assert CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY not in stored.labels
         snapshot = (await project_client.get(f"/v1/sessions/{session_id}")).json()
         assert snapshot["harness"] == harness and snapshot["agent_name"] == agent_name
         await project_client.patch(

@@ -126,7 +126,13 @@ from omnigent.server.project_main_session import (
     default_project_agent_id,
     main_session_state,
     prepare_main_creation,
-    seed_orchestrator_access,
+)
+from omnigent.server.role_session_modes import (
+    approval_skipping_choice,
+    is_role_session,
+    is_role_session_create,
+    refuse_role_session_skip_mode,
+    refuse_role_session_start,
 )
 from omnigent.server.routes._auth_helpers import SessionAccess
 from omnigent.server.routes._auth_helpers import (
@@ -1652,10 +1658,6 @@ def register_core_routes(
             initial_project=initial_project,
         )
         request.state.project_main_creation = creation
-        request.state.project_main_explicit_access = bool(
-            {"terminal_launch_args", "permission_mode"} & body.model_fields_set
-            or _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY in (body.labels or {})
-        )
         if body.title is None:
             body.title = "Lead"
         return creation
@@ -2416,7 +2418,9 @@ def register_core_routes(
             validate_create_harness_readiness,
         )
 
-        seed_orchestrator_access(request, parsed_metadata, spec_harness(spec))
+        # Lead and role sessions never start in a mode that skips approvals.
+        if is_role_session_create(request, parsed_metadata):
+            refuse_role_session_start(parsed_metadata)
         await validate_create_harness_readiness(
             harness=spec_harness(spec),
             host_id=parsed_metadata.host_id,
@@ -4257,6 +4261,18 @@ def register_core_routes(
                     code=ErrorCode.INVALID_INPUT,
                 )
             requested_codex_approval_mode = body.approval_mode
+        # A running Lead or role session can't switch into a mode that skips approvals.
+        role_skip_choice = approval_skipping_choice(
+            permission_mode=requested_permission_mode or requested_codex_approval_mode,
+            terminal_launch_args=body.terminal_launch_args,
+            labels=body.labels,
+        )
+        if role_skip_choice is not None:
+            role_source = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if role_source is None:
+                raise _session_not_found()
+            if await is_role_session(role_source, project_store, user_id=user_id):
+                refuse_role_session_skip_mode(role_skip_choice)
         family_pin_value: str | None = None
         if body.family_pinned is not None:
             from omnigent.server.session_orchestration import require_owned_session

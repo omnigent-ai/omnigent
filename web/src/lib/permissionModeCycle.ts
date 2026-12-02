@@ -11,6 +11,7 @@ import {
 import { effectiveNativeWrapperLabel, type NativeSessionSource } from "@/lib/nativeCodingAgents";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { DEVIN_NATIVE_PERMISSION_MODES } from "@/lib/nativeHarnessModes";
+import { withoutApprovalSkippingModes } from "@/lib/roleSessionModes";
 
 /** The key fields the cycle check reads from a React keyboard event. */
 export interface PermissionModeCycleKeyEvent {
@@ -99,8 +100,21 @@ export function permissionChipKind(
   }
 }
 
-/** The chip's menu options, selected value and label for a session's current modes. */
+/**
+ * The chip's menu options, selected value and label for a session's current modes.
+ * A Lead or role session (*roleSession*) offers no mode that skips approvals.
+ */
 export function permissionChip(
+  kind: PermissionChipKind,
+  claudePermissionMode: string,
+  codexApprovalMode: string,
+  roleSession = false,
+): { options: readonly { value: string; label: string }[]; value: string; label: string } {
+  const chip = sessionPermissionChip(kind, claudePermissionMode, codexApprovalMode);
+  return roleSession ? { ...chip, options: withoutApprovalSkippingModes(chip.options) } : chip;
+}
+
+function sessionPermissionChip(
   kind: PermissionChipKind,
   claudePermissionMode: string,
   codexApprovalMode: string,

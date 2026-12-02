@@ -69,6 +69,10 @@ from omnigent.server.project_router import (
     choose_router,
     lead_present,
 )
+from omnigent.server.role_session_modes import (
+    ROLE_SESSION_CREATE_STATE,
+    refuse_stored_skip_modes,
+)
 from omnigent.server.role_side_chat import refuse_role_side_chat
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._session_create_validation import agent_owner_id
@@ -580,6 +584,7 @@ def create_projects_router(
             request, None, body.description, user_id=user_id, conversation_store=None
         )
         _refuse_owner_config_write(request, body.config, None, is_owner=True)
+        refuse_stored_skip_modes(body.config, None)
         _refuse_agent_memory_setting_write(request, body.config, None)
         _refuse_home_page_write(
             request, None, body.config, None, user_id=user_id, conversation_store=None
@@ -759,6 +764,7 @@ def create_projects_router(
             _refuse_member_session_config_write(
                 body.config, stored.config if stored else None, is_owner=is_owner
             )
+            refuse_stored_skip_modes(body.config, stored.config if stored else None)
             _refuse_agent_memory_setting_write(
                 request, body.config, stored.config if stored else None
             )
@@ -1567,7 +1573,12 @@ def create_projects_router(
                     store.set_labels, session_id, {PROJECT_IDENTITY_LABEL_KEY: identity.id}
                 )
 
-            created = await create_session(request, user_id, payload, label_identity_session)
+            # Marks the create as a role session's, so it refuses modes that skip approvals.
+            setattr(request.state, ROLE_SESSION_CREATE_STATE, True)
+            try:
+                created = await create_session(request, user_id, payload, label_identity_session)
+            finally:
+                setattr(request.state, ROLE_SESSION_CREATE_STATE, False)
             session_id = getattr(created, "id", None) or getattr(created, "session_id", None)
             if not isinstance(session_id, str):
                 raise OmnigentError("Session creation failed", code=ErrorCode.INTERNAL_ERROR)

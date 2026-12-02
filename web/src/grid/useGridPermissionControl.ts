@@ -8,6 +8,7 @@ import {
   type PermissionModeCycleMiss,
 } from "@/lib/permissionModeCycle";
 import { isOwnerLevel } from "@/lib/permissionsApi";
+import { isProjectRoleSession } from "@/lib/roleSessionModes";
 import type { Session } from "@/lib/types";
 import { useChatStore } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
@@ -25,10 +26,11 @@ export function useGridPermissionControl(
   const sessionId = session?.id ?? null;
   const entry = useConversationEntryState(sessionId);
   const kind = session ? permissionChipKind(session) : null;
+  const roleSession = isProjectRoleSession(session);
   const chip =
     kind === null
       ? null
-      : permissionChip(kind, entry.claudePermissionMode, entry.codexApprovalMode);
+      : permissionChip(kind, entry.claudePermissionMode, entry.codexApprovalMode, roleSession);
   const owner = isOwnerLevel(permissionLevel);
   const [busy, setBusy] = useState(false);
   // Refs gate a second press in the same tick, before the busy state re-renders.

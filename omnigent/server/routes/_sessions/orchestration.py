@@ -93,7 +93,10 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
     native_coding_agent_for_wrapper_label,
 )
-from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+from omnigent.native.permission_modes import (
+    APPROVAL_SKIPPING_PERMISSION_MODES,
+    launch_args_skip_approval,
+)
 from omnigent.onboarding.provider_config import harness_owns_its_credential
 from omnigent.policies.types import (
     ElicitationRequest,
@@ -13438,9 +13441,15 @@ async def _create_session_from_existing_agent(
         labels=body.labels,
         host_registry=getattr(request.app.state, "host_registry", None),
     )
-    from omnigent.server.project_main_session import seed_orchestrator_access
+    from omnigent.server.role_session_modes import (
+        is_role_session_create,
+        refuse_role_session_start,
+    )
 
-    seed_orchestrator_access(request, body, selected_harness)
+    # Lead and role sessions never start in a mode that skips approvals, whoever asks.
+    role_session = is_role_session_create(request, body)
+    if role_session:
+        refuse_role_session_start(body)
     # Checked before a worktree exists, so a refused mode leaves nothing behind.
     permission_launch_args: list[str] | None = None
     if body.permission_mode is not None:
@@ -13612,10 +13621,11 @@ async def _create_session_from_existing_agent(
                 f"invalid terminal_launch_args in agent spec: {exc}",
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
-        # A session another session starts never gets an approval-skipping default from
-        # its agent's spec; it falls back to its creator's mode, as a spec that sets none.
+        # A session another session starts, and a Lead or role session, never gets an
+        # approval-skipping default from its agent's spec. The first falls back to its
+        # creator's mode, as a spec that sets none; the others to the harness default.
         if (
-            created_by is not None
+            (created_by is not None or role_session)
             and validated_launch_args is not None
             and _spec_default_skips_approval(own_spec)
         ):
@@ -14138,6 +14148,13 @@ def _create_session_from_bundle(
                 f"invalid terminal_launch_args in bundled spec: {exc}",
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
+        # A Lead never takes an approval-skipping default from its spec.
+        if (
+            terminal_launch_args is not None
+            and metadata.project_main_session
+            and launch_args_skip_approval(terminal_launch_args)
+        ):
+            terminal_launch_args = None
         if terminal_launch_args is not None:
             metadata = metadata.model_copy(update={"terminal_launch_args": terminal_launch_args})
 

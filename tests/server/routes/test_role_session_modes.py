@@ -1,0 +1,254 @@
+"""Lead and role sessions never run in a mode that skips approvals; auto is the most allowed."""
+
+from typing import Any
+from uuid import uuid4
+
+import httpx
+import pytest
+from fastapi import Request
+
+from omnigent.errors import OmnigentError
+from omnigent.native.permission_modes import (
+    APPROVAL_SKIPPING_PERMISSION_MODES,
+    PERMISSION_LAUNCH_ARGS,
+)
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.server.role_session_modes import (
+    ROLE_SESSION_CREATE_STATE,
+    approval_skipping_choice,
+    drop_stored_skip_modes,
+    is_role_session_create,
+    refuse_role_session_start,
+    refuse_stored_skip_modes,
+)
+from omnigent.server.schemas import SessionCreateMetadata
+from omnigent.stores.conversation_store import CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests.server.routes.test_projects_crud import project_agents as project_agents
+from tests.server.routes.test_projects_crud import project_app as project_app
+from tests.server.routes.test_projects_crud import project_client as project_client
+
+CLAUDE_ARGS = PERMISSION_LAUNCH_ARGS["claude-native"]
+# Each way a start or an edit can ask for a mode that skips approvals.
+SKIPPING_CHOICES: list[dict[str, Any]] = [
+    {"terminal_launch_args": CLAUDE_ARGS["bypassPermissions"]},
+    {"terminal_launch_args": CLAUDE_ARGS["dontAsk"]},
+    {"terminal_launch_args": ["--model", "m1", "--dangerously-skip-permissions"]},
+    {"terminal_launch_args": PERMISSION_LAUNCH_ARGS["codex-native"]["full-access"]},
+    {"labels": {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"}},
+]
+
+
+@pytest.mark.parametrize("mode", sorted(APPROVAL_SKIPPING_PERMISSION_MODES))
+def test_every_approval_skipping_mode_is_found(mode: str) -> None:
+    assert approval_skipping_choice(permission_mode=mode) == mode
+
+
+@pytest.mark.parametrize(
+    "choice",
+    [
+        {"permission_mode": "auto"},
+        {"permission_mode": "approve-for-me"},
+        {"permission_mode": "default"},
+        {"terminal_launch_args": CLAUDE_ARGS["auto"]},
+        {"terminal_launch_args": ["--model", "m1"]},
+        {"labels": {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "0"}},
+        {},
+    ],
+)
+def test_auto_and_modes_that_ask_are_not_skipping(choice: dict[str, Any]) -> None:
+    assert approval_skipping_choice(**choice) is None
+
+
+def test_stored_skipping_settings_are_dropped_at_start_but_auto_is_kept() -> None:
+    """Settings saved before the rule start the session in its default mode instead."""
+    payload = {"permission_mode": "bypassPermissions", "terminal_launch_args": ["--yolo"]}
+    drop_stored_skip_modes(payload, project_id="p1")
+    assert payload == {}
+    payload = {"permission_mode": "auto", "terminal_launch_args": CLAUDE_ARGS["auto"]}
+    drop_stored_skip_modes(payload, project_id="p1")
+    assert payload == {"permission_mode": "auto", "terminal_launch_args": CLAUDE_ARGS["auto"]}
+
+
+def test_saved_settings_refuse_a_new_skipping_mode_but_accept_auto_and_a_resend() -> None:
+    for change in (
+        {"permission_mode": "bypassPermissions"},
+        {"terminal_launch_args": ["--dangerously-skip-permissions"]},
+    ):
+        with pytest.raises(OmnigentError, match="skips approvals"):
+            refuse_stored_skip_modes(change, {})
+    refuse_stored_skip_modes({"permission_mode": "auto"}, {})
+    legacy = {"permission_mode": "bypassPermissions"}
+    refuse_stored_skip_modes({**legacy, "model": "m2"}, legacy)
+
+
+@pytest.mark.parametrize("caller", ["owner", "agent"])
+@pytest.mark.parametrize("role", ["lead", "identity"])
+@pytest.mark.parametrize("choice", SKIPPING_CHOICES)
+def test_lead_and_role_starts_refuse_a_skipping_mode_whoever_asks(
+    caller: str, role: str, choice: dict[str, Any]
+) -> None:
+    """An agent's call used to get no default but no refusal either; now both refuse."""
+    headers = (
+        [(ORCHESTRATION_SOURCE_HEADER.lower().encode(), b"source")] if caller == "agent" else []
+    )
+    request = Request({"type": "http", "headers": headers})
+    setattr(request.state, ROLE_SESSION_CREATE_STATE, role == "identity")
+    body = SessionCreateMetadata(
+        project_id="project",
+        project_main_session=role == "lead",
+        expected_main_session_id=None,
+        **choice,
+    )
+    assert is_role_session_create(request, body)
+    with pytest.raises(OmnigentError, match="skips approvals"):
+        refuse_role_session_start(body)
+
+
+def test_ordinary_session_creates_are_not_role_starts() -> None:
+    request = Request({"type": "http", "headers": []})
+    body = SessionCreateMetadata(terminal_launch_args=["--dangerously-skip-permissions"])
+    assert not is_role_session_create(request, body)
+
+
+@pytest.mark.parametrize("choice", SKIPPING_CHOICES)
+async def test_a_lead_never_starts_in_a_skipping_mode(
+    project_client: httpx.AsyncClient, project_agents, db_uri: str, choice: dict[str, Any]
+) -> None:
+    project = SqlAlchemyProjectStore(db_uri).create(uuid4().hex, "Existing", None)
+    agent = project_agents.get_by_name("claude-native-ui")
+    refused = await project_client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent.id,
+            "project_id": project.id,
+            "project_main_session": True,
+            "expected_main_session_id": None,
+            **choice,
+        },
+        headers={"Idempotency-Key": str(uuid4())},
+    )
+    assert refused.status_code == 400, refused.text
+    assert "skips approvals" in refused.text
+    assert "most hands-off mode they can use is auto" in refused.text
+    stored = SqlAlchemyProjectStore(db_uri).get(project.id, user_id=None)
+    assert stored is not None and stored.main_session_id is None
+
+
+async def test_a_lead_may_start_in_auto(
+    project_client: httpx.AsyncClient, project_agents, db_uri: str
+) -> None:
+    project = SqlAlchemyProjectStore(db_uri).create(uuid4().hex, "Existing", None)
+    agent = project_agents.get_by_name("claude-native-ui")
+    started = await project_client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent.id,
+            "project_id": project.id,
+            "project_main_session": True,
+            "expected_main_session_id": None,
+            "terminal_launch_args": CLAUDE_ARGS["auto"],
+        },
+        headers={"Idempotency-Key": str(uuid4())},
+    )
+    assert started.status_code == 201, started.text
+    stored = SqlAlchemyConversationStore(db_uri).get_conversation(started.json()["id"])
+    assert stored.terminal_launch_args == CLAUDE_ARGS["auto"]
+
+
+@pytest.mark.parametrize("caller", ["owner", "agent"])
+async def test_a_role_starts_without_a_skipping_mode_saved_before_the_rule(
+    project_client: httpx.AsyncClient, db_uri: str, caller: str
+) -> None:
+    """A role whose saved settings skip approvals starts in its default mode instead."""
+    created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
+    projects = SqlAlchemyProjectStore(db_uri)
+    projects.update(
+        created["id"],
+        user_id=None,
+        config={
+            **created["config"],
+            "terminal_launch_args": ["--dangerously-skip-permissions"],
+            "permission_mode": "bypassPermissions",
+        },
+    )
+    identities = f"/v1/projects/{created['id']}/identities"
+    pm = (await project_client.post(identities, json={"name": "PM", "instructions": "x"})).json()
+    first = pm["active_session_id"]
+    assert first is not None
+    conversations = SqlAlchemyConversationStore(db_uri)
+    assert conversations.get_conversation(first).terminal_launch_args is None
+    # A restart, whoever asks for it, starts without the saved mode too.
+    assert (await project_client.delete(f"/v1/sessions/{first}")).status_code == 200
+    headers = (
+        {ORCHESTRATION_SOURCE_HEADER: created["main_session_id"]} if caller == "agent" else {}
+    )
+    reopened = await project_client.post(
+        f"{identities}/{pm['id']}/session", json={}, headers=headers
+    )
+    assert reopened.status_code == 200, reopened.text
+    restarted = conversations.get_conversation(reopened.json()["session_id"])
+    assert restarted.id != first
+    assert restarted.terminal_launch_args is None
+    assert CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY not in restarted.labels
+
+
+async def test_saved_role_settings_refuse_a_skipping_mode(
+    project_client: httpx.AsyncClient,
+) -> None:
+    created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
+    path = f"/v1/projects/{created['id']}"
+    config = created["config"]
+    for change in (
+        {"permission_mode": "bypassPermissions"},
+        {"terminal_launch_args": ["--dangerously-skip-permissions"]},
+    ):
+        refused = await project_client.patch(path, json={"config": {**config, **change}})
+        assert refused.status_code == 400, refused.text
+        assert "skips approvals" in refused.text
+    kept = await project_client.patch(
+        path, json={"config": {**config, "terminal_launch_args": CLAUDE_ARGS["auto"]}}
+    )
+    assert kept.status_code == 200, kept.text
+    new = await project_client.post(
+        "/v1/projects", json={"name": "Q", "config": {"permission_mode": "bypassPermissions"}}
+    )
+    assert new.status_code == 400, new.text
+
+
+@pytest.mark.parametrize("choice", SKIPPING_CHOICES)
+async def test_running_lead_and_role_sessions_refuse_a_switch_into_a_skipping_mode(
+    project_client: httpx.AsyncClient, db_uri: str, choice: dict[str, Any]
+) -> None:
+    created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
+    identities = f"/v1/projects/{created['id']}/identities"
+    pm = (await project_client.post(identities, json={"name": "PM", "instructions": "x"})).json()
+    conversations = SqlAlchemyConversationStore(db_uri)
+    for session_id in (pm["active_session_id"], created["main_session_id"]):
+        before = conversations.get_conversation(session_id)
+        refused = await project_client.patch(f"/v1/sessions/{session_id}", json=choice)
+        assert refused.status_code == 400, refused.text
+        assert "skips approvals" in refused.text
+        after = conversations.get_conversation(session_id)
+        assert after.terminal_launch_args == before.terminal_launch_args
+        assert after.labels == before.labels
+
+
+async def test_ordinary_sessions_still_switch_into_a_skipping_mode(
+    project_client: httpx.AsyncClient, project_agents
+) -> None:
+    """Outside the Lead and roles, nothing changes: the owner may still choose bypass."""
+    created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
+    agent = project_agents.get_by_name("claude-native-ui")
+    worker = (
+        await project_client.post(
+            "/v1/sessions", json={"agent_id": agent.id, "project_id": created["id"]}
+        )
+    ).json()
+    switched = await project_client.patch(
+        f"/v1/sessions/{worker['id']}",
+        json={"terminal_launch_args": ["--dangerously-skip-permissions"]},
+    )
+    assert switched.status_code == 200, switched.text
+    assert switched.json()["terminal_launch_args"] == ["--dangerously-skip-permissions"]

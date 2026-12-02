@@ -294,6 +294,8 @@ export interface Session {
   family?: SessionFamily | null;
   sandboxProfile?: SandboxProfile | null;
   projectId?: string | null;
+  /** Whether this session is its project's Lead. */
+  projectMainSession?: boolean;
   /**
    * The session whose Workspace rail lists this one as a side chat; `null` for
    * anything else, including side chats from before the rail was server-listed.

@@ -234,10 +234,8 @@ import { readLastAgentId, writeLastAgentId } from "@/lib/agentPreferences";
 import { reuseCreationAttempt, type CreationAttempt } from "@/lib/creationAttempt";
 import type { ProjectTicket } from "@/lib/projectTicketsApi";
 import { AgentChatIdentity } from "@/components/chat/AgentChatIdentity";
-import {
-  firstAvailableNativeAgent,
-  projectOrchestratorPermissionMode,
-} from "@/projectHome/projectAgentDefaults";
+import { firstAvailableNativeAgent } from "@/projectHome/projectAgentDefaults";
+import { withoutApprovalSkippingModes } from "@/lib/roleSessionModes";
 import { useLaunchModelOptions } from "@/hooks/useLaunchModelOptions";
 import {
   onProjectLaunchDefaultsCleared,
@@ -322,6 +320,7 @@ import {
   AGY_NATIVE_DEFAULT_SKIP_MODE,
   AGY_NATIVE_SKIP_MODES,
   AGY_NATIVE_SKIP_VALUE,
+  APPROVAL_SKIPPING_PERMISSION_MODES,
   AUTO_PERMISSION_MODE,
   nativePermissionOptions,
   CODEX_NATIVE_APPROVAL_MODES,
@@ -4732,9 +4731,12 @@ function NewChatLandingContent({
       return [agent.id, [compactModelTriggerLabel(label), effort].filter(Boolean).join(" ")];
     }),
   );
+  // A Lead never offers a mode that skips approvals; auto is the most hands-off.
   const directModeOptions = smartRoutingHarnessSelected
     ? []
-    : nativePermissionOptions(selectedNativeHarness);
+    : projectMainSession
+      ? withoutApprovalSkippingModes(nativePermissionOptions(selectedNativeHarness))
+      : nativePermissionOptions(selectedNativeHarness);
   // Unsaved custom agents launch through the host runners route, which cannot
   // refuse a host too old to start Codex in Plan mode.
   const codexPlanLaunchEnabled = isFeatureEnabled(info, "codex_plan_at_launch");
@@ -4895,18 +4897,22 @@ function NewChatLandingContent({
         }
       : {};
     const orchestratorMode =
-      (restoredDraft?.pickedAgentId === effectiveAgentId
+      restoredDraft?.pickedAgentId === effectiveAgentId
         ? draftModes[selectedNativeHarness]
-        : undefined) ?? projectOrchestratorPermissionMode(selectedNativeHarness);
+        : undefined;
     const stored: HarnessOptions = {
       ...readRememberedHarnessOptions(selectedNativeHarness),
-      ...(projectMainSession &&
-      orchestratorMode !== undefined &&
-      !pickedOptionKeysRef.current.get(selectedNativeHarness)?.has("mode")
+      // A Lead starts in its harness's default mode unless its draft chose one.
+      ...(projectMainSession && !pickedOptionKeysRef.current.get(selectedNativeHarness)?.has("mode")
         ? { mode: orchestratorMode }
         : {}),
       ...editedOptions,
     };
+    // A Lead never starts in a mode that skips approvals, even a restored one.
+    const leadSkipsApproval =
+      projectMainSession &&
+      stored.mode != null &&
+      APPROVAL_SKIPPING_PERMISSION_MODES.has(stored.mode);
     // Resolve the mode to the stored value when it's still valid for this
     // harness, else the harness default. The else branch must RESET (not
     // early-return) because codex-native and opencode-native share the single
@@ -4915,7 +4921,9 @@ function NewChatLandingContent({
     // OpenCode — and flow into the launch args unchanged. A stale value not in
     // the current list resolves to the default for the same reason.
     const resolve = (modes: readonly { value: string }[], dflt: string) =>
-      stored.mode != null && modes.some((m) => m.value === stored.mode) ? stored.mode : dflt;
+      stored.mode != null && !leadSkipsApproval && modes.some((m) => m.value === stored.mode)
+        ? stored.mode
+        : dflt;
     // A remembered "route every turn" outranks a remembered concrete model: the
     // two are mutually exclusive, and sending both makes the server treat the
     // session as model-pinned and never route. Read from storage (not state) so
@@ -4991,6 +4999,7 @@ function NewChatLandingContent({
     } else if (supportsApprovalMode) {
       setBypassSandbox(
         selectedNativeHarness === "codex-native" &&
+          !leadSkipsApproval &&
           stored.mode === CODEX_NATIVE_BYPASS_APPROVAL_VALUE,
       );
       setApprovalMode(resolve(CODEX_NATIVE_APPROVAL_MODES, CODEX_NATIVE_DEFAULT_APPROVAL_MODE));

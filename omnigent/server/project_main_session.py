@@ -6,17 +6,16 @@ import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
 from fastapi import Request
 
 from omnigent.db.db_models import current_workspace_id
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.harness_aliases import canonicalize_harness
 from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL
+from omnigent.server.role_session_modes import drop_stored_skip_modes
 from omnigent.server.routes._auth_helpers import require_access
 from omnigent.server.routes._session_create_validation import _authorize_host_for_workspace
 from omnigent.server.routes._workspace_validation import WorkspaceValidationError, _ask_host_stat
@@ -24,49 +23,11 @@ from omnigent.stores import AgentStore, ConversationStore, PermissionStore
 from omnigent.stores.project_store import ProjectStore
 from omnigent.util.uuid import normalize_uuid
 
-if TYPE_CHECKING:
-    from omnigent.server.schemas import SessionCreateInput, SessionCreateMetadata
-
 MainSessionState = Literal["absent", "missing", "archived", "active", "unavailable"]
 ProjectSessionCreator = Callable[
     [Request, str | None, dict[str, Any], Callable[[str], Awaitable[None]] | None], Awaitable[Any]
 ]
 _CREATION_NAMESPACE = uuid.UUID("21c45865-5a68-480b-a332-8f2a4b47f162")
-# Keep aligned with projectOrchestratorPermissionMode in the web composer.
-_ORCHESTRATOR_PERMISSION_MODES = {
-    "claude-native": "bypassPermissions",
-    "codex-native": "bypass",
-    "cursor-native": "yolo",
-    "antigravity-native": "skip",
-    "devin-native": "dangerous",
-}
-
-
-def seed_orchestrator_access(
-    request: Request, body: SessionCreateInput | SessionCreateMetadata, harness: str | None
-) -> None:
-    """Default user-created orchestrators to their harness's highest access mode.
-
-    Explicit selections win. Agent-originated creates use creator-mode inheritance.
-    """
-    if (
-        not body.project_main_session
-        or ORCHESTRATION_SOURCE_HEADER in request.headers
-        or getattr(request.state, "project_main_explicit_access", False)
-    ):
-        return
-    harness = canonicalize_harness(harness)
-    mode = _ORCHESTRATOR_PERMISSION_MODES.get(harness or "")
-    if harness is None or mode is None:
-        return
-    from omnigent.server.scheduled.harness_settings import permission_mode_launch_options
-
-    options = permission_mode_launch_options(harness, mode)
-    if options is None:
-        return
-    args, labels = options
-    body.terminal_launch_args = args or []
-    body.labels = {**(body.labels or {}), **labels}
 
 
 def creation_key(request: Request, *, fallback: str | None = None) -> str:
@@ -274,6 +235,8 @@ async def project_session_payload(
     ):
         if source in config and payload.get(target) is None:
             payload[target] = config[source]
+    # Lead and role sessions never start in a mode that skips approvals.
+    drop_stored_skip_modes(payload, project_id=project.id)
     host_id = config.get("host_id")
     registry = getattr(request.app.state, "host_registry", None)
     if not host_id and registry is not None:

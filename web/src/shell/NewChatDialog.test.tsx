@@ -1607,34 +1607,30 @@ describe("NewChatLandingScreen project Orchestrator", () => {
   }
 
   it.each([
-    ["a1", "claude-native", "Bypass permissions", ["--permission-mode", "bypassPermissions"]],
-    ["a2", "codex-native", "Bypass approvals & sandbox", []],
+    ["a1", "claude-native", "bypassPermissions", "Manual", "auto"],
+    ["a2", "codex-native", "bypass", "Default", "approve-for-me"],
   ] as const)(
-    "defaults %s Orchestrator to full access without changing ordinary-session preferences",
-    async (agentId, harness, label, args) => {
+    "starts a %s Lead in its harness default and never offers a mode that skips approvals",
+    async (agentId, harness, skipping, label, auto) => {
+      // An ordinary session's remembered bypass never carries onto a Lead.
       localStorage.setItem(
         "omnigent:last-mode-by-harness",
-        JSON.stringify({ [harness]: { mode: "default" } }),
+        JSON.stringify({ [harness]: { mode: skipping } }),
       );
       renderMain();
       selectAgent(agentId);
       expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
         `Permission mode: ${label}`,
       );
-      expect(readHarnessOptions(harness).mode).toBe("default");
+      openPermissions();
+      expect(screen.queryByTestId(`new-chat-landing-permission-option-${skipping}`)).toBeNull();
+      expect(screen.getByTestId(`new-chat-landing-permission-option-${auto}`)).toBeTruthy();
+      closeMenu();
       const { body } = await submitAndReadBody();
-      expect(body.terminal_launch_args).toEqual(args);
-      expect((body.labels as Record<string, string>)["omnigent.codex_native.bypass_sandbox"]).toBe(
-        harness === "codex-native" ? "1" : undefined,
-      );
+      expect(body.terminal_launch_args ?? []).toEqual([]);
+      expect(body.labels).not.toHaveProperty("omnigent.codex_native.bypass_sandbox");
       await waitFor(() => expect(refreshProject).toHaveBeenCalledOnce());
-      expect(readHarnessOptions(harness).mode).toBe("default");
-
-      remountLanding();
-      selectAgent(agentId);
-      expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
-        `Permission mode: ${harness === "claude-native" ? "Manual" : "Default"}`,
-      );
+      expect(readHarnessOptions(harness).mode).toBe(skipping);
     },
   );
 
@@ -1818,7 +1814,7 @@ describe("NewChatLandingScreen project Orchestrator", () => {
     renderMain();
     expect(screen.getByTestId("new-chat-landing-input")).toHaveValue("Unsent project question");
     expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
-      "Permission mode: Bypass permissions",
+      "Permission mode: Manual",
     );
     expect(createCalls()).toHaveLength(0);
   });

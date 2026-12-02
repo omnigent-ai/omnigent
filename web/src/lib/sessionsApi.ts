@@ -171,6 +171,8 @@ interface SessionResponseWire {
   title?: string | null;
   labels?: Record<string, string>;
   project_id?: string | null;
+  /** Whether this session is its project's Lead. */
+  project_main_session?: boolean;
   /** The session whose Workspace rail lists this one as a side chat. */
   side_chat_parent_id?: string | null;
   /** Whether the viewer may start side chats here; absent from older servers. */
@@ -385,6 +387,7 @@ function sessionFromWire(wire: SessionResponseWire): Session {
     title: wire.title ?? null,
     labels: wire.labels,
     projectId: wire.project_id ?? null,
+    projectMainSession: wire.project_main_session ?? false,
     sideChatParentId: wire.side_chat_parent_id ?? null,
     sideChatAllowed: wire.side_chat_allowed ?? null,
     workspace: wire.workspace ?? null,

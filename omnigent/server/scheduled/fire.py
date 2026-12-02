@@ -88,7 +88,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
-    PERMISSION_LAUNCH_ARGS,
+    approval_skipping_launch_flag,
 )
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.bundles import agent_for_user
@@ -1323,25 +1323,6 @@ def _recovery_hint(task: ScheduledTask) -> str:
 
 UNATTENDED_PERMISSION_ERROR_CODE = "permission_mode_not_allowed"
 
-# Launch flags that start a native CLI without an approval gate, for sessions whose
-# live mode has no label; Codex's full bypass is what spec-derived args emit for ``yolo``.
-_APPROVAL_SKIPPING_LAUNCH_ARGS: tuple[tuple[str, ...], ...] = (
-    *(
-        tuple(args)
-        for modes in PERMISSION_LAUNCH_ARGS.values()
-        for mode, args in modes.items()
-        if mode in APPROVAL_SKIPPING_PERMISSION_MODES and args
-    ),
-    ("--dangerously-skip-permissions",),
-    ("--dangerously-bypass-approvals-and-sandbox",),
-    ("--ask-for-approval", "never"),
-)
-
-
-def _contains_args(args: list[str], needle: tuple[str, ...]) -> bool:
-    width = len(needle)
-    return any(tuple(args[i : i + width]) == needle for i in range(len(args) - width + 1))
-
 
 def session_approval_skipping_mode(conv: Conversation) -> str | None:
     """The approval-skipping permission mode *conv* is running in, or ``None``.
@@ -1354,11 +1335,8 @@ def session_approval_skipping_mode(conv: Conversation) -> str | None:
         return claude_mode if claude_mode in APPROVAL_SKIPPING_PERMISSION_MODES else None
     if conv.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
         return "bypass"
-    launch_args = list(getattr(conv, "terminal_launch_args", None) or [])
-    for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS:
-        if _contains_args(launch_args, needle):
-            return " ".join(needle)
-    return None
+    # For sessions whose live mode has no label.
+    return approval_skipping_launch_flag(getattr(conv, "terminal_launch_args", None) or [])
 
 
 async def _inherited_permission_problem(

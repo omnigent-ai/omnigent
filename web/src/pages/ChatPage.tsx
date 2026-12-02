@@ -298,6 +298,7 @@ import {
   permissionChipKind,
   type PermissionChipKind,
 } from "@/lib/permissionModeCycle";
+import { isProjectRoleSession } from "@/lib/roleSessionModes";
 import { getCliServerUrl } from "@/lib/host";
 import { useOmnigentAnalytics } from "@/lib/analyticsEmit";
 import { GoalDialog, CommandGoalDialog, GoalStatusPill, useGoalState } from "@/components/goal";
@@ -2731,7 +2732,13 @@ function ComposerImpl(
     options: permissionOptions,
     label: permissionLabel,
     value: selectedPermissionMode,
-  } = permissionChip(permissionKind, claudePermissionMode, codexApprovalMode);
+  } = permissionChip(
+    permissionKind,
+    claudePermissionMode,
+    codexApprovalMode,
+    // A Lead or role session's chip offers no mode that skips approvals.
+    isProjectRoleSession(composerSession),
+  );
   const permissionControlInteractive =
     (showClaudePermissionMode || showCodexApprovalMode) &&
     !isReadOnly &&

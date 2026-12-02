@@ -241,6 +241,7 @@ describe("createSession", () => {
       contextWindow: undefined,
       labels: undefined,
       projectId: null,
+      projectMainSession: false,
       sideChatParentId: null,
       sideChatAllowed: null,
       lastTaskError: undefined,
