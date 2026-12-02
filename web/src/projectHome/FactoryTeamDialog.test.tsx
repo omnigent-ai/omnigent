@@ -1,17 +1,34 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
-import { SNAPSHOT_NOTE } from "./FactoryTeamDialog";
+import {
+  APPROVAL_SKIPPING_MODES,
+  OWNER_ONLY_OVERRIDE_KEYS,
+  identityPermissionModes,
+} from "./FactoryIdentitySettings";
+import { SETTINGS_NOTE, SNAPSHOT_NOTE } from "./FactoryTeamDialog";
 
 vi.mock("@/shell/Sidebar", () => ({ useProjectFolderMenu: vi.fn() }));
 vi.mock("@/shell/NewChatDialog", () => ({ NewChatLandingScreen: () => null }));
 vi.mock("@/projectHome/ProjectKanbanBoard", () => ({
   ProjectKanbanBoard: () => <p data-testid="sessions-board">Sessions</p>,
 }));
+// The owner's agent picker; a Manager's dialog must never ask for it.
+const agentsMock = vi.hoisted(() => vi.fn());
+vi.mock("@/hooks/useAvailableAgents", () => ({ useAvailableAgents: agentsMock }));
+const AGENTS = [
+  {
+    id: "ag_claude",
+    name: "claude-native-ui",
+    display_name: "Claude Code",
+    harness: "claude-native",
+  },
+  { id: "ag_codex", name: "codex-native-ui", display_name: "Codex", harness: "codex-native" },
+].map((agent) => ({ description: null, skills: [], ...agent }));
 
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const REVIEWER_ID = "11111111111111111111111111111111";
@@ -188,9 +205,190 @@ function pick(dialog: HTMLElement, name: string) {
 
 const writes = (recorded: Recorded[]) => recorded.filter((call) => call.method !== "GET");
 
+beforeEach(() => {
+  agentsMock.mockReset();
+  agentsMock.mockReturnValue({ data: AGENTS });
+});
+
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+});
+
+async function pickOption(dialog: HTMLElement, label: string, option: string) {
+  fireEvent.pointerDown(within(dialog).getByRole("combobox", { name: label }), {
+    button: 0,
+    pointerType: "mouse",
+  });
+  fireEvent.click(await screen.findByRole("option", { name: option }));
+}
+
+async function optionsOf(dialog: HTMLElement, label: string): Promise<string[]> {
+  fireEvent.pointerDown(within(dialog).getByRole("combobox", { name: label }), {
+    button: 0,
+    pointerType: "mouse",
+  });
+  const options = (await screen.findAllByRole("option")).map((option) => option.textContent);
+  fireEvent.keyDown(screen.getAllByRole("option")[0], { key: "Escape" });
+  return options;
+}
+
+/** A role the owner gave its own agent and placement. */
+const PLACED = {
+  ...DESIGNER,
+  session_overrides: {
+    agent_id: "ag_codex",
+    permission_mode: "approve-for-me",
+    workspace: "/work/design",
+    model: "gpt-5",
+  },
+};
+
+describe("a role's session settings", () => {
+  it("never offers a mode that skips approval, for any harness", () => {
+    for (const harness of [
+      "claude-native",
+      "codex-native",
+      "cursor-native",
+      "devin-native",
+      "antigravity-native",
+      "native-claude",
+    ]) {
+      const offered = identityPermissionModes(harness).map((mode) => mode.value);
+      expect(offered.length).toBeGreaterThan(0);
+      expect(offered.filter((mode) => APPROVAL_SKIPPING_MODES.has(mode))).toEqual([]);
+    }
+    expect(identityPermissionModes("claude-native").map((mode) => mode.label)).toEqual([
+      "Manual",
+      "Plan",
+      "Accept edits",
+      "Auto",
+    ]);
+    expect(identityPermissionModes("claude-sdk")).toEqual([]);
+    expect(identityPermissionModes(null)).toEqual([]);
+  });
+
+  it("shows a Manager only the settings a Manager may change, and keeps the rest on save", async () => {
+    const recorded = serve({ owned: false, level: MANAGER, identities: [LEAD, PLACED] });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+
+    expect(within(dialog).getByRole("textbox", { name: "Model" })).toHaveValue("gpt-5");
+    for (const label of ["Agent", "Permission mode"]) {
+      expect(within(dialog).queryByRole("combobox", { name: label })).toBeNull();
+    }
+    for (const key of OWNER_ONLY_OVERRIDE_KEYS) {
+      expect(dialog).not.toHaveTextContent(key);
+    }
+    expect(dialog).not.toHaveTextContent("/work/design");
+    expect(agentsMock).not.toHaveBeenCalled();
+
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Model" }), {
+      target: { value: "gpt-5.1" },
+    });
+    await pickOption(dialog, "Cost control", "Off");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    expect(await within(dialog).findByText(SETTINGS_NOTE)).toBeInTheDocument();
+    const [patch] = writes(recorded);
+    expect(patch.path).toBe(`${PROJECT}/identities/${DESIGNER_ID}`);
+    expect(JSON.parse(patch.body!)).toEqual({
+      session_overrides: {
+        agent_id: "ag_codex",
+        permission_mode: "approve-for-me",
+        workspace: "/work/design",
+        model: "gpt-5.1",
+        cost_control: "off",
+      },
+    });
+  });
+
+  it("keeps a Viewer's settings read-only and the owner's hidden", async () => {
+    serve({ owned: false, level: VIEWER, identities: [LEAD, PLACED] });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    expect(within(dialog).getByRole("textbox", { name: "Model" })).toHaveAttribute("readonly");
+    expect(within(dialog).getByRole("combobox", { name: "Cost control" })).toBeDisabled();
+    expect(within(dialog).queryByRole("combobox", { name: "Permission mode" })).toBeNull();
+    expect(dialog).not.toHaveTextContent("/work/design");
+  });
+
+  it("offers the owner only their agent's modes that keep approval, Auto the most hands-off", async () => {
+    const recorded = serve({ owned: true, identities: [LEAD, PLACED] });
+    renderHome();
+    const dialog = await openTeam();
+
+    // The Lead runs the project's default agent, which the project doesn't set here.
+    expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
+
+    pick(dialog, "Designer");
+    expect(await optionsOf(dialog, "Permission mode")).toEqual([
+      "The agent’s own setting",
+      "Default",
+      "Read Only",
+      "Ask for approval",
+      "Approve for me",
+    ]);
+    expect(within(dialog).getByText(/workspace: "\/work\/design"/)).toBeInTheDocument();
+
+    // Moving to Claude Code drops the Codex mode, and its list ends at Auto.
+    await pickOption(dialog, "Agent", "Claude Code");
+    expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toHaveTextContent(
+      "The agent’s own setting",
+    );
+    expect(await optionsOf(dialog, "Permission mode")).toEqual([
+      "The agent’s own setting",
+      "Manual",
+      "Plan",
+      "Accept edits",
+      "Auto",
+    ]);
+    await pickOption(dialog, "Permission mode", "Auto");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove workspace" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
+      session_overrides: { agent_id: "ag_claude", permission_mode: "auto", model: "gpt-5" },
+    });
+  });
+
+  it("never offers a stored mode that skips approval, even one an older server kept", async () => {
+    const stored = { agent_id: "ag_claude", permission_mode: "bypassPermissions" };
+    serve({ owned: true, identities: [LEAD, { ...DESIGNER, session_overrides: stored }] });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    expect(await optionsOf(dialog, "Permission mode")).toEqual([
+      "The agent’s own setting",
+      "Manual",
+      "Plan",
+      "Accept edits",
+      "Auto",
+    ]);
+  });
+
+  it("gives a Manager's new role only the settings a Manager may set", async () => {
+    const recorded = serve({ owned: false, level: MANAGER });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "New role");
+    expect(within(dialog).queryByRole("combobox", { name: "Permission mode" })).toBeNull();
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Name" }), {
+      target: { value: "PM" },
+    });
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Effort" }), {
+      target: { value: "high" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add role" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
+      name: "PM",
+      instructions: "",
+      session_overrides: { effort: "high" },
+    });
+  });
 });
 
 describe("the Factory Team", () => {

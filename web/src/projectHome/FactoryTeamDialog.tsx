@@ -36,6 +36,11 @@ import {
 } from "@/lib/factoryApi";
 import { Link, useNavigate } from "@/lib/routing";
 import { cn } from "@/lib/utils";
+import {
+  IdentitySessionSettings,
+  sameOverrides,
+  type SessionOverrides,
+} from "./FactoryIdentitySettings";
 
 /** The server's limits, so the fields stop where it would refuse. */
 const NAME_MAX_CHARS = 60;
@@ -46,6 +51,9 @@ const RETIRE_REASON_MAX_CHARS = 200;
 /** Shown once the mandate or a role's instructions are saved. */
 export const SNAPSHOT_NOTE =
   "Saved. Running sessions keep their current instructions until they’re restarted.";
+/** Shown once only a role's session settings are saved. */
+export const SETTINGS_NOTE =
+  "Saved. Running sessions keep their current settings until they’re restarted.";
 
 const MANDATE = "mandate";
 const NEW_ROLE = "new";
@@ -191,7 +199,7 @@ export function FactoryTeamDialog({
               {pane === MANDATE ? (
                 <MandateEditor projectId={projectId} settings={settings} access={access} />
               ) : pane === NEW_ROLE ? (
-                <NewRoleForm projectId={projectId} onCreated={setSelected} />
+                <NewRoleForm projectId={projectId} owner={access.owner} onCreated={setSelected} />
               ) : current ? (
                 <IdentityPane
                   key={current.id}
@@ -322,16 +330,24 @@ function MandateEditor({
 
 function NewRoleForm({
   projectId,
+  owner,
   onCreated,
 }: {
   projectId: string;
+  owner: boolean;
   onCreated: (identityId: string) => void;
 }) {
   const refresh = useRefreshTeam(projectId);
   const [name, setName] = useState("");
   const [instructions, setInstructions] = useState("");
+  const [overrides, setOverrides] = useState<SessionOverrides>({});
   const create = useMutation({
-    mutationFn: () => createIdentity(projectId, { name: name.trim(), instructions }),
+    mutationFn: () =>
+      createIdentity(projectId, {
+        name: name.trim(),
+        instructions,
+        ...(Object.keys(overrides).length > 0 && { session_overrides: overrides }),
+      }),
     onSuccess: async (identity) => {
       await refresh();
       onCreated(identity.id);
@@ -346,6 +362,13 @@ function NewRoleForm({
       <h3 className="text-base font-medium">New role</h3>
       <NameField value={name} onChange={setName} readOnly={false} />
       <InstructionsField value={instructions} onChange={setInstructions} readOnly={false} />
+      <IdentitySessionSettings
+        projectId={projectId}
+        overrides={overrides}
+        onChange={setOverrides}
+        owner={owner}
+        canEdit
+      />
       <InlineError error={create.error} />
       <div>
         <Button type="submit" size="sm" loading={create.isPending} disabled={!name.trim()}>
@@ -425,22 +448,27 @@ function IdentityPane({
   const canEdit = protection !== null ? access.owner : access.canManage;
   const [name, setName] = useState(identity.name);
   const [instructions, setInstructions] = useState(identity.instructions);
-  const [saved, setSaved] = useState(false);
+  const [overrides, setOverrides] = useState<SessionOverrides>(identity.session_overrides);
+  const [saved, setSaved] = useState<string | null>(null);
   const edit: IdentityEdit = {};
   if (!identity.is_lead && name.trim() !== identity.name) edit.name = name.trim();
   if (instructions !== identity.instructions) edit.instructions = instructions;
+  // The overlay replaces the stored one, so it goes only when it changed.
+  if (!sameOverrides(overrides, identity.session_overrides)) edit.session_overrides = overrides;
   const save = useMutation({
-    mutationFn: () => updateIdentity(projectId, identity.id, edit),
-    onSuccess: async (next) => {
+    mutationFn: (change: IdentityEdit) => updateIdentity(projectId, identity.id, change),
+    onSuccess: async (next, change) => {
       setName(next.name);
       setInstructions(next.instructions);
-      setSaved(true);
+      setOverrides(next.session_overrides);
+      const textChanged = change.name !== undefined || change.instructions !== undefined;
+      setSaved(textChanged ? SNAPSHOT_NOTE : SETTINGS_NOTE);
       await refresh();
     },
   });
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (Object.keys(edit).length > 0 && name.trim()) save.mutate();
+    if (Object.keys(edit).length > 0 && name.trim()) save.mutate(edit);
   }
   return (
     <>
@@ -461,7 +489,7 @@ function IdentityPane({
             value={name}
             onChange={(value) => {
               setName(value);
-              setSaved(false);
+              setSaved(null);
             }}
             readOnly={!canEdit}
           />
@@ -470,9 +498,19 @@ function IdentityPane({
           value={instructions}
           onChange={(value) => {
             setInstructions(value);
-            setSaved(false);
+            setSaved(null);
           }}
           readOnly={!canEdit}
+        />
+        <IdentitySessionSettings
+          projectId={projectId}
+          overrides={overrides}
+          onChange={(next) => {
+            setOverrides(next);
+            setSaved(null);
+          }}
+          owner={access.owner}
+          canEdit={canEdit}
         />
         {identity.created_by_session_id && (
           <p className="text-sm text-muted-foreground">
@@ -498,7 +536,7 @@ function IdentityPane({
           </p>
         )}
         <InlineError error={save.error} />
-        {saved && <SavedNote>{SNAPSHOT_NOTE}</SavedNote>}
+        {saved && <SavedNote>{saved}</SavedNote>}
       </form>
       {access.owner && (
         <OwnerIdentityActions projectId={projectId} identity={identity} onDeleted={onDeleted} />
