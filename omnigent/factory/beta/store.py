@@ -105,12 +105,11 @@ SWEEP_PAGE_MAX = 100
 _HINT = "/*+ MAX_EXECUTION_TIME(1000) */"
 _TOTAL_KEY = b"total"
 _DAY_SECONDS = 86_400
-#: Workers leave rows untouched when the cipher is temporarily unavailable.
-_TEMPORARY = (EnvelopeCipherUnavailableError,)
+# Workers leave rows untouched on EnvelopeCipherUnavailableError so a later run can retry.
 #: What reading an unreadable row raises: ValueError for a bad envelope, JSON or UTF-8,
-#: ZstdError for a corrupt compression frame, the missing-cipher error for encrypted
+#: ZstdError for a corrupt compression frame, EnvelopeCipherUnavailableError for encrypted
 #: data, and RecursionError for JSON nested too deeply to parse.
-_UNREADABLE = (ValueError, zstandard.ZstdError, RecursionError, *_TEMPORARY)
+_UNREADABLE = (ValueError, zstandard.ZstdError, RecursionError, EnvelopeCipherUnavailableError)
 
 _DEAD_LETTERS = DocKind(
     code=DEAD_LETTER_KIND_CODE, cap=DEAD_LETTER_CAP, ttl_days=DEAD_LETTER_TTL_DAYS
@@ -737,7 +736,7 @@ class SqlAlchemyBetaFactoryStore:
             for row in list(session.execute(due)):
                 try:
                     payload = _payload(row[3])
-                except _TEMPORARY as error:
+                except EnvelopeCipherUnavailableError as error:
                     _log_cipher_unavailable(error, row.project_id, f"{queue} queue item {row.id}")
                     break
                 except _UNREADABLE as error:
@@ -1250,7 +1249,7 @@ class SqlAlchemyBetaFactoryStore:
             self._write("dead_letter_work", write)
         except (BetaUnreadableCounterError, BetaCapError, BetaValueTooLargeError) as exc:
             if isinstance(exc, BetaUnreadableCounterError) and isinstance(
-                exc.__cause__, _TEMPORARY
+                exc.__cause__, EnvelopeCipherUnavailableError
             ):
                 _log_cipher_unavailable(
                     exc.__cause__, item.project_id, f"{item.queue} queue item {item.id}"
