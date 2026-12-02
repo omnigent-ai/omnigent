@@ -242,6 +242,7 @@ from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
 from omnigent.spec.skill_sources import resolve_session_skills
 from omnigent.spec.types import AgentSpec, LocalToolInfo, SkillSpec
 from omnigent.util.dedicated_executor import DedicatedExecutor
+from omnigent.util.http_retry import get_with_transient_retry
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
@@ -2740,8 +2741,8 @@ def create_runner_app(
             wrapper_label: str | None = None
             harness: str | None = None
             try:
-                resp = await server_client.get(
-                    f"/v1/sessions/{session_id}", params=_SESSION_METADATA_PARAMS
+                resp = await get_with_transient_retry(
+                    server_client, f"/v1/sessions/{session_id}", params=_SESSION_METADATA_PARAMS
                 )
                 status_code = resp.status_code
                 if resp.status_code == 200:

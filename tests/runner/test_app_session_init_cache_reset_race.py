@@ -33,6 +33,7 @@ from omnigent.runner import create_runner_app
 from omnigent.runner.app import get_session_agent_id
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.spec.types import AgentSpec, SkillSpec, ToolGroupsConfig
+from omnigent.util import http_retry
 from tests.runner.conftest import (
     _FakeProcessManager,
     _runner_client,
@@ -42,6 +43,84 @@ from tests.runner.helpers import NullServerClient
 
 _SESSION_ID = "cacheinit_5f0f70bd0e9f4d92a51d8bd4a3a1c9d7"
 _AGENT_ID = "agentinit_1febd0be51c94b309a6f9f19c1f6f8aa"
+
+
+@pytest.mark.asyncio
+async def test_lazy_metadata_read_recovers_before_resolving_and_caching_the_spec(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    resolver = AsyncMock(return_value=_spec("v1"))
+    pause = AsyncMock()
+    monkeypatch.setattr(http_retry, "_sleep", pause)
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={})
+        requests.append(request)
+        assert request.url.path == f"/v1/sessions/{_SESSION_ID}"
+        assert request.url.params["include_items"] == "false"
+        if len(requests) == 1:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"agent_id": _AGENT_ID, "created_at": 1234})
+
+    async with httpx.AsyncClient(
+        base_url="http://server.test", transport=httpx.MockTransport(respond)
+    ) as server:
+        app = create_runner_app(
+            process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+            spec_resolver=resolver,
+            server_client=server,
+            resource_registry=SessionResourceRegistry(terminal_registry=None),
+        )
+        async with _runner_client(app) as client:
+            for _ in range(2):
+                response = await client.post(
+                    f"/v1/sessions/{_SESSION_ID}/skills/resolve", json={"name": "missing-skill"}
+                )
+                assert response.status_code == 404, response.text
+                assert set(response.json()["available"]) == {"marker-v1"}
+
+    assert len(requests) == 2
+    resolver.assert_awaited_once_with(_AGENT_ID, _SESSION_ID)
+    pause.assert_awaited_once_with(0.5)
+
+
+@pytest.mark.asyncio
+async def test_exhausted_metadata_read_does_not_cache_a_failed_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = _MetadataReadsServerClient(Path("/workspace"))
+    resolver = AsyncMock(return_value=_spec("v1"))
+    pause = AsyncMock()
+    monkeypatch.setattr(http_retry, "_sleep", pause)
+    read = AsyncMock(wraps=server.get)
+    monkeypatch.setattr(server, "get", read)
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        spec_resolver=resolver,
+        server_client=server,  # type: ignore[arg-type]
+        resource_registry=SessionResourceRegistry(terminal_registry=None),
+    )
+    async with _runner_client(app) as client:
+        refused = await client.post(
+            f"/v1/sessions/{_SESSION_ID}/skills/resolve", json={"name": "missing-skill"}
+        )
+        assert refused.status_code == 500, refused.text
+        assert (
+            sum(call.args[0] == f"/v1/sessions/{_SESSION_ID}" for call in read.await_args_list)
+            == 4
+        )
+        resolver.assert_not_awaited()
+        server.readable = True
+        recovered = await client.post(
+            f"/v1/sessions/{_SESSION_ID}/skills/resolve", json={"name": "missing-skill"}
+        )
+        assert recovered.status_code == 404, recovered.text
+        assert set(recovered.json()["available"]) == {"marker-v1"}
+
+    assert sum(call.args[0] == f"/v1/sessions/{_SESSION_ID}" for call in read.await_args_list) == 5
+    resolver.assert_awaited_once_with(_AGENT_ID, _SESSION_ID)
 
 
 class _SessionSnapshotServerClient(NullServerClient):
