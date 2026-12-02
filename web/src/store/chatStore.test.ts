@@ -15123,6 +15123,10 @@ describe("chatStore — compaction spinner follows its turn", () => {
   const setState = useChatStore.setState as unknown as Parameters<typeof pumpStreamEvents>[3];
   const getState = useChatStore.getState as unknown as Parameters<typeof pumpStreamEvents>[4];
 
+  afterEach(() => {
+    useChatStore.setState({ isNativeTerminalSession: false });
+  });
+
   const spinner = (responseId: string): AnyBlock => ({
     type: "compaction_loading",
     ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId, itemId: null },
@@ -15134,8 +15138,14 @@ describe("chatStore — compaction spinner follows its turn", () => {
       .blocks.filter((b) => b.type === "compaction_loading")
       .map((b) => b.ctx.responseId);
 
-  function startPump(conversationId: string) {
-    useChatStore.setState({ conversationId, blocks: [], activeResponse: null, status: "idle" });
+  function startPump(conversationId: string, { native = false } = {}) {
+    useChatStore.setState({
+      conversationId,
+      blocks: [],
+      activeResponse: null,
+      status: "idle",
+      isNativeTerminalSession: native,
+    });
     const sink = pushableStream();
     const controller = new AbortController();
     void pumpStreamEvents(conversationId, sink.stream, controller, setState, getState, {
@@ -15216,6 +15226,56 @@ describe("chatStore — compaction spinner follows its turn", () => {
     expect(spinnerIds()).toEqual(["resp_done"]);
 
     controller.abort();
+  });
+
+  // A native-terminal session's response lifecycle is the runner delivering a
+  // message to the agent's TUI, which compacts on its own schedule.
+  it.each([
+    {
+      delivery: "the /compact message's delivery",
+      frames: [
+        turnEvent("response.created", "resp_compact_input"),
+        sse("response.compaction.in_progress", {}),
+        turnEvent("response.completed", "resp_compact_input"),
+      ],
+    },
+    {
+      delivery: "a follow-up's delivery",
+      frames: [
+        turnEvent("response.created", "resp_compact_input"),
+        turnEvent("response.completed", "resp_compact_input"),
+        sse("response.compaction.in_progress", {}),
+        turnEvent("response.created", "resp_follow_up_input"),
+        turnEvent("response.completed", "resp_follow_up_input"),
+      ],
+    },
+  ])(
+    "keeps a native session's spinner through $delivery until compaction completes",
+    async ({ frames }) => {
+      const { sink, controller } = startPump("conv_native_compact", { native: true });
+      frames.forEach((frame) => sink.push(frame));
+      await tick();
+      expect(spinnerIds()).toEqual(["resp_compact_input"]);
+
+      sink.push(sse("response.compaction.completed", {}));
+      await tick();
+      expect(useChatStore.getState().blocks.at(-1)?.type).toBe("compaction");
+
+      controller.abort();
+    },
+  );
+
+  it("clears a native session's spinner on a stop during a later message's delivery", () => {
+    useChatStore.setState({
+      conversationId: "conv_native",
+      isNativeTerminalSession: true,
+      activeResponse: { responseId: "resp_follow_up_input", state: "streaming", error: null },
+      blocks: [spinner("resp_compact_input")],
+    });
+
+    handleSessionEvent({ type: "session_interrupted", requestedAt: 0 });
+
+    expect(spinnerIds()).toEqual([]);
   });
 
   it.each([
