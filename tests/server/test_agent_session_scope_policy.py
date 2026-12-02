@@ -1,0 +1,314 @@
+"""Session scope decision tables, without running tools or a session runner."""
+
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from starlette.requests import HTTPConnection
+
+from omnigent.errors import OmnigentError
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
+from omnigent.server.agent_session_scope import _MAX_LINEAGE, AgentSessionScope
+from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.routes._agent_origin import MAX_RUNNER_SESSIONS
+from omnigent.stores import ConversationStore
+from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
+
+
+@pytest.fixture
+def policy():
+    sessions = {}
+
+    def session(name, project=None, runner=None, parent=None, started=None):
+        row = SimpleNamespace(
+            id=f"{len(sessions) + 1:032x}",
+            project_id=project,
+            runner_id=token_bound_runner_id(runner) if runner else None,
+            parent_conversation_id=parent,
+            labels={CREATED_BY_SESSION_LABEL_KEY: started} if started else {},
+        )
+        sessions[name] = row
+        return row
+
+    source = session("source", "P", "mixed")
+    session("peer", "P")
+    session("foreign", "Q")
+    session("unfiled")
+    session("started_foreign", "Q", started=source.id)
+    session("started_unfiled", started=source.id)
+    session("hosted_foreign", "Q", "mixed")
+    session("hosted_unfiled", runner="mixed")
+    session("single", "P", "single")
+    session("unfiled_source", runner="unfiled")
+    session("broken", "P", parent="f" * 32)
+    session("broken_source", "P", "broken", parent="f" * 32)
+    session("broken_peer", "P", "broken")
+    for index in range(MAX_RUNNER_SESSIONS + 1):
+        session(f"overflow_{index}", "P", "overflow")
+    store = Mock(spec=ConversationStore)
+    store.get_conversation.side_effect = lambda value: next(
+        (s for s in sessions.values() if s.id == value), None
+    )
+    store.list_conversations_by_runner_id.side_effect = lambda runner, limit: [
+        s for s in sessions.values() if s.runner_id == runner
+    ][:limit]
+    scope = AgentSessionScope(store, permission_store=None, auth_provider=None)
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "factory"}),
+            runner_tunnel_tokens=None,
+        )
+    )
+
+    def connection(actor):
+        headers = {}
+        if actor != "person":
+            runner = {"named": "mixed", "named_unfiled": "unfiled", "named_broken": "broken"}.get(
+                actor, actor
+            )
+            headers[RUNNER_TUNNEL_TOKEN_HEADER] = runner
+        named = {
+            "named": "source",
+            "named_unfiled": "unfiled_source",
+            "named_broken": "broken_source",
+        }
+        if actor in named:
+            headers[ORCHESTRATION_SOURCE_HEADER] = sessions[named[actor]].id
+        if actor == "invalid_named":
+            headers[ORCHESTRATION_SOURCE_HEADER] = "e" * 32
+        return HTTPConnection(
+            {
+                "type": "http",
+                "app": app,
+                "client": ("127.0.0.1", 1),
+                "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()],
+            }
+        )
+
+    return scope, sessions, store, connection, session
+
+
+# Each tuple contains the independent expected read/change/own-session decisions.
+@pytest.mark.parametrize(
+    "actor,target,expected",
+    [
+        ("named", "source", (200, 200, 200)),
+        ("named", "peer", (200, 200, 403)),
+        ("named", "foreign", (404, 404, 404)),
+        ("named", "started_foreign", (200, 403, 403)),
+        ("named", "unfiled", (200, 403, 403)),
+        ("named", "started_unfiled", (200, 403, 403)),
+        ("named", "hosted_foreign", (404, 404, 404)),
+        ("named", "hosted_unfiled", (200, 403, 403)),
+        ("named", "broken", (404, 404, 404)),
+        ("mixed", "source", (200, 200, 200)),
+        ("mixed", "hosted_foreign", (200, 200, 200)),
+        ("mixed", "hosted_unfiled", (200, 200, 200)),
+        ("single", "peer", (200, 200, 403)),
+        ("mixed", "peer", (404, 404, 404)),
+        ("single", "foreign", (404, 404, 404)),
+        ("single", "unfiled", (200, 403, 403)),
+        ("mixed", "started_foreign", (200, 403, 403)),
+        ("single", "started_foreign", (404, 404, 404)),
+        ("overflow", "overflow_0", (200, 200, 200)),
+        ("overflow", "peer", (404, 404, 404)),
+        ("overflow", "unfiled", (200, 403, 403)),
+        ("broken", "broken_source", (200, 200, 200)),
+        ("broken", "broken_peer", (200, 200, 200)),
+        ("broken", "unfiled", (404, 404, 404)),
+        ("named_broken", "broken_source", (200, 200, 200)),
+        ("named_broken", "broken_peer", (404, 404, 404)),
+        ("named_broken", "unfiled", (404, 404, 404)),
+        ("unknown", "peer", (404, 404, 404)),
+        ("unknown", "unfiled", (200, 403, 403)),
+        ("invalid_named", "peer", (404, 404, 404)),
+        ("invalid_named", "unfiled", (200, 403, 403)),
+        ("named_unfiled", "foreign", (200, 200, 200)),
+        ("unfiled", "foreign", (200, 200, 200)),
+        ("person", "foreign", (200, 200, 200)),
+    ],
+)
+@pytest.mark.parametrize("operation,index", [("read", 0), ("change", 1), ("own", 2)])
+def test_operation_table(policy, actor, target, expected, operation, index):
+    scope, sessions, _, connection, _ = policy
+    try:
+        scope.require(connection(actor), sessions[target].id, operation)
+        status = 200
+    except OmnigentError as exc:
+        status = exc.http_status
+    assert status == expected[index]
+
+
+@pytest.mark.parametrize(
+    "actor,parent,requested,explicit,result",
+    [
+        ("named", None, None, False, "P"),
+        ("named", None, "P", True, "P"),
+        ("named", None, "Q", True, 403),
+        ("named", None, None, True, 403),
+        ("named", "source", None, False, "P"),
+        ("named", "peer", None, False, "P"),
+        ("named", "foreign", None, False, 404),
+        ("named", "started_foreign", None, False, 403),
+        ("named", "unfiled", None, False, 403),
+        ("named", "broken", None, False, 404),
+        ("single", None, None, False, "P"),
+        ("mixed", None, None, False, 403),
+        ("mixed", "hosted_foreign", None, False, "Q"),
+        ("mixed", "hosted_unfiled", None, False, None),
+        ("mixed", "hosted_unfiled", "P", True, 403),
+        ("overflow", None, None, False, 403),
+        ("overflow", "overflow_0", None, False, "P"),
+        ("broken", None, None, False, 403),
+        ("named_broken", None, None, False, 403),
+        ("named_broken", "broken_source", None, False, 403),
+        ("unknown", None, None, False, 403),
+        ("invalid_named", None, None, False, 403),
+        ("named_unfiled", None, "Q", True, "Q"),
+        ("unfiled", None, "Q", True, "Q"),
+        ("named_unfiled", "foreign", None, False, "Q"),
+        ("unfiled", "foreign", None, True, 403),
+        ("person", "foreign", None, True, None),
+    ],
+)
+def test_creation_table(policy, actor, parent, requested, explicit, result):
+    scope, sessions, _, connection, _ = policy
+    try:
+        actual = scope.project_for_create(
+            connection(actor), sessions[parent].id if parent else None, requested, explicit
+        )
+    except OmnigentError as exc:
+        actual = exc.http_status
+    assert actual == result
+
+
+@pytest.mark.parametrize("shape", ["missing", "cycle", "truncated"])
+def test_unresolved_ancestry_is_bounded(policy, shape):
+    scope, _sessions, store, connection, session = policy
+    target = session("target")
+    if shape == "missing":
+        target.parent_conversation_id = "e" * 32
+    elif shape == "cycle":
+        target.parent_conversation_id = target.id
+    else:
+        node = target
+        for index in range(_MAX_LINEAGE):
+            parent = session(f"ancestor_{index}")
+            node.parent_conversation_id = parent.id
+            node = parent
+    with pytest.raises(OmnigentError) as error:
+        scope.require(connection("named"), target.id, "read")
+    assert error.value.http_status == 404
+    assert store.get_conversation.call_count <= _MAX_LINEAGE + 3
+
+
+def test_hosted_target_does_not_enumerate_runner_origins(policy):
+    scope, sessions, store, connection, _ = policy
+    store.list_conversations_by_runner_id.side_effect = AssertionError("must check target first")
+    scope.require(connection("overflow"), sessions["overflow_0"].id, "own")
+
+
+def test_factory_off_never_reads_storage(policy):
+    scope, sessions, store, connection, _ = policy
+    caller = connection("named")
+    caller.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+    for operation in ("read", "change", "own"):
+        scope.require(caller, sessions["foreign"].id, operation)
+    assert scope.project_for_create(caller, None, "Q", True) == "Q"
+    assert scope.hidden_ids(caller, list(sessions.values())) == set()
+    store.get_conversation.assert_not_called()
+    store.list_conversations_by_runner_id.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "path,method,body,expected",
+    [
+        ("/items", "GET", {}, "read"),
+        ("/mcp", "POST", {}, "own"),
+        ("/policies/evaluate", "POST", {}, "own"),
+        ("/hooks/route-turn", "POST", {}, "own"),
+        ("/recovery/admit", "POST", {}, "own"),
+        ("/new-operation", "POST", {}, "change"),
+        ("/browser/action_request", "POST", {"action": "snapshot"}, "read"),
+        ("/browser/action_request", "POST", {"action": "screenshot"}, "read"),
+        ("/browser/action_request", "POST", {"action": "click"}, "change"),
+        ("/workspace/service/ReadFile", "POST", {}, "read"),
+        ("/workspace/service/UnknownMethod", "POST", {}, "change"),
+    ],
+)
+async def test_route_classification(policy, path, method, body, expected, monkeypatch):
+    import json
+
+    from starlette.requests import Request
+
+    scope, sessions, _, connection, _ = policy
+    state = dict(connection("named").scope)
+    state.update(
+        method=method,
+        path=f"/v1/sessions/{sessions['source'].id}{path}",
+        query_string=b"",
+        path_params={"session_id": sessions["source"].id, "method": path.rsplit("/", 1)[-1]},
+    )
+
+    async def receive():
+        return {"type": "http.request", "body": json.dumps(body).encode()}
+
+    request = Request(state, receive)
+    checked = Mock()
+    monkeypatch.setattr(scope, "require", checked)
+    await scope.dependency()(request)
+    checked.assert_called_once_with(request, sessions["source"].id, expected)
+
+
+@pytest.mark.parametrize("actor", ["named", "mixed", "named_unfiled", "unfiled", "unknown"])
+@pytest.mark.parametrize("field", ["project_id", "nest_source_id"])
+async def test_filing_is_refused_for_every_agent(policy, actor, field):
+    import json
+
+    from starlette.requests import Request
+
+    scope, sessions, _, connection, _ = policy
+    state = dict(connection(actor).scope)
+    state.update(
+        method="PATCH",
+        path=f"/v1/sessions/{sessions['source'].id}",
+        query_string=b"",
+        path_params={"session_id": sessions["source"].id},
+    )
+
+    async def receive():
+        return {"type": "http.request", "body": json.dumps({field: None}).encode()}
+
+    with pytest.raises(OmnigentError) as error:
+        await scope.dependency()(Request(state, receive))
+    assert error.value.http_status == 403
+
+
+def test_event_classification_uses_the_declared_report_set(policy, monkeypatch):
+    from omnigent.server.routes._sessions.common import _RUNNER_SESSION_EVENT_TYPES
+    from omnigent.server.schemas import SessionEventInput
+
+    scope, sessions, _, connection, _ = policy
+    checked = Mock()
+    monkeypatch.setattr(scope, "require", checked)
+    caller = connection("named")
+    for event_type in [
+        *_RUNNER_SESSION_EVENT_TYPES,
+        "external_btw_dismiss",
+        "message",
+        "session_message",
+        "unrecognized_event",
+    ]:
+        scope.require_events(
+            caller, sessions["source"].id, [SessionEventInput(type=event_type, data={})]
+        )
+        expected = (
+            "own"
+            if event_type in _RUNNER_SESSION_EVENT_TYPES or event_type == "external_btw_dismiss"
+            else "change"
+        )
+        checked.assert_called_with(caller, sessions["source"].id, expected)

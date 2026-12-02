@@ -173,6 +173,41 @@ def _token_runner(connection: HTTPConnection) -> str | None:
     return expected_runner_id
 
 
+def runner_hosts_session(
+    connection: HTTPConnection,
+    target: Conversation,
+    *,
+    owner: str | None,
+    auth_provider: AuthProvider | None,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+) -> bool:
+    """Verify a token-only runner's ownership and binding of one target.
+
+    This removes a scope restriction on ordinary runner work; it grants no access
+    beyond the route's normal permissions. Named agent calls never qualify.
+    """
+    if ORCHESTRATION_SOURCE_HEADER in connection.headers:
+        return False
+    if RUNNER_TUNNEL_TOKEN_HEADER not in connection.headers:
+        return False
+    try:
+        runner_id = _token_runner(connection)
+    except ValueError:
+        return False
+    if runner_id is None or target.runner_id != runner_id:
+        return False
+    if auth_provider is None or owner == RESERVED_USER_LOCAL:
+        return True
+    if owner is None or permission_store is None:
+        return False
+    try:
+        require_owned_session(target.id, owner, conversation_store, permission_store)
+    except OmnigentError:
+        return False
+    return True
+
+
 def require_agent_origin(
     request: Request,
     *,
