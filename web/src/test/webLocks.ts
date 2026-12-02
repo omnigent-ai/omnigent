@@ -1,8 +1,9 @@
 type LockTask = (lock: { name: string } | null) => unknown;
 
 /**
- * Web Locks as windows share them (jsdom has none): exclusive per name; `ifAvailable` doesn't
- * wait. Returns the held names: add one for another window's lock, delete one for a window gone.
+ * Web Locks as windows share them (jsdom has none): requests for a name run one at a time, and
+ * `ifAvailable` doesn't wait. Returns the held names: add one for another window's lock (which
+ * requests don't wait for), delete one for a window gone.
  */
 export function installWebLocks(heldNames: Iterable<string> = []): Set<string> {
   const held = new Set(heldNames);

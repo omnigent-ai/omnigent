@@ -8,7 +8,7 @@ const DATABASE = "omnigent-composer-attachments";
 const STORE = "attachments";
 const PAGE_LOCK = "omnigent-composer-attachments-page:";
 
-/** Saved attachments older than this are deleted when a page loads some, but an open page's. */
+/** A load deletes records it doesn't ask for saved longer ago than this, but an open page's. */
 export const SAVED_ATTACHMENTS_TTL_MS = 24 * 60 * 60_000;
 
 interface SavedAttachments {
@@ -137,8 +137,15 @@ export function forgetAttachments(key: string): void {
   }).catch(() => {});
 }
 
-/** Read `keys`, deleting expired records; `take` copies each found to a new key of this page's. */
-function read(keys: readonly string[], take: boolean): Promise<Map<string, SavedAttachments>> {
+/**
+ * Read `keys`, pruning expired records not among them; `take` copies each to a new own key.
+ * Null if that failed (no room for the copies, say), leaving the records as they were.
+ */
+function read(
+  keys: readonly string[],
+  take: boolean,
+): Promise<Map<string, SavedAttachments> | null> {
+  const requested = new Set(keys);
   return inOrder(async () => {
     if (take) await holdPageLock();
     const open = await openPages();
@@ -150,7 +157,8 @@ function read(keys: readonly string[], take: boolean): Promise<Map<string, Saved
       const cursor = pruning.result;
       if (cursor === null) return;
       const key = String(cursor.primaryKey);
-      if (ownerOf(key) !== page && (open === null || !open.has(ownerOf(key)))) {
+      const owner = ownerOf(key);
+      if (!requested.has(key) && owner !== page && (open === null || !open.has(owner))) {
         objects.delete(key);
       }
       cursor.continue();
@@ -160,38 +168,39 @@ function read(keys: readonly string[], take: boolean): Promise<Map<string, Saved
       const reading = objects.get(key);
       reading.onsuccess = () => {
         const record = reading.result as SavedAttachments | undefined;
-        if (!record || record.savedAt <= expired) return;
+        if (!record) return;
         if (!take) {
           found.set(key, record);
           return;
         }
         const copy = { key: attachmentsKey(randomUUID()), savedAt: now, files: record.files };
         objects.put(copy);
-        if (pageGone(key, open)) objects.delete(key);
         found.set(key, copy);
       };
     }
     await committed(objects.transaction);
     return found;
-  }).catch(() => new Map<string, SavedAttachments>());
+  }).catch(() => null);
 }
 
 /** The attachments saved under each of `keys`, leaving out keys with none. Never rejects. */
 export async function loadAttachments(keys: readonly string[]): Promise<Map<string, File[]>> {
   if (keys.length === 0) return new Map();
-  const found = await read(keys, false);
+  const found = (await read(keys, false)) ?? new Map<string, SavedAttachments>();
   return new Map([...found].map(([key, record]) => [key, record.files.map(restoredFile)]));
 }
 
 /**
  * Like `loadAttachments`, but each key's files are now also saved under a new key of this page's
- * (`key`), which this page may change. The old key's are deleted once its page has gone.
+ * (`key`), which this page may change. The old key keeps them, for any other page that started
+ * with it, until they expire. Null if they couldn't be copied.
  */
 export async function takeAttachments(
   keys: readonly string[],
-): Promise<Map<string, { key: string; files: File[] }>> {
+): Promise<Map<string, { key: string; files: File[] }> | null> {
   if (keys.length === 0) return new Map();
   const found = await read(keys, true);
+  if (found === null) return null;
   return new Map(
     [...found].map(([key, record]) => {
       const files = record.files.map(restoredFile);

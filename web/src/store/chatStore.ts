@@ -9192,11 +9192,33 @@ function applyRestoredUnsentSend(
 ): void {
   // An evicted session keeps the record for its next bind.
   if (isConversationDisposed(conversationId)) return;
+  // Restoring consumes the records, so wait until the composer has taken another failed send.
+  if (conversationRegistry.peek(conversationId)?.getState().failedSendDraft) {
+    restoreUnsentSendOnceDraftTaken(conversationId, items, attachments);
+    return;
+  }
   const draft = unsentSendToRestore(conversationId, items, attachments);
-  if (draft === null) return;
-  setterFor(conversationId)((state) =>
-    state.failedSendDraft === null ? { failedSendDraft: draft } : {},
-  );
+  if (draft !== null) setterFor(conversationId)({ failedSendDraft: draft });
+}
+
+/** Retry `applyRestoredUnsentSend` once the session's failed-send draft has been taken. */
+function restoreUnsentSendOnceDraftTaken(
+  conversationId: string,
+  items: readonly ConversationItem[],
+  attachments?: ReadonlyMap<string, File[]>,
+): void {
+  const stop = () => {
+    unsubscribe();
+    unsubscribeDisposed();
+  };
+  const unsubscribe = conversationRegistry.subscribe((id) => {
+    if (id !== conversationId || conversationRegistry.peek(id)?.getState().failedSendDraft) return;
+    stop();
+    applyRestoredUnsentSend(conversationId, items, attachments);
+  });
+  const unsubscribeDisposed = conversationRegistry.subscribeDisposed((id) => {
+    if (id === conversationId) stop();
+  });
 }
 
 /**

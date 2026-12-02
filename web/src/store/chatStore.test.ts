@@ -61,7 +61,12 @@ import {
   requestCloseDuringLaunch,
   setTerminalLaunching,
 } from "@/lib/terminals";
-import { resetStoredAttachments, savedAttachmentsSettled } from "@/lib/storedAttachments";
+import {
+  attachmentsKey,
+  resetStoredAttachments,
+  saveAttachments,
+  savedAttachmentsSettled,
+} from "@/lib/storedAttachments";
 import {
   clearUnsentSends,
   loadSendAttachments,
@@ -16049,6 +16054,51 @@ describe("a send cut off by a reload", () => {
       text: "rerun the failing test",
       files: [],
     });
+    expect(peekUnsentSend("conv_reload")).toBeNull();
+  });
+
+  it("keeps a send whose attachments load behind another failed send until that one is taken", async () => {
+    seedSession("conv_reload", []);
+    rememberUnsentSend("conv_reload", {
+      stableId: "stable_reload",
+      text: "rerun the failing test",
+      authorId: "user_a",
+      files: [new File(["png"], "screenshot.png", { type: "image/png" })],
+    });
+    // A save still reading its file holds back the load queued behind it.
+    let readFile!: (bytes: ArrayBuffer) => void;
+    const slowFile = new File(["log"], "build.log", { type: "text/plain" });
+    slowFile.arrayBuffer = () =>
+      new Promise((resolve) => {
+        readFile = resolve;
+      });
+    saveAttachments(attachmentsKey("draft:slow"), [slowFile]);
+
+    await useChatStore.getState().switchTo("conv_reload");
+    const failed = {
+      conversationId: "conv_reload",
+      text: "run the linter next",
+      files: [],
+      stableId: "stable_failed",
+      serverRefused: false,
+    };
+    conversationRegistry.peek("conv_reload")!.setState({ failedSendDraft: failed });
+    await vi.waitFor(() => expect(readFile).toBeDefined());
+    readFile(new ArrayBuffer(3));
+    await savedAttachmentsSettled();
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+
+    expect(useChatStore.getState().failedSendDraft).toBe(failed);
+    expect(peekUnsentSend("conv_reload")).not.toBeNull();
+    expect(takeFailedSendDraft("conv_reload", false)).toBe(failed);
+    await vi.waitFor(() =>
+      expect(useChatStore.getState().failedSendDraft).toMatchObject({
+        text: "rerun the failing test",
+        files: [expect.objectContaining({ name: "screenshot.png" })],
+      }),
+    );
     expect(peekUnsentSend("conv_reload")).toBeNull();
   });
 

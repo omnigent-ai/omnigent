@@ -143,6 +143,8 @@ const sessionDrafts = loadDraftsFromStorage();
 async function loadDraftFiles(): Promise<void> {
   if (loadingDraftFiles.size === 0) return;
   const taken = await takeAttachments([...loadingDraftFiles.values()]);
+  // Not taken: the drafts keep pointing at the saved files, for the next page to try.
+  if (taken === null) return;
   for (const [id, savedKey] of loadingDraftFiles) {
     const draft = sessionDrafts.get(id);
     const found = taken.get(savedKey);
@@ -154,7 +156,7 @@ async function loadDraftFiles(): Promise<void> {
     }
   }
   loadingDraftFiles.clear();
-  // Those of drafts cleared, sent or retired while they loaded.
+  // Delete the copies taken for drafts cleared, sent or retired while they loaded.
   for (const { key } of taken.values()) forgetAttachments(key);
   saveDraftsToStorage();
   notifyListeners();

@@ -46,6 +46,7 @@ describe("session drafts", () => {
   });
   afterEach(() => {
     sessionStorage.clear();
+    vi.restoreAllMocks();
     vi.doUnmock("./storedAttachments");
     Reflect.deleteProperty(navigator, "locks");
   });
@@ -151,6 +152,34 @@ describe("session drafts", () => {
     expect(JSON.parse(sessionStorage.getItem(key)!)).toEqual({
       conversation: { text: "look at this", filesKey: expect.any(String) },
     });
+  });
+
+  it("keeps a draft's saved attachments for the next page when this one can't take them", async () => {
+    const savedKey = await saveDraftWithAttachment("conversation");
+
+    // The copy doesn't fit (a full disk, say), so taking it aborts.
+    vi.resetModules();
+    const put = IDBObjectStore.prototype.put;
+    vi.spyOn(IDBObjectStore.prototype, "put").mockImplementationOnce(function (
+      this: IDBObjectStore,
+      ...args: Parameters<IDBObjectStore["put"]>
+    ) {
+      const request = put.apply(this, args);
+      request.addEventListener("success", () => this.transaction.abort());
+      return request;
+    });
+    const failed = await import("./sessionDrafts");
+    await failed.sessionDraftFilesLoaded();
+    expect(failed.getSessionDraft("conversation")).toEqual({ text: "look at this", files: [] });
+    failed.setSessionDraft("conversation", { text: "look at this again", files: [] });
+    expect(JSON.parse(sessionStorage.getItem(key)!)).toEqual({
+      conversation: { text: "look at this again", filesKey: savedKey },
+    });
+
+    vi.resetModules();
+    const reloaded = await import("./sessionDrafts");
+    await reloaded.sessionDraftFilesLoaded();
+    expect(fileNames(reloaded.getSessionDraft("conversation")?.files)).toEqual(["notes.txt"]);
   });
 
   it("leaves a duplicated tab's attachments to it", async () => {

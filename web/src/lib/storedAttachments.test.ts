@@ -40,7 +40,7 @@ describe("stored attachments", () => {
     expect([...loaded.keys()]).toEqual([key]);
     expect(await contents(loaded.get(key))).toEqual([["screenshot.png", "image/png", "png bytes"]]);
 
-    const taken = (await nextPage.takeAttachments([key])).get(key)!;
+    const taken = (await nextPage.takeAttachments([key]))!.get(key)!;
     expect(taken.key).not.toBe(key);
     expect(taken.key.startsWith(nextPage.attachmentsKey(""))).toBe(true);
     expect(await contents((await nextPage.loadAttachments([taken.key])).get(taken.key))).toEqual([
@@ -48,7 +48,7 @@ describe("stored attachments", () => {
     ]);
   });
 
-  it("leaves an open page's attachments to it, and deletes them once it has gone", async () => {
+  it("leaves an open page's attachments to it, and lets every page that inherits them take them", async () => {
     const held = installWebLocks();
     const owner = await anotherPage();
     const key = owner.attachmentsKey("draft:shared");
@@ -57,15 +57,19 @@ describe("stored attachments", () => {
 
     // A duplicate of this tab, which started with the same key.
     const duplicate = await anotherPage();
-    expect((await duplicate.takeAttachments([key])).size).toBe(1);
+    expect((await duplicate.takeAttachments([key]))?.size).toBe(1);
     duplicate.forgetAttachments(key);
     await duplicate.savedAttachmentsSettled();
     expect((await owner.loadAttachments([key])).size).toBe(1);
 
-    // This page reloads: the next one takes its attachments, and the old key goes.
+    // This page reloads, and is duplicated before the next one has saved its own keys.
     held.delete([...held].find((name) => name.endsWith(key.split("/")[0]!))!);
-    const reloaded = await anotherPage();
-    expect((await reloaded.takeAttachments([key])).size).toBe(1);
+    const [reloaded, duplicated] = [await anotherPage(), await anotherPage()];
+    expect((await reloaded.takeAttachments([key]))?.size).toBe(1);
+    expect((await duplicated.takeAttachments([key]))?.size).toBe(1);
+    // Its page gone, a page that no longer needs the key may delete it.
+    reloaded.forgetAttachments(key);
+    await reloaded.savedAttachmentsSettled();
     expect(await reloaded.loadAttachments([key])).toEqual(new Map());
   });
 
@@ -93,7 +97,20 @@ describe("stored attachments", () => {
     expect((await loadAttachments([key])).size).toBe(1);
   });
 
-  it("deletes files saved more than a day ago, but an open page's", async () => {
+  it("keeps files a page asks for, however long ago they were saved", async () => {
+    const savedAt = Date.now();
+    vi.spyOn(Date, "now").mockReturnValue(savedAt);
+    const key = attachmentsKey("draft:open-for-days");
+    saveAttachments(key, [screenshot()]);
+    await savedAttachmentsSettled();
+
+    // The tab stayed open past the expiry without changing its draft, then reloads.
+    vi.spyOn(Date, "now").mockReturnValue(savedAt + SAVED_ATTACHMENTS_TTL_MS + 1);
+    const reloaded = await anotherPage();
+    expect((await reloaded.takeAttachments([key]))?.size).toBe(1);
+  });
+
+  it("deletes files saved more than a day ago that no page asks for, but an open page's", async () => {
     const held = installWebLocks();
     const owner = await anotherPage();
     const savedAt = Date.now();
@@ -104,17 +121,12 @@ describe("stored attachments", () => {
 
     vi.spyOn(Date, "now").mockReturnValue(savedAt + SAVED_ATTACHMENTS_TTL_MS + 1);
     const otherPage = await anotherPage();
-    expect(await otherPage.loadAttachments([otherPage.attachmentsKey("send:fresh")])).toEqual(
-      new Map(),
-    );
-    vi.spyOn(Date, "now").mockReturnValue(savedAt);
+    const fresh = otherPage.attachmentsKey("send:fresh");
+    expect(await otherPage.loadAttachments([fresh])).toEqual(new Map());
     expect((await owner.loadAttachments([key])).size).toBe(1);
 
     held.clear();
-    vi.spyOn(Date, "now").mockReturnValue(savedAt + SAVED_ATTACHMENTS_TTL_MS + 1);
-    await otherPage.loadAttachments([otherPage.attachmentsKey("send:fresh")]);
-    // Back within the day, the record is still gone: the load deleted it.
-    vi.spyOn(Date, "now").mockReturnValue(savedAt);
+    await otherPage.loadAttachments([fresh]);
     expect(await owner.loadAttachments([key])).toEqual(new Map());
   });
 
@@ -126,7 +138,7 @@ describe("stored attachments", () => {
       page.saveAttachments(key, [screenshot()]);
       await page.savedAttachmentsSettled();
       expect(await page.loadAttachments([key])).toEqual(new Map());
-      expect(await page.takeAttachments([key])).toEqual(new Map());
+      expect(await page.takeAttachments([key])).toBeNull();
     } finally {
       vi.unstubAllGlobals();
     }
