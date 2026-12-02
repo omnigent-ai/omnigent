@@ -300,8 +300,9 @@ async def test_turn_end_uses_event_owner_without_an_account_scope(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["completed", "failed"])
 async def test_stored_turn_end_flag_off_makes_zero_request_path_statements(
-    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, status: str
 ) -> None:
     app, client, _, _ = await make("", opted_in=True, people=True)
     session_id = (await create_test_session(client))["id"]
@@ -316,7 +317,7 @@ async def test_stored_turn_end_flag_off_makes_zero_request_path_statements(
     runtime.start_beta_hooks()
     store = SqlAlchemyConversationStore(db_uri)
     with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
-        await session_hooks.notify_stored_turn_end(session_id, "completed", store, owner_id=ALICE)
+        await session_hooks.notify_stored_turn_end(session_id, status, store, owner_id=ALICE)
         assert session_hooks.flush_session_hooks()
     assert statements == []
     assert asked == [ALICE]

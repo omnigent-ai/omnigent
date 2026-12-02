@@ -12,6 +12,7 @@ identity, and its hooks run inside that copy.
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import logging
 import queue
@@ -57,6 +58,7 @@ class SessionHooks(Protocol):
         *,
         before_position: int | None,
         last_item_id: str | None,
+        capture_current: bool = False,
     ) -> Conversation | None:
         """Capture the transcript boundary, after checking the owner's feature gate."""
         ...
@@ -136,17 +138,40 @@ async def notify_stored_turn_end(
     before_position: int | None = None,
     last_item_id: str | None = None,
 ) -> None:
-    """Queue optional reads with a boundary already observed by the core event path."""
+    """Queue a turn end with its transcript boundary fixed before later input arrives."""
     if not _hooks:
         return
 
+    captured: dict[int, Conversation | None] | None = None
+    if before_position is None and last_item_id is None:
+        # Output-free failures have no persisted output boundary. Capture now;
+        # the hook worker may run after another input has already been stored.
+        captured = {}
+        for hooks in tuple(_hooks):
+            try:
+                captured[id(hooks)] = await asyncio.to_thread(
+                    hooks.capture_turn_end,
+                    session_id,
+                    owner_id,
+                    store,
+                    before_position=None,
+                    last_item_id=None,
+                    capture_current=True,
+                )
+            except Exception:
+                _logger.exception("Could not capture a session turn end")
+
     def dispatch(hooks: SessionHooks) -> None:
-        conversation = hooks.capture_turn_end(
-            session_id,
-            owner_id,
-            store,
-            before_position=before_position,
-            last_item_id=last_item_id,
+        conversation = (
+            captured.get(id(hooks))
+            if captured is not None
+            else hooks.capture_turn_end(
+                session_id,
+                owner_id,
+                store,
+                before_position=before_position,
+                last_item_id=last_item_id,
+            )
         )
         if conversation is not None:
             hooks.stored_turn_end(conversation, owner_id, status, store)

@@ -447,8 +447,9 @@ class FactoryRuntime:
         *,
         before_position: int | None,
         last_item_id: str | None,
+        capture_current: bool = False,
     ) -> Conversation | None:
-        """Read optional metadata while retaining the core event's transcript boundary."""
+        """Retain an observed boundary, or capture it while handling the terminal event."""
         if not self._turn_callbacks:
             return None
         with account_authority_scope(owner_id, account_generation(owner_id) if owner_id else None):
@@ -456,14 +457,12 @@ class FactoryRuntime:
                 return None
             if last_item_id is not None:
                 before_position = store.transcript_boundary_after_item(session_id, last_item_id)
-            if before_position is None:
+            if before_position is None and not capture_current:
                 return None
             conversation = store.get_conversation(session_id)
-            return (
-                replace(conversation, next_position=before_position)
-                if conversation is not None
-                else None
-            )
+            if conversation is None or before_position is None:
+                return conversation
+            return replace(conversation, next_position=before_position)
 
     def stored_turn_end(
         self,
