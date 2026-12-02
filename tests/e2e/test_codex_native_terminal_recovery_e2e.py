@@ -141,8 +141,6 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
         def _observe_request(self, body: bytes) -> None:
             payload = json.loads(body)
             context_id = current_context()
-            if payload.get("model") == "mock-model":
-                request_contexts.append(context_id)
             request_details.append(
                 {
                     "context_id": context_id,
@@ -152,6 +150,7 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
                     "prompt_cache_key": payload.get("prompt_cache_key"),
                     "native_session_id": self.headers.get("session_id"),
                     "native_conversation_id": self.headers.get("conversation_id"),
+                    "native_thread_id": (payload.get("client_metadata") or {}).get("thread_id"),
                     "originator": self.headers.get("originator"),
                     "client_metadata_keys": sorted(payload.get("client_metadata") or {}),
                     "response_format": (payload.get("text") or {}).get("format"),
@@ -249,6 +248,7 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
                     / bridge_dir_for_bridge_id(session_id).name
                 )
                 state = _wait_for(lambda: read_bridge_state(bridge_dir), "fresh TUI thread")
+                record_property("native_first_thread_id", state.thread_id)
                 assert current_context() is None, "a thread ID must not fabricate a zero baseline"
                 original_pid = _app_server_pid(state.socket_path)
                 metadata = terminal.json()["metadata"]
@@ -344,9 +344,14 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
                 )
                 _wait_for_pane_text(metadata["tmux_socket"], "gateway says hello")
                 context_id = current_context()
+                primary_requests = [
+                    item for item in request_details if item["native_thread_id"] == state.thread_id
+                ]
+                request_contexts = [item["context_id"] for item in primary_requests]
                 assert context_id is not None and request_contexts
                 assert set(request_contexts) == {context_id}, "publish before the model request"
-                assert sum(item["model"] == "mock-model" for item in request_details) == 2
+                assert len(primary_requests) == 2
+                assert all(item["model"] == "mock-model" for item in primary_requests)
                 assert set(gateway.auth_headers_seen) == {f"Bearer {FRESH_TOKEN}"}
                 assert store.launch_pricing is not None
                 record = store.launch_pricing.get(session_id, context_id)
