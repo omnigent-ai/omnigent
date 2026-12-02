@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 from starlette.requests import HTTPConnection, Request
 
+from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import AuthProvider
@@ -387,6 +388,18 @@ class AgentSessionScope:
             await asyncio.to_thread(self.require, connection, session_id, operation)
 
         return refuse_other_project_session
+
+
+async def visible_sessions(
+    connection: HTTPConnection, rows: list[Conversation]
+) -> list[Conversation]:
+    """Filter child rows before any content lookup or response serialization."""
+    if not agent_scope_enabled(connection):
+        return rows
+    hidden = await asyncio.to_thread(
+        connection.app.state.agent_session_scope.hidden_ids, connection, rows
+    )
+    return [row for row in rows if row.id not in hidden]
 
 
 async def require_session_scope(

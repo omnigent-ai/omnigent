@@ -103,7 +103,11 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
-from omnigent.server.agent_session_scope import require_session_events, require_session_scope
+from omnigent.server.agent_session_scope import (
+    require_session_events,
+    require_session_scope,
+    visible_sessions,
+)
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -4406,8 +4410,9 @@ def register_events_routes(
                     order="desc",
                     sort_by="created_at",
                 )
+                visible = await visible_sessions(request, page.data)
                 summaries = await _child_session_summaries_from_conversations(
-                    page.data,
+                    visible,
                     session_id,
                     conversation_store,
                 )
