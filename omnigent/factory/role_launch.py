@@ -11,11 +11,23 @@ from omnigent.native.permission_modes import (
     PERMISSION_LAUNCH_ARGS,
     created_session_launch_args,
 )
-from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+)
 
 # User pass-through flags need an explicit policy before roles can accept them.
 ROLE_LAUNCH_FLAGS: frozenset[str] = frozenset()
 _DEFAULT_MODES = {"claude-native": "default", "codex-native": "ask-for-approval"}
+
+
+def require_role_labels(labels: Mapping[str, Any]) -> None:
+    """Reject effective label overrides that disable role approvals."""
+    if labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
+        raise OmnigentError(
+            "A Factory role's session can't use a label that skips approval",
+            code=ErrorCode.INVALID_INPUT,
+        )
 
 
 def require_role_launch_flags(args: object) -> None:
@@ -60,6 +72,7 @@ def role_relaunch_args(
     """Validate stored arguments; only generated safe permission flags may persist."""
     if PROJECT_IDENTITY_LABEL_KEY not in labels:
         return args
+    require_role_labels(labels)
     if not args:
         return role_permission_args(harness, None)
     for mode, canonical in PERMISSION_LAUNCH_ARGS.get(harness, {}).items():
@@ -72,6 +85,7 @@ def role_relaunch_args(
 def role_codex_report_args(labels: Mapping[str, Any], args: list[str]) -> list[str] | None:
     """Expand the forwarder's omitted default selectors before role validation."""
     if PROJECT_IDENTITY_LABEL_KEY in labels:
+        require_role_labels(labels)
         for mode in ("ask-for-approval", "approve-for-me"):
             canonical = PERMISSION_LAUNCH_ARGS["codex-native"][mode]
             if args == canonical[4:]:
