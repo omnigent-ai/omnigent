@@ -215,7 +215,7 @@ writing nothing to disk — use HTTPS repository URLs. Details by provider match
 | `resources` | Optional `requests` / `limits` (`cpu` / `memory` / `ephemeral-storage`) override. `ephemeral-storage` has no built-in default (a namespace `LimitRange` may supply one); set a request so the scheduler spreads sandboxes by disk and a limit so the kubelet evicts only a sandbox that exceeds it. |
 | `home_size_limit` | Optional `sizeLimit` for the writable-HOME `emptyDir` every runner Pod mounts — default `8Gi`; an explicit `null` restores an unbounded emptyDir. An emptyDir lives on the node's root filesystem, so on nodes with a small root disk one sandbox filling its HOME (tool caches, clones, build output) drives the whole node into disk pressure, and the kubelet then evicts by *node-wide* ranking — it can kill a tiny, innocent Pod to reclaim space from the offender. With a `sizeLimit` the kubelet evicts only the sandbox that outgrew its HOME. Size it above the `ephemeral-storage` limit you expect a session to need; the emptyDir counts against that limit too. |
 | `pod_ready_timeout_s` | Optional override for how long to wait for a runner Pod to be scheduled, pull its image and start its init container before failing the launch — default 90s. Raise it for deployments whose host image regularly takes longer to pull. Also settable via env: `OMNIGENT_K8S_POD_READY_TIMEOUT_S` (this key takes precedence when both are set). |
-| `workspace_prep_timeout_s` | Optional override for how long the repository clone in the `workspace-prep` init container may run, counted from when the launcher first sees it start and including any restarts, before the launch fails — default 1800s (30 min). A clone still crash-looping after three restarts fails the launch with its log. Launches without repositories stay on `pod_ready_timeout_s`; agent-sandbox launches also extend the Sandbox's shutdown deadline to cover this budget. Raise it for repositories that take longer to clone. Also settable via env: `OMNIGENT_K8S_WORKSPACE_PREP_TIMEOUT_S` (this key takes precedence when both are set). |
+| `workspace_prep_timeout_s` | Optional override for how long the repository clone in the `workspace-prep` init container may run, counted from when the launcher first sees it start, before the launch fails — default 1800s (30 min). A clone that fails and restarts still fails the launch fast with its log. Launches without repositories stay on `pod_ready_timeout_s`; agent-sandbox launches also extend the Sandbox's shutdown deadline to cover this budget. Raise it for repositories that take longer to clone. Also settable via env: `OMNIGENT_K8S_WORKSPACE_PREP_TIMEOUT_S` (this key takes precedence when both are set). |
 | `in_cluster` | Optional cluster-config source: `true` (in-cluster SA only), `false` (kubeconfig only), omit (try in-cluster, then kubeconfig). |
 | `kubeconfig` | Optional kubeconfig path for the out-of-cluster fallback (env: `OMNIGENT_KUBERNETES_KUBECONFIG`). |
 | `pvc_mounts` | Optional pre-created PersistentVolumeClaims mounted into every runner Pod — see [Persistent storage mounts](#persistent-storage-mounts-pvc_mounts). |
@@ -275,10 +275,13 @@ sandbox -n omnigent-sandboxes` shows suspended ones with `Ready=False`,
 ### Watching and tuning the lifecycle
 
 **Tune it — one knob.** Set `keep_warm_s` on the sandbox config: how long an idle
-sandbox stays warm (its runner alive, so follow-ups are instant) after the last
-turn. Once that elapses the runner exits and the pod suspends a short window
-later (~5 min), so a sandbox is reclaimed roughly `keep_warm_s` after the agent
-goes quiet:
+sandbox stays warm (its runner alive, so follow-ups are instant) after its runner
+stops doing work. The server keeps renewing the sandbox while the runner reports
+work and for `keep_warm_s` after that; once it stops, the pod suspends a short
+window later (~5 min), so a sandbox is reclaimed roughly `keep_warm_s` after the
+agent goes quiet. Only agent work counts: viewing a session or terminal, or a
+command left running in a plain shell terminal with no agent turn, does not keep
+it warm:
 
 ```yaml
 sandbox:

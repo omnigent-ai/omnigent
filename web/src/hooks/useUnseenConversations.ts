@@ -20,6 +20,10 @@
 
 import { useEffect, useRef, useSyncExternalStore } from "react";
 
+import {
+  readHoldNotificationsForBackgroundWork,
+  subscribeHoldNotificationsForBackgroundWork,
+} from "@/lib/backgroundWorkNotifications";
 import { authenticatedFetch } from "@/lib/identity";
 
 // Bumped whenever the local mirror is written, so in-tab subscribers (the
@@ -33,6 +37,9 @@ function notifySubscribers(): void {
   writeVersion += 1;
   for (const cb of subscribers) cb();
 }
+
+// Holding notifications for background work changes which rows read as unread.
+if (typeof window !== "undefined") subscribeHoldNotificationsForBackgroundWork(notifySubscribers);
 
 type LastSeenMap = Record<string, number>;
 
@@ -360,14 +367,30 @@ export function useUnseenTick(enabled = true): number {
   );
 }
 
+function subscribeToReadState(onChange: () => void): () => void {
+  subscribers.add(onChange);
+  return () => subscribers.delete(onChange);
+}
+
+/**
+ * Returns `read()`, re-evaluated on read-state mirror writes. Unlike
+ * `useUnseenTick`, a write re-renders the caller only when the result changes,
+ * so `read` must return a primitive or an otherwise stable value.
+ */
+export function useReadStateSnapshot<T>(read: () => T): T {
+  return useSyncExternalStore(subscribeToReadState, read, read);
+}
+
 export function useConversationReadState(
   conversationId: string,
   updatedAt: number,
   status: string | undefined,
 ): { unseen: boolean; explicitlyUnread: boolean } {
+  // The hold preference bit re-renders memoized rows whose unread dot it gates.
   const read = () =>
     (isConversationUnseen(conversationId, updatedAt, status) ? 1 : 0) |
-    (isExplicitlyUnread(conversationId) ? 2 : 0);
+    (isExplicitlyUnread(conversationId) ? 2 : 0) |
+    (readHoldNotificationsForBackgroundWork() ? 4 : 0);
   const state = useSyncExternalStore(
     (onChange) => {
       subscribers.add(onChange);
@@ -395,6 +418,13 @@ export function isConversationUnseen(
   status: string | undefined,
 ): boolean {
   return isUnseenSince(lastSeenMap[conversationId], updatedAt, status);
+}
+
+/** True when this client read the conversation at or after `updatedAt` (and it isn't marked unread). */
+export function hasSeenSince(conversationId: string, updatedAt: number): boolean {
+  if (explicitlyUnread.has(conversationId)) return false;
+  const baseline = lastSeenMap[conversationId];
+  return baseline !== undefined && baseline >= updatedAt;
 }
 
 function isUnseenSince(
