@@ -310,16 +310,19 @@ def _actor() -> Any:
 
 
 @pytest.mark.asyncio
-async def test_shared_projects_past_the_first_page_are_reachable(server: Any, db_uri: str) -> None:
+async def test_shared_projects_past_the_first_page_are_reachable(
+    server: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runtime_module, "MAX_LEVELS_BATCH", 2)
     client, _provider, _ = await server("factory")
     shared = []
-    for _ in range(201):
+    for _ in range(3):
         project_id = await _project(client, db_uri)
         _share(db_uri, project_id, LEVEL_READ)
         shared.append(project_id)
     listing = (await client.get("/v1/projects", headers=AS_BOB)).json()
-    first = [entry["id"] for entry in listing["data"]]
-    assert len(first) == 200 and all(entry["shared"] for entry in listing["data"])
+    first = [entry["id"] for entry in listing["shared_projects"]]
+    assert len(first) == 2 and all(entry["shared"] for entry in listing["shared_projects"])
     cursor = listing["shared_next_cursor"]
     rest = (
         await client.get("/v1/factory/shared-projects", params={"after": cursor}, headers=AS_BOB)
@@ -329,8 +332,23 @@ async def test_shared_projects_past_the_first_page_are_reachable(server: Any, db
     assert rest["data"][0]["permission_level"] == LEVEL_READ
     # Alice owns them all, so she sees none as shared and gets no cursor.
     own = (await client.get("/v1/projects", headers=AS_ALICE)).json()
-    assert "shared_next_cursor" not in own and len(own["data"]) == 201
-    assert {entry.get("permission_level") for entry in listing["data"]} == {LEVEL_READ}
+    assert "shared_next_cursor" not in own and len(own["data"]) == 3
+    assert {entry.get("permission_level") for entry in listing["shared_projects"]} == {LEVEL_READ}
+
+    # Legacy clients resolve a label-only folder by name from the owned data field.
+    name = listing["shared_projects"][0]["name"]
+    session_id = _seed_session(db_uri, BOB)
+    SqlAlchemyConversationStore(db_uri).set_labels(session_id, {"omni_project": name})
+    assert not any(entry["name"] == name for entry in listing["data"])
+    promoted = await client.post("/v1/projects", json={"name": name}, headers=AS_BOB)
+    assert promoted.status_code == 200, promoted.text
+    owned_id = promoted.json()["id"]
+    assert owned_id not in shared
+    ordered = await client.put(
+        "/v1/projects/order", json={"ordered_project_ids": [owned_id]}, headers=AS_BOB
+    )
+    assert ordered.status_code == 200, ordered.text
+    assert ordered.json()["ordered_project_ids"] == [owned_id]
 
 
 @pytest.mark.asyncio
