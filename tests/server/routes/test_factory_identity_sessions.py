@@ -1111,8 +1111,8 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         [pending] = conversations.list_pending_inputs(winner)
         assert pending.id != initial_input_id(winner)
         assert pending.created_by == ALICE
-        app = second._transport.app
-        inputs = app.state.startup_inputs
+        app = first._transport.app
+        inputs = ManagedStartupInputs(conversations, app.state.host_registry)
         sent = []
 
         async def dispatch(context, session_id, event):
@@ -1121,11 +1121,25 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
             return {"queued": True}
 
         inputs.dispatch = dispatch
-        conversations.set_runner_id(winner, "race-runner")
         monkeypatch.setattr(app.state, "tunnel_registry", {"race-runner": object()})
+        scanned = threading.Event()
+        list_bound = conversations.list_conversations_by_runner_id
+
+        def observe_scan(*args, **kwargs):
+            rows = list_bound(*args, **kwargs)
+            scanned.set()
+            return rows
+
+        monkeypatch.setattr(conversations, "list_conversations_by_runner_id", observe_scan)
         try:
-            assert await inputs.deliver_pending(app, winner)
-            await poll_until_async(lambda: not inputs._drains, timeout_s=5, interval_s=0.01)
+            inputs.runner_changed(app, "race-runner")
+            assert await asyncio.to_thread(scanned.wait, 5)
+            conversations.set_runner_id(winner, "race-runner")
+            await poll_until_async(
+                lambda: sent == ["From the second"] and not inputs._drains,
+                timeout_s=10,
+                interval_s=0.01,
+            )
         finally:
             await inputs.shutdown()
         assert sent == ["From the second"]

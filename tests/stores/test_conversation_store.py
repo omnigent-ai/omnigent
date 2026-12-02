@@ -4328,6 +4328,22 @@ def test_list_conversations_by_runner_id_filters(
     # column rather than returning a superset the caller must re-filter.
     assert [c.id for c in result] == [bound.id]
     assert result[0].runner_id == "runner_token_a"
+    another = conversation_store.create_conversation(runner_id="runner_token_a")
+    ids = sorted([bound.id, another.id])
+    assert [
+        row.id
+        for row in conversation_store.list_conversations_by_runner_id("runner_token_a", limit=1)
+    ] == ids[:1]
+    assert [
+        row.id
+        for row in conversation_store.list_conversations_by_runner_id(
+            "runner_token_a", limit=1, after=ids[0]
+        )
+    ] == ids[1:]
+    assert (
+        conversation_store.list_conversations_by_runner_id("runner_token_a", limit=1, after=ids[1])
+        == []
+    )
 
 
 def test_list_conversations_by_runner_id_hydrates_labels(
