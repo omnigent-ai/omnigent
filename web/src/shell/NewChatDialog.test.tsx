@@ -7855,10 +7855,27 @@ describe("NewChatLandingScreen", () => {
   it.each([
     { agent: "a2", harness: "codex-native" },
     { agent: "a1", harness: "claude-native" },
+    { agent: "a_claude_sdk", harness: "claude_sdk" },
   ])("previews $harness skills from the selected new-worktree base", async ({ agent, harness }) => {
     localStorage.setItem(LAST_AGENT_KEY, agent);
+    mockAgents([
+      ...DEFAULT_LANDING_AGENTS,
+      // The executor-type spelling reaches skill discovery unnormalized.
+      testAgent("a_claude_sdk", "claude-sdk-ui", {
+        display_name: "Claude SDK",
+        harness: "claude_sdk",
+      }),
+    ]);
     useHostWorktreesMock.mockReturnValue({
-      data: [{ path: "/Users/corey/repo", branch: "main", is_main: true, detached: false }],
+      data: [
+        { path: "/Users/corey/repo", branch: "main", is_main: true, detached: false },
+        {
+          path: "/Users/corey/repo-worktrees/feature-x",
+          branch: "feature/x",
+          is_main: false,
+          detached: false,
+        },
+      ],
     } as unknown as ReturnType<typeof useHostWorktrees>);
     renderLanding();
     await waitFor(() => expect(screen.getByTestId("new-chat-landing-branch-chip")).toBeEnabled());
@@ -7879,6 +7896,34 @@ describe("NewChatLandingScreen", () => {
         }),
       ),
     );
+    // Clearing the Base field previews from the current HEAD.
+    fireEvent.change(base, { target: { value: "" } });
+    await waitFor(() =>
+      expect(useSkills).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          target: expect.objectContaining({ baseRef: "HEAD" }),
+        }),
+      ),
+    );
+    // Leaving new-worktree mode for an existing worktree drops the preview entirely.
+    fireEvent.change(screen.getByTestId("new-chat-landing-branch-input"), {
+      target: { value: "" },
+    });
+    fireEvent.click(
+      within(screen.getByTestId("new-chat-landing-worktree-option")).getByRole("radio"),
+    );
+    await waitFor(() =>
+      expect(useSkills).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          target: expect.objectContaining({
+            path: "/Users/corey/repo-worktrees/feature-x",
+            harness,
+          }),
+        }),
+      ),
+    );
+    const last = vi.mocked(useSkills).mock.calls.at(-1)![0];
+    expect(last.target).not.toHaveProperty("baseRef");
   });
 
   it("creates a new worktree when New is typed after selecting an existing worktree", async () => {

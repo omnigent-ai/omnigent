@@ -49,14 +49,14 @@ _SKILL_FAMILIES = frozenset({"claude", "codex", "cursor", "pi", "antigravity", "
 _ANTIGRAVITY_SDK_HARNESS = "antigravity"
 
 
-def _harness_family(harness: str | None) -> str | None:
+def harness_skill_family(harness: str | None) -> str | None:
     """
     Map any harness spelling to its vendor family, or ``None``.
 
     Collapses variant suffixes/prefixes — ``claude-sdk``,
-    ``claude-native`` and ``native-claude`` all map to ``"claude"`` —
-    so the provider registry can be keyed by family rather than by every
-    canonical variant.
+    ``claude-native``, ``native-claude`` and the executor-type spelling
+    ``claude_sdk`` all map to ``"claude"`` — so the provider registry can
+    be keyed by family rather than by every canonical variant.
 
     :param harness: A harness id (canonical or alias), e.g.
         ``"codex-native"``; ``None`` or ``""`` returns ``None``.
@@ -105,6 +105,11 @@ class SkillSourceContext:
         Set by :func:`resolve_harness_skills` from the harness id. Gates the
         terminal-matching resolution (including config-home tiers)
         so it applies only to native harnesses, never the in-process SDK ones.
+    :param ancestor_roots: Real directories above the selected repository,
+        nearest first, that skill walks also read (Claude walks workspace
+        ancestors to the filesystem root; commands stay repository-scoped
+        and never see these). Empty for ordinary discovery, where the walk
+        from the workspace root already covers them.
     :param warnings: When not ``None``, providers append a user-facing note
         for each source they could not read (for example a failed
         ``codex plugin list``), so callers can show an incomplete catalog as
@@ -118,6 +123,7 @@ class SkillSourceContext:
     claude_config_dir: Path | None = None
     codex_home: Path | None = None
     is_native: bool = False
+    ancestor_roots: tuple[Path, ...] = ()
     warnings: list[str] | None = None
 
 
@@ -130,12 +136,13 @@ def skill_source_context_from_env(
     harness: str | None,
     skills_filter: str | list[str] = "all",
     bundle_dir: Path | None = None,
+    ancestor_roots: tuple[Path, ...] = (),
     warnings: list[str] | None = None,
 ) -> SkillSourceContext:
     """Use the same ambient harness configuration for host and runner discovery."""
     configured_claude_dir = os.environ.get("CLAUDE_CONFIG_DIR")
     codex_home: Path | None = None
-    if _harness_family(harness) == "codex":
+    if harness_skill_family(harness) == "codex":
         from omnigent.inner.codex_executor import _codex_home_config_source_from_env
 
         # Nested runners can inherit a private Codex home; use its original source.
@@ -149,6 +156,7 @@ def skill_source_context_from_env(
             Path(configured_claude_dir).expanduser() if configured_claude_dir else None
         ),
         codex_home=codex_home,
+        ancestor_roots=ancestor_roots,
         warnings=warnings,
     )
 
@@ -168,8 +176,15 @@ def _dedup(specs: list[SkillSpec]) -> list[SkillSpec]:
 def _generic_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
     """Today's behavior: ``discover_host_skills`` over each root."""
     out: list[SkillSpec] = []
-    for root in ctx.roots:
-        out.extend(discover_host_skills(root, ctx.skills_filter))
+    for index, root in enumerate(ctx.roots):
+        out.extend(
+            discover_host_skills(
+                root,
+                ctx.skills_filter,
+                # Above-repository ancestors belong to the workspace walk only.
+                ancestor_roots=ctx.ancestor_roots if index == 0 else (),
+            )
+        )
     return _dedup(out)
 
 
@@ -228,6 +243,10 @@ def _claude_code_skills(
             if index > 0 or parent == current or current == bundle_root:
                 break
             current = parent
+    # Real directories above the workspace's repository, in the order a walk
+    # from a sibling checkout would reach them, still before the user tier.
+    for ancestor in ctx.ancestor_roots:
+        _add(ancestor / dotdir / "skills")
     # User tier last, so a workspace skill wins a name collision.
     user_dir = _claude_user_dir(ctx) if dotdir == ".claude" else ctx.home / dotdir
     _add(user_dir / "skills")
@@ -268,7 +287,7 @@ def resolve_harness_skills(ctx: SkillSourceContext, harness: str | None) -> list
     """
     from omnigent.harness_aliases import is_native_harness
 
-    family = _harness_family(harness)
+    family = harness_skill_family(harness)
     provider = _SKILL_SOURCES.get(family, _generic_host_skills)
     # The terminal-matching resolution — a native session types ``/name`` into
     # the vendor CLI as plaintext, so its menu must mirror what that CLI loads —
@@ -1269,7 +1288,7 @@ def devin_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
     return out
 
 
-# Keyed by harness family (see _harness_family). A harness with no entry
+# Keyed by harness family (see harness_skill_family). A harness with no entry
 # (qwen, openai-agents, the in-process antigravity SDK, …) falls through to
 # _generic_host_skills in resolve_harness_skills — the ~/.claude/skills walk,
 # whose skills omnigent resolves+injects regardless of vendor.

@@ -372,7 +372,7 @@ def test_directory_catalog_never_downloads_a_session_bundle(tmp_path: Path) -> N
     fetch.assert_not_called()
 
 
-@pytest.mark.parametrize("harness", ["codex-native", "claude-native", "claude-sdk"])
+@pytest.mark.parametrize("harness", ["codex-native", "claude-native", "claude-sdk", "claude_sdk"])
 def test_new_worktree_catalog_uses_its_base_revision(tmp_path: Path, harness: str) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -407,14 +407,29 @@ def test_new_worktree_catalog_uses_its_base_revision(tmp_path: Path, harness: st
     # A moving ref must not reuse the previous revision's catalog.
     git("update-ref", "refs/heads/new-base", old)
     assert discovery.discover(new_frame, repo) == []
-    with pytest.raises(ValueError, match="base revision"):
-        discovery.discover(replace(frame, base_ref="--help"), repo)
+    # A ref the host cannot resolve falls back to the checkout with a warning.
+    warnings: list[str] = []
+    assert discovery.discover(replace(frame, base_ref="--help"), repo, warnings=warnings) == []
+    assert warnings == [
+        "Base '--help' isn't available locally; skills reflect the current checkout."
+    ]
     with pytest.raises(ValueError, match="supports Claude and Codex"):
         discovery.discover(replace(frame, harness="devin-native", base_ref="old"), repo)
 
 
-def test_new_worktree_catalog_materializes_linked_skill_targets(tmp_path: Path) -> None:
-    """A committed skill link previews through its repository-internal target."""
+@pytest.mark.parametrize(
+    "harness,expected,linked",
+    [
+        ("codex-native", {"review"}, "skill-directory"),
+        ("codex-native", {"review"}, "skill-metadata-file"),
+        ("claude-native", {"deploy"}, "commands-directory"),
+    ],
+    ids=["skill-directory-link", "skill-file-link", "commands-directory-link"],
+)
+def test_new_worktree_catalog_follows_linked_sources(
+    tmp_path: Path, harness: str, expected: set[str], linked: str
+) -> None:
+    """A committed link previews through its repository-internal target."""
     repo = tmp_path / "repo"
     repo.mkdir()
     git = _git_runner(repo)
@@ -423,25 +438,44 @@ def test_new_worktree_catalog_materializes_linked_skill_targets(tmp_path: Path) 
     git("add", "README")
     old = git("commit-tree", git("write-tree"), "-m", "old")
     git("update-ref", "refs/heads/old", old)
-    skill = repo / "shared" / "review" / "SKILL.md"
-    skill.parent.mkdir(parents=True)
-    skill.write_text(_skill("review"))
-    link = repo / ".agents" / "skills" / "review"
-    link.parent.mkdir(parents=True)
-    link.symlink_to("../../shared/review")
-    git("add", "shared", ".agents")
+    if linked == "skill-directory":
+        skill = repo / "shared" / "review" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text(_skill("review"))
+        link = repo / ".agents" / "skills" / "review"
+        link.parent.mkdir(parents=True)
+        link.symlink_to("../../shared/review")
+        git("add", "shared", ".agents")
+        strip = ("shared", ".agents")
+    elif linked == "skill-metadata-file":
+        target = repo / "shared" / "review.md"
+        target.parent.mkdir(parents=True)
+        target.write_text(_skill("review"))
+        skill_dir = repo / ".agents" / "skills" / "review"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").symlink_to("../../../shared/review.md")
+        git("add", "shared", ".agents")
+        strip = ("shared", ".agents")
+    else:
+        commands = repo / "shared" / "commands"
+        commands.mkdir(parents=True)
+        (commands / "deploy.md").write_text("Deploy the service\n")
+        (repo / ".claude").mkdir()
+        (repo / ".claude" / "commands").symlink_to("../shared/commands")
+        git("add", "shared", ".claude")
+        strip = ("shared", ".claude")
     new = git("commit-tree", git("write-tree"), "-p", old, "-m", "new")
     git("update-ref", "refs/heads/new-base", new)
-    git("rm", "--cached", "-r", "shared", ".agents")
-    shutil.rmtree(repo / "shared")
-    shutil.rmtree(repo / ".agents")
+    git("rm", "--cached", "-r", *strip)
+    for path in strip:
+        shutil.rmtree(repo / path)
 
     discovery = HostSkillDiscovery(lambda _: pytest.fail("No bundle expected"))
-    frame = HostSkillsFrame("request", "codex-native", str(repo))
+    frame = HostSkillsFrame("request", harness, str(repo))
     assert discovery.discover(replace(frame, base_ref="old"), repo) == []
     assert {
         item["name"] for item in discovery.discover(replace(frame, base_ref="new-base"), repo)
-    } == {"review"}
+    } == expected
 
 
 def test_new_worktree_catalog_keeps_ancestor_discovery(tmp_path: Path) -> None:
@@ -466,10 +500,24 @@ def test_new_worktree_catalog_keeps_ancestor_discovery(tmp_path: Path) -> None:
     ancestor = tmp_path / ".claude" / "skills" / "ancestor-skill" / "SKILL.md"
     ancestor.parent.mkdir(parents=True)
     ancestor.write_text(_skill("ancestor-skill"))
+    # A hidden ancestor copy must suppress the visible user one, as in a real scan.
+    hidden = tmp_path / ".claude" / "skills" / "review" / "SKILL.md"
+    hidden.parent.mkdir(parents=True)
+    hidden.write_text(_skill("review", hidden=True))
+    home_review = tmp_path / "home" / ".claude" / "skills" / "review" / "SKILL.md"
+    home_review.parent.mkdir(parents=True)
+    home_review.write_text(_skill("review"))
     # Claude scopes commands to the repository, so this one must never load.
     command = tmp_path / ".claude" / "commands" / "ancestor-command.md"
     command.parent.mkdir(parents=True, exist_ok=True)
     command.write_text("Run the ancestor command\n")
+    # A checkout of the base revision, as the new worktree will be: a sibling
+    # directory whose .git is a worktree pointer file, so command scoping and
+    # skill walks see the same sources the real worktree will.
+    twin = tmp_path / "real-checkout"
+    (twin / ".agents" / "skills" / "repo-skill").mkdir(parents=True)
+    (twin / ".agents" / "skills" / "repo-skill" / "SKILL.md").write_text(_skill("repo-skill"))
+    (twin / ".git").write_text("gitdir: /nonexistent\n")
 
     discovery = HostSkillDiscovery(lambda _: pytest.fail("No bundle expected"))
     frame = HostSkillsFrame("request", "claude-native", str(repo))
@@ -477,10 +525,13 @@ def test_new_worktree_catalog_keeps_ancestor_discovery(tmp_path: Path) -> None:
         item["name"] for item in discovery.discover(replace(frame, base_ref="new-base"), repo)
     }
     assert names == {"repo-skill", "ancestor-skill"}
+    # The preview must agree with discovery on the equivalent real checkout.
+    plain = HostSkillsFrame("request", "claude-native", str(twin))
+    assert {item["name"] for item in discovery.discover(plain, twin)} == names
 
 
-def test_new_worktree_catalog_follows_linked_metadata_files(tmp_path: Path) -> None:
-    """A linked SKILL.md previews through its repository-internal target file."""
+def test_unresolved_base_previews_the_current_checkout(tmp_path: Path) -> None:
+    """A base the host cannot resolve yet falls back to the checkout with a warning."""
     repo = tmp_path / "repo"
     repo.mkdir()
     git = _git_runner(repo)
@@ -489,53 +540,23 @@ def test_new_worktree_catalog_follows_linked_metadata_files(tmp_path: Path) -> N
     git("add", "README")
     old = git("commit-tree", git("write-tree"), "-m", "old")
     git("update-ref", "refs/heads/old", old)
-    target = repo / "shared" / "review.md"
-    target.parent.mkdir(parents=True)
-    target.write_text(_skill("review"))
-    skill_dir = repo / ".agents" / "skills" / "review"
-    skill_dir.mkdir(parents=True)
-    (skill_dir / "SKILL.md").symlink_to("../../../shared/review.md")
-    git("add", "shared", ".agents")
-    new = git("commit-tree", git("write-tree"), "-p", old, "-m", "new")
-    git("update-ref", "refs/heads/new-base", new)
-    git("rm", "--cached", "-r", "shared", ".agents")
-    shutil.rmtree(repo / "shared")
-    shutil.rmtree(repo / ".agents")
+    # The checked-out worktree has an uncommitted skill the menu should still show.
+    local = repo / ".agents" / "skills" / "local-skill" / "SKILL.md"
+    local.parent.mkdir(parents=True)
+    local.write_text(_skill("local-skill"))
 
     discovery = HostSkillDiscovery(lambda _: pytest.fail("No bundle expected"))
     frame = HostSkillsFrame("request", "codex-native", str(repo))
-    assert {
-        item["name"] for item in discovery.discover(replace(frame, base_ref="new-base"), repo)
-    } == {"review"}
-
-
-def test_new_worktree_catalog_follows_a_linked_commands_directory(tmp_path: Path) -> None:
-    """Claude commands load through a linked repository-internal commands directory."""
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    git = _git_runner(repo)
-    git("init", "-b", "old")
-    (repo / "README").write_text("old checkout\n")
-    git("add", "README")
-    old = git("commit-tree", git("write-tree"), "-m", "old")
-    git("update-ref", "refs/heads/old", old)
-    commands = repo / "shared" / "commands"
-    commands.mkdir(parents=True)
-    (commands / "deploy.md").write_text("Deploy the service\n")
-    (repo / ".claude").mkdir()
-    (repo / ".claude" / "commands").symlink_to("../shared/commands")
-    git("add", "shared", ".claude")
-    new = git("commit-tree", git("write-tree"), "-p", old, "-m", "new")
-    git("update-ref", "refs/heads/new-base", new)
-    git("rm", "--cached", "-r", "shared", ".claude")
-    shutil.rmtree(repo / "shared")
-    shutil.rmtree(repo / ".claude")
-
-    discovery = HostSkillDiscovery(lambda _: pytest.fail("No bundle expected"))
-    frame = HostSkillsFrame("request", "claude-native", str(repo))
-    assert {
-        item["name"] for item in discovery.discover(replace(frame, base_ref="new-base"), repo)
-    } == {"deploy"}
+    for ref in ("mian", "HEAD~99"):
+        warnings: list[str] = []
+        names = {
+            item["name"]
+            for item in discovery.discover(replace(frame, base_ref=ref), repo, warnings=warnings)
+        }
+        assert names == {"local-skill"}
+        assert warnings == [
+            f"Base '{ref}' isn't available locally; skills reflect the current checkout."
+        ]
 
 
 def test_new_worktree_catalog_skips_unresolvable_link_targets(tmp_path: Path) -> None:

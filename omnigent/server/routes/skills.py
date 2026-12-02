@@ -8,7 +8,7 @@ import secrets
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
-from omnigent.harness_aliases import canonicalize_harness, harness_account_key
+from omnigent.harness_aliases import canonicalize_harness
 from omnigent.host.frames import (
     CAP_MEMORY_IMPORT_SKILL,
     CAP_WORKFLOWS,
@@ -25,7 +25,7 @@ from omnigent.server.routes._auth_helpers import require_access_and_level, requi
 from omnigent.server.routes._host_launch import host_absent_error, resolve_host_owner
 from omnigent.server.routes._session_create_validation import validate_session_agent
 from omnigent.server.schemas import SkillSummary
-from omnigent.spec.skill_sources import framework_skills
+from omnigent.spec.skill_sources import framework_skills, harness_skill_family
 from omnigent.spec.types import AgentSpec
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.host_store import HostStore
@@ -125,7 +125,7 @@ def create_skills_router(
                 resolve_host_owner, user_id=user_id, host_id=host_id, host_store=host_store
             )
             harness = canonicalize_harness(harness) or harness
-            if base_ref is not None and harness_account_key(harness) not in {"codex", "claude"}:
+            if base_ref is not None and harness_skill_family(harness) not in {"codex", "claude"}:
                 raise HTTPException(
                     status_code=422, detail="worktree base preview supports Claude and Codex"
                 )

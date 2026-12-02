@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import logging
 import os
 import subprocess
 import tempfile
@@ -11,16 +12,15 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import replace
 from pathlib import Path
 
 import httpx
 
-from omnigent.harness_aliases import harness_account_key
 from omnigent.host.frames import HostSkillsFrame
 from omnigent.memory_availability import MEMORY_HEADER, without_memory_tools
 from omnigent.spec import load
 from omnigent.spec.skill_sources import (
+    harness_skill_family,
     resolve_harness_skills,
     resolve_session_skills,
     skill_source_context_from_env,
@@ -32,6 +32,8 @@ SKILLS_CACHE_TTL_SECONDS = 60.0
 # while a source keeps failing, and short enough that Retry rescans soon.
 INCOMPLETE_CATALOG_TTL_SECONDS = 5.0
 _MAX_CACHED_CATALOGS = 128
+
+_log = logging.getLogger(__name__)
 
 
 def _git(root: Path, *args: str, input_data: bytes | None = None) -> bytes:
@@ -273,16 +275,25 @@ class HostSkillDiscovery:
         Sources a provider could not read are reported through ``warnings``.
         Such incomplete catalogs are cached only briefly, so a retry rescans soon.
         """
-        if frame.base_ref is not None and harness_account_key(frame.harness) not in {
+        if frame.base_ref is not None and harness_skill_family(frame.harness) not in {
             "codex",
             "claude",
         }:
             raise ValueError("Worktree base preview supports Claude and Codex")
-        base = _base_revision(root, frame.base_ref) if frame.base_ref is not None else None
+        base = None
+        unresolved_base: str | None = None
+        if frame.base_ref is not None:
+            try:
+                base = _base_revision(root, frame.base_ref)
+            except ValueError:
+                # Creation can fetch a base the host has not fetched yet; preview
+                # from the checkout instead of failing every menu refresh.
+                unresolved_base = frame.base_ref
+                _log.warning("Worktree base %r is not available locally", unresolved_base)
         key = (
             str(root),
             frame.harness,
-            base[1] if base else None,
+            base[1] if base else unresolved_base,
             frame.session_id,
             frame.agent_id,
             frame.agent_version,
@@ -300,43 +311,36 @@ class HostSkillDiscovery:
                     warnings.extend(cached[2])
                 return list(cached[1])
             problems: list[str] = []
+            if unresolved_base is not None:
+                problems.append(
+                    f"Base '{unresolved_base}' isn't available locally; skills reflect the "
+                    "current checkout."
+                )
             if frame.session_id is None:
 
-                def discover_at(*roots: Path, workspace_only: bool = False) -> list[SkillSpec]:
+                def discover_at(*roots: Path, ancestors: tuple[Path, ...] = ()) -> list[SkillSpec]:
                     ctx = skill_source_context_from_env(
                         roots=roots,
                         harness=frame.harness,
                         skills_filter=frame.skills_filter,
+                        ancestor_roots=ancestors,
                         warnings=problems,
                     )
-                    if workspace_only:
-                        # Used for the ancestor pass below: the user-scope tiers are
-                        # already in the workspace pass's catalog, and re-reading them
-                        # from a home that does not exist keeps this pass to the
-                        # revision-independent ancestor directories.
-                        absent = ctx.home / ".omnigent-preview-absent"
-                        ctx = replace(ctx, home=absent, claude_config_dir=absent)
                     return resolve_harness_skills(ctx, frame.harness)
 
                 if base is None:
                     skills = discover_at(root)
                 else:
                     with _base_skill_workspace(root, *base, problems) as workspace:
-                        claude = harness_account_key(frame.harness) == "claude"
-                        skills = discover_at(workspace)
-                        above = base[0].parent
-                        if claude and above != base[0]:
-                            # The snapshot cannot contain the revision-independent
-                            # sources above the repository. Claude walks ancestor skill
-                            # directories but scopes commands to the repository, so
-                            # this pass keeps only directory-backed skills: commands
-                            # carry no skill_dir and must never load from up there.
-                            seen = {skill.name for skill in skills}
-                            skills += [
-                                skill
-                                for skill in discover_at(above, workspace_only=True)
-                                if skill.skill_dir is not None and skill.name not in seen
-                            ]
+                        # Claude walks ancestor skill directories but scopes commands
+                        # to the repository, so only skill walks see these.
+                        ancestors = (
+                            tuple(base[0].parents)
+                            if harness_skill_family(frame.harness) == "claude"
+                            and base[0].parent != base[0]
+                            else ()
+                        )
+                        skills = discover_at(workspace, ancestors=ancestors)
             else:
                 response = self._fetch_bundle(frame)
                 response.raise_for_status()

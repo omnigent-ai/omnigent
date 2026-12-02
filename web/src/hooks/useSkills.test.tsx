@@ -201,6 +201,11 @@ describe("useSkills", () => {
     { initial: target, next: { ...target, harness: "codex-native" } },
     { initial: target, next: { ...target, path: "/other" } },
     { initial: { ...target, agentId: "agent-a" }, next: { ...target, agentId: "agent-b" } },
+    {
+      initial: { ...target, baseRef: "origin/main" },
+      next: { ...target, baseRef: "origin/other" },
+    },
+    { initial: { ...target, baseRef: "origin/main" }, next: target },
     { initial: { sessionId: "session-a" }, next: { sessionId: "session-b" } },
     ...[
       { hostId: "other" },

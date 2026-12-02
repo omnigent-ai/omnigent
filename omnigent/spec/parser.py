@@ -2580,6 +2580,8 @@ def _parse_skills_filter(raw: object) -> str | list[str]:
 def discover_host_skills(
     agent_root: Path,
     skills_filter: str | list[str],
+    *,
+    ancestor_roots: tuple[Path, ...] = (),
 ) -> list[SkillSpec]:
     """
     Discover host-scope skills from ``.claude/skills/`` and
@@ -2596,6 +2598,11 @@ def discover_host_skills(
         agent spec. ``"none"`` suppresses all host skills;
         ``"all"`` loads everything; a list of names loads only
         those.
+    :param ancestor_roots: Real directories above the workspace's
+        repository, nearest first, scanned after the workspace walk
+        and before the user tier — the levels a walk from a sibling
+        checkout would reach that the walk from a preview snapshot
+        cannot. Empty for ordinary discovery.
     :returns: Deduplicated list of :class:`SkillSpec` objects.
         Later directories (closer to /) lose on name collision
         with earlier ones (closer to agent_root).
@@ -2631,6 +2638,15 @@ def discover_host_skills(
         if parent == current:
             break
         current = parent
+
+    # Real ancestor directories above the workspace's repository, in the
+    # order a walk from a sibling checkout would reach them, still before
+    # the user tier.
+    for ancestor in ancestor_roots:
+        for dotdir in (".claude", ".agents"):
+            candidate = ancestor / dotdir / "skills"
+            if candidate.is_dir():
+                _scan_dir(candidate)
 
     # Also scan user-global skill directories.
     for dotdir in (".claude", ".agents"):

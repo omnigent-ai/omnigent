@@ -8,8 +8,8 @@ import pytest
 
 from omnigent.spec.skill_sources import (
     SkillSourceContext,
-    _harness_family,
     framework_skills,
+    harness_skill_family,
     resolve_harness_skills,
 )
 from omnigent.spec.types import AgentSpec, ToolGroupsConfig
@@ -78,7 +78,7 @@ def _ctx(
     ],
 )
 def test_harness_family(harness: str | None, expected: str | None) -> None:
-    assert _harness_family(harness) == expected
+    assert harness_skill_family(harness) == expected
 
 
 def test_devin_provider_lists_the_cli_reported_skills(

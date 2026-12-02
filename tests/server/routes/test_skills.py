@@ -122,7 +122,7 @@ def presession_app(skills_app):
 
 
 @pytest.mark.parametrize("acknowledged", [True, False])
-@pytest.mark.parametrize("harness", ["codex-native", "claude-native", "claude-sdk"])
+@pytest.mark.parametrize("harness", ["codex-native", "claude-native", "claude-sdk", "claude_sdk"])
 async def test_presession_base_revision_falls_back_without_host_acknowledgement(
     presession_app, acknowledged: bool, harness: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -172,6 +172,59 @@ async def test_presession_base_revision_falls_back_without_host_acknowledgement(
     assert body["warnings"] == (
         [] if acknowledged else [skills_routes.BASE_PREVIEW_FALLBACK_WARNING]
     )
+
+
+async def test_presession_base_revision_passes_through_an_unresolved_ref(
+    presession_app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host that could not resolve the base reports the fallback, not a failure."""
+
+    async def immediate(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    monkeypatch.setattr(
+        skills_routes, "asyncio", SimpleNamespace(**{**vars(asyncio), "to_thread": immediate})
+    )
+    app, _, conn, _, _, _ = presession_app
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        task = asyncio.create_task(
+            client.get(
+                "/v1/skills",
+                params={
+                    "host_id": conn.host_id,
+                    "harness": "codex-native",
+                    "path": "/repo",
+                    "base_ref": "mian",
+                },
+                headers={"x-test-user": "owner"},
+            )
+        )
+        frame = decode_host_frame(
+            (await asyncio.wait_for(conn.outbound_queue.get(), budget(2))).data
+        )
+        assert isinstance(frame, HostSkillsFrame)
+        conn.pending_skills[frame.request_id].set_result(
+            HostSkillsResultFrame(
+                frame.request_id,
+                "ok",
+                base_ref=frame.base_ref,
+                warnings=[
+                    "Base 'mian' isn't available locally; skills reflect the current checkout."
+                ],
+            )
+        )
+        response = await task
+    # The host handled the ref and named the fallback, so the acknowledgement
+    # stands and the warning reaches the menu without a second one from the web.
+    assert response.status_code == 200
+    assert response.headers.get("X-Omnigent-Skills-Base-Preview") == "1"
+    body = response.json()
+    assert body["skills"] == []
+    assert body["warnings"] == [
+        "Base 'mian' isn't available locally; skills reflect the current checkout."
+    ]
 
 
 @pytest.mark.parametrize("user", ["owner", "editor"])
