@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import httpx
 
+from omnigent._wrapper_labels import CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY
 from omnigent.debug_logging import debug_event, runner_log_scope
 from omnigent.entities import Conversation
 from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCategory, ErrorCode, ErrorImpact
@@ -93,6 +94,8 @@ async def attach_launch_pricing_admission(
     payload: dict[str, object],
     conversation: Conversation,
     conversation_store: ConversationStore | None,
+    *,
+    reuse_current: bool = False,
 ) -> None:
     """Fence pricing reports to this initialization of the bound runner."""
     from omnigent.launch_pricing import launch_pricing_enabled
@@ -111,7 +114,42 @@ async def attach_launch_pricing_admission(
         conversation_store.launch_pricing.begin_admission,
         conversation.id,
         conversation.runner_id,
+        **({"reuse_current": True} if reuse_current else {}),
     )
+
+
+async def build_native_child_pricing_envelope(
+    parent: Conversation,
+    child: Conversation,
+    *,
+    thread_id: str,
+    conversation_store: ConversationStore,
+    server_version: str,
+) -> dict[str, object] | None:
+    """Admit the bound runner's native child without initializing another runtime."""
+    from omnigent.launch_pricing import launch_pricing_enabled
+
+    if (
+        not launch_pricing_enabled()
+        or not thread_id
+        or parent.agent_id is None
+        or parent.runner_id is None
+        or child.id == parent.id
+        or child.kind != "sub_agent"
+        or child.parent_conversation_id != parent.id
+        or child.agent_id != parent.agent_id
+        or child.runner_id != parent.runner_id
+        or child.labels.get(CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY) != thread_id
+    ):
+        return None
+    payload = build_runner_session_init_payload(
+        child, server_version=server_version, suppress_recovery_turn=True
+    )
+    await attach_launch_pricing_admission(payload, child, conversation_store, reuse_current=True)
+    envelope = payload.get(SESSION_INIT_PAYLOAD_KEY)
+    if isinstance(envelope, dict) and envelope.get("launch_pricing_admission_id") is not None:
+        return envelope
+    return None
 
 
 class RunnerSessionInitializer:

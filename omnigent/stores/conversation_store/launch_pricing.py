@@ -134,8 +134,10 @@ class ConversationLaunchPricingStore:
             query = query.with_for_update()
         return session.scalars(query).first()
 
-    def begin_admission(self, conversation_id: str, runner_id: str) -> str:
-        """Issue a new setup fence while preserving accepted invocation identities."""
+    def begin_admission(
+        self, conversation_id: str, runner_id: str, *, reuse_current: bool = False
+    ) -> str:
+        """Issue a setup fence, or retain the bound runner's existing delegated fence."""
 
         def write(session: Session) -> str:
             metadata = self._metadata(session, conversation_id)
@@ -144,6 +146,8 @@ class ConversationLaunchPricingStore:
             admission = self._admission(session, conversation_id)
             if admission is not None and admission.closed:
                 raise StaleLaunchReport("session launch admission is closed")
+            if reuse_current and admission is not None and admission.runner_id == runner_id:
+                return admission.id
             admission_id = uuid4().hex
             if admission is None:
                 session.add(

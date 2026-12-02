@@ -146,6 +146,42 @@ def test_lost_acknowledgement_cannot_reactivate_a_retired_launch(
         )
 
 
+def test_reused_admission_preserves_accepted_frontier(pricing_session: PricingSession) -> None:
+    session = pricing_session
+    report = _report(session, sequence=5)
+    context = session.service.publish(session.session_id, "runner-pricing", report)
+    for _ in range(2):
+        assert (
+            session.service.store.begin_admission(
+                session.session_id, "runner-pricing", reuse_current=True
+            )
+            == session.admission_id
+        )
+        assert _current_reference(session) == context
+        assert (
+            session.service.store.history_before(
+                session.session_id, runner_id="runner-pricing", admission_id=session.admission_id
+            )
+            == 5
+        )
+    with pytest.raises(StaleLaunchReport):
+        session.service.publish(session.session_id, "runner-pricing", _report(session, sequence=4))
+    with pytest.raises(StaleLaunchReport):
+        session.service.store.begin_admission(
+            session.session_id, "foreign-runner", reuse_current=True
+        )
+    assert session.service.publish(session.session_id, "runner-pricing", report) == context
+    next_context = session.service.publish(
+        session.session_id, "runner-pricing", _report(session, sequence=6)
+    )
+    assert next_context != context and _current_reference(session) == next_context
+    session.service.store.close_session(session.session_id)
+    with pytest.raises(StaleLaunchReport, match="closed"):
+        session.service.store.begin_admission(
+            session.session_id, "runner-pricing", reuse_current=True
+        )
+
+
 @pytest.mark.parametrize("historical", [False, True])
 def test_out_of_order_launch_report_cannot_replace_newer_identity(
     pricing_session: PricingSession,

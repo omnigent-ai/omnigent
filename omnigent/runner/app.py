@@ -1483,7 +1483,14 @@ def create_runner_app(
     def _prepare_codex_pricing(session_id: str, owner: NativeCodexPricingOwner) -> None:
         if process_manager is not None:
             launch_pricing.prepare_native(
-                session_id, owner, reserve_sequence=process_manager.reserve_pricing_sequence
+                session_id,
+                owner,
+                reserve_sequence=process_manager.reserve_pricing_sequence,
+                agent_id=(
+                    snapshot.agent_id
+                    if (snapshot := _session_snapshot_cache.get(session_id))
+                    else None
+                ),
             )
 
     from omnigent.runner.logging_context import RunnerLogContextMiddleware

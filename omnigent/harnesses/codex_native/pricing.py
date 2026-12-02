@@ -28,6 +28,7 @@ _ROTATION_ADMISSION_WAIT_S = 2.0
 
 type NativeCodexPricingPublisher = Callable[[NativeCodexThreadPricing], Awaitable[str | None]]
 type NativeCodexPricingPreparer = Callable[[str, NativeCodexPricingOwner], None]
+type NativeCodexChildAdmitter = Callable[[str, str, str, Mapping[str, object]], bool]
 
 
 def _provider_authority(value: object) -> bytes | None:
@@ -399,6 +400,7 @@ class NativeCodexPricingOwner:
     _prepare_session: Callable[[str], NativeCodexSessionPricing | None] | None = field(
         default=None, init=False, repr=False
     )
+    _admit_child: NativeCodexChildAdmitter | None = field(default=None, init=False, repr=False)
     _usage_contexts: dict[str, NativeCodexUsageContext] = field(
         default_factory=dict, init=False, repr=False
     )
@@ -443,6 +445,7 @@ class NativeCodexPricingOwner:
         self._publisher_current = None
         self._session_publishers.clear()
         self._prepare_session = None
+        self._admit_child = None
         self._primary_thread_ready.set()
         self._pending_rotation_thread_id = None
         self._rotation_ready.set()
@@ -498,6 +501,7 @@ class NativeCodexPricingOwner:
         session_id: str | None = None,
         is_current: Callable[[], bool] | None = None,
         prepare_session: Callable[[str], NativeCodexSessionPricing | None] | None = None,
+        admit_child: NativeCodexChildAdmitter | None = None,
     ) -> None:
         """Reserve a publisher once for this process, including across reconnects."""
         if self._live() and self._publisher is None:
@@ -507,6 +511,7 @@ class NativeCodexPricingOwner:
                 self._publisher_session = session_id
                 self._publisher_current = is_current
                 self._prepare_session = prepare_session
+                self._admit_child = admit_child
                 if session_id is not None and is_current is not None:
                     self._session_publishers[session_id] = NativeCodexSessionPricing(
                         session_id, publisher, is_current
@@ -534,17 +539,19 @@ class NativeCodexPricingOwner:
             return False
         return self._live() and self._pending_rotation_thread_id is None
 
-    def activate_rotated_session(self, session_id: str, thread_id: str) -> bool:
-        """Select a replacement session without adopting a prior thread's counters."""
+    def prepare_thread_session(self, session_id: str, thread_id: str) -> bool:
+        """Bind a separately admitted thread without moving the primary target."""
         if not self._live() or not session_id or not thread_id:
             return False
-        if self._publisher_session == session_id and self._primary_thread_id == thread_id:
-            return self._publisher_live()
+        existing = self._session_publishers.get(session_id)
+        if existing is not None or thread_id in self._thread_sessions:
+            return (
+                existing is not None
+                and self._thread_sessions.get(thread_id) == session_id
+                and existing.is_current()
+            )
         if (
             self._prepare_session is None
-            or self._pending_rotation_thread_id not in {None, thread_id}
-            or session_id in self._session_publishers
-            or thread_id in self._thread_sessions
             or self._usage_modes.get((session_id, thread_id)) == "legacy"
         ):
             return False
@@ -562,6 +569,36 @@ class NativeCodexPricingOwner:
             return False
         self._session_publishers[session_id] = prepared
         self._thread_sessions[thread_id] = session_id
+        return True
+
+    def admit_child_session(
+        self,
+        parent_session_id: str,
+        child_session_id: str,
+        thread_id: str,
+        response: Mapping[str, object],
+    ) -> bool:
+        """Consume only the runner's original server-admission callback."""
+        return bool(
+            self._live()
+            and self._admit_child is not None
+            and self._admit_child(parent_session_id, child_session_id, thread_id, response)
+        )
+
+    def activate_rotated_session(self, session_id: str, thread_id: str) -> bool:
+        """Select a replacement session without adopting a prior thread's counters."""
+        if not self._live() or not session_id or not thread_id:
+            return False
+        if self._publisher_session == session_id and self._primary_thread_id == thread_id:
+            return self._publisher_live()
+        if (
+            self._pending_rotation_thread_id not in {None, thread_id}
+            or session_id in self._session_publishers
+            or thread_id in self._thread_sessions
+            or not self.prepare_thread_session(session_id, thread_id)
+        ):
+            return False
+        prepared = self._session_publishers[session_id]
         self._publisher = prepared.publish
         self._publisher_session = session_id
         self._publisher_current = prepared.is_current

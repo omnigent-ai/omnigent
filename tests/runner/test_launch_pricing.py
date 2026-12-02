@@ -1301,7 +1301,9 @@ def native_publisher(native_producer):
     )
     pricing = RunnerLaunchPricing(server)
     pricing.bind_admission("session", uuid4().hex)
-    pricing.prepare_native("session", owner, reserve_sequence=Mock(return_value=2**32))
+    pricing.prepare_native(
+        "session", owner, reserve_sequence=Mock(return_value=2**32), agent_id="agent"
+    )
     posts = _RecordingClient()
     coalescer = _SessionUsageCoalescer(
         posts,
@@ -1310,6 +1312,181 @@ def native_publisher(native_producer):
         pricing_owner=owner,
     )
     return owner, binding, pricing, server, posts, coalescer, context_id
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        "current",
+        "legacy-peer",
+        "protocol",
+        "parent",
+        "agent",
+        "thread",
+        "session",
+        "admission",
+        "prior-legacy",
+        "retired",
+        "parent-closed",
+        "process",
+        "old-admission",
+    ],
+)
+async def test_native_child_admission_keeps_its_own_publisher_and_raw_boundary(
+    native_publisher, boundary: str
+) -> None:
+    from omnigent._wrapper_labels import CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY
+    from omnigent.harnesses.codex_native import forwarder
+    from omnigent.runner.session_init_protocol import SESSION_INIT_PROTOCOL_VERSION
+
+    owner, original, pricing, server, _, _, original_context = native_publisher
+    owner.bind_primary_thread("owned")
+    assert await owner.publish_thread(original) == original_context
+    child_id, child_thread, admission = "child-session", "native-child", uuid4().hex
+    envelope = {
+        "protocol_version": SESSION_INIT_PROTOCOL_VERSION,
+        "server_version": "0.6.0.dev0",
+        "session_id": child_id,
+        "agent_id": "agent",
+        "launch_pricing_admission_id": admission,
+        "snapshot": {
+            "created_at": 1,
+            "updated_at": 1,
+            "parent_session_id": "session",
+            "labels": {CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: child_thread},
+        },
+    }
+    body = {"child_session_id": child_id, "session_init": envelope}
+    previous_admission = None
+    if boundary == "legacy-peer":
+        body.pop("session_init")
+    elif boundary == "protocol":
+        envelope["protocol_version"] = 999
+    elif boundary == "parent":
+        envelope["snapshot"]["parent_session_id"] = "foreign"
+    elif boundary == "agent":
+        envelope["agent_id"] = "foreign"
+    elif boundary == "thread":
+        envelope["snapshot"]["labels"][CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY] = "foreign"
+    elif boundary == "session":
+        envelope["session_id"] = "foreign"
+    elif boundary == "admission":
+        envelope["launch_pricing_admission_id"] = "invalid"
+    elif boundary == "prior-legacy":
+        assert owner.usage_context_for_frame(child_id, child_thread, None) == "legacy"
+    elif boundary == "retired":
+        owner.retire()
+    elif boundary == "parent-closed":
+        pricing.forget_session("session")
+    elif boundary == "process":
+        owner.process = SimpleNamespace(returncode=None)
+    elif boundary == "old-admission":
+        previous_admission = uuid4().hex
+        pricing.bind_admission(child_id, previous_admission)
+
+    class ChildRegistrationClient(_RecordingClient):
+        async def post(self, url, *, json):
+            await super().post(url, json=json)
+            return httpx.Response(
+                202,
+                json=body
+                if json["type"] == "external_codex_subagent_start"
+                else {"queued": False},
+                request=httpx.Request("POST", "https://server.test" + url),
+            )
+
+    posts = ChildRegistrationClient()
+    registered = await forwarder._register_child_session(
+        posts,
+        parent_session_id="session",
+        parent_thread_id="owned",
+        child_thread_id=child_thread,
+        item={"id": "native-spawn"},
+        pricing_owner=owner,
+    )
+    assert registered == child_id
+    assert (
+        posts.posts[0][1]["data"].get("launch_pricing_protocol") == SESSION_INIT_PROTOCOL_VERSION
+    ) is (boundary not in {"retired", "parent-closed", "process"})
+    assert owner.admit_child_session("session", child_id, child_thread, body) is (
+        boundary == "current"
+    )
+    assert owner._publisher_session == "session" and owner._primary_thread_id == "owned"
+    assert child_thread not in owner._baselines
+    server.post.assert_awaited_once()
+    if boundary != "current":
+        assert child_id not in owner._session_publishers
+        assert child_thread not in owner._thread_sessions
+        assert pricing._admissions.get(child_id) == previous_admission
+        return
+
+    prepared = owner._session_publishers[child_id]
+    assert owner.admit_child_session("session", child_id, child_thread, body)
+    assert owner._session_publishers[child_id] is prepared
+    response = {"result": {"thread": {"id": child_thread}, "modelProvider": "native-provider"}}
+    unknown = owner.confirm_thread(child_thread, response)
+    assert unknown is not None and unknown.usage_baseline is None
+    assert await owner.publish_thread(unknown) is None
+    server.post.assert_awaited_once()
+    capture = owner.begin_resume_usage(child_thread)
+    assert capture is not None
+    baseline = NativeCodexUsageBaseline(50, 5, 10, 2)
+    owner.finish_resume_usage(capture, baseline)
+    child = owner.confirm_thread(child_thread, response)
+    assert child is not None and child.usage_baseline == baseline
+    child_context = uuid4().hex
+    server.post.return_value = httpx.Response(
+        200,
+        json={"context_id": child_context},
+        request=httpx.Request("POST", "https://server.test/launch-pricing"),
+    )
+    assert await owner.publish_thread(child) == child_context
+    report = server.post.await_args.kwargs["json"]
+    assert server.post.await_args.args == (f"/v1/sessions/{child_id}/launch-pricing",)
+    assert report["admission_id"] == admission
+    assert report["baseline"] == baseline.as_report()
+    assert report["identity"]["provider_name"] == "native-original"
+    child_event = _usage_event(child_thread, (54, 6, 12), (4, 1, 2))
+    child_event["params"]["tokenUsage"]["total"]["cacheWriteInputTokens"] = 3
+    frame = owner.observe_usage(child_event)
+    assert owner.usage_context_for_frame(child_id, child_thread, frame).context_id == child_context
+    state = forwarder._CodexForwarderState(parent_session_id="session", pricing_owner=owner)
+    state.note_child_thread(child_thread, child_id)
+    state.child_usage_baselines[child_thread] = (50, 5, 10)
+    parent_usage = forwarder._SessionUsageCoalescer(posts, "session", pricing_owner=owner)
+    tracker = forwarder._CodexElicitationTaskTracker()
+    try:
+        await forwarder._handle_event(
+            posts,
+            session_id="session",
+            bridge_dir=Path(),
+            event=NativeCodexUsageEvent(child_event, frame),
+            usage_coalescer=parent_usage,
+            elicitation_tracker=tracker,
+            expected_thread_id="owned",
+            forwarder_state=state,
+        )
+    finally:
+        await tracker.close()
+        await state.close_child_streams()
+    path, event = posts.posts[-1]
+    assert path == f"/v1/sessions/{child_id}/events"
+    assert event["type"] == "external_session_usage"
+    assert event["data"]["launch_pricing_context_id"] == child_context
+    assert event["data"]["cumulative_input_tokens"] == 54
+    assert event["data"]["cumulative_cache_read_input_tokens"] == 6
+    assert event["data"]["cumulative_output_tokens"] == 12
+    assert event["data"]["cumulative_cache_creation_input_tokens"] == 3
+    original_event = _usage_event("owned", (30, 9, 8), (7, 2, 3))
+    original_event["params"]["tokenUsage"]["total"]["cacheWriteInputTokens"] = 7
+    assert owner.observe_usage(original_event).context.context_id == original_context
+    assert owner._publisher_session == "session" and owner._primary_thread_id == "owned"
+    pricing.forget_session(child_id)
+    assert not owner.admit_child_session("session", child_id, child_thread, body)
+    assert not pricing.native_reporting_available(child_id)
+    assert await owner.publish_thread(child) is None
+    assert await owner.publish_thread(original) == original_context
+    assert server.post.await_count == 2
 
 
 @pytest.mark.parametrize("first_write", ["accepted", "rejected", "timeout", "cancelled"])

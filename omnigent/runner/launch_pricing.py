@@ -153,6 +153,7 @@ class RunnerLaunchPricing:
         owner: NativeCodexPricingOwner,
         *,
         reserve_sequence: Callable[[str], int | None],
+        agent_id: str | None = None,
     ) -> None:
         """Bind one process-order slot and the current session lifetime before model work."""
         from omnigent.harnesses.codex_native.pricing import (
@@ -200,6 +201,18 @@ class RunnerLaunchPricing:
             prepared = prepare_session(session_id)
             return prepared.publish if prepared is not None else None
 
+        def admit_child(
+            parent_id: str, child_id: str, thread_id: str, response: Mapping[str, object]
+        ) -> bool:
+            return self.admit_native_child(
+                owner,
+                parent_session_id=parent_id,
+                child_session_id=child_id,
+                thread_id=thread_id,
+                response=response,
+                agent_id=agent_id,
+            )
+
         owner.prepare_publisher(
             prepare,
             session_id=session_id,
@@ -209,7 +222,61 @@ class RunnerLaunchPricing:
                 and self._server_client is not None
             ),
             prepare_session=prepare_session,
+            admit_child=admit_child if agent_id is not None else None,
         )
+
+    def admit_native_child(
+        self,
+        owner: NativeCodexPricingOwner,
+        *,
+        parent_session_id: str,
+        child_session_id: str,
+        thread_id: str,
+        response: Mapping[str, object],
+        agent_id: str | None,
+    ) -> bool:
+        """Match the server's child envelope before reserving its independent publisher."""
+        from omnigent._wrapper_labels import CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY
+        from omnigent.runner.session_init_protocol import parse_runner_session_init_envelope
+
+        if (
+            not owner._live()
+            or agent_id is None
+            or not owner._session_publisher_current(parent_session_id)
+            or not child_session_id
+            or child_session_id == parent_session_id
+            or response.get("child_session_id") != child_session_id
+            or not thread_id
+            or owner._usage_modes.get((child_session_id, thread_id)) == "legacy"
+            or owner._thread_sessions.get(thread_id) not in {None, child_session_id}
+        ):
+            return False
+        existing = owner._session_publishers.get(child_session_id)
+        if existing is not None and not existing.is_current():
+            return False
+        try:
+            envelope = parse_runner_session_init_envelope(dict(response))
+        except ValueError:
+            return False
+        if (
+            envelope is None
+            or envelope.session_id != child_session_id
+            or envelope.agent_id != agent_id
+            or envelope.snapshot.parent_session_id != parent_session_id
+            or envelope.snapshot.labels.get(CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY) != thread_id
+            or envelope.launch_pricing_admission_id is None
+        ):
+            return False
+        admission = envelope.launch_pricing_admission_id
+        try:
+            if UUID(admission).hex != admission:
+                return False
+        except ValueError:
+            return False
+        if self._admissions.get(child_session_id) not in {None, admission}:
+            return False
+        self.bind_admission(child_session_id, admission)
+        return owner.prepare_thread_session(child_session_id, thread_id)
 
     async def context_for_native(
         self,

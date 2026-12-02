@@ -75,6 +75,66 @@ def _conversation() -> Conversation:
     )
 
 
+@pytest.mark.parametrize(
+    "boundary",
+    ["current", "disabled", "no-store", "parent", "agent", "runner", "thread", "kind", "unbound"],
+)
+async def test_native_child_pricing_envelope_retains_an_independent_admission(
+    monkeypatch: pytest.MonkeyPatch, boundary: str
+) -> None:
+    from omnigent._wrapper_labels import CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY
+    from omnigent.server.runner_session_init import build_native_child_pricing_envelope
+
+    monkeypatch.setenv("OMNIGENT_LAUNCH_PRICING_CONTEXTS", "0" if boundary == "disabled" else "1")
+    parent = _conversation()
+    child = replace(
+        parent,
+        id="child_init",
+        kind="sub_agent",
+        parent_conversation_id=parent.id,
+        labels={CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: "native-child"},
+    )
+    if boundary == "parent":
+        child = replace(child, parent_conversation_id="foreign")
+    elif boundary == "agent":
+        child = replace(child, agent_id="foreign")
+    elif boundary == "runner":
+        child = replace(child, runner_id="foreign")
+    elif boundary == "thread":
+        child = replace(child, labels={CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: "foreign"})
+    elif boundary == "kind":
+        child = replace(child, kind="default")
+    elif boundary == "unbound":
+        parent = replace(parent, runner_id=None)
+        child = replace(child, runner_id=None)
+    store = Mock(spec=ConversationStore)
+    store.launch_pricing = None if boundary == "no-store" else Mock()
+    if store.launch_pricing is not None:
+        store.launch_pricing.begin_admission.return_value = "a" * 32
+    envelope = await build_native_child_pricing_envelope(
+        parent,
+        child,
+        thread_id="native-child",
+        conversation_store=store,
+        server_version="0.6.0.dev0",
+    )
+    if boundary != "current":
+        assert envelope is None
+        if store.launch_pricing is not None:
+            store.launch_pricing.begin_admission.assert_not_called()
+        return
+    assert envelope is not None
+    parsed = parse_runner_session_init_envelope({"session_init": envelope})
+    assert parsed is not None and parsed.session_id == child.id
+    assert parsed.snapshot.parent_session_id == parent.id
+    assert parsed.snapshot.labels[CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY] == "native-child"
+    assert parsed.launch_pricing_admission_id == "a" * 32
+    assert parsed.suppress_recovery_turn
+    store.launch_pricing.begin_admission.assert_called_once_with(
+        child.id, parent.runner_id, reuse_current=True
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pricing_enabled", [False, True], ids=["legacy", "pricing"])
 async def test_initializer_shares_result_for_one_tunnel_generation(

@@ -768,6 +768,7 @@ class _CodexForwarderState:
     posted_approval_preset: str | None = None
     parent_session_id: str | None = None
     codex_client: CodexAppServerClient | None = None
+    pricing_owner: NativeCodexPricingOwner | None = field(default=None, repr=False)
     subagents_by_thread: dict[str, str] = field(default_factory=dict)
     pending_child_threads: dict[str, str | None] = field(default_factory=dict)
     subscribed_child_threads: set[str] = field(default_factory=set)
@@ -3048,6 +3049,7 @@ async def supervise_forwarder(
         forwarder_state = _CodexForwarderState(
             parent_session_id=session_id,
             codex_client=client,
+            pricing_owner=pricing_owner,
             child_usage_baseline_dir=bridge_dir,
         )
         side_chat.register_side_chat_forwarder(
@@ -4431,6 +4433,7 @@ async def _handle_event(
             route_session_id,
             model=event_state.model if event_state is not None else None,
             baseline=child_usage_baseline,
+            pricing_owner=usage_coalescer._pricing_owner,
         )
         if is_child
         else None
@@ -8076,6 +8079,7 @@ async def _ensure_child_session(
             parent_thread_id=parent_thread_id,
             child_thread_id=child_thread_id,
             item=item,
+            pricing_owner=forwarder_state.pricing_owner,
         )
         if child_session_id is None:
             return
@@ -8129,6 +8133,7 @@ async def _register_child_session(
     parent_thread_id: str | None,
     child_thread_id: str,
     item: _JsonObject,
+    pricing_owner: NativeCodexPricingOwner | None = None,
 ) -> str | None:
     """
     POST ``external_codex_subagent_start`` and return the child session id.
@@ -8138,6 +8143,7 @@ async def _register_child_session(
     :param parent_thread_id: Parent Codex thread id, or ``None``.
     :param child_thread_id: Codex child thread id, e.g. ``"thread_child"``.
     :param item: Codex child-spawn item.
+    :param pricing_owner: Original native producer, when independently admitted.
     :returns: Omnigent child session id, or ``None`` on failure.
     """
     data: _JsonObject = {"thread_id": child_thread_id}
@@ -8154,6 +8160,32 @@ async def _register_child_session(
         data["agent_nickname"] = nickname
     if isinstance(item.get("parent_item_id"), str):
         data["parent_item_id"] = item["parent_item_id"]
+    return await _post_child_registration(
+        client,
+        parent_session_id=parent_session_id,
+        child_thread_id=child_thread_id,
+        data=data,
+        pricing_owner=pricing_owner,
+    )
+
+
+async def _post_child_registration(
+    client: httpx.AsyncClient,
+    *,
+    parent_session_id: str,
+    child_thread_id: str,
+    data: _JsonObject,
+    pricing_owner: NativeCodexPricingOwner | None,
+) -> str | None:
+    """Negotiate a child fence only through the original admitted native producer."""
+    if (
+        isinstance(pricing_owner, NativeCodexPricingOwner)
+        and pricing_owner._live()
+        and pricing_owner._session_publisher_current(parent_session_id)
+    ):
+        from omnigent.runner.session_init_protocol import SESSION_INIT_PROTOCOL_VERSION
+
+        data["launch_pricing_protocol"] = SESSION_INIT_PROTOCOL_VERSION
     response = await _post_session_event(
         client,
         parent_session_id,
@@ -8163,7 +8195,12 @@ async def _register_child_session(
     if response is None or response.status_code >= 400:
         _log_failed_session_event_post(_EXTERNAL_CODEX_SUBAGENT_START_TYPE, response)
         return None
-    return _extract_child_session_id(response, child_thread_id)
+    child_session_id = _extract_child_session_id(response, child_thread_id)
+    if child_session_id is not None and isinstance(pricing_owner, NativeCodexPricingOwner):
+        pricing_owner.admit_child_session(
+            parent_session_id, child_session_id, child_thread_id, response.json()
+        )
+    return child_session_id
 
 
 def _extract_child_session_id(
@@ -8235,19 +8272,14 @@ async def _reattach_descendant_thread(
         codex_client, thread, expected_thread_id, forwarder_state
     ):
         return
-    response = await _post_session_event(
+    child_session_id = await _post_child_registration(
         client,
-        parent_session_id,
-        event_type=_EXTERNAL_CODEX_SUBAGENT_START_TYPE,
+        parent_session_id=parent_session_id,
+        child_thread_id=thread_id,
         data=_codex_child_name_data(thread_id, thread),
-    )
-    child_session_id = (
-        _extract_child_session_id(response, thread_id)
-        if response is not None and response.status_code < 400
-        else None
+        pricing_owner=forwarder_state.pricing_owner,
     )
     if child_session_id is None:
-        _log_failed_session_event_post(_EXTERNAL_CODEX_SUBAGENT_START_TYPE, response)
         # Its next event retries, rather than dropping the sub-agent for the connection.
         forwarder_state.lineage_checked_threads.discard(thread_id)
         return
@@ -8507,7 +8539,16 @@ async def _apply_child_resume(
         client,
         child_session_id,
         model=forwarder_state.child_model(child_thread_id),
+        pricing_owner=forwarder_state.pricing_owner,
     )
+    owner = forwarder_state.pricing_owner
+    if (
+        isinstance(owner, NativeCodexPricingOwner)
+        and owner._thread_sessions.get(child_thread_id) == child_session_id
+    ):
+        binding = owner.confirm_thread(child_thread_id, response)
+        if binding is not None:
+            await owner.publish_thread(binding)
     # A fresh tracker is used for child replay rather than the parent's,
     # because child items do not trigger elicitation requests on the parent.
     child_elicitation_tracker = _CodexElicitationTaskTracker()
