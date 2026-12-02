@@ -13,14 +13,17 @@ import pytest
 import sqlalchemy as sa
 
 from omnigent.db import envelope
-from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryQueue
+from omnigent.db.beta_factory_models import (
+    SqlBetaFactoryDoc,
+    SqlBetaFactoryEvent,
+    SqlBetaFactoryQueue,
+)
 from omnigent.db.db_models import SqlProject, workspace_scope
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import store as beta_store
 from omnigent.factory.beta.kinds import COUNTER_KIND_CODE, DEAD_LETTER_KIND_CODE
 from omnigent.factory.beta.store import (
-    USER_SCOPE,
     WORKSPACE_SCOPE,
     SqlAlchemyBetaFactoryStore,
     day_of,
@@ -349,24 +352,37 @@ def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
     store.put_doc(project, "note", "kept", {"v": 1})
     store.append_events(project, "usage", [{"v": 1}] * 3)
     day = day_of(clock.now)
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.insert(SqlBetaFactoryEvent),
+            {
+                "project_id": project,
+                "stream": 32000,
+                "id": uuid.uuid4().hex,
+                "day": day - beta_store.UNKNOWN_STREAM_TTL_DAYS - 1,
+                "payload": {"v": 1},
+                "created_at": 1,
+            },
+        )
     clock.now += 31 * 86_400
     store.put_doc(project, "seen", "fresh", {"v": 1})
     closed.add(project)
     documents = store.purge_steps()[0]
     assert [documents(), documents(), documents()] == [2, 1, 0]
     pauses: list[float] = []
-    assert run_purge(store, holder="worker", sleep=pauses.append) == 0
-    # Shorter per-stream expiry is deferred until its supporting index is available.
-    closed.clear()
-    assert len(store.read_events(project, "usage", first_day=day, last_day=day).items) == 3
-    clock.now += (beta_store.UNKNOWN_STREAM_TTL_DAYS + 1) * 86_400
-    store.put_doc(project, "seen", "fresh", {"v": 1})
-    assert run_purge(store, holder="worker", sleep=pauses.append) == 3
+    assert run_purge(store, holder="worker", sleep=pauses.append) == 4
     assert pauses == [Pacing().pause_seconds]
     closed.clear()
     assert [doc.key for doc in store.list_docs(project, "seen").items] == ["fresh"]
     assert store.get_doc(project, "note", "kept") is not None
     assert store.read_events(project, "usage", first_day=day, last_day=day).items == []
+    with get_or_create_engine(db_uri).connect() as connection:
+        assert (
+            connection.execute(
+                sa.select(SqlBetaFactoryEvent.id).where(SqlBetaFactoryEvent.stream == 32000)
+            ).first()
+            is None
+        )
     counters = _docs(db_uri, project, COUNTER_KIND_CODE)
     assert {key: payload["n"] for key, (payload, _) in counters.items()} == {
         (901).to_bytes(2, "big"): 1,
@@ -409,8 +425,8 @@ def test_the_sweep_clears_only_deleted_projects_and_resumes_its_walk(
     for owner in (alive, *gone):
         store.put_doc(owner, "note", "k", {"v": 1})
         store.append_events(owner, "usage", [{"v": 1}])
-    store.put_doc(WORKSPACE_SCOPE, "note", "k", {"v": 1})
-    store.put_doc(USER_SCOPE, "note", "user-hash:k", {"v": 1})
+    store.put_doc(WORKSPACE_SCOPE, "ws_note", "k", {"v": 1})
+    store.put_doc(store.ensure_user_scope("alice@example.com"), "user_note", "k", {"v": 1})
     with workspace_scope(3):
         store.put_doc("5" * 32, "note", "k", {"v": 1})
 
@@ -436,8 +452,8 @@ def test_the_sweep_clears_only_deleted_projects_and_resumes_its_walk(
     with workspace_scope(3):
         assert store.get_doc("5" * 32, "note", "k") is None
     assert store.get_doc(alive, "note", "k") is not None
-    assert store.get_doc(WORKSPACE_SCOPE, "note", "k") is not None
-    assert store.get_doc(USER_SCOPE, "note", "user-hash:k") is not None
+    assert store.get_doc(WORKSPACE_SCOPE, "ws_note", "k") is not None
+    assert store.get_doc(store.get_user_scope("alice@example.com"), "user_note", "k") is not None
     # The saved cursor survived the interrupted run; completion removes its lease.
     with get_or_create_engine(db_uri).connect() as connection:
         assert (

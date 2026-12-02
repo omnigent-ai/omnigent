@@ -9652,6 +9652,12 @@ def test_get_item_returns_the_persisted_item_or_none(
     assert found.data.content == [{"type": "input_text", "text": "hi"}]
     other = conversation_store.create_conversation()
     assert conversation_store.get_item(other.id, stable) is None
+    boundary = conversation_store.transcript_boundary_after_item(conv.id, stable)
+    assert boundary is not None
+    conversation_store.append(conv.id, [item.model_copy(update={"stable_id": None})])
+    assert conversation_store.transcript_boundary_after_item(conv.id, stable) == boundary
+    assert conversation_store.transcript_boundary_after_item(other.id, stable) is None
+    assert conversation_store.transcript_boundary_after_item(conv.id, "ef" * 16) is None
 
 
 def test_append_without_stable_id_still_duplicates(

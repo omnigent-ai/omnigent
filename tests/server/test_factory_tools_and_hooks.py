@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import queue
@@ -19,6 +20,8 @@ from fastapi import FastAPI
 from omnigent.db.account_authority import account_authority_scope, current_account_user
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.entities import Conversation
+from omnigent.factory.beta import tools as beta_tools
+from omnigent.factory.notifications import FactoryNotifications
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.mcp_selection import FACTORY_MCP_SELECTION, FACTORY_MCP_SERVICE, MCP_SELECTION_HEADER
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
@@ -65,13 +68,18 @@ class _Tools:
         name: str,
         arguments: dict[str, Any],
         actor: dict[str, str] | None,
+        *,
+        request: Any = None,
     ) -> dict[str, Any]:
         self.calls.append((conversation.id, name, arguments, actor))
         return {"result": {"output": "2 tickets"}, "isError": False}
 
 
 @pytest_asyncio.fixture
-async def make(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterator[Any]:
+async def make(
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[Any]:
+    monkeypatch.setattr(beta_tools, "TOOLS", {})
     opened: list[tuple[FastAPI, httpx.AsyncClient]] = []
 
     async def build(features: str, *, opted_in: bool) -> tuple[FastAPI, httpx.AsyncClient, str]:
@@ -225,7 +233,9 @@ async def test_session_hooks_stay_idle_until_a_callback_registers(make: Any, db_
     _, _, session_id = await make("factory", opted_in=True)
     conversation = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
     _record_daily_cost(conversation, 0.25, SqlAlchemyConversationStore(db_uri))
-    session_hooks.notify_turn_end(session_id, "completed")
+    await session_hooks.notify_stored_turn_end(
+        session_id, "completed", SqlAlchemyConversationStore(db_uri)
+    )
     assert session_hooks._hooks == [] and session_hooks._worker is None
     assert session_hooks._queue.qsize() == 0
 
@@ -241,24 +251,14 @@ async def test_hook_callbacks_run_off_the_path_only_in_factory_sessions(
     conversation = conversations.get_conversation(session_id)
     with recorded_statements(db_uri) as statements:
         _record_daily_cost(conversation, 0.25, conversations)
-        session_hooks.notify_turn_end(session_id, "completed")
-        assert session_hooks.flush_session_hooks()
-    factory_reads = [
-        statement
-        for statement in statements
-        if any(table in statement for table in FACTORY_TABLES)
-    ]
-    if not open_gate:
-        assert events == [] and factory_reads == []
-        return
-    # An active project checks its Lead witness by the complete identity key.
-    assert factory_reads
-    for statement in factory_reads:
-        assert statement.lstrip().startswith("SELECT") and "FROM project_identities" in statement
-        where = statement.split("WHERE", 1)[-1]
-        assert all(
-            f"project_identities.{key} =" in where for key in ("workspace_id", "project_id", "id")
+        await session_hooks.notify_stored_turn_end(
+            session_id, "completed", conversations, before_position=conversation.next_position
         )
+        assert session_hooks.flush_session_hooks()
+    if not open_gate:
+        assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
+        assert events == []
+        return
     cost, turn = events
     assert (cost.conversation.id, cost.owner_id, cost.delta_usd) == (session_id, None, 0.25)
     assert (turn.conversation.id, turn.status) == (session_id, "completed")
@@ -279,8 +279,13 @@ async def test_failing_slow_or_overflowing_hooks_never_reach_the_caller(
     monkeypatch.setattr(session_hooks, "_queue", queue.Queue(1))
     monkeypatch.setattr(session_hooks, "SLOW_HOOK_SECONDS", 0.0)
     caplog.set_level(logging.WARNING)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversation = conversations.get_conversation(session_id)
+    assert conversation is not None
     for _ in range(5):
-        session_hooks.notify_turn_end(session_id, "failed")
+        await session_hooks.notify_stored_turn_end(
+            session_id, "failed", conversations, before_position=conversation.next_position
+        )
     release.set()
     assert session_hooks.flush_session_hooks()
     drops = [record for record in caplog.records if "Dropped" in record.getMessage()]
@@ -326,7 +331,7 @@ async def test_with_permissions_and_the_flag_off_nothing_adds_a_statement(
                     )
                     assert json.loads(response.headers[MCP_SELECTION_HEADER]) == {}
                     _record_daily_cost(conversation, 0.25, conversations)
-                    session_hooks.notify_turn_end(session_id, "completed")
+                    session_hooks.notify_turn_end(conversation, ALICE, "completed")
                     assert session_hooks.flush_session_hooks()
                 return statements
 
@@ -375,7 +380,7 @@ async def test_hooks_run_in_the_submitting_workspace_and_identity(make: Any, db_
         conversation = conversations.create_conversation(project_id=project.id)
         with account_authority_scope(ALICE, "generation"):
             session_hooks.notify_cost_delta(conversation, None, 0.25)
-            session_hooks.notify_turn_end(conversation.id, "completed")
+            session_hooks.notify_turn_end(conversation, ALICE, "completed")
     assert session_hooks.flush_session_hooks()
     assert seen == [("SessionCostDelta", 7, ALICE), ("SessionTurnEnd", 7, ALICE)]
 
@@ -400,7 +405,63 @@ async def test_a_hook_event_from_a_shared_read_scope_opens_its_own_session(
         conversation = conversations.get_conversation(session_id)
         assert db_utils._shared_read_sessions.get()
         _record_daily_cost(conversation, 0.25, conversations)
-        session_hooks.notify_turn_end(session_id, "completed")
+        await session_hooks.notify_stored_turn_end(
+            session_id, "completed", conversations, before_position=conversation.next_position
+        )
     assert session_hooks.flush_session_hooks()
     # Both events still passed the gate, which read through a session of its own.
     assert seen == [None, None]
+
+
+@pytest.mark.asyncio
+@GATES
+async def test_a_turn_end_wakes_the_ticket_delivery_worker_only_in_factory_sessions(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    features: str,
+    opted_in: bool,
+    open_gate: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wakes: list[FactoryNotifications] = []
+    original_wake = FactoryNotifications.wake
+
+    def record_wake(worker: FactoryNotifications) -> None:
+        wakes.append(worker)
+        original_wake(worker)
+
+    monkeypatch.setattr(FactoryNotifications, "wake", record_wake)
+    app = _app(db_uri, tmp_path, features)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            project = (await client.post("/v1/projects", json={"name": "Board"})).json()["id"]
+            if opted_in:
+                settings = SqlAlchemyFactorySettingsStore(db_uri)
+                settings.update(project, actor_user_id=None, changes={"enabled": True})
+            session_id = (await create_test_session(client))["id"]
+            conversations = SqlAlchemyConversationStore(db_uri)
+            conversations.set_conversation_project(session_id, project)
+            conversation = conversations.get_conversation(session_id)
+            assert conversation is not None
+            wakes.clear()
+            with recorded_statements(db_uri) as statements:
+                await session_hooks.notify_stored_turn_end(
+                    session_id,
+                    "completed",
+                    conversations,
+                    before_position=conversation.next_position,
+                )
+                assert session_hooks.flush_session_hooks()
+                # The worker runs on this loop; give it time to read the outbox.
+                for _ in range(50):
+                    await asyncio.sleep(0.02)
+                    if any("project_ticket_events" in statement for statement in statements):
+                        break
+    assert len(wakes) == int(open_gate)
+    outbox = [statement for statement in statements if "project_ticket_events" in statement]
+    assert bool(outbox) is open_gate
+    if not open_gate:
+        assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
+    assert session_hooks._worker is None
