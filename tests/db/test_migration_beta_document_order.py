@@ -172,6 +172,14 @@ def test_retention_and_eviction_plans_use_ordered_indexes(engine: Engine, worklo
         prefix = "EXPLAIN QUERY PLAN " if dialect == "sqlite" else "EXPLAIN "
         rows = connection.exec_driver_sql(prefix + str(compiled), parameters).all()
         plan = "\n".join(str(tuple(row)) for row in rows)
+    if dialect == "sqlite":
+        filters = {
+            "attention": "workspace_id=? AND project_id=? AND kind=?",
+            "stream": "stream=? AND day<?",
+            "all-streams": "day<?",
+        }[workload]
+        assert re.search(rf"\bSEARCH {table}\b", plan), plan
+        assert f"({filters})" in plan, plan
     if dialect == "mysql":
         assert expected in {row._mapping["key"] for row in rows}, plan
     else:

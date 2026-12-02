@@ -13,7 +13,6 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
-from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
@@ -26,6 +25,9 @@ from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlAgent, Uuid16
 from omnigent.db.utils import _build_alembic_config, clear_engine_cache, get_or_create_engine
+from tests.db.test_migration_scheduled_tasks import (
+    dispatch_migration_engine as dispatch_migration_engine,
+)
 
 _PREVIOUS = "84d572255c16"
 _REVISION = "b6331f2646e7"
@@ -62,37 +64,22 @@ def db_engine(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Engine
         clear_engine_cache()
 
 
-@pytest.fixture
-def previous_revision_engine(tmp_path: Path) -> Iterator[Engine]:
-    """A scratch database migrated to the revision before this one.
-
-    It gets its own database on a configured MySQL or PostgreSQL server, so the
-    shared head-migrated worker database is never rewound; SQLite otherwise.
-    """
-    root_uri = os.environ.get("OMNIGENT_TEST_DB_URI")
-    admin = sa.create_engine(root_uri, isolation_level="AUTOCOMMIT") if root_uri else None
-    if admin is not None and admin.dialect.name == "cockroachdb":
-        admin.dispose()
-        pytest.skip("CockroachDB builds new databases from metadata, not this migration chain")
-    uri = f"sqlite:///{tmp_path / 'agents.db'}"
-    name = f"agents_{uuid4().hex}"
-    engine = None
-    try:
-        if admin is not None:
-            with admin.connect() as conn:
-                conn.execute(sa.text(f"CREATE DATABASE {name}"))
-            uri = admin.url.set(database=name).render_as_string(hide_password=False)
-        command.upgrade(_build_alembic_config(uri), _PREVIOUS)
-        engine = sa.create_engine(uri)
-        yield engine
-    finally:
-        if engine is not None:
-            engine.dispose()
-        clear_engine_cache()
-        if admin is not None:
-            with admin.connect() as conn:
-                conn.execute(sa.text(f"DROP DATABASE IF EXISTS {name}"))
-            admin.dispose()
+_PREVIOUS_SCHEMA = pytest.mark.parametrize(
+    "dispatch_migration_engine",
+    [
+        pytest.param(
+            _PREVIOUS,
+            marks=pytest.mark.skipif(
+                sa.engine.make_url(
+                    os.environ.get("OMNIGENT_TEST_DB_URI", "sqlite://")
+                ).get_backend_name()
+                == "cockroachdb",
+                reason="CockroachDB builds new databases from metadata, not this migration chain",
+            ),
+        )
+    ],
+    indirect=True,
+)
 
 
 def _migrate(engine: Engine, step: Any, target: str) -> None:
@@ -161,12 +148,13 @@ def test_project_id_and_index_at_head(db_engine: Engine) -> None:
     ]
 
 
+@_PREVIOUS_SCHEMA
 def test_upgrade_keeps_existing_agents_and_changes_only_the_new_column_and_index(
-    previous_revision_engine: Engine,
+    dispatch_migration_engine: Engine,
 ) -> None:
     """Agents written before the revision become personal agents (``project_id``
     NULL), unchanged, and no other table, column or index changes."""
-    engine = previous_revision_engine
+    engine = dispatch_migration_engine
     with Session(engine) as session:
         session.add(
             SqlAgent(
@@ -215,13 +203,14 @@ def test_upgrade_keeps_existing_agents_and_changes_only_the_new_column_and_index
 
 
 @pytest.mark.parametrize("leftover", ["column", "column_and_index", "invalid_index"])
+@_PREVIOUS_SCHEMA
 def test_upgrade_completes_after_a_failed_attempt(
-    previous_revision_engine: Engine, leftover: str
+    dispatch_migration_engine: Engine, leftover: str
 ) -> None:
     """A retried upgrade skips the column, and the index, that an earlier attempt
     already made, and rebuilds an index a failed concurrent build left INVALID. On
     PostgreSQL the column commits before that build, so a failure leaves it behind."""
-    engine = previous_revision_engine
+    engine = dispatch_migration_engine
     if leftover == "invalid_index" and engine.dialect.name != "postgresql":
         pytest.skip("only PostgreSQL builds indexes concurrently")
     _insert_agent(engine, b"\x05" * 16)
@@ -255,10 +244,11 @@ def test_upgrade_completes_after_a_failed_attempt(
     assert revision == _REVISION
 
 
+@_PREVIOUS_SCHEMA
 def test_downgrade_keeps_project_agents_as_ordinary_agents(
-    previous_revision_engine: Engine,
+    dispatch_migration_engine: Engine,
 ) -> None:
-    engine = previous_revision_engine
+    engine = dispatch_migration_engine
     _migrate(engine, command.upgrade, _REVISION)
     _insert_agent(engine, b"\x03" * 16, project_id=b"\x04" * 16)
 
@@ -274,10 +264,11 @@ def test_downgrade_keeps_project_agents_as_ordinary_agents(
     assert _INDEX in {i["name"] for i in sa.inspect(engine).get_indexes("agents")}
 
 
+@_PREVIOUS_SCHEMA
 def test_downgrade_retries_after_failed_version_stamp(
-    previous_revision_engine: Engine, monkeypatch: pytest.MonkeyPatch
+    dispatch_migration_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    engine = previous_revision_engine
+    engine = dispatch_migration_engine
     _migrate(engine, command.upgrade, _REVISION)
     _insert_agent(engine, b"\x03" * 16, project_id=b"\x04" * 16)
     with monkeypatch.context() as patch:
