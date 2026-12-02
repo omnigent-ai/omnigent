@@ -352,14 +352,27 @@ const interactionKit = new Function(
 
 function actionHarness(
   request: (...args: unknown[]) => Promise<{ actionId: string }>,
-  config: { retryBlockedReason?: (key: string) => string; scheduleRender?: () => void } = {},
+  config: {
+    retryBlockedReason?: (key: string) => string;
+    scheduleRender?: () => void;
+    isProtected?: (key: string) => boolean;
+    isKeyProtected?: (key: string, name: string) => boolean;
+    isQuestionBound?: (key: string, name: string) => boolean;
+    taskQuestion?: (value: QuestionValue) => string;
+    getTask?: (id: string) => { value: QuestionValue } | undefined;
+    answerLock?: (key: string, question: string) => string;
+    questionChanged?: (id: string, question: string) => void;
+  } = {},
 ) {
   const actions = new Map<string, ActionRow>();
   const tracked: string[] = [];
   const recent: string[] = [];
   const busy = new Set<string>();
   const unresolved = new Map<string, string | null>();
-  const unresolvedByKey = new Map<string, string | null>();
+  const unresolvedByKey = new Map<
+    string,
+    string | null | { taskId: string; question: string; operationId: string | null }
+  >();
   const errs = new Map<string, ActionFailure>();
   const watches: { actionIds?: string[]; intervalMs: number }[] = [];
   const tools = interactionKit.createActionTools({
@@ -378,14 +391,19 @@ function actionHarness(
     busy,
     unresolved,
     unresolvedByKey,
-    isKeyProtected: (_key: string, name: string) => name === "answer",
+    isKeyProtected: config.isKeyProtected ?? ((_key: string, name: string) => name === "answer"),
+    isQuestionBound: config.isQuestionBound,
+    taskQuestion: config.taskQuestion,
+    getTask: config.getTask,
+    answerLock: config.answerLock,
+    questionChanged: config.questionChanged,
     retryUnknownMessage: "Retry before discarding the target.",
     retryKeyUnknownMessage: "Retry before answering this task again.",
     errs,
     scheduleRender: config.scheduleRender || (() => {}),
     retryBlockedReason: config.retryBlockedReason,
     isDisabled: () => false,
-    isProtected: (key: string) => ["start", "other"].includes(key),
+    isProtected: config.isProtected ?? ((key: string) => ["start", "other"].includes(key)),
     blockedKey: "discard",
     openStatuses: ["pending", "queued", "running", "needs_input"],
   });
@@ -438,6 +456,7 @@ describe("interaction helpers", () => {
     const accepted = vi.fn().mockResolvedValue(undefined);
     await tools.act("start", "run", {}, undefined, accepted);
     expect(unresolved.get("start")).toBe("operation-1");
+    expect(errs.get("start")?.message).toContain("before discarding the target");
     await tools.act("start", "run", {}, "another");
     expect(request).toHaveBeenCalledTimes(1);
     await errs.get("start")!.retry!();
@@ -506,6 +525,7 @@ describe("interaction helpers", () => {
     const accepted = vi.fn().mockResolvedValue(undefined);
     await tools.act("answer:a", "answer", { decision: "approve" }, undefined, accepted);
     expect(unresolvedByKey.get("answer:a")).toBe("answer-op");
+    expect(errs.get("answer:a")?.message).toContain("before answering this task again");
     expect(unresolved.size).toBe(0);
     await tools.act("answer:a", "answer", { decision: "reject" });
     expect(request).toHaveBeenCalledTimes(1);
@@ -557,15 +577,6 @@ describe("interaction helpers", () => {
     expect(errs.get("answer:a")?.gate).toBe(error.code === "PERMISSION_DENIED");
     await tools.act("answer:a", "answer", {});
     expect(request).toHaveBeenCalledTimes(2);
-  });
-
-  it("uses the unknown-outcome message for the request's interlock kind", async () => {
-    const request = vi.fn().mockRejectedValue({ code: "UNAVAILABLE", operationId: "op" });
-    const { tools, errs } = actionHarness(request);
-    await tools.act("start", "run", {});
-    await tools.act("answer:a", "answer", {});
-    expect(errs.get("start")?.message).toContain("before discarding the target");
-    expect(errs.get("answer:a")?.message).toContain("before answering this task again");
   });
 
   it("blocks a protected retry without sending until its guard clears", async () => {
@@ -652,25 +663,15 @@ describe("interaction helpers", () => {
       .fn()
       .mockRejectedValueOnce({ code: "UNAVAILABLE", operationId: "op" })
       .mockResolvedValueOnce({ actionId: "accepted" });
-    const errs = new Map<string, ActionFailure>();
-    const pending = new Map();
     const onAccepted = vi.fn().mockResolvedValue(undefined);
-    const tools = interactionKit.createActionTools({
-      client: { agent: { request, watch: () => ({ dispose() {} }) } },
-      actions: new Map(),
-      tracked: [],
-      recent: [],
-      busy: new Set(),
-      unresolved: new Map(),
-      unresolvedByKey: pending,
+    const {
+      tools,
       errs,
-      scheduleRender: () => {},
-      isDisabled: () => false,
+      unresolvedByKey: pending,
+    } = actionHarness(request, {
       isProtected: () => false,
-      isKeyProtected: (_key: string, name: string) => name === "answer",
+      isKeyProtected: (_key, name) => name === "answer",
       isQuestionBound: () => true,
-      blockedKey: "discard",
-      openStatuses: ["pending"],
       taskQuestion: questionKit.taskQuestion,
       getTask: () => ({ value }),
       answerLock: questionKit.answerLock,
@@ -690,23 +691,13 @@ describe("interaction helpers", () => {
       .mockRejectedValueOnce({ code: "UNAVAILABLE", operationId: "op" })
       .mockResolvedValueOnce({ actionId: "accepted" });
     const getTask = vi.fn();
-    const errs = new Map<string, ActionFailure>();
-    const pending = new Map();
-    const tools = interactionKit.createActionTools({
-      client: { agent: { request, watch: () => ({ dispose() {} }) } },
-      actions: new Map(),
-      tracked: [],
-      recent: [],
-      busy: new Set(),
-      unresolved: new Map(),
-      unresolvedByKey: pending,
+    const {
+      tools,
       errs,
-      scheduleRender: () => {},
-      isDisabled: () => false,
+      unresolvedByKey: pending,
+    } = actionHarness(request, {
       isProtected: () => false,
       isKeyProtected: () => true,
-      blockedKey: "discard",
-      openStatuses: ["pending"],
       taskQuestion: questionKit.taskQuestion,
       getTask,
       answerLock: questionKit.answerLock,
@@ -719,26 +710,32 @@ describe("interaction helpers", () => {
     expect(pending.size).toBe(0);
   });
 
-  it("retire observed creates before a late receipt or failure can revive them", async () => {
-    const entry = { id: "created", observed: false };
-    const pending: Record<string, typeof entry> = { target: entry };
-    let finish!: (value: unknown) => void;
-    const request = interactionKit.settlePendingCreate(
-      pending,
-      "target",
-      () =>
-        new Promise((resolve) => {
-          finish = resolve;
-        }),
-      String,
-    );
-    expect(interactionKit.retireObservedCreate(entry, "different")).toBe(false);
-    expect(interactionKit.retireObservedCreate(entry, "created")).toBe(true);
-    delete pending.target;
-    finish({ id: "created" });
-    expect(await request).toBeNull();
-    expect(pending.target).toBeUndefined();
-  });
+  it.each(["receipt", "rejection"])(
+    "retire observed creates before a late %s can revive them",
+    async (outcome) => {
+      const entry = { id: "created", observed: false };
+      const pending: Record<string, typeof entry> = { target: entry };
+      let finish!: (value: unknown) => void;
+      let fail!: (error: Error) => void;
+      const request = interactionKit.settlePendingCreate(
+        pending,
+        "target",
+        () =>
+          new Promise((resolve, reject) => {
+            finish = resolve;
+            fail = reject;
+          }),
+        String,
+      );
+      expect(interactionKit.retireObservedCreate(entry, "different")).toBe(false);
+      expect(interactionKit.retireObservedCreate(entry, "created")).toBe(true);
+      delete pending.target;
+      if (outcome === "receipt") finish({ id: "created" });
+      else fail(new Error("late failure"));
+      expect(await request).toBeNull();
+      expect(pending.target).toBeUndefined();
+    },
+  );
 
   it("does not replay a create whose pending entry was already observed", async () => {
     const entry = { id: "record", value: { title: "Kept" }, observed: false };
@@ -985,6 +982,20 @@ describe("interaction helpers", () => {
     expect(
       interactionKit.jsonBytes({ ...value, notes: [{ text: entry.text + "😀" }] }),
     ).toBeGreaterThan(interactionKit.RECORD_BUDGET);
+    const full = { padding: "x".repeat(interactionKit.RECORD_BUDGET), notes: [] };
+    expect(interactionKit.jsonBytes({ ...full, notes: [{ text: "" }] })).toBeGreaterThan(
+      interactionKit.RECORD_BUDGET,
+    );
+    expect(() =>
+      interactionKit.fitTextList(
+        full,
+        "notes",
+        { text: "new" },
+        50,
+        interactionKit.RECORD_BUDGET,
+        "No room for note",
+      ),
+    ).toThrow("No room for note");
   });
 });
 
@@ -1025,29 +1036,36 @@ function taskCardsFor(
     string,
     { question: string; response: { decision: string; text?: string } }
   >(),
+  config: {
+    field?: (id: string, attrs: Record<string, unknown>) => HTMLElement;
+    respondTask?: (task: TaskRecord, decision: string, text: string) => void;
+    questionOf?: (task: TaskRecord) => string;
+    lockFor?: (key: string, question: string) => string;
+    isAnswerLocked?: (key: string, question: string) => boolean;
+    answerOf?: (task: TaskRecord) => { decision: string; text?: string } | null;
+  } = {},
 ) {
   const needs = ["needs_approval", "needs_input", "blocked"];
-  const question = (task: TaskRecord) =>
-    JSON.stringify([
-      task.value.status,
-      task.value.title || "",
-      "",
-      task.value.ask || "",
-      task.value.detail || "",
-      task.value.options || [],
-      "",
-    ]);
-  const answerOf = (task: TaskRecord) => {
-    const sent = sentAnswers.get(task.id);
-    return sent && sent.question === question(task) ? sent.response : null;
-  };
+  const question =
+    config.questionOf ?? ((task: TaskRecord) => questionKit.taskQuestion(task.value));
+  const answerOf =
+    config.answerOf ??
+    ((task: TaskRecord) => {
+      const sent = sentAnswers.get(task.id);
+      return sent && sent.question === question(task) ? sent.response : null;
+    });
   return taskKit.createTaskCards({
     h: node,
     ui: {},
     busy: new Set(),
     drafts: {},
-    field: (id: string, attrs: Record<string, unknown>) => node("textarea", { ...attrs, id }),
-    respondTask: () => {},
+    field:
+      config.field ??
+      ((id: string, attrs: Record<string, unknown>) => node("textarea", { ...attrs, id })),
+    respondTask: config.respondTask ?? (() => {}),
+    questionOf: question,
+    lockFor: config.lockFor,
+    isAnswerLocked: config.isAnswerLocked,
     refAttrs: () => ({}),
     badge: (text: string) => node("span", {}, text),
     TASK: {
@@ -1141,27 +1159,7 @@ describe("task and conversation helpers", () => {
     ({ status, options, button, target }) => {
       const task: TaskRecord = { id: "t1", value: { title: "Choose", status, options } };
       const scroll = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
-      const cards = taskKit.createTaskCards({
-        h: node,
-        ui: {},
-        busy: new Set(),
-        drafts: {},
-        field: (id: string) => node("textarea", { id }),
-        respondTask: () => {},
-        refAttrs: () => ({}),
-        badge: (text: string) => node("span", {}, text),
-        TASK: { needs_approval: ["Needs approval", "warn"], needs_input: ["Needs input", "warn"] },
-        NEEDS: ["needs_approval", "needs_input"],
-        md: (text: string) => node("p", {}, text),
-        errLine: () => null,
-        getTasks: () => [task],
-        getRelated: () => null,
-        sentAnswers: new Map(),
-        waiting: () => true,
-        rel: () => "now",
-        openSessionBtn: () => null,
-        detailsBox: () => null,
-      });
+      const cards = taskCardsFor([task]);
       document.body.append(cards.needsPanel([task]), cards.tasksCard(null));
       const controls = [...document.querySelectorAll("button")];
       for (const label of [
@@ -1186,31 +1184,9 @@ describe("task and conversation helpers", () => {
       { id: "t2", value: { title: "Second task", status, options } },
     ];
     const respond = vi.fn();
-    const cards = taskKit.createTaskCards({
-      h: node,
-      ui: {},
-      busy: new Set(),
-      drafts: {},
-      field: (id: string, attrs: Record<string, unknown>) => node("textarea", { ...attrs, id }),
+    const cards = taskCardsFor(tasks, new Map(), {
       respondTask: respond,
-      refAttrs: () => ({}),
-      badge: (text: string) => node("span", {}, text),
-      TASK: {
-        needs_approval: ["Needs approval", "warn"],
-        needs_input: ["Needs input", "warn"],
-        blocked: ["Blocked", "serious"],
-      },
-      NEEDS: ["needs_approval", "needs_input", "blocked"],
-      md: (text: string) => node("p", {}, text),
-      errLine: () => null,
-      getTasks: () => tasks,
-      getRelated: () => null,
-      sentAnswers: new Map(),
-      waiting: () => true,
-      rel: () => "now",
-      openSessionBtn: () => null,
-      detailsBox: () => null,
-      isAnswerLocked: (key: string) => key === "resp:t1:a",
+      isAnswerLocked: (key) => key === "resp:t1:a",
     });
     document.body.append(cards.needsPanel(tasks));
     const controls = (id: string) => [
@@ -1235,32 +1211,14 @@ describe("task and conversation helpers", () => {
     };
     const seen: string[] = [];
     const oldQuestion = "older";
-    const cards = taskKit.createTaskCards({
-      h: node,
-      ui: {},
-      busy: new Set(),
-      drafts: {},
-      field: (id: string, attrs: Record<string, unknown>) => {
+    const cards = taskCardsFor([task], new Map(), {
+      field: (id, attrs) => {
         seen.push(String(attrs.draftKey));
         return node("textarea", { ...attrs, id });
       },
-      respondTask: () => {},
-      refAttrs: () => ({}),
-      badge: (text: string) => node("span", {}, text),
-      TASK: { needs_input: ["Needs input", "warn"] },
-      NEEDS: ["needs_input"],
-      md: (text: string) => node("p", {}, text),
-      errLine: () => null,
-      getTasks: () => [task],
-      getRelated: () => null,
-      sentAnswers: new Map(),
-      waiting: () => true,
-      rel: () => "now",
-      openSessionBtn: () => null,
-      detailsBox: () => null,
-      questionOf: (current: TaskRecord) => current.value.title,
-      lockFor: (key: string, question: string) => key + ":" + question,
-      isAnswerLocked: (_key: string, question: string) => question === oldQuestion,
+      questionOf: (current) => current.value.title,
+      lockFor: (key, question) => key + ":" + question,
+      isAnswerLocked: (_key, question) => question === oldQuestion,
       answerOf: () => null,
     });
     document.body.append(cards.needsPanel([task]));
@@ -1359,7 +1317,7 @@ describe("task and conversation helpers", () => {
       [
         "t2",
         {
-          question: JSON.stringify(["blocked", "Sent", "", "", "", [], ""]),
+          question: questionKit.taskQuestion(tasks[1].value),
           response: { decision: "answer" },
         },
       ],
@@ -1486,7 +1444,7 @@ const questionKit = new Function(
     doc: { id: string; createdAt?: string } | null,
     revision: number | null,
   ) => boolean;
-  taskQuestion: (value: QuestionValue) => string;
+  taskQuestion: (value: Omit<QuestionValue, "response">) => string;
   questionDigest: (value: string) => string;
   answerLock: (key: string, question: string) => string;
   randomId: (prefix: string) => string;
@@ -1561,12 +1519,7 @@ describe("question-bound answers", () => {
       fit: () => {},
     };
     const value = questionKit.applyFirstAnswer({ ...original }, doc, question, response, options);
-    expect(value?.response?.answer_id).toBe(response.answer_id);
-    const replace = vi.fn();
-    if (value) replace(value, { ifVersion: doc.version });
-    expect(replace).toHaveBeenCalledWith(expect.objectContaining({ response }), {
-      ifVersion: "v1",
-    });
+    expect(value?.response).toEqual(response);
     const winner = {
       ...doc,
       value: { ...original, response: { answer_id: "other", decision: "answer", text: "no" } },
