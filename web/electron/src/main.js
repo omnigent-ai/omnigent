@@ -3924,7 +3924,7 @@ function showExternalProtocolDialog(win, { url, scheme, requester, checkboxLabel
 /**
  * Ask before a Browser tab page hands a URL to an OS app (Okta Verify, Zoom).
  * Pages there are arbitrary sites, so the pinned server's "Always allow" grants
- * never apply. An aborted `signal` closes the dialog as cancelled.
+ * never apply. An aborted `signal` closes the dialog and discards its answer.
  */
 async function confirmBrowserViewProtocol(win, { url, scheme, origin, signal }) {
   const { response } = await showExternalProtocolDialog(win, {
@@ -3933,7 +3933,7 @@ async function confirmBrowserViewProtocol(win, { url, scheme, origin, signal }) 
     requester: origin,
     signal,
   });
-  if (response === 1) void shell.openExternal(url);
+  if (response === 1 && !signal?.aborted) void shell.openExternal(url);
 }
 
 /**

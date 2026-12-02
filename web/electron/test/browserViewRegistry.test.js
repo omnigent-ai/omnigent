@@ -852,6 +852,35 @@ describe("browserViewRegistry — app links a page opens", () => {
     assert.equal(requests[4].signal.aborted, true, "closing the view closes its prompt");
   });
 
+  it("opens a new prompt only after the one it replaces has closed", async () => {
+    const prompts = [];
+    const { registry, fire, emit } = makeEventCapturingRegistry({
+      confirmExternalProtocol: (request) =>
+        new Promise((resolve) => {
+          prompts.push({ request, close: resolve });
+        }),
+    });
+    registry.openOrNavigate("conv", "https://login.example/", undefined, { agent: true });
+    const clickAndLaunch = async () => {
+      emit("input-event", {}, { type: "mouseDown" });
+      fire("will-frame-navigate", OKTA_VERIFY, { isMainFrame: false });
+      await settle();
+    };
+    await clickAndLaunch();
+    await clickAndLaunch();
+    assert.equal(prompts.length, 1, "the replaced dialog is still closing");
+    assert.equal(prompts[0].request.signal.aborted, true);
+    prompts[0].close();
+    await settle();
+    assert.equal(prompts.length, 2);
+
+    await clickAndLaunch();
+    emit("did-navigate", {}, "https://login.example/next");
+    prompts[1].close();
+    await settle();
+    assert.equal(prompts.length, 2, "a page that moved on before its turn never asks");
+  });
+
   it("does not take an agent's click as the user's request to ask again", async () => {
     const requests = [];
     const page = makeScriptedPage({

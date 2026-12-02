@@ -2753,6 +2753,19 @@ describe("browser permission wiring", () => {
       await clickAndLaunch();
       await new Promise(setImmediate);
       assert.deepEqual(opened, [appLink]);
+
+      h.electron.dialog.showMessageBox = (_parent, { signal }) =>
+        new Promise((resolve) => {
+          signal.addEventListener("abort", () => resolve({ response: 1 }));
+        });
+      await clickAndLaunch();
+      pane.emit("did-navigate");
+      await new Promise(setImmediate);
+      assert.deepEqual(
+        opened,
+        [appLink],
+        "a prompt answered after the page moved on opens nothing",
+      );
     } finally {
       h.cleanup();
     }

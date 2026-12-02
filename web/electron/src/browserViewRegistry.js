@@ -399,24 +399,31 @@ function createBrowserViewRegistry({
     const scheme = externalAppScheme(url);
     if (scheme === null || !entry.externalProtocolArmed) return;
     entry.externalProtocolArmed = false;
-    entry.externalProtocolPrompt?.abort();
-    const prompt = new AbortController();
-    entry.externalProtocolPrompt = prompt;
+    const previous = entry.externalProtocolPrompt;
+    previous?.controller.abort();
+    const controller = new AbortController();
     const wc = entry.view.webContents;
-    void Promise.resolve()
+    const origin = navigationOrigin(event, wc);
+    // GTK cannot close a dialog while a newer modal dialog holds the window's input grab.
+    const closed = Promise.resolve(previous?.closed)
       .then(() =>
-        confirmExternalProtocol({
-          webContents: wc,
-          url,
-          scheme,
-          origin: navigationOrigin(event, wc),
-          signal: prompt.signal,
-        }),
+        controller.signal.aborted
+          ? undefined
+          : confirmExternalProtocol({
+              webContents: wc,
+              url,
+              scheme,
+              origin,
+              signal: controller.signal,
+            }),
       )
       .catch(() => {})
       .finally(() => {
-        if (entry.externalProtocolPrompt === prompt) entry.externalProtocolPrompt = null;
+        if (entry.externalProtocolPrompt?.controller === controller) {
+          entry.externalProtocolPrompt = null;
+        }
       });
+    entry.externalProtocolPrompt = { controller, closed };
   }
 
   // Like Chrome, a page needs a new document or the user's click or key press to ask again.
@@ -431,7 +438,7 @@ function createBrowserViewRegistry({
       }
     });
     wc.on("did-navigate", () => {
-      entry.externalProtocolPrompt?.abort();
+      entry.externalProtocolPrompt?.controller.abort();
       entry.externalProtocolArmed = true;
     });
   }
@@ -886,7 +893,7 @@ function createBrowserViewRegistry({
       entry.designModeWebContents = null;
     }
     entry.boundsController.clear();
-    entry.externalProtocolPrompt?.abort();
+    entry.externalProtocolPrompt?.controller.abort();
     try {
       entry.view.webContents.close();
     } catch {
