@@ -1,5 +1,6 @@
 import { useMemo } from "react";
 import {
+  type InfiniteData,
   useInfiniteQuery,
   useMutation,
   useQueries,
@@ -10,6 +11,7 @@ import { useProjects } from "@/hooks/useConversations";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { createProject } from "@/lib/projectsApi";
 import { useProjectIdForName } from "@/projectHome/projectRoute";
+import { readActivityPage } from "@/projectHome/ticketActivityPages";
 import {
   commentOnTicket,
   getTicket,
@@ -25,6 +27,7 @@ import {
   DEFAULT_TICKET_STAGES,
   TICKET_LATEST_POSITION,
   updateTicket,
+  type EventPage,
   type TicketChanges,
   type TicketComment,
   type TicketEvent,
@@ -155,17 +158,27 @@ export function useTicketEvents(projectId: string, ticketId: string, kind?: Tick
  * A ticket's activity in time order, with `complete` once the whole history is loaded.
  * A server that can read backwards opens on the newest page and each further page loads
  * older events (`loadsOlder`). Older servers page forwards from the oldest event instead.
+ * Each refresh reads only the events added since, however far back the reader has scrolled.
  */
 export function useTicketActivity(projectId: string, ticketId: string) {
   const info = useServerInfo();
   const known = info !== "loading";
   const loadsOlder = known && info.project_ticket_events_before === true;
+  const client = useQueryClient();
+  const queryKey = ["project-tickets", projectId, ticketId, "activity", loadsOlder];
   const query = useInfiniteQuery({
-    queryKey: ["project-tickets", projectId, ticketId, "activity", loadsOlder],
+    queryKey,
     queryFn: ({ pageParam }) =>
-      loadsOlder
-        ? listTicketEvents(projectId, ticketId, -1, undefined, pageParam)
-        : listTicketEvents(projectId, ticketId, pageParam),
+      readActivityPage({
+        cached: client.getQueryData<InfiniteData<EventPage, number>>(queryKey),
+        pageParam,
+        loadsOlder,
+        readPage: (param) =>
+          loadsOlder
+            ? listTicketEvents(projectId, ticketId, -1, undefined, param)
+            : listTicketEvents(projectId, ticketId, param),
+        readAfter: (position) => listTicketEvents(projectId, ticketId, position),
+      }),
     initialPageParam: loadsOlder ? TICKET_LATEST_POSITION : -1,
     getNextPageParam: (page) => {
       if (!page.has_more) return undefined;
