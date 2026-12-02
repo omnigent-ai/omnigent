@@ -101,6 +101,7 @@ _COLUMNS: dict[str, list[tuple[str, str, bool]]] = {
         ("created_by_session_id", "BINARY(16)", True),
         ("created_at", "BIGINT", False),
         ("updated_at", "BIGINT", True),
+        ("agent_id", "BINARY(16)", True),
     ],
     "project_shares": [
         ("workspace_id", "BIGINT", False),
