@@ -14537,7 +14537,29 @@ def _create_session_from_bundle(
         )
         metadata = metadata.model_copy(update={"reasoning_effort": seeded_effort})
 
-    if metadata.parent_session_id is not None:
+    from omnigent.factory.role_launch import (
+        require_role_labels,
+        require_role_launch_flags,
+        role_permission_args,
+        role_requires_approval,
+    )
+
+    if metadata.parent_session_id is not None and parent is None:
+        parent = conversation_store.get_conversation(metadata.parent_session_id)
+    if parent is not None and role_requires_approval(parent.labels):
+        from omnigent.factory.agent_rules import require_spec_keeps_approval
+
+        require_spec_keeps_approval(spec, "This role's child")
+        require_role_labels(metadata.labels or {})
+        require_role_launch_flags(metadata.terminal_launch_args)
+        metadata = metadata.model_copy(
+            update={
+                "terminal_launch_args": role_permission_args(
+                    _spec_harness(spec), spec.executor.config.get("permission_mode")
+                )
+            }
+        )
+    elif metadata.parent_session_id is not None:
         try:
             terminal_launch_args = _derive_terminal_launch_args_from_spec(spec)
         except ValueError as exc:
