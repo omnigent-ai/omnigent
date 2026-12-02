@@ -100,7 +100,9 @@ class BetaToolProvider:
     ) -> dict[str, Any]:
         runtime = self._runtime
         project_id = conversation.project_id
-        project = runtime.project(project_id) if project_id is not None else None
+        project = None
+        if project_id is not None and runtime.beta_ready():
+            project = runtime.project(project_id)
         if project is None or not runtime.project_active(project):
             return _result("Factory is off for this session's project", error=True)
         try:
