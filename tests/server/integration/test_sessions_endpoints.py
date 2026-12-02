@@ -59,6 +59,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.tools.builtins.load_skill import format_skill_meta_text
 from tests.debug_log_helpers import capture_debug_rows
 from tests.server.helpers import create_test_agent, register_test_runner
@@ -1981,6 +1982,8 @@ async def test_session_event_batch_is_ordered_and_idempotent(
         agent["id"],
         labels={"omnigent.wrapper": "claude-code-native-ui"},
     )
+    project = SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, "Batch events", user_id=None)
+    SqlAlchemyConversationStore(db_uri).set_conversation_project(parent["id"], project.id)
     start = await client.post(
         f"/v1/sessions/{parent['id']}/events",
         json={
