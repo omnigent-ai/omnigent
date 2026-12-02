@@ -839,6 +839,9 @@ def db_uri(
       tables between tests so each test starts clean without re-migrating.
     """
     import sqlalchemy as _sa
+    from sqlalchemy.orm import Session
+
+    from omnigent.db.utils import make_named_managed_session_maker, run_write_transaction
 
     if not _worker_db_uri:
         # SQLite: per-test file.
@@ -859,12 +862,18 @@ def db_uri(
     # No FK constraints exist (dropped in p1a2b3c4d5e6) so no need to toggle
     # FOREIGN_KEY_CHECKS — one less round-trip per test on MySQL.
     operation = "DELETE FROM" if dialect == "cockroachdb" else "TRUNCATE TABLE"
-    with engine.begin() as conn:
+
+    def clear_tables(session: Session) -> None:
         for table in tables:
-            q = f"`{table}`" if dialect == "mysql" else f'"{table}"'
+            quoted_table = f"`{table}`" if dialect == "mysql" else f'"{table}"'
             # CockroachDB implements TRUNCATE as a schema change. DELETE keeps
             # per-test cleanup transactional and avoids seconds of DDL work.
-            conn.execute(_sa.text(f"{operation} {q}"))
+            session.execute(_sa.text(f"{operation} {quoted_table}"))
+
+    session_maker = make_named_managed_session_maker(
+        engine, query_name_prefix="omnigent.test_fixture", reuse_shared_reads=False
+    )
+    run_write_transaction(session_maker, "reset_database", clear_tables)
     yield _worker_db_uri
 
 
