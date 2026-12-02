@@ -11,14 +11,11 @@ import {
   workingInParallelGuide,
 } from "./templateKit";
 
-// Polling reserves room under the bridge's rolling request limit, including action watches.
+// Pace collection watches to reduce steady-state bridge load.
 export const BUG_BURNDOWN_POLLING = {
   intervalMs: { queues: 3000, suggestions: 6000, issues: 6000, tasks: 6000 },
   walkEveryMs: 60000,
   walkStaggerMs: 12000,
-  defaultProgressMs: 4000,
-  trackedProgressMs: 15000,
-  maxTrackedActions: 200,
 } as const;
 
 const text = (max: number) => ({ type: "string", maxLength: max });
@@ -466,18 +463,7 @@ const PAGE_SCRIPT = `
     if ([...actions.values()].some((action) => OPEN.includes(action.status) && ["evaluate_queue", "revise_plan", "start_queue"].includes(action.action) && !(unresolved.has(key) && action.action === ({ eval: "evaluate_queue", rev: "revise_plan", go: "start_queue" })[key]))) return "Another action is running.";
     return "";
   }
-  // The shared helper batches progress IDs by 20; keep the number of batches bounded.
-  let sendingActions = 0;
-  const actionClient = { agent: {
-    request: (name, params, options) => {
-      if (tracked.length + sendingActions >= POLLING.maxTrackedActions) throw Object.assign(new Error("Too many actions are still in progress. Wait for some to finish before requesting more."), { code: "CONSTRAINT_VIOLATION" });
-      sendingActions++;
-      try { return Promise.resolve(client.agent.request(name, params, options)).finally(() => { sendingActions--; }); }
-      catch (error) { sendingActions--; throw error; }
-    },
-    watch: (listener, options) => client.agent.watch(listener, Object.assign({}, options, { intervalMs: options && options.actionIds && options.actionIds.length ? POLLING.trackedProgressMs : POLLING.defaultProgressMs })),
-  } };
-  const tools = createActionTools({ client: actionClient, actions, tracked, recent, busy, unresolved, unresolvedTargets, unresolvedRequests, unresolvedByKey: unresolvedAnswers, errs, scheduleRender,
+  const tools = createActionTools({ client, actions, tracked, recent, busy, unresolved, unresolvedTargets, unresolvedRequests, unresolvedByKey: unresolvedAnswers, errs, scheduleRender,
     isDisabled: () => ui.demo || ui.preview || !client.can("action"), hideProgress: () => ui.demo, isProtected: (key) => ["eval", "rev", "go"].includes(key), blockedKey: "discard", openStatuses: OPEN,
     isKeyProtected: (key, name) => ["respond_to_task", "scan_queues", "control_queue", "refresh_queue"].includes(name), retryBlockedReason: preStartRetryBlock,
     currentTarget: current, bindingFor: binding, sameBinding, sameTarget: (original) => { const doc = current(); return !!doc && doc.id === original.targetId && (doc.createdAt || null) === original.createdAt; },
