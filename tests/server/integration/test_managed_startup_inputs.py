@@ -712,13 +712,18 @@ async def test_stop_cancels_local_dispatch_and_clears_saved_input(
     )
 
 
+@pytest.mark.parametrize("origin", [None, "loop"])
 async def test_uncertain_native_submission_is_not_retried_on_restart(
-    startup_env: _Env, scheduled_run_context, caplog
+    startup_env: _Env, scheduled_run_context, caplog, origin: str | None
 ) -> None:
     caplog.set_level(logging.INFO)
     env = startup_env
     with scheduled_run_scope(scheduled_run_context):
-        session_id = await _create(env, name=CODEX_NATIVE_CODING_AGENT.agent_name)
+        session_id = await _create(
+            env,
+            name=CODEX_NATIVE_CODING_AGENT.agent_name,
+            initial_input={**_INPUT, "data": {**_INPUT["data"], "origin": origin}},
+        )
     entry = _bind(env, session_id)
     startup = env.app.state.startup_inputs
     entered = asyncio.Event()
@@ -753,6 +758,9 @@ async def test_uncertain_native_submission_is_not_retried_on_restart(
     pending_inputs.reset_for_tests()
     await _simulate_transcript_forwarder_echo(env.client, session_id, _TEXT)
     assert env.conv_store.list_pending_inputs(session_id) == []
+    history = (await env.client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+    [message] = [item for item in history if item["type"] == "message"]
+    assert message.get("origin") == origin
 
 
 @pytest.mark.parametrize(

@@ -123,6 +123,7 @@ async def restore_pending_inputs(store: ConversationStore, session_id: str) -> N
                 input_content(item),
                 stable_id=item.id,
                 created_by=item.created_by,
+                origin=item.data.origin if isinstance(item.data, MessageData) else None,
                 background_titles_enabled=bool(options and options.background_titles_enabled),
             )
             conv = await asyncio.to_thread(store.get_conversation, session_id)
