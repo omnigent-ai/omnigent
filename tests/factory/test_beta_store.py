@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import subprocess
 import sys
 import threading
 import uuid
-from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -18,67 +19,35 @@ import sqlalchemy as sa
 import zstandard
 
 import omnigent
-from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryEvent
-from omnigent.db.db_models import workspace_scope
+from omnigent.db.account_authority import account_authority_scope
+from omnigent.db.beta_factory_models import (
+    SqlBetaFactoryDoc,
+    SqlBetaFactoryEvent,
+    SqlBetaFactoryQueue,
+)
+from omnigent.db.db_models import SqlPreference, SqlUser, current_workspace_id, workspace_scope
 from omnigent.db.envelope import ENVELOPE_FORMAT
 from omnigent.db.utils import get_or_create_engine
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta import kinds
 from omnigent.factory.beta import store as beta_store
-from omnigent.factory.beta.kinds import DocKind, EventStream
+from omnigent.factory.beta.kinds import DocKind, Scope
 from omnigent.factory.beta.store import (
     POOL_SIZE,
-    USER_SCOPE,
+    USER_SCOPE_PREFIX,
+    WORKSPACE_SCOPE,
     BetaCapError,
     BetaRateLimitError,
     BetaStoreError,
     BetaValueTooLargeError,
     SqlAlchemyBetaFactoryStore,
     day_of,
+    is_reserved_scope,
 )
+from omnigent.server.auth import RESERVED_USER_LOCAL
+from tests._helpers.statements import recorded_statements
 from tests.db.test_migration_beta_factory_tables import _imported_modules
-
-
-class _Clock:
-    def __init__(self) -> None:
-        self.now = 1_800_000_000.0
-
-    def __call__(self) -> float:
-        return self.now
-
-
-@pytest.fixture(autouse=True)
-def _registry(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    # High codes, clear of the kinds features register.
-    monkeypatch.setitem(kinds.DOC_KINDS, "note", DocKind(code=901, cap=5))
-    monkeypatch.setitem(kinds.DOC_KINDS, "seen", DocKind(code=902, cap=50, ttl_days=30))
-    stream = EventStream(code=901, ttl_days=30, day_cap=8, rows_per_second=1.0, burst=6)
-    monkeypatch.setitem(kinds.EVENT_STREAMS, "usage", stream)
-    with workspace_scope(0):
-        yield
-
-
-@pytest.fixture
-def clock() -> _Clock:
-    return _Clock()
-
-
-@pytest.fixture
-def closed() -> set[str]:
-    return set()
-
-
-@pytest.fixture
-def store(db_uri: str, clock: _Clock, closed: set[str]) -> Iterator[SqlAlchemyBetaFactoryStore]:
-    beta = SqlAlchemyBetaFactoryStore(
-        db_uri, gate=lambda project: project not in closed, clock=clock
-    )
-    yield beta
-    beta.close()
-
-
-@pytest.fixture
-def project() -> str:
-    return uuid.uuid4().hex
+from tests.factory.conftest import TEST_KEY, FakeClock
 
 
 def _pages(fetch: Any) -> list[list[Any]]:
@@ -91,25 +60,8 @@ def _pages(fetch: Any) -> list[list[Any]]:
         cursor = page.next_cursor
 
 
-@contextmanager
-def _statements(engines: list[sa.Engine]) -> Iterator[list[str]]:
-    """Record the SQL each engine runs inside the ``with`` block."""
-    statements: list[str] = []
-
-    def record(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
-        statements.append(statement)
-
-    for engine in engines:
-        sa.event.listen(engine, "before_cursor_execute", record)
-    try:
-        yield statements
-    finally:
-        for engine in engines:
-            sa.event.remove(engine, "before_cursor_execute", record)
-
-
 def test_documents_replace_by_key_and_list_in_key_order(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: _Clock
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
 ) -> None:
     for key in ("b", "a:2", "a:1", "c"):
         assert store.put_doc(project, "note", key, {"v": 1, "text": key}) is True
@@ -181,8 +133,343 @@ def test_document_caps_count_new_keys_exactly(
     assert [doc.key for doc in store.list_docs(project, "seen").items] == ["s0"]
 
 
+def test_each_user_has_a_scope_with_caps_of_their_own(
+    store: SqlAlchemyBetaFactoryStore,
+) -> None:
+    alice, bob = (
+        store.ensure_user_scope("alice@example.com"),
+        store.ensure_user_scope("bob@example.com"),
+    )
+    assert alice == store.ensure_user_scope("alice@example.com") and alice != bob
+    digest = hashlib.sha256(b"alice@example.com").hexdigest()
+    assert alice != USER_SCOPE_PREFIX + digest[:16] and len(alice) == 32
+    assert all(
+        is_reserved_scope(scope)
+        for scope in (alice, store.ensure_user_scope(None), WORKSPACE_SCOPE)
+    )
+    assert not is_reserved_scope(uuid.uuid4().hex)
+    for index in range(5):
+        assert store.put_doc(alice, "user_note", f"k{index}", {"v": 1}) is True
+    with pytest.raises(BetaCapError):
+        store.put_doc(alice, "user_note", "k5", {"v": 1})
+    # Keys need no user identifier: the scope already belongs to one user.
+    assert store.put_doc(bob, "user_note", "k5", {"v": 1}) is True
+    assert [doc.key for doc in store.list_docs(bob, "user_note").items] == ["k5"]
+
+
+def test_a_missing_user_scope_read_runs_one_select_and_writes_nothing(
+    store: SqlAlchemyBetaFactoryStore,
+) -> None:
+    # Warm the engine before counting application statements.
+    with store._engine.connect():
+        pass
+    with recorded_statements(engines=[store._engine]) as statements:
+        scope = store.get_user_scope("new@example.com")
+        docs = [] if scope is None else store.list_docs(scope, "user_note").items
+    assert scope is None and docs == []
+    queries = [statement for statement in statements if not statement.startswith("PRAGMA")]
+    assert len(queries) == 1
+    assert queries[0].lstrip().upper().startswith("SELECT")
+    assert "preferences" in queries[0]
+
+
+def test_scope_bytes_are_random_and_persist_in_the_users_preference(
+    store: SqlAlchemyBetaFactoryStore, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    draws = iter([b"abcdefgh", b"ijklmnop"])
+    sizes = []
+
+    def random_bytes(size: int) -> bytes:
+        sizes.append(size)
+        return next(draws)
+
+    monkeypatch.setattr(beta_store.secrets, "token_bytes", random_bytes)
+    alice = store.ensure_user_scope("alice@example.com")
+    assert alice == USER_SCOPE_PREFIX + b"abcdefgh".hex()
+    assert store.get_user_scope("alice@example.com") == alice
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert store.ensure_user_scope("alice@example.com") == alice
+    queries = [statement for statement in statements if not statement.startswith("PRAGMA")]
+    assert len(queries) == 1 and queries[0].lstrip().startswith("SELECT")
+    fresh = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _: True)
+    try:
+        assert fresh.get_user_scope("alice@example.com") == alice
+        # A fresh preference namespace gives the same user an unrelated scope.
+        with workspace_scope(2):
+            assert fresh.get_user_scope("alice@example.com") is None
+            assert (
+                fresh.ensure_user_scope("alice@example.com")
+                == USER_SCOPE_PREFIX + b"ijklmnop".hex()
+            )
+    finally:
+        fresh.close()
+    assert sizes == [8, 8]
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        "",
+        WORKSPACE_SCOPE,
+        "f" * 32,
+        USER_SCOPE_PREFIX + "A" * 16,
+        USER_SCOPE_PREFIX + "g" * 16,
+        USER_SCOPE_PREFIX + "a" * 15,
+        USER_SCOPE_PREFIX + "a" * 17,
+        USER_SCOPE_PREFIX + "a" * 16 + "\n",
+    ],
+)
+def test_invalid_stored_scopes_read_as_missing_and_are_replaced_on_write(
+    store: SqlAlchemyBetaFactoryStore,
+    db_uri: str,
+    stored: str,
+) -> None:
+    user_id = "alice@example.com"
+    engine = get_or_create_engine(db_uri)
+    with engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlPreference).values(
+                workspace_id=0,
+                user_id=user_id,
+                key="factory_user_scope",
+                value=stored,
+            )
+        )
+    assert store.get_user_scope(user_id) is None
+    with engine.connect() as connection:
+        assert connection.execute(sa.select(SqlPreference.value)).scalar_one() == stored
+    scope = store.ensure_user_scope(user_id)
+    assert scope is not None and scope != stored
+    assert re.fullmatch(USER_SCOPE_PREFIX + r"[0-9a-f]{16}", scope)
+    assert store.get_user_scope(user_id) == scope
+
+
+@pytest.mark.parametrize("state", ["active", "deleted", "missing", "replaced"])
+def test_creating_a_user_scope_requires_an_active_account(
+    store: SqlAlchemyBetaFactoryStore,
+    db_uri: str,
+    state: str,
+) -> None:
+    user_id, generation = "alice@example.com", "a" * 32
+    engine = get_or_create_engine(db_uri)
+    if state != "missing":
+        with engine.begin() as connection:
+            connection.execute(
+                sa.insert(SqlUser).values(
+                    workspace_id=0,
+                    id=user_id,
+                    account_generation="b" * 32 if state == "replaced" else generation,
+                    deleted_at=1 if state == "deleted" else None,
+                )
+            )
+    with account_authority_scope(user_id, generation):
+        if state == "active":
+            assert store.ensure_user_scope(user_id) is not None
+            return
+        with pytest.raises(OmnigentError) as error:
+            store.ensure_user_scope(user_id)
+    assert error.value.code == ErrorCode.UNAUTHORIZED
+    assert store.get_user_scope(user_id) is None
+    with engine.connect() as connection:
+        assert (
+            connection.execute(sa.select(sa.func.count()).select_from(SqlPreference)).scalar_one()
+            == 0
+        )
+
+
+def test_single_user_mode_uses_the_reserved_preference_namespace(
+    store: SqlAlchemyBetaFactoryStore, db_uri: str
+) -> None:
+    scope = store.ensure_user_scope(None)
+    assert scope is not None and store.get_user_scope(None) == scope
+    with get_or_create_engine(db_uri).connect() as connection:
+        row = connection.execute(
+            sa.select(SqlPreference.user_id, SqlPreference.key, SqlPreference.value)
+        ).one()
+    assert tuple(row) == (RESERVED_USER_LOCAL, "factory_user_scope", scope)
+
+
+def test_forgetting_a_scope_leaves_only_expiring_documents_and_counters(
+    store: SqlAlchemyBetaFactoryStore,
+    db_uri: str,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user_id = "alice@example.com"
+    old = store.ensure_user_scope(user_id)
+    assert old is not None
+    store.put_doc(old, "user_note", "k", {"v": 1})
+    original_expiry = day_of(clock.now) + 30
+    table = SqlBetaFactoryDoc
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.delete(SqlPreference).where(SqlPreference.key == "factory_user_scope")
+        )
+        assert set(
+            connection.execute(
+                sa.select(table.expires_day).where(table.project_id == old)
+            ).scalars()
+        ) == {original_expiry}
+    assert store.get_user_scope(user_id) is None
+    new = store.ensure_user_scope(user_id)
+    assert new is not None and new != old
+    assert store.list_docs(new, "user_note").items == []
+    clock.now += 31 * 86_400
+    # A later pass removes counters retained while their documents were still present.
+    monkeypatch.setattr(beta_store, "DELETE_BATCH", 1)
+    deleted = 0
+    for _ in range(2):
+        state: dict[str, Any] = {}
+        documents = store.purge_steps(state)[0]
+        while not state.get("documents_complete"):
+            deleted += documents()
+    assert deleted == 3
+    with get_or_create_engine(db_uri).connect() as connection:
+        assert (
+            connection.execute(
+                sa.select(sa.func.count()).select_from(table).where(table.project_id == old)
+            ).scalar_one()
+            == 0
+        )
+    assert store.get_user_scope(user_id) == new
+
+
+def test_replacing_a_user_document_keeps_its_counters_until_its_new_expiry(
+    store: SqlAlchemyBetaFactoryStore,
+    clock: FakeClock,
+    db_uri: str,
+) -> None:
+    scope = store.ensure_user_scope("alice@example.com")
+    assert scope is not None
+    for index in range(5):
+        store.put_doc(scope, "user_note", f"k{index}", {"v": 1})
+    clock.now += 29 * 86_400
+    store.put_doc(scope, "user_note", "k0", {"v": 2})
+    expiry = day_of(clock.now) + 30
+    clock.now += 2 * 86_400
+    assert store.purge_steps()[0]() == 4
+    table = SqlBetaFactoryDoc
+    with get_or_create_engine(db_uri).connect() as connection:
+        counters = connection.execute(
+            sa.select(table.payload, table.expires_day).where(
+                table.project_id == scope, table.kind == kinds.COUNTER_KIND_CODE
+            )
+        ).all()
+    assert len(counters) == 2
+    assert all(row.payload["n"] == 1 and row.expires_day == expiry for row in counters)
+    assert store.get_doc(scope, "user_note", "k0") is not None
+    store.delete_doc(scope, "user_note", "k0")
+    clock.now += 29 * 86_400
+    assert store.purge_steps()[0]() == 2
+    assert store.purge_steps()[0]() == 0
+
+
+def test_a_rewrite_between_purge_batches_keeps_its_place_under_the_caps(
+    store: SqlAlchemyBetaFactoryStore,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scope = store.ensure_user_scope("alice@example.com")
+    assert scope is not None
+    for key in ("a", "b"):
+        store.put_doc(scope, "user_note", key, {"v": 1})
+    clock.now += 31 * 86_400
+    monkeypatch.setattr(beta_store, "DELETE_BATCH", 1)
+    state: dict[str, Any] = {}
+    documents = store.purge_steps(state)[0]
+    assert [documents(), documents(), documents()] == [0, 0, 1]
+    assert store.get_doc(scope, "user_note", "a") is None
+    assert store.get_doc(scope, "user_note", "b") is not None
+    store.put_doc(scope, "user_note", "b", {"v": 2})
+    assert documents() == 0 and state["documents_complete"]
+    for index in range(4):
+        store.put_doc(scope, "user_note", f"k{index}", {"v": 1})
+    with pytest.raises(BetaCapError):
+        store.put_doc(scope, "user_note", "too_many", {"v": 1})
+
+
+def test_scope_reads_and_creation_are_gated_without_queries(
+    store: SqlAlchemyBetaFactoryStore, closed: set[str]
+) -> None:
+    closed.add(USER_SCOPE_PREFIX + "0" * 16)
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert store.get_user_scope("alice@example.com") is None
+        assert store.ensure_user_scope("alice@example.com") is None
+        assert store.get_user_scope(None) is None
+        assert store.ensure_user_scope(None) is None
+    assert statements == []
+
+
+def test_kinds_live_only_in_their_scope(store: SqlAlchemyBetaFactoryStore, project: str) -> None:
+    alice = store.ensure_user_scope("alice@example.com")
+    unassigned = "0" * 16 + "2" * 16
+    for scope, kind in (
+        (alice, "note"),
+        (WORKSPACE_SCOPE, "note"),
+        (unassigned, "note"),
+        (project, "user_note"),
+        (WORKSPACE_SCOPE, "user_note"),
+        (project, "ws_note"),
+        (alice, "ws_note"),
+    ):
+        with pytest.raises(BetaStoreError, match="scope"):
+            store.put_doc(scope, kind, "k", {"v": 1})
+        with pytest.raises(BetaStoreError, match="scope"):
+            store.get_doc(scope, kind, "k")
+    for reserved in (alice, WORKSPACE_SCOPE):
+        with pytest.raises(BetaStoreError, match="reserved"):
+            store.delete_project(reserved)
+
+
+def test_every_kind_refuses_free_text_keys_on_writes_and_reads(
+    store: SqlAlchemyBetaFactoryStore, project: str
+) -> None:
+    scopes = {
+        Scope.PROJECT: project,
+        Scope.USER: store.ensure_user_scope("alice@example.com"),
+        Scope.WORKSPACE: WORKSPACE_SCOPE,
+    }
+    text = "Q4 revenue goal"
+    for name, kind in kinds.DOC_KINDS.items():
+        scope = scopes[kind.scope]
+        for call in (
+            partial(store.put_doc, scope, name, text, {"v": 1}),
+            partial(store.get_doc, scope, name, text),
+            partial(store.delete_doc, scope, name, text),
+        ):
+            with pytest.raises(BetaStoreError, match="has the form") as refused:
+                call()
+            assert text not in str(refused.value)
+        assert store.put_doc(scope, name, kind.key.example(), {"v": 1}) is True
+        assert store.get_doc(scope, name, kind.key.example()) is not None
+    with pytest.raises(BetaStoreError, match="prefix"):
+        store.list_docs(project, "note", prefix="Q4 revenue")
+
+
+def test_refusals_name_their_limit_and_when_to_retry(
+    store: SqlAlchemyBetaFactoryStore, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for index in range(5):
+        store.put_doc(project, "note", f"k{index}", {"v": 1})
+    with pytest.raises(BetaCapError) as capped:
+        store.put_doc(project, "note", "k5", {"v": 1})
+    assert (capped.value.limit, capped.value.cap) == ("note", 5)
+    assert "at most 5 note documents" in str(capped.value)
+    monkeypatch.setattr(beta_store, "PROJECT_DOC_CAP", 5)
+    with pytest.raises(BetaCapError) as total:
+        store.put_doc(project, "seen", "s0", {"v": 1})
+    assert total.value.limit == "total" and "documents of all kinds" in str(total.value)
+    slow = DocKind(code=901, cap=50, key=TEST_KEY, writes_per_second=0.25, burst=1)
+    monkeypatch.setitem(kinds.DOC_KINDS, "note", slow)
+    other = uuid.uuid4().hex
+    store.put_doc(other, "note", "a", {"v": 1})
+    with pytest.raises(BetaRateLimitError) as limited:
+        store.put_doc(other, "note", "a", {"v": 2})
+    assert limited.value.retry_after_seconds == 4
+
+
 def test_oversized_values_are_refused_without_counting(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: _Clock
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
 ) -> None:
     with pytest.raises(BetaValueTooLargeError):
         store.put_doc(project, "note", "k" * 129, {"v": 1})
@@ -203,10 +490,10 @@ def test_oversized_values_are_refused_without_counting(
 def test_document_writes_are_rate_limited_per_project_and_kind(
     store: SqlAlchemyBetaFactoryStore,
     project: str,
-    clock: _Clock,
+    clock: FakeClock,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    limited = DocKind(code=901, cap=50, writes_per_second=1.0, burst=2)
+    limited = DocKind(code=901, cap=50, key=TEST_KEY, writes_per_second=1.0, burst=2)
     monkeypatch.setitem(kinds.DOC_KINDS, "note", limited)
     store.put_doc(project, "note", "a", {"v": 1})
     store.put_doc(project, "note", "a", {"v": 2})
@@ -218,7 +505,7 @@ def test_document_writes_are_rate_limited_per_project_and_kind(
 
 
 def test_events_append_to_their_day_and_read_in_bounded_pages(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: _Clock
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
 ) -> None:
     day = day_of(clock.now)
     assert store.append_events(project, "usage", [{"v": 1, "n": n} for n in range(3)]) == 3
@@ -240,7 +527,7 @@ def test_events_append_to_their_day_and_read_in_bounded_pages(
 
 
 def test_events_past_the_pod_rate_or_day_count_are_dropped(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: _Clock
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
 ) -> None:
     day = day_of(clock.now)
     assert store.append_events(project, "usage", [{"v": 1}] * 10) == 6
@@ -272,7 +559,7 @@ def _unreadable_payloads() -> list[Any]:
 def test_reads_skip_payloads_they_cannot_open(
     store: SqlAlchemyBetaFactoryStore,
     project: str,
-    clock: _Clock,
+    clock: FakeClock,
     db_uri: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -336,7 +623,7 @@ def test_reads_skip_payloads_they_cannot_open(
 
 
 def test_rows_are_scoped_to_their_workspace(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: _Clock
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
 ) -> None:
     day = day_of(clock.now)
     with workspace_scope(1):
@@ -351,15 +638,20 @@ def test_rows_are_scoped_to_their_workspace(
 
 
 def test_a_closed_gate_drops_every_call_without_a_query(
-    store: SqlAlchemyBetaFactoryStore, project: str, closed: set[str], clock: _Clock, db_uri: str
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    closed: set[str],
+    clock: FakeClock,
+    db_uri: str,
 ) -> None:
     day = day_of(clock.now)
     store.put_doc(project, "note", "k", {"v": 1})
     store.append_events(project, "usage", [{"v": 1}])
-    closed.update({project, USER_SCOPE})
-    with _statements([store._engine, get_or_create_engine(db_uri)]) as statements:
+    user = store.ensure_user_scope("alice@example.com")
+    closed.update({project, user})
+    with recorded_statements(engines=[store._engine, get_or_create_engine(db_uri)]) as statements:
         assert store.put_doc(project, "note", "k2", {"v": 1}) is False
-        assert store.put_doc(USER_SCOPE, "note", "user-hash:k", {"v": 1}) is False
+        assert store.put_doc(user, "user_note", "k", {"v": 1}) is False
         assert store.get_doc(project, "note", "k") is None
         assert store.list_docs(project, "note").items == []
         assert store.delete_doc(project, "note", "k") is False
@@ -375,7 +667,7 @@ def test_project_delete_runs_in_bounded_batches_and_ignores_the_gate(
     store: SqlAlchemyBetaFactoryStore,
     project: str,
     closed: set[str],
-    clock: _Clock,
+    clock: FakeClock,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(beta_store, "DELETE_BATCH", 2)
@@ -384,6 +676,10 @@ def test_project_delete_runs_in_bounded_batches_and_ignores_the_gate(
     store.append_events(project, "usage", [{"v": 1}] * 3)
     other = uuid.uuid4().hex
     store.put_doc(other, "note", "a", {"v": 1})
+    queue_only = uuid.uuid4().hex
+    for owner in (project, queue_only):
+        for _ in range(3):
+            store.enqueue("jobs", owner, {"v": 1})
     closed.add(project)
     batches = []
     while deleted := store.delete_project(project):
@@ -395,6 +691,15 @@ def test_project_delete_runs_in_bounded_batches_and_ignores_the_gate(
     assert store.list_docs(project, "note").items == []
     assert store.read_events(project, "usage", first_day=day, last_day=day).items == []
     assert store.get_doc(other, "note", "a") is not None
+    # Queue cleanup is independent of project-prefixed rows and the project gate.
+    closed.update((project, queue_only))
+    state: dict[str, Any] = {}
+    queue_batches = []
+    while not state.get("queue_complete"):
+        queue_batches.append(store.sweep_queue(state))
+    assert queue_batches == [2, 2, 2, 0]
+    with store._engine.connect() as connection:
+        assert connection.execute(sa.select(SqlBetaFactoryQueue.id)).first() is None
 
 
 def test_beta_pool_saturation_leaves_the_core_pool_free(
@@ -415,11 +720,11 @@ def test_beta_pool_saturation_leaves_the_core_pool_free(
 
 
 def test_every_scan_is_limited(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: _Clock
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
 ) -> None:
     day = day_of(clock.now)
     store.get_doc(project, "note", "warm-up")
-    with _statements([store._engine]) as statements:
+    with recorded_statements(engines=[store._engine]) as statements:
         store.list_docs(project, "note", prefix="a")
         store.read_events(project, "usage", first_day=day, last_day=day)
     selects = [statement for statement in statements if statement.lstrip().startswith("SELECT")]
@@ -458,3 +763,54 @@ def test_importing_the_server_app_does_not_load_the_beta_package() -> None:
         cwd=Path(omnigent.__file__).parent.parent,
     )
     assert result.stdout.strip().splitlines()[-1] == "[]"
+
+
+def test_two_racing_first_writes_share_one_user_scope(
+    store: SqlAlchemyBetaFactoryStore, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    barrier = threading.Barrier(2)
+    draws = iter([b"abcdefgh", b"ijklmnop"])
+
+    def draw(size: int) -> bytes:
+        assert size == 8
+        value = next(draws)
+        barrier.wait(timeout=10)
+        return value
+
+    monkeypatch.setattr(beta_store.secrets, "token_bytes", draw)
+    other = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _: True)
+
+    def write(beta: SqlAlchemyBetaFactoryStore, key: str) -> str:
+        scope = beta.ensure_user_scope("alice@example.com")
+        assert scope is not None
+        assert beta.put_doc(scope, "user_note", key, {"v": 1})
+        return scope
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(write, store, "first")
+            second = pool.submit(write, other, "second")
+            scopes = [first.result(timeout=15), second.result(timeout=15)]
+        assert scopes[0] == scopes[1] == store.get_user_scope("alice@example.com")
+        assert {doc.key for doc in store.list_docs(scopes[0], "user_note").items} == {
+            "first",
+            "second",
+        }
+        with get_or_create_engine(db_uri).connect() as connection:
+            assert (
+                connection.scalar(
+                    sa.select(sa.func.count())
+                    .select_from(SqlPreference)
+                    .where(
+                        SqlPreference.workspace_id == current_workspace_id(),
+                        SqlPreference.user_id == "alice@example.com",
+                        SqlPreference.key == "factory_user_scope",
+                    )
+                )
+                == 1
+            )
+    finally:
+        other.close()

@@ -48,6 +48,7 @@ class _Call:
 
     url: str
     body: dict[str, Any]
+    headers: httpx.Headers | None = None
 
 
 class _StubTransport(httpx.AsyncBaseTransport):
@@ -76,7 +77,7 @@ class _StubTransport(httpx.AsyncBaseTransport):
         :raises IndexError: If the queue is exhausted (test setup error).
         """
         body = json.loads(request.content)
-        self.calls.append(_Call(url=str(request.url), body=body))
+        self.calls.append(_Call(url=str(request.url), body=body, headers=request.headers.copy()))
         return self._responses.pop(0)
 
 
@@ -374,8 +375,9 @@ async def test_call_tool_happy_path_returns_text() -> None:
 
 
 @pytest.mark.asyncio
-async def test_call_tool_recreates_approval_after_server_reconnect() -> None:
-    """A reconnect discards stale requestState and repeats the original call."""
+@pytest.mark.parametrize("rerouted", [False, True], ids=["reconnect", "identity-host"])
+async def test_call_tool_recreates_approval_after_server_reconnect(rerouted: bool) -> None:
+    """A new replica requires fresh approval and keeps the call's verified context."""
     old_elicitation = "elicit_old_server"
     new_elicitation = "elicit_new_server"
 
@@ -420,11 +422,23 @@ async def test_call_tool_recreates_approval_after_server_reconnect() -> None:
             ),
         ]
     )
+    if rerouted:
+        transport._responses.insert(
+            1,
+            _json_resp(
+                {"error": {"code": "wrong_replica", "slice_key": "target-host"}}, status=400
+            ),
+        )
     manager = _make_manager(transport)
+    spec = _make_spec("github")
+    tool, arguments = "sys_os_shell", {"command": "printf ok"}
+    if rerouted:
+        from omnigent.mcp_selection import FACTORY_MCP_SERVICE
+
+        spec.mcp_servers = [MCPServerConfig(name=FACTORY_MCP_SERVICE, transport="registry")]
+        tool, arguments = f"{FACTORY_MCP_SERVICE}__identity_session", {"identity_id": "reviewer"}
     pending_approvals.reset_for_tests()
-    task = asyncio.create_task(
-        manager.call_tool(_make_spec("github"), "sys_os_shell", {"command": "printf ok"})
-    )
+    task = asyncio.create_task(manager.call_tool(spec, tool, arguments))
 
     async def _wait_until_registered(elicitation_id: str) -> None:
         for _ in range(1000):
@@ -435,7 +449,10 @@ async def test_call_tool_recreates_approval_after_server_reconnect() -> None:
 
     try:
         await _wait_until_registered(old_elicitation)
-        assert pending_approvals.notify_server_reconnect() == 1
+        if rerouted:
+            assert pending_approvals.resolve(old_elicitation, approved=True)
+        else:
+            assert pending_approvals.notify_server_reconnect() == 1
         await _wait_until_registered(new_elicitation)
         assert pending_approvals.resolve(new_elicitation, approved=True)
 
@@ -445,8 +462,19 @@ async def test_call_tool_recreates_approval_after_server_reconnect() -> None:
             task.cancel()
         pending_approvals.reset_for_tests()
 
-    assert [call.body["id"] for call in transport.calls] == [1, 2, 3]
-    first_params, replay_params, retry_params = [call.body["params"] for call in transport.calls]
+    assert [call.body["id"] for call in transport.calls] == (
+        [1, 2, 3, 4] if rerouted else [1, 2, 3]
+    )
+    params = [call.body["params"] for call in transport.calls]
+    if rerouted:
+        from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+
+        assert params.pop(1)["requestState"] == "old-state"
+        assert all(
+            call.headers is not None and call.headers[OMNIGENT_SLICE_KEY_HEADER] == "target-host"
+            for call in transport.calls[2:]
+        )
+    first_params, replay_params, retry_params = params
     assert replay_params == first_params
     assert "requestState" not in replay_params
     assert retry_params["requestState"] == "new-state"
@@ -634,6 +662,45 @@ async def test_call_tool_non_object_rpc_error_raises_precise_error() -> None:
 
     with pytest.raises(RuntimeError, match="non-object RPC error"):
         await manager.call_tool(_make_spec("github"), "github__search", {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("service", "tool", "errors", "count"),
+    [
+        ("omnigent_factory", "identity_session", [{"code": "wrong_replica"}], 1),
+        ("omnigent_factory", "identity_session", [{"code": "wrong_replica", "slice_key": 3}], 1),
+        ("omnigent_factory", "identity_session", [{"code": "wrong_replica", "slice_key": ""}], 1),
+        (
+            "omnigent_factory",
+            "identity_session",
+            [{"code": "wrong_replica", "slice_key": "a"}] * 2,
+            2,
+        ),
+        (
+            "omnigent_factory",
+            "identity_session",
+            [{"code": "wrong_replica", "slice_key": key} for key in ("a", "b", "c")],
+            3,
+        ),
+        ("omnigent_factory", "ticket_update", [{"code": "wrong_replica", "slice_key": "a"}], 1),
+        ("registry", "identity_session", [{"code": "wrong_replica", "slice_key": "a"}], 1),
+    ],
+)
+async def test_only_bounded_identity_start_routing_refusals_are_replayed(
+    service: str, tool: str, errors: list[dict[str, Any]], count: int
+) -> None:
+    transport = _StubTransport([_json_resp({"error": error}, status=400) for error in errors])
+    manager = _make_manager(transport)
+    spec = AgentSpec(
+        spec_version=1,
+        name="agent",
+        mcp_servers=[MCPServerConfig(name=service, transport="registry")],
+    )
+    with pytest.raises(RuntimeError, match="400"):
+        await manager.call_tool(spec, f"{service}__{tool}", {"identity_id": "reviewer"})
+    assert len(transport.calls) == count
+    assert all(call.body == transport.calls[0].body for call in transport.calls)
 
 
 @pytest.mark.asyncio

@@ -114,7 +114,7 @@ def address_request(request: httpx.Request, base_url: str, host_id: str) -> None
     request.extensions[REQUEST_HOST_EXTENSION] = host_id
 
 
-def _readdress_to_refused_host(request: httpx.Request, base_url: str, host_id: str) -> None:
+def readdress_to_refused_host(request: httpx.Request, base_url: str, host_id: str) -> None:
     """Key a resend to the host a ``wrong_replica`` refusal points to.
 
     The key is sent even when this process sends none of its own: a host whose
@@ -276,7 +276,7 @@ class SessionRoutingTransport(httpx.AsyncBaseTransport):
             named = refusal["slice_key"]
             if isinstance(named, str):
                 set_session_host(session_id, named)
-                _readdress_to_refused_host(request, base_url, named)
+                readdress_to_refused_host(request, base_url, named)
                 response = await self._send(request)
                 if await _wrong_replica_refusal(response) is None:
                     return response
@@ -286,7 +286,7 @@ class SessionRoutingTransport(httpx.AsyncBaseTransport):
                 base_url, caller_headers, session_id
             )
             if resolved and current is not None and current != refused_key:
-                _readdress_to_refused_host(request, base_url, current)
+                readdress_to_refused_host(request, base_url, current)
                 response = await self._send(request)
                 if await _wrong_replica_refusal(response) is None:
                     return response

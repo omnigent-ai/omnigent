@@ -33,6 +33,7 @@ from typing import cast
 import httpx
 
 from omnigent.debug_logging import debug_event
+from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.runner import pending_approvals
 from omnigent.runner.mcp_execution_registry import (
     MCP_OPERATION_ID_PARAM,
@@ -41,6 +42,7 @@ from omnigent.runner.mcp_execution_registry import (
 )
 from omnigent.runner.mcp_manager import McpSchemasResult
 from omnigent.runner.tool_dispatch import MCP_PROXY_CALL_TIMEOUT_S
+from omnigent.session_host import is_wrong_replica, readdress_to_refused_host
 from omnigent.spec.types import AgentSpec
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -470,6 +472,10 @@ class ProxyMcpManager:
 
         payload = _initial_payload()
         approval_retries = 0
+        identity_start = (
+            managed and service == FACTORY_MCP_SERVICE and wire_name == "identity_session"
+        )
+        identity_routes: list[str] = []
 
         while True:
             request_generation = pending_approvals.current_server_generation()
@@ -484,7 +490,8 @@ class ProxyMcpManager:
                     else nullcontext(self._omnigent_client)
                 )
                 async with client_context as request_client:
-                    resp = await request_client.post(
+                    request = request_client.build_request(
+                        "POST",
                         url,
                         json=payload,
                         headers={"X-Omnigent-Session-Id": self._session_id} if managed else {},
@@ -499,6 +506,28 @@ class ProxyMcpManager:
                             pool=10.0,
                         ),
                     )
+                    if identity_routes:
+                        readdress_to_refused_host(
+                            request, str(request_client.base_url), identity_routes[-1]
+                        )
+                    resp = await request_client.send(request)
+                if identity_start and len(identity_routes) < 2 and is_wrong_replica(resp):
+                    refusal = resp.json()["error"]
+                    target = refusal.get("slice_key")
+                    if "slice_key" in refusal and (
+                        target is None or (isinstance(target, str) and target)
+                    ):
+                        host = target or ""
+                        if host not in identity_routes:
+                            # Only an explicit pre-creation refusal permits replay.
+                            identity_routes.append(host)
+                            # Approval state belongs to the refusing replica.
+                            if approval_retries:
+                                request_id += 1
+                                payload = _initial_payload()
+                                approval_retries = 0
+                            await resp.aclose()
+                            continue
                 failure_phase = "http_status"
                 resp.raise_for_status()
                 failure_phase = "response_decode"
