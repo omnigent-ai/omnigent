@@ -62,6 +62,10 @@ import {
   type ComposerTextTarget,
 } from "@/components/composer/engine/composerInput";
 import { useRequestedComposerEngine } from "@/components/composer/engine/composerEnginePolicy";
+import {
+  useComposerTokenAccent,
+  useMentionTokenRanges,
+} from "@/components/composer/MentionTokenOverlay";
 import { ComposerAddMenu } from "@/components/composer/ComposerAddMenu";
 import { BackgroundTaskIndicator } from "@/components/composer/BackgroundTaskIndicator";
 import { SubagentTaskIndicator } from "@/components/composer/SubagentTaskIndicator";
@@ -3455,6 +3459,14 @@ function ComposerImpl(
     textareaNode: tailTextareaNode,
     sendContext: { ...sendContext, quotes: draft.quotes },
   });
+  // The textarea's highlight layer tints only the command, skill or shell token.
+  const composerCommandAccent = useComposerTokenAccent(value, highlight.input.commandToken);
+  // The composer's highlight layer paints inline mention pills with the command tint.
+  const composerMentionRanges = useMentionTokenRanges(
+    value,
+    mentionTokens,
+    draft.quotes.length === 0,
+  );
   const hasDraft =
     fullText.trim().length > 0 || files.length > 0 || hasMentions || localReviewComments.length > 0;
   const showInterruptButton =
@@ -4049,6 +4061,7 @@ function ComposerImpl(
     onGrowthRef.current?.();
   }, []);
   useAutoGrowTextarea(tailTextareaRef, draft.text, draft.quotes.length ? Infinity : 10, onGrowth);
+  const pinOnCompactChange = useCallback(() => onGrowthRef.current?.(), []);
 
   // Scope recall to the active conversation so ArrowUp surfaces only this
   // chat's prompts, not the last thing typed in any other chat.
@@ -4841,10 +4854,11 @@ function ComposerImpl(
           "data-slash-command": highlight.input["data-slash-command"],
           "data-shell-command": highlight.input["data-shell-command"],
           "data-has-draft": hasDraft ? "true" : undefined,
-          className: cn(
-            draft.quotes.length > 0 && "max-h-none overflow-y-hidden",
-            highlight.input.className,
-          ),
+          accentRange: composerCommandAccent,
+          mentionRanges: composerMentionRanges,
+          // The compact preview changes the composer's height too.
+          onCompactChange: pinOnCompactChange,
+          className: cn(draft.quotes.length > 0 && "max-h-none overflow-y-hidden"),
         }}
         slots={{
           inputPrefix:
@@ -4972,7 +4986,6 @@ function ComposerImpl(
               )}
             </>
           ),
-          inputBackdrop: highlight.backdrop,
           inputHint: highlight.hint,
           attachments: (
             <>

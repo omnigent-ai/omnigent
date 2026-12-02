@@ -1,9 +1,10 @@
-import { forwardRef, type ReactNode, type RefObject, useLayoutEffect } from "react";
+import { forwardRef, type ReactNode, type RefObject, useLayoutEffect, useMemo } from "react";
 
 import { findMentionTokens } from "@/lib/composerMentions";
 import {
   isComposerTextarea,
   type ComposerTextTarget,
+  type ComposerTokenAt,
 } from "@/components/composer/engine/composerInput";
 
 /**
@@ -31,6 +32,50 @@ export function renderMentionTokens(text: string, tokens: readonly string[]): Re
   }
   parts.push(text.slice(at));
   return parts;
+}
+
+const NO_TOKEN_RANGES: readonly { start: number; end: number }[] = [];
+
+/**
+ * Draft ranges of the tagged tokens in ``text``, for the composer's highlight
+ * layer to draw as pills. The array keeps its identity while no token moves.
+ */
+export function useMentionTokenRanges(
+  text: string,
+  tokens: readonly string[],
+  enabled = true,
+): readonly { start: number; end: number }[] {
+  const key = enabled
+    ? findMentionTokens(text, tokens)
+        .map((range) => `${range.start}:${range.end}`)
+        .join(",")
+    : "";
+  return useMemo(() => {
+    if (!key) return NO_TOKEN_RANGES;
+    return key.split(",").map((pair) => {
+      const [start, end] = pair.split(":").map(Number);
+      return { start, end };
+    });
+  }, [key]);
+}
+
+/**
+ * Draft range of the command, skill or shell token a composer highlight tints, for the
+ * highlight layer: a command starts after the draft's leading whitespace, `!` at its offset.
+ */
+export function useComposerTokenAccent(
+  text: string,
+  token: string | ComposerTokenAt | null,
+): { start: number; end: number } | null {
+  const start =
+    token === null
+      ? -1
+      : typeof token === "string"
+        ? (text.match(/^\s*/)?.[0].length ?? 0)
+        : token.start;
+  const end =
+    token === null ? -1 : start + (typeof token === "string" ? token : token.token).length;
+  return useMemo(() => (start < 0 ? null : { start, end }), [start, end]);
 }
 
 /**

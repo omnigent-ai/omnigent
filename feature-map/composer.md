@@ -463,6 +463,14 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   space session with that composer open; beside New session (no space session
   yet), Reply keeps full screen and adds the quote to the message the **Create
   session** menu shows.
+- `live-markdown`: Markdown in the draft is styled as it is typed, glyph for
+  glyph over the textarea, with markers hidden until the caret edits them; the
+  sent text is exactly what was typed. States: code blocks, quotes, reply-quote
+  blocks, right-to-left text, long drafts.
+- `markdown-typing-aids`: typed `*`, `_` and backticks get their closers, stray
+  spaces inside emphasis tidy, and ``` makes a code block; each is one undo.
+- `compact-preview`: once the composer loses focus, hidden markers take no
+  space and code fences collapse; a click puts the caret on the character.
 
 ## How to get to it (user POV)
 
@@ -734,6 +742,10 @@ catalog.
 - In a space filling the screen beside a session, select text and choose
   **Reply**: the session's composer opens next to the selection. On a phone it is
   a sheet along the bottom.
+
+**Live Markdown** (either composer, and the side chat): type `**bold**`,
+`_italic_`, `` `code` ``, ``` for a block, or `> ` for a quote; click away to
+see the compact preview, then click a word in it to edit there.
 
 ## Driving it with the repro environment
 
@@ -1285,6 +1297,16 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   the move, Escape closing the popover and its controls staying in the Open
   session menu, and `web/src/spaces/host/spaceSession.test.ts` and
   `SpaceFrame.test.tsx` the Reply paths.
+- **`live-markdown`:**
+  `tests/e2e_ui/composer/test_composer_live_markdown.py::test_session_composer_styles_markdown_and_sends_it_unchanged`,
+  `tests/e2e_ui/composer/test_composer_live_markdown.py::test_highlight_layer_stays_aligned_while_wrapping_and_scrolling`,
+  `tests/e2e_ui/composer/test_composer_live_markdown.py::test_landing_and_side_chat_composers_style_markdown`
+- **`markdown-typing-aids`:**
+  `tests/e2e_ui/composer/test_composer_live_markdown.py::test_auto_paired_markers_show_and_send_real_text`,
+  `tests/e2e_ui/composer/test_composer_live_markdown.py::test_typing_code_blocks_and_tidying_emphasis`
+- **`compact-preview`:**
+  `tests/e2e_ui/composer/test_composer_live_markdown.py::test_compact_preview_closes_marker_gaps_and_clicks_place_the_caret`,
+  `tests/e2e_ui/composer/test_composer_live_markdown.py::test_compact_preview_first_tap_focuses_with_the_caret_there`
 
 ## Gotchas
 
@@ -1343,3 +1365,6 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   verification instance without a transcription engine depends on browser
   support; a missing microphone there does not prove that dictation is
   unavailable on a configured server.
+- Live Markdown has two views: the aligned layer while focused and the compact
+  preview when not. Check a change in both, and type it key by key: `fill()`
+  skips the typing aids.

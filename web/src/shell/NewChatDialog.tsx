@@ -82,6 +82,10 @@ import {
   useComposerHighlight,
 } from "@/components/composer/composerHighlight";
 import {
+  useComposerTokenAccent,
+  useMentionTokenRanges,
+} from "@/components/composer/MentionTokenOverlay";
+import {
   SandboxProfilePicker,
   useSandboxProfileCatalog,
   type SandboxProfileSelection,
@@ -5725,6 +5729,9 @@ function NewChatLandingContent({
   useEffect(() => {
     if (highlight.refusal === null && createError === SHELL_MENTION_REFUSAL) setCreateError(null);
   }, [highlight.refusal, createError]);
+  // The textarea's highlight layer paints the command tint and inline mention pills.
+  const mentionRanges = useMentionTokenRanges(message, mentionTokens);
+  const commandAccent = useComposerTokenAccent(message, highlight.input.commandToken);
 
   const workspaceTarget = JSON.stringify([projectParam, selectedHostId, sandboxSelected]);
   const [workspaceReadyTarget, setWorkspaceReadyTarget] = useState<string | null>(null);
@@ -7692,7 +7699,11 @@ function NewChatLandingContent({
                 ref: bindTextarea,
                 value: message,
                 ...highlight.input,
+                // The highlight layer paints the textarea, so it takes no mirror class.
+                className: undefined,
                 mentionTokens,
+                mentionRanges,
+                accentRange: commandAccent,
                 onSelect: (e) => slashCompletion.onSelectionChange(e.currentTarget),
                 onChange: (e) => {
                   noteMentionTextChange(e);
@@ -7753,7 +7764,6 @@ function NewChatLandingContent({
                 "data-testid": "new-chat-landing-input",
               }}
               slots={{
-                inputBackdrop: highlight.backdrop,
                 beforeInput: (
                   <>
                     {/* Skill suggestions — floats above the composer box. */}

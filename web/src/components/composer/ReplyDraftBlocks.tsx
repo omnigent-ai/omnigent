@@ -19,6 +19,7 @@ function ReplyTextInput({ input, keyboard, onGrowth }: TextInputProps & { onGrow
         ref,
         heightMode: "unbounded",
         className: "min-h-[20.8px] max-h-none overflow-y-hidden",
+        onCompactChange: onGrowth,
       }}
     />
   );
