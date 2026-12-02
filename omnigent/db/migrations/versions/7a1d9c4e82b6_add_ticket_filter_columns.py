@@ -95,6 +95,28 @@ def upgrade() -> None:
             _publish_schema_changes()
 
 
+def _rebuild_without_filter_columns(columns: list[str]) -> None:
+    bind = op.get_bind()
+    remaining = [
+        column["name"]
+        for column in sa.inspect(bind).get_columns(_TABLE)
+        if column["name"] not in columns
+    ]
+    original = sa.Table(_TABLE, sa.MetaData(), autoload_with=bind, include_columns=remaining)
+    replacement = original.to_metadata(sa.MetaData(), name=_REBUILD_TABLE)
+    replacement.indexes.clear()
+    removed_checks = {f"ck_{_TABLE}_{name}_{_SQLITE_BOUNDS[name][0]}" for name in columns}
+    for constraint in list(replacement.constraints):
+        if constraint.name in removed_checks:
+            replacement.constraints.remove(constraint)
+    # Leave any interrupted copy for downgrade's recovery preflight. A failed
+    # response to DROP can mean the original is gone and only the copy remains.
+    bind.execute(sa.schema.CreateTable(replacement))
+    bind.execute(replacement.insert().from_select(remaining, sa.select(*original.c)))
+    op.drop_table(_TABLE)
+    op.rename_table(_REBUILD_TABLE, _TABLE)
+
+
 def downgrade() -> None:
     _publish_schema_changes()
     bind = op.get_bind()
@@ -125,15 +147,12 @@ def downgrade() -> None:
     for group in groups:
         if not group:
             continue
-        table = sa.Table(_TABLE, sa.MetaData(), autoload_with=bind) if on_sqlite else None
-        with op.batch_alter_table(_TABLE, copy_from=table) as batch_op:
-            for name in group:
-                if table is not None:
-                    suffix, _ = _SQLITE_BOUNDS[name]
-                    check = f"ck_{_TABLE}_{name}_{suffix}"
-                    if check in {constraint.name for constraint in table.constraints}:
-                        batch_op.drop_constraint(check, type_="check")
-                batch_op.drop_column(name)
+        if on_sqlite:
+            _rebuild_without_filter_columns(group)
+        else:
+            with op.batch_alter_table(_TABLE) as batch_op:
+                for name in group:
+                    batch_op.drop_column(name)
         _publish_schema_changes()
     if on_sqlite:
         # A committed rename may be followed by an interrupted index recreation,

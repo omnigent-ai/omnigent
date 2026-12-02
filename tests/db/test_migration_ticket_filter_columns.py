@@ -516,8 +516,10 @@ def _ticket_schema_and_rows(engine: sa.Engine) -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize("interruption", ["before_rename", "after_rename"])
-def test_autocommitting_downgrade_recovers_rename_interruption(
+@pytest.mark.parametrize(
+    "interruption", ["before_drop", "after_drop", "before_rename", "after_rename"]
+)
+def test_autocommitting_downgrade_recovers_rebuild_interruption(
     autocommitting_engine: sa.Engine, interruption: str
 ) -> None:
     """An autocommitted drop or rename must preserve all rows and restore indexes."""
@@ -531,25 +533,32 @@ def test_autocommitting_downgrade_recovers_rename_interruption(
         normalized = " ".join(statement.replace('"', "").split()).upper()
         if normalized.startswith("CREATE TABLE _ALEMBIC_TMP_PROJECT_TICKETS"):
             rebuilds += 1
-        if normalized == "ALTER TABLE _ALEMBIC_TMP_PROJECT_TICKETS RENAME TO PROJECT_TICKETS":
-            raise RuntimeError("injected rename interruption")
+        target = (
+            "DROP TABLE PROJECT_TICKETS"
+            if interruption.endswith("drop")
+            else "ALTER TABLE _ALEMBIC_TMP_PROJECT_TICKETS RENAME TO PROJECT_TICKETS"
+        )
+        if normalized == target:
+            raise RuntimeError("injected rebuild interruption")
 
-    event = "before_cursor_execute" if interruption == "before_rename" else "after_cursor_execute"
+    event = (
+        "before_cursor_execute" if interruption.startswith("before") else "after_cursor_execute"
+    )
     sa.event.listen(engine, event, interrupt)
     try:
-        with pytest.raises(RuntimeError, match="injected rename interruption"):
+        with pytest.raises(RuntimeError, match="injected rebuild interruption"):
             _migrate(engine, "downgrade", _PREVIOUS)
     finally:
         sa.event.remove(engine, event, interrupt)
     assert rebuilds == 1
     original_exists = sa.inspect(engine).has_table("project_tickets")
     temporary_exists = sa.inspect(engine).has_table("_alembic_tmp_project_tickets")
-    assert original_exists == (interruption == "after_rename")
-    assert temporary_exists == (interruption == "before_rename")
+    assert original_exists == (interruption in {"before_drop", "after_rename"})
+    assert temporary_exists == (interruption != "after_rename")
     survivor = "project_tickets" if original_exists else "_alembic_tmp_project_tickets"
     with engine.connect() as conn:
         assert conn.execute(sa.text(f"SELECT count(*) FROM {survivor}")).scalar_one() == 3
-    if original_exists:
+    if interruption == "after_rename":
         assert not sa.inspect(engine).get_indexes("project_tickets")
         assert not set(_COLUMNS) & {
             column["name"] for column in sa.inspect(engine).get_columns("project_tickets")
