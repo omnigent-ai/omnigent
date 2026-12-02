@@ -51,6 +51,24 @@ def _router_url(project_id: str) -> str:
     return f"/v1/projects/{project_id}/factory/router"
 
 
+#: Overrides that pick where and how a session runs with the owner's credentials, which
+#: joined the owner-only set, each with two values it accepts.
+LAUNCH_OVERRIDES: dict[str, tuple[Any, Any]] = {
+    "host_id": ("host-1", "host-2"),
+    "workspace": ("/work/pm", "/work/qa"),
+    "base_branch": ("main", "release"),
+    "use_worktree": (True, False),
+    "mcp_services": (["docs"], ["search"]),
+}
+#: Overrides a Manager still sets.
+MANAGER_OVERRIDES: dict[str, Any] = {
+    "model": "m2",
+    "effort": "low",
+    "cost_control": {"max_usd": 5},
+    "subagent_routing": {"default": "m1"},
+}
+
+
 async def _create(client: httpx.AsyncClient, project_id: str, name: str, **body: Any) -> str:
     created = await client.post(_url(project_id), json={"name": name, **body}, headers=AS_ALICE)
     assert created.status_code == 200, created.text
@@ -70,7 +88,7 @@ async def test_each_identity_action_takes_its_level_and_owner_rules_take_the_own
     assert [entry["id"] for entry in listing["data"]] == [LEAD]
     assert listing["router_identity_id"] == LEAD and listing["data"][0]["is_lead"]
     manager = level == LEVEL_MANAGE
-    body = {"name": "PM", "session_overrides": {"model": "m1", "workspace": "/work/pm"}}
+    body = {"name": "PM", "session_overrides": {"model": "m1", "effort": "high"}}
     created = await client.post(_url(project_id), json=body, headers=AS_BOB)
     assert created.status_code == (200 if manager else 403), created.text
     pm = created.json()["id"] if manager else await _create(client, project_id, **body)
@@ -291,3 +309,46 @@ async def test_a_manager_is_refused_each_owner_only_identity_action_the_owner_ta
         assert caught.value.code == ErrorCode.FORBIDDEN, call
         call(factory, owner, qa, **kwargs)
     assert identities.get_identity(factory, owner, LEAD)["is_lead"]
+
+
+@pytest.mark.parametrize("key", list(LAUNCH_OVERRIDES))
+async def test_a_manager_is_refused_each_launch_override_the_owner_sets(
+    board: Any, db_uri: str, key: str
+) -> None:
+    """The launch overrides are owner-only by projects.user_id, so a Manager's MANAGE
+    never sets, changes or clears one, on a new identity or an existing one."""
+    client, _, project_id = board
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    value, other = LAUNCH_OVERRIDES[key]
+    overrides = {key: value}
+    created = await client.post(
+        _url(project_id), json={"name": "PM", "session_overrides": overrides}, headers=AS_BOB
+    )
+    assert created.status_code == 403, created.text
+    pm = await _create(client, project_id, "PM")
+    url = _url(project_id, f"/{pm}")
+    edited = await client.patch(url, json={"session_overrides": overrides}, headers=AS_BOB)
+    assert edited.status_code == 403, edited.text
+
+    owned = await client.patch(url, json={"session_overrides": overrides}, headers=AS_ALICE)
+    assert owned.status_code == 200, owned.text
+    assert owned.json()["session_overrides"] == overrides
+    for changed in ({}, {key: other}):
+        refused = await client.patch(url, json={"session_overrides": changed}, headers=AS_BOB)
+        assert refused.status_code == 403, (changed, refused.text)
+    # The Manager's own keys still change alongside it, leaving it as the owner set it.
+    kept = {**overrides, **MANAGER_OVERRIDES}
+    managed = await client.patch(url, json={"session_overrides": kept}, headers=AS_BOB)
+    assert managed.status_code == 200, managed.text
+    assert managed.json()["session_overrides"] == kept
+
+
+async def test_a_manager_still_sets_model_effort_cost_control_and_subagent_routing(
+    board: Any, db_uri: str
+) -> None:
+    client, _, project_id = board
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    body = {"name": "PM", "session_overrides": MANAGER_OVERRIDES}
+    created = await client.post(_url(project_id), json=body, headers=AS_BOB)
+    assert created.status_code == 200, created.text
+    assert created.json()["session_overrides"] == MANAGER_OVERRIDES
