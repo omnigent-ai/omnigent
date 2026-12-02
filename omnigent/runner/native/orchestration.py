@@ -9840,7 +9840,7 @@ def _drop_disabled_framework_skill_links(bundle_dir: Path, codex_skills_dir: Pat
     :param bundle_dir: Materialized agent-bundle root, already reconciled.
     :param codex_skills_dir: The per-bridge ``CODEX_HOME/skills`` directory.
     """
-    from omnigent.spec.skill_sources import FRAMEWORK_SKILLS_DIR, framework_skill_names
+    from omnigent.spec.skill_sources import framework_skill_dir, framework_skill_names
 
     for name in framework_skill_names():
         if (bundle_dir / "skills" / name).exists():
@@ -9850,7 +9850,7 @@ def _drop_disabled_framework_skill_links(bundle_dir: Path, codex_skills_dir: Pat
             junction = link.is_junction()
             if not (link.is_symlink() or junction):
                 continue
-            if link.resolve() != (FRAMEWORK_SKILLS_DIR / name).resolve():
+            if link.resolve() != framework_skill_dir(name).resolve():
                 continue
             if junction:
                 os.rmdir(link)
@@ -9899,15 +9899,15 @@ def _ensure_orchestrator_skills_in_bundle(
     onboarding_skills = _OMNIGENT_PACKAGE_DIR / "onboarding" / "agent" / "skills"
     sources = {"build-omnigent": onboarding_skills / "build-omnigent"}
     from omnigent.spec.skill_sources import (
-        FRAMEWORK_SKILLS_DIR,
         SESSION_FRAMEWORK_SKILLS,
         SESSION_TRIGGER_FRAMEWORK_SKILLS,
         WORKFLOW_FRAMEWORK_SKILLS,
+        framework_skill_dir,
         framework_skill_names,
     )
 
     # Include disabled names so a reused bundle loses stale framework links.
-    sources.update({name: FRAMEWORK_SKILLS_DIR / name for name in framework_skill_names()})
+    sources.update({name: framework_skill_dir(name) for name in framework_skill_names()})
     enabled = {"build-omnigent"}
     spec = _unwrap_resolved_spec(agent_spec)
     if isinstance(spec, AgentSpec):

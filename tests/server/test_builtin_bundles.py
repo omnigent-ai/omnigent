@@ -80,6 +80,21 @@ def test_native_bundle_builder_produces_valid_tarball(key: str, spec_entry: str)
     _assert_valid_tarball_with_entry(app._build_native_bundle(provider), spec_entry, key)
 
 
+# Goose and Kimi have no MCP tool relay, so their CLIs can't reach the A2UI tools.
+_NATIVE_WITHOUT_A2UI = frozenset({"goose", "kimi"})
+
+
+@pytest.mark.parametrize(("key", "spec_entry"), _NATIVE_BUILDERS)
+def test_native_bundle_turns_a2ui_on_for_relay_harnesses(
+    key: str, spec_entry: str, tmp_path: Path
+) -> None:
+    """A seeded native agent gets the A2UI tools when its CLI reaches the tool relay."""
+    provider = native_provider_for_key(key)
+    assert provider is not None, f"no native provider for {key!r}"
+    spec = load(app._build_native_bundle(provider), dest=tmp_path / "bundle")
+    assert spec.tool_groups.a2ui is (key not in _NATIVE_WITHOUT_A2UI)
+
+
 @pytest.mark.parametrize(("key", "spec_entry"), _NATIVE_BUILDERS)
 def test_native_bundle_builder_is_reproducible(key: str, spec_entry: str) -> None:
     """The native builder is byte-for-byte reproducible (content-addressable seed)."""

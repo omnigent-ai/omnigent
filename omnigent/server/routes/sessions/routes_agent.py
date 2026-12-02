@@ -18,6 +18,7 @@ from fastapi import (
 from fastapi.responses import Response
 
 from omnigent.automations_availability import (
+    A2UI_HEADER,
     ACCEPTED_TOOL_GROUPS_HEADER,
     AUTOMATIONS_HEADER,
     NEGOTIATED_TOOL_GROUPS,
@@ -537,6 +538,11 @@ def register_agent_routes(
         selection_headers[SPACES_HEADER] = (
             "1" if spaces_available is not None and spaces_available() else "0"
         )
+        from omnigent import a2ui_integration
+
+        selection_headers[A2UI_HEADER] = (
+            "1" if a2ui_integration.enabled(request.app.state) else "0"
+        )
         memory_opted_out = False
         preference_on = False
         if memory_on and settings_store is not None:
@@ -917,6 +923,7 @@ def register_agent_routes(
             return response
 
         if method == "tools/call":
+            from omnigent import a2ui_integration
             from omnigent.server.mcp_identity import mcp_policy_actor
             from omnigent.tools.builtins.journal import JOURNAL_TOOLS
             from omnigent.tools.builtins.spaces import SPACE_TOOL_NAMES
@@ -930,6 +937,11 @@ def register_agent_routes(
                 )
             ):
                 return _mcp_error_response(rpc_id, -32601, "Workflows are disabled on this server")
+            if isinstance(tool_name, str) and tool_name in a2ui_integration.tool_names():
+                if not a2ui_integration.enabled(request.app.state):
+                    return _mcp_error_response(
+                        rpc_id, -32601, "A2UI surfaces are disabled on this server"
+                    )
             if isinstance(tool_name, str) and tool_name in SPACE_TOOL_NAMES:
                 spaces_available = getattr(request.app.state, "spaces_available", None)
                 if spaces_available is None or not spaces_available():
