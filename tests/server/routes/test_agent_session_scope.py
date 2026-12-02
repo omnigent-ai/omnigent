@@ -25,7 +25,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests.server.helpers import create_test_agent
 from tests.server.integration.test_sessions_attribution import _bind_runner
-from tests.server.routes.test_projects_crud import ALICE, _as_user
+from tests.server.routes.test_projects_crud import ALICE, BOB, _as_user
 from tests.server.routes.test_projects_crud import multi_user_app as multi_user_app
 from tests.server.routes.test_projects_crud import multi_user_client as multi_user_client
 
@@ -104,6 +104,17 @@ async def test_with_factory_on_an_agent_reaches_only_its_own_project_and_unfiled
     assert fork.status_code == 404, fork.text
     rename = await client.patch(f"/v1/sessions/{other}", json={"title": "x"}, headers=agent)
     assert rename.status_code == 404, rename.text
+
+    # Foreign private sessions and missing IDs keep the same not-found response.
+    bob_agent = (await create_test_agent(client, user=BOB))["id"]
+    private = SqlAlchemyConversationStore(db_uri).create_conversation(agent_id=bob_agent)
+    SqlAlchemyPermissionStore(db_uri).grant(BOB, private.id, LEVEL_OWNER)
+    for target in (private.id, "e" * 32):
+        response = await client.patch(
+            f"/v1/sessions/{target}", json={"title": "Updated"}, headers=agent
+        )
+        assert response.status_code == 404, response.text
+    assert SqlAlchemyConversationStore(db_uri).get_conversation(private.id).title == private.title
 
     readable = {alice["own_session"], alice["unfiled"], alice["started"]}
     for session_id in readable:
