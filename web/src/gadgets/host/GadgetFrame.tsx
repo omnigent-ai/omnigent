@@ -31,7 +31,7 @@ import type {
   GadgetSelection,
 } from "./gadgetBridge";
 import { BridgeError, startGadgetBridge } from "./gadgetBridge";
-import { gadgetWatchCache } from "./gadgetWatchCache";
+import { GADGET_CACHED_READS_MAX_BYTES, gadgetWatchCache } from "./gadgetWatchCache";
 import {
   composeGadgetContextPrompt,
   gadgetBoardNewSessionUrl,
@@ -461,7 +461,8 @@ export function GadgetFrame({
               sessionId: latest.sessionId ?? null,
             },
           };
-      const cachedReads = watchCache?.cache.readsFor(watchCache.context) ?? [];
+      const cachedReads =
+        watchCache?.cache.readsFor(watchCache.context, GADGET_CACHED_READS_MAX_BYTES) ?? [];
       const channel = new MessageChannel();
       bridgeRef.current = startGadgetBridge({
         port: channel.port1,

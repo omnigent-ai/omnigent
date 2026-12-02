@@ -7,6 +7,8 @@ import { serializedByteLength } from "../sdk/gadgetProtocol";
 export const GADGET_WATCH_CACHE_TTL_MS = 30 * 60 * 1000;
 export const GADGET_WATCH_CACHE_MAX_ENTRIES_PER_GADGET = 50;
 export const GADGET_WATCH_CACHE_MAX_BYTES = 4 * 1024 * 1024;
+/** What one init message carries of the kept pages, so a frame starts without a large copy. */
+export const GADGET_CACHED_READS_MAX_BYTES = 256 * 1024;
 
 /** Everything a cached read must match: another value in any field is a different context. */
 export interface GadgetWatchCacheContext {
@@ -65,8 +67,11 @@ function paramsKeyOf(method: string, params: Record<string, unknown>): string {
 }
 
 export interface GadgetWatchCache {
-  /** The reads kept for this exact context, still within their lifetime. */
-  readsFor: (context: GadgetWatchCacheContext) => GadgetCachedRead[];
+  /**
+   * The reads kept for this exact context, still within their lifetime, least recent first. With
+   * `budgetBytes`, the most recent ones that fit together; it stops at the first that would not.
+   */
+  readsFor: (context: GadgetWatchCacheContext, budgetBytes?: number) => GadgetCachedRead[];
   /** Starts a read: pass the token to `store`, which drops it if the gadget changed meanwhile. */
   begin: (context: GadgetWatchCacheContext) => string;
   /** Keeps a read, stamped with the time it was stored; a page with no items is not kept. */
@@ -132,21 +137,31 @@ export function createGadgetWatchCache(
   }
 
   return {
-    readsFor(context) {
+    readsFor(context, budgetBytes = Number.POSITIVE_INFINITY) {
       const contextKey = contextKeyOf(context);
-      const reads: GadgetCachedRead[] = [];
+      const matches: [string, Entry][] = [];
       for (const [key, entry] of [...entries]) {
         if (entry.contextKey !== contextKey) continue;
         if (expired(entry)) {
           remove(key);
           continue;
         }
+        matches.push([key, entry]);
+      }
+      const chosen: [string, Entry][] = [];
+      let bytes = 0;
+      for (const match of matches.reverse()) {
+        if (bytes + match[1].bytes > budgetBytes) break;
+        bytes += match[1].bytes;
+        chosen.push(match);
+      }
+      chosen.reverse();
+      for (const [key, entry] of chosen) {
         // Reading it counts as use.
         entries.delete(key);
         entries.set(key, entry);
-        reads.push(entry.read);
       }
-      return reads;
+      return chosen.map(([, entry]) => entry.read);
     },
     begin(context) {
       return `${epoch}:${generations.get(gadgetKeyOf(context)) ?? 0}`;

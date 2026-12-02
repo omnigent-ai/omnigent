@@ -64,6 +64,25 @@ describe("gadget watch cache", () => {
     expect(cache.readsFor(CONTEXT).map((entry) => entry.result.items)).toEqual([[2], [3], [4]]);
   });
 
+  it("hands over only the most recent reads that fit the budget, and stops at the first that does not", () => {
+    const cache = createGadgetWatchCache();
+    const page = (name: string, size: number) => read(name, 100, ["x".repeat(size)]);
+    stored(cache, page("old", 100));
+    stored(cache, page("big", 600));
+    stored(cache, page("new", 100));
+    const sizeOf = (name: string) =>
+      JSON.stringify(cache.readsFor(CONTEXT).find((entry) => entry.params.collection === name))
+        .length;
+    const budget = sizeOf("new") + sizeOf("old");
+
+    // "big" does not fit after "new", so the older "old" is left out too.
+    expect(cache.readsFor(CONTEXT, budget).map((entry) => entry.params.collection)).toEqual([
+      "new",
+    ]);
+    expect(cache.readsFor(CONTEXT, 10)).toEqual([]);
+    expect(cache.readsFor(CONTEXT)).toHaveLength(3);
+  });
+
   it("stamps each read with when it was stored", () => {
     const cache = createGadgetWatchCache({}, () => Date.parse("2026-01-02T03:04:05.000Z"));
     stored(cache, read());

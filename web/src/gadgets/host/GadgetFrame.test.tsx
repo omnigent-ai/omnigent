@@ -15,7 +15,11 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { ServerInfo } from "@/lib/capabilities";
 import { GADGETS_INFO } from "../ui/testUtils";
 import { resetGadgetRailRequests, useGadgetRailRequest } from "@/lib/gadgetRailTabs";
-import { gadgetWatchCache, type GadgetWatchCacheContext } from "./gadgetWatchCache";
+import {
+  GADGET_CACHED_READS_MAX_BYTES,
+  gadgetWatchCache,
+  type GadgetWatchCacheContext,
+} from "./gadgetWatchCache";
 import { forgetGadgetSessionStarts, setGadgetSessionStarting } from "./gadgetSession";
 
 // The New automation form needs the server's agents and hosts; here it only shows its draft.
@@ -305,6 +309,22 @@ describe("GadgetFrame", () => {
       expect(initFor({ sessionId: "session-1" }).cachedReads).toEqual([
         { ...page, readAt: expect.any(String), expiresAt: expect.any(String) },
       ]);
+    });
+
+    it("leaves out pages beyond the budget, keeping the most recent", () => {
+      const text = "x".repeat(GADGET_CACHED_READS_MAX_BYTES / 2);
+      const big = (collection: string) => ({
+        ...page,
+        params: { collection, limit: 100 },
+        result: { items: [{ id: "c1", text }], nextCursor: null },
+      });
+      for (const collection of ["a", "b", "c"]) {
+        gadgetWatchCache.store(frameContext, big(collection), gadgetWatchCache.begin(frameContext));
+      }
+      const reads = initFor({ sessionId: "session-1" }).cachedReads;
+      expect(
+        reads.map((read: { params: { collection: string } }) => read.params.collection),
+      ).toEqual(["c"]);
     });
 
     it("takes the viewer, app, revision, access and session from the frame", () => {

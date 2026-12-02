@@ -852,6 +852,34 @@ describe("startGadgetBridge", () => {
       ]);
     });
 
+    it("forgets a page read while a write was pending once the write settles", async () => {
+      const cache = createGadgetWatchCache();
+      let finishWrite: (value: unknown) => void = () => undefined;
+      const callRpc = vi
+        .fn<CallRpc>()
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finishWrite = resolve;
+            }),
+        )
+        .mockResolvedValueOnce(listPage);
+      const { port } = start({ callRpc, watchCache: { cache, context: cacheContext } });
+
+      port.fromFrame(
+        request("r1", "data.v1.create", { collection: "cards", value: {}, operationId: "op-1" }),
+      );
+      await waitFor(() => expect(callRpc).toHaveBeenCalledTimes(1));
+      port.fromFrame(watchList("r2"));
+      await waitFor(() => expect(port.responseFor("r2")).toMatchObject({ ok: true }));
+      // The read began after the write was sent, so it is kept while the write is pending.
+      expect(cache.readsFor(cacheContext)).toHaveLength(1);
+
+      finishWrite(serverDocument);
+      await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: true }));
+      expect(cache.readsFor(cacheContext)).toEqual([]);
+    });
+
     it("does not keep a page the frame is refused for its size, and forgets the older one", async () => {
       const cache = createGadgetWatchCache();
       cache.store(cacheContext, keptPage as never, cache.begin(cacheContext));

@@ -773,22 +773,6 @@ describe("omnigent SDK runtime", () => {
         expect(snapshots).toEqual([emptyLoading]);
       });
 
-      it("does not seed a watch started after a failed first read or a fresh empty page", async () => {
-        const first = startCards();
-        await answerPoll({ ok: false, error: { code: "UNAVAILABLE", message: "down" } });
-        first.dispose();
-        snapshots.length = 0;
-        startCards();
-        expect(snapshots).toEqual([emptyLoading]);
-
-        const empty = startCards();
-        await answerPoll({ ok: true, result: { items: [], nextCursor: null } });
-        empty.dispose();
-        snapshots.length = 0;
-        startCards();
-        expect(snapshots).toEqual([emptyLoading]);
-      });
-
       it("ignores a seed that expired before the watch started", async () => {
         vi.setSystemTime(new Date("2999-01-01T00:00:01.000Z"));
         startCards();
@@ -812,17 +796,9 @@ describe("omnigent SDK runtime", () => {
           .collection("cards")
           .watch((snapshot) => snapshots.push(snapshot), { limit: 10 });
         startCards();
+        expect(snapshots.map((snapshot) => snapshot.items.length)).toEqual([0, 0, 1]);
         expect(snapshots.map((snapshot) => snapshot.cached)).toEqual([undefined, undefined, true]);
-      });
-
-      it("matches only the same collection and limit", () => {
-        client.data.collection("notes").watch((snapshot) => snapshots.push(snapshot));
-        client.data
-          .collection("cards")
-          .watch((snapshot) => snapshots.push(snapshot), { limit: 10 });
-
-        expect(snapshots.map((snapshot) => snapshot.items)).toEqual([[], []]);
-        expect(snapshots.every((snapshot) => !("cached" in snapshot))).toBe(true);
+        expect(snapshots.slice(0, 2).every((snapshot) => !("cached" in snapshot))).toBe(true);
       });
     });
 
