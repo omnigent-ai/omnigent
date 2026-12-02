@@ -28,7 +28,7 @@ from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.auth import LEVEL_EDIT
+from omnigent.server.auth import LEVEL_EDIT, UnifiedAuthProvider
 from omnigent.server.feature_flags import (
     Feature,
     FeatureFlags,
@@ -39,14 +39,17 @@ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
-from omnigent.stores.project_store.access import OwnerOnlyProjectAccessProvider
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store.access import LEVEL_MANAGE, DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
+OWNER = "owner@example.com"
+MANAGER = "manager@example.com"
 FACTORY_TABLES = ("project_tickets", "project_ticket", "project_identities", "project_shares")
 TEST_KIND = "lifecycle_test_doc"
 
 
-def _app(db_uri: str, tmp_path: Path, features: str) -> FastAPI:
+def _app(db_uri: str, tmp_path: Path, features: str, **overrides: Any) -> FastAPI:
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
         agent_store=SqlAlchemyAgentStore(db_uri),
@@ -57,6 +60,7 @@ def _app(db_uri: str, tmp_path: Path, features: str) -> FastAPI:
         project_store=SqlAlchemyProjectStore(db_uri),
         feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
         project_access_provider=SqlProjectShareProvider(db_uri),
+        **overrides,
     )
 
 
@@ -83,26 +87,29 @@ def beta_doc_kind(monkeypatch: pytest.MonkeyPatch) -> str:
     return TEST_KIND
 
 
-def _seed(db_uri: str, project_id: str, *, namespace: str | None) -> None:
+def _seed(
+    db_uri: str, project_id: str, *, namespace: str | None, owner: str | None = None
+) -> None:
     """A project with Factory rows in every store; *namespace* is ``on``, ``off`` or ``None``."""
     settings = SqlAlchemyFactorySettingsStore(db_uri)
     if namespace is not None:
-        settings.update(project_id, actor_user_id=None, changes={"enabled": True})
+        settings.update(project_id, actor_user_id=owner, changes={"enabled": True})
     if namespace == "off":
-        settings.update(project_id, actor_user_id=None, changes={"enabled": False})
+        settings.update(project_id, actor_user_id=owner, changes={"enabled": False})
     tickets = SqlAlchemyProjectTicketStore(db_uri)
     ticket = tickets.create_ticket(
         project_id, title="Ship", description="", stage_id="open", actor=EventActor()
     )
     tickets.link_session(project_id, ticket.id, uuid.uuid4().hex)
     SqlAlchemyProjectIdentityStore(db_uri).create_identity(
-        project_id, actor_user_id=None, name="Reviewer"
+        project_id, actor_user_id=owner, name="Reviewer"
     )
-    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=None)
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=owner)
     assert project is not None
     # A single-user server's owner is ``None``.
-    owner = cast(str, None)
-    SqlProjectShareProvider(db_uri).grant(project, "member@example.com", LEVEL_EDIT, actor=owner)
+    SqlProjectShareProvider(db_uri).grant(
+        project, "member@example.com", LEVEL_EDIT, actor=cast(str, owner)
+    )
     beta = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _project: True)
     assert beta.put_doc(project_id, TEST_KIND, "k", {"v": 1})
     beta.close()
@@ -127,8 +134,10 @@ def _factory_rows(db_uri: str, project_id: str) -> dict[str, int]:
         }
 
 
-async def _create_project(client: httpx.AsyncClient) -> str:
-    response = await client.post("/v1/projects", json={"name": f"P {uuid.uuid4().hex[:6]}"})
+async def _create_project(client: httpx.AsyncClient, headers: dict[str, str] | None = None) -> str:
+    response = await client.post(
+        "/v1/projects", json={"name": f"P {uuid.uuid4().hex[:6]}"}, headers=headers
+    )
     assert response.status_code == 200, response.text
     return response.json()["id"]
 
@@ -192,7 +201,7 @@ def test_a_factory_project_needs_the_flag_and_the_opt_in() -> None:
     runtime = FactoryRuntime(
         "sqlite://",
         enabled_for=lambda owner: owner in allowed,
-        access_provider=OwnerOnlyProjectAccessProvider(),
+        access_provider=DefaultProjectAccessProvider(),
     )
 
     def project(owner: str, config: dict[str, Any]) -> Project:
@@ -251,7 +260,7 @@ async def test_beta_retention_starts_only_where_factory_is_on_deployment_wide(
     db_uri: str, flags: FeatureFlags, started: bool
 ) -> None:
     runtime = FactoryRuntime(
-        db_uri, enabled_for=lambda _owner: True, access_provider=OwnerOnlyProjectAccessProvider()
+        db_uri, enabled_for=lambda _owner: True, access_provider=DefaultProjectAccessProvider()
     )
     task = runtime.start_beta_retention(enabled=lambda: factory_enabled(flags))
     assert (task is not None) is started and runtime._stores == {}
@@ -284,7 +293,7 @@ async def test_retention_asks_the_gate_before_each_run(
     monkeypatch.setattr(workers, "run_sweep", lambda store, holder: runs.append("sweep") or 0)
     gate = {"on": False}
     runtime = FactoryRuntime(
-        db_uri, enabled_for=lambda _owner: True, access_provider=OwnerOnlyProjectAccessProvider()
+        db_uri, enabled_for=lambda _owner: True, access_provider=DefaultProjectAccessProvider()
     )
     task = asyncio.create_task(
         runtime.run_beta_retention(enabled=lambda: gate["on"], interval_seconds=0.01)
@@ -298,3 +307,36 @@ async def test_retention_asks_the_gate_before_each_run(
         await task
     runtime.close()
     assert runs[:2] == ["purge", "sweep"]
+
+
+@pytest.mark.asyncio
+async def test_a_manager_cant_delete_a_factory_project_its_owner_can(
+    runtime_init: None, db_uri: str, tmp_path: Path, beta_doc_kind: str
+) -> None:
+    """Deleting a project is owner-only: it checks ``projects.user_id``, never MANAGE."""
+    app = _app(
+        db_uri,
+        tmp_path,
+        "factory",
+        auth_provider=UnifiedAuthProvider(source="header"),
+        permission_store=SqlAlchemyPermissionStore(db_uri),
+    )
+    owner, manager = {"X-Forwarded-Email": OWNER}, {"X-Forwarded-Email": MANAGER}
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        try:
+            project_id = await _create_project(client, headers=owner)
+            _seed(db_uri, project_id, namespace="on", owner=OWNER)
+            project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=OWNER)
+            assert project is not None
+            SqlProjectShareProvider(db_uri).grant(project, MANAGER, LEVEL_MANAGE, actor=OWNER)
+            assert app.state.project_access_provider.level(project, MANAGER) == LEVEL_MANAGE
+
+            refused = await client.delete(f"/v1/projects/{project_id}", headers=manager)
+            assert refused.status_code == 404
+            assert all(_factory_rows(db_uri, project_id).values())
+            deleted = await client.delete(f"/v1/projects/{project_id}", headers=owner)
+            assert deleted.status_code == 200
+            assert set(_factory_rows(db_uri, project_id).values()) == {0}
+        finally:
+            app.state.factory.close()
