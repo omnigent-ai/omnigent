@@ -10,14 +10,17 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator
+from contextlib import suppress
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import httpx
+import psutil
 import pytest
 import yaml
 
+from tests._helpers.claude_sdk import claude_sdk_cli_processes
 from tests._helpers.https_server import enable_https
 from tests._helpers.operator_agents import operator_agent_store
 from tests._helpers.server_runner import ServerRunner, server_runner
@@ -310,7 +313,7 @@ def test_connected_sdk_prices_survive_reuse_and_refresh_after_runner_restart(
     assert shutil.which("bwrap"), "The brokered SDK acceptance needs bubblewrap"
     client, stack = credential_runner.client, credential_runner.stack
     model = f"mock-connected-pricing-{uuid.uuid4().hex}"
-    markers = [f"PRICING_RECEIPT_TURN_{index}" for index in range(3)]
+    markers = [f"PRICING_RECEIPT_TURN_{index}" for index in range(4)]
     configure_mock_llm(
         mock_llm_server_url,
         [
@@ -361,6 +364,8 @@ def test_connected_sdk_prices_survive_reuse_and_refresh_after_runner_restart(
     identities = []
     contexts = []
     previous_usage = {}
+    original_cli: dict[int, psutil.Process] = {}
+    worker: psutil.Process | None = None
 
     def read_accounted_usage():
         with store._session("test_connected_sdk_pricing_acceptance") as database:
@@ -396,6 +401,34 @@ def test_connected_sdk_prices_survive_reuse_and_refresh_after_runner_restart(
                 config_file.write_text(yaml.safe_dump(config))
                 stack.restart_server()
             elif index == 2:
+                assert stack.runner is not None
+                original_cli = claude_sdk_cli_processes(stack.runner.pid, model=model)
+                assert original_cli, "The completed SDK turn must retain its CLI"
+                roots = [
+                    process
+                    for process in original_cli.values()
+                    if process.ppid() not in original_cli
+                ]
+                assert len(roots) == 1, f"Ambiguous CLI launches: {sorted(original_cli)}"
+                workers = []
+                for parent in roots[0].parents():
+                    arguments = parent.cmdline()
+                    if (
+                        "--conversation-id" in arguments
+                        and arguments[arguments.index("--conversation-id") + 1] == session_id
+                    ):
+                        workers.append(parent)
+                assert len(workers) == 1, "The CLI must have one owning session worker"
+                worker = workers[0]
+                for process in original_cli.values():
+                    with suppress(psutil.NoSuchProcess):
+                        process.terminate()
+                _, alive = psutil.wait_procs(list(original_cli.values()), timeout=20)
+                for process in alive:
+                    process.kill()
+                _, alive = psutil.wait_procs(alive, timeout=10)
+                assert not alive and worker.is_running()
+            elif index == 3:
                 terminate_process(stack.runner)
                 poll_until(
                     lambda: (
@@ -425,7 +458,7 @@ def test_connected_sdk_prices_survive_reuse_and_refresh_after_runner_restart(
             identity = service.read_identity(record)
             identities.append(identity)
             assert identity.provider_name == "selected-provider" and identity.rates is not None
-            multiplier = 1 if index < 2 else 10
+            multiplier = 1 if index < 3 else 10
             assert identity.rates.input_per_million == 7 * multiplier
             rates = {
                 "input_tokens": 7,
@@ -448,12 +481,18 @@ def test_connected_sdk_prices_survive_reuse_and_refresh_after_runner_restart(
             }
             assert usage.get("input_tokens", 0) > previous_usage.get("input_tokens", 0)
             assert "runtime_pricing" not in json.dumps(result)
+            if index == 2:
+                assert stack.runner is not None and worker is not None and worker.is_running()
+                replacement_cli = claude_sdk_cli_processes(stack.runner.pid, model=model)
+                assert replacement_cli and replacement_cli.keys().isdisjoint(original_cli)
+                assert all(worker in process.parents() for process in replacement_cli.values())
             previous_usage = usage
         assert contexts[0] == contexts[1] and contexts[2] != contexts[0]
+        assert contexts[3] not in contexts[:3]
         original = store.launch_pricing.get(session_id, contexts[0])
         assert original is not None and service.read_identity(original) == identities[0]
         requests = get_mock_message_requests(mock_llm_server_url, key=model)
-        assert len(requests) >= 3
+        assert len(requests) >= 4
     except Exception as exc:
         raise AssertionError(f"{exc}\n{stack.log_tail()}") from exc
     finally:
