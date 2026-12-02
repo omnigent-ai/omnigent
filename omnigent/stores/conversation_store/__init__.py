@@ -148,6 +148,21 @@ SIDE_CHAT_LABEL_KEY = "omnigent.side_chat"
 # Server-owned routing ancestry; it does not require a workspace or own a runner.
 SIDE_CHAT_SOURCE_LABEL_KEY = "omnigent.side_chat.source_id"
 
+
+def side_chat_source_id(labels: Mapping[str, object] | None) -> str | None:
+    """
+    Return the session a side chat was opened from, read from its labels.
+
+    :param labels: Session labels, e.g. ``{"omnigent.side_chat": "1",
+        "omnigent.side_chat.source_id": "conv_abc123"}``.
+    :returns: The source session id, or ``None`` when the labels don't mark a side chat.
+    """
+    if labels is None or labels.get(SIDE_CHAT_LABEL_KEY) != "1":
+        return None
+    source_id = labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
+    return source_id if isinstance(source_id, str) and source_id else None
+
+
 # Items a generic side chat copies from its parent get ids starting with the side
 # chat's own first 12 id characters, so any device can hide exactly that history.
 # A side chat's own items get random ids, which match by chance once in 16**12.

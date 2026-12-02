@@ -838,6 +838,8 @@ class _CodexNativeLaunchConfig:
     #: The session is a child whose replies its parent receives, so one-time user
     #: offers are left to top-level sessions.
     has_parent: bool = False
+    #: The session a side chat was opened from; ``None`` for any other session.
+    side_chat_source_id: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -886,6 +888,8 @@ class _PiNativeLaunchConfig:
     model_override: str | None = None
     reasoning_effort: str | None = None
     native_usage_baseline: dict[str, int | float] | None = None
+    #: The session a side chat was opened from; ``None`` for any other session.
+    side_chat_source_id: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1447,6 +1451,7 @@ async def _pi_native_launch_config(
         FORK_CARRY_HISTORY_LABEL_KEY,
         FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
         FORK_SOURCE_LABEL_KEY,
+        side_chat_source_id,
     )
 
     fork_source_id: str | None = None
@@ -1506,6 +1511,7 @@ async def _pi_native_launch_config(
         if isinstance(reasoning_effort, str) and reasoning_effort
         else None,
         native_usage_baseline=native_usage_baseline,
+        side_chat_source_id=side_chat_source_id(labels if isinstance(labels, dict) else None),
     )
 
 
@@ -1607,6 +1613,7 @@ async def _codex_native_launch_config(
         FORK_CARRY_HISTORY_LABEL_KEY,
         FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
         FORK_SOURCE_LABEL_KEY,
+        side_chat_source_id,
     )
 
     fork_source_id: str | None = None
@@ -1659,6 +1666,7 @@ async def _codex_native_launch_config(
         reasoning_effort=reasoning_effort,
         bridge_id=bridge_id,
         has_parent=bool(snapshot.get("parent_session_id")),
+        side_chat_source_id=side_chat_source_id(labels if isinstance(labels, dict) else None),
     )
 
 
@@ -3072,7 +3080,11 @@ async def _auto_create_pi_terminal(
         if system_prompt_mode == "replace" and raw_author_instructions(pi_spec) is None:
             raise ValueError("system_prompt_mode='replace' requires non-empty instructions")
     startup_instructions = await _native_startup_instructions(
-        agent_spec, server_client, session_id, workspace=workspace
+        agent_spec,
+        server_client,
+        session_id,
+        workspace=workspace,
+        side_chat_source_id=launch_config.side_chat_source_id,
     )
     instructions_path = write_agent_instructions(bridge_dir, startup_instructions)
     provider_args: list[str] = []
@@ -6095,6 +6107,7 @@ async def _auto_create_codex_terminal(
         _codex_routing_note,
         _codex_memory_import,
         workspace=workspace,
+        side_chat_source_id=launch_config.side_chat_source_id,
     )
     # SDK initialization can block on DNS/auth before model discovery times out.
     # Keep it off the runner loop so heartbeats and other sessions can progress.
@@ -7429,8 +7442,14 @@ async def _auto_create_antigravity_terminal(
             trusted_workspace=workspace,
         ),
     }
+    from omnigent.stores.conversation_store import side_chat_source_id
+
     startup_instructions = await _native_startup_instructions(
-        agent_spec, server_client, session_id, workspace=workspace
+        agent_spec,
+        server_client,
+        session_id,
+        workspace=workspace,
+        side_chat_source_id=side_chat_source_id(labels if isinstance(labels, dict) else None),
     )
     try:
         await asyncio.to_thread(write_agent_instructions, bridge_dir, startup_instructions)
@@ -8167,26 +8186,33 @@ async def _native_startup_instructions(
     session_id: str,
     *launch_notes: str | None,
     workspace: str | Path | None = None,
+    side_chat_source_id: str | None = None,
 ) -> str:
     """
     Compose a native harness's startup instructions, including long-term memory.
 
     Joins :func:`_native_startup_instructions_from_spec`, any launch notes (e.g.
-    the routed spawn note), the memory guidance, and the session instructions the
-    server last sent for *session_id*, skipping empty parts.
+    the routed spawn note), a side chat's note naming its source session, the
+    memory guidance, and the session instructions the server last sent for
+    *session_id*, skipping empty parts.
 
     :param agent_spec: The session's agent spec, or ``None``.
     :param server_client: The runner's client for the Omnigent server, used to
-        fetch the memory index.
+        fetch the memory index and a side chat's source title.
     :param session_id: The session being launched.
     :param launch_notes: Additional framework notes, in order; ``None`` skipped.
     :param workspace: The session's working directory, which names its project
         in the memory guidance.
+    :param side_chat_source_id: The session a side chat was opened from, e.g.
+        ``"conv_abc123"``; ``None`` for any other session.
     :returns: The joined text.
     """
+    from omnigent.runner.session_message import side_chat_startup_note
+
     parts = [
         _native_startup_instructions_from_spec(agent_spec),
         *launch_notes,
+        await side_chat_startup_note(server_client, side_chat_source_id),
         await memory_startup_guidance(server_client, session_id, agent_spec, workspace=workspace),
         latest_session_instructions(session_id),
     ]
@@ -9415,6 +9441,8 @@ class _ClaudeSessionLaunchMetadata:
     has_parent: bool = False
     #: A side chat resumes its parent's transcript, which is reference context only.
     side_chat: bool = False
+    #: The session a side chat was opened from; ``None`` for any other session.
+    side_chat_source_id: str | None = None
 
 
 def _claude_launch_metadata_from_envelope(
@@ -9426,6 +9454,7 @@ def _claude_launch_metadata_from_envelope(
         FORK_CARRY_HISTORY_LABEL_KEY,
         FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
         SIDE_CHAT_LABEL_KEY,
+        side_chat_source_id,
     )
 
     snapshot = session_init.snapshot
@@ -9450,6 +9479,7 @@ def _claude_launch_metadata_from_envelope(
         resume_cost_usd=snapshot.own_cost_usd,
         has_parent=bool(snapshot.parent_session_id),
         side_chat=snapshot.labels.get(SIDE_CHAT_LABEL_KEY) == "1",
+        side_chat_source_id=side_chat_source_id(snapshot.labels),
     )
 
 
@@ -9464,6 +9494,7 @@ async def _load_legacy_claude_launch_metadata(
         FORK_CARRY_HISTORY_LABEL_KEY,
         FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
         SIDE_CHAT_LABEL_KEY,
+        side_chat_source_id,
     )
 
     try:
@@ -9521,6 +9552,7 @@ async def _load_legacy_claude_launch_metadata(
         resume_cost_usd=_claude_resume_cost_from_snapshot(snapshot),
         has_parent=bool(snapshot.get("parent_session_id")),
         side_chat=labels.get(SIDE_CHAT_LABEL_KEY) == "1",
+        side_chat_source_id=side_chat_source_id(labels),
     )
     from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
 
@@ -10507,6 +10539,7 @@ async def _auto_create_claude_terminal(
             routed_spawn_note,
             claude_memory_import,
             workspace=workspace,
+            side_chat_source_id=launch_metadata.side_chat_source_id,
         ),
         allowed_tools=routed_spawn_tools,
         # The route-turn hook is registered only when this session can

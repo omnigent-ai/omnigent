@@ -10880,7 +10880,11 @@ async def test_sys_session_get_info_tolerates_host_and_project_read_failures(
             return httpx.Response(
                 200, json={"id": "conv_target", "host_id": "host_1", "project_id": "proj_1"}
             )
-        if request.url.path in ("/v1/hosts/host_1", "/v1/projects/proj_1"):
+        if request.url.path in (
+            "/v1/hosts/host_1",
+            "/v1/projects/proj_1",
+            "/v1/sessions/conv_target/side_chats",
+        ):
             return read_response
         return httpx.Response(404)
 
@@ -10899,6 +10903,74 @@ async def test_sys_session_get_info_tolerates_host_and_project_read_failures(
     assert info["configured_harnesses"] is None
     assert info["project_id"] == "proj_1"
     assert info["project_name"] is None
+    assert info["side_chats"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("snapshot", "expected_parent"),
+    [
+        pytest.param({"side_chat_parent_id": "conv_main"}, "conv_main", id="side-chat"),
+        pytest.param(
+            {
+                "side_chat_parent_id": None,
+                "labels": {
+                    "omnigent.side_chat": "1",
+                    "omnigent.side_chat.source_id": "conv_main",
+                },
+            },
+            "conv_main",
+            id="side-chat-labels-only",
+        ),
+        pytest.param({"side_chat_parent_id": None, "labels": {}}, None, id="main-session"),
+    ],
+)
+async def test_sys_session_get_info_reports_side_chat_linkage(
+    snapshot: dict[str, object], expected_parent: str | None
+) -> None:
+    """
+    A side chat learns the session it was opened from, and a session its side chats.
+
+    Side chats are hidden from session listings, so get_info is how either end
+    finds the other's id to message it.
+    """
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    side_chat_reads: list[dict[str, str]] = []
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions/conv_target":
+            return httpx.Response(200, json={"id": "conv_target", **snapshot})
+        if request.url.path == "/v1/sessions/conv_target/side_chats":
+            side_chat_reads.append(dict(request.url.params))
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [
+                        {"id": "conv_side", "object": "side_chat", "created_at": 1, "title": "Q"}
+                    ],
+                    "has_more": False,
+                },
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler),
+        base_url="http://server",
+    ) as server_client:
+        output = await execute_tool(
+            tool_name="sys_session_get_info",
+            arguments=json.dumps({"session_id": "conv_target"}),
+            server_client=server_client,
+            conversation_id="conv_caller",
+        )
+
+    info = json.loads(output)
+    assert info["side_chat_parent_id"] == expected_parent
+    assert info["parent_session_id"] is None
+    assert info["side_chats"] == [{"session_id": "conv_side", "title": "Q"}]
+    assert side_chat_reads == [{"limit": "20"}]
 
 
 @pytest.mark.asyncio

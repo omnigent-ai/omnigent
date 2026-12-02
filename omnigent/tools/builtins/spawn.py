@@ -708,8 +708,9 @@ class SysSessionGetInfoTool(Tool):
     status, archived state, title, agent binding (id + name), runner binding and live
     connectivity, host and its reported harness readiness, reasoning effort,
     effective model, current permission mode, parent
-    linkage, workspace / git branch, project, persisted last-activity time, and
-    the count of outstanding approval prompts. Comparing
+    linkage, side-chat linkage (a side chat's source session, or a session's
+    side chats), workspace / git branch, project, persisted last-activity time,
+    and the count of outstanding approval prompts. Comparing
     ``last_activity_at`` across polls distinguishes a running session that
     is advancing from one whose persisted output has stalled. With
     ``include_usage`` it also reports cost and token usage so far, the same
@@ -720,7 +721,8 @@ class SysSessionGetInfoTool(Tool):
     session is described.
 
     Runner-dispatched: the runner proxies ``GET /v1/sessions/{id}``
-    (plus best-effort runner status, host readiness and project name lookups) and projects
+    (plus best-effort runner status, host readiness, project name and side-chat
+    lookups) and projects
     the result. Returns
     ``session_not_found`` when the id is unknown and ``access_denied``
     when the server refuses the read.
@@ -745,7 +747,11 @@ class SysSessionGetInfoTool(Tool):
             "harness has no permission modes or the mode is unknown), "
             "parent session, workspace, project_id, project_name, "
             "persisted last-activity time, and outstanding approval "
-            "prompts. Pass include_usage: true to add a usage object with "
+            "prompts. A side chat reports side_chat_parent_id, the session "
+            "it was opened from; that session lists its side_chats "
+            "(session_id, title). Either can send the other a message with "
+            "sys_session_message when the user asks. Pass include_usage: "
+            "true to add a usage object with "
             "cost so far (total_cost_usd) and token totals, overall and per "
             "model. Usage counts the session and the sub-agents it started; "
             "total_cost_usd is null when the session is unpriced or the "

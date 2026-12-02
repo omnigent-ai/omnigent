@@ -41,7 +41,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Protocol, cast
 
-from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
+from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY, side_chat_source_id
 from omnigent.util.json_serialization import json_dumps_transport_safe
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -6576,6 +6576,47 @@ async def _project_name_or_none(
         return None
 
 
+# The side-chat listing returns at most this many per page.
+_SIDE_CHAT_LIST_LIMIT = 20
+
+
+async def _side_chats_or_none(
+    session_id: str | None,
+    server_client: httpx.AsyncClient,
+) -> list[_JsonObject] | None:
+    """
+    Return the side chats opened beside ``session_id``, best-effort.
+
+    Side chats are hidden from session listings, so this is how a session finds
+    them. The server lists them only to the owner of the session's root.
+
+    :param session_id: The session whose side chats to list, or ``None``.
+    :param server_client: HTTP client pointed at the Omnigent server.
+    :returns: Up to 20 ``{"session_id", "title"}`` objects, oldest first, or
+        ``None`` when there is no session or the lookup fails.
+    """
+    if not session_id:
+        return None
+    try:
+        resp = await server_client.get(
+            f"{_session_url(session_id)}/side_chats",
+            params={"limit": _SIDE_CHAT_LIST_LIMIT},
+            timeout=30.0,
+        )
+        if resp.status_code != 200:
+            return None
+        rows = resp.json().get("data")
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(rows, list):
+        return None
+    return [
+        {"session_id": row.get("id"), "title": row.get("title")}
+        for row in rows
+        if isinstance(row, dict)
+    ]
+
+
 _SESSION_USAGE_TOKEN_FIELDS = (
     "input_tokens",
     "output_tokens",
@@ -6637,14 +6678,15 @@ async def _session_get_info_via_rest(
     snapshot, and projects the metadata fields — status, title, agent
     binding, runner binding, host and its reported harness readiness,
     reasoning effort, effective model, the server-resolved permission mode,
-    parent linkage, workspace / git branch, project, persisted last-activity
-    time, and the outstanding approval prompts (the prompts themselves plus a
-    count). Runner connectivity
+    parent and side-chat linkage, workspace / git branch, project, persisted
+    last-activity time, and the outstanding approval prompts (the prompts
+    themselves plus a count). Runner connectivity
     is resolved best-effort via
     ``GET /v1/runners/{id}/status`` (``runner_online`` is ``None`` when
     the lookup fails or no runner is bound); host readiness is likewise
-    best-effort via ``GET /v1/hosts/{id}``, and the project name via
-    ``GET /v1/projects/{id}``. The full transcript is
+    best-effort via ``GET /v1/hosts/{id}``, the project name via
+    ``GET /v1/projects/{id}``, and a session's side chats via
+    ``GET /v1/sessions/{id}/side_chats``. The full transcript is
     intentionally omitted — that is what ``sys_session_get_history`` returns.
 
     Maps a 404 to ``session_not_found`` and 401/403 to ``access_denied``
@@ -6691,10 +6733,15 @@ async def _session_get_info_via_rest(
     snap_agent_name = _optional_string(snap.get("agent_name"))
     snap_runner_id = _optional_string(snap.get("runner_id"))
     snap_host_id = _optional_string(snap.get("host_id"))
-    runner_online, configured_harnesses, project_name = await asyncio.gather(
+    snap_labels = _string_mapping(snap.get("labels")) or {}
+    # Side chats predating the server-listed rail carry their source only as a label.
+    side_chat_parent_id = _optional_string(snap.get("side_chat_parent_id"))
+    side_chat_parent_id = side_chat_parent_id or side_chat_source_id(snap_labels)
+    runner_online, configured_harnesses, project_name, side_chats = await asyncio.gather(
         _runner_online_or_none(snap_runner_id, server_client),
         _host_harnesses_or_none(snap_host_id, server_client),
         _project_name_or_none(_optional_string(snap.get("project_id")), server_client),
+        _side_chats_or_none(_optional_string(snap.get("id")), server_client),
     )
     usage = {"usage": _session_usage_projection(snap)} if include_usage else {}
     return json.dumps(
@@ -6720,10 +6767,12 @@ async def _session_get_info_via_rest(
             "host_id": snap.get("host_id"),
             "configured_harnesses": configured_harnesses,
             "parent_session_id": snap.get("parent_session_id"),
+            # A side chat and the session it was opened from can message each
+            # other with sys_session_message.
+            "side_chat_parent_id": side_chat_parent_id,
+            "side_chats": side_chats,
             "family": snap.get("family"),
-            "created_by_session_id": (_string_mapping(snap.get("labels")) or {}).get(
-                CREATED_BY_SESSION_LABEL_KEY
-            ),
+            "created_by_session_id": snap_labels.get(CREATED_BY_SESSION_LABEL_KEY),
             "sub_agent_name": snap.get("sub_agent_name"),
             "reasoning_effort": snap.get("reasoning_effort"),
             # Effective model: a per-session override wins over the

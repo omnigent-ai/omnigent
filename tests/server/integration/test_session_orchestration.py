@@ -524,6 +524,38 @@ async def test_side_chat_requires_resolvable_source(
     assert store.get_conversation(side["id"]).family_id is None
 
 
+async def test_side_chat_and_its_source_find_and_message_each_other(auth_client, peers, db_uri):
+    source, _, captured = peers
+    response = await auth_client.post(
+        f"/v1/sessions/{source['id']}/fork", json={"side_chat": True}
+    )
+    assert response.status_code == 201, response.text
+    side = response.json()
+    _bind_runner(db_uri, side["id"])
+
+    async def own_info(session):
+        return json.loads(
+            await execute_tool(
+                tool_name="sys_session_get_info",
+                arguments="{}",
+                server_client=auth_client,
+                conversation_id=session["id"],
+            )
+        )
+
+    side_info, source_info = await own_info(side), await own_info(source)
+    assert side_info["side_chat_parent_id"] == source["id"]
+    assert source_info["side_chat_parent_id"] is None
+    assert [chat["session_id"] for chat in source_info["side_chats"]] == [side["id"]]
+
+    captured.clear()
+    result = await _send(auth_client, side, source, "Tell the main chat the tests pass")
+    assert result.get("queued") is True, result
+    items = await auth_client.get(f"/v1/sessions/{source['id']}/items")
+    assert f"[Message from session {side['id']}]" in items.text
+    assert (await _send(auth_client, source, side)).get("queued") is True
+
+
 @pytest.mark.parametrize("execution_target", ["connected_host", "managed_sandbox"])
 @pytest.mark.parametrize("full_fork", [False, True])
 async def test_scheduled_origin_allows_new_controls_children_and_reads(

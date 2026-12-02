@@ -81,3 +81,54 @@ async def execute_message_tool(
         return json.dumps(acknowledgement)
     except ValueError:
         return _failed_send(_UNCONFIRMED_ERROR, "unconfirmed")
+
+
+# A session title is free text, so the startup note carries one short line of it.
+_SIDE_CHAT_SOURCE_TITLE_MAX_CHARS = 80
+# A slow server must not delay the launch.
+_SIDE_CHAT_SOURCE_READ_SECONDS = 5.0
+
+
+async def _session_title_or_none(client: httpx.AsyncClient | None, session_id: str) -> str | None:
+    """Return ``session_id``'s title on one short line, or ``None`` when it can't be read."""
+    if client is None:
+        return None
+    from omnigent.runner.tool_dispatch import _get_session_metadata
+
+    try:
+        response = await _get_session_metadata(
+            client, session_id, timeout=_SIDE_CHAT_SOURCE_READ_SECONDS
+        )
+        title = response.json().get("title") if response.status_code == 200 else None
+    except (httpx.HTTPError, ValueError, AttributeError):
+        return None
+    if not isinstance(title, str):
+        return None
+    return " ".join(title.split())[:_SIDE_CHAT_SOURCE_TITLE_MAX_CHARS] or None
+
+
+async def side_chat_startup_note(
+    client: httpx.AsyncClient | None, source_id: str | None
+) -> str | None:
+    """
+    Tell a side chat which session it was opened from and how to message it.
+
+    A side chat is a fork the user opens beside a session; without this its agent
+    has no way to learn the main conversation's id. Never raises: when the source's
+    title can't be read, the note names the session by id alone.
+
+    :param client: The runner's client for the Omnigent server.
+    :param source_id: The side chat's source session, e.g. ``"conv_abc123"``; ``None``
+        for a session that isn't a side chat.
+    :returns: The note, or ``None`` for a session that isn't a side chat or when
+        this runner has messaging other sessions turned off.
+    """
+    if source_id is None or not peer_session_messaging_enabled():
+        return None
+    title = await _session_title_or_none(client, source_id)
+    named = f'{source_id} ("{title}")' if title else source_id
+    return (
+        f"You are a side chat of Omnigent session {named}. To send something to that "
+        f"main conversation, call sys_session_message with session_id={source_id}; do "
+        'it only when the user asks, for example "tell the main chat ...".'
+    )
