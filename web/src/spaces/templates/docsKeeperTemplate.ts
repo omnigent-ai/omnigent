@@ -1307,7 +1307,7 @@ const PAGE_SCRIPT = `
         v.note && !v.open ? h("div", { class: "muted small-text" }, v.note) : null,
         v.open && !v.pr_open ? h("div", { class: "row", style: "margin-top:6px" },
           ui.confirm === "dis:" + x.id
-            ? confirm("Dismiss this item? Later passes will skip its source PR.", "Dismiss", () => dismissItem(x), busy.has("dis:" + x.id) || approvalInFlight("item_id", x))
+            ? confirm(dismissPrompt("item", x), "Dismiss", () => dismissItem(x), busy.has("dis:" + x.id) || approvalInFlight("item_id", x))
             : h("button", { type: "button", class: "small", "data-omnigent-requires": "write", disabled: busy.has("dis:" + x.id) || approvalInFlight("item_id", x), title: "Skip this source PR in later passes", onclick: () => { ui.confirm = "dis:" + x.id; scheduleRender(); } }, busy.has("dis:" + x.id) ? "Dismissing…" : "Dismiss")) : null,
         errLine("dis:" + x.id));
     };
@@ -1331,7 +1331,7 @@ const PAGE_SCRIPT = `
         v.doc_pr ? h("div", { class: "small-text sub" }, "Doc PR: " + v.doc_pr) : null,
         v.open && !v.pr_open ? h("div", { class: "row", style: "margin-top:6px" },
           ui.confirm === "disd:" + x.id
-            ? confirm("Dismiss this finding?", "Dismiss", () => dismissDrift(x), busy.has("disd:" + x.id) || approvalInFlight("drift_id", x))
+            ? confirm(dismissPrompt("finding", x), "Dismiss", () => dismissDrift(x), busy.has("disd:" + x.id) || approvalInFlight("drift_id", x))
             : h("button", { type: "button", class: "small", "data-omnigent-requires": "write", disabled: busy.has("disd:" + x.id) || approvalInFlight("drift_id", x), onclick: () => { ui.confirm = "disd:" + x.id; scheduleRender(); } }, busy.has("disd:" + x.id) ? "Dismissing…" : "Dismiss")) : null,
         errLine("disd:" + x.id));
     };
@@ -1347,21 +1347,22 @@ const PAGE_SCRIPT = `
       (busy.has(answerLock("resp:" + t.id + ":a", taskQuestion(t.value))) ||
         unresolvedAnswers.has("resp:" + t.id + ":a")));
   }
-  // The page refuses dismissal while an open question exists (see the guide). The cached task
-  // list can be stale — a question may have been created after the last poll — so the
-  // dismissal mutation re-reads the linked tasks from storage before its conditional write.
-  async function freshOpenQuestion(kind, x) {
-    const page = await cols.tasks.list({ limit: 100 });
-    return (page.items || []).some((t) => t.value[kind] === x.id && waiting(t));
+  // Dismissing a record withdraws its open questions (see the guide); the count in the
+  // confirmation comes from the page's snapshot and is informational only.
+  function openQuestionCount(kind, x) {
+    return mine("tasks", theKeeper()).filter((t) => t.value[kind] === x.id && waiting(t)).length;
+  }
+  function dismissPrompt(noun, x) {
+    const n = openQuestionCount(noun === "item" ? "item_id" : "drift_id", x);
+    return n === 0
+      ? "Dismiss this " + noun + "?"
+      : "Dismiss this " + noun + "? This also withdraws its " + n + " open question" + (n === 1 ? "" : "s") + ".";
   }
   function dismissItem(x) {
     return run("dis:" + x.id, () => mutate("items", x.id, async (v) => {
       if (!v.open) return null;
       // The displayed item may be stale: the loop may have opened its doc PR meanwhile.
       if (v.pr_open) throw new Error("Its doc pull request is now open, so it cannot be dismissed.");
-      if ((await freshOpenQuestion("item_id", x)) || approvalInFlight("item_id", x)) {
-        throw new Error("It still has an open question. Answer it first.");
-      }
       v.status = "dismissed"; v.open = false; v.pr_open = false; v.updated_at = nowIso();
       return v;
     }));
@@ -1371,9 +1372,6 @@ const PAGE_SCRIPT = `
       if (!v.open) return null;
       // The displayed drift may be stale: its fix may have opened a doc PR meanwhile.
       if (v.pr_open) throw new Error("Its doc pull request is now open, so it cannot be dismissed.");
-      if ((await freshOpenQuestion("drift_id", x)) || approvalInFlight("drift_id", x)) {
-        throw new Error("It still has an open question. Answer it first.");
-      }
       v.status = "dismissed"; v.open = false; v.updated_at = nowIso();
       return v;
     }));
@@ -1392,7 +1390,7 @@ const PAGE_SCRIPT = `
   async function respondTask(t, decision, text) {
     const key = "resp:" + t.id;
     if (parentDismissed(t)) {
-      errs.set(key, { message: "Its record was dismissed; the question no longer needs an answer." });
+      errs.set(key, { message: "Its record was dismissed; the question was withdrawn." });
       scheduleRender();
       return;
     }
@@ -1480,9 +1478,9 @@ export const DOCS_KEEPER_GUIDE = [
   "",
   "- `keepers`: at most one record (rule `one_keeper`); this is the keeper. `target`, `workable` and `plan` as above; `checkpoint` (`last_pr`, `since`, `note`): a new keeper has none; the first pass covers from the starting point the person gives, else the last week. Advance it only when every merged pull request up to it has an item no longer `checking`.; `feedback` (the conversation: feedback, go and context from the person, agent from you; keep at most 50, dropping or shortening oldest entries to fit the record within 26,624 bytes, leaving room in the 30,720-byte rule guard), `evidence` (sessions), `status_note` (a live status), `owner_session_id`/`owner_space_id` (owning session and space), `schedule_timer_id`/`stall_timer_id` (the two timers).",
   "- `suggestions`: candidate docs sets from `scan_sessions` (title, description, evidence, draft target); `status` is `open`, `picked`, `dismissed`, or `saved` (not open); at most 30 open and 100 total, deleting the oldest dismissed records before scanning as needed.",
-  "- `items`: one record per merged source pull request. `source_pr` identifies it (skip a change that already has an item). Status `checking`, `drafting`, `doc_pr_open`, `in_review` or `merge_ready`, then `merged`, `no_change` (say why in `note`) or `dismissed`. Keep `open` true for the first five statuses and `pr_open` while a doc pull request is open — the server counts records by these fields. `affected_pages` lists the touched pages (at most 20); `doc_pr` the link. At most 30 open, 8 with `pr_open` true (the plan's `open_pr_cap`), and 150 total; before creating, delete the oldest finished records, never one for a pull request newer than the checkpoint.",
+  "- `items`: one record per merged source pull request. `source_pr` identifies it (skip a change that already has an item). Status `checking`, `drafting`, `doc_pr_open`, `in_review` or `merge_ready`, then `merged`, `no_change` (say why in `note`) or `dismissed`. Keep `open` true for the first five statuses and `pr_open` while a doc pull request is open — the server counts records by these fields. `affected_pages` lists the touched pages (at most 20); `doc_pr` the link. At most 30 open, 8 with `pr_open` true (the plan's `open_pr_cap`), and 150 total; before creating, delete the oldest finished records, never one for a pull request newer than the checkpoint. The 8-record limits are separate for items and drifts, so the combined total the plan's cap promises depends on you; each item of a batched pull request takes its own slot.",
   "- `drifts`: one per flagged page: `page`, `finding`, status `flagged`, `fixing`, then `resolved` or `dismissed`. Keep `open` true for `flagged` and `fixing`, and `pr_open` true while its fix pull request is open (it counts toward the open-PR cap like an item's). `note` holds short remarks, such as a copied PR's decision. At most 30 open, 8 with `pr_open` true, and 100 total; before sweeping, delete the oldest finished findings.",
-  "- `tasks`: work items with status todo, running, needs_approval, needs_input, blocked, done, failed or skipped. Keep each task at most 20,480 UTF-8 bytes before its response (26,624 after). A `blocked` task with no response asks how to unblock it. Link one to its item or drift with `item_id` or `drift_id`; set `session_id` to the session doing the work. A `merge` task carries one doc pull request from merge-ready to merged. The page refuses to dismiss a record that still has an open question; answer it first. A question whose item or drift is dismissed or finished is hidden and refused: do no work for it.",
+  '- `tasks`: work items with status todo, running, needs_approval, needs_input, blocked, done, failed or skipped. Keep each task at most 20,480 UTF-8 bytes before its response (26,624 after). A `blocked` task with no response asks how to unblock it. Link one to its item or drift with `item_id`/`drift_id`; set `session_id` to the working session. A `merge` task takes one doc pull request from merge-ready to merged. Dismissing a record withdraws its open questions and approvals; nothing waits on a dismissed record. The loop marks a dismissed record\'s unanswered, `todo` and `running` tasks `skipped` ("withdrawn: its record was dismissed"), stops related workers, and never acts on an approval for a dismissed record. After creating or reopening a task, re-read its record and, if it is dismissed or finished, retire the task `skipped` the same way. A question whose item or drift is dismissed or finished is hidden and refused: do no work for it.',
   "",
   "",
   ...waitingOnPersonGuide({
@@ -1496,7 +1494,7 @@ export const DOCS_KEEPER_GUIDE = [
   "",
   "1. Read the keeper's `checkpoint`. List the pull requests merged since it (read-only) through the connected tools, newest first. Create an `items` record (`checking`) for each unrecorded one, up to the open-item slots; first delete the oldest finished items.",
   "2. For each `checking` item, read the change against the docs set. Set `no_change` with a note, or move to `drafting`, updating the stale pages on a branch and listing them in `affected_pages` with a `change_summary`.",
-  "3. Open doc pull requests as the plan says — one per source PR, or batched per pass — putting the link in each item's `doc_pr` and setting `doc_pr_open` and `pr_open`. Opening doc pull requests is allowed without asking; stay inside the plan's `open_pr_cap`, counting the items and drifts whose `pr_open` is true — in batched mode the batch's items all carry the PR, so keep the batch within it.",
+  "3. Open doc pull requests as the plan says — one per source PR, or batched per pass — putting the link in each item's `doc_pr` and setting `doc_pr_open` and `pr_open`. Opening doc pull requests is allowed without asking; stay inside the plan's `open_pr_cap`, counting the items and drifts whose `pr_open` is true (a batched PR takes one slot per item).",
   "4. Drive each doc pull request through review and CI: watch checks and reviews, fix failures, address review comments, push, and ask for another review, until it is approved and green, then set that item `merge_ready`. A doc pull request is not done when it is opened.",
   "5. Merging waits for the person: create a `needs_approval` task of kind `merge` asking to merge the doc pull request. On approve, merge it, set the item `merged` with `pr_open` and `open` false, and mark the task done. A review question for the person to decide is a `needs_input` task. Deleting or retiring a page needs approval too.",
   "6. Advance the `checkpoint` only to the newest merged pull request every earlier one covers; keep `status_note` and `updated_at` current.",

@@ -159,11 +159,13 @@ function startKeeper({
     const inner = rawCollection(name);
     // The page's dismissal re-reads linked tasks with list(); serve the stored records when a
     // test has not scripted continuation pages for the collection.
+    const getDoc = (id: string) =>
+      deleted.has(name + "/" + id) ? Promise.resolve(null) : inner.get(id);
     const list = async (page: { cursor?: string }) => {
       const scripted = pages[name]?.[page?.cursor ?? ""];
       if (scripted !== undefined || pages[name] !== undefined) return inner.list(page);
       const ids = known[name] ?? [];
-      const items = (await Promise.all(ids.map((id) => inner.get(id)))).filter(Boolean);
+      const items = (await Promise.all(ids.map((id) => getDoc(id)))).filter(Boolean);
       return { items, nextCursor: null };
     };
     const checkVersion = async (id: string, options?: WriteOptions) => {
@@ -189,7 +191,7 @@ function startKeeper({
         return result;
       },
       replace: checkedReplace,
-      get: (id: string) => (deleted.has(name + "/" + id) ? Promise.resolve(null) : inner.get(id)),
+      get: getDoc,
       delete: async (id: string, options?: WriteOptions) => {
         await checkVersion(id, options);
         await inner.delete();
@@ -360,6 +362,47 @@ describe("docs keeper template", () => {
     });
   });
 
+  it("writes nothing for an empty target and keeps a named one", async () => {
+    const { load, writes, requests, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load();
+    await waitFor(() => expect(button("Keep these docs current")).toBeDefined());
+    button("Keep these docs current")?.click();
+    await waitFor(() => expect(document.body.textContent).toContain("Name the docs set first."));
+    expect(writes).toHaveLength(0);
+    expect(requests).toHaveLength(0);
+    typeInto("#own-title", "Docs of the sample billing service");
+    button("Keep these docs current")?.click();
+    await waitFor(() => expect(writes.length).toBe(1));
+    expect(writes[0]).toMatchObject({
+      collection: "keepers",
+      op: "create",
+      value: { title: "Docs of the sample billing service", stage: "new", source: "user" },
+    });
+    expect(requests).toEqual([
+      {
+        action: "evaluate_target",
+        params: { keeper_id: writes[0].id, request_id: expect.any(String) },
+        writesBefore: 1,
+      },
+    ]);
+  });
+
+  it("offers a set-aside suggestion again after a fresh no-keeper check", async () => {
+    const { load, writes, requests, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ suggestions: { g1: { ...SUGGESTION, status: "picked" } } });
+    await waitFor(() => expect(button("Offer again")).toBeDefined());
+    button("Offer again")?.click();
+    await waitFor(() => expect(writes.length).toBe(1));
+    expect(writes[0]).toMatchObject({
+      collection: "suggestions",
+      id: "g1",
+      value: { status: "saved" },
+    });
+    expect(requests).toHaveLength(0);
+  });
+
   it("shows the running queue and requests a pass and a drift sweep when asked", async () => {
     const { load, requests, listeners, collection, ready } = startKeeper();
     await waitFor(() => expect(ready()).toBe(true));
@@ -470,7 +513,7 @@ describe("docs keeper template", () => {
   });
 
   it("dismisses an open item after confirmation, and offers no Dismiss while its doc PR is open", async () => {
-    const { load, writes, collection, listeners, ready } = startKeeper();
+    const { load, writes, collection, ready } = startKeeper();
     await waitFor(() => expect(ready()).toBe(true));
     await load({
       keepers: { k1: ACTIVE },
@@ -499,85 +542,62 @@ describe("docs keeper template", () => {
       expect(document.body.textContent).toContain("Its doc pull request is now open"),
     );
     expect(writes.length).toBe(refused);
-    // With the record back as displayed, a linked open question still refuses dismissal.
-    await collection("items").replace("i2", ITEM_DRAFTING);
-    const question = {
-      keeper_id: "k1",
-      item_id: "i2",
-      title: "Decide the pagination default",
-      kind: "docs_update",
-      status: "needs_input",
-      ask: "Which default should the docs show?",
-      options: ["Keep 20", "Use 100"],
-    };
-    await collection("tasks").create(question, { id: "t9" });
-    listeners.tasks?.({
-      status: "live",
-      items: [await collection("tasks").get("t9")],
-      nextCursor: null,
-    } as never);
-    await waitFor(() => expect(document.body.textContent).toContain("Waiting on you (1)"));
-    button("Dismiss")?.click(); // reopen the confirmation
-    await waitFor(() => expect(document.body.textContent).toContain("Dismiss this item?"));
-    const refusedQuestion = writes.length;
-    button("Dismiss")?.click(); // confirm
-    await waitFor(() =>
-      expect(document.body.textContent).toContain("It still has an open question"),
-    );
-    expect(writes.length).toBe(refusedQuestion);
-    // Answering the question unblocks the dismissal; the answer write is a fresh replace.
-    const beforeAnswer = writes.length;
-    button("Keep 20")?.click();
-    await waitFor(() => expect(writes.length).toBe(beforeAnswer + 1));
-    expect(writes[beforeAnswer]).toMatchObject({
-      collection: "tasks",
-      op: "replace",
-      id: "t9",
-      value: { response: { decision: "answer", text: "Keep 20" } },
+  });
+
+  it("dismisses an item with linked questions, withdrawing them from Waiting on you", async () => {
+    const { load, writes, requests, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      keepers: { k1: ACTIVE },
+      items: { i2: ITEM_DRAFTING },
+      tasks: {
+        t9: {
+          keeper_id: "k1",
+          item_id: "i2",
+          title: "Decide the pagination default",
+          kind: "docs_update",
+          status: "needs_input",
+          ask: "Which default should the docs show?",
+          options: ["Keep 20", "Use 100"],
+        },
+        t11: {
+          keeper_id: "k1",
+          item_id: "i2",
+          title: "Merge doc PR #58",
+          kind: "merge",
+          status: "needs_approval",
+          ask: "Merge doc PR **#58**?",
+        },
+      },
     });
-    // A question created after the last task poll is still refused: the dismissal re-reads
-    // the linked tasks from storage, not the page's snapshot.
-    await collection("tasks").create(
-      { ...question, title: "Decide the export defaults", ask: "Which export defaults?" },
-      { id: "t10" },
-    );
+    await waitFor(() => expect(document.body.textContent).toContain("Waiting on you (2)"));
     button("Dismiss")?.click();
-    await waitFor(() => expect(document.body.textContent).toContain("Dismiss this item?"));
-    const refusedRace = writes.length;
-    button("Dismiss")?.click(); // confirm
+    // The confirmation says what the dismissal withdraws; the count is informational.
     await waitFor(() =>
-      expect(document.body.textContent).toContain("It still has an open question"),
+      expect(document.body.textContent).toContain(
+        "Dismiss this item? This also withdraws its 2 open questions.",
+      ),
     );
-    expect(writes.length).toBe(refusedRace);
-    // Publishing the snapshot shows the racing question; it was not hidden or lost.
-    listeners.tasks?.({
-      status: "live",
-      items: [await collection("tasks").get("t9"), await collection("tasks").get("t10")],
-      nextCursor: null,
-    } as never);
-    await waitFor(() => expect(document.body.textContent).toContain("Waiting on you (1)"));
-    expect(byId("needs-t10")).not.toBeNull();
-    // Answering it unblocks the dismissal.
-    expect(byId("resp-t10")).not.toBeNull();
-    typeInto("#resp-t10", "Keep the current defaults");
-    button("Send answer")?.click();
-    await waitFor(() =>
-      expect(writes.some((w) => w.collection === "tasks" && w.id === "t10")).toBe(true),
-    );
-    button("Dismiss")?.click();
-    await waitFor(() => expect(document.body.textContent).toContain("Dismiss this item?"));
-    const allowed = writes.length;
     button("Dismiss")?.click(); // confirm
-    await waitFor(() => expect(writes.length).toBe(allowed + 1));
-    expect(writes[allowed]).toMatchObject({
+    await waitFor(() => expect(writes.length).toBe(1));
+    expect(writes[0]).toMatchObject({
       collection: "items",
       id: "i2",
       value: { status: "dismissed", open: false, pr_open: false },
     });
+    // The withdrawn question and approval leave Waiting on you, and nothing can answer them.
+    await waitFor(() => expect(document.body.textContent).not.toContain("Waiting on you"));
+    expect(requests).toHaveLength(0);
+    // The tasks card keeps the records with their withdrawn state, without answer controls.
+    const tasksCard = [...document.querySelectorAll(".card")].find(
+      (candidate) => candidate.querySelector("h3")?.textContent === "Tasks",
+    ) as HTMLElement;
+    expect(tasksCard.textContent).toContain("Decide the pagination default");
+    expect(tasksCard.querySelector("button.badge-button")).toBeNull();
   });
 
-  it("refuses to dismiss a drift with an open question, and hides a dismissed parent's question", async () => {
-    const { load, writes, ready } = startKeeper();
+  it("dismisses a drift with an open question, withdrawing it, and hides a dismissed parent's question", async () => {
+    const { load, writes, requests, ready } = startKeeper();
     await waitFor(() => expect(ready()).toBe(true));
     await load({
       keepers: { k1: ACTIVE },
@@ -598,9 +618,10 @@ describe("docs keeper template", () => {
     });
     await waitFor(() => expect(document.body.textContent).toContain("Waiting on you (1)"));
     // The dismissed parent's question is hidden from Waiting on you (it stays in the task list).
-    const panel = document.querySelector('section[aria-label="Waiting on you"]') as HTMLElement;
-    expect(panel.textContent).not.toContain("Pick the export defaults");
-    expect(panel.textContent).toContain("Decide what to do with the removed --watch flag");
+    const panel = () =>
+      document.querySelector('section[aria-label="Waiting on you"]') as HTMLElement;
+    expect(panel().textContent).not.toContain("Pick the export defaults");
+    expect(panel().textContent).toContain("Decide what to do with the removed --watch flag");
     // The flagged drift's Dismiss lives in the Drift card (the question's own Dismiss option
     // in Waiting on you comes first in the DOM and must not be hit). Re-query the card each
     // time: a click re-renders and replaces the old nodes.
@@ -614,12 +635,21 @@ describe("docs keeper template", () => {
     };
     expect(driftDismiss()).toBeDefined();
     driftDismiss().click();
-    await waitFor(() => expect(document.body.textContent).toContain("Dismiss this finding?"));
-    driftDismiss().click(); // confirm
     await waitFor(() =>
-      expect(document.body.textContent).toContain("It still has an open question"),
+      expect(document.body.textContent).toContain(
+        "Dismiss this finding? This also withdraws its 1 open question.",
+      ),
     );
-    expect(writes).toHaveLength(0);
+    driftDismiss().click(); // confirm
+    await waitFor(() => expect(writes.length).toBe(1));
+    expect(writes[0]).toMatchObject({
+      collection: "drifts",
+      id: "d1",
+      value: { status: "dismissed", open: false, pr_open: false },
+    });
+    // The withdrawn question leaves Waiting on you, and no answer can be dispatched for it.
+    await waitFor(() => expect(document.body.textContent).not.toContain("Waiting on you"));
+    expect(requests).toHaveLength(0);
   });
 
   it("refuses to dismiss a drift whose fix PR opened, even with no question", async () => {
@@ -824,6 +854,52 @@ describe("docs keeper template", () => {
     assertions(document.body.textContent ?? "");
   });
 
+  it("discards a planned target and restores its suggestion", async () => {
+    const { load, writes, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      keepers: { k1: PLANNED },
+      suggestions: { g1: { ...SUGGESTION, status: "picked" } },
+    });
+    await waitFor(() => expect(button("Pick a different target")).toBeDefined());
+    button("Pick a different target")?.click();
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Discard this target and its plan?"),
+    );
+    button("Discard")?.click();
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Which docs should stay current?"),
+    );
+    await waitFor(() => expect(writes.some((w) => w.collection === "suggestions")).toBe(true));
+    expect(writes.find((w) => w.collection === "suggestions")).toMatchObject({
+      collection: "suggestions",
+      id: "g1",
+      value: { status: "saved" },
+    });
+  });
+
+  it("refuses to discard a keeper that has already started", async () => {
+    const { load, writes, collection, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ keepers: { k1: PLANNED } });
+    await waitFor(() => expect(button("Pick a different target")).toBeDefined());
+    button("Pick a different target")?.click();
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Discard this target and its plan?"),
+    );
+    // The keeper starts in storage while the stale confirmation is on screen.
+    const before = writes.length;
+    await collection("keepers").replace("k1", { ...PLANNED, stage: "active" }); // harness write
+    button("Discard")?.click(); // confirm
+    await waitFor(() =>
+      expect(document.body.textContent).toContain(
+        "This keeper has already started or is being evaluated",
+      ),
+    );
+    expect(document.body.textContent).toContain("sample jobs service");
+    expect(writes.length).toBe(before + 1); // the refusal itself wrote nothing
+  });
+
   it("shows an example queue in a template preview, with its controls off", async () => {
     const { load, writes, ready } = startKeeper({ preview: true });
     await waitFor(() => expect(ready()).toBe(true));
@@ -974,7 +1050,8 @@ describe("docs keeper revision", () => {
     });
   });
 
-  it("binds go and plan feedback to the keeper and plan revision", () => {
+  // Schema shape and instruction text are separate contracts; one test each.
+  it("binds go and plan feedback schemas to the keeper and plan revision", () => {
     const action = DOCS_KEEPER_REVISION.actions?.find((item) => item.name === "start_keeper");
     const properties = action?.params?.properties as Record<string, unknown>;
     expect(properties.keeper_id).toEqual({ type: "string", minLength: 1, maxLength: 100 });
@@ -990,6 +1067,10 @@ describe("docs keeper revision", () => {
     }
     expect(action?.params?.required ?? []).not.toContain("keeper_id");
     expect(action?.params?.required ?? []).not.toContain("plan_revision");
+  });
+
+  it("states the planning refusal and dismissal instructions", () => {
+    const action = DOCS_KEEPER_REVISION.actions?.find((item) => item.name === "start_keeper");
     expect(action?.description).toMatch(
       /params\.keeper_id and params\.plan_revision[^.]*does not match/,
     );
@@ -1005,7 +1086,10 @@ describe("docs keeper revision", () => {
     );
     const guideText = DOCS_KEEPER_REVISION.guide ?? "";
     expect(guideText).toMatch(
-      /The page refuses to dismiss a record that still has an open question; answer it first/,
+      /Dismissing a record withdraws its open questions and approvals; nothing waits on a dismissed record/,
+    );
+    expect(guideText).toMatch(
+      /marks a dismissed record's unanswered, `todo` and `running` tasks `skipped` \("withdrawn: its record was dismissed"\)/,
     );
     expect(guideText).toMatch(
       /A question whose item or drift is dismissed or finished is hidden and refused: do no work for it/,

@@ -441,7 +441,7 @@ the header menu), and each place is a separate entry point.
   the ones it is unsure about. The target is picked like Hill climber's:
   **Scan recent sessions** suggests docs sets, or the person names one, and the
   plan review offers **Revise plan with feedback**, **Go: keep these docs
-  current**, **Check the docs set** (re-check after a not-workable verdict) and
+  current**, **Check the docs set**, and **Re-check** after a not-workable verdict, and
   **Pick a different target** (with a confirmation). While keeping,
   **Pause**, **Resume**, **Stop** and **Keep going** continue the queue, and the
   Queue and Drift cards show each record's state with **Dismiss** — which asks
