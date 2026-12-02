@@ -25,7 +25,7 @@ from typing import Any
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.stages import Stage
-from omnigent.server.auth import LEVEL_MANAGE, level_satisfies
+from omnigent.server.auth import LEVEL_MANAGE
 
 NEEDS_HUMAN_LABEL = "needs-human"
 KIND_LABEL = "kind"
@@ -102,7 +102,7 @@ def given_sign_offs(
     old, new = label_values(before), label_values(after)
     given = [key for key in SIGN_OFFS if key in new and new[key] != old.get(key)]
     person = caller.source_session_id is None
-    manager = person and level_satisfies(caller.level, LEVEL_MANAGE)
+    manager = person and caller.level >= LEVEL_MANAGE
     # The project's own agents act for the owner, so their sessions run at its level.
     reviewer = from_reviewer and caller.is_owner
     if RISK_LABEL in old and new.get(RISK_LABEL) != old[RISK_LABEL] and not (manager or reviewer):
@@ -119,7 +119,7 @@ def given_sign_offs(
         if key in MANAGER_SIGN_OFFS:
             if not person:
                 raise _forbidden(f"Only a person can add {key}, not an agent")
-            if not level_satisfies(caller.level, LEVEL_MANAGE):
+            if caller.level < LEVEL_MANAGE:
                 raise _forbidden(f"Only the project owner or a Manager can add {key}")
         elif key == OWNER_OK_LABEL and not (caller.is_owner and person):
             raise _forbidden(f"Only the project owner, in person, can add {key}")

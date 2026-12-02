@@ -20,7 +20,7 @@ from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.signoffs import land_gate
 from omnigent.factory.stages import default_stages
-from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -30,7 +30,8 @@ OWNER = "owner@example.com"
 MANAGER = "mia.manager@example.com"
 EDITOR = "ed.editor@example.com"
 COMMENTER = "cal.commenter@example.com"
-LEVELS = {OWNER: LEVEL_OWNER, MANAGER: LEVEL_MANAGE, EDITOR: LEVEL_EDIT, COMMENTER: LEVEL_COMMENT}
+# The owner holds MANAGE without a grant; commenting needs EDIT, so the commenter holds it.
+LEVELS = {OWNER: LEVEL_MANAGE, MANAGER: LEVEL_MANAGE, EDITOR: LEVEL_EDIT, COMMENTER: LEVEL_EDIT}
 SHA = "0123456789abcdef0123456789abcdef01234567"
 
 
@@ -502,12 +503,12 @@ def test_ask_routing_reads_a_bounded_page_of_people_factory_is_on_for(
         db_uri, enabled_for=lambda user: user != COMMENTER, access_provider=shares
     )
     assert factory.project_members(project, limit=100) == {
-        OWNER: LEVEL_OWNER,
+        OWNER: LEVEL_MANAGE,
         MANAGER: LEVEL_MANAGE,
         EDITOR: LEVEL_EDIT,
     }
     assert calls == [2, 2]
     calls.clear()
     # The first grant by user id is the Commenter's, whom Factory is off for.
-    assert factory.project_members(project, limit=1) == {OWNER: LEVEL_OWNER}
+    assert factory.project_members(project, limit=1) == {OWNER: LEVEL_MANAGE}
     assert calls == [1]

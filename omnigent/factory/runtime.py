@@ -409,7 +409,7 @@ class FactoryRuntime:
         return level if level in GRANTABLE_LEVELS else None
 
     def project_members(self, project: Project, *, limit: int) -> dict[str, int]:
-        """The people who can see *project*: its owner and up to *limit* grantees.
+        """The people who can see *project*: its owner, at MANAGE, and up to *limit* grantees.
 
         Each maps to their level. A grantee Factory is off for is left out, since the
         gate shows them nothing. Reads at most ``ceil(limit / SHARED_PROJECT_PAGE)``
@@ -417,7 +417,7 @@ class FactoryRuntime:
         """
         members: dict[str, int] = {}
         if project.user_id is not None:
-            members[project.user_id] = LEVEL_OWNER
+            members[project.user_id] = LEVEL_MANAGE
         after: str | None = None
         read = 0
         while read < limit:

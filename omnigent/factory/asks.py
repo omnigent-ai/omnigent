@@ -33,7 +33,7 @@ from omnigent.factory.signoffs import (
     pending_sign_offs,
 )
 from omnigent.factory.ticket_store import TicketEvent
-from omnigent.server.auth import LEVEL_MANAGE, level_satisfies
+from omnigent.server.auth import LEVEL_MANAGE
 
 ASK_EVENT = "ask"
 QUESTION = "question"
@@ -130,7 +130,8 @@ def route_ask(
     """
     pending = pending_sign_offs(labels, requested_by=requested_by, owner=owner)
     text = _question(question)
-    managers = [user for user, level in members.items() if level_satisfies(level, LEVEL_MANAGE)]
+    # The owner is a member at MANAGE, so leads this list too.
+    managers = [user for user, level in members.items() if level >= LEVEL_MANAGE]
     # On a feature only owed product-ok, an agent's question that isn't about it is a question.
     product_question = (
         pending == [PRODUCT_OK_LABEL]
@@ -166,7 +167,7 @@ def answers(caller: FactoryCaller, ask: Ask) -> bool:
     if caller.is_owner or caller.user_id in ask.responders:
         return True
     sign_off = ask.reason in (RISK_OK_LABEL, PRODUCT_OK_LABEL)
-    return sign_off and level_satisfies(caller.level, LEVEL_MANAGE)
+    return sign_off and caller.level >= LEVEL_MANAGE
 
 
 def open_ask(
