@@ -254,6 +254,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   attachment that could not be restored (a warning asks the user to attach it
   again, including missing files and failed server lookups; failed downloads
   name the affected files).
+- `slash-loop`: opt-in `/loop <interval> <prompt>` runs now and repeats; `/loop stop` cancels the session's shared job. Any editor can replace or stop it. Creation disabled: native input passes through, and a valid `/loop stop` still works. See [commands and tradeoffs](../docs/AUTOMATIONS.md).
 - `session-mcp-status`: selecting `/mcp` in a started session replaces the slash
   suggestions with the MCP servers enabled for that session and links to harness
   Settings with the session’s host preselected. Host-native entries are limited
@@ -541,6 +542,16 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   page in the same project. Selecting **/new** in Commands also opens it.
 - In a claude-sdk session, type `/cl` and click **/clear**, or type the whole
   `/clear` and press Enter; either opens a new, empty chat on the same machine.
+- In a Claude Code native, claude-sdk, Codex native or codex session on a
+  server with saved timers (`OMNIGENT_FEATURES=automations_v2,session_timers,session_loops`),
+  type `/lo` and click **/loop**, complete `/loop 2m Say tick`, and press
+  Enter: "Loop armed: every 2m" shows under the composer and `Say tick` is sent
+  as a user bubble with a "Loop" label beside it; two minutes later the same
+  labelled bubble appears again and the agent replies to it. Type `/loop stop`
+  and press Enter to end it.
+- Share the session with another editor. In that editor's composer, run
+  `/loop 5m Check CI` to replace the shared job. Run `/loop stop` from
+  either editor's composer to stop it.
 - In a claude-sdk or Claude Code native session with a few prompts sent,
   type `/rew` and click **/rewind**, or type `/rewind` and press Enter, then
   pick a prompt (search, or **Load older prompts** in a long session). The new

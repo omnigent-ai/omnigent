@@ -142,6 +142,16 @@ import {
   usesNativeSideChatFork,
 } from "@/lib/sideChat";
 import { type ComposerSendOptions, shouldQueueSend } from "@/lib/messageQueue";
+import { formatLoopInterval, looksLikeCommand, parseLoopCommand } from "@/lib/loopCommand";
+import {
+  cancelSessionTimer,
+  LOOP_TIMER_ORIGIN,
+  runSessionTimerMutation,
+  sendLoopPrompt,
+  sessionTakesSavedTimers,
+  setSessionTimer,
+  stopSessionLoop,
+} from "@/lib/sessionTimersApi";
 import { readAlwaysSteer } from "@/lib/alwaysSteerPreferences";
 import { skillInvocationPrefix } from "@/lib/harnessSetup";
 import { readSubmitWithModEnter } from "@/lib/composerSendShortcutPreferences";
@@ -2301,6 +2311,7 @@ export function buildSlashCommandMap(
   showPermissions = false,
   showRewind = false,
   showGoal = false,
+  showLoop = false,
 ): Record<string, string> {
   const m: Record<string, string> = {};
   for (const [name, description] of Object.entries(BUILTIN_SLASH_COMMANDS)) {
@@ -2312,6 +2323,7 @@ export function buildSlashCommandMap(
     if (name === "/permissions" && !showPermissions) continue;
     if (name === "/rewind" && !showRewind) continue;
     if (name === "/goal" && !showGoal) continue;
+    if (name === "/loop" && !showLoop) continue;
     // /btw is a Claude Code CLI built-in — only offer it on claude-native.
     if (name === "/btw" && !showBtw) continue;
     // /side is a Codex CLI built-in (ephemeral fork) — only offer it on codex-native.
@@ -2358,6 +2370,27 @@ export function composerOffersRewind(
   return (harness === "claude-native" || harness === "claude-sdk") && info.session_rewind === true;
 }
 
+/** Harnesses whose sessions the composer offers ``/loop`` on. */
+const LOOP_HARNESSES: ReadonlySet<string> = new Set([
+  "claude-native",
+  "claude-sdk",
+  "codex-native",
+  "codex",
+]);
+
+/** Whether the session supports loop management; creation has its own capability gate. */
+export function composerOffersLoop(
+  harness: string | null,
+  info: ServerInfo | "loading",
+  session:
+    { parentSessionId?: string | null; labels?: Record<string, string> | null } | null | undefined,
+): boolean {
+  if (info === "loading") return false;
+  if (info.session_loops !== true) return false;
+  if (harness === null || !LOOP_HARNESSES.has(harness)) return false;
+  return sessionTakesSavedTimers(session);
+}
+
 /**
  * Set of slash commands that should fill the textarea with
  * ``"/cmd "`` on menu selection rather than executing immediately.
@@ -2380,10 +2413,13 @@ export function buildSlashCommandWithArgsSet(
   showBtw = false,
   showSide = false,
   skillPrefix: "/" | "$" = "/",
+  showLoop = false,
 ): Set<string> {
   const s = new Set<string>();
   if (showEffort) s.add("/effort");
   if (showModel) s.add("/model");
+  // Selecting /loop fills "/loop " so the user types the interval and prompt after it.
+  if (showLoop) s.add("/loop");
   // Selecting /btw fills "/btw " so the user types the side question after it.
   if (showBtw) s.add("/btw");
   // Selecting /side fills "/side " so the user types the side question after it.
@@ -3194,6 +3230,29 @@ function ComposerImpl(
   );
   const showClear = composerOffersClear(sessionHarness, composerServerInfo);
   const showRewind = composerOffersRewind(sessionHarness, composerServerInfo);
+  const showLoop =
+    composerSessionId !== null &&
+    composerOffersLoop(sessionHarness, composerServerInfo, composerSession);
+  const loopCreationEnabled =
+    composerServerInfo !== "loading" &&
+    composerServerInfo.session_timers === true &&
+    composerServerInfo.session_loop_creation === true;
+  const handlesLoopCommand = (args: string) =>
+    showLoop && (loopCreationEnabled || parseLoopCommand(args).kind === "stop");
+  // The /loop handler settles after the user may have switched sessions or typed again.
+  const composerSessionIdRef = useRef(composerSessionId);
+  const loopCommandsRef = useRef(new Map<string, symbol>());
+  // A /loop failure may land after the chat surface unmounted (the terminal view).
+  const composerMountedRef = useRef(true);
+  useEffect(() => {
+    composerMountedRef.current = true;
+    return () => {
+      composerMountedRef.current = false;
+    };
+  }, []);
+  composerSessionIdRef.current = composerSessionId;
+  const draftRef = useRef(value);
+  draftRef.current = value;
   const [rewindPickerOpen, setRewindPickerOpen] = useState(false);
   // /btw is a Claude Code CLI built-in (side chat), so offer it only on
   // claude-native sessions. Selected/typed, it sends as plaintext to the
@@ -3278,6 +3337,7 @@ function ComposerImpl(
         showCodexApprovalMode,
         showRewind,
         showGoal,
+        showLoop && loopCreationEnabled,
       ),
     [
       showEffort,
@@ -3292,6 +3352,8 @@ function ComposerImpl(
       showCodexApprovalMode,
       showRewind,
       showGoal,
+      showLoop,
+      loopCreationEnabled,
     ],
   );
   const goalBuiltinNames = useMemo(() => new Set(showGoal ? ["/goal"] : []), [showGoal]);
@@ -3335,8 +3397,18 @@ function ComposerImpl(
         showBtw,
         showSide,
         skillPrefix,
+        showLoop && loopCreationEnabled,
       ),
-    [commandSkills, showEffort, showModel, showBtw, showSide, skillPrefix],
+    [
+      commandSkills,
+      showEffort,
+      showModel,
+      showBtw,
+      showSide,
+      skillPrefix,
+      showLoop,
+      loopCreationEnabled,
+    ],
   );
 
   const nativeShell = permissionPending
@@ -3745,6 +3817,100 @@ function ComposerImpl(
           })
           .catch((err: unknown) => {
             setCommandError(err instanceof Error ? err.message : "Failed to set model");
+          });
+        return true;
+      }
+      case "/loop": {
+        if (!handlesLoopCommand(arg) || composerSessionId === null) return false;
+        const command = parseLoopCommand(arg);
+        if (command.kind === "error") {
+          setCommandError(command.message);
+          return true;
+        }
+        dirtyRef.current = true;
+        setValue("");
+        setCommandError(null);
+        const loopSessionId = composerSessionId;
+        const typed = `${cmd} ${arg}`;
+        const commandToken = Symbol();
+        loopCommandsRef.current.set(loopSessionId, commandToken);
+        const isCurrentCommand = () => loopCommandsRef.current.get(loopSessionId) === commandToken;
+        // Late replies must not overwrite a newer loop command's result.
+        const report = (hint: string) => {
+          if (isCurrentCommand() && composerSessionIdRef.current === loopSessionId)
+            setCommandError(hint);
+        };
+        void runSessionTimerMutation(loopSessionId, async () => {
+          if (command.kind === "stop") {
+            const stopped = await stopSessionLoop(loopSessionId);
+            report(stopped === null ? "No loop is running in this session." : "Loop stopped.");
+            return null;
+          }
+          // The server shares one slot across tabs and editors.
+          report("Saving loop; waiting for the server to confirm…");
+          return setSessionTimer(loopSessionId, {
+            seconds: command.seconds,
+            repeat: true,
+            note: command.prompt,
+            origin: LOOP_TIMER_ORIGIN,
+          });
+        })
+          .then(async (timer) => {
+            if (timer === null || command.kind !== "start") return;
+            // Prompt delivery must not hold up a later stop or replacement.
+            appendEntry(typed);
+            try {
+              // Like Claude Code's /loop, run the prompt now rather than waiting for the
+              // first tick: the same tagged message every tick sends.
+              await sendLoopPrompt(loopSessionId, command.prompt);
+            } catch (err: unknown) {
+              // Every tick would meet the same refusal, so arm nothing. The server has
+              // already stopped the loop this one replaced, so say so.
+              const reason = (err instanceof Error ? err.message : "The first run failed").replace(
+                /\.$/,
+                "",
+              );
+              const replacedNote =
+                timer.replacedTimerId !== null ? " The loop it replaced is already stopped." : "";
+              let outcome = "The loop was not armed.";
+              try {
+                await cancelSessionTimer(loopSessionId, timer.timerId);
+              } catch {
+                outcome =
+                  "The loop could not be cancelled and may still be running; try /loop stop.";
+              }
+              throw new Error(`${reason}. ${outcome}${replacedNote}`, { cause: err });
+            }
+            const every = formatLoopInterval(timer.intervalSeconds ?? command.seconds);
+            const nextRun = new Date(timer.fireAt);
+            const nextRunLabel = Number.isNaN(nextRun.getTime())
+              ? ""
+              : `, next run at ${nextRun.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+            const replaced = timer.replacedTimerId !== null ? ", replacing the previous loop" : "";
+            const asText = looksLikeCommand(command.prompt)
+              ? " The prompt looks like a command; the loop sends it as a message, so it may not run as one."
+              : "";
+            report(
+              `Loop armed: every ${every}${nextRunLabel}${replaced}. Running the prompt now; ` +
+                `it repeats until /loop stop and survives runner restarts.${asText}`,
+            );
+          })
+          .catch((err: unknown) => {
+            if (!isCurrentCommand()) return;
+            // Give the command back to fix: into the composer while it still shows this
+            // session, else into the session's saved draft, unless something newer is there.
+            if (composerMountedRef.current && composerSessionIdRef.current === loopSessionId) {
+              if (draftRef.current === "") setValue(typed);
+            } else {
+              const saved = getSessionDraft(loopSessionId);
+              if (!saved?.text && !saved?.files.length) {
+                setSessionDraft(loopSessionId, { text: typed, files: [] });
+              }
+            }
+            report(err instanceof Error ? err.message : "Loop failed");
+          })
+          .finally(() => {
+            if (isCurrentCommand()) loopCommandsRef.current.delete(loopSessionId);
           });
         return true;
       }
@@ -4325,12 +4491,14 @@ function ComposerImpl(
         cmd !== "/btw" &&
         cmd !== "/side" &&
         !(cmd === "/goal" && arg) &&
-        cmd in offeredBuiltinCommands
+        (cmd === "/loop"
+          ? handlesLoopCommand(trimmed.slice(parts[0].length).trim())
+          : cmd in offeredBuiltinCommands)
       ) {
         runCommand(() =>
           executeSlashCommand(
             cmd,
-            cmd === "/compact" ? trimmed.slice(parts[0].length).trim() : arg,
+            cmd === "/compact" || cmd === "/loop" ? trimmed.slice(parts[0].length).trim() : arg,
           ),
         );
         return;
