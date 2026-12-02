@@ -43,9 +43,10 @@ _check-omnidev:
 _ensure-omnidev:
     #!/usr/bin/env bash
     set -euo pipefail
-    source_id=$({ git rev-parse HEAD:dev/omnidev && git diff HEAD -- dev/omnidev \
-        && git ls-files --others --exclude-standard -- dev/omnidev | git hash-object --stdin-paths; } \
-        | git hash-object --stdin) || source_id=unknown
+    untracked() { git ls-files --others --exclude-standard -- dev/omnidev; }
+    source_id=$({ git rev-parse HEAD:dev/omnidev \
+        && git diff --no-ext-diff --no-textconv --no-color --binary HEAD -- dev/omnidev \
+        && untracked && untracked | git hash-object --stdin-paths; } | git hash-object --stdin) || source_id=unknown
     if command -v omnidev >/dev/null 2>&1; then
         # Outside a git checkout there is nothing to compare, so keep whatever is installed.
         if [ "$source_id" = unknown ]; then exit 0; fi
