@@ -270,8 +270,14 @@ def test_claims_delete_unreadable_items_and_return_healthy_neighbors(
     assert "private damaged payload" not in caplog.text
 
 
+@pytest.mark.parametrize("attempt", [1, 3], ids=["retry", "dead-letter"])
 def test_claims_drop_items_of_gated_off_projects(
-    store: SqlAlchemyBetaFactoryStore, project: str, closed: set[str], clock: FakeClock
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    closed: set[str],
+    clock: FakeClock,
+    db_uri: str,
+    attempt: int,
 ) -> None:
     other = uuid.uuid4().hex
     kept = store.enqueue("jobs", project, {"v": 1})
@@ -283,7 +289,26 @@ def test_claims_drop_items_of_gated_off_projects(
     assert [item.id for item in store.claim("jobs")] == [kept]
     closed.clear()
     clock.now += 61
-    assert [item.project_id for item in store.claim("jobs")] == [project]
+    [previous] = store.claim("jobs")
+    assert previous.project_id == project
+    assert store.ack(previous)
+    queued = store.enqueue("jobs", project, {"v": 1})
+    for _ in range(attempt):
+        [item] = store.claim("jobs")
+        clock.now += 61
+    assert item.id == queued and item.attempts == attempt
+    closed.add(project)
+    store.retry(item)
+    with store._engine.connect() as connection:
+        assert (
+            connection.execute(
+                sa.select(SqlBetaFactoryQueue.id).where(SqlBetaFactoryQueue.id == queued)
+            ).first()
+            is None
+        )
+    assert _docs(db_uri, project, DEAD_LETTER_KIND_CODE) == {}
+    closed.clear()
+    assert store.claim("jobs") == []
 
 
 def test_worker_leases_are_exclusive_and_keep_their_state(
@@ -477,6 +502,7 @@ def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
                 parameters: Any,
                 context: Any,
                 executemany: bool,
+                pages: list[list[tuple[Any, ...]]] = pages,
             ) -> None:
                 if (
                     "FROM beta_factory_docs" not in statement
@@ -504,7 +530,7 @@ def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
             assert all(page == sorted(page) for page in pages)
             assert all(
                 not left or not right or left[-1] <= right[0]
-                for left, right in zip(pages[1:], pages[2:])
+                for left, right in itertools.pairwise(pages[1:])
             )
             assert (
                 sum(

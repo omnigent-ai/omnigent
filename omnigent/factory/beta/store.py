@@ -736,6 +736,9 @@ class SqlAlchemyBetaFactoryStore:
         """Make a failed item due again after a doubling backoff, or a dead letter once
         it has used its attempts. A stale claim leaves a newer claim unchanged."""
         spec = _queue(item.queue)
+        if not self._gate(item.project_id):
+            self._drop(spec.code, item.id, item.attempts)
+            return
         if item.attempts >= spec.max_attempts:
             self._dead_letter(spec, item)
             return
