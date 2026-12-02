@@ -3876,6 +3876,75 @@ describe("on the new pull request page", () => {
     expect(screen.getAllByRole("tablist")).toHaveLength(1);
   });
 
+  describe("the header's account", () => {
+    const signedIn = (login: string) => {
+      state.info!.data!.auth = {
+        authenticated: true,
+        hint: null,
+        cli: null,
+        accounts: null,
+        selected_account: login,
+      };
+    };
+    // The PR the view reads: its own read, as a session-free view reads only a selected PR.
+    const selectPullRequest = ({ listed = true } = {}) => {
+      const pr = state.info!.data!.pr!;
+      state.info!.data!.selected_pr_url = pr.url;
+      if (listed) {
+        state.info!.data!.prs = [
+          {
+            url: pr.url,
+            host: "example.com",
+            repository: "acme/app",
+            number: pr.number,
+            relationship: "attached",
+          },
+        ];
+      }
+      signedIn("octo");
+      return pr.url;
+    };
+    const headerTop = () => document.querySelector<HTMLElement>(".pr-page-header-top")!;
+
+    it("names the account the PR's own read reports, in the top-right corner", () => {
+      const prUrl = selectPullRequest();
+      renderPanel();
+      expect(within(headerTop()).getByLabelText("Changes as @octo")).toHaveTextContent("@octo");
+      expect(vi.mocked(usePullRequestInfo)).toHaveBeenCalledWith(
+        "conv_1",
+        expect.objectContaining({ prUrl }),
+      );
+    });
+
+    it("names no account from the session's own read, which no PR was selected for", () => {
+      signedIn("octo");
+      renderPanel();
+      expect(screen.getByRole("heading", { level: 1, name: "chore: dummy PR" })).toBeVisible();
+      expect(screen.queryByLabelText(/^Changes as/)).toBeNull();
+    });
+
+    it("says the account is unknown while the session's read stands in for the PR's own", () => {
+      selectPullRequest();
+      state.info = { ...state.info!, isPlaceholderData: true } as never;
+      renderPanel();
+      expect(
+        within(headerTop()).getByLabelText("Changes as an account not known yet"),
+      ).toBeVisible();
+    });
+
+    it("names the linking session's account in a session-free view, and none without one", () => {
+      const prUrl = selectPullRequest({ listed: false });
+      renderPanel(false, undefined, undefined, {
+        id: "conv_1",
+        linkingSessionOf: (url) => (url === prUrl ? { id: "conv_auth", name: "auth" } : undefined),
+      });
+      expect(within(headerTop()).getByLabelText("Changes as @octo")).toBeVisible();
+      cleanup();
+      renderPanel(false, undefined, undefined, { id: "conv_1" });
+      expect(screen.queryByLabelText(/^Changes as/)).toBeNull();
+    });
+  });
+
   it("shows nothing to choose about where it's read where only one source exists", () => {
     renderPanel();
     expect(screen.getByRole("heading", { level: 1 })).toBeVisible();
