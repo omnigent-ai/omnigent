@@ -68,8 +68,17 @@ import {
   useWorkspacePaths,
 } from "@/shell/FileViewerContext";
 import { resolveChatFilePath, useWorkspaceFileExists } from "@/hooks/useWorkspaceChangedFiles";
-import { usePullRequestInfoSnapshot } from "@/hooks/usePullRequests";
-import { parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
+import {
+  type PullRequestInfo,
+  pullRequestInfoQueryKey,
+  usePullRequestInfoSnapshot,
+} from "@/hooks/usePullRequests";
+import { skipToken, useQuery } from "@tanstack/react-query";
+import {
+  sessionGithubHosts,
+  sessionPullRequestTarget,
+} from "@/lib/pullRequestReferences/reference";
+import { type CodeHostPullRequest, parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import { ChatPullRequestLinkMenu } from "@/shell/pullRequestLinks/ChatPullRequestLinkMenu";
@@ -590,9 +599,15 @@ function PullRequestRefLink({
   const fileViewerConversationId = useFileViewerConversationId();
   const { data } = usePullRequestInfoSnapshot(scopedConversationId ?? fileViewerConversationId);
   const url = data ? pullRequestRefUrl(pullRequestRef, data) : null;
+  const prs = data?.prs;
+  // A `#N` the session's own PR answered keeps that PR's provider and host, Enterprise included.
+  const resolved = useMemo(
+    () => (url ? sessionPullRequestTarget(url, prs ?? []) : null),
+    [url, prs],
+  );
   if (!url) return <span className={className}>{children}</span>;
   return (
-    <WithChatPullRequestMenu href={url}>
+    <WithChatPullRequestMenu href={url} resolved={resolved}>
       <a
         {...props}
         href={url}
@@ -618,17 +633,25 @@ function PullRequestRefLink({
  */
 function WithChatPullRequestMenu({
   href,
+  resolved = null,
   children,
 }: {
   href: string | undefined;
+  /** The PR as the session's own stored PR has it, for a reference resolved from one. */
+  resolved?: CodeHostPullRequest | null;
   children: React.ReactElement;
 }) {
   const scopedConversationId = useContext(ConversationScopeContext);
   const viewerConversationId = useFileViewerConversationId();
   const pullRequestsV2 = usePullRequestsV2();
   const sessionId = scopedConversationId ?? viewerConversationId;
-  const pullRequest =
-    pullRequestsV2 && typeof href === "string" ? parseCodeHostPullRequestUrl(href) : null;
+  const githubHosts = useSessionGithubHosts(pullRequestsV2 ? sessionId : undefined);
+  // One identity per link while its text streams in, so a focused link's ⌘K target holds still.
+  const pullRequest = useMemo(() => {
+    if (!pullRequestsV2) return null;
+    if (resolved) return resolved;
+    return typeof href === "string" ? parseCodeHostPullRequestUrl(href, githubHosts) : null;
+  }, [pullRequestsV2, resolved, href, githubHosts]);
   if (!pullRequest || !sessionId || isTempConvId(sessionId)) return children;
   return (
     <ChatPullRequestLinkMenu sessionId={sessionId} url={pullRequest.url} pullRequest={pullRequest}>
@@ -664,6 +687,20 @@ function FileLinkContextMenu({
       {children}
     </FileCommandsMenu>
   );
+}
+
+/**
+ * The GitHub hosts the session's PRs are on, from its PR info already cached: an Enterprise PR's
+ * link reads as GitHub's only where the session has one there. Reads nothing new.
+ */
+function useSessionGithubHosts(sessionId: string | undefined): readonly string[] {
+  const { data } = useQuery<PullRequestInfo>({
+    queryKey: pullRequestInfoQueryKey(sessionId),
+    queryFn: skipToken,
+  });
+  const prs = data?.prs;
+  const joined = useMemo(() => sessionGithubHosts(prs ?? []).join("\n"), [prs]);
+  return useMemo(() => (joined ? joined.split("\n") : []), [joined]);
 }
 
 /** Right-click menu that copies the path a file link names. */

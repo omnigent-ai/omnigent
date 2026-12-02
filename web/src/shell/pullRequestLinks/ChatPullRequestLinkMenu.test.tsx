@@ -11,7 +11,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { PullRequestAssociation } from "@/hooks/usePullRequests";
+import { type PullRequestAssociation, pullRequestInfoQueryKey } from "@/hooks/usePullRequests";
 import {
   AVAILABLE,
   type CommandAvailability,
@@ -21,6 +21,9 @@ import {
 
 const state = vi.hoisted(() => ({
   attach: vi.fn<(url: string) => Promise<string | undefined>>(),
+  /** Each session a link was sent through, in order, as the mutation hook was asked for it. */
+  attachedThrough: [] as string[],
+  attachers: new Map<string, (url: string) => Promise<string | undefined>>(),
   access: { available: true } as CommandAvailability,
   stored: [] as PullRequestAssociation[],
   hostOffline: false,
@@ -31,7 +34,18 @@ const state = vi.hoisted(() => ({
 
 vi.mock("@/hooks/useAttachSessionPullRequest", async (importOriginal) => ({
   ...(await importOriginal<typeof AttachHooksModule>()),
-  useAttachSessionPullRequest: () => ({ mutateAsync: state.attach }),
+  // One stable mutation per session, so a test can tell which session a link went through.
+  useAttachSessionPullRequest: (sessionId: string) => {
+    let attach = state.attachers.get(sessionId);
+    if (!attach) {
+      attach = (url: string) => {
+        state.attachedThrough.push(sessionId);
+        return state.attach(url);
+      };
+      state.attachers.set(sessionId, attach);
+    }
+    return { mutateAsync: attach };
+  },
   useSessionHostOffline: () => state.hostOffline,
 }));
 vi.mock("@/lib/workspaceSurfaces", () => ({ usePullRequestsV2: () => state.pullRequestsV2 }));
@@ -67,6 +81,7 @@ import { toast } from "sonner";
 
 import { pullRequestPanelViewKey } from "../pullRequestPanelView";
 import { SESSION_PULL_REQUEST_LIMIT_REASON } from "@/lib/sessionPullRequestMembership";
+import { focusedPullRequestLinkStore } from "./linkRequests";
 import { ALREADY_LINKED_REASON, LINK_PENDING_REASON } from "./model";
 import { PullRequestLinkHost } from "./PullRequestLinkHost";
 import { resetPullRequestIntentsForTests } from "@/store/sessionPullRequestIntents";
@@ -163,6 +178,8 @@ function deferred<Value>() {
 beforeEach(() => {
   resetPullRequestIntentsForTests();
   state.attach.mockReset().mockImplementation(async (url) => url);
+  state.attachedThrough = [];
+  state.attachers.clear();
   state.access = AVAILABLE;
   state.stored = [];
   tabsShowPullRequests.mockClear();
@@ -205,6 +222,29 @@ describe("a chat PR link's menu", () => {
     expect(screen.queryByTestId("chat-pull-request-link-menu")).toBeNull();
   });
 
+  it("keeps a file link's own menu beside a PR link's, each link with one", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <PullRequestLinkHost />
+        <FileViewerContext.Provider value={VIEWERS.conv_1}>
+          <FilePathAwareMessageResponse>
+            {`Fixed in [the fix](${GITHUB_PR}), see [the config](/repo/app.ts).`}
+          </FilePathAwareMessageResponse>
+        </FileViewerContext.Provider>
+      </QueryClientProvider>,
+    );
+    fireEvent.contextMenu(screen.getByText("the config"));
+    expect(await screen.findByRole("menuitem", { name: "Copy path" })).toBeVisible();
+    expect(screen.queryByTestId("chat-pull-request-link-menu")).toBeNull();
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    await openMenu(githubLink());
+    expect(screen.getAllByRole("menu")).toHaveLength(1);
+    expect(menuItem("Link to this session")).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: "Copy path" })).toBeNull();
+  });
+
   it("leaves other links with the platform's own menu", () => {
     renderChat();
     // Nothing claims the event, so the browser or desktop shell shows its menu.
@@ -224,6 +264,7 @@ describe("a chat PR link's menu", () => {
     fireEvent.click(menuItem("Link to this session"));
     await waitFor(() => expect(showToast).toHaveBeenCalledWith("Linked acme/app#12"));
     expect(state.attach).toHaveBeenCalledWith(GITHUB_PR);
+    expect(state.attachedThrough).toEqual(["conv_1"]);
     expect(openGithubTab).toHaveBeenCalledTimes(1);
     // A panel that mounts now opens on the new PR, not on its last view.
     expect(client.getQueryData(pullRequestPanelViewKey("conv_1"))).toEqual({
@@ -252,6 +293,8 @@ describe("a chat PR link's menu", () => {
     await openMenu(githubLink());
     fireEvent.click(menuItem("Link to this session"));
     await waitFor(() => expect(showToast).toHaveBeenCalledWith("Linked acme/app#12"));
+    // The link went through the side chat's own session, never the parent's.
+    expect(state.attachedThrough).toEqual(["conv_side"]);
     expect(usePullRequestAttachStore.getState().lastAttached).toEqual({
       sessionId: "conv_side",
       url: GITHUB_PR,
@@ -458,6 +501,7 @@ describe("a chat PR link's menu", () => {
     fireEvent.click(menuItem("Link to this session"));
     await waitFor(() => expect(showToast).toHaveBeenCalledWith("Linked acme/app#12"));
     expect(state.attach).toHaveBeenCalledWith(GITHUB_PR);
+    expect(state.attachedThrough).toEqual(["conv_1"]);
     expect(openGithubTab).toHaveBeenCalledTimes(1);
     expect(otherPaneOpenGithubTab).not.toHaveBeenCalled();
     expect(shellOpenGithubTab).not.toHaveBeenCalled();
@@ -497,7 +541,186 @@ describe("a chat PR link's menu", () => {
   });
 });
 
+describe("a chat PR link on a GitHub Enterprise host", () => {
+  const ENTERPRISE_PR = "https://git.example.com/acme/app/pull/5";
+  const UNKNOWN_HOST_PR = "https://git.other.example/acme/app/pull/6";
+  const enterpriseMessage = `See [the enterprise fix](${ENTERPRISE_PR}) and [the other fix](${UNKNOWN_HOST_PR}).`;
+
+  function renderEnterpriseChat(linked: readonly Partial<PullRequestAssociation>[]) {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    // What the session's PR info read already holds; the link reads nothing itself.
+    client.setQueryData(pullRequestInfoQueryKey("conv_1"), { prs: linked });
+    render(
+      <QueryClientProvider client={client}>
+        <PullRequestLinkHost />
+        <FileViewerContext.Provider value={VIEWERS.conv_1}>
+          <FilePathAwareMessageResponse>{enterpriseMessage}</FilePathAwareMessageResponse>
+        </FileViewerContext.Provider>
+      </QueryClientProvider>,
+    );
+    return client;
+  }
+
+  it("gets the menu where the session has a PR on that host", async () => {
+    renderEnterpriseChat([
+      {
+        url: "https://git.example.com/acme/app/pull/3",
+        host: "git.example.com",
+        provider: "github",
+      },
+    ]);
+    await openMenu(screen.getByRole("link", { name: /the enterprise fix/ }));
+    expect(menuItem("Link to this session")).toBeVisible();
+  });
+
+  it("gets the menu for a bare #N resolved from the session's stored Enterprise PR", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(pullRequestInfoQueryKey("conv_1"), {
+      prs: [
+        {
+          url: ENTERPRISE_PR,
+          host: "git.example.com",
+          repository: "acme/app",
+          number: 5,
+          provider: "github",
+          relationship: "attached",
+        },
+      ],
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <FileViewerContext.Provider value={VIEWERS.conv_1}>
+          <FilePathAwareMessageResponse linkPullRequestRefs>
+            Fixed in #5.
+          </FilePathAwareMessageResponse>
+        </FileViewerContext.Provider>
+      </QueryClientProvider>,
+    );
+    const link = await screen.findByRole("link", { name: /#5/ });
+    expect(link).toHaveAttribute("href", ENTERPRISE_PR);
+    await openMenu(link);
+    expect(menuItem("Link to this session")).toBeVisible();
+  });
+
+  it("gets the menu for each number of a PRs 5 and 7 mention, linked or by its repo's range", async () => {
+    state.stored = [
+      {
+        url: ENTERPRISE_PR,
+        host: "git.example.com",
+        repository: "acme/app",
+        number: 5,
+        relationship: "attached",
+      },
+    ];
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(pullRequestInfoQueryKey("conv_1"), {
+      prs: [
+        {
+          url: ENTERPRISE_PR,
+          host: "git.example.com",
+          repository: "acme/app",
+          number: 5,
+          provider: "github",
+          relationship: "attached",
+        },
+      ],
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <PullRequestLinkHost />
+        <FileViewerContext.Provider value={VIEWERS.conv_1}>
+          <FilePathAwareMessageResponse linkPullRequestRefs>
+            Fixed in PRs 5 and 7.
+          </FilePathAwareMessageResponse>
+        </FileViewerContext.Provider>
+      </QueryClientProvider>,
+    );
+    const linked = await screen.findByRole("link", { name: "5" });
+    expect(linked).toHaveAttribute("href", ENTERPRISE_PR);
+    const nearby = screen.getByRole("link", { name: "7" });
+    expect(nearby).toHaveAttribute("href", "https://git.example.com/acme/app/pull/7");
+    await openMenu(linked);
+    expect(menuItem("Link to this session")).toHaveAttribute("aria-disabled", "true");
+    fireEvent.keyDown(screen.getByTestId("chat-pull-request-link-menu"), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByTestId("chat-pull-request-link-menu")).toBeNull());
+    await openMenu(nearby);
+    expect(menuItem("Link to this session")).not.toHaveAttribute("aria-disabled");
+  });
+
+  it("keeps the platform's menu on a host the session has no PR on", () => {
+    renderEnterpriseChat([
+      {
+        url: "https://git.example.com/acme/app/pull/3",
+        host: "git.example.com",
+        provider: "github",
+      },
+    ]);
+    expect(fireEvent.contextMenu(screen.getByRole("link", { name: /the other fix/ }))).toBe(true);
+    expect(screen.queryByTestId("chat-pull-request-link-menu")).toBeNull();
+  });
+
+  it("doesn't take a host for GitHub when the session's PR there is another provider's", () => {
+    renderEnterpriseChat([
+      {
+        url: "https://git.example.com/acme/app/pull/3",
+        host: "git.example.com",
+        provider: "gitlab",
+      },
+    ]);
+    expect(fireEvent.contextMenu(screen.getByRole("link", { name: /the enterprise fix/ }))).toBe(
+      true,
+    );
+    expect(screen.queryByTestId("chat-pull-request-link-menu")).toBeNull();
+  });
+
+  it("keeps the platform's menu while the session's PRs aren't read yet", () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <FileViewerContext.Provider value={VIEWERS.conv_1}>
+          <FilePathAwareMessageResponse>{enterpriseMessage}</FilePathAwareMessageResponse>
+        </FileViewerContext.Provider>
+      </QueryClientProvider>,
+    );
+    expect(fireEvent.contextMenu(screen.getByRole("link", { name: /the enterprise fix/ }))).toBe(
+      true,
+    );
+    // Reading the hosts started no read of its own.
+    expect(
+      client.getQueryCache().find({ queryKey: pullRequestInfoQueryKey("conv_1") })?.state
+        .fetchStatus ?? "idle",
+    ).toBe("idle");
+  });
+});
+
 describe("a focused chat PR link in ⌘K", () => {
+  it("keeps the same target while the reply around it streams in", () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const chat = (text: string) => (
+      <QueryClientProvider client={client}>
+        <FileViewerContext.Provider value={VIEWERS.conv_1}>
+          <FilePathAwareMessageResponse>{text}</FilePathAwareMessageResponse>
+        </FileViewerContext.Provider>
+      </QueryClientProvider>
+    );
+    const view = render(chat(MESSAGE));
+    act(() => githubLink().focus());
+    const focused = focusedPullRequestLinkStore.getState().target;
+    expect(focused?.url).toBe(GITHUB_PR);
+    let updates = 0;
+    const unsubscribe = focusedPullRequestLinkStore.subscribe(() => {
+      updates += 1;
+    });
+    try {
+      view.rerender(chat(`${MESSAGE} More text is streaming`));
+      view.rerender(chat(`${MESSAGE} More text is streaming in.`));
+    } finally {
+      unsubscribe();
+    }
+    expect(updates).toBe(0);
+    expect(focusedPullRequestLinkStore.getState().target).toBe(focused);
+  });
+
   const linkCommand = () =>
     registeredPaletteCommands().find((command) => command.label === "Link #12 to this session");
 
@@ -512,6 +735,7 @@ describe("a focused chat PR link in ⌘K", () => {
     act(() => linkCommand()!.run());
     await waitFor(() => expect(showToast).toHaveBeenCalledWith("Linked acme/app#12"));
     expect(state.attach).toHaveBeenCalledWith(GITHUB_PR);
+    expect(state.attachedThrough).toEqual(["conv_1"]);
   });
 
   it("greys the command out with the menu's reason", async () => {
