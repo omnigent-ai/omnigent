@@ -851,12 +851,14 @@ def create_scheduled_tasks_router(
         permission_mode: str | None,
         execution_target: str = "connected_host",
         continues_session: bool = False,
+        joins_session_sandbox: bool = False,
     ) -> tuple[Agent, str | None, str | None, str | None]:
         """Validate inputs that scheduled tasks persist into future sessions.
 
         A task that continues a session (*continues_session*) and selects no
         permission mode wakes it in the session's own mode, even one that skips
-        approval.
+        approval. A reminder that *joins_session_sandbox* starts no sandbox, so
+        the checks for starting one are skipped.
 
         Workspace is always optional. When it is unset the canonical workspace
         persists as ``None`` and the fire path defaults it to the launch host's
@@ -890,6 +892,8 @@ def create_scheduled_tasks_router(
             agent_cache=agent_cache,
             continues_session=continues_session,
         )
+        if joins_session_sandbox:
+            return agent, None, validated_model, validated_effort
         if execution_target == "managed_sandbox":
             sandbox_config = getattr(request.app.state, "sandbox_config", None)
             if sandbox_config is None or not sandbox_config.managed_launch_supported:
@@ -1096,6 +1100,37 @@ def create_scheduled_tasks_router(
         raise OmnigentError(
             f"cannot continue this session: {reason}", code=ErrorCode.INVALID_INPUT
         )
+
+    async def _reminder_session_sandbox(
+        request: Request, body: CreateScheduledTaskRequest, owner: str
+    ) -> str | None:
+        """The sandbox host a new reminder joins: the one its owned session runs in.
+
+        ``None`` for any other task, a reminder that pins its own target, host or
+        workspace, or a session the owner does not own or that runs outside a sandbox.
+        """
+        if (
+            body.kind != "reminder"
+            or body.session_id is None
+            or body.host_id is not None
+            or body.workspace is not None
+            or body.base_branch is not None
+            or (
+                "execution_target" in body.model_fields_set
+                and body.execution_target != "managed_sandbox"
+            )
+        ):
+            return None
+        if permission_store is not None and not await asyncio.to_thread(
+            permission_store.check_access, owner, body.session_id, LEVEL_OWNER
+        ):
+            return None
+        conv = await asyncio.to_thread(conversation_store.get_conversation, body.session_id)
+        host_store = getattr(request.app.state, "host_store", None)
+        if conv is None or conv.host_id is None or host_store is None:
+            return None
+        host = await asyncio.to_thread(host_store.get_host, conv.host_id)
+        return conv.host_id if host is not None and host.sandbox_provider is not None else None
 
     def _require_mcp_services_fit_session(
         request: Request, session: Conversation, services: tuple[str, ...]
@@ -1617,6 +1652,9 @@ def create_scheduled_tasks_router(
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         timezone = await asyncio.to_thread(_resolve_create_timezone, body, store, owner_id)
         permission_mode = validate_scheduled_permission_mode(body.permission_mode)
+        # A reminder runs where its session does, so one in a sandbox wakes that sandbox.
+        joined_sandbox = await _reminder_session_sandbox(request, body, owner)
+        execution_target = "managed_sandbox" if joined_sandbox else body.execution_target
         agent, workspace, model_override, reasoning_effort = await _validate_launch_inputs(
             request,
             owner=owner,
@@ -1626,8 +1664,9 @@ def create_scheduled_tasks_router(
             model_override=body.model_override,
             reasoning_effort=body.reasoning_effort,
             permission_mode=permission_mode,
-            execution_target=body.execution_target,
+            execution_target=execution_target,
             continues_session=body.session_id is not None,
+            joins_session_sandbox=joined_sandbox is not None,
         )
         if workflow is not None:
             prompt = await _workflow_run_message(agent, workflow, body.workflow_details or "")
@@ -1640,12 +1679,12 @@ def create_scheduled_tasks_router(
         # Known before the task exists, since a sandbox session must run on the
         # sandbox host derived from it.
         async with _allocated_task_id(owner_id, body.name) as task_id:
-            host_id = body.host_id
+            host_id = joined_sandbox or body.host_id
             source: Conversation | None = None
             source_up_to = ""
             carry = False
             mcp_services = await _validated_mcp_services(
-                request, body.mcp_services, agent, owner, body.execution_target
+                request, body.mcp_services, agent, owner, execution_target, joined_sandbox
             )
             if body.session_id is not None:
                 # A picked session keeps the agent it runs, so the task takes no copy.
@@ -1663,16 +1702,17 @@ def create_scheduled_tasks_router(
                         created_at=0,
                         workspace=workspace,
                         base_branch=body.base_branch,
-                        host_id=body.host_id,
-                        execution_target=body.execution_target,
+                        host_id=host_id,
+                        execution_target=execution_target,
                         permission_mode=permission_mode,
                         session_mode=body.session_mode,
                         session_id=body.session_id,
+                        kind=body.kind,
                     ),
                 )
                 _require_mcp_services_fit_session(request, picked, mcp_services)
                 # The session cannot move, so the task routes every run to its host.
-                if host_id is None and body.execution_target != "managed_sandbox":
+                if host_id is None and execution_target != "managed_sandbox":
                     host_id = picked.host_id
             else:
                 if body.source_session_id is not None:
@@ -1729,7 +1769,7 @@ def create_scheduled_tasks_router(
                     base_branch=body.base_branch,
                     host_id=host_id,
                     project_id=project_id,
-                    execution_target=body.execution_target,
+                    execution_target=execution_target,
                     first_run_at=body.first_run_at,
                     kind=body.kind,
                     # A clone of a paused automation stays paused, so it can't run unasked.

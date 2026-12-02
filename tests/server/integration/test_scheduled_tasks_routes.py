@@ -959,6 +959,48 @@ async def test_the_reminder_tools_request_continues_its_session(
 
 
 @pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
+@pytest.mark.parametrize("execution_target", [None, "managed_sandbox"])
+async def test_a_reminder_in_a_sandbox_session_runs_in_that_sandbox(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, execution_target: str | None
+) -> None:
+    from omnigent.server.scheduled.schedule import occurrence_host_id, scheduled_trigger_key
+    from omnigent.stores.host_store import HostStore
+
+    # A task that starts a sandbox needs a default profile here; a reminder starts none.
+    auth_app.state.sandbox_config = _sandbox_deployment(manages_profiles=True)
+    sandbox = "5f0c4a3e2d1b4c6a8e9f0a1b2c3d4e5f"
+    HostStore(db_uri).reserve_sandbox_host(
+        host_id=sandbox, name="sandbox", user_id="alice@example.com", provider="company"
+    )
+    session_id = _owned_session(db_uri, host_id=sandbox, workspace="/sandbox/ws")
+    rule, fire_at = _one_time_rule_in(hours=2)
+    # sys_reminder_set leaves the target out.
+    target = {} if execution_target is None else {"execution_target": execution_target}
+    resp = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json={
+            "name": "Reminder: check CI",
+            "prompt": "check CI",
+            "rrule": rule,
+            "timezone": "UTC",
+            "agent_id": builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME),
+            "session_mode": "continue",
+            "session_id": session_id,
+            "kind": "reminder",
+            "first_run_at": fire_at,
+            **target,
+        },
+        headers=_headers(),
+    )
+    assert resp.status_code == 200, resp.text
+    task = SqlAlchemyScheduledTaskStore(db_uri).get(resp.json()["id"])
+    assert task is not None
+    assert (task.execution_target, task.host_id) == ("managed_sandbox", sandbox)
+    # Its run goes to the replica holding the session's sandbox.
+    assert occurrence_host_id(task, scheduled_trigger_key(fire_at)) == sandbox
+
+
+@pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
 async def test_the_list_leaves_reminders_out_until_an_edit_makes_one_an_automation(
     auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
 ) -> None:
