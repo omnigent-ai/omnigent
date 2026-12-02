@@ -88,7 +88,12 @@ class _Run:
             self.stopped = True
         return self.stopped
 
-    def batch(self, work: Callable[[], int | beta_store.PurgeBatch]) -> int:
+    def batch(
+        self,
+        work: Callable[[], int | beta_store.PurgeBatch],
+        *,
+        state: dict[str, Any] | None = None,
+    ) -> int:
         """Run one batch unless the run has stopped; returns its row count, 0 once stopped."""
         if self.out_of_time():
             return 0
@@ -104,7 +109,7 @@ class _Run:
         stopped = self.slow(started)
         if isinstance(result, beta_store.PurgeBatch):
             # Save committed page progress even when this batch ends the run.
-            renewed = self.renew({"cursor": result.cursor})
+            renewed = self.renew(state if state is not None else {"cursor": result.cursor})
         else:
             renewed = None if stopped else self.renew()
         if not stopped and renewed is not None and count >= beta_store.DELETE_BATCH:
@@ -166,7 +171,8 @@ def run_sweep(
 
     Each page of projects is checked against ``projects``. The cursor is saved in the
     lease once a page's projects are cleared, so the next run resumes there; a
-    finished walk starts over. Returns how many rows the run deleted.
+    finished walk starts over. A separate primary-key walk removes orphaned queue
+    rows, including projects with no documents or events. Returns rows deleted.
 
     :param holder: This worker's identity, unique per process, e.g. ``"host:pid"``.
     """
@@ -197,7 +203,7 @@ def run_sweep(
             if not valid:
                 _logger.warning("Restarting beta lease sweep: cursor has an invalid shape")
                 cursor = None
-        while not run.out_of_time():
+        while state.get("projects_complete") is not True and not run.out_of_time():
             started = monotonic()
             missing, cursor = store.deleted_projects(cursor)
             if run.slow(started):
@@ -206,9 +212,19 @@ def run_sweep(
                 with workspace_scope(workspace):
                     while run.batch(partial(store.delete_project, project)):
                         pass
-            if run.stopped or run.renew({"cursor": cursor}) is None or cursor is None:
+            if run.stopped:
+                break
+            state["cursor"] = cursor
+            if cursor is None:
+                state["projects_complete"] = True
+            if run.renew(state) is None or cursor is None:
                 break
             sleep(pacing.pause_seconds)
+        while state.get("projects_complete") is True and not run.out_of_time():
+            run.batch(partial(store.sweep_queue, state), state=state)
+            if state.get("queue_complete"):
+                run.renew({"cursor": None})
+                break
     finally:
         run.finish()
     return run.deleted
