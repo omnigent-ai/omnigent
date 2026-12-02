@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+import threading
 import uuid
 from collections.abc import Iterator
 from typing import Any
@@ -16,9 +18,11 @@ from omnigent.factory.ticket_store import (
     NOTIFICATION_PENDING,
     NOTIFICATION_QUEUED,
     NOTIFICATION_SKIPPED,
+    NOTIFICATION_STATES,
     EventActor,
     SqlAlchemyProjectTicketStore,
     TicketEventCapError,
+    TicketSession,
     TicketStoreError,
     TicketValueTooLargeError,
 )
@@ -53,6 +57,64 @@ def _pages(fetch: Any) -> list[list[Any]]:
         if page.next_cursor is None:
             return pages
         cursor = page.next_cursor
+
+
+@contextlib.contextmanager
+def _statements(store: SqlAlchemyProjectTicketStore) -> Iterator[list[str]]:
+    """Record every SQL statement the store sends while the block runs."""
+    statements: list[str] = []
+
+    def record(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        statements.append(statement)
+
+    sa.event.listen(store._engine, "before_cursor_execute", record)
+    try:
+        yield statements
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", record)
+
+
+def _selects(statements: list[str]) -> list[str]:
+    return [
+        statement for statement in statements if statement.lstrip().upper().startswith("SELECT")
+    ]
+
+
+def _link_from_two_threads(
+    store: SqlAlchemyProjectTicketStore, project: str, ticket_id: str, session_id: str
+) -> list[Any]:
+    """Link one new session from two threads, holding each after its link lookup.
+
+    Without the ticket's lock, both lookups find nothing and both threads insert. With
+    it, the second thread waits on the lock, so the first gives up waiting and goes on.
+    """
+    looked_up = threading.Barrier(2, timeout=1)
+    results: list[Any] = []
+
+    def hold(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        if "FROM project_ticket_sessions" in statement and "FOR UPDATE" in statement:
+            with contextlib.suppress(threading.BrokenBarrierError):
+                looked_up.wait()
+
+    def link(involvement: str | None) -> None:
+        try:
+            with workspace_scope(0):
+                results.append(
+                    store.link_session(project, ticket_id, session_id, involvement=involvement)
+                )
+        except Exception as exc:
+            results.append(exc)
+
+    threads = [threading.Thread(target=link, args=(note,)) for note in ("Reviewed", None)]
+    sa.event.listen(store._engine, "after_cursor_execute", hold)
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+    finally:
+        sa.event.remove(store._engine, "after_cursor_execute", hold)
+    return results
 
 
 def test_a_new_ticket_starts_with_its_created_event(
@@ -100,6 +162,13 @@ def test_tickets_list_newest_first_per_project_and_stage_in_bounded_pages(
     assert len(store.list_tickets(project, limit=10_000).items) == 7
     with pytest.raises(TicketStoreError):
         store.list_tickets(project, limit=0)
+
+
+def test_a_page_limit_is_clamped_to_its_maximum() -> None:
+    limits = (1, 99, 100, 101, 10_000)
+    assert [ticket_store._page_limit(limit, 100) for limit in limits] == [1, 99, 100, 100, 100]
+    with pytest.raises(TicketStoreError):
+        ticket_store._page_limit(0, 100)
 
 
 def test_an_update_changes_fields_and_records_an_event(
@@ -177,6 +246,27 @@ def test_oversized_values_are_refused(store: SqlAlchemyProjectTicketStore, proje
     with pytest.raises(TicketStoreError):
         store.update_ticket(project, ticket.id, actor=PERSON, related_ids=[uuid.uuid4().hex] * 33)
 
+    # A short id next to a valid one is refused, not packed into the valid id's bytes.
+    malformed = ["abcd", uuid.uuid4().hex]
+    with pytest.raises(TicketStoreError, match="related ticket is not an id"):
+        store.create_ticket(
+            project,
+            title="Bad",
+            description="",
+            stage_id="open",
+            actor=PERSON,
+            related_ids=malformed,
+        )
+    with pytest.raises(TicketStoreError, match="related ticket is not an id"):
+        store.update_ticket(project, ticket.id, actor=PERSON, related_ids=malformed)
+    with pytest.raises(TicketStoreError, match="session is not an id"):
+        store.link_session(project, ticket.id, "abcd")
+    assert store.get_ticket(project, "abcd") is None
+    assert [listed.id for listed in store.list_tickets(project).items] == [ticket.id]
+    assert [event.kind for event in store.list_events(project, ticket.id).items] == ["created"]
+    outbox = store.pending_notifications(tuple(NOTIFICATION_STATES)).items
+    assert [event.ticket_id for event in outbox] == [ticket.id]
+
 
 def test_tickets_are_scoped_to_their_workspace(
     store: SqlAlchemyProjectTicketStore, project: str
@@ -238,12 +328,46 @@ def test_the_delivery_outbox_reads_states_across_workspaces_in_key_order(
     assert [event.id for page in pages for event in page] == [event.id for event in expected]
 
     first = expected[0]
-    assert store.set_notification_state(
-        first, NOTIFICATION_SKIPPED, expected=NOTIFICATION_QUEUED
-    ) is (first.notification_state == NOTIFICATION_QUEUED)
+    assert first.notification_state == NOTIFICATION_PENDING
+    # A matching expected state moves the event; a stale one then leaves it in place.
+    assert (
+        store.set_notification_state(first, NOTIFICATION_QUEUED, expected=NOTIFICATION_PENDING)
+        is True
+    )
+    assert (
+        store.set_notification_state(first, NOTIFICATION_SKIPPED, expected=NOTIFICATION_PENDING)
+        is False
+    )
+    queued = store.pending_notifications((NOTIFICATION_QUEUED,)).items
+    assert [event.notification_state for event in queued if event.id == first.id] == [
+        NOTIFICATION_QUEUED
+    ]
     assert store.set_notification_state(first, NOTIFICATION_SKIPPED) is True
     remaining = store.pending_notifications(wanted).items
     assert first.id not in {event.id for event in remaining} and len(remaining) == 3
+
+    # States outside the fixed set are refused before any query, on reads and writes.
+    with _statements(store) as statements:
+        for refused in (
+            lambda: store.pending_notifications((NOTIFICATION_PENDING, 99)),
+            lambda: store.set_notification_state(first, 99),
+            lambda: store.set_notification_state(first, NOTIFICATION_QUEUED, expected=-1),
+            lambda: store.append_event(
+                first.project_id,
+                first.ticket_id,
+                kind="comment",
+                payload={},
+                actor=PERSON,
+                notification_state=99,
+            ),
+        ):
+            with pytest.raises(TicketStoreError, match="unknown notification state"):
+                refused()
+    assert statements == []
+    # Each supported state costs one query, however often it repeats.
+    with _statements(store) as statements:
+        store.pending_notifications(tuple(NOTIFICATION_STATES) * 3, limit=1)
+    assert len(_selects(statements)) == len(NOTIFICATION_STATES)
 
 
 def test_sessions_link_once_and_page_by_session_id(
@@ -262,6 +386,22 @@ def test_sessions_link_once_and_page_by_session_id(
     assert store.unlink_session(project, ticket.id, sessions[1]) is False
     assert store.link_session(project, uuid.uuid4().hex, sessions[0]) is None
 
+    # Two threads link the same new session at once; both succeed and one link is stored.
+    # SQLite runs one writer at a time, so only PostgreSQL can put both at the same point.
+    if store._dialect == "postgresql":
+        raced = uuid.uuid4().hex
+        results = _link_from_two_threads(store, project, ticket.id, raced)
+        assert len(results) == 2 and all(isinstance(result, TicketSession) for result in results)
+        stored = [
+            linked
+            for page in _pages(
+                lambda after: store.ticket_sessions(project, ticket.id, after=after)
+            )
+            for linked in page
+            if linked.session_id == raced
+        ]
+        assert [linked.involvement for linked in stored] == ["Reviewed"]
+
 
 def test_deletes_remove_activity_in_bounded_batches(
     store: SqlAlchemyProjectTicketStore, project: str, monkeypatch: pytest.MonkeyPatch, db_uri: str
@@ -273,8 +413,37 @@ def test_deletes_remove_activity_in_bounded_batches(
     store.link_session(project, ticket.id, uuid.uuid4().hex)
     other = _create(store, project, "Other")
 
+    # Writers that run after the sweeps add rows that only the locked final pass removes.
+    # With a batch of two, the three events take that pass twice.
+    sweep = store._delete_children
+    swept: list[Any] = []
+
+    def sweep_then_write(model: Any, order: Any, key: Any) -> None:
+        sweep(model, order, key)
+        swept.append(model)
+        if len(swept) == len(ticket_store._CHILDREN):
+            for _ in range(3):
+                store.append_event(
+                    project,
+                    ticket.id,
+                    kind="comment",
+                    payload={},
+                    actor=PERSON,
+                    notification_state=NOTIFICATION_QUEUED,
+                )
+            store.link_session(project, ticket.id, uuid.uuid4().hex)
+
+    monkeypatch.setattr(store, "_delete_children", sweep_then_write)
     assert store.delete_ticket(project, ticket.id) is True
+    assert len(swept) == len(ticket_store._CHILDREN)
     assert store.get_ticket(project, ticket.id) is None
+    assert store.list_events(project, ticket.id).items == []
+    assert store.ticket_sessions(project, ticket.id).items == []
+    outbox = store.pending_notifications(tuple(NOTIFICATION_STATES)).items
+    assert [event.ticket_id for event in outbox] == [other.id]
+    # A writer that comes after the delete finds no ticket.
+    assert store.append_event(project, ticket.id, kind="comment", payload={}, actor=PERSON) is None
+    assert store.link_session(project, ticket.id, uuid.uuid4().hex) is None
     assert store.list_events(project, ticket.id).items == []
     assert store.ticket_sessions(project, ticket.id).items == []
     assert store.delete_ticket(project, ticket.id) is False
@@ -286,23 +455,17 @@ def test_deletes_remove_activity_in_bounded_batches(
 def test_every_listing_query_is_limited(store: SqlAlchemyProjectTicketStore, project: str) -> None:
     """Each read either names a full primary key or carries a LIMIT."""
     ticket = _create(store, project, "Bounded")
-    statements: list[str] = []
-
-    def record(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
-        if statement.lstrip().upper().startswith("SELECT"):
-            statements.append(statement)
-
-    engine = store._engine
-    sa.event.listen(engine, "before_cursor_execute", record)
-    try:
+    with _statements(store) as statements:
         store.list_tickets(project, stage_id="open")
         store.list_events(project, ticket.id)
         store.latest_event(project, ticket.id, "created")
         store.ticket_sessions(project, ticket.id)
-        store.pending_notifications((NOTIFICATION_PENDING, NOTIFICATION_QUEUED))
-    finally:
-        sa.event.remove(engine, "before_cursor_execute", record)
-    assert statements and all("LIMIT" in statement.upper() for statement in statements)
+    with _statements(store) as outbox:
+        store.pending_notifications((NOTIFICATION_PENDING, NOTIFICATION_QUEUED) * 10)
+    selects = _selects(statements) + _selects(outbox)
+    assert selects and all("LIMIT" in statement.upper() for statement in selects)
+    # The outbox runs one query per distinct state, however often a state repeats.
+    assert len(_selects(outbox)) == 2
 
 
 @pytest.fixture(autouse=True)
