@@ -413,7 +413,7 @@ the header menu), and each place is a separate entry point.
   shows the spaces linked to it as tabs, and **New → Space** adds one; with it
   off none of this appears. A tab can fill the screen, leaving only the space
   and its **Open session** button. Opening a space from inside the app (the
-  Space page, its pin under **Space** in the sidebar, an in-app link) fills the
+  Space page, its pin under **Spaces** in the sidebar, an in-app link) fills the
   screen and leaves the sidebar as it was; loading a space's link fresh fills
   the screen with the sidebar collapsed. A space action that needs a session
   keeps the space full screen: it goes to the linked session, or opens the
