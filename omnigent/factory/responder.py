@@ -11,9 +11,8 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 
-from omnigent.factory.instructions import WRAPPER_TAGS
+from omnigent.factory.instructions import WRAPPER_TAGS, defuse_tags
 from omnigent.factory.ticket_store import Ticket
-from omnigent.runtime.instructions_notice import defuse_tags
 
 #: Why a session gets a person's comment.
 MENTIONED = "They @mentioned you."
@@ -87,4 +86,32 @@ def comment_turn(ticket: Ticket, author: str | None, text: str, why: str) -> str
         f"{person} commented on ticket `{ticket.id}`. {why}\n\n"
         f"{fenced('TICKET_COMMENT', f'Ticket comment from {person}', _ticket_text(ticket, text))}"
         f"\n\nOnly you were asked to answer it. {_REPLY}"
+    )
+
+
+def review_turn(ticket: Ticket, stage_name: str) -> str:
+    """The turn the Reviewer gets when a ticket moves into the review stage."""
+    description = _ticket_text(ticket, ticket.description or "(no description)")
+    return (
+        f"Ticket `{ticket.id}` moved into {stage_name}, so it's yours to review.\n\n"
+        f"{fenced('TICKET', 'The ticket as people wrote it', description)}\n\n"
+        "Read it and its activity with omnigent_factory__ticket_get and "
+        "omnigent_factory__ticket_events, review the work it hands over, and post your "
+        "findings as one comment with omnigent_factory__ticket_comment."
+    )
+
+
+def relay_turn(ticket: Ticket, author_session_id: str, text: str, *, to_reviewer: bool) -> str:
+    """The turn that passes an agent's comment on a ticket in review to the other side."""
+    role = "the ticket's worker" if to_reviewer else "the Reviewer"
+    then = (
+        "Re-review what it points to and post your findings."
+        if to_reviewer
+        else "Address what it raises, then say on the ticket what changed."
+    )
+    source = f"Ticket comment from session {author_session_id}"
+    return (
+        f"Session `{author_session_id}`, {role}, commented on ticket `{ticket.id}`, which is "
+        f"in review.\n\n{fenced('TICKET_COMMENT', source, _ticket_text(ticket, text))}\n\n"
+        f"{then} Reply with omnigent_factory__ticket_comment."
     )

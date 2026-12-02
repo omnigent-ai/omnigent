@@ -29,7 +29,7 @@ from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.signoffs import KINDS
 from omnigent.factory.tools import TOOLS
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
-from omnigent.stores.project_store.access import OwnerOnlyProjectAccessProvider
+from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
 TEXTS = {
@@ -204,7 +204,7 @@ def runtime(db_uri: str, flag: dict[str, bool]) -> Iterator[FactoryRuntime]:
     factory = FactoryRuntime(
         db_uri,
         enabled_for=lambda _owner: flag["on"],
-        access_provider=OwnerOnlyProjectAccessProvider(),
+        access_provider=DefaultProjectAccessProvider(),
     )
     yield factory
     factory.close()

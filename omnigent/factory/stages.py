@@ -39,6 +39,10 @@ STAGES_MAX = 20
 STAGE_EDIT_TICKET_MAX = 500
 #: Largest document as stored, JSON-escaped, so it always fits the project's config.
 STAGES_MAX_STORED = 20_000
+#: The setting in ``projects.config.factory`` that names the stage whose tickets go to
+#: the project's Reviewer, and the stage used when it names none.
+REVIEW_STAGE_SETTING = "review_stage"
+DEFAULT_REVIEW_STAGE_ID = "code_review"
 
 StageId = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_-]*$")]
 StageColor = Literal["gray", "blue", "purple", "pink", "red", "orange", "amber", "green"]
@@ -177,6 +181,14 @@ def project_stages(settings: Mapping[str, Any]) -> Stages:
     """
     document = settings.get(STAGES_SETTING)
     return default_stages() if document is None else validate_stages(document)
+
+
+def review_stage(settings: Mapping[str, Any], stages: Stages) -> Stage | None:
+    """The stage whose tickets go to the project's Reviewer: the one *settings* name,
+    else ``code_review``. ``None`` when the project has neither stage."""
+    chosen = settings.get(REVIEW_STAGE_SETTING)
+    stage = stages.get(chosen) if isinstance(chosen, str) else None
+    return stage or stages.get(DEFAULT_REVIEW_STAGE_ID)
 
 
 def stage_change(before: Stages, document: object, moves: Mapping[str, str]) -> StageChange:

@@ -47,6 +47,7 @@ from omnigent.factory.identity_store import (
     retired_identities,
 )
 from omnigent.factory.stages import (
+    REVIEW_STAGE_SETTING,
     STAGE_EDIT_TICKET_MAX,
     STAGES_SETTING,
     Stages,
@@ -90,6 +91,7 @@ SETTINGS_KEYS: frozenset[str] = frozenset(
         ROUTER_SETTING,
         REVIEWER_SETTING,
         RETIRED_SETTING,
+        REVIEW_STAGE_SETTING,
     }
 )
 #: Largest mandate, in UTF-8 bytes.
@@ -101,6 +103,7 @@ PROJECT_MANDATE_MAX_STORED = 40_000
 #: Most projects whose Lead may read one project's board.
 MAX_BOARD_READERS = 20
 _PROJECT_ID = re.compile(r"^[0-9a-f]{32}$")
+_STAGE_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 
 
 def factory_settings(config: Mapping[str, Any]) -> dict[str, Any]:
@@ -192,6 +195,8 @@ def _checked(key: str, value: object, project_id: str) -> object:
         return validate_mandate(value)
     if key == "board_readers":
         return validate_board_readers(value, project_id)
+    if key == REVIEW_STAGE_SETTING and not (isinstance(value, str) and _STAGE_ID.fullmatch(value)):
+        raise _invalid("review_stage must be a stage id")
     return value
 
 

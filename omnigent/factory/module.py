@@ -24,7 +24,7 @@ from omnigent.factory.access import (
     require_project,
 )
 from omnigent.factory.project_settings import factory_settings, factory_turned_on
-from omnigent.factory.stages import STAGES_MAX, Stage, project_stages
+from omnigent.factory.stages import STAGES_MAX, Stage, project_stages, review_stage
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.projects import shared_project_response
@@ -49,6 +49,7 @@ class FactorySettingsChange(BaseModel):
 
     mandate: str | None = None
     board_readers: list[str] | None = Field(default=None, max_length=MAX_LEVELS_BATCH)
+    review_stage: str | None = Field(default=None, max_length=64)
 
 
 class StageEdit(BaseModel):
@@ -65,11 +66,14 @@ def settings_view(project: Project, caller: FactoryCaller) -> dict[str, Any]:
     owner-only board readers."""
     settings = factory_settings(project.config)
     mandate = settings.get("mandate")
+    stages = project_stages(settings)
+    reviewed = review_stage(settings, stages)
     view: dict[str, Any] = {
         "project_id": project.id,
         "enabled": factory_turned_on(project.config),
         "mandate": mandate if isinstance(mandate, str) else "",
-        "stages": project_stages(settings).document(),
+        "stages": stages.document(),
+        "review_stage": reviewed.id if reviewed is not None else None,
         "permission_level": caller.level,
     }
     if caller.is_owner:
@@ -136,7 +140,8 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     async def update_factory_settings(
         request: Request, body: FactorySettingsChange, caller: person
     ) -> dict[str, Any]:
-        """Change the mandate (Manager or owner) or board readers (owner), in person."""
+        """Change the mandate (Manager or owner), or the board readers or review stage
+        (owner), in person."""
         changes = body.model_dump(exclude_unset=True)
         if not changes:
             return settings_view(caller.project, caller)

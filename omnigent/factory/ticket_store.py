@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import StatementError
 from sqlalchemy.orm import Session
 
@@ -710,6 +710,34 @@ class SqlAlchemyProjectTicketStore:
         with self._session("list_recent_ticket_events") as session:
             return [_event(row) for row in session.execute(stmt).scalars()]
 
+    def awaiting_worker(self, project_id: str, ticket_id: str) -> bool:
+        """Whether a person's comment on the ticket was handed to a worker that hasn't
+        answered it yet; one range scan of ``ix_project_ticket_events_notification``."""
+        key = self._ticket_key(project_id, ticket_id)
+        if key is None:
+            return False
+        with self._session("select_ticket_awaiting_worker") as session:
+            found = session.execute(
+                select(SqlProjectTicketEvent.id).where(*_awaiting_filter(key)).limit(1)
+            ).first()
+        return found is not None
+
+    def settle_awaiting(self, project_id: str, ticket_id: str) -> int:
+        """Mark the ticket's comments that wait on a worker as answered; returns how many."""
+        key = self._ticket_key(project_id, ticket_id)
+        if key is None:
+            return 0
+
+        def write(session: Session) -> int:
+            result = session.execute(
+                update(SqlProjectTicketEvent)
+                .where(*_awaiting_filter(key))
+                .values(notification_state=NOTIFICATION_QUEUED)
+            )
+            return int(getattr(result, "rowcount", 0) or 0)
+
+        return run_write_transaction(self._session_immediate, "settle_ticket_awaiting", write)
+
     def pending_notifications(
         self,
         states: Sequence[int],
@@ -1039,6 +1067,16 @@ def _latest_event_query(key: tuple[int, str, str], kind: str) -> Any:
         )
         .order_by(SqlProjectTicketEvent.position.desc(), SqlProjectTicketEvent.id.desc())
         .limit(1)
+    )
+
+
+def _awaiting_filter(key: tuple[int, str, str]) -> tuple[Any, ...]:
+    workspace_id, project, ticket = key
+    return (
+        SqlProjectTicketEvent.notification_state == NOTIFICATION_AWAITING_WORKER,
+        SqlProjectTicketEvent.workspace_id == workspace_id,
+        SqlProjectTicketEvent.project_id == project,
+        SqlProjectTicketEvent.ticket_id == ticket,
     )
 
 
