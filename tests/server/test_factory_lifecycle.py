@@ -210,6 +210,9 @@ async def test_deleting_a_factory_project_removes_its_data_first(
         app.state.factory.identities.create_identity(
             project.id, actor_user_id=project.user_id, name="Concurrent identity"
         )
+        SqlProjectShareProvider(db_uri).grant(
+            project, "concurrent@example.test", LEVEL_EDIT, actor=cast(str, project.user_id)
+        )
         return complete
 
     with monkeypatch.context() as patch:

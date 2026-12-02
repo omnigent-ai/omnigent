@@ -369,12 +369,18 @@ class SqlAlchemyProjectStore(ProjectStore):
                 return False
             if FACTORY_CONFIG_KEY in decode_config(row.config):
                 from omnigent.factory.identity_store import delete_project_identities_batch
+                from omnigent.factory.share_provider import delete_project_shares_batch
                 from omnigent.factory.ticket_store import DELETE_BATCH
 
-                # Identity writers hold this same parent lock until their inserts commit.
+                # Factory writers hold this same parent lock until their inserts commit.
                 if delete_project_identities_batch(session, project_id) == DELETE_BATCH:
                     raise OmnigentError(
                         "Project identity cleanup is incomplete; try deleting it again",
+                        code=ErrorCode.CONFLICT,
+                    )
+                if delete_project_shares_batch(session, project_id) == DELETE_BATCH:
+                    raise OmnigentError(
+                        "Project share cleanup is incomplete; try deleting it again",
                         code=ErrorCode.CONFLICT,
                     )
             session.delete(row)
