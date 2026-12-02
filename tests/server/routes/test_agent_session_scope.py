@@ -130,21 +130,25 @@ async def test_with_factory_on_a_runner_token_call_without_a_source_header_is_sc
     assert own.status_code == 200, own.text
     assert alice["other_session"] not in _listed(await client.get(_LIST, headers=token_only))
 
+    store = SqlAlchemyConversationStore(db_uri)
+    source = store.get_conversation(alice["agent"][ORCHESTRATION_SOURCE_HEADER])
+    configured = await client.patch(
+        f"/v1/projects/{source.project_id}",
+        headers=_as_user(ALICE),
+        json={"config": {"workspace": "/project-default", "git": {"base": "main"}}},
+    )
+    assert configured.status_code == 200, configured.text
+    created = await client.post(
+        "/v1/sessions", headers=token_only, json={"agent_id": source.agent_id}
+    )
+    assert created.status_code == 201, created.text
+    saved = store.get_conversation(created.json()["id"])
+    assert saved.project_id == source.project_id
+    assert saved.workspace != "/project-default"
+    assert saved.git_branch is None
 
-def _token_only(headers: dict[str, str]) -> dict[str, str]:
-    return {key: value for key, value in headers.items() if key != ORCHESTRATION_SOURCE_HEADER}
-
-
-async def test_with_factory_on_a_multi_project_runner_reaches_its_hosted_sessions(
-    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
-) -> None:
-    """Infrastructure retains hosted access; other targets satisfy every origin."""
-    _set_factory(multi_user_app, True)
-    client = multi_user_client
-    alice = await _alice_with_two_projects(client, db_uri)
     # Alice's runner also hosts her session in the other project.
     _bind_runner(db_uri, alice["other_session"])
-    token_only = _token_only(alice["agent"])
 
     filed = {alice["own_session"], alice["other_child"]}
     for session_id in filed:
@@ -158,6 +162,10 @@ async def test_with_factory_on_a_multi_project_runner_reaches_its_hosted_session
     assert alice["other_session"] in seen
     own = await client.get(f"/v1/sessions/{alice['own_session']}", headers=alice["agent"])
     assert own.status_code == 200, own.text
+
+
+def _token_only(headers: dict[str, str]) -> dict[str, str]:
+    return {key: value for key, value in headers.items() if key != ORCHESTRATION_SOURCE_HEADER}
 
 
 async def test_with_factory_on_a_token_for_an_overflowing_runner_reaches_only_unfiled_sessions(
