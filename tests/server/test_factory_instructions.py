@@ -18,6 +18,7 @@ from fastapi import FastAPI
 from omnigent.entities import Conversation
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.instructions import (
+    UNTRUSTED_INPUT_NOTICE,
     FactoryInstructionsProvider,
     identity_block,
     mandate_block,
@@ -135,8 +136,12 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
     envelope = json.loads(body)[SESSION_INIT_PAYLOAD_KEY]
     text = envelope.pop("session_instructions", None)
     assert envelope == json.loads(unregistered)[SESSION_INIT_PAYLOAD_KEY]
-    expected = (
-        f"{mandate_block('Ship weekly.')}\n\n{identity_block('Reviewer', 'Review every PR.')}"
+    expected = "\n\n".join(
+        (
+            UNTRUSTED_INPUT_NOTICE,
+            mandate_block("Ship weekly."),
+            identity_block("Reviewer", "Review every PR."),
+        )
     )
     assert text == {"no-factory": None, "flag-off": "", "factory": expected}[server]
     if server == "flag-off":
