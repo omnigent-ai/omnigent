@@ -83,6 +83,7 @@ from omnigent.harness_plugins import (
 )
 from omnigent.harnesses.codex_native.side_chat import is_side_chat_child
 from omnigent.host.frames import RUNNER_LOG_TAIL_HEADING
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native.failure_telemetry import (
@@ -9182,7 +9183,7 @@ async def _emit_server_routing_decision(
         data=parsed_data,
     )
     try:
-        persisted = await asyncio.to_thread(conversation_store.append, session_id, [routing_item])
+        persisted = await to_thread_joined(conversation_store.append, session_id, [routing_item])
         persisted_id: str | None = persisted[0].id if persisted else None
     except Exception:  # noqa: BLE001
         _logger.exception(
