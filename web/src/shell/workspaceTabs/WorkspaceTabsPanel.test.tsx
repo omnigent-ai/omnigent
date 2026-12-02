@@ -2989,10 +2989,13 @@ describe("a tab shown as a pane", () => {
     expect(placeViews.latest.get("changes:")?.active).toBe(true);
     const diffsCommands = () =>
       registeredPaletteCommands().filter((command) => command.label === "Stub Diffs Command");
+    // The view this run reached: the command must answer each run, not repeat an earlier one.
     const runDiffsCommand = () => {
       const offered = diffsCommands();
       expect(offered).toHaveLength(1);
+      const before = placeViews.ran.length;
       act(() => void offered[0].run());
+      expect(placeViews.ran).toHaveLength(before + 1);
       return placeViews.ran.at(-1);
     };
 
