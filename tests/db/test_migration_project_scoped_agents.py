@@ -24,7 +24,10 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlAgent, Uuid16
-from omnigent.db.utils import _build_alembic_config, clear_engine_cache, get_or_create_engine
+from omnigent.db.utils import clear_engine_cache, get_or_create_engine
+from tests.db.test_migration_scheduled_tasks import (
+    _migrate_on_one_connection,
+)
 from tests.db.test_migration_scheduled_tasks import (
     dispatch_migration_engine as dispatch_migration_engine,
 )
@@ -83,10 +86,7 @@ _PREVIOUS_SCHEMA = pytest.mark.parametrize(
 
 
 def _migrate(engine: Engine, step: Any, target: str) -> None:
-    # Alembic opens its own connection, so PostgreSQL's CONCURRENTLY index build can
-    # leave the transaction it needs to run outside of.
-    engine.dispose()
-    step(_build_alembic_config(engine.url.render_as_string(hide_password=False)), target)
+    _migrate_on_one_connection(engine, target, downgrade=step is command.downgrade)
 
 
 def _schema(engine: Engine) -> dict[str, Any]:

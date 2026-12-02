@@ -180,6 +180,8 @@ def test_retry_after_failure_between_steps(
     start, target = (_PREVIOUS, _REVISION) if upgrading else (_REVISION, _PREVIOUS)
     _migrate(db_uri, engine, command.downgrade, _PREVIOUS)
     _migrate(db_uri, engine, command.upgrade, start)
+    if not upgrading:
+        _hide_old_index(engine)
     original_create = op.create_index
     cockroach = engine.dialect.name == "cockroachdb"
     created = False
@@ -275,6 +277,12 @@ def test_postgres_rebuilds_an_invalid_concurrent_index(db_uri: str, engine: Engi
         ("agents", "ix_agents_owner_project_created", "b6331f2646e7", "84d572255c16"),
         (_TABLE, _NEW_INDEX, _REVISION, _PREVIOUS),
         ("beta_factory_docs", "ix_beta_factory_docs_oldest", "c4e8a136d702", _REVISION),
+        (
+            "project_ticket_sessions",
+            "ix_project_ticket_sessions_created",
+            "e65ac7910b42",
+            "c4e8a136d702",
+        ),
     ],
 )
 def test_postgres_recovery_and_downgrade_preserve_a_shadow_index(
