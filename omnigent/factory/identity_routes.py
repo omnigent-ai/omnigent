@@ -101,7 +101,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         *args: Any,
         **kwargs: Any,
     ) -> Any:
-        factory = factory_for(request, caller.user_id)
+        factory = factory_for(request, caller.project.user_id)
         return await asyncio.to_thread(action, factory, caller, *args, **kwargs)
 
     @router.get(identities_path)

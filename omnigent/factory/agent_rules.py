@@ -7,7 +7,8 @@ way session create reads a spec's own launch settings.
 
 from __future__ import annotations
 
-from typing import Protocol
+from collections.abc import Mapping
+from typing import Any, Protocol
 
 from omnigent.entities import Agent
 from omnigent.errors import ErrorCode, OmnigentError
@@ -105,3 +106,20 @@ def require_spec_keeps_approval(
     if spec_skips_approval(sub_spec):
         raise _invalid(f"The {sub_agent} opts into skipping approval, so {whose} can't run it")
     return sub_spec
+
+
+def role_spec_launch_args(
+    spec: AgentSpec, labels: Mapping[str, Any], launch_args: object, whose: str
+) -> list[str] | None:
+    """Validate an uploaded role spec and metadata before any placement side effects."""
+    from omnigent.factory.role_launch import (
+        require_role_labels,
+        require_role_launch_flags,
+        role_permission_args,
+    )
+    from omnigent.server.routes._sessions.helpers import _spec_harness
+
+    require_spec_keeps_approval(spec, whose)
+    require_role_labels(labels)
+    require_role_launch_flags(launch_args)
+    return role_permission_args(_spec_harness(spec), spec.executor.config.get("permission_mode"))

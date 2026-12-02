@@ -1,7 +1,7 @@
 """Factory's HTTP routes, mounted on every server and refused with 404 while gated off.
 
 Each route passes :func:`omnigent.factory.access.require_project` (or, for routes
-without a project, :func:`omnigent.factory.access.factory_for`) as a dependency, so
+without a project, :func:`omnigent.factory.access.available_factory`) as a dependency, so
 the gate answers before the request body is read. The routes are kept out of the
 public API reference while Factory is in beta.
 """
@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from omnigent.factory.access import (
     FactoryAccess,
     FactoryCaller,
+    available_factory,
     factory_for,
     not_found,
     require_project,
@@ -112,7 +113,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     @router.get("/projects/{project_id}/factory")
     async def get_factory_settings(request: Request, caller: reader) -> dict[str, Any]:
         """The project's Factory settings."""
-        factory = factory_for(request, caller.user_id)
+        factory = factory_for(request, caller.project.user_id)
         return await asyncio.to_thread(
             settings_view, factory.settings.snapshot(caller.project), caller
         )
@@ -123,7 +124,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
 
         Turning it on creates the project's Lead. Turning it off keeps the data.
         """
-        factory = factory_for(request, caller.user_id)
+        factory = factory_for(request, caller.project.user_id)
         project = await asyncio.to_thread(
             factory.settings.update,
             caller.project.id,
@@ -140,7 +141,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     ) -> dict[str, Any]:
         """Change the mandate (Manager or owner) or board readers (owner), in person."""
         changes = body.model_dump(exclude_unset=True)
-        factory = factory_for(request, caller.user_id)
+        factory = factory_for(request, caller.project.user_id)
         if not changes:
             return await asyncio.to_thread(
                 settings_view, factory.settings.snapshot(caller.project), caller
@@ -159,7 +160,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     @router.put("/projects/{project_id}/factory/stages")
     async def edit_stages(request: Request, body: StageEdit, caller: editor) -> dict[str, Any]:
         """Replace the project's stages, moving removed stages' tickets (Editor or more)."""
-        factory = factory_for(request, caller.user_id)
+        factory = factory_for(request, caller.project.user_id)
         await asyncio.to_thread(
             factory.require_coordination, caller.source_session_id, "Editing stages"
         )
@@ -183,7 +184,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     ) -> dict[str, Any]:
         """Factory projects others share with the caller, one page at a time."""
         user_id = require_user(request, access.auth_provider)
-        factory = factory_for(request, user_id)
+        factory = available_factory(request)
         shared, cursor = await asyncio.to_thread(
             factory.shared_projects_page, user_id, after=after, limit=limit
         )

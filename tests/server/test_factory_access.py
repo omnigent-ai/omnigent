@@ -175,7 +175,7 @@ async def test_gated_off_sharing_asks_no_provider_and_runs_no_factory_query(
 
         listing = await client.get("/v1/projects", headers=AS_BOB)
     assert listing.json()["data"] == []
-    # Only a caller Factory is on for asks which projects are shared with them.
+    # Shared discovery runs unless Factory is globally disabled.
     assert [name for name, _ in provider.calls] == (["shared_with_me"] if features else [])
 
 
@@ -188,10 +188,16 @@ async def test_gated_off_sharing_asks_no_provider_and_runs_no_factory_query(
         (LEVEL_MANAGE, LEVEL_EDIT),
     ],
 )
+@pytest.mark.parametrize("visitor_enabled", [False, True])
 async def test_a_project_grant_gives_its_session_level_until_the_project_turns_off(
-    runtime_init: None, db_uri: str, tmp_path: Path, granted: int, expected: int
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    granted: int,
+    expected: int,
+    visitor_enabled: bool,
 ) -> None:
-    enabled_users = {ALICE, BOB}
+    enabled_users = {ALICE, BOB} if visitor_enabled else {ALICE}
 
     class PerUserFlags(FeatureFlags):
         def enabled(self, feature: Feature) -> bool:
@@ -210,6 +216,43 @@ async def test_a_project_grant_gives_its_session_level_until_the_project_turns_o
         )
 
         assert await _level(client, session_id) == expected
+        factory_url = f"/v1/projects/{project_id}/factory"
+        settings = await client.get(factory_url, headers=AS_BOB)
+        assert settings.status_code == 200, settings.text
+        assert settings.json()["permission_level"] == granted
+        assert (await client.get(f"/v1/projects/{project_id}", headers=AS_BOB)).status_code == 200
+        assert (
+            await client.get(f"/v1/projects/{project_id}/identities", headers=AS_BOB)
+        ).status_code == 200
+        listing = (await client.get("/v1/projects", headers=AS_BOB)).json()
+        assert [item["id"] for item in listing["shared_projects"]] == [project_id]
+        shared = (await client.get("/v1/factory/shared-projects", headers=AS_BOB)).json()
+        assert [item["id"] for item in shared["data"]] == [project_id]
+        edited = await client.put(
+            f"{factory_url}/stages",
+            json={"stages": settings.json()["stages"]["stages"]},
+            headers=AS_BOB,
+        )
+        assert edited.status_code == (403 if granted == LEVEL_READ else 200), edited.text
+        mandate = await client.patch(
+            f"{factory_url}/settings", json={"mandate": "Ship weekly."}, headers=AS_BOB
+        )
+        assert mandate.status_code == (200 if granted == LEVEL_MANAGE else 403), mandate.text
+        assert (
+            await client.put(factory_url, json={"enabled": True}, headers=AS_BOB)
+        ).status_code == 404
+        if not visitor_enabled:
+            own_project = await client.post(
+                "/v1/projects", json={"name": "Personal project"}, headers=AS_BOB
+            )
+            assert own_project.status_code == 200
+            assert (
+                await client.put(
+                    f"/v1/projects/{own_project.json()['id']}/factory",
+                    json={"enabled": True},
+                    headers=AS_BOB,
+                )
+            ).status_code == 404
         with project_session_access_scope(app.state.factory):
             allowed = [
                 check_session_access(BOB, target, required, permissions, conversations)
@@ -221,6 +264,14 @@ async def test_a_project_grant_gives_its_session_level_until_the_project_turns_o
 
         enabled_users.remove(ALICE)
         assert await _level(client, session_id) is None
+        assert (await client.get(factory_url, headers=AS_BOB)).status_code == 404
+        assert (await client.get(f"/v1/projects/{project_id}", headers=AS_BOB)).status_code == 404
+        assert (await client.get("/v1/factory/shared-projects", headers=AS_BOB)).json()[
+            "data"
+        ] == []
+        assert (
+            await client.put(factory_url, json={"enabled": True}, headers=AS_ALICE)
+        ).status_code == 404
         app.state.permission_store.grant(BOB, session_id, LEVEL_READ)
         assert await _level(client, session_id) == LEVEL_READ
         app.state.permission_store.revoke(BOB, session_id)

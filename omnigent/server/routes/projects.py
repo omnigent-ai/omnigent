@@ -65,9 +65,9 @@ def shared_project_response(project: Project, level: int) -> dict[str, Any]:
 async def _shared_projects(
     request: Request, user_id: str | None, project_ids: list[str] | None = None
 ) -> list[dict[str, Any]]:
-    """Factory projects shared with the caller; none unless Factory is on for them."""
+    """Factory projects shared with the caller, gated by each project owner."""
     factory = getattr(request.app.state, "factory", None)
-    if factory is None or not factory.enabled_for(user_id):
+    if factory is None or not factory.may_be_enabled():
         return []
     shared = await asyncio.to_thread(factory.shared_projects, user_id, project_ids)
     return [shared_project_response(project, level) for project, level in shared]

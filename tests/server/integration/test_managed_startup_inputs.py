@@ -1827,6 +1827,63 @@ async def test_confirmed_native_submission_is_not_failed_by_its_receipt_watch(
     ]
 
 
+@pytest.mark.parametrize("failed_reads", [False, True])
+async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, failed_reads: bool
+) -> None:
+    from types import SimpleNamespace
+
+    from omnigent.server import startup_inputs
+
+    env = startup_env
+    session_id = await _create(env, initial_input=None)
+    conversation = env.conv_store.get_conversation(session_id)
+    assert conversation is not None
+    startup = env.app.state.startup_inputs
+    tunnels = Mock()
+    tunnels.get.return_value = object()
+    monkeypatch.setattr(env.app.state, "tunnel_registry", tunnels)
+    delays: list[float] = []
+
+    def read_page(*_: Any, **__: Any) -> list[Any]:
+        if len(delays) < 8:
+            if failed_reads:
+                raise RuntimeError("temporarily unavailable")
+            return []
+        if len(delays) == 8:
+            return [conversation] * 32
+        return [conversation] if len(delays) == 9 else []
+
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+        if len(delays) == 11:
+            tunnels.get.return_value = None
+        await asyncio.sleep(0)
+
+    reads = Mock(side_effect=read_page)
+    deliver = AsyncMock(return_value=True)
+    monkeypatch.setattr(env.conv_store, "list_conversations_by_runner_id", reads)
+    monkeypatch.setattr(startup, "drains_here", Mock(return_value=True))
+    monkeypatch.setattr(startup_inputs, "restore_pending_inputs", AsyncMock())
+    monkeypatch.setattr(
+        startup, "has_undelivered", AsyncMock(side_effect=lambda _: len(delays) == 9)
+    )
+    monkeypatch.setattr(startup, "deliver_pending", deliver)
+    monkeypatch.setattr(
+        startup_inputs, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": sleep})
+    )
+    startup.runner_changed(env.app, "runner-recovery")
+    [(_, worker)] = startup._runner_workers.values()
+    await asyncio.wait_for(worker, timeout=5)
+
+    assert delays == [0.5, 1, 2, 4, 8, 16, 30, 30, 0.25, 0.25, 0.5]
+    assert reads.call_count == len(delays)
+    assert reads.call_args_list[9].kwargs["after"] == conversation.id
+    assert reads.call_args_list[10].kwargs["after"] is None
+    deliver.assert_awaited_once_with(env.app, conversation.id, conversation)
+    assert not startup._runner_workers
+
+
 async def test_waking_a_host_worker_sets_its_event(startup_env: _Env) -> None:
     env = startup_env
     host_id = uuid4().hex
