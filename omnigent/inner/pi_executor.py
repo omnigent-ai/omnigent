@@ -45,7 +45,6 @@ import os
 import pathlib
 import re
 import secrets
-import shlex
 import shutil
 import signal
 import tempfile
@@ -57,6 +56,7 @@ from importlib.resources import files
 from typing import Any, NotRequired, Protocol, TypeAlias, TypedDict, cast
 from urllib.parse import urlparse as _urlparse
 
+from omnigent.command_text import quote_argument
 from omnigent.databricks_ai_gateway import PI_AGENT, gateway_attribution_headers, is_ug_route
 from omnigent.debug_logging import debug_event
 from omnigent.harnesses.pi_native.credentials import (
@@ -2750,7 +2750,7 @@ class PiExecutor(Executor):
             assert models_json is not None
             auth_client = _write_gateway_auth_client(tmp_dir, tool_server_port, tool_server_token)
             for provider in models_json["providers"].values():
-                provider["apiKey"] = f"!node {shlex.quote(str(auth_client))}"
+                provider["apiKey"] = f"!node {quote_argument(str(auth_client))}"
             models_path = os.path.join(tmp_dir, "models.json")
             with open(models_path, "w") as f:
                 json.dump(models_json, f)
