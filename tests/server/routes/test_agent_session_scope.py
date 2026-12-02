@@ -6,6 +6,8 @@ as before, and the scope runs no queries.
 
 from __future__ import annotations
 
+import asyncio
+import json
 from types import SimpleNamespace
 from typing import Any
 
@@ -183,6 +185,52 @@ async def test_with_factory_on_an_agent_reaches_only_its_own_project_and_unfiled
                 path, headers=_as_user(ALICE), params={"descendants": str(descendants).lower()}
             )
         ) == set(children.values())
+
+    from omnigent.runtime import session_stream
+    from omnigent.server.routes.sessions import routes_events
+    from tests.server.integration.test_sessions_permissions import _end_stream_via_close
+
+    # The snapshot filters before preview reads; live deltas use the same policy.
+    monkeypatch.setattr(
+        routes_events, "_child_session_summaries_from_conversations", record_summaries
+    )
+    conversations.set_runner_id(parent.id, None)
+    for headers, expected in (
+        (agent, {children[parent.project_id]}),
+        (_as_user(ALICE), set(children.values())),
+    ):
+        summarized.clear()
+        stream = asyncio.create_task(
+            client.get(f"/v1/sessions/{parent.id}/stream", headers=headers)
+        )
+        try:
+            for _ in range(200):
+                if set(summarized) == expected:
+                    break
+                await asyncio.sleep(0.01)
+            assert set(summarized) == expected
+            for child_id in children.values():
+                session_stream.publish(
+                    parent.id,
+                    {
+                        "type": "session.child_session.updated",
+                        "conversation_id": parent.id,
+                        "child_session_id": child_id,
+                        "child": {"id": child_id, "status": "idle"},
+                    },
+                )
+            response = await _end_stream_via_close(parent.id, stream)
+            assert response.status_code == 200, response.text
+            updates = [
+                json.loads(line[6:])
+                for line in response.text.splitlines()
+                if line.startswith("data: {") and "session.child_session.updated" in line
+            ]
+            assert len(updates) == 2 * len(expected)
+            assert {update["child_session_id"] for update in updates} == expected
+        finally:
+            stream.cancel()
+            await asyncio.gather(stream, return_exceptions=True)
 
 
 async def test_with_factory_on_a_runner_token_call_without_a_source_header_is_scoped_too(

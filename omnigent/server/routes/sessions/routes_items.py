@@ -23,7 +23,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
-from omnigent.server.agent_session_scope import agent_scope_enabled
+from omnigent.server.agent_session_scope import agent_scope_enabled, visible_sessions
 from omnigent.server.auth import (
     LEVEL_OWNER,
     LEVEL_READ,
@@ -102,15 +102,6 @@ def register_items_routes(
     liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None = None,
 ) -> None:
     """Register the items routes on router."""
-
-    async def _visible_children(request: Request, rows: list[Conversation]) -> list[Conversation]:
-        """Apply each child's effective project scope before reading its content."""
-        if not agent_scope_enabled(request):
-            return rows
-        hidden = await asyncio.to_thread(
-            request.app.state.agent_session_scope.hidden_ids, request, rows
-        )
-        return [row for row in rows if row.id not in hidden]
 
     async def _may_settle_children(
         user_id: str | None, parent: Conversation, displayed_level: int | None
@@ -409,7 +400,7 @@ def register_items_routes(
             sort_by="created_at",
             title=title_filter,
         )
-        visible = await _visible_children(request, page.data)
+        visible = await visible_sessions(request, page.data)
         await _settle_children(request, visible, may_settle)
         data = await _child_session_summaries_from_conversations(
             visible,
@@ -494,7 +485,7 @@ def register_items_routes(
                 raise StaleCursorError(after)
             start = position + 1
         window = ordered[start : start + limit]
-        visible = await _visible_children(request, window)
+        visible = await visible_sessions(request, window)
         await _settle_children(request, visible, may_settle)
         summaries = await _child_session_summaries_from_conversations(
             visible, parent.id, conversation_store, parent_ids=parent_ids
