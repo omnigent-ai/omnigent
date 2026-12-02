@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import threading
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
@@ -33,6 +34,7 @@ from omnigent.host.frames import (
     HostCreateWorktreeFrame,
     HostHelloFrame,
     HostLaunchRunnerFrame,
+    HostListWorktreesFrame,
     HostRemoveWorktreeFrame,
     HostStatFrame,
     decode_host_frame,
@@ -43,6 +45,7 @@ from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.host_registry import HostConnection
 from omnigent.server.routes import hosts as hosts_routes
+from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
 from omnigent.server.sharing_settings import SiblingSessionDestinations
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -53,7 +56,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from tests.budgets import budget
-from tests.server.helpers import create_test_agent
+from tests.server.helpers import build_agent_bundle, create_test_agent
 
 pytestmark = pytest.mark.asyncio
 
@@ -110,11 +113,14 @@ class _HostCapture:
     :param launch: ``host.launch_runner`` frames received.
     :param remove: ``host.remove_worktree`` frames received (a non-empty
         list proves the rollback path fired).
+    :param worktrees: Linked worktrees the host currently has, as listed
+        by ``host.list_worktrees``.
     """
 
     create: list[HostCreateWorktreeFrame] = field(default_factory=list)
     launch: list[HostLaunchRunnerFrame] = field(default_factory=list)
     remove: list[HostRemoveWorktreeFrame] = field(default_factory=list)
+    worktrees: list[dict[str, object]] = field(default_factory=list)
     create_started: asyncio.Event = field(default_factory=asyncio.Event)
     remove_started: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -131,8 +137,8 @@ async def register_host(
     """Yield a factory that registers a fake host with a replying drain.
 
     The drain answers ``host.stat`` (workspace validation passes),
-    ``host.create_worktree``, ``host.launch_runner``, and
-    ``host.remove_worktree`` — capturing each into a :class:`_HostCapture`.
+    ``host.create_worktree``, ``host.launch_runner``, ``host.list_worktrees``
+    and ``host.remove_worktree`` — capturing each into a :class:`_HostCapture`.
     Every drain is poisoned and awaited at teardown so no background task
     leaks into the next test's event loop.
 
@@ -141,8 +147,9 @@ async def register_host(
     :returns: Async iterator yielding a ``register`` factory. Kwargs:
         ``create_status`` (``"ok"``/``"failed"``), ``create_error``
         (host failure detail), ``launch_status``
-        (``"launched"``/``"failed"``). Returns the :class:`_HostCapture`
-        accumulating frames the host received.
+        (``"launched"``/``"failed"``, or ``"silent"`` for no reply),
+        ``remove_status`` (``"ok"``/``"failed"``). Returns the
+        :class:`_HostCapture` accumulating frames the host received.
     """
     conns: list[HostConnection] = []
     resolver_tasks: list[asyncio.Task[None]] = []
@@ -153,6 +160,7 @@ async def register_host(
         create_error: str | None = None,
         create_gate: asyncio.Event | None = None,
         launch_status: str = "launched",
+        remove_status: str = "ok",
         workspace: str | None = None,
     ) -> _HostCapture:
         HostStore(db_uri).upsert_on_connect(_HOST_ID, "wt-host", RESERVED_USER_LOCAL)
@@ -174,10 +182,14 @@ async def register_host(
                 return
             if create_status == "ok":
                 dirname = frame.branch_name.replace("/", "-")
+                worktree_path = f"{_SOURCE_REPO}-worktrees/{dirname}"
+                cap.worktrees.append(
+                    {"path": worktree_path, "branch": frame.branch_name, "is_main": False}
+                )
                 future.set_result(
                     {
                         "status": "ok",
-                        "worktree_path": f"{_SOURCE_REPO}-worktrees/{dirname}",
+                        "worktree_path": worktree_path,
                         "workspace": workspace,
                         "branch": frame.branch_name,
                         "error": None,
@@ -194,7 +206,7 @@ async def register_host(
                 )
 
         async def _drain() -> None:
-            """Answer stat/create/launch/remove frames; capture them."""
+            """Answer stat/create/launch/list/remove frames; capture them."""
             while True:
                 frame_text = await conn.outbound_queue.get()
                 if frame_text is None:
@@ -221,7 +233,7 @@ async def register_host(
                 elif isinstance(frame, HostLaunchRunnerFrame):
                     cap.launch.append(frame)
                     fut = conn.pending_launches.pop(frame.request_id, None)
-                    if fut is not None and not fut.done():
+                    if fut is not None and not fut.done() and launch_status != "silent":
                         fut.set_result(
                             {
                                 "status": launch_status,
@@ -231,12 +243,25 @@ async def register_host(
                                 "error": None if launch_status == "launched" else "boom",
                             }
                         )
+                elif isinstance(frame, HostListWorktreesFrame):
+                    fut = conn.pending_list_worktrees.pop(frame.request_id, None)
+                    if fut is not None and not fut.done():
+                        main = {"path": _SOURCE_REPO, "branch": "main", "is_main": True}
+                        fut.set_result({"status": "ok", "worktrees": [main, *cap.worktrees]})
                 elif isinstance(frame, HostRemoveWorktreeFrame):
                     cap.remove.append(frame)
                     cap.remove_started.set()
                     fut = conn.pending_remove_worktrees.pop(frame.request_id, None)
                     if fut is not None and not fut.done():
-                        fut.set_result({"status": "ok", "error": None})
+                        if remove_status == "ok":
+                            cap.worktrees = [
+                                tree
+                                for tree in cap.worktrees
+                                if tree["path"] != frame.worktree_path
+                            ]
+                            fut.set_result({"status": "ok", "error": None})
+                        else:
+                            fut.set_result({"status": "failed", "error": "worktree is locked"})
 
         conn._drain_task_for_test = asyncio.create_task(_drain())  # type: ignore[attr-defined]
         conns.append(conn)
@@ -715,6 +740,212 @@ async def test_launch_runner_rollback_preserves_existing_branch(
     assert conv is not None
     assert conv.runner_id is None
     assert conv.git_branch is None
+
+
+async def test_inline_create_launch_failure_removes_created_worktree(
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+) -> None:
+    """A New chat create whose host launch fails removes the worktree it made."""
+    cap = register_host(launch_status="failed")
+    agent = await create_test_agent(client, name="wt-inline-launch-fail-agent")
+
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": _SOURCE_REPO,
+            "git": {"branch_name": "feature/leak", "base_branch": "main"},
+        },
+    )
+
+    assert resp.status_code == 201, resp.text
+    assert len(cap.create) == 1
+    assert len(cap.launch) == 1
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(cap.remove_started.wait(), timeout=budget(5.0))
+    assert len(cap.remove) == 1, "the failed start left its new worktree on the host"
+    assert cap.remove[0].worktree_path == f"{_SOURCE_REPO}-worktrees/feature-leak"
+    assert cap.remove[0].delete_branch is True
+
+
+async def _create_in_new_worktree(
+    client: httpx.AsyncClient, agent_name: str, git: dict[str, object]
+) -> httpx.Response:
+    """POST a JSON create that makes a worktree on the fake host and launches there.
+
+    :param client: The test HTTP client.
+    :param agent_name: Agent to create for the session.
+    :param git: The create's ``git`` block, e.g. ``{"branch_name": "feature/x"}``.
+    :returns: The raw HTTP response.
+    """
+    agent = await create_test_agent(client, name=agent_name)
+    return await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "host_id": _HOST_ID, "workspace": _SOURCE_REPO, "git": git},
+    )
+
+
+def _binding(db_uri: str, session_id: str) -> tuple[str | None, str | None, str | None]:
+    """Read a session's stored ``(host_id, workspace, git_branch)``.
+
+    :param db_uri: SQLite database URI.
+    :param session_id: Session to read.
+    :returns: The stored host binding.
+    """
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+    assert conv is not None
+    return conv.host_id, conv.workspace, conv.git_branch
+
+
+@pytest.mark.parametrize("existing_branch", [False, True])
+async def test_inline_create_refused_launch_unbinds_removed_worktree(
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    existing_branch: bool,
+) -> None:
+    """Once the refused launch's worktree is gone, the session no longer points at it."""
+    cap = register_host(launch_status="failed")
+
+    resp = await _create_in_new_worktree(
+        client,
+        "wt-refused-unbind-agent",
+        {"branch_name": "feature/refused", "existing_branch": existing_branch},
+    )
+
+    assert resp.status_code == 201, resp.text
+    assert len(cap.remove) == 1
+    assert cap.remove[0].delete_branch is not existing_branch
+    assert cap.worktrees == []
+    body = resp.json()
+    assert (body["host_id"], body["runner_id"], body["workspace"], body["git_branch"]) == (
+        None,
+        None,
+        None,
+        None,
+    )
+    assert WORKTREE_ROOT_LABEL_KEY not in body["labels"]
+    assert _binding(db_uri, body["id"]) == (None, None, None)
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(body["id"])
+    assert conv is not None
+    assert conv.runner_id is None
+    assert WORKTREE_ROOT_LABEL_KEY not in conv.labels
+
+
+async def test_inline_create_keeps_worktree_when_launch_outcome_is_unknown(
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A launch that times out may still start on the host, so its worktree stays."""
+    monkeypatch.setattr(
+        "omnigent.server.routes._host_launch.resolve_launch_timeout_s", lambda: 0.05
+    )
+    cap = register_host(launch_status="silent")
+
+    resp = await _create_in_new_worktree(
+        client, "wt-launch-timeout-agent", {"branch_name": "feature/slow"}
+    )
+
+    assert resp.status_code == 201, resp.text
+    assert len(cap.launch) == 1
+    assert cap.remove == []
+    assert _binding(db_uri, resp.json()["id"]) == (
+        _HOST_ID,
+        f"{_SOURCE_REPO}-worktrees/feature-slow",
+        "feature/slow",
+    )
+
+
+async def test_inline_create_keeps_binding_until_worktree_is_removed(
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """A failed cleanup keeps the binding, so deleting the session can still remove it."""
+    cap = register_host(launch_status="failed", remove_status="failed")
+
+    resp = await _create_in_new_worktree(
+        client, "wt-cleanup-refused-agent", {"branch_name": "feature/locked"}
+    )
+
+    assert resp.status_code == 201, resp.text
+    session_id = resp.json()["id"]
+    worktree_path = f"{_SOURCE_REPO}-worktrees/feature-locked"
+    assert len(cap.remove) == 1
+    assert _binding(db_uri, session_id) == (_HOST_ID, worktree_path, "feature/locked")
+
+    delete = await client.delete(f"/v1/sessions/{session_id}?delete_branch=true")
+
+    assert delete.status_code == 200, delete.text
+    assert len(cap.remove) == 2
+    assert cap.remove[1].worktree_path == worktree_path
+    assert cap.remove[1].delete_branch is True
+
+
+async def test_inline_create_launch_failure_keeps_existing_worktree(
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """A worktree the user picked is theirs, so a failed launch never removes it."""
+    cap = register_host(launch_status="failed")
+    worktree_path = f"{_SOURCE_REPO}-worktrees/feature-mine"
+    agent = await create_test_agent(client, name="wt-existing-launch-fail-agent")
+
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": worktree_path,
+            "git": {"branch_name": "feature/mine", "existing_worktree": True},
+        },
+    )
+
+    assert resp.status_code == 201, resp.text
+    assert len(cap.launch) == 1
+    assert cap.remove == []
+    assert _binding(db_uri, resp.json()["id"]) == (_HOST_ID, worktree_path, "feature/mine")
+
+
+async def test_bundled_create_launch_failure_removes_created_worktree(
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """The bundle-upload create cleans up a refused launch's worktree too."""
+    cap = register_host(launch_status="failed")
+
+    resp = await client.post(
+        "/v1/sessions",
+        data={
+            "metadata": json.dumps(
+                {
+                    "host_id": _HOST_ID,
+                    "workspace": _SOURCE_REPO,
+                    "git": {"branch_name": "feature/bundled"},
+                }
+            )
+        },
+        files={
+            "bundle": (
+                "agent.tar.gz",
+                build_agent_bundle("wt-bundled-launch-fail-agent"),
+                "application/gzip",
+            )
+        },
+    )
+
+    assert resp.status_code == 201, resp.text
+    assert len(cap.launch) == 1
+    assert len(cap.remove) == 1
+    assert cap.remove[0].worktree_path == f"{_SOURCE_REPO}-worktrees/feature-bundled"
+    assert cap.remove[0].delete_branch is True
+    assert _binding(db_uri, resp.json()["session_id"]) == (None, None, None)
 
 
 @pytest.mark.parametrize("launch_status", ["launched", "failed"])

@@ -219,6 +219,7 @@ from omnigent.server.routes._sessions.helpers import (
     _publish_terminal_pending,
     _reject_reserved_cost_control_label_seed,
     _reject_server_reserved_label_seed,
+    _relaunch_locks,
     _remove_session_worktree_best_effort,
     _require_codex_approval_mode_forward,
     _require_collaboration_mode_forward,
@@ -1424,7 +1425,7 @@ def register_core_routes(
         workspace: str | None,
         harness: str | None,
         conversation: Conversation | None = None,
-    ) -> tuple[str, bool] | None:
+    ) -> tuple[str, bool, bool] | None:
         """
         Bind a just-created session to a caller-supplied host and launch.
 
@@ -1460,9 +1461,12 @@ def register_core_routes(
         :param conversation: Optional authoritative row already returned by
             session creation, used to avoid re-reading it during launch
             authorization. Its id must match ``session_id``.
-        :returns: ``(runner_id, launch_failed)`` after the bind, or
-            ``None`` when the server has no host registry/store wired
-            (minimal test wirings — nothing was attempted).
+        :returns: ``(runner_id, launch_failed, host_refused)`` after the
+            bind, or ``None`` when the server has no host registry/store
+            wired (minimal test wirings — nothing was attempted).
+            ``host_refused`` is set only when the host answered that the
+            launch failed; a timeout or unsent frame leaves the outcome
+            unknown, since the host may still start the runner.
         :raises OmnigentError: ``CONFLICT`` when a runner is already
             bound; ``INTERNAL_ERROR`` on a NULL workspace.
         :raises HTTPException: 403/404 from ``resolve_host_launch``.
@@ -1565,9 +1569,11 @@ def register_core_routes(
         )
         launch_timeout_s = resolve_launch_timeout_s()
         launch_result: HostLaunchResult
+        host_answered = False
         try:
             host_registry.send_text(conn, launch_frame)
             launch_result = await asyncio.wait_for(future, timeout=launch_timeout_s)
+            host_answered = True
         except ConnectionError as exc:
             launch_result = {"status": "failed", "error": str(exc)}
         except TimeoutError:
@@ -1604,7 +1610,95 @@ def register_core_routes(
                     error_phase=ErrorPhase.RUNNER_LAUNCH.value,
                 ),
             )
-        return runner_id, launch_failed
+        return runner_id, launch_failed, launch_failed and host_answered
+
+    async def _remove_worktree_of_refused_launch(
+        request: Request,
+        *,
+        session_id: str,
+        host_id: str,
+        runner_id: str,
+        workspace: str | None,
+        branch: str | None,
+        delete_branch: bool,
+    ) -> Conversation | None:
+        """
+        Remove the worktree a create made after its host refused to start the runner.
+
+        Holds the session's relaunch lock, so a message can't relaunch into the
+        directory meanwhile. The session is unbound only once the host confirms
+        the removal; otherwise it keeps its binding so delete or archive can
+        still remove the worktree later.
+
+        :param request: The create request (for ``app.state`` lookups).
+        :param session_id: The just-created session.
+        :param host_id: Host that refused the launch.
+        :param runner_id: The refused runner, still bound to the session.
+        :param workspace: The session's workspace inside the new worktree.
+        :param branch: The new worktree's branch.
+        :param delete_branch: Whether the branch was created for this session.
+        :returns: The unbound session, or ``None`` when it was left bound.
+        """
+        from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
+
+        if workspace is None or branch is None:
+            return None
+        lock = _relaunch_locks.setdefault(session_id, asyncio.Lock())
+        try:
+            async with lock:
+                current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+                if current is None or (current.host_id, current.runner_id, current.workspace) != (
+                    host_id,
+                    runner_id,
+                    workspace,
+                ):
+                    return None
+                if not await _remove_session_worktree_best_effort(
+                    host_id=host_id,
+                    worktree_path=workspace,
+                    branch=branch,
+                    delete_branch=delete_branch,
+                    host_registry=getattr(request.app.state, "host_registry", None),
+                    reason="launch-rollback",
+                    conversation_store=conversation_store,
+                    host_store=getattr(request.app.state, "host_store", None),
+                    exclude_conversation_id=session_id,
+                    expected_root_fingerprint=current.labels.get(WORKTREE_ROOT_LABEL_KEY),
+                ):
+                    return None
+                unbound = await asyncio.to_thread(
+                    conversation_store.clear_host_binding,
+                    session_id,
+                    expected_host_id=host_id,
+                    expected_runner_id=runner_id,
+                )
+        except Exception:  # the create already succeeded
+            _logger.warning(
+                "Could not remove the worktree of session %s after its launch failed",
+                session_id,
+                exc_info=True,
+            )
+            return None
+        if unbound.host_id is not None:
+            # A rebind that skips this replica's relaunch lock (another replica,
+            # a runner switch) can land while the directory is being removed.
+            _logger.warning(
+                "Session %s was rebound while its worktree %s was removed",
+                session_id,
+                workspace,
+            )
+            return None
+        try:
+            await asyncio.to_thread(
+                conversation_store.delete_label, session_id, WORKTREE_ROOT_LABEL_KEY
+            )
+        except Exception:  # a leftover root label on an unbound row is inert
+            _logger.warning(
+                "Could not clear the worktree root of unbound session %s",
+                session_id,
+                exc_info=True,
+            )
+        return unbound
 
     def _side_chat_allowed_sync(user_id: str | None, conversation: Conversation) -> bool:
         """Synchronous :func:`side_chat_allowed` for an already-read *conversation*."""
@@ -2138,15 +2232,38 @@ def register_core_routes(
                     conversation=conv,
                 )
             if launched is not None:
-                runner_id, launch_failed = launched
+                runner_id, launch_failed, host_refused = launched
                 if launch_failed and _terminal_first_create:
                     # The runner never booted, so its pending=False clear
                     # will never fire. Clear the spin-up flag here so a
                     # failed launch doesn't strand the Terminal-pill
                     # spinner. No-op when we never set it.
                     _publish_terminal_pending(resp.id, False)
-                resp.runner_id = runner_id
-                resp.host_id = launch_host_id
+                unbound = None
+                if (
+                    host_refused
+                    and resolved_body.git is not None
+                    and not resolved_body.git.existing_worktree
+                ):
+                    unbound = await await_joined(
+                        _remove_worktree_of_refused_launch(
+                            request,
+                            session_id=resp.id,
+                            host_id=launch_host_id,
+                            runner_id=runner_id,
+                            workspace=resp.workspace,
+                            branch=resp.git_branch,
+                            delete_branch=not resolved_body.git.existing_branch,
+                        )
+                    )
+                if unbound is None:
+                    resp.runner_id = runner_id
+                    resp.host_id = launch_host_id
+                else:
+                    from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
+
+                    resp.host_id = resp.workspace = resp.git_branch = None
+                    resp.labels.pop(WORKTREE_ROOT_LABEL_KEY, None)
 
         # Default-public grant only once every launch step has been accepted, so a
         # rejected request never leaves a public session behind. Sub-agent
@@ -2590,13 +2707,30 @@ def register_core_routes(
 
                 raw_harness = spec_harness(spec)
                 with creation_stage("create_host_launch_ms"):
-                    await _bind_and_launch_on_caller_host(
+                    launched = await _bind_and_launch_on_caller_host(
                         request,
                         user_id=user_id,
                         session_id=result.session_id,
                         host_id=parsed_metadata.host_id,
                         workspace=parsed_metadata.workspace,
                         harness=canonicalize_harness(raw_harness) or raw_harness,
+                    )
+                if (
+                    launched is not None
+                    and launched[2]
+                    and git_options is not None
+                    and created_worktree_path is not None
+                ):
+                    await await_joined(
+                        _remove_worktree_of_refused_launch(
+                            request,
+                            session_id=result.session_id,
+                            host_id=parsed_metadata.host_id,
+                            runner_id=launched[0],
+                            workspace=parsed_metadata.workspace,
+                            branch=git_branch,
+                            delete_branch=not git_options.existing_branch,
+                        )
                     )
             # Default-public grant only after the launch steps were accepted (see the
             # JSON path). Sub-agent children follow their parent's grants, whether or
