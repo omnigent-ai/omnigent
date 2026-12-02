@@ -2920,14 +2920,22 @@ class ProjectTicketStore:
             # activity line names it; the route has already checked who may change it.
             if body.owner_id is not None:
                 self._hand_over(session, project, row, actor, body.owner_id)
+            # Only a real edit changes the card's summary. A request that repeats current
+            # values, such as an agent's note re-adding a label, keeps the last summary.
+            summary: str | None = None
+            if target is not None and target.id != _stage_id(row):
+                summary = f"Moved to {target.name}"
+            elif any(
+                getattr(row, key) != value for key, value in changes.items() if key != "stage_id"
+            ):
+                summary = "Updated the ticket"
             for key, value in changes.items():
                 setattr(row, key, value)
             if target is not None:
                 row.status = LEGACY_STATUS_CODES.get(target.id, 2 if target.is_complete else 0)
             if changes:
-                row.latest_update = (
-                    f"Moved to {target.name}" if target is not None else "Updated the ticket"
-                )[:300]
+                if summary is not None:
+                    row.latest_update = summary[:300]
                 self._append(
                     session,
                     project,

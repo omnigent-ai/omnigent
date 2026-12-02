@@ -36,6 +36,33 @@ def board(db_uri):
     return ProjectTicketStore(db_uri), projects, project
 
 
+def test_only_a_real_edit_or_a_note_for_people_changes_the_card_summary(board):
+    tickets, _, project = board
+    agent = TicketActor("alice", uuid4().hex, uuid4().hex)
+    ticket = tickets.create(
+        project.id, CreateTicket(title="Card", labels=[{"key": "kind", "value": "fix"}]), agent
+    )
+
+    def update(**fields):
+        tickets.update(project.id, ticket["id"], UpdateTicket(**fields), agent)
+        return tickets.get(project.id, ticket["id"], user_id="alice")["latest_update"]
+
+    assert update(comment="Ready for you to try.", audience="human") == "Ready for you to try."
+    # An agent's note, alone or with values the ticket already has, keeps the summary.
+    assert update(comment="Ran the targeted tests.", audience="agents") == "Ready for you to try."
+    kept_label = update(
+        add_labels=[{"key": "kind", "value": "fix"}], comment="Kept the kind.", audience="agents"
+    )
+    assert kept_label == "Ready for you to try."
+    assert update(title="Card", stage_id="open") == "Ready for you to try."
+    # A real change, a note for people and a move each set it.
+    assert update(add_labels=[{"key": "kind", "value": "ux"}]) == "Updated the ticket"
+    assert update(comment="Back to you.", audience="human") == "Back to you."
+    assert update(stage_id="in_progress", comment="Started.", audience="agents").startswith(
+        "Moved to "
+    )
+
+
 def test_atomic_edits_and_append_only_outputs(board):
     tickets, _, project = board
     actor = TicketActor("alice", uuid4().hex, uuid4().hex)
