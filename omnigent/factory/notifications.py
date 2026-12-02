@@ -18,9 +18,9 @@ events are ``SKIPPED``, so they never fill a page. An event leaves ``PENDING`` o
 once, and a turn saved for it is keyed by the event and session, so a pass repeated
 after a crash, or on another server, delivers it once.
 
-The worker waits until a ticket write or a Factory session's turn end wakes it, then
-runs again while events it may still deliver are waiting. With Factory off nothing
-wakes it, so it reads nothing.
+The worker recovers pending events at startup and periodically, and ticket writes
+and turn ends wake it sooner. Every pass checks the deployment-wide gate before
+reading the outbox, so a disabled worker reads nothing.
 """
 
 from __future__ import annotations
@@ -113,7 +113,7 @@ def turn_level(runtime: FactoryRuntime, project: Project, actor: TurnActor) -> i
 
 class DeliverTurn(Protocol):
     """Save a user turn on a session that acts as *actor*, and start delivering it;
-    whether it will be delivered."""
+    whether it will be delivered. ``None`` means retry on the owning replica."""
 
     async def __call__(
         self,
@@ -123,7 +123,7 @@ class DeliverTurn(Protocol):
         actor: TurnActor,
         stable_id: str,
         automatic: str | None,
-    ) -> bool: ...
+    ) -> bool | None: ...
 
 
 def owner_account_scope(owner_id: str | None) -> AbstractContextManager[None]:
@@ -186,9 +186,11 @@ class FactoryNotifications:
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._stops: list[Callable[[], None]] = []
+        self._enabled: Callable[[], bool] = lambda: True
 
     def start(self, *, turn_end_enabled: Callable[[], bool]) -> None:
-        """Start waiting for wakes; *turn_end_enabled* is Factory's deployment-wide flag."""
+        """Recover pending work; *turn_end_enabled* is Factory's deployment-wide flag."""
+        self._enabled = turn_end_enabled
         self._loop = asyncio.get_running_loop()
         self._stops = [
             self._runtime.on_ticket_events(self.wake),
@@ -211,16 +213,14 @@ class FactoryNotifications:
                 await self._task
 
     async def _run(self) -> None:
-        again = False
         while True:
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._wake.wait(), RETRY_SECONDS if again else None)
-            self._wake.clear()
             try:
-                again = await self.run_pass()
+                await self.run_pass()
             except Exception:
                 _logger.exception("Could not deliver Factory ticket activity")
-                again = True
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._wake.wait(), RETRY_SECONDS)
+            self._wake.clear()
 
     async def run_pass(self) -> bool:
         """Settle up to :data:`PAGES_PER_PASS` pages of pending events.
@@ -229,6 +229,8 @@ class FactoryNotifications:
         """
         again = False
         for _ in range(PAGES_PER_PASS):
+            if not await asyncio.to_thread(self._enabled):
+                return False
             page = await asyncio.to_thread(
                 self._runtime.tickets.pending_notifications,
                 (NOTIFICATION_PENDING,),
@@ -298,17 +300,24 @@ class FactoryNotifications:
             )
             return NOTIFICATION_SKIPPED
         for tier in plan.tiers:
-            taken = [
-                delivery
-                for delivery in tier
-                if await self._deliver(
+            taken: list[_Delivery] = []
+            pending = False
+            for delivery in tier:
+                accepted = await self._deliver(
                     delivery.session,
                     delivery.text,
                     actor=actor,
                     stable_id=delivery_id(event, delivery.session.id),
                     automatic=plan.automatic,
                 )
-            ]
+                if accepted is None:
+                    pending = True
+                elif accepted:
+                    taken.append(delivery)
+            # Another replica may own a preferred responder or a mentioned role.
+            # Keep the event pending; stable delivery IDs deduplicate the accepted turns.
+            if pending:
+                return None
             if taken:
                 person = event.kind == "comment" and event.actor.session_id is None
                 worker = person and any(delivery.worker for delivery in taken)

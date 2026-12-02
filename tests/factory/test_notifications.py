@@ -4,6 +4,7 @@ delivery per event."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from dataclasses import dataclass
@@ -584,3 +585,77 @@ async def test_an_author_who_lost_access_has_the_event_skipped(
     assert board.sent.turns == []
     assert board.states(project, ticket) == [NOTIFICATION_SKIPPED]
     assert any("no longer has access" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recovery", ["startup", "idle"])
+async def test_pending_comments_recover_on_the_replica_owning_the_responder(
+    board: _Board, db_uri: str, monkeypatch: pytest.MonkeyPatch, recovery: str
+) -> None:
+    monkeypatch.setattr(notifications, "RETRY_SECONDS", 0.01)
+    project = board.project()
+    lead = board.lead(project)
+    responder = board.session(project)
+    ticket = board.ticket(project, responder)
+    other = _Board(db_uri)
+    delivered = asyncio.Event()
+    scanned = asyncio.Event()
+
+    async def remote(session: Any, text: str, **options: Any) -> bool | None:
+        if session.id == responder:
+            return None
+        return await board.sent(session, text, **options)
+
+    async def local(session: Any, text: str, **options: Any) -> bool:
+        accepted = await other.sent(session, text, **options)
+        delivered.set()
+        return accepted
+
+    writer = FactoryNotifications(board.factory, remote)
+    receiver = FactoryNotifications(other.factory, local)
+    original_pass = receiver.run_pass
+
+    async def scan() -> bool:
+        result = await original_pass()
+        scanned.set()
+        return result
+
+    monkeypatch.setattr(receiver, "run_pass", scan)
+    if recovery == "idle":
+        receiver.start(turn_end_enabled=lambda: True)
+        await asyncio.wait_for(scanned.wait(), 2)
+    board.comment(project, ticket, "Please continue")
+    assert await writer.run_pass()
+    assert board.states(project, ticket) == [NOTIFICATION_PENDING]
+    assert lead not in board.sent.to()
+    if recovery == "startup":
+        receiver.start(turn_end_enabled=lambda: True)
+    try:
+        await asyncio.wait_for(delivered.wait(), 2)
+        assert other.sent.to() == [responder]
+    finally:
+        await receiver.stop()
+        other.factory.close()
+
+
+@pytest.mark.asyncio
+async def test_background_recovery_reads_nothing_while_disabled(
+    board: _Board, db_uri: str
+) -> None:
+    from tests._helpers.statements import recorded_statements
+
+    checked = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def disabled() -> bool:
+        loop.call_soon_threadsafe(checked.set)
+        return False
+
+    with recorded_statements(db_uri) as statements:
+        board.worker.start(turn_end_enabled=disabled)
+        try:
+            await asyncio.wait_for(checked.wait(), 2)
+        finally:
+            await board.worker.stop()
+            board.factory.close()
+    assert statements == []

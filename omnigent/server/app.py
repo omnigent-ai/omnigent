@@ -2723,7 +2723,7 @@ def create_app(
             if app.state.factory is not None
             else None
         )
-        # Idle until a Factory ticket write or turn end wakes it; with Factory off, none does.
+        # Recover pending events across replicas, with every scan gated on Factory.
         factory_notifications = (
             FactoryNotifications(
                 app.state.factory, deliver_factory_turn, owner_scope=factory_owner_scope
@@ -2858,7 +2858,7 @@ def create_app(
         actor: TurnActor,
         stable_id: str,
         automatic: str | None,
-    ) -> bool:
+    ) -> bool | None:
         """Save a Factory turn that acts as *actor*; the tools read their level at each call."""
         if factory_inputs is None:
             return False

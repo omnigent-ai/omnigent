@@ -198,17 +198,22 @@ async def deliver_turn(
     user_id: str | None,
     stable_id: str,
     automatic: str | None = None,
-) -> bool:
+) -> bool | None:
     """Save *text* as the session's next user turn and start delivering it.
 
     Nothing is saved unless this server can deliver it now. A retry with the same
     *stable_id*, 32 lowercase hex characters, finds the turn saved before rather than
     adding another.
 
-    :returns: Whether the turn will be delivered.
+    :returns: Whether the turn will be delivered, or ``None`` to retry on its owning replica.
     """
     if not inputs.drains_here(app, conv):
-        return False
+        if conv.archived or conv.agent_id is None:
+            return False
+        saved = await asyncio.to_thread(inputs.conversations.get_item, conv.id, stable_id)
+        if saved is not None and saved.response_id != PENDING_INPUT_RESPONSE_ID:
+            return True
+        return None
     event = SessionEventInput(
         type="message",
         data={
@@ -225,7 +230,7 @@ async def deliver_turn(
         # The id names a turn saved by an earlier try, before its text changed.
         if exc.code != ErrorCode.CONFLICT:
             raise
-    return await inputs.deliver_pending(app, conv.id)
+    return True if await inputs.deliver_pending(app, conv.id) else None
 
 
 class ManagedStartupInputs:

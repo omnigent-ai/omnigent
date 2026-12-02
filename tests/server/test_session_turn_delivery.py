@@ -53,7 +53,10 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
     here = SimpleNamespace(state=SimpleNamespace(tunnel_registry={RUNNER: object()}))
     first, second = "a" * 32, "b" * 32
     # A server without the session's runner saves nothing.
-    assert not await deliver_turn(elsewhere, inputs, session, "One", user_id=None, stable_id=first)
+    assert (
+        await deliver_turn(elsewhere, inputs, session, "One", user_id=None, stable_id=first)
+        is None
+    )
     assert conversations.list_pending_inputs(session.id) == []
     try:
         for text, stable_id in (("One", first), ("One, retried", first), ("Two", second)):
@@ -61,6 +64,7 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
                 here, inputs, session, text, user_id=None, stable_id=stable_id
             )
         await _settled(inputs)
+        assert await deliver_turn(elsewhere, inputs, session, "One", user_id=None, stable_id=first)
     finally:
         await inputs.shutdown()
     assert sent == ["One", "Two"]
