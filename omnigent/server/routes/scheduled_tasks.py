@@ -109,8 +109,11 @@ from omnigent.server.scheduled.schedule import (
     LOOP_MAX_INTERVAL_SECONDS,
     LOOP_TIMER_NAME,
     continued_sandbox_host_id,
+    continued_task_sandbox_host_id,
+    fits_reminder,
     is_trigger_automation,
     is_trigger_prompt,
+    joins_session_sandbox,
     retry_attempt,
     timer_origin,
     timer_rule,
@@ -199,6 +202,13 @@ _STOP_WORKFLOW_NEEDS_PROMPT_MSG = (
 # A continued session cannot follow a change to these, so the next run starts a new one.
 _SESSION_BOUND_FIELDS = frozenset(
     {"agent_id", "host_id", "workspace", "base_branch", "execution_target", "mcp_services"}
+)
+# Where a task runs. An update that changes one moves a reminder off its session's sandbox.
+_PLACEMENT_FIELDS = frozenset({"execution_target", "host_id", "workspace", "base_branch"})
+_SESSION_SANDBOX_REMINDER_MSG = (
+    "This reminder runs in its session's sandbox, so it must stay a one-time reminder "
+    "for that session: an automation can't continue a session in a sandbox it didn't "
+    "start. Create an automation instead."
 )
 
 
@@ -2454,6 +2464,17 @@ def create_scheduled_tasks_router(
             _refuse_workflow_reuse(workflow_checks[snapshot_change])
         if body.prompt is not None and body.prompt != existing.prompt:
             await _require_runnable_workflow(request, body.prompt, owner)
+        joined_reminder = joins_session_sandbox(existing)
+        if joined_reminder:
+            for name in _PLACEMENT_FIELDS:
+                # Resending where the reminder runs doesn't move it.
+                if name in fields and fields[name] == getattr(existing, name):
+                    del fields[name]
+        # A reminder in its session's sandbox stays there unless the update moves it.
+        keeps_session_sandbox = joined_reminder and not _PLACEMENT_FIELDS.intersection(fields)
+        if joined_reminder and not keeps_session_sandbox:
+            # Moved, it no longer runs on the session's sandbox host.
+            fields.setdefault("host_id", None)
         target_execution = fields.get("execution_target") or existing.execution_target
         if body.rrule is not None:
             await _validate_rrule_or_400(
@@ -2529,15 +2550,18 @@ def create_scheduled_tasks_router(
                 target_execution == "managed_sandbox"
                 and fields.get("session_mode", existing.session_mode) == "continue"
             )
+            next_sandbox = (
+                continued_task_sandbox_host_id(existing)
+                if keeps_session_sandbox
+                else continued_sandbox_host_id(existing.id, existing.workspace_id)
+            )
             fields["mcp_services"] = await _validated_mcp_services(
                 request,
                 list(fields.get("mcp_services", existing.mcp_services)),
                 mcp_agent,
                 owner,
                 target_execution,
-                continued_sandbox_host_id(existing.id, existing.workspace_id)
-                if continues_in_sandbox
-                else None,
+                next_sandbox if continues_in_sandbox else None,
             )
         switching_to_managed = target_execution == "managed_sandbox"
         if not switching_to_managed and "workspace" in fields and fields["workspace"] is None:
@@ -2586,13 +2610,14 @@ def create_scheduled_tasks_router(
                 permission_mode=None,
                 execution_target=target_execution,
                 continues_session=continues_session,
+                joins_session_sandbox=keeps_session_sandbox,
             )
             if agent_changed and existing.source_session_id is not None:
                 # Runs rebuild the copied history in the new agent, so it must carry one
                 # and open the files it refers to.
                 await _source_history_carry(agent)
                 await _require_openable_attachments(existing.source_session_id, agent)
-            if switching_to_managed:
+            if switching_to_managed and not keeps_session_sandbox:
                 # A sandbox has no pinned host; its workspace is a repository URL.
                 fields["host_id"] = None
             if "workspace" in fields or target_changed:
@@ -2674,6 +2699,11 @@ def create_scheduled_tasks_router(
                 _refuse_workflow_reuse(workflow_checks[locked_change])
 
         try:
+            # Inside the try, so a refusal deletes the agent copy bound above.
+            if keeps_session_sandbox and not fits_reminder(
+                replace(continuing, rrule=fields.get("rrule", existing.rrule))
+            ):
+                raise OmnigentError(_SESSION_SANDBOX_REMINDER_MSG, code=ErrorCode.INVALID_INPUT)
             # On the derived fields, so a session the update clears counts as a change.
             await require_agent_keeps_shared_target(request, fields, existing, permission_store)
             if fields.get("project_id") is not None:

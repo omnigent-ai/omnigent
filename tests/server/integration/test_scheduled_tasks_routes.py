@@ -958,25 +958,26 @@ async def test_the_reminder_tools_request_continues_its_session(
     assert (task.permission_mode, task.state, task.next_run_at) == (None, "active", fire_at)
 
 
-@pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
-@pytest.mark.parametrize("execution_target", [None, "managed_sandbox"])
-async def test_a_reminder_in_a_sandbox_session_runs_in_that_sandbox(
-    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, execution_target: str | None
-) -> None:
-    from omnigent.server.scheduled.schedule import occurrence_host_id, scheduled_trigger_key
+_SANDBOX_HOST = "5f0c4a3e2d1b4c6a8e9f0a1b2c3d4e5f"
+
+
+async def _create_sandbox_reminder(
+    client: httpx.AsyncClient, db_uri: str, *, provider: str = "company", **target: object
+) -> tuple[str, str]:
+    """Create the reminder sys_reminder_set asks for in a session in a sandbox.
+
+    :param provider: The sandbox's provider.
+    :param target: Target fields to add, e.g. ``execution_target``.
+    :returns: The reminder's id and its session's.
+    """
     from omnigent.stores.host_store import HostStore
 
-    # A task that starts a sandbox needs a default profile here; a reminder starts none.
-    auth_app.state.sandbox_config = _sandbox_deployment(manages_profiles=True)
-    sandbox = "5f0c4a3e2d1b4c6a8e9f0a1b2c3d4e5f"
     HostStore(db_uri).reserve_sandbox_host(
-        host_id=sandbox, name="sandbox", user_id="alice@example.com", provider="company"
+        host_id=_SANDBOX_HOST, name="sandbox", user_id="alice@example.com", provider=provider
     )
-    session_id = _owned_session(db_uri, host_id=sandbox, workspace="/sandbox/ws")
+    session_id = _owned_session(db_uri, host_id=_SANDBOX_HOST, workspace="/sandbox/ws")
     rule, fire_at = _one_time_rule_in(hours=2)
-    # sys_reminder_set leaves the target out.
-    target = {} if execution_target is None else {"execution_target": execution_target}
-    resp = await auth_client.post(
+    resp = await client.post(
         "/v1/scheduled-tasks",
         json={
             "name": "Reminder: check CI",
@@ -993,11 +994,103 @@ async def test_a_reminder_in_a_sandbox_session_runs_in_that_sandbox(
         headers=_headers(),
     )
     assert resp.status_code == 200, resp.text
-    task = SqlAlchemyScheduledTaskStore(db_uri).get(resp.json()["id"])
-    assert task is not None
-    assert (task.execution_target, task.host_id) == ("managed_sandbox", sandbox)
+    return resp.json()["id"], session_id
+
+
+def _assert_runs_in_the_sandbox(db_uri: str, task_id: str, session_id: str) -> None:
+    from omnigent.server.scheduled.schedule import occurrence_host_id, scheduled_trigger_key
+
+    task = SqlAlchemyScheduledTaskStore(db_uri).get(task_id)
+    assert task is not None and task.next_run_at is not None
+    assert (task.kind, task.session_id) == ("reminder", session_id)
+    assert (task.execution_target, task.host_id) == ("managed_sandbox", _SANDBOX_HOST)
     # Its run goes to the replica holding the session's sandbox.
-    assert occurrence_host_id(task, scheduled_trigger_key(fire_at)) == sandbox
+    assert occurrence_host_id(task, scheduled_trigger_key(task.next_run_at)) == _SANDBOX_HOST
+
+
+@pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
+@pytest.mark.parametrize("execution_target", [None, "managed_sandbox"])
+async def test_a_reminder_in_a_sandbox_session_runs_in_that_sandbox(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, execution_target: str | None
+) -> None:
+    # A task that starts a sandbox needs a default profile here; a reminder starts none.
+    auth_app.state.sandbox_config = _sandbox_deployment(manages_profiles=True)
+    # sys_reminder_set leaves the target out.
+    target = {} if execution_target is None else {"execution_target": execution_target}
+    task_id, session_id = await _create_sandbox_reminder(auth_client, db_uri, **target)
+    _assert_runs_in_the_sandbox(db_uri, task_id, session_id)
+
+
+@pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"name": "Reminder: check the deploy"},
+        {"execution_target": "managed_sandbox"},
+        {"execution_target": "managed_sandbox", "workspace": None},
+    ],
+)
+async def test_an_update_keeps_a_reminder_in_its_sessions_sandbox(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, patch: dict[str, object]
+) -> None:
+    """Resending where the reminder runs doesn't move it or start a sandbox."""
+    # A task that starts a sandbox needs a default profile here.
+    auth_app.state.sandbox_config = _sandbox_deployment(manages_profiles=True)
+    task_id, session_id = await _create_sandbox_reminder(auth_client, db_uri)
+
+    updated = await auth_client.patch(
+        f"/v1/scheduled-tasks/{task_id}", json=patch, headers=_headers()
+    )
+
+    assert updated.status_code == 200, updated.text
+    _assert_runs_in_the_sandbox(db_uri, task_id, session_id)
+
+
+@pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"rrule": _VALID_RRULE},
+        {"session_mode": "new"},
+        {"session_id": None},
+        {"agent_id": builtin_agent_id(CODEX_NATIVE_AGENT_NAME)},
+    ],
+)
+async def test_an_update_cannot_keep_a_reminder_in_a_sandbox_without_its_session(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, patch: dict[str, object]
+) -> None:
+    """As an automation, it couldn't continue the session, so it would fail every run."""
+    auth_app.state.sandbox_config = _sandbox_deployment()
+    task_id, session_id = await _create_sandbox_reminder(auth_client, db_uri)
+
+    refused = await auth_client.patch(
+        f"/v1/scheduled-tasks/{task_id}", json=patch, headers=_headers()
+    )
+
+    assert refused.status_code == 400, refused.text
+    assert "must stay a one-time reminder for that session" in refused.text
+    _assert_runs_in_the_sandbox(db_uri, task_id, session_id)
+
+
+@pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
+async def test_moving_a_reminder_off_its_sessions_sandbox_leaves_the_sandbox_host(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    auth_app.state.sandbox_config = _sandbox_deployment()
+    task_id, _ = await _create_sandbox_reminder(auth_client, db_uri)
+
+    moved = await auth_client.patch(
+        f"/v1/scheduled-tasks/{task_id}",
+        json={"execution_target": "connected_host"},
+        headers=_headers(),
+    )
+
+    assert moved.status_code == 200, moved.text
+    task = SqlAlchemyScheduledTaskStore(db_uri).get(task_id)
+    assert task is not None
+    # The session can't follow it, so its run starts a new one on the owner's live host.
+    assert (task.execution_target, task.host_id, task.session_id) == ("connected_host", None, None)
+    assert task.kind == "automation"
 
 
 @pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
@@ -1421,6 +1514,35 @@ async def test_a_continuing_sandbox_task_is_checked_against_the_sandbox_it_keeps
     assert updated.status_code == 200, updated.text
     assert updated.json()["mcp_services"] == ["system.ai.github"]
     assert len(older.checked) == 2
+
+
+@pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
+async def test_a_reminders_services_are_checked_against_its_sessions_sandbox(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Not against the default provider, where the reminder would never run."""
+    import dataclasses
+
+    session_provider = _ProviderSelection()
+    older = dataclasses.replace(
+        _sandbox_deployment().default, provider="older", mcp_selection=session_provider
+    )
+    newer = dataclasses.replace(
+        _sandbox_deployment().default, provider="newer", mcp_selection=_RejectAll()
+    )
+    auth_app.state.sandbox_config = ManagedSandboxDeployment(configs=(newer, older))
+    task_id, _ = await _create_sandbox_reminder(auth_client, db_uri, provider="older")
+    SqlAlchemyScheduledTaskStore(db_uri).update(task_id, mcp_services=("system.ai.github",))
+
+    updated = await auth_client.patch(
+        f"/v1/scheduled-tasks/{task_id}",
+        json={"mcp_services": ["system.ai.github"]},
+        headers=_headers(),
+    )
+
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["mcp_services"] == ["system.ai.github"]
+    assert session_provider.checked == [(("system.ai.github",), "alice@example.com")]
 
 
 async def test_mcp_services_that_do_not_fit_the_column_are_rejected(
