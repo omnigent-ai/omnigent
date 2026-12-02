@@ -562,7 +562,7 @@ class SqlAlchemyAgentStore(AgentStore):
         after: str | None = None,
     ) -> PagedList[Agent]:
         """*owner*'s agents in *project_id*, newest first, paged like personal ones."""
-        return self._list_owned(owner, project_id, limit, after, "list_project_agents")
+        return self._list_owned(owner, project_id, limit, after)
 
     def promote_project_agent(
         self, agent_id: str, *, owner: str | None, project_id: str
@@ -609,7 +609,7 @@ class SqlAlchemyAgentStore(AgentStore):
         :returns: The page; ``last_id`` is the last row read.
         :raises StaleCursorError: When the *after* row no longer exists.
         """
-        return self._list_owned(owner, None, limit, after, "list_user_agents")
+        return self._list_owned(owner, None, limit, after)
 
     def _list_owned(
         self,
@@ -617,7 +617,6 @@ class SqlAlchemyAgentStore(AgentStore):
         project_id: str | None,
         limit: int,
         after: str | None,
-        query_name: str,
     ) -> PagedList[Agent]:
         """List owned originals; only a gated project listing reads the project column."""
         mine = (
@@ -629,7 +628,12 @@ class SqlAlchemyAgentStore(AgentStore):
 
         if project_id is not None:
             mine = (*mine, SqlAgent.project_id == project_id)
-        with self._session(query_name) as session:
+        session_context = (
+            self._session("list_user_agents")
+            if project_id is None
+            else self._session("list_project_agents")
+        )
+        with session_context as session:
             stmt = select(SqlAgent).where(*mine)
             if project_id is not None:
                 stmt = stmt.options(undefer(SqlAgent.project_id))
