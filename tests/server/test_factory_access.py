@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 
 from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import get_or_create_engine
+from omnigent.debug_logging import current_user_id
 from omnigent.errors import OmnigentError
 from omnigent.factory import runtime as runtime_module
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
@@ -26,6 +27,7 @@ from omnigent.server.auth import (
     LEVEL_READ,
     RESERVED_USER_PUBLIC,
 )
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.permissions import check_session_access, project_session_access_scope
 from omnigent.server.session_orchestration import require_owned_session
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -67,7 +69,9 @@ for _name in _PROVIDER_METHODS:
     setattr(_RecordingShares, _name, _recording(_name))
 
 
-def _app(db_uri: str, tmp_path: Path, features: str) -> tuple[FastAPI, _RecordingShares]:
+def _app(
+    db_uri: str, tmp_path: Path, features: str | FeatureFlags
+) -> tuple[FastAPI, _RecordingShares]:
     provider = _RecordingShares(db_uri)
     return _build_app(db_uri, tmp_path, provider, features), provider
 
@@ -187,7 +191,16 @@ async def test_gated_off_sharing_asks_no_provider_and_runs_no_factory_query(
 async def test_a_project_grant_gives_its_session_level_until_the_project_turns_off(
     runtime_init: None, db_uri: str, tmp_path: Path, granted: int, expected: int
 ) -> None:
-    app, _ = _app(db_uri, tmp_path, "factory")
+    enabled_users = {ALICE, BOB}
+
+    class PerUserFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return self.enabled_for(feature, current_user_id())
+
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return user_id in enabled_users if feature is Feature.FACTORY else False
+
+    app, _ = _app(db_uri, tmp_path, PerUserFlags())
     conversations = SqlAlchemyConversationStore(db_uri)
     permissions = SqlAlchemyPermissionStore(db_uri)
     async with _client(app) as client:
@@ -205,6 +218,14 @@ async def test_a_project_grant_gives_its_session_level_until_the_project_turns_o
             ]
         # A sub-agent delegates to its parent, as on main; a project never confers MANAGE.
         assert allowed == [True, expected == LEVEL_EDIT, False] * 2
+
+        enabled_users.remove(ALICE)
+        assert await _level(client, session_id) is None
+        app.state.permission_store.grant(BOB, session_id, LEVEL_READ)
+        assert await _level(client, session_id) == LEVEL_READ
+        app.state.permission_store.revoke(BOB, session_id)
+        enabled_users.add(ALICE)
+        assert await _level(client, session_id) == expected
 
         _set_opt_in(db_uri, project_id, enabled=False)
         assert await _level(client, session_id) is None
