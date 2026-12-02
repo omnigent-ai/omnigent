@@ -4,6 +4,7 @@
 // them free of backticks, `${`, and unescaped backslashes.
 
 import type { CreateGadgetRevisionRequest } from "../api/gadgetApi";
+import { GADGET_KIT_HELPERS } from "./templateKit";
 
 export const HILL_CLIMBER_CLIMBS_COLLECTION = "climbs";
 export const HILL_CLIMBER_SUGGESTIONS_COLLECTION = "suggestions";
@@ -104,6 +105,7 @@ export const HILL_CLIMBER_CLIMB_SCHEMA = {
       50,
     ),
     status_note: text(2000),
+    stall_timer_id: id(100),
     updated_at: time,
   },
 };
@@ -112,7 +114,7 @@ export const HILL_CLIMBER_CLIMB_SCHEMA = {
 export const HILL_CLIMBER_SUGGESTION_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["title"],
+  required: ["title", "status"],
   properties: {
     title: id(200),
     description: text(2000),
@@ -362,6 +364,10 @@ const PAGE_SCRIPT = `
   const NEEDS = ["needs_approval", "needs_input"];
   const COLLS = ["climbs", "suggestions", "hypotheses", "tasks", "series"];
   const ui = { demo: false, preview: false, confirm: null, open: {} };
+  const pagination = (() => {
+    ${GADGET_KIT_HELPERS}
+    return { watchEveryPage, mergeKnown };
+  })();
 
   // ---------- tiny DOM helper ----------
   function h(tag, attrs, ...kids) {
@@ -561,6 +567,7 @@ const PAGE_SCRIPT = `
   const sentAnswers = new Map(); // task id -> answer already sent to the agent
   const actions = new Map();
   const tracked = [];
+  const recent = [];
 
   let renderQueued = false;
   function scheduleRender() {
@@ -572,8 +579,9 @@ const PAGE_SCRIPT = `
   function setLocal(name, doc) { fresh.set(name + "/" + doc.id, { doc, until: Date.now() + 15000 }); live[name].set(doc.id, doc); scheduleRender(); }
   function setDeleted(name, id) { fresh.set(name + "/" + id, { doc: null, until: Date.now() + 15000 }); live[name].delete(id); scheduleRender(); }
 
-  function applySnapshot(name, items) {
-    const map = new Map(items.map((d) => [d.id, d]));
+  function applySnapshot(name, items, complete) {
+    const known = Object.fromEntries(live[name]);
+    const map = new Map(Object.entries(pagination.mergeKnown(known, items, complete)));
     const now = Date.now();
     for (const [key, f] of fresh) {
       const slash = key.indexOf("/");
@@ -593,39 +601,57 @@ const PAGE_SCRIPT = `
     scheduleRender();
   }
 
-  for (const name of COLLS) {
-    cols[name].watch(async (snap) => {
-      if (conn[name] !== snap.status) { conn[name] = snap.status; renderConn(); }
-      if (snap.status !== "live" && !(snap.status === "stale" && snap.items.length)) return;
-      let items = snap.items;
-      let cursor = snap.nextCursor;
-      try {
-        while (cursor) {
-          const page = await cols[name].list({ limit: 100, cursor });
-          items = items.concat(page.items);
-          cursor = page.nextCursor;
-        }
-      } catch (_) { /* keep what we have; the next snapshot retries */ }
-      applySnapshot(name, items);
+  COLLS.forEach((name, index) => {
+    // Preserve connection status while the shared kit serializes and paces page walks.
+    const collection = {
+      list: (options) => cols[name].list(options),
+      watch: (handler, options) => cols[name].watch((snap) => {
+        if (conn[name] !== snap.status) { conn[name] = snap.status; renderConn(); }
+        if (snap.status === "live" || (snap.status === "stale" && snap.items.length)) handler(snap);
+      }, options),
+    };
+    pagination.watchEveryPage(collection, (items, complete) => {
+      applySnapshot(name, items, complete);
       if (!loaded.__first && COLLS.every((n) => loaded[n])) { loaded.__first = true; scheduleRender(); }
-    }, { intervalMs: 3000, limit: 100 });
-  }
+    }, { intervalMs: 3000, limit: 100, walkEveryMs: 12000, walkDelayMs: index * 300 });
+  });
 
+  let trackWatches = [];
+  function watchTracked() {
+    trackWatches.forEach((watch) => watch.dispose());
+    trackWatches = [];
+    for (let i = 0; i < tracked.length; i += 20) {
+      trackWatches.push(client.agent.watch((s) => mergeActions(s.items), { actionIds: tracked.slice(i, i + 20), intervalMs: 2500 }));
+    }
+  }
   function mergeActions(items) {
-    let changed = false;
+    let changed = false, finished = false;
     for (const it of items || []) {
       const prev = actions.get(it.id);
+      // A slower watch can return an older open state after another saw completion.
+      if (prev && !OPEN.includes(prev.status) && OPEN.includes(it.status)) continue;
       if (!prev || prev.status !== it.status || prev.summary !== it.summary) changed = true;
       actions.set(it.id, it);
+      const index = tracked.indexOf(it.id);
+      if (index !== -1 && !OPEN.includes(it.status)) { tracked.splice(index, 1); finished = true; }
     }
+    // Retain recent terminal states for status messages, but never discard an open action.
+    const terminal = [...actions.values()].filter((action) => !OPEN.includes(action.status));
+    for (const old of terminal.slice(0, Math.max(0, terminal.length - 30))) {
+      actions.delete(old.id);
+      const index = recent.indexOf(old.id);
+      if (index !== -1) recent.splice(index, 1);
+    }
+    if (finished) watchTracked();
     if (changed) scheduleRender();
   }
   try { client.agent.watch((s) => mergeActions(s.items), { intervalMs: 4000 }); } catch (_) {}
-  let trackWatch = null;
   function track(id) {
-    tracked.push(id);
-    if (trackWatch) trackWatch.dispose();
-    trackWatch = client.agent.watch((s) => mergeActions(s.items), { actionIds: tracked.slice(-30), intervalMs: 2500 });
+    if (!tracked.includes(id)) tracked.push(id);
+    const index = recent.indexOf(id);
+    if (index !== -1) recent.splice(index, 1);
+    recent.push(id);
+    watchTracked();
   }
   function openAction(name) {
     if (ui.demo) return null;
@@ -634,8 +660,8 @@ const PAGE_SCRIPT = `
   }
   function lastTracked(...names) {
     if (ui.demo) return null;
-    for (let i = tracked.length - 1; i >= 0; i--) {
-      const a = actions.get(tracked[i]);
+    for (let i = recent.length - 1; i >= 0; i--) {
+      const a = actions.get(recent[i]);
       if (a && names.includes(a.action)) return a;
     }
     return null;
@@ -1023,16 +1049,39 @@ const PAGE_SCRIPT = `
     return [h("h4", {}, "Conversation"), fb.slice(-10).map((f) => h("div", { class: "item small-text" },
       h("span", { class: "muted" }, (f.kind === "agent" ? "Agent" : f.by || "You") + (f.at ? " · " + rel(f.at) : "") + (f.kind === "go" ? " · said go" : "") + ": "), f.text))];
   }
+  // The document limit counts compact JSON in UTF-8, including the rest of the climb.
+  function jsonBytes(value) { return unescape(encodeURIComponent(JSON.stringify(value))).length; }
+  function fitFeedback(value, entry) {
+    value.feedback = (value.feedback || []).concat([entry]).slice(-50);
+    while (value.feedback.length > 1 && jsonBytes(value) > 32768) value.feedback.shift();
+    if (jsonBytes(value) > 32768) {
+      const chars = Array.from(entry.text);
+      let low = 0, high = chars.length;
+      while (low < high) {
+        const middle = Math.ceil((low + high) / 2);
+        entry.text = chars.slice(0, middle).join("");
+        if (jsonBytes(value) <= 32768) low = middle; else high = middle - 1;
+      }
+      entry.text = chars.slice(0, low).join("");
+      if (!entry.text || jsonBytes(value) > 32768) throw new Error("The climb has no room for this note.");
+    }
+  }
   // Runs after the action request went out, so a failure here retries the note only.
-  async function addFeedback(c, text, kind) {
-    if (!client.can("write") || !text) return true;
-    return run("fb", () => mutate("climbs", c.id, (v) => {
-      const last = (v.feedback || []).slice(-1)[0];
-      if (last && last.kind === kind && last.text === text && Date.now() - (Date.parse(last.at || "") || 0) < 5 * 60 * 1000) return null;
-      v.feedback = (v.feedback || []).concat([Object.assign({ text, at: nowIso(), kind }, viewerName() ? { by: viewerName() } : {})]).slice(-50);
-      v.updated_at = nowIso();
-      return v;
-    }), "Sent to the agent, but saving the note failed: ");
+  async function addFeedback(c, text, kind, draftId) {
+    if (!client.can("write") || !text) {
+      if (draftId && (drafts[draftId] || "").trim() === text) drafts[draftId] = "";
+      return true;
+    }
+    return run("fb", async () => {
+      await mutate("climbs", c.id, (v) => {
+        const last = (v.feedback || []).slice(-1)[0];
+        if (last && last.kind === kind && last.text === text && Date.now() - (Date.parse(last.at || "") || 0) < 5 * 60 * 1000) return null;
+        v.updated_at = nowIso();
+        fitFeedback(v, Object.assign({ text, at: nowIso(), kind }, viewerName() ? { by: viewerName() } : {}));
+        return v;
+      });
+      if (draftId && (drafts[draftId] || "").trim() === text) drafts[draftId] = "";
+    }, "Sent to the agent, but saving the note failed: ");
   }
   function changeTargetControl(c) {
     if (ui.confirm === "reset") return confirmInline("Discard this target" + (c.value.plan ? " and its plan" : "") + "?", "Discard", () => resetTarget(c));
@@ -1080,14 +1129,12 @@ const PAGE_SCRIPT = `
         const text = (drafts[fbId] || "").trim();
         if (!text) { errs.set("rev", { message: "Write some feedback first, or press Go." }); scheduleRender(); return; }
         if (!(await act("rev", "revise_plan", { feedback: text }))) return;
-        drafts[fbId] = "";
-        await addFeedback(c, text, "feedback");
+        await addFeedback(c, text, "feedback", fbId);
       };
       const go = async () => {
         const text = (drafts[fbId] || "").trim();
         if (!(await act("go", "start_climb", text ? { note: text } : {}))) return;
-        drafts[fbId] = "";
-        await addFeedback(c, text || "Go", "go");
+        await addFeedback(c, text || "Go", "go", fbId);
       };
       out.push(h("div", { class: "card" + (working ? "" : " attn-soft attn-target") },
         h("div", { class: "row", style: "justify-content:space-between" }, h("h3", {}, "Plan" + (v.plan && v.plan.revision ? " · revision " + v.plan.revision : "")), working ? null : badge("Waiting for your go", "warn")),
@@ -1107,8 +1154,7 @@ const PAGE_SCRIPT = `
       const reeval = async () => {
         const text = (drafts[ctxId] || "").trim();
         if (!(await act("eval", "evaluate_climb", text ? { context: text } : {}))) return;
-        drafts[ctxId] = "";
-        if (text) await addFeedback(c, text, "context");
+        if (text) await addFeedback(c, text, "context", ctxId);
       };
       out.push(h("div", { class: "card stack", style: "margin-top:14px" },
         h("h3", {}, "Think it can be done?"),
@@ -1507,8 +1553,8 @@ export const HILL_CLIMBER_GUIDE = [
   "",
   "## Collections",
   "",
-  "- `climbs`: at most one record (rule `one_climb`); this is the climb. `metric`, `feasibility` and `plan` as above; `feedback` (the conversation: kinds feedback, go and context from the person, agent from you; keep the last 50), `evidence` (sessions that motivated it), `status_note` (a one-line live status shown next to the controls).",
-  "- `suggestions`: candidate targets from `scan_sessions` (title, description, evidence, draft metric). The page sets `status`: `open`, `picked` (became the climb), `dismissed`, or `not_feasible` (picked, evaluated as not climbable, then discarded). A missing status means `open`.",
+  "- `climbs`: at most one record (rule `one_climb`); this is the climb. `metric`, `feasibility` and `plan` as above; `feedback` (the conversation: kinds feedback, go and context from the person, agent from you; keep at most 50 and drop oldest entries or shorten the newest as needed to fit the entire serialized UTF-8 record within 32,768 bytes), `evidence` (sessions that motivated it), `status_note` (a one-line live status shown next to the controls), `stall_timer_id` (the stall check's timer; see Checking for stalls).",
+  "- `suggestions`: candidate targets from `scan_sessions` (title, description, evidence, draft metric). The page sets `status`: `open`, `picked` (became the climb), `dismissed`, or `not_feasible` (picked, evaluated as not climbable, then discarded). Always set status explicitly. At most 30 may be open and at most 100 suggestions total are retained; before scanning, delete the oldest dismissed suggestions as needed to make room, retaining the rest for deduplication.",
   "- `hypotheses`: ideas to try. Status proposed, queued, testing, then won, lost, inconclusive or dropped. `delta` is the change in the primary metric's units caused by the change (negative is good when lower is better). Source `user` means the person added it on the page: try those early unless clearly worse, and say why if you drop one.",
   "- `tasks`: concrete work items. Status todo, running, needs_approval, needs_input, blocked, done, failed or skipped. Link one to its hypothesis with `hypothesis_id` where it applies, and set `session_id` to the session doing the work so the person can open it.",
   "- `series`: metric time series: exactly one with `role` `primary` (the climbed metric) and optional `guardrail` ones (metrics that must not regress). `points` are the runs in order: `{at, value, label, hypothesis_id, env, note}`, where `label` says what was tried and `env` where it ran (local, staging, prod). The page draws the primary series as a best-so-far line and guardrails as plain lines.",
@@ -1538,11 +1584,20 @@ export const HILL_CLIMBER_GUIDE = [
   "- Combine winners one at a time and measure again after each, since gains don't always add up.",
   "- The approval rules still apply: a worker that needs approval asks through its own `needs_approval` task.",
   "",
+  "## Checking for stalls",
+  "",
+  "The loop can stall: a child session or subagent finishes or stops and nobody records its result, or the loop session itself ends. This gadget session runs an hourly stall check with sys_timer_set. Its own timers are saved on the server and wake it even after its runner stops; a timer set in a child session is kept only in that session's runner, so the loop session must not own it.",
+  "",
+  "- When the climb starts or resumes, cancel the timer in `stall_timer_id` if there is one (sys_timer_cancel), then call sys_timer_set with `seconds` 3600, `repeat` true and a note naming this Hill climber's stall check, and save the returned `timer_id` in `stall_timer_id`. Keep one timer per climb.",
+  "- If the result says `durable` is false, or sys_timer_set is not available, the check lasts only while this session's runner is up, or not at all: say so in `status_note`.",
+  "- When the timer fires, read the records and compare them with what is actually happening: tasks `running` or hypotheses `testing` with no update for over an hour, work sessions (each task's `session_id`, and the loop session) that ended or went idle without recording a result (sys_session_get_info, sys_session_get_history), and this gadget's actions still queued or running. Record results that were left unrecorded, nudge the loop session with sys_session_send, start a new loop session if it ended, or create a `needs_input` task when you cannot recover. If everything is progressing, change nothing and stay quiet.",
+  "- When the climb is paused, stopped or done, including when a firing finds it so, cancel the timer and clear `stall_timer_id`.",
+  "",
   "## Conventions",
   "",
   "- Write ISO 8601 UTC timestamps in `at` and `updated_at`.",
   "- Read a record right before replacing it, and retry on a conflict.",
-  "- `series.points` holds at most 200 runs. When it is full, thin out the oldest runs that were not a new best, keeping the first baseline point.",
+  "- `series.points` holds at most 200 runs and the whole serialized UTF-8 series record must fit within 32,768 bytes. Before each write, thin the oldest runs that were not a new best, keeping the baseline; if needed thin old bests too, then shorten point notes or labels. Never discard the baseline or newest point.",
   '- The page\'s "See an example climb" view and the template preview show made-up data kept in the page; they never write records.',
   "- Write for a reader: short, specific summaries, and no internal IDs in them.",
 ].join("\n");
@@ -1573,7 +1628,16 @@ export const HILL_CLIMBER_REVISION: CreateGadgetRevisionRequest = {
       kind: "max_records",
       collection: HILL_CLIMBER_SUGGESTIONS_COLLECTION,
       max: 30,
-      message: "There are already 30 suggestions. Dismiss some first.",
+      where: { status: "open" },
+      message: "There are already 30 open suggestions. Dismiss some before scanning again.",
+    },
+    {
+      name: "retained_suggestions",
+      kind: "max_records",
+      collection: HILL_CLIMBER_SUGGESTIONS_COLLECTION,
+      max: 100,
+      message:
+        "Suggestion history is full. Remove old dismissed suggestions before scanning again.",
     },
     {
       name: "hypothesis_climb",
@@ -1625,7 +1689,9 @@ export const HILL_CLIMBER_REVISION: CreateGadgetRevisionRequest = {
         "the metric and what is measured, a description of what hurts and why it matters (light Markdown " +
         "is fine), a draft `metric` (name, unit, direction) when it is obvious, and `evidence` (session_id, " +
         "session title, a one-line note). Skip anything matching an existing suggestion (any status) or " +
-        "the `climbs` record. Read only: do not change code, start anything, or touch `climbs`. Summary: " +
+        "the `climbs` record. Before creating suggestions, delete the oldest dismissed records as needed " +
+        "to keep at most 100 total; retain the rest for deduplication. Create no more than the available " +
+        "slots under the 30-open and 100-total limits. Otherwise read only: do not change code, start anything, or touch `climbs`. Summary: " +
         "one line per suggestion, or why nothing promising turned up. Read sessions in parallel where you can.",
       params: {
         type: "object",
@@ -1673,7 +1739,9 @@ export const HILL_CLIMBER_REVISION: CreateGadgetRevisionRequest = {
         "The person said go; params.note is optional text sent with it. Set the climb's stage `climbing`. " +
         "Start a child session (sys_session_create) to run the loop, give it this gadget's ID, the plan and " +
         "this gadget's guide, record it as this action's session, and report this action `done` once the " +
-        "loop has started and the first tasks exist; do not keep it open for the whole climb. The guide's " +
+        "loop has started and the first tasks exist; do not keep it open for the whole climb. Then, in this " +
+        "session and not the loop session, set the hourly stall check with sys_timer_set as the guide's " +
+        '"Checking for stalls" section says, so a stalled loop is noticed and restarted. The guide\'s ' +
         '"Running the climb" section describes the loop. The person approved the plan, not every step: ' +
         "anything the plan lists as needing approval, and anything that deploys, touches shared, staging or " +
         "production environments, pushes or merges code, or spends significant compute, must first become a " +
@@ -1715,7 +1783,9 @@ export const HILL_CLIMBER_REVISION: CreateGadgetRevisionRequest = {
         "the old one ended); for a `done` climb this means climbing further with the remaining or new " +
         "hypotheses. `stop`: stop the loop, mark open tasks `skipped`, set stage `done`, and write " +
         "`status_note` with the final result (the best result against the baseline, and the winning " +
-        "changes). Summary: the new state.",
+        "changes). Pause and stop cancel the stall check's timer (sys_timer_cancel) and clear " +
+        '`stall_timer_id`; resume sets it again, as the guide\'s "Checking for stalls" section says. ' +
+        "Summary: the new state.",
       params: {
         type: "object",
         additionalProperties: false,
