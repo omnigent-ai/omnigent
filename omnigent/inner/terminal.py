@@ -850,8 +850,8 @@ def terminal_pane_environment(
     :param env_unset: Names removed after the overrides, e.g. ``["ANTHROPIC_API_KEY"]``.
     :param launch_environment: This launch's lifecycle identity variables, or
         ``None`` when there are none.
-    :param sandbox_policy: Active sandbox whose env allowlist filters the inherited
-        environment, or ``None`` when the pane is not sandboxed.
+    :param sandbox_policy: Sandbox whose env allowlist (when active) filters the
+        inherited environment and whose env template applies, or ``None``.
     :param session_workspace: The pane's launch directory, for env templates.
     :returns: The pane environment, e.g. ``{"HOME": "/home/user", "LANG": "C.UTF-8"}``.
     """
@@ -863,7 +863,8 @@ def terminal_pane_environment(
     # needs the env var; any inherited value is stripped below too.
     if not inherit_env:
         result: dict[str, str] = {}
-    elif sandbox_policy is not None and sandbox_policy.active:
+    elif sandbox_policy is not None:
+        # An inactive policy inherits everything but still applies env templates.
         result = build_helper_env(os.environ, sandbox_policy, session_workspace=session_workspace)
     else:
         result = os.environ.copy()
@@ -3325,6 +3326,9 @@ def create_terminal_instance(
                     # unix-socket deny (its default allow_network=true would
                     # otherwise permit the connect).
                     sandbox = with_denied_unix_sockets(sandbox, [socket_path])
+            elif sandbox_spec.env_template:
+                # An unsandboxed pane carries an inactive policy only for its env template.
+                sandbox = resolve_sandbox(effective_os_env_spec, cwd)
             # Plumb the egress allow-list from the OSEnvSandboxSpec
             # onto the instance so :meth:`launch` can start a
             # parent-side MITM proxy. SandboxPolicy itself only carries

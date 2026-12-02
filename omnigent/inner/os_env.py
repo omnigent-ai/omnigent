@@ -47,7 +47,7 @@ from .credential_proxy import (
 from .datamodel import CredentialProxySpec, OSEnvSpec
 from .env_template import (
     SESSION_WORKSPACE_TEMPLATE_VAR,
-    resolve_env_template,
+    overlay_env_template,
     workspace_template_context,
 )
 from .git_ssh import GitSshBroker, apply_git_ssh_env, start_git_ssh_broker
@@ -254,19 +254,17 @@ def build_helper_env(
     """
     is_allowed = helper_env_name_filter(sandbox)
     env = {name: value for name, value in parent_env.items() if is_allowed(name)}
-    env.update(
-        resolve_env_template(
-            sandbox.env_template,
-            source_env=parent_env,
-            is_allowed=is_allowed,
-            context=workspace_template_context(
-                # A harness child inherits the runner's session path, which its cwd may not be.
-                session_workspace=(
-                    parent_env.get(SESSION_WORKSPACE_TEMPLATE_VAR) or session_workspace
-                ),
-                runner_workspace=parent_env.get(RUNNER_WORKSPACE_ENV_VAR),
-            ),
-        )
+    overlay_env_template(
+        env,
+        sandbox.env_template,
+        source_env=parent_env,
+        is_allowed=is_allowed,
+        context=workspace_template_context(
+            # A harness child inherits the runner's session path, which its cwd may not be.
+            session_workspace=parent_env.get(SESSION_WORKSPACE_TEMPLATE_VAR) or session_workspace,
+            runner_workspace=parent_env.get(RUNNER_WORKSPACE_ENV_VAR),
+        ),
+        excluded_targets=DESKTOP_SESSION_ENV_VARS if sandbox.active else (),
     )
     return env
 

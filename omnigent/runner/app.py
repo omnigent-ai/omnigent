@@ -10067,17 +10067,13 @@ def _build_spawn_env_from_spec(
     if env is not None:
         from omnigent.inner.agent_env import (
             desktop_session_passthrough,
-            resolve_agent_env_template,
+            harness_env_template_exports,
             strip_desktop_session_env,
         )
 
         env = strip_desktop_session_env(env)
         env.update(desktop_session_passthrough(effective_spec.os_env))
-        env.update(
-            resolve_agent_env_template(
-                effective_spec.os_env, session_workspace=cwd, for_harness_child=True
-            )
-        )
+        env.update(harness_env_template_exports(effective_spec.os_env, session_workspace=cwd))
         if resource_registry is not None and session_id is not None:
             env.update(resource_registry.client_surface_env(session_id))
 
