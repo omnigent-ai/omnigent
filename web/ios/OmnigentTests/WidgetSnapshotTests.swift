@@ -101,7 +101,8 @@ final class WidgetSnapshotTests: XCTestCase {
     let steps = (0..<30).map { WidgetPlanStep(name: "s\($0)", state: .waiting) }
     let content = WidgetSnapshotContent(
       version: 1, generatedAt: now.addingTimeInterval(3600),
-      counts: WidgetCounts(needsInput: -1, running: 0, unread: 0, failedAutomations: 0),
+      counts: WidgetCounts(
+        needsInput: -1, running: Int.max, unread: Int.max, failedAutomations: 0),
       sessions: [
         WidgetSession(
           id: "conv_1", title: "t", state: .running, updatedAt: now, agentName: nil,
@@ -111,6 +112,9 @@ final class WidgetSnapshotTests: XCTestCase {
     let clean = WidgetSnapshotStore.sanitized(content, now: now)
     XCTAssertEqual(clean.generatedAt, now)
     XCTAssertEqual(clean.counts.needsInput, 0)
+    XCTAssertEqual(clean.counts.running, WidgetSnapshotStore.maxCount)
+    // The Shortcuts widget adds counts for its Inbox badge.
+    XCTAssertEqual(clean.counts.unread + clean.counts.needsInput, WidgetSnapshotStore.maxCount)
     let plan = clean.sessions[0].plan
     XCTAssertEqual(plan?.steps.count, WidgetSnapshotStore.maxSteps)
     XCTAssertEqual(plan?.total, WidgetSnapshotStore.maxSteps)

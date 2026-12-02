@@ -162,6 +162,8 @@ final class WidgetSnapshotStore {
   static let maxAutomations = 12
   static let maxSteps = 12
   static let maxTextLength = 120
+  /// Bounds every count, so badge sums can't overflow and crash the extension.
+  static let maxCount = 9_999
   /// An unchanged summary still refreshes the widgets this often, so "Updated" stays honest.
   static let unchangedReloadInterval: TimeInterval = 10 * 60
 
@@ -257,10 +259,10 @@ final class WidgetSnapshotStore {
     var content = content
     content.generatedAt = min(content.generatedAt, now)
     content.counts = WidgetCounts(
-      needsInput: max(0, content.counts.needsInput),
-      running: max(0, content.counts.running),
-      unread: max(0, content.counts.unread),
-      failedAutomations: max(0, content.counts.failedAutomations))
+      needsInput: bounded(content.counts.needsInput),
+      running: bounded(content.counts.running),
+      unread: bounded(content.counts.unread),
+      failedAutomations: bounded(content.counts.failedAutomations))
     content.sessions = content.sessions
       .filter { WidgetRoute.isSafeIdentifier($0.id) }
       .prefix(maxSessions)
@@ -274,8 +276,8 @@ final class WidgetSnapshotStore {
           plan.steps = plan.steps.prefix(maxSteps).map {
             WidgetPlanStep(name: clip($0.name), state: $0.state)
           }
-          plan.total = max(plan.total, plan.steps.count)
-          plan.finished = min(max(0, plan.finished), plan.total)
+          plan.total = max(bounded(plan.total), plan.steps.count)
+          plan.finished = min(bounded(plan.finished), plan.total)
           session.plan = plan
         }
         return session
@@ -292,6 +294,10 @@ final class WidgetSnapshotStore {
         return automation
       }
     return content
+  }
+
+  private static func bounded(_ count: Int) -> Int {
+    min(max(0, count), maxCount)
   }
 
   private static func clip(_ text: String) -> String {
