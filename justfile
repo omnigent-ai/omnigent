@@ -58,9 +58,14 @@ _ensure-omnidev:
         && [ "$(omnidev --source-id 2>/dev/null)" = "$source_id" ]; then exit 0; fi
     echo "omnidev is missing or was built from other source (an older version or another checkout); reinstalling…"
     OMNIDEV_SOURCE_ID=$source_id just _install-omnidev
+    hash -r  # the check above may have cached the path of an older omnidev
     if [ -n "$source_id" ] && [ "$(omnidev --source-id 2>/dev/null)" != "$source_id" ]; then
-        echo "error: $(command -v omnidev) on PATH shadows the omnidev that cargo just installed;" \
-            "remove it or put cargo's bin dir first" >&2
+        if binary=$(command -v omnidev); then
+            echo "error: $binary on PATH shadows the omnidev that cargo just installed;" \
+                "remove it or put cargo's bin dir first" >&2
+        else
+            echo "error: cargo installed omnidev, but cargo's bin dir is not on PATH" >&2
+        fi
         exit 1
     fi
 
