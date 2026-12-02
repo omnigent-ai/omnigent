@@ -264,7 +264,46 @@ describe("Regression sentinel", () => {
       /refuse if params.sentinel_id or params.plan_revision differs/,
     );
     expect(revise.description).toMatch(/report done/);
+    for (const description of [
+      evaluate.description,
+      revise.description,
+      REGRESSION_SENTINEL_GUIDE,
+    ]) {
+      expect(description).toContain(
+        "Before planning work and every write, freshly read the sentinel",
+      );
+      expect(description).toContain("`new`, `evaluating`, `planned`, or `not_feasible`");
+      expect(description).toContain("refuse without changing anything");
+      expect(description).toContain("report `done`");
+      expect(description).toContain(
+        "after any conditional-write conflict re-read and re-check the stage before retrying",
+      );
+    }
   });
+
+  it.each([
+    ["Evaluate", "new"],
+    ["Revise plan", "planned"],
+  ])(
+    "does not send a stale %s after Go even if the revision is unchanged",
+    async (label, stage) => {
+      const { ready, load, collection, listeners, requests } = startSentinel();
+      await waitFor(() => expect(ready()).toBe(true));
+      await load({ sentinels: { m1: { ...PLANNED, stage } } });
+      await waitFor(() => expect(button(label)).toBeDefined());
+      if (label === "Revise plan") typeInto("#feedback", "Revise the plan");
+      const stale = button(label)!;
+      const running = await collection("sentinels").replace("m1", {
+        ...PLANNED,
+        stage: "guarding",
+      });
+      listeners.sentinels?.({ status: "live", items: [running], nextCursor: null } as never);
+      await waitFor(() => expect(button("Measure now")).toBeDefined());
+      expect((running.value as typeof PLANNED).plan.revision).toBe(1);
+      stale.click();
+      expect(requests).toHaveLength(0);
+    },
+  );
 
   it("leaves a scan retry available without blocking a newly chosen metric", async () => {
     let scanAttempts = 0;

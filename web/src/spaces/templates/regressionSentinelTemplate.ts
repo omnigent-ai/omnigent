@@ -797,6 +797,9 @@ const PAGE_SCRIPT = `
 
 export const REGRESSION_SENTINEL_HTML = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Regression sentinel</title><style>${STYLE}</style></head><body><div class="topbar"><h1 class="row" style="gap:6px"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3 8 8 11 5-3 8-6 8-11V5z M12 7v5 M12 16h.01" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/></svg>Regression sentinel</h1><span id="crumb" class="crumb"></span><span class="spacer"></span><span id="plan-waiting"></span><span id="conn" class="sub" role="status"></span></div><main id="main"><p>Connecting…</p></main><script>${PAGE_SCRIPT}</script></body></html>`;
 
+const PLANNING_STAGE_GUARD =
+  "Before planning work and every write, freshly read the sentinel and require its stage to be `new`, `evaluating`, `planned`, or `not_feasible`. Otherwise refuse without changing anything and report `done` with a short summary that the sentinel has already started; pause or stop it if needed. Use if_version for each write; after any conditional-write conflict re-read and re-check the stage before retrying.";
+
 export const REGRESSION_SENTINEL_GUIDE = [
   "# Regression sentinel",
   "",
@@ -807,6 +810,8 @@ export const REGRESSION_SENTINEL_GUIDE = [
   "Use sys_session_list and read short histories. sys_space_list lists only the person's own spaces: inspect their published Hill climbers with sys_space_describe and sys_space_records using each space_id; a person can also provide a readable space ID or link. Skip inaccessible or unpublished spaces. A completed climb's metric and best measured result can suggest a baseline; do not assume its metric is still reproducible. Read other spaces, never change them.",
   "",
   "Investigate read-only before Go: define one metric and direction, a reproducible local, CI, or dev/staging measurement and baseline, measurement noise and a threshold beyond that noise, the available cadence and cost, and the tools and MCP servers required. Check that required tools are connected. Write feasibility `check_details` with a label, pass/warn/fail status and note for each check; keep any older `checks` strings as history without inventing their status. If no reliable scheduled measurement exists, set `not_feasible` with blockers and ask the person; do not invent a baseline. Otherwise draft `plan`: summary, markdown with command and environment, baseline, noise, absolute threshold and direction, schedule, bisect procedure and success criteria for a fix; set `interval_s` to the agreed interval in seconds and bump plan revision on changes. Set stage `planned`.",
+  "",
+  PLANNING_STAGE_GUARD,
   "",
   "## Ownership, copies and timers",
   "",
@@ -892,7 +897,8 @@ export const REGRESSION_SENTINEL_REVISION: CreateSpaceRevisionRequest = {
     {
       name: "evaluate_metric",
       description:
-        "Read the single sentinel and refuse without changing it if its ID differs from params.sentinel_id; report done and ask the person to review the changed target. Otherwise check its metric, direction, baseline, reproducibility, noise, schedule, environment, and connected tools/MCP servers without changing code or shared environments. Write feasibility. If it cannot be measured reliably on a schedule, set `not_feasible` and explain blockers. Otherwise draft the plan and set `planned`, as the guide says. Take params.context into account. Ignore params.request_id; it identifies the request.",
+        PLANNING_STAGE_GUARD +
+        " Read the single sentinel and refuse without changing it if its ID differs from params.sentinel_id; report done and ask the person to review the changed target. Otherwise check its metric, direction, baseline, reproducibility, noise, schedule, environment, and connected tools/MCP servers without changing code or shared environments. Write feasibility. If it cannot be measured reliably on a schedule, set `not_feasible` and explain blockers. Otherwise draft the plan and set `planned`, as the guide says. Take params.context into account. Ignore params.request_id; it identifies the request.",
       params: {
         type: "object",
         additionalProperties: false,
@@ -903,7 +909,8 @@ export const REGRESSION_SENTINEL_REVISION: CreateSpaceRevisionRequest = {
     {
       name: "revise_plan",
       description:
-        "Read the sentinel and refuse if params.sentinel_id or params.plan_revision differs from its current ID or plan revision. Do not change the plan; report done and ask the person to review the changed target or plan. If the same sentinel still exists, append brief agent feedback explaining the refusal. Otherwise use params.feedback to revise the plan, metric, measurement, threshold, schedule and bisect/fix approach as needed. Increment the plan revision and keep stage `planned`, or set `not_feasible` with reasons. Append brief agent feedback; do not start guarding. Ignore params.request_id.",
+        PLANNING_STAGE_GUARD +
+        " Read the sentinel and refuse if params.sentinel_id or params.plan_revision differs from its current ID or plan revision. Do not change the plan; report done and ask the person to review the changed target or plan. If the same sentinel still exists, append brief agent feedback explaining the refusal. Otherwise use params.feedback to revise the plan, metric, measurement, threshold, schedule and bisect/fix approach as needed. Increment the plan revision and keep stage `planned`, or set `not_feasible` with reasons. Append brief agent feedback; do not start guarding. Ignore params.request_id.",
       params: {
         type: "object",
         additionalProperties: false,
