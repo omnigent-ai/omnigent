@@ -216,6 +216,50 @@ describe("pull request references in chat markdown", () => {
     expect(screen.getByText("#1357").closest("code")).not.toBeNull();
   });
 
+  it("links a number after a PR word, guessing its repo only from the linked PRs' numbers", async () => {
+    serveGithubInfo(() =>
+      Response.json(
+        githubInfo({
+          prs: [
+            linkedPullRequest("acme/app", 14604),
+            {
+              ...linkedPullRequest("other/lib", 10001797),
+              url: "https://ghe.example.com/other/lib/pull/10001797",
+              host: "ghe.example.com",
+            },
+          ],
+        }),
+      ),
+    );
+    renderMarkdown(
+      [
+        "PR 10010284 merged. Open PRs 14604 and 15000; not PR 12, 2024 or PRs 12 and 2024.",
+        "",
+        "Inline `PR 15001`, [PR 15002](https://example.com/x), https://example.com/PRs/15003.",
+        "",
+        "```",
+        "PR 15004",
+        "```",
+      ].join("\n"),
+    );
+    // Text until the session's PRs load.
+    expect(screen.getByText("10010284").closest("a")).toBeNull();
+    expect(hrefs()).toEqual(["https://example.com/x", "https://example.com/PRs/15003"]);
+
+    expect(await screen.findByRole("link", { name: "10010284" })).toHaveAttribute(
+      "href",
+      "https://ghe.example.com/other/lib/pull/10010284",
+    );
+    expect(hrefs()).toEqual([
+      "https://ghe.example.com/other/lib/pull/10010284",
+      "https://github.com/acme/app/pull/14604",
+      "https://github.com/acme/app/pull/15000",
+      "https://example.com/x",
+      "https://example.com/PRs/15003",
+    ]);
+    expect(screen.getByText(/PR 15004/).closest("code")).not.toBeNull();
+  });
+
   it("links after a raw HTML block in the same list item", () => {
     seed(githubInfo());
     renderMarkdown("- <pre>x</pre>\n\n  See #4242");
