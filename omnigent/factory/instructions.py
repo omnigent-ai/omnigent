@@ -11,7 +11,7 @@ copy, so once Factory is off for its project, launches after the next init drop 
 The server registers it whenever it has Factory's runtime, and it does nothing unless
 Factory is on for the session's project: on for the project's owner, and turned on by
 the project. Short of that it reads no Factory table, and with the ``factory`` flag
-off it reads nothing at all. The flag is read as the caller sees it.
+globally off it reads nothing at all. Scoped flags are resolved for the project owner.
 
 Mandate and identity text come from people and agents other than the owner, so any
 wrapper tag spelled inside it is defused before it's wrapped. The notice before them,
@@ -174,10 +174,11 @@ class FactoryInstructionsProvider:
         self._runtime = runtime
 
     def applies(self, conversation: Conversation) -> bool:
-        """Whether Factory could have text for *conversation*: it's filed in a project and
-        the ``factory`` flag is on, as the caller sees it. Reads nothing, so the server asks
-        it on the event loop and skips the worker thread when it's off."""
-        return bool(conversation.project_id) and self._runtime.enabled_for(None)
+        """Skip the worker only when no project exists or the flag is globally off.
+
+        The project's owner is resolved on the worker before checking a scoped flag.
+        """
+        return bool(conversation.project_id) and self._runtime.may_be_enabled()
 
     def current_instructions(self, conversation: Conversation) -> str | None:
         project_id = conversation.project_id
