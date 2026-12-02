@@ -1,0 +1,664 @@
+import { createHash } from "node:crypto";
+
+import { waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it } from "vitest";
+
+import {
+  BUG_BURNDOWN_GUIDE,
+  BUG_BURNDOWN_HTML,
+  BUG_BURNDOWN_REVISION,
+} from "./bugBurndownTemplate";
+import {
+  SERVER_SCHEMA_KEYWORDS,
+  bootTemplatePage,
+  jsonBytes,
+  recordingCollections,
+  schemaKeywords,
+  type TemplateListener,
+} from "./templateTestKit";
+
+const COLLECTIONS = ["queues", "suggestions", "issues", "tasks"] as const;
+type Records = Partial<Record<(typeof COLLECTIONS)[number], Record<string, unknown>>>;
+const planned = {
+  title: "Example queue",
+  stage: "planned",
+  query: { repository: "example/widgets", filter: "label:bug" },
+  plan: {
+    revision: 2,
+    summary: "Fix the most important bugs first.",
+    interval_s: 86400,
+    parallelism: 2,
+  },
+};
+const running = { ...planned, stage: "draining", owner_space_id: "app1" };
+const issue = {
+  queue_id: "q1",
+  reference: "example/widgets#42",
+  title: "Save fails",
+  stage: "cannot_reproduce",
+  open: true,
+  reproduction: "Needs more detail",
+  behavior_change: false,
+};
+const task = {
+  queue_id: "q1",
+  issue_id: "i1",
+  title: "How should we proceed?",
+  kind: "reproduce",
+  status: "blocked",
+  ask: "How can we reproduce it?",
+  options: ["more detail: ...", "skip", "close as not reproducible"],
+  asked_at: "2026-01-01T00:00:00Z",
+};
+
+function startPage({
+  preview = false,
+  can = true,
+  request,
+}: {
+  preview?: boolean;
+  can?: boolean;
+  request?: (
+    action: string,
+    options?: { idempotencyKey?: string },
+  ) => Promise<{ actionId: string }>;
+} = {}) {
+  const { listeners, writes, collection } = recordingCollections();
+  const requests: { action: string; params: Record<string, unknown>; writesBefore: number }[] = [];
+  const requestOptions: ({ idempotencyKey?: string } | undefined)[] = [];
+  const client = {
+    context: { app: { id: "app1" }, viewer: { displayName: "Example viewer" }, preview },
+    ui: { colorScheme: "light" },
+    can: () => can,
+    data: { collection },
+    navigation: { openSession: () => Promise.resolve() },
+    agent: {
+      request: (
+        action: string,
+        params: Record<string, unknown>,
+        options?: { idempotencyKey?: string },
+      ) => {
+        requests.push({ action, params, writesBefore: writes.length });
+        requestOptions.push(options);
+        return request
+          ? request(action, options)
+          : Promise.resolve({ actionId: `a${requests.length}` });
+      },
+      watch: (_listener: TemplateListener) => ({
+        dispose: () => undefined,
+        refresh: () => undefined,
+      }),
+    },
+  };
+  bootTemplatePage(BUG_BURNDOWN_HTML, client);
+  return {
+    requests,
+    requestOptions,
+    writes,
+    listeners,
+    collection,
+    ready: () => COLLECTIONS.every((name) => listeners[name]),
+    load: async (records: Records = {}) => {
+      const docs = await Promise.all(
+        COLLECTIONS.map((name) =>
+          Promise.all(
+            Object.entries(records[name] ?? {}).map(([key, value]) =>
+              collection(name).create(value, { id: key }),
+            ),
+          ),
+        ),
+      );
+      writes.splice(0);
+      COLLECTIONS.forEach((name, i) => listeners[name]?.({ status: "live", items: docs[i] }));
+    },
+  };
+}
+const button = (label: string) =>
+  [...document.querySelectorAll("button")].find((node) => node.textContent?.trim() === label);
+const type = (id: string, value: string) => {
+  const node = document.getElementById(id) as HTMLTextAreaElement;
+  node.value = value;
+  node.dispatchEvent(new Event("input"));
+};
+afterEach(async () => {
+  document.body.replaceChildren();
+  await new Promise((resolve) => {
+    setTimeout(resolve, 30);
+  });
+});
+
+describe("bug burndown page", () => {
+  it("suggests targets without writing and accepts a named query", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load();
+    await waitFor(() => expect(button("Find queues")).toBeDefined());
+    button("Find queues")?.click();
+    expect(page.requests[0]).toMatchObject({ action: "scan_queues", writesBefore: 0 });
+    type("title", "Widget bugs");
+    type("description", "example/widgets label:bug");
+    button("Use this queue")?.click();
+    await waitFor(() =>
+      expect(page.writes[0]).toMatchObject({
+        collection: "queues",
+        op: "create",
+        value: { title: "Widget bugs", description: "example/widgets label:bug", stage: "new" },
+      }),
+    );
+    await waitFor(() => expect(button("Evaluate")).toBeDefined());
+    button("Evaluate")?.click();
+    expect(page.requests.at(-1)).toMatchObject({
+      action: "evaluate_queue",
+      params: { queue_id: expect.any(String), request_id: expect.any(String) },
+    });
+  });
+  it("keeps a scan retry visible without blocking a subsequently picked queue", async () => {
+    const page = startPage({
+      request: (action, options) =>
+        action === "scan_queues" && !options
+          ? Promise.reject(Object.assign(new Error("timed out"), { operationId: "scan-operation" }))
+          : Promise.resolve({ actionId: "accepted" }),
+    });
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load();
+    await waitFor(() => expect(button("Find queues")).toBeDefined());
+    button("Find queues")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    type("title", "Widget bugs");
+    button("Use this queue")?.click();
+    await waitFor(() => expect(button("Evaluate")).toBeDefined());
+    expect(button("Evaluate")?.disabled).toBe(false);
+    expect(button("Pick a different queue")?.disabled).toBe(false);
+    expect(button("Retry")).toBeDefined();
+    const queueId = page.writes.find((write) => write.collection === "queues")!.id;
+    const next = await page.collection("queues").replace(queueId, planned);
+    page.listeners.queues({ status: "live", items: [next] });
+    await waitFor(() => expect(button("Go: start the burndown")).toBeDefined());
+    expect(button("Go: start the burndown")?.disabled).toBe(false);
+    expect(button("Revise plan")?.disabled).toBe(false);
+    expect(button("Pick a different queue")?.disabled).toBe(false);
+    button("Retry")?.click();
+    await waitFor(() =>
+      expect(page.requests.filter((call) => call.action === "scan_queues")).toHaveLength(2),
+    );
+    expect(page.requestOptions[1]).toEqual({ idempotencyKey: "scan-operation" });
+  });
+  it("ignores empty stale and reconnecting snapshots while showing connection state", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    for (const name of COLLECTIONS.filter((entry) => entry !== "queues"))
+      page.listeners[name]({ status: "live", items: [] });
+    page.listeners.queues({ status: "reconnecting", items: [] });
+    await waitFor(() =>
+      expect(document.getElementById("conn")?.textContent).toContain("Reconnecting"),
+    );
+    expect(button("Use this queue")).toBeUndefined();
+    page.listeners.queues({ status: "stale", items: [] });
+    await waitFor(() => expect(document.getElementById("conn")?.textContent).toContain("Offline"));
+    expect(button("Use this queue")).toBeUndefined();
+    const doc = await page.collection("queues").create(planned, { id: "q1" });
+    page.listeners.queues({ status: "live", items: [doc] });
+    await waitFor(() => expect(button("Go: start the burndown")).toBeDefined());
+    page.listeners.queues({ status: "reconnecting", items: [] });
+    await waitFor(() =>
+      expect(document.getElementById("conn")?.textContent).toContain("Reconnecting"),
+    );
+    expect(button("Go: start the burndown")).toBeDefined();
+    page.listeners.queues({ status: "stale", items: [] });
+    await waitFor(() => expect(document.getElementById("conn")?.textContent).toContain("Offline"));
+    expect(button("Go: start the burndown")).toBeDefined();
+    page.listeners.queues({ status: "live", items: [] });
+    await waitFor(() => expect(button("Use this queue")).toBeDefined());
+  });
+  it("dismisses a suggestion without consuming open capacity", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({
+      suggestions: {
+        s1: {
+          title: "Example bugs",
+          description: "A queue",
+          status: "open",
+          query: { repository: "example/widgets", filter: "label:bug" },
+        },
+      },
+    });
+    await waitFor(() => expect(button("Dismiss")).toBeDefined());
+    button("Dismiss")?.click();
+    await waitFor(() =>
+      expect(page.writes).toContainEqual(
+        expect.objectContaining({
+          collection: "suggestions",
+          op: "replace",
+          id: "s1",
+          value: expect.objectContaining({ status: "dismissed" }),
+        }),
+      ),
+    );
+    await waitFor(() => expect(button("Dismiss")).toBeUndefined());
+    expect(BUG_BURNDOWN_REVISION.constraints).toContainEqual(
+      expect.objectContaining({ name: "open_suggestions", where: { status: "open" } }),
+    );
+  });
+  it("refuses Go and plan revision when the plan has no revision", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ queues: { q1: { ...planned, plan: { summary: "Missing revision" } } } });
+    await waitFor(() => expect(button("Go: start the burndown")).toBeDefined());
+    expect(button("Go: start the burndown")?.disabled).toBe(true);
+    expect(button("Revise plan")?.disabled).toBe(true);
+    expect(document.body.textContent).toContain("This plan needs a revision");
+    button("Go: start the burndown")?.click();
+    button("Revise plan")?.click();
+    expect(page.requests).toHaveLength(0);
+    expect(button("Plan waiting for your go")).toBeDefined();
+  });
+  it("shows human stage labels, progress and a daily schedule", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ queues: { q1: planned } });
+    await waitFor(() =>
+      expect(document.querySelector(".badge.warn")?.textContent).toBe("Plan ready"),
+    );
+    expect(document.querySelector("#main")?.textContent).toContain("Schedule: every day");
+    expect(document.querySelector("#main")?.textContent).not.toContain("every 86400 seconds");
+    expect(document.querySelector("#main")?.textContent).not.toMatch(/\bplanned\b/);
+    expect(document.querySelector('[aria-label="Burndown progress"]')?.textContent).toContain(
+      "Queue",
+    );
+    expect(
+      document.querySelector('[aria-label="Burndown progress"] [aria-current="step"]')?.textContent,
+    ).toContain("Plan");
+    const actions = button("Go: start the burndown")?.parentElement;
+    expect(actions?.textContent).toContain("Revise plan");
+    expect(actions?.textContent).toContain("Pick a different queue");
+    expect(document.querySelector("#needs-top button")?.classList.contains("needs-pill")).toBe(
+      true,
+    );
+    expect(
+      button("Go: start the burndown")?.closest("section")?.classList.contains("attn-soft"),
+    ).toBe(true);
+  });
+  it("shows hourly cadence and human running and issue statuses", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({
+      queues: { q1: { ...running, plan: { ...planned.plan, interval_s: 3600 } } },
+      issues: { i1: { ...issue, stage: "in_review", pr_url: "https://example.com/pull/7" } },
+    });
+    await waitFor(() =>
+      expect(document.querySelector(".badge.good")?.textContent).toBe("Burning down"),
+    );
+    expect(document.querySelector('[aria-label="Queue details"]')?.textContent).toContain(
+      "every hour",
+    );
+    expect(document.querySelector("#main")?.textContent).not.toContain("every 3600 seconds");
+    expect(document.querySelector("#main")?.textContent).not.toMatch(/\bdraining\b|\bin_review\b/);
+    expect(document.querySelector("#main")?.textContent).toContain("In review");
+    expect(document.querySelector('[aria-label="Issue progress"]')?.textContent).toContain(
+      "Open issues1",
+    );
+    expect(document.querySelector('[aria-label="Issue progress"]')?.textContent).toContain(
+      "Fix PRs1",
+    );
+  });
+  it("shows a human paused label and structured feasibility checks", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({
+      queues: {
+        q1: {
+          ...planned,
+          stage: "paused",
+          feasibility: {
+            verdict: "caveats",
+            summary: "One check needs attention",
+            check_details: [
+              { label: "Tracker available", status: "pass", note: "The query can be read." },
+              { label: "Sample issue", status: "warn", note: "Some details are missing." },
+              { label: "Tests run", status: "fail", note: "The local command failed." },
+            ],
+          },
+        },
+      },
+    });
+    await waitFor(() =>
+      expect(document.querySelector(".badge.serious")?.textContent).toBe("Paused"),
+    );
+    const card = document.querySelector('[aria-label="Feasibility"]');
+    expect(card?.querySelector(".verdict.warn")?.textContent).toContain("Workable with caveats");
+    for (const status of ["pass", "warn", "fail"])
+      expect(card?.querySelector(".checks .icon." + status)).not.toBeNull();
+    expect(card?.textContent).toContain("The query can be read.");
+    expect(card?.textContent).toContain("The local command failed.");
+  });
+  it("renders plan Markdown as safe headings and lists", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({
+      queues: {
+        q1: {
+          ...planned,
+          plan: {
+            ...planned.plan,
+            markdown:
+              "### Approach\n- Reproduce the bug\n- Add a regression test\n\n<script>danger()</script>",
+          },
+        },
+      },
+    });
+    await waitFor(() =>
+      expect(document.querySelector(".attn-target h4")?.textContent).toBe("Approach"),
+    );
+    expect(
+      [...document.querySelectorAll(".attn-target ul li")].map((item) => item.textContent),
+    ).toEqual(["Reproduce the bug", "Add a regression test"]);
+    expect(document.querySelector(".attn-target script")).toBeNull();
+    expect(document.querySelector(".attn-target")?.textContent).toContain(
+      "<script>danger()</script>",
+    );
+  });
+  it("renders feasibility blockers and check results", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({
+      queues: {
+        q1: {
+          title: "Example queue",
+          stage: "not_feasible",
+          feasibility: {
+            verdict: "not_feasible",
+            summary: "Tracker is not reachable",
+            checks: ["Repository available", "Tracker unavailable"],
+          },
+        },
+      },
+    });
+    await waitFor(() =>
+      expect(document.querySelector('[aria-label="Feasibility"]')?.textContent).toContain(
+        "Tracker is not reachable",
+      ),
+    );
+    expect(document.querySelector('[aria-label="Feasibility"]')?.textContent).toContain(
+      "Tracker unavailable",
+    );
+  });
+  it("reports a changed question and permits an answer to the new question", async () => {
+    const page = startPage({
+      request: () =>
+        Promise.reject(Object.assign(new Error("timed out"), { operationId: "answer-operation" })),
+    });
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ queues: { q1: running }, tasks: { t1: task } });
+    await waitFor(() => expect(button("more detail: ...")).toBeDefined());
+    button("more detail: ...")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    const updated = await page.collection("tasks").replace("t1", {
+      ...task,
+      ask: "Which platform?",
+      options: ["Example platform"],
+      asked_at: "2026-01-02T00:00:00Z",
+    });
+    page.listeners.tasks({ status: "live", items: [updated] });
+    await waitFor(() =>
+      expect(document.body.textContent).toContain(
+        "The question changed. Review it before answering.",
+      ),
+    );
+    expect(button("Retry")).toBeUndefined();
+    expect(button("Example platform")?.disabled).toBe(false);
+  });
+  it("disables editable fields for read-only viewers", async () => {
+    const page = startPage({ can: false });
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load();
+    await waitFor(() => expect(document.getElementById("hint")).not.toBeNull());
+    for (const id of ["hint", "title", "description"])
+      expect((document.getElementById(id) as HTMLInputElement).disabled).toBe(true);
+    const queue = await page
+      .collection("queues")
+      .create({ title: "Example", stage: "new" }, { id: "q1" });
+    page.listeners.queues({ status: "live", items: [queue] });
+    await waitFor(() => expect(document.getElementById("context")).not.toBeNull());
+    expect((document.getElementById("context") as HTMLInputElement).disabled).toBe(true);
+    const plan = await page.collection("queues").replace("q1", planned);
+    page.listeners.queues({ status: "live", items: [plan] });
+    await waitFor(() => expect(document.getElementById("feedback")).not.toBeNull());
+    expect((document.getElementById("feedback") as HTMLInputElement).disabled).toBe(true);
+  });
+  it("sends Go synchronously before recording feedback and binds the plan revision", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ queues: { q1: planned } });
+    await waitFor(() => expect(button("Go: start the burndown")).toBeDefined());
+    type("feedback", "Focus on save failures");
+    button("Go: start the burndown")?.click();
+    expect(page.requests).toEqual([
+      {
+        action: "start_queue",
+        params: {
+          queue_id: "q1",
+          plan_revision: 2,
+          note: "Focus on save failures",
+          request_id: expect.any(String),
+        },
+        writesBefore: 0,
+      },
+    ]);
+    await waitFor(() => expect(page.writes).toHaveLength(1));
+  });
+  it("binds plan feedback to the queue and revision it displays", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ queues: { q1: planned } });
+    await waitFor(() => expect(button("Revise plan")).toBeDefined());
+    type("feedback", "Limit to one bug at a time");
+    button("Revise plan")?.click();
+    expect(page.requests[0]).toMatchObject({
+      action: "revise_plan",
+      params: {
+        queue_id: "q1",
+        plan_revision: 2,
+        feedback: "Limit to one bug at a time",
+        request_id: expect.any(String),
+      },
+      writesBefore: 0,
+    });
+    await waitFor(() => expect(page.writes).toHaveLength(1));
+  });
+  it("does not save a Go note when the host refuses the request", async () => {
+    const page = startPage({
+      request: () =>
+        Promise.reject(Object.assign(new Error("click again"), { code: "PERMISSION_DENIED" })),
+    });
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ queues: { q1: planned } });
+    await waitFor(() => expect(button("Go: start the burndown")).toBeDefined());
+    button("Go: start the burndown")?.click();
+    await waitFor(() => expect(document.body.textContent).toContain("fresh click"));
+    expect(page.writes).toHaveLength(0);
+  });
+  it("renders issue details and a blocked task, then sends its bound answer before saving", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ queues: { q1: running }, issues: { i1: issue }, tasks: { t1: task } });
+    await waitFor(() => expect(document.body.textContent).toContain("Waiting on you"));
+    expect(document.body.textContent).toContain("example/widgets#42");
+    expect(document.body.textContent).toContain("Needs more detail");
+    button("more detail: ...")?.click();
+    const q = JSON.stringify([
+      task.status,
+      task.title,
+      task.kind,
+      task.ask,
+      "",
+      task.options,
+      task.asked_at,
+    ]);
+    expect(page.requests[0]).toMatchObject({
+      action: "respond_to_task",
+      params: {
+        task_id: "t1",
+        decision: "answer",
+        text: "more detail: ...",
+        asked_at: task.asked_at,
+        answer_id: expect.any(String),
+        question: createHash("sha256").update(q).digest("hex"),
+      },
+      writesBefore: 0,
+    });
+    await waitFor(() => expect(page.writes).toHaveLength(1));
+  });
+  it("shows made-up data with controls disabled in preview", async () => {
+    const page = startPage({ preview: true });
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load();
+    await waitFor(() => expect(document.body.textContent).toContain("Example issue queue"));
+    expect(document.body.textContent).toContain("Example: save button stays disabled");
+    expect(button("Approve")?.disabled).toBe(true);
+    expect(button("Pause")?.disabled).toBe(true);
+    expect(page.requests).toHaveLength(0);
+    expect(page.writes).toHaveLength(0);
+  });
+  it("retries a refused Go and saves the note only after acceptance", async () => {
+    let attempt = 0;
+    const page = startPage({
+      request: () =>
+        ++attempt === 1
+          ? Promise.reject(Object.assign(new Error("click again"), { code: "PERMISSION_DENIED" }))
+          : Promise.resolve({ actionId: "a2" }),
+    });
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ queues: { q1: planned } });
+    await waitFor(() => expect(button("Go: start the burndown")).toBeDefined());
+    type("feedback", "Keep tests local");
+    button("Go: start the burndown")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    expect(page.writes).toHaveLength(0);
+    button("Retry")?.click();
+    await waitFor(() => expect(page.writes).toHaveLength(1));
+    expect(page.requests).toHaveLength(2);
+    expect(page.requests[1].params).toEqual(page.requests[0].params);
+  });
+  it("locks an open Stop confirmation while Pause is in flight", async () => {
+    let resolve!: (value: { actionId: string }) => void;
+    const pending = new Promise<{ actionId: string }>((done) => {
+      resolve = done;
+    });
+    const page = startPage({ request: () => pending });
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ queues: { q1: running } });
+    await waitFor(() => expect(button("Stop")).toBeDefined());
+    button("Stop")?.click();
+    await waitFor(() => expect(document.body.textContent).toContain("Stop working on this queue?"));
+    button("Pause")?.click();
+    await waitFor(() => expect(button("Stop")?.disabled).toBe(true));
+    button("Stop")?.click();
+    expect(page.requests).toHaveLength(1);
+    expect(page.requests[0]).toMatchObject({
+      action: "control_queue",
+      params: { queue_id: "q1", command: "pause" },
+    });
+    resolve({ actionId: "a1" });
+  });
+  it("offers local resume for a copied running queue", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ queues: { q1: { ...running, owner_space_id: "other-space" } } });
+    await waitFor(() => expect(button("Resume")).toBeDefined());
+    expect(document.body.textContent).toContain("Copied from another space");
+    expect(button("Check for issues now")).toBeUndefined();
+    button("Resume")?.click();
+    expect(page.requests[0]).toMatchObject({
+      action: "control_queue",
+      params: { queue_id: "q1", command: "resume" },
+    });
+  });
+  it("keeps write and action controls disabled for read-only viewers", async () => {
+    const page = startPage({ can: false });
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ queues: { q1: running }, tasks: { t1: task } });
+    await waitFor(() => expect(button("Pause")).toBeDefined());
+    expect(button("Pause")?.disabled).toBe(true);
+    expect(button("more detail: ...")?.disabled).toBe(true);
+    expect(page.requests).toHaveLength(0);
+  });
+});
+
+describe("bug burndown revision", () => {
+  it("uses supported schema keywords and fits revision limits", () => {
+    for (const schema of [
+      ...Object.values(BUG_BURNDOWN_REVISION.collections),
+      ...(BUG_BURNDOWN_REVISION.actions ?? []).map((action) => action.params),
+    ])
+      for (const key of schemaKeywords(schema)) expect(SERVER_SCHEMA_KEYWORDS).toContain(key);
+    expect(jsonBytes(BUG_BURNDOWN_REVISION.collections)).toBeLessThanOrEqual(16 * 1024);
+    expect(new TextEncoder().encode(BUG_BURNDOWN_HTML).length).toBeLessThanOrEqual(1024 * 1024);
+    expect(new TextEncoder().encode(BUG_BURNDOWN_GUIDE).length).toBeLessThanOrEqual(16 * 1024);
+    expect(BUG_BURNDOWN_REVISION.constraints?.length).toBeLessThanOrEqual(16);
+    expect(BUG_BURNDOWN_REVISION.actions?.length).toBeLessThanOrEqual(16);
+    for (const action of BUG_BURNDOWN_REVISION.actions ?? [])
+      expect(action.description.length).toBeLessThanOrEqual(2000);
+  });
+  it("declares every requested action and bounds only open issues", () => {
+    const names = new Set(
+      [...BUG_BURNDOWN_HTML.matchAll(/\brequest\([^,]+, "([a-z_]+)"/g)].map((match) => match[1]),
+    );
+    expect([...names].sort()).toEqual(
+      BUG_BURNDOWN_REVISION.actions?.map((action) => action.name).sort(),
+    );
+    expect(BUG_BURNDOWN_REVISION.constraints).toContainEqual(
+      expect.objectContaining({
+        name: "open_issues",
+        kind: "max_records",
+        collection: "issues",
+        max: 40,
+        where: { open: true },
+      }),
+    );
+    expect(BUG_BURNDOWN_GUIDE).toContain("set it false for done or skipped");
+    expect(BUG_BURNDOWN_GUIDE).toContain("trim or delete old finished issues");
+  });
+  it("binds evaluate, revise, Go and controls to the queue", () => {
+    for (const name of [
+      "evaluate_queue",
+      "revise_plan",
+      "start_queue",
+      "control_queue",
+      "refresh_queue",
+    ]) {
+      const action = BUG_BURNDOWN_REVISION.actions?.find((item) => item.name === name);
+      expect(action?.params?.required).toContain("queue_id");
+      expect(action?.description).toContain("params.queue_id");
+    }
+    for (const name of ["revise_plan", "start_queue"])
+      expect(
+        BUG_BURNDOWN_REVISION.actions?.find((item) => item.name === name)?.params?.required,
+      ).toContain("plan_revision");
+  });
+  it("requires the workability checks and review before merge-ready", () => {
+    for (const phrase of [
+      "tracker is readable",
+      "test command runs",
+      "sample matching issue",
+      "failing regression test",
+      "drive review, feedback and CI to merge-ready",
+      "before implementing it",
+      "wait for approval before posting",
+    ])
+      expect(BUG_BURNDOWN_GUIDE).toContain(phrase);
+  });
+  it("owns both timers, adopts copies safely and routes answers through the loop", () => {
+    for (const phrase of [
+      "queue_timer_id",
+      "stall_timer_id",
+      "repeat true",
+      "86400 seconds",
+      "below 120 seconds",
+      "without messaging the source loop or cancelling its timers",
+      "which rechecks identity and the first answer and relays only to its direct worker",
+      "sys_session_send only reaches direct children",
+    ])
+      expect(BUG_BURNDOWN_GUIDE).toContain(phrase);
+  });
+});
