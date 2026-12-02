@@ -91,9 +91,20 @@ sandboxes route their HTTP(S) traffic through, e.g.
 ``https://user:pass@proxy.example.com:28431``. An env var, not config, because
 the URL usually embeds credentials. Daytona sets ``HTTP_PROXY`` and
 ``HTTPS_PROXY`` inside the sandbox from this value, so only processes that
-honor those variables are routed through it. The proxy can only be set at
-sandbox creation; a resumed sandbox keeps the proxy it was created with, so
-changing it requires a replacement sandbox."""
+honor those variables are routed through it; the launcher has the in-sandbox
+host forward them to runners. The proxy can only be set at sandbox creation; a
+resumed sandbox keeps the proxy it was created with, so changing it requires a
+replacement sandbox."""
+
+# Proxy variables Daytona sets in a sandbox created with an outbound proxy.
+_SANDBOX_PROXY_ENV_VARS: tuple[str, ...] = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+)
 
 # Default sandbox size when `sandbox.daytona.cpu` / `.memory` are unset.
 # Matches the Modal launcher: enough for one interactive session, but a
@@ -145,6 +156,32 @@ def _ensure_sdk() -> None:
             "then set DAYTONA_API_KEY (create a key at "
             "https://app.daytona.io)."
         ) from exc
+
+
+def _with_runner_proxy_passthrough(env_vars: dict[str, str]) -> dict[str, str]:
+    """
+    Return *env_vars* with the sandbox proxy variables added to the runner
+    env passthrough.
+
+    The in-sandbox host drops ``HTTP(S)_PROXY`` from runner environments
+    unless ``OMNIGENT_RUNNER_ENV_PASSTHROUGH`` names them, and without them
+    a runner's LLM and tool traffic bypasses the sandbox's outbound proxy.
+    Names already configured there keep their order.
+
+    :param env_vars: Resolved sandbox env, e.g.
+        ``{"OMNIGENT_RUNNER_ENV_PASSTHROUGH": "MY_API_KEY"}``.
+    :returns: A copy whose passthrough also names the proxy variables.
+    """
+    # Imported here: the host module is heavy and only needed when a proxy is set.
+    from omnigent.host.connect import RUNNER_ENV_PASSTHROUGH_ENV_VAR
+
+    names = [
+        name.strip()
+        for name in env_vars.get(RUNNER_ENV_PASSTHROUGH_ENV_VAR, "").split(",")
+        if name.strip()
+    ]
+    names += [name for name in _SANDBOX_PROXY_ENV_VARS if name not in names]
+    return {**env_vars, RUNNER_ENV_PASSTHROUGH_ENV_VAR: ",".join(names)}
 
 
 def _unusable_state_error(
@@ -397,7 +434,9 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         kill a host sitting between turns); the sandbox lives until the
         managed-session machinery terminates it. The first creation
         from a given image is slow (Daytona pulls it and builds an
-        internal snapshot); later creations reuse the snapshot.
+        internal snapshot); later creations reuse the snapshot. With an
+        outbound proxy configured, the sandbox env also names the proxy
+        variables in the runner env passthrough.
 
         :param name: Human-readable label, e.g. ``"managed-a1b2c3d4"``.
             Recorded as a label; the returned id is the canonical
@@ -409,6 +448,9 @@ class DaytonaSandboxLauncher(SandboxLauncher):
 
         resolved_ref = self._image_ref or os.environ.get(HOST_IMAGE_ENV_VAR) or DEFAULT_HOST_IMAGE
         env_vars = self._resolve_sandbox_env()
+        outbound_proxy_url = os.environ.get(OUTBOUND_PROXY_URL_ENV_VAR) or None
+        if outbound_proxy_url:
+            env_vars = _with_runner_proxy_passthrough(env_vars)
         click.echo(f"▸ Creating Daytona sandbox '{name}' from {resolved_ref}")
         try:
             handle = self._daytona().create(
@@ -420,7 +462,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
                     # would kill the host between turns); the managed-
                     # session machinery owns sandbox termination.
                     auto_stop_interval=_AUTO_STOP_DISABLED,
-                    outbound_proxy_url=os.environ.get(OUTBOUND_PROXY_URL_ENV_VAR) or None,
+                    outbound_proxy_url=outbound_proxy_url,
                     # None keeps Daytona's default (auto-delete disabled);
                     # a configured value reaps stopped sandboxes server-side.
                     auto_delete_interval=self._auto_delete_interval,
