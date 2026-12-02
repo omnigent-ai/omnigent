@@ -438,8 +438,16 @@ the header menu), and each place is a separate entry point.
   opens doc PRs, driven to merge-ready before **Waiting on you** asks to merge.
   **Run a pass now** and **Check for drift** run the scheduled work by hand; the
   drift sweep flags pages that no longer match the code and asks how to handle
-  the ones it is unsure about. **See an example queue** shows a read-only
-  example. With spaces on,
+  the ones it is unsure about. The target is picked like Hill climber's:
+  **Scan recent sessions** suggests docs sets, or the person names one, and the
+  plan review offers **Revise plan with feedback**, **Go: keep these docs
+  current**, **Check the docs set** (re-check after a not-workable verdict) and
+  **Pick a different target** (with a confirmation). While keeping,
+  **Pause**, **Resume**, **Stop** and **Keep going** continue the queue, and the
+  Queue and Drift cards show each record's state with **Dismiss** — which asks
+  for a confirmation and is refused while the record's doc PR is open or an
+  answer to its question is still unresolved. **See an example queue** shows a
+  read-only example. With spaces on,
   sessions keep this side panel even when
   `workspace_sidebar_v2` is on, because space tabs and full screen live only in
   it. A space's toolbar renames it in place from its name, and has **Comments**

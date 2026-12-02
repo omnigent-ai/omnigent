@@ -184,14 +184,16 @@ export const DOCS_KEEPER_ITEM_SCHEMA = {
 export const DOCS_KEEPER_DRIFT_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["keeper_id", "page", "finding", "status", "open"],
+  required: ["keeper_id", "page", "finding", "status", "open", "pr_open"],
   properties: {
     keeper_id: keeperId,
     page: text(300),
     finding: text(4000),
     status: oneOf("flagged", "fixing", "resolved", "dismissed"),
     open: bool,
+    pr_open: bool,
     doc_pr: text(300),
+    note: text(500),
     updated_at: time,
   },
 };
@@ -237,6 +239,22 @@ export const DOCS_KEEPER_TASK_SCHEMA = {
     order: number,
     updated_at: time,
   },
+};
+
+// Page polling budget: the space bridge allows 240 requests per rolling minute. The keeper
+// record keeps the fast poll; other collections poll slower and their continuation walks are
+// spaced out and staggered, so the worst case stays under budgetPerMinute (see the test).
+export const DOCS_KEEPER_POLLING = {
+  fastPollMs: 3000,
+  steadyPollMs: 6000,
+  rarePollMs: 15000,
+  walkEveryMs: 60000,
+  walkDelayStepMs: 7000,
+  maxExtraPages: 9,
+  progressPollMs: 4000,
+  trackPollMs: 2500,
+  trackIdsPerWatch: 20,
+  budgetPerMinute: 180,
 };
 
 const PAGE_STYLE = `
@@ -607,7 +625,12 @@ const PAGE_SCRIPT = `
     pagination.watchEveryPage(collection, (items, complete) => {
       applySnapshot(name, items, complete);
       if (!loaded.__first && COLLS.every((n) => loaded[n])) { loaded.__first = true; scheduleRender(); }
-    }, { intervalMs: 3000, limit: 100, walkEveryMs: 12000, walkDelayMs: index * 300 });
+    }, {
+      intervalMs: index === 0 ? ${DOCS_KEEPER_POLLING.fastPollMs} : name === "suggestions" ? ${DOCS_KEEPER_POLLING.rarePollMs} : ${DOCS_KEEPER_POLLING.steadyPollMs},
+      limit: 100,
+      walkEveryMs: ${DOCS_KEEPER_POLLING.walkEveryMs},
+      walkDelayMs: index * ${DOCS_KEEPER_POLLING.walkDelayStepMs},
+    });
   });
 
   const { act, openAction, lastTracked, reconcileUnresolved } = createActionTools({
@@ -829,7 +852,7 @@ const PAGE_SCRIPT = `
     const items = mine("items", k);
     const drifts = mine("drifts", k);
     const open = items.filter((x) => x.value.open);
-    const prs = items.filter((x) => x.value.pr_open);
+    const prs = items.filter((x) => x.value.pr_open).concat(drifts.filter((x) => x.value.pr_open));
     const mergeReady = items.filter((x) => x.value.status === "merge_ready");
     const openDrifts = drifts.filter((x) => x.value.open);
     const cp = (k.value.checkpoint || {});
@@ -1305,7 +1328,7 @@ const PAGE_SCRIPT = `
           h("span", { class: "muted small-text", style: "margin-left:auto" }, rel(v.updated_at || x.updatedAt))),
         v.finding ? md(v.finding, "small-text") : null,
         v.doc_pr ? h("div", { class: "small-text sub" }, "Doc PR: " + v.doc_pr) : null,
-        v.open ? h("div", { class: "row", style: "margin-top:6px" },
+        v.open && !v.pr_open ? h("div", { class: "row", style: "margin-top:6px" },
           ui.confirm === "disd:" + x.id
             ? confirm("Dismiss this finding?", "Dismiss", () => dismissDrift(x), busy.has("disd:" + x.id) || approvalInFlight("drift_id", x))
             : h("button", { type: "button", class: "small", "data-omnigent-requires": "write", disabled: busy.has("disd:" + x.id) || approvalInFlight("drift_id", x), onclick: () => { ui.confirm = "disd:" + x.id; scheduleRender(); } }, busy.has("disd:" + x.id) ? "Dismissing…" : "Dismiss")) : null,
@@ -1340,6 +1363,8 @@ const PAGE_SCRIPT = `
   function dismissDrift(x) {
     return run("disd:" + x.id, () => mutate("drifts", x.id, (v) => {
       if (!v.open) return null;
+      // The displayed drift may be stale: its fix may have opened a doc PR meanwhile.
+      if (v.pr_open) throw new Error("Its doc pull request is now open, so it cannot be dismissed.");
       if (hasOpenQuestion("drift_id", x)) throw new Error("It still has an open question. Answer it first.");
       v.status = "dismissed"; v.open = false; v.updated_at = nowIso();
       return v;
@@ -1412,24 +1437,24 @@ ${PAGE_BODY}
 export const DOCS_KEEPER_GUIDE = [
   "# Docs keeper",
   "",
-  "One docs set per Docs keeper. After pull requests merge, update the pages each change made stale, open doc pull requests, and flag pages that no longer match the code.",
+  "One docs set per Docs keeper: after pull requests merge, update the pages each change made stale, open doc PRs, and flag pages that no longer match the code.",
   "",
   "## Single-owner keeper",
   "",
-  "Before Go, while stage is `new`, `evaluating`, `planned` or `not_feasible` and no owner is recorded, the receiving space session handles answers without an owner or loop. `start_keeper` conditionally sets `active`, `owner_session_id` and `owner_space_id`. Once `owner_session_id` is set, only that session can control the keeper, run passes or sweeps, or answer tasks. Check `sys_session_get_info` and ownership; if missing or different, or the loop belongs to another session, refuse without starting a loop, doing its work or cancelling timers; only the owner may replace its own ended loop. A delayed `evaluate_target` or `revise_plan` re-checks the stage after reading: past planning, change nothing and report `done` that it is already running; pause or stop it first. Re-check after any conflict.",
+  "Before Go, in stage `new`, `evaluating`, `planned` or `not_feasible` with no owner recorded, the receiving space session handles answers itself. `start_keeper` conditionally sets `active`, `owner_session_id` and `owner_space_id`. Once `owner_session_id` is set, only that session controls the keeper: its passes, sweeps and task answers. Check `sys_session_get_info` and ownership; if missing or different, or the loop belongs to another session, refuse without starting a loop, doing its work or cancelling timers; only the owner may replace its own ended loop. A delayed `evaluate_target` or `revise_plan` re-checks the stage after reading: past planning, change nothing and report `done` that it is already running; pause or stop it first. Re-check after any conflict.",
   "",
-  "This is agent-side guidance, not server-enforced: another editor's page records their answer briefly, and a write after cleanup can remain. On refusal, remove a response only if its nonempty `response.answer_id` equals `params.answer_id`, using `if_version` and leaving other responses alone; without a matching ID, do not clear one. Report `done` that only the person who started the keeper can answer.",
+  "This is agent-side guidance, not server-enforced: another editor's page records their answer briefly, and a write after cleanup can remain. On refusal, remove a response only if its nonempty `response.answer_id` equals `params.answer_id`, using `if_version` and leaving other responses alone; without a matching ID, do not clear one. Report `done`: only the person who started the keeper can answer.",
   "",
-  "If `owner_space_id` is set and differs from this space's ID, this keeper was copied; adopt it before handling an action. Never message the source's loop; clear `schedule_timer_id` and `stall_timer_id` without calling sys_timer_cancel (they belong to the source). Repair copied tasks with `if_version`: clear their source `session_id`, move `running` tasks to `todo` with a note, and make a `merge` task waiting on a doc pull request `blocked` with `ask` and options: Drive it from this space, or Leave it to the original keeper. Every open doc pull request on a copied item or drift needs the same decision, recorded in its `note`. The adopted copy stays `paused`; a pass runs only after Resume. Then set `owner_session_id` to this session and `owner_space_id` to this space using `if_version`, clear both timer IDs, and if it was `active` set `paused` with agent `feedback` and a `status_note` saying it was copied and Resume continues here; re-read on conflict and stop if another session claimed it. In the same space a non-owner still refuses; missing `owner_space_id` alone is not proof of a copy. Resume starts this space's loop and timers; Pause or Stop need no source loop. Without a local loop, the owner starts a paused one and relays answers.",
+  "If `owner_space_id` is set and differs from this space's ID, this keeper was copied; adopt it before handling an action. Never message the source's loop; clear `schedule_timer_id` and `stall_timer_id` without calling sys_timer_cancel (they belong to the source). Repair copied tasks with `if_version`: clear their source `session_id`, move `running` tasks to `todo` with a note, and make a `merge` task waiting on a doc pull request `blocked` with `ask` and options: drive it here, or leave it to the original keeper. Every open doc pull request on a copied item or drift needs the same decision, recorded in its `note`. The adopted copy stays `paused`; a pass runs only after Resume. Then set `owner_session_id` to this session and `owner_space_id` to this space using `if_version`, clear both timer IDs, and if it was `active` set `paused` with agent `feedback` and a `status_note` saying it was copied and Resume continues here; re-read on conflict and stop if another session claimed it; in the same space a non-owner still refuses, and missing `owner_space_id` alone is not proof of a copy. Resume starts this space's loop and timers; Pause or Stop need no source loop. Without a local loop, the owner starts a paused one and relays answers.",
   "",
   "## Flow",
   "",
-  "1. No `keepers` record yet: the page asks which docs should stay current. `scan_sessions` fills `suggestions`; the person picks one or names their own docs set. Either way the page creates the single `keepers` record (stage `new`) and requests `evaluate_target`.",
+  "1. No `keepers` record yet: the page asks which docs should stay current. `scan_sessions` fills `suggestions`; the person picks one or names their own. Either way the page creates the single `keepers` record (stage `new`) and requests `evaluate_target`.",
   "2. `evaluate_target`: stage `evaluating`, then `planned` or `not_feasible`.",
   "3. `planned`: the person sends feedback (`revise_plan`) or says go (`start_keeper`).",
   "4. `active`, `paused` and `done`, changed through `control_keeper`.",
   "",
-  'Before go, the person can discard the target ("Pick a different target"): the page deletes the `keepers` record — its items, drifts and tasks with it — and restores the picked suggestion to `saved` (or `dismissed` if not workable). An action still about the old target is moot: report it done.',
+  'Before go, the person can discard the target ("Pick a different target"): the page deletes the `keepers` record — items, drifts and tasks with it — restoring the picked suggestion to `saved` (or `dismissed` if not workable). An action about the old target is moot: report it done.',
   "",
   "## Checking the docs set",
   "",
@@ -1437,45 +1462,44 @@ export const DOCS_KEEPER_GUIDE = [
   "",
   "1. Merged changes are listable: a connected tool lists merged pull requests with merge times, newest first; name it in `workable.prs_note`.",
   "2. The doc paths exist: the named docs directory, feature maps, runbooks and READMEs.",
-  "3. A docs build or lint command runs, if one exists; if none, say so (`build` `none`) and check pages by reading.",
+  "3. A docs build or lint command runs, if one exists; if none, say so (`build` `none`).",
   "",
-  "Write `workable`: verdict (`feasible`, `caveats` or `not_feasible`), the three checks with notes, `checks` (pass, warn or fail), and `reasons`. Without a way to list merged changes or docs to update, fill `unblockers` and set `not_feasible`. Otherwise write `plan`: one-sentence summary; markdown with what a pass does and never touches; `cadence_interval_s` (default 86400; the server refuses under 120 seconds or over 1,000,000), `doc_pr_mode` (`per_pr` unless told otherwise), `open_pr_cap` (default 5, at most 8), `drift_cadence_days` (default 7) and `stale_definition` (what makes a page stale); and revision (1 or previous + 1). Set stage `planned`.",
+  "Write `workable`: verdict (`feasible`, `caveats` or `not_feasible`), the three checks with notes, `checks`, and `reasons`. Without a way to list merged changes or docs to update, fill `unblockers` and set `not_feasible`. Otherwise write `plan`: one-sentence summary; markdown with what a pass does and never touches; `cadence_interval_s` (default 86400; the server refuses under 120 seconds or over 1,000,000), `doc_pr_mode` (`per_pr` unless told otherwise), `open_pr_cap` (default 5, at most 8), `drift_cadence_days` (default 7) and `stale_definition` (what makes a page stale); and revision (1 or previous + 1). Set stage `planned`.",
   "",
-  'On the first check, rename a space still named "Docs keeper" to "Docs keeper: <docs set>" with `sys_space_rename` (under 60 characters); keep any other name.',
+  'On the first check, rename a still-"Docs keeper" space to "Docs keeper: <docs set>" with `sys_space_rename` (under 60 characters).',
   "",
   "## Collections",
   "",
-  "- `keepers`: at most one record (rule `one_keeper`); this is the keeper. `target`, `workable` and `plan` as above; `checkpoint` (`last_pr`, `since`, `note`: the newest covered merged pull request; advance it only when every earlier one has an item); `feedback` (the conversation: feedback, go and context from the person, agent from you; keep at most 50, dropping or shortening oldest entries to fit the record within 26,624 bytes, leaving room in the 30,720-byte rule guard), `evidence` (motivating sessions), `status_note` (a live status), `owner_session_id`/`owner_space_id` (owning session and space), `schedule_timer_id`/`stall_timer_id` (the two timers).",
-  "- `suggestions`: candidate docs sets from `scan_sessions` (title, description, evidence, draft target); `status` is `open`, `picked`, `dismissed`, or `saved` (not open). At most 30 open and 100 total; before scanning, delete the oldest dismissed records as needed.",
-  "- `items`: one record per merged source pull request. `source_pr` identifies it (skip a change that already has an item). Status `checking`, `drafting`, `doc_pr_open`, `in_review` or `merge_ready`, then `merged`, `no_change` (say why in `note`) or `dismissed`. Keep `open` true for the first five statuses and `pr_open` while a doc pull request is open — the server counts records by these fields. `affected_pages` lists the touched pages (at most 20); `doc_pr` the link. At most 30 open, 8 with `pr_open` true (the plan's `open_pr_cap`), and 150 total; before creating, delete the oldest finished records.",
-  "- `drifts`: one per flagged page: `page`, `finding`, status `flagged`, `fixing`, then `resolved` or `dismissed`. Keep `open` true for `flagged` and `fixing`. At most 30 open and 100 total; before sweeping, delete the oldest finished findings.",
-  "- `tasks`: work items with status todo, running, needs_approval, needs_input, blocked, done, failed or skipped. Keep each task at most 20,480 UTF-8 bytes before its response (26,624 after), leaving room for the rule guard. A `blocked` task with no response asks the person how to unblock it (see Waiting on the person). Link one to its item or drift with `item_id` or `drift_id`; set `session_id` to the session doing the work. A `merge` task carries one doc pull request from merge-ready to merged. The page refuses to dismiss a record that still has an open question; answer it first. A question whose item or drift is dismissed or finished is hidden and refused: do no work for it.",
+  "- `keepers`: at most one record (rule `one_keeper`); this is the keeper. `target`, `workable` and `plan` as above; `checkpoint` (`last_pr`, `since`, `note`): a new keeper has none; the first pass covers from the starting point the person gives, else the last week. Advance it only when every merged pull request up to it has an item no longer `checking`.; `feedback` (the conversation: feedback, go and context from the person, agent from you; keep at most 50, dropping or shortening oldest entries to fit the record within 26,624 bytes, leaving room in the 30,720-byte rule guard), `evidence` (sessions), `status_note` (a live status), `owner_session_id`/`owner_space_id` (owning session and space), `schedule_timer_id`/`stall_timer_id` (the two timers).",
+  "- `suggestions`: candidate docs sets from `scan_sessions` (title, description, evidence, draft target); `status` is `open`, `picked`, `dismissed`, or `saved` (not open); at most 30 open and 100 total, deleting the oldest dismissed records before scanning as needed.",
+  "- `items`: one record per merged source pull request. `source_pr` identifies it (skip a change that already has an item). Status `checking`, `drafting`, `doc_pr_open`, `in_review` or `merge_ready`, then `merged`, `no_change` (say why in `note`) or `dismissed`. Keep `open` true for the first five statuses and `pr_open` while a doc pull request is open — the server counts records by these fields. `affected_pages` lists the touched pages (at most 20); `doc_pr` the link. At most 30 open, 8 with `pr_open` true (the plan's `open_pr_cap`), and 150 total; before creating, delete the oldest finished records, never one for a pull request newer than the checkpoint.",
+  "- `drifts`: one per flagged page: `page`, `finding`, status `flagged`, `fixing`, then `resolved` or `dismissed`. Keep `open` true for `flagged` and `fixing`, and `pr_open` true while its fix pull request is open (it counts toward the open-PR cap like an item's). `note` holds short remarks, such as a copied PR's decision. At most 30 open, 8 with `pr_open` true, and 100 total; before sweeping, delete the oldest finished findings.",
+  "- `tasks`: work items with status todo, running, needs_approval, needs_input, blocked, done, failed or skipped. Keep each task at most 20,480 UTF-8 bytes before its response (26,624 after). A `blocked` task with no response asks how to unblock it. Link one to its item or drift with `item_id` or `drift_id`; set `session_id` to the session doing the work. A `merge` task carries one doc pull request from merge-ready to merged. The page refuses to dismiss a record that still has an open question; answer it first. A question whose item or drift is dismissed or finished is hidden and refused: do no work for it.",
   "",
-  "In `items`, `drifts` and `tasks`, `keeper_id` names the one `keepers` record.",
   "",
   ...waitingOnPersonGuide({
     additionalWaitingClause: '; a `planned` keeper shows "Plan waiting for your go"',
     afterQuestionCheck: "After Go, the loop and worker repeat this check before acting. ",
     legacyAnswerQualifier: "after Go when",
     preStartAnswer:
-      "For a pre-start answer, require the matching `answer_id`, apply it directly to the check or the plan (bump the plan revision if changed), and move the task on without a loop. Re-read the keeper before acting; if Go set an owner, follow the owner and loop rules. ",
+      "For a pre-start answer, require the matching `answer_id`, apply it to the check or plan (bumping the revision if changed), and move the task on without a loop. Re-read the keeper first; if Go set an owner, follow the owner and loop rules. ",
   }),
   "## Running a pass",
   "",
-  "1. Read the keeper's `checkpoint`. List the pull requests merged since it (read-only) through the connected tools, newest first. Create an `items` record (status `checking`) for each unrecorded one, up to the open-item slots; first delete the oldest finished items.",
+  "1. Read the keeper's `checkpoint`. List the pull requests merged since it (read-only) through the connected tools, newest first. Create an `items` record (`checking`) for each unrecorded one, up to the open-item slots; first delete the oldest finished items.",
   "2. For each `checking` item, read the change's diff against the docs set. Set `no_change` with a note, or move to `drafting` and update the stale pages on a branch, listing them in `affected_pages` and summarizing the change in `change_summary`.",
-  "3. Open doc pull requests as the plan says — one per source PR, or batched per pass — putting the link in each item's `doc_pr` and setting `doc_pr_open` and `pr_open`. Opening doc pull requests is allowed without asking; stay inside the plan's `open_pr_cap`, counting the items whose `pr_open` is true — in batched mode the batch's items all carry the PR, so keep the batch within it.",
+  "3. Open doc pull requests as the plan says — one per source PR, or batched per pass — putting the link in each item's `doc_pr` and setting `doc_pr_open` and `pr_open`. Opening doc pull requests is allowed without asking; stay inside the plan's `open_pr_cap`, counting the items and drifts whose `pr_open` is true — in batched mode the batch's items all carry the PR, so keep the batch within it.",
   "4. Drive each doc pull request through review and CI: watch checks and reviews, fix failures, address review comments, push, and ask for another review, until it is approved and green, then set that item `merge_ready`. A doc pull request is not done when it is opened.",
-  "5. Merging waits for the person: create a `needs_approval` task of kind `merge` asking to merge the doc pull request. On approve, merge it, set the item `merged` with `pr_open` and `open` false, and mark the task done. A review question that is the person's to decide is a `needs_input` task. Deleting or retiring a page needs approval too.",
+  "5. Merging waits for the person: create a `needs_approval` task of kind `merge` asking to merge the doc pull request. On approve, merge it, set the item `merged` with `pr_open` and `open` false, and mark the task done. A review question for the person to decide is a `needs_input` task. Deleting or retiring a page needs approval too.",
   "6. Advance the `checkpoint` only to the newest merged pull request every earlier one covers; keep `status_note` and `updated_at` current.",
   "",
   "Never mark an item `merged` or `dismissed` to end a turn while its doc pull request is unmerged, and never merge without an approved `merge` task. While an item waits on checks, reviewers or the person, keep its status with a note saying what it waits for. The hourly stall check wakes this work up; on each firing, move every waiting doc pull request and item on.",
   "",
   "## Drift sweeps",
   "",
-  "Drift sweeps run inside a pass, so they need no timer of their own; when the plan's drift cadence is due (alongside a pass), sweep for pages that no longer match the code: removed files, flags, commands or defaults, renamed interfaces, dead steps. New findings become `drifts` records (`flagged`).",
+  "Drift sweeps run inside a pass, needing no timer of their own; when the plan's drift cadence is due (alongside a pass), sweep for pages that no longer match the code: removed files, flags, commands or defaults, renamed interfaces, dead steps. New findings become `drifts` records (`flagged`).",
   "",
-  "Fix the clear ones: move to `fixing`, update the page on a doc branch, and fold the fix into a doc pull request (link in `doc_pr`). When you are unsure how to fix a page, or whether to keep it, create a `needs_input` task linked to the drift with `options` such as fix it, keep it as-is, remove the page (approval needed), or dismiss, and wait.",
+  "Fix the clear ones: move to `fixing`, update the page on a doc branch, and fold the fix into a doc pull request (link in `doc_pr`, `pr_open` true). When you are unsure how to fix a page, or whether to keep it, create a `needs_input` task linked to the drift with `options` such as fix it, keep it as-is, remove the page (approval needed), or dismiss, and wait.",
   "",
   "## Schedules and stalls",
   "",
@@ -1497,19 +1521,19 @@ export const DOCS_KEEPER_GUIDE = [
     coordinator: "loop",
     sharedRecords: "`items`, `drifts` and the `keepers` record",
     workerIntro:
-      "While a pass runs, split independent changes or pages across subagents or child sessions, each with its own task whose `session_id` is that session.",
+      "While a pass runs, split independent changes or pages across subagents or child sessions, each with a task whose `session_id` is that session.",
     coordinationNote: ", so no item is lost to two writers",
     additionalBullets: [
-      "One doc pull request has one writer: batch its pages or hand it to a single worker, so pushes do not overwrite each other.",
+      "One doc pull request has one writer: batch its pages or hand it to one worker, so pushes do not overwrite each other.",
       "Advance the checkpoint only when the items below it are settled, so an interrupted pass skips nothing.",
     ],
     explainDirectChildren: false,
   }),
   "## Conventions",
   "",
-  "- Write ISO 8601 UTC timestamps in `at` and `updated_at`.",
+  "- Write ISO 8601 UTC timestamps in `at`/`updated_at`.",
   "- Read a record right before replacing it, and retry conflicts with `if_version`.",
-  "- Keep every record within 26,624 serialized UTF-8 bytes (the 30,720-byte rule guard leaves room); thin oldest finished records first.",
+  "- Keep every record within 26,624 serialized UTF-8 bytes (the 30,720-byte guard leaves room); thin oldest finished records first.",
   '- The page\'s "See an example queue" view and preview show made-up data; they never write records.',
 ].join("\n");
 
@@ -1575,6 +1599,15 @@ export const DOCS_KEEPER_REVISION: CreateSpaceRevisionRequest = {
       max: 150,
       message:
         "Item history is full. Delete old finished items before recording more merged changes.",
+    },
+    {
+      name: "open_drift_prs",
+      kind: "max_records",
+      collection: DOCS_KEEPER_DRIFTS_COLLECTION,
+      max: 8,
+      where: { pr_open: true },
+      message:
+        "There are already 8 open doc pull requests. Drive some to merge-ready before opening more.",
     },
     {
       name: "open_drifts",
@@ -1830,7 +1863,7 @@ export const DOCS_KEEPER_REVISION: CreateSpaceRevisionRequest = {
         "pull requests within the plan's open_pr_cap, drives them toward merge-ready, and asks with a " +
         "`merge` `needs_approval` task before merging any of them. Merging, deleting or retiring a page, " +
         "and anything touching shared or production systems wait for approval. Advance the checkpoint " +
-        "only when every merged pull request up to it has an item. Summary: items added or advanced, " +
+        "only when every merged pull request up to it has an item no longer `checking`. Summary: items added or advanced, " +
         "doc pull requests opened or moved, and the new checkpoint. Ignore params.request_id.",
       params: {
         type: "object",

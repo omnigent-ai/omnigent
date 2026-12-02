@@ -3,6 +3,8 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import {
   DOCS_KEEPER_HTML,
+  DOCS_KEEPER_POLLING,
+  DOCS_KEEPER_DRIFT_SCHEMA,
   DOCS_KEEPER_ITEM_SCHEMA,
   DOCS_KEEPER_KEEPER_SCHEMA,
   DOCS_KEEPER_REVISION,
@@ -342,7 +344,7 @@ describe("docs keeper template", () => {
   });
 
   it("shows the running queue and requests a pass and a drift sweep when asked", async () => {
-    const { load, requests, ready } = startKeeper();
+    const { load, requests, listeners, collection, ready } = startKeeper();
     await waitFor(() => expect(ready()).toBe(true));
     await load({
       keepers: { k1: ACTIVE },
@@ -360,6 +362,21 @@ describe("docs keeper template", () => {
     expect(document.body.textContent).toContain("Checkpoint");
     expect(document.body.textContent).toContain("#482");
     expect(document.body.textContent).toContain("Of the plan's cap (5)");
+    // An open drift PR counts beside the item's: one item PR plus one drift PR.
+    await listeners.drifts?.({
+      status: "live",
+      items: [
+        await (async () => {
+          await collection("drifts").create(
+            { ...DRIFT, status: "fixing", pr_open: true, doc_pr: "#62" },
+            { id: "d2" },
+          );
+          return collection("drifts").get("d2");
+        })(),
+      ],
+      nextCursor: null,
+    } as never);
+    await waitFor(() => expect(document.body.textContent).toContain("Open doc PRs2"));
     button("Run a pass now")?.click();
     await waitFor(() => expect(requests.some((entry) => entry.action === "run_pass")).toBe(true));
     const pass = requests.find((entry) => entry.action === "run_pass") as {
@@ -491,9 +508,16 @@ describe("docs keeper template", () => {
       expect(document.body.textContent).toContain("It still has an open question"),
     );
     expect(writes.length).toBe(refusedQuestion);
-    // Answering the question unblocks the dismissal.
+    // Answering the question unblocks the dismissal; the answer write is a fresh replace.
+    const beforeAnswer = writes.length;
     button("Keep 20")?.click();
-    await waitFor(() => expect(writes.some((w) => w.collection === "tasks")).toBe(true));
+    await waitFor(() => expect(writes.length).toBe(beforeAnswer + 1));
+    expect(writes[beforeAnswer]).toMatchObject({
+      collection: "tasks",
+      op: "replace",
+      id: "t9",
+      value: { response: { decision: "answer", text: "Keep 20" } },
+    });
     button("Dismiss")?.click();
     await waitFor(() => expect(document.body.textContent).toContain("Dismiss this item?"));
     const allowed = writes.length;
@@ -550,6 +574,49 @@ describe("docs keeper template", () => {
       expect(document.body.textContent).toContain("It still has an open question"),
     );
     expect(writes).toHaveLength(0);
+  });
+
+  it("refuses to dismiss a drift whose fix PR opened, even with no question", async () => {
+    const { load, writes, collection, ready } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      keepers: { k1: ACTIVE },
+      drifts: {
+        d1: DRIFT,
+        d2: {
+          ...DRIFT,
+          page: "runbooks/oncall.md",
+          finding: "Stale steps.",
+          status: "fixing",
+          pr_open: true,
+          doc_pr: "#62",
+        },
+      },
+    });
+    await waitFor(() => expect(byId("crumb").textContent).not.toBe(""));
+    const driftCard = [...document.querySelectorAll(".card")].find(
+      (candidate) => candidate.querySelector("h3")?.textContent === "Drift",
+    ) as HTMLElement;
+    // Only the finding without a PR offers Dismiss.
+    expect(
+      [...driftCard.querySelectorAll("button")].filter((b) => b.textContent === "Dismiss"),
+    ).toHaveLength(1);
+    button("Dismiss")?.click();
+    await waitFor(() => expect(document.body.textContent).toContain("Dismiss this finding?"));
+    // The stored drift opens its PR after the confirmation is on screen; confirming must refuse.
+    await collection("drifts").replace("d1", {
+      ...DRIFT,
+      status: "fixing",
+      pr_open: true,
+      doc_pr: "#63",
+    });
+    const refused = writes.length; // the harness's own replace counts; the dismissal must add none
+    // No question exists here, so the only Dismiss buttons are the drift card's (fresh query).
+    button("Dismiss")?.click(); // confirm
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Its doc pull request is now open"),
+    );
+    expect(writes.length).toBe(refused);
   });
 
   it("blocks dismissing an item while its merge approval is unsent or unresolved", async () => {
@@ -736,6 +803,26 @@ describe("docs keeper revision", () => {
     }
   });
 
+  it("keeps page polling within the bridge's request budget", () => {
+    const P = DOCS_KEEPER_POLLING;
+    const perMinute = (ms: number) => Math.ceil(60000 / ms);
+    // Five collections: the keeper record on the fast poll, three steady, one rare.
+    const firstPages =
+      perMinute(P.fastPollMs) + 3 * perMinute(P.steadyPollMs) + perMinute(P.rarePollMs);
+    // Each collection walks its continuation pages at most once per walkEveryMs.
+    const walkPages = 5 * P.maxExtraPages;
+    // Action-progress watches: one global plus one full batch of tracked IDs.
+    const progress =
+      perMinute(P.progressPollMs) +
+      (P.trackIdsPerWatch / P.trackIdsPerWatch) * perMinute(P.trackPollMs);
+    const worstCase = firstPages + walkPages + progress;
+    expect(worstCase).toBeLessThanOrEqual(P.budgetPerMinute);
+    // The page must actually run these options, not just the constants.
+    expect(DOCS_KEEPER_HTML).toContain(`walkEveryMs: ${P.walkEveryMs}`);
+    expect(DOCS_KEEPER_HTML).toContain(`intervalMs: index === 0 ? ${P.fastPollMs}`);
+    expect(DOCS_KEEPER_HTML).toContain(`walkDelayMs: index * ${P.walkDelayStepMs}`);
+  });
+
   it("declares every action the page requests", () => {
     const requested = new Set(
       [...DOCS_KEEPER_HTML.matchAll(/\bact\([^,]+, "([a-z_]+)"/g)].map((match) => match[1]),
@@ -762,6 +849,19 @@ describe("docs keeper revision", () => {
     expect(where("open_doc_prs")).toEqual({ pr_open: true });
     expect(where("open_drifts")).toEqual({ open: true });
     expect(where("open_suggestions")).toEqual({ status: "open" });
+    // Drift fix PRs count against the same cap family as item doc PRs.
+    const driftRules = DOCS_KEEPER_REVISION.constraints ?? [];
+    expect(driftRules).toContainEqual(
+      expect.objectContaining({
+        name: "open_drift_prs",
+        kind: "max_records",
+        collection: "drifts",
+        max: 8,
+        where: { pr_open: true },
+      }),
+    );
+    expect(DOCS_KEEPER_DRIFT_SCHEMA.properties.pr_open).toEqual({ type: "boolean" });
+    expect(DOCS_KEEPER_DRIFT_SCHEMA.required).toContain("pr_open");
     const plan = (
       DOCS_KEEPER_REVISION.collections.keepers as { properties: Record<string, unknown> }
     ).properties.plan as { properties: Record<string, unknown> };
@@ -909,6 +1009,23 @@ describe("docs keeper revision", () => {
       /Every open doc pull request on a copied item or drift needs the same decision[^.]*`note`/,
     );
     expect(guide).toMatch(/The adopted copy stays `paused`; a pass runs only after Resume/);
+    // The prescribed decision lands in `note`, which the drift schema declares and bounds.
+    expect(DOCS_KEEPER_DRIFT_SCHEMA.properties.note).toEqual({ type: "string", maxLength: 500 });
+    const driftDecision = {
+      keeper_id: "k1",
+      page: "docs/quickstart.md",
+      finding: "Names the removed --watch flag.",
+      status: "fixing",
+      open: true,
+      pr_open: true,
+      doc_pr: "#62",
+      note: "Drive it here",
+    };
+    const allowed = new Set(Object.keys(DOCS_KEEPER_DRIFT_SCHEMA.properties));
+    for (const key of Object.keys(driftDecision)) expect(allowed).toContain(key);
+    expect((driftDecision.note as string).length).toBeLessThanOrEqual(
+      (DOCS_KEEPER_DRIFT_SCHEMA.properties.note as { maxLength: number }).maxLength,
+    );
   });
 
   it("drives each doc PR to merge-ready and waits for approval before merging", () => {
