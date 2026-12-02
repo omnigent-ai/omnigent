@@ -586,6 +586,16 @@ async def test_agent_reference_patch_preserves_omitted_and_clears_explicit_null(
         url, json={"session_overrides": {"agent_id": agent_id}}, headers=AS_ALICE
     )
     assert retired.status_code == 400, retired.text
+    for method, target, body in (
+        ("POST", _url(project_id), {"name": "Retired reference", "agent": agent_id}),
+        ("PATCH", url, {"agent": agent_id}),
+    ):
+        rejected = await client.request(method, target, json=body, headers=AS_ALICE)
+        assert rejected.status_code == 422, rejected.text
+        assert any(
+            error["loc"] == ["body", "agent"] and error["type"] == "extra_forbidden"
+            for error in rejected.json()["detail"]
+        )
     cleared = await client.patch(url, json={"agent_id": None}, headers=AS_ALICE)
     assert cleared.status_code == 200 and cleared.json()["agent_id"] is None
     assert cleared.json()["instructions"] == "Build carefully."
