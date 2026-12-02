@@ -19,6 +19,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useId,
   useImperativeHandle,
   useLayoutEffect,
   useMemo,
@@ -231,6 +232,11 @@ import { useMarkConversationSeen } from "@/hooks/useUnseenConversations";
 import { useFileDropTarget } from "@/hooks/useFileDropTarget";
 import { useComposerAttachments } from "@/hooks/useComposerAttachments";
 import { useSlashCompletion } from "@/hooks/useSlashCompletion";
+import { pickListInputProps } from "@/lib/listNavigationKeys";
+import { useSlashArgumentStage } from "@/hooks/useSlashArgumentStage";
+import { SlashArgumentMenu, slashArgumentOptionId } from "@/components/SlashArgumentMenu";
+import { modelArgumentChoices } from "@/lib/modelArgumentChoices";
+import type { SlashArgumentChoices } from "@/lib/slashArgumentStage";
 import {
   INVENTORY_HARNESS_IDS,
   isBrandHarness,
@@ -291,7 +297,11 @@ import { isSandboxLaunchStopped } from "@/lib/sandboxStatus";
 import { ReconnectSessionDialog } from "@/shell/ReconnectSessionDialog";
 import { useTerminalFirst } from "@/shell/TerminalFirstContext";
 import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
-import { modelPickerKindForConv, type NativeModelPickerKind } from "@/lib/composerCapabilities";
+import {
+  modelPickerKindForConv,
+  selectedModelForPicker,
+  type NativeModelPickerKind,
+} from "@/lib/composerCapabilities";
 
 import { isClaudeNativeSession } from "@/lib/claudePermissionMode";
 import { isCodexNativeSession } from "@/lib/codexPlanMode";
@@ -1164,6 +1174,8 @@ export function ChatPage() {
     effortLevels,
     showEffort,
     codexModelOptions,
+    modelCatalogStatus,
+    onRetryModelCatalog,
     modelLabelOptions,
     modelsFromLaunchPreview,
     inferenceConfigured,
@@ -1263,6 +1275,8 @@ export function ChatPage() {
       showModels={showModels}
       modelPickerKind={modelPickerKind}
       codexModelOptions={codexModelOptions}
+      modelCatalogStatus={modelCatalogStatus}
+      onRetryModelCatalog={onRetryModelCatalog}
       inferenceConfigured={inferenceConfigured}
       inferenceError={inferenceError}
       modelsFromLaunchPreview={modelsFromLaunchPreview}
@@ -1432,6 +1446,8 @@ interface MainAgentSurfaceProps {
   modelPickerKind: NativeModelPickerKind | null;
   /** Runner-owned model picker rows for native sessions. */
   codexModelOptions: readonly NativeModelOption[];
+  modelCatalogStatus?: "loading" | "error" | "ready";
+  onRetryModelCatalog?: () => void;
   inferenceConfigured?: boolean;
   inferenceError?: string | null;
   /** The rows are a launching sandbox's preview, so a pick has no runner to confirm it. */
@@ -1601,6 +1617,8 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   showModels,
   modelPickerKind,
   codexModelOptions,
+  modelCatalogStatus,
+  onRetryModelCatalog,
   inferenceConfigured,
   inferenceError,
   modelsFromLaunchPreview,
@@ -1937,6 +1955,8 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
             showModels={showModels}
             modelPickerKind={modelPickerKind}
             codexModelOptions={codexModelOptions}
+            modelCatalogStatus={modelCatalogStatus}
+            onRetryModelCatalog={onRetryModelCatalog}
             inferenceConfigured={inferenceConfigured}
             inferenceError={inferenceError}
             modelsFromLaunchPreview={modelsFromLaunchPreview}
@@ -2084,6 +2104,8 @@ interface ComposerProps {
   modelPickerKind: NativeModelPickerKind | null;
   /** Runner-owned model picker rows for native sessions. */
   codexModelOptions: readonly NativeModelOption[];
+  modelCatalogStatus?: "loading" | "error" | "ready";
+  onRetryModelCatalog?: () => void;
   inferenceConfigured?: boolean;
   inferenceError?: string | null;
   /** The rows are a launching sandbox's preview, so a pick has no runner to confirm it. */
@@ -2405,6 +2427,8 @@ function ComposerImpl(
     showModels,
     modelPickerKind,
     codexModelOptions,
+    modelCatalogStatus = "ready",
+    onRetryModelCatalog,
     inferenceConfigured,
     inferenceError,
     modelsFromLaunchPreview,
@@ -3822,6 +3846,66 @@ function ComposerImpl(
     onTabComplete: completeMenuSelection,
     clearText: () => setValue(""),
   });
+  const sessionModelOverride = useChatStore((s) => s.sessionModelOverride);
+  const sessionLlmModel = useChatStore((s) => s.llmModel);
+  const argumentChoices = useMemo(() => {
+    const choices: Record<string, SlashArgumentChoices> = {};
+    if (showModel) {
+      const current = modelPickerKind
+        ? selectedModelForPicker(
+            modelPickerKind,
+            codexModelOptions,
+            sessionModelOverride,
+            sessionLlmModel,
+          )
+        : (sessionModelOverride ?? sessionLlmModel);
+      choices["/model"] = {
+        options: modelArgumentChoices(codexModelOptions, {
+          current,
+          overridden: sessionModelOverride != null,
+          offersDefault: supportsModelReset,
+        }),
+        empty: codexModelOptions.length === 0,
+        status: modelCatalogStatus,
+        ...(onRetryModelCatalog ? { retry: onRetryModelCatalog } : {}),
+      };
+    }
+    return choices;
+  }, [
+    showModel,
+    modelPickerKind,
+    codexModelOptions,
+    sessionModelOverride,
+    sessionLlmModel,
+    supportsModelReset,
+    modelCatalogStatus,
+    onRetryModelCatalog,
+  ]);
+  const isCodeMirrorInput = tailTextareaNode !== null && !isComposerTextarea(tailTextareaNode);
+  const argumentStage = useSlashArgumentStage({
+    text: value,
+    draftKey: conversationId ?? null,
+    choices: argumentChoices,
+    targetRef: textareaRef,
+    allowOpen:
+      isCodeMirrorInput &&
+      inputFocused &&
+      !isReadOnly &&
+      !inputDisabled &&
+      !disabled &&
+      sendDisabledReason === null &&
+      !unreachable &&
+      !hasPendingElicitation &&
+      !mentionOpen &&
+      !mentionListingPending &&
+      !carriesMessageContext(draft, files, sendContext),
+    onChoose: (command, choice) => submit({ text: `${command} ${choice}` }),
+    setText: (completed) => {
+      setValue(completed);
+      dirtyRef.current = true;
+    },
+  });
+  const argumentListId = useId();
   const showMcpServers = mcpPanelRequested && !slashCompletion.inline;
   // Clear on both edges: a popup that rejects after the panel closes would
   // otherwise greet the next open with a stale message.
@@ -4001,10 +4085,11 @@ function ComposerImpl(
 
   const submit = ({
     resetNativeInputSession = false,
-  }: { resetNativeInputSession?: boolean } = {}) => {
+    text,
+  }: { resetNativeInputSession?: boolean; text?: string } = {}) => {
     // The /btw overlay locks the composer — never send while it's open.
     if (composerLockedByBtw) return;
-    const trimmed = fullText.trim();
+    const trimmed = (text ?? fullText).trim();
     // Allow send if there's text, attached files, OR "@"-tagged paths.
     if (
       (!trimmed && files.length === 0 && !hasMentions && localReviewComments.length === 0) ||
@@ -4098,7 +4183,20 @@ function ComposerImpl(
       if (cmd === "/goal" && showGoal && arg) {
         goalMessage = `/goal ${trimmed.slice(parts[0].length).trim()}`;
       }
-      // Bare "/model" when the session has a switchable model (claude-native):
+      if (
+        cmd === "/model" &&
+        !arg &&
+        text === undefined &&
+        showModel &&
+        isCodeMirrorInput &&
+        !unreachable
+      ) {
+        setValue("/model ");
+        dirtyRef.current = true;
+        setCommandError(null);
+        return;
+      }
+      // In the textarea, bare "/model" when the session has a switchable model (claude-native):
       // sent as plaintext it would open Claude's interactive selector inside the
       // vendor TUI, which the web UI can't render — the session just blocks. Open
       // the composer's config gear modal (which owns the Model dropdown) instead
@@ -4320,6 +4418,7 @@ function ComposerImpl(
     // Slash-completion menu keys (shared useSlashCompletion) — dismiss,
     // navigate, or complete; takes priority over history recall and
     // submission.
+    if (argumentStage.handleKey(e, { shouldPreferSendOverCompletion })) return;
     if (slashCompletion.handleKey(e, { shouldPreferSendOverCompletion })) return;
 
     if (isPermissionModeCycleKey(e) && cyclePermissionMode()) {
@@ -4399,6 +4498,7 @@ function ComposerImpl(
   const handleTextChange = (id: string | null, e: ComposerInputEvent) => {
     const input = e.currentTarget;
     slashCompletion.onSelectionChange(input);
+    argumentStage.onSelectionChange(input);
     editText(id, input.value);
     dirtyRef.current = true;
     if (commandError !== null) setCommandError(null);
@@ -4544,7 +4644,10 @@ function ComposerImpl(
           isDragActive && "ring-2 ring-ring ring-inset",
           highlight.cardClassName,
         )}
-        data-suggestions-open={slashCompletion.open || mentionOpen ? "true" : undefined}
+        data-suggestions-open={
+          slashCompletion.open || argumentStage.open || mentionOpen ? "true" : undefined
+        }
+        {...pickListInputProps(argumentStage.open)}
         engine={composerEngine}
         dictating={dictation.hasInterim}
         draftKey={conversationId ?? null}
@@ -4557,7 +4660,10 @@ function ComposerImpl(
           commandToken: highlight.input.commandToken,
           mentionTokens: draft.quotes.length === 0 ? mentionTokens : [],
           onChange: (e) => handleTextChange(null, e),
-          onSelect: (e) => slashCompletion.onSelectionChange(e.currentTarget),
+          onSelect: (e) => {
+            slashCompletion.onSelectionChange(e.currentTarget);
+            argumentStage.onSelectionChange(e.currentTarget);
+          },
           onFocus: (e) => {
             setInputFocused(true);
             handleTextFocus(null, e.currentTarget);
@@ -4573,6 +4679,14 @@ function ComposerImpl(
           "aria-label": "Message the agent",
           "aria-describedby": highlight.input["aria-describedby"],
           "aria-keyshortcuts": nextFromSelected === null ? undefined : "Shift+Tab",
+          role: argumentStage.open ? "combobox" : undefined,
+          "aria-autocomplete": argumentStage.open ? "list" : undefined,
+          "aria-controls": argumentStage.open ? argumentListId : undefined,
+          "aria-expanded": argumentStage.open ? true : undefined,
+          "aria-activedescendant":
+            argumentStage.index >= 0
+              ? slashArgumentOptionId(argumentListId, argumentStage.index)
+              : undefined,
           placeholder: composerLockedByBtw
             ? "Side chat open — press Esc to close"
             : readOnlyReason !== null
@@ -4650,6 +4764,15 @@ function ComposerImpl(
                 />
               )}
               {/* Slash-command suggestions — floats above the composer box */}
+              {argumentStage.stage && (
+                <SlashArgumentMenu
+                  listId={argumentListId}
+                  stage={argumentStage.stage}
+                  title="Choose a model for this session"
+                  activeIndex={argumentStage.index}
+                  onChoose={argumentStage.choose}
+                />
+              )}
               {slashCompletion.open && (
                 <SlashCommandMenu
                   query={slashCompletion.query}

@@ -1,0 +1,207 @@
+import { act, renderHook } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { useSlashArgumentStage } from "./useSlashArgumentStage";
+
+const choices = {
+  "/model": { options: [{ value: "opus", label: "Opus" }], status: "ready" as const },
+};
+const escape = { key: "Escape", shiftKey: false, preventDefault: () => {} };
+const intent = { shouldPreferSendOverCompletion: false };
+
+function renderStage(initial: { text: string; draftKey: string }) {
+  return renderHook(
+    ({ text, draftKey }: { text: string; draftKey: string }) =>
+      useSlashArgumentStage({
+        text,
+        draftKey,
+        choices,
+        allowOpen: true,
+        targetRef: { current: null },
+        onChoose: vi.fn(),
+        setText: vi.fn(),
+      }),
+    { initialProps: initial },
+  );
+}
+
+describe("useSlashArgumentStage", () => {
+  it("keeps a dismissal to the session it happened in", () => {
+    const stage = renderStage({ text: "/model ", draftKey: "session-a" });
+    act(() => void stage.result.current.handleKey(escape, intent));
+    expect(stage.result.current.open).toBe(false);
+
+    stage.rerender({ text: "/model ", draftKey: "session-b" });
+
+    expect(stage.result.current.open).toBe(true);
+  });
+
+  it("stays dismissed for the same draft until it changes", () => {
+    const stage = renderStage({ text: "/model ", draftKey: "session-a" });
+    act(() => void stage.result.current.handleKey(escape, intent));
+    stage.rerender({ text: "/model ", draftKey: "session-a" });
+    expect(stage.result.current.open).toBe(false);
+    stage.rerender({ text: "/model o", draftKey: "session-a" });
+    expect(stage.result.current.open).toBe(true);
+  });
+});
+
+describe("useSlashArgumentStage's highlight", () => {
+  it("starts on the current choice with no filter, and on the best match once filtering", () => {
+    const models = {
+      "/model": {
+        options: [
+          { value: "opus", label: "Opus" },
+          { value: "sonnet", label: "Sonnet", current: true },
+        ],
+        status: "ready" as const,
+      },
+    };
+    const stage = renderHook(
+      ({ text }: { text: string }) =>
+        useSlashArgumentStage({
+          text,
+          draftKey: "session-a",
+          choices: models,
+          allowOpen: true,
+          targetRef: { current: null },
+          onChoose: vi.fn(),
+          setText: vi.fn(),
+        }),
+      { initialProps: { text: "/model " } },
+    );
+    expect(stage.result.current.index).toBe(1);
+    stage.rerender({ text: "/model o" });
+    expect(stage.result.current.stage?.options[stage.result.current.index]?.value).toBe("opus");
+  });
+});
+
+describe("useSlashArgumentStage's keys", () => {
+  const two = {
+    "/model": {
+      options: [
+        { value: "opus", label: "Opus" },
+        { value: "opus-long", label: "Opus Long" },
+      ],
+      status: "ready" as const,
+    },
+  };
+  const key = (name: string) => ({ key: name, shiftKey: false, preventDefault: () => {} });
+
+  it("forgets a moved highlight once the filter changes, so an exact id wins", () => {
+    const onChoose = vi.fn();
+    const stage = renderHook(
+      ({ text }: { text: string }) =>
+        useSlashArgumentStage({
+          text,
+          draftKey: "session-a",
+          choices: two,
+          allowOpen: true,
+          targetRef: { current: null },
+          onChoose,
+          setText: vi.fn(),
+        }),
+      { initialProps: { text: "/model " } },
+    );
+    act(() => void stage.result.current.handleKey(key("ArrowDown"), intent));
+    stage.rerender({ text: "/model opus" });
+    act(() => void stage.result.current.handleKey(key("Enter"), intent));
+    expect(onChoose).toHaveBeenCalledWith("/model", "opus");
+  });
+
+  it("holds readline navigation when there are no rows", () => {
+    const stage = renderHook(() =>
+      useSlashArgumentStage({
+        text: "/model custom",
+        draftKey: "session-a",
+        choices: { "/model": { options: [], status: "ready" } },
+        allowOpen: true,
+        targetRef: { current: null },
+        onChoose: vi.fn(),
+        setText: vi.fn(),
+      }),
+    );
+    const preventDefault = vi.fn();
+    expect(
+      stage.result.current.handleKey(
+        { key: "p", ctrlKey: true, shiftKey: false, preventDefault },
+        intent,
+      ),
+    ).toBe(true);
+    expect(preventDefault).toHaveBeenCalledOnce();
+  });
+
+  it("makes Retry the row ↵ runs when loading failed", () => {
+    const retry = vi.fn();
+    const stage = renderHook(() =>
+      useSlashArgumentStage({
+        text: "/model ",
+        draftKey: "session-a",
+        choices: { "/model": { options: [], status: "error", retry } },
+        allowOpen: true,
+        targetRef: { current: null },
+        onChoose: vi.fn(),
+        setText: vi.fn(),
+      }),
+    );
+    expect(stage.result.current.index).toBe(0);
+    act(() => void stage.result.current.handleKey(key("Enter"), intent));
+    expect(retry).toHaveBeenCalledOnce();
+  });
+});
+
+describe("useSlashArgumentStage's Retry row", () => {
+  const key = (name: string) => ({ key: name, shiftKey: false, preventDefault: () => {} });
+  const DEFAULT = { value: "default", label: "Default", current: true };
+  function renderRetry(retry = vi.fn()) {
+    const hook = renderHook(
+      ({ status }: { status: "error" | "loading" | "ready" }) =>
+        useSlashArgumentStage({
+          text: "/model ",
+          draftKey: "session-a",
+          choices: { "/model": { options: [DEFAULT], status, retry } },
+          allowOpen: true,
+          targetRef: { current: null },
+          onChoose: vi.fn(),
+          setText: vi.fn(),
+        }),
+      { initialProps: { status: "error" as "error" | "loading" | "ready" } },
+    );
+    return { hook, retry };
+  }
+
+  it.each(["loading", "ready"] as const)(
+    "moves the highlight back to a real row when Retry goes away (%s)",
+    (next) => {
+      const { hook } = renderRetry();
+      act(() => void hook.result.current.handleKey(key("ArrowDown"), intent));
+      expect(hook.result.current.index).toBe(hook.result.current.retryIndex);
+
+      hook.rerender({ status: next });
+
+      expect(hook.result.current.retryIndex).toBe(-1);
+      expect(hook.result.current.index).toBe(0);
+      expect(hook.result.current.stage?.options[hook.result.current.index]?.value).toBe("default");
+    },
+  );
+
+  it("starts on the best row again when a failed load shows Retry once more", () => {
+    const { hook } = renderRetry();
+    act(() => void hook.result.current.handleKey(key("ArrowDown"), intent));
+    hook.rerender({ status: "loading" });
+    hook.rerender({ status: "error" });
+    expect(hook.result.current.index).toBe(0);
+  });
+
+  it("lets the preferred send chord through instead of retrying", () => {
+    const { hook, retry } = renderRetry();
+    act(() => void hook.result.current.handleKey(key("ArrowDown"), intent));
+    let consumed = true;
+    act(() => {
+      consumed = hook.result.current.handleKey(key("Enter"), {
+        shouldPreferSendOverCompletion: true,
+      });
+    });
+    expect(consumed).toBe(false);
+    expect(retry).not.toHaveBeenCalled();
+  });
+});

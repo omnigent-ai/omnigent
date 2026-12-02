@@ -24,6 +24,9 @@ const NO_LABELS: Readonly<Record<string, string>> = {};
 export interface SlashCompletionKeyEvent {
   key: string;
   shiftKey: boolean;
+  altKey?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
   preventDefault: () => void;
 }
 

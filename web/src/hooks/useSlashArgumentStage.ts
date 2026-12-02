@@ -1,0 +1,219 @@
+// The argument stage's menu state and keys: the highlighted choice, ↑/↓ to move, ↵ to choose,
+// ⇥ to fill the draft without running, and Esc to put the menu away until the draft changes.
+
+import { useLayoutEffect, useRef, useState, type RefObject } from "react";
+import type { ComposerTextTarget } from "@/components/composer/engine/composerInput";
+import {
+  slashArgumentStage,
+  type SlashArgumentChoices,
+  type SlashArgumentOption,
+  type SlashArgumentStage,
+} from "@/lib/slashArgumentStage";
+import { holdReadlineStep, readlineListStep } from "@/lib/listNavigationKeys";
+import type { SlashCompletionKeyEvent, SlashCompletionKeyIntent } from "./useSlashCompletion";
+
+export interface UseSlashArgumentStageOptions {
+  text: string;
+  /** The draft's session; another one starts with the menu not dismissed. */
+  draftKey: string | null;
+  /** Each command that takes a choice, with its choices and their status. */
+  choices: Readonly<Record<string, SlashArgumentChoices>>;
+  /**
+   * Surface-level gate: the engine that shows the stage, focus, an editable draft with no
+   * attachments, quotes, mention menu or pending prompt. Choosing re-checks it when it runs.
+   */
+  allowOpen: boolean;
+  /** The input, so a completed draft puts its caret after the completion. */
+  targetRef: RefObject<ComposerTextTarget | null>;
+  /** Run `command` with `value`, as typing it and pressing ↵ would. */
+  onChoose: (command: string, value: string) => void;
+  /** Replace the draft with `text`, as a completion does. */
+  setText: (text: string) => void;
+}
+
+type ArgumentKeyEvent = SlashCompletionKeyEvent & {
+  code?: string;
+  defaultPrevented?: boolean;
+  nativeEvent?: { isComposing?: boolean; keyCode?: number };
+};
+
+export interface UseSlashArgumentStageResult {
+  open: boolean;
+  stage: SlashArgumentStage | null;
+  /** The highlighted row: a choice in `stage.options`, or `retryIndex`; -1 with none. */
+  index: number;
+  /** The Retry row's index, after the choices, or -1 when there's none. */
+  retryIndex: number;
+  /** Handles one keydown, returning true when the stage consumed it. */
+  handleKey: (event: ArgumentKeyEvent, intent: SlashCompletionKeyIntent) => boolean;
+  choose: (option: SlashArgumentOption) => void;
+  /** Report the input's selection, as its change and select events do. */
+  onSelectionChange: (target: ComposerTextTarget) => void;
+}
+
+export function useSlashArgumentStage({
+  text,
+  draftKey,
+  choices,
+  allowOpen,
+  targetRef,
+  onChoose,
+  setText,
+}: UseSlashArgumentStageOptions): UseSlashArgumentStageResult {
+  // The caret as the input last reported it for this text; unreported, the end of the draft.
+  const [selection, setSelection] = useState<{ text: string; start: number; end: number } | null>(
+    null,
+  );
+  const known = selection?.text === text;
+  const collapsed = !known || selection.start === selection.end;
+  const caret = known ? selection.start : text.length;
+  const stage = allowOpen && collapsed ? slashArgumentStage(text, caret, choices) : null;
+  const allowRef = useRef(allowOpen);
+  allowRef.current = allowOpen;
+
+  // Esc puts the menu away for this draft only: any edit or another session brings it back.
+  const [dismissed, setDismissed] = useState<{ text: string; draftKey: string | null } | null>(
+    null,
+  );
+  const [previous, setPrevious] = useState({ text, draftKey });
+  if (previous.text !== text || previous.draftKey !== draftKey) {
+    setPrevious({ text, draftKey });
+    if (dismissed && (dismissed.text !== text || dismissed.draftKey !== draftKey)) {
+      setDismissed(null);
+    }
+  }
+  const isDismissed = dismissed?.text === text && dismissed.draftKey === draftKey;
+  const open = stage !== null && !isDismissed;
+
+  // After a failed load the list ends with a Retry row, reachable like any other.
+  const retryIndex =
+    stage !== null && stage.status === "error" && stage.retry ? stage.options.length : -1;
+  const count = (stage?.options.length ?? 0) + (retryIndex >= 0 ? 1 : 0);
+  // The highlight belongs to one set of rows: a new filter, session, choice list or Retry
+  // appearing or going highlights the best row again.
+  const rowsKey = stage
+    ? [
+        draftKey,
+        stage.command,
+        stage.filter,
+        ...stage.options.map((option) => option.value),
+        retryIndex >= 0 ? "\u0000retry" : "",
+      ].join("\n")
+    : "";
+  const [highlight, setHighlight] = useState({ key: "", index: 0 });
+  // Forgotten as soon as the rows change, so a set of rows that comes back starts fresh too.
+  if (highlight.key !== "" && highlight.key !== rowsKey) setHighlight({ key: "", index: 0 });
+  // With nothing typed after the command, the highlight starts on the current choice.
+  const startIndex =
+    stage && stage.filter === ""
+      ? Math.max(
+          0,
+          stage.options.findIndex((o) => o.current),
+        )
+      : 0;
+  const index =
+    count === 0
+      ? -1
+      : highlight.key === rowsKey && highlight.index < count
+        ? highlight.index
+        : startIndex;
+  const move = (by: number) =>
+    setHighlight({ key: rowsKey, index: (Math.max(index, 0) + by + count) % count });
+
+  // A row clicked, or a key pressed, after the draft locked does nothing.
+  const choose = (option: SlashArgumentOption) => {
+    if (stage && allowRef.current) onChoose(stage.command, option.value);
+  };
+
+  // A completed draft puts the caret after the completion once React has committed it.
+  const pendingCaret = useRef<{ text: string; caret: number } | null>(null);
+  useLayoutEffect(() => {
+    const pending = pendingCaret.current;
+    if (!pending || text !== pending.text) return;
+    pendingCaret.current = null;
+    const target = targetRef.current;
+    if (!target || target.value !== pending.text) return;
+    target.focus({ preventScroll: true });
+    target.setSelectionRange(pending.caret, pending.caret);
+    setSelection({ text: pending.text, start: pending.caret, end: pending.caret });
+    // Runs when the completed text arrives as the draft.
+  }, [text, targetRef]);
+  const complete = (command: string, value: string) => {
+    const completed = `${command} ${value}`;
+    pendingCaret.current = { text: completed, caret: completed.length };
+    setText(completed);
+  };
+
+  function handleKey(
+    event: ArgumentKeyEvent,
+    { shouldPreferSendOverCompletion }: SlashCompletionKeyIntent,
+  ): boolean {
+    if (!open || !stage) return false;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      setDismissed({ text, draftKey });
+      return true;
+    }
+    if (count === 0) return holdReadlineStep(event);
+    const step = readlineListStep({
+      key: event.key,
+      code: event.code,
+      ctrlKey: event.ctrlKey === true,
+      metaKey: event.metaKey === true,
+      altKey: event.altKey === true,
+      shiftKey: event.shiftKey,
+      defaultPrevented: event.defaultPrevented === true,
+      nativeEvent: event.nativeEvent,
+    });
+    if (event.key === "ArrowDown" || step === "next") {
+      event.preventDefault();
+      move(1);
+      return true;
+    }
+    if (event.key === "ArrowUp" || step === "previous") {
+      event.preventDefault();
+      move(-1);
+      return true;
+    }
+    // The send chord in ⌘↵ mode sends, whichever row is highlighted.
+    if (shouldPreferSendOverCompletion || event.altKey || event.ctrlKey || event.metaKey)
+      return false;
+    if (index === retryIndex && event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      stage.retry?.();
+      return true;
+    }
+    const option = stage.options[index];
+    if (!option) return false;
+    if (event.key === "Tab" && !event.shiftKey) {
+      event.preventDefault();
+      if (allowRef.current) complete(stage.command, option.value);
+      return true;
+    }
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      choose(option);
+      return true;
+    }
+    return false;
+  }
+
+  const onSelectionChange = (target: ComposerTextTarget) => {
+    const next = { text: target.value, start: target.selectionStart, end: target.selectionEnd };
+    setSelection((current) =>
+      current?.text === next.text && current.start === next.start && current.end === next.end
+        ? current
+        : next,
+    );
+  };
+
+  return {
+    open,
+    retryIndex: open ? retryIndex : -1,
+    stage: open ? stage : null,
+    index: open ? index : -1,
+    handleKey,
+    choose,
+    onSelectionChange,
+  };
+}
