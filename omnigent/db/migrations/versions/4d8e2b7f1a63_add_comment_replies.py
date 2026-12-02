@@ -1,12 +1,12 @@
 """Add bounded, enveloped file-comment replies.
 
 Revision ID: 4d8e2b7f1a63
-Revises: ffeec66eadb5
+Revises: 130b0e8d0e13
 
 Deploy schema before reply writers. Running older processes ignore this additive
 table, but this revision is the binary rollback floor: older binaries refuse
 unknown revisions at startup (omnigent.db.utils). Stop reply writers and downgrade
-schema to ffeec66eadb5 with this build before starting an older binary. Downgrade
+schema to 130b0e8d0e13 with this build before starting an older binary. Downgrade
 drops all replies; export any needed data first.
 
 The body is an encryption-capable envelope, including framing and metadata,
@@ -20,14 +20,19 @@ supports (created_at, id) pagination. SQLite/D1 CHECKs enforce types and bounds.
 
 import sqlalchemy as sa
 from alembic import op
+from sqlalchemy.dialects.mysql import VARBINARY
 
 from omnigent.db.db_models import Uuid16
-from omnigent.db.envelope import EnvelopedText
 
 revision: str = "4d8e2b7f1a63"
-down_revision: str | None = "ffeec66eadb5"
+down_revision: str | None = "130b0e8d0e13"
 branch_labels: tuple[str, ...] | None = None
 depends_on: tuple[str, ...] | None = None
+
+
+def _binary(length: int) -> sa.types.TypeEngine[bytes]:
+    """Stored type of the model's ``EnvelopedText``, frozen for this revision."""
+    return sa.LargeBinary().with_variant(VARBINARY(length), "mysql")
 
 
 def upgrade() -> None:
@@ -127,7 +132,7 @@ def upgrade() -> None:
         sa.Column("comment_id", Uuid16(), nullable=False),
         sa.Column("id", Uuid16(), nullable=False),
         sa.Column("author_kind", sa.SmallInteger(), nullable=False),
-        sa.Column("body", EnvelopedText(16_383), nullable=False),
+        sa.Column("body", _binary(16_383), nullable=False),
         sa.Column("created_by", sa.String(128), nullable=True),
         sa.Column("created_at", sa.BigInteger(), nullable=False),
         sa.PrimaryKeyConstraint("workspace_id", "conversation_id", "comment_id", "id"),

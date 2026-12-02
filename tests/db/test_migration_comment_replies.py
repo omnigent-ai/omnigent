@@ -11,16 +11,34 @@ from omnigent.db.db_models import SqlComment, SqlCommentReply
 from omnigent.db.envelope import EnvelopedText, seal_text
 from omnigent.db.utils import _build_alembic_config
 
+_PREVIOUS = "130b0e8d0e13"
+
 
 @pytest.mark.parametrize("source", ["migration", "model"])
 def test_comment_reply_schema(tmp_path: Path, source: str) -> None:
     uri = f"sqlite:///{tmp_path / 'replies.db'}"
     engine = sa.create_engine(uri)
     config = _build_alembic_config(uri)
+    legacy = {
+        "workspace_id": 0,
+        "conversation_id": b"c" * 16,
+        "id": b"p" * 16,
+        "path": "file.py",
+        "start_index": 0,
+        "end_index": 1,
+        "body": b"Question",
+        "status": 1,
+        "created_at": 1,
+        "updated_at": 1_000_000,
+    }
     try:
         if source == "migration":
+            # The comment predates the upgrade, so the summary comes from the migration.
             with engine.begin() as connection:
                 config.attributes["connection"] = connection
+                command.upgrade(config, _PREVIOUS)
+                previous = sa.Table("comments", sa.MetaData(), autoload_with=connection)
+                connection.execute(previous.insert().values(**legacy))
                 command.upgrade(config, "4d8e2b7f1a63")
         else:
             SqlCommentReply.__table__.create(engine)
@@ -46,20 +64,11 @@ def test_comment_reply_schema(tmp_path: Path, source: str) -> None:
             "id",
         ]
         comments = sa.Table("comments", sa.MetaData(), autoload_with=engine)
-        legacy = {
-            "workspace_id": 0,
-            "conversation_id": b"c" * 16,
-            "id": b"p" * 16,
-            "path": "file.py",
-            "start_index": 0,
-            "end_index": 1,
-            "body": b"Question",
-            "status": 1,
-            "created_at": 1,
-            "updated_at": 1_000_000,
-        }
         with engine.begin() as connection:
-            connection.execute(comments.insert().values(**legacy))
+            if source == "model":
+                connection.execute(comments.insert().values(**legacy))
+            stored = connection.execute(sa.select(*(comments.c[name] for name in legacy))).one()
+            assert stored._asdict() == legacy
             summary = connection.execute(
                 sa.select(
                     comments.c.reply_count,
@@ -71,7 +80,7 @@ def test_comment_reply_schema(tmp_path: Path, source: str) -> None:
             assert tuple(summary) == (0, None, None, None)
         for fields in (
             {"reply_count": -1},
-            {"reply_count": "bad"},
+            {"reply_count": 1.5},
             {"last_reply_author_kind": 3},
             {"last_reply_created_by": "é" * 257},
             {"last_reply_created_at": "yesterday"},
@@ -117,7 +126,7 @@ def test_comment_reply_schema(tmp_path: Path, source: str) -> None:
         if source == "migration":
             with engine.begin() as connection:
                 config.attributes["connection"] = connection
-                command.downgrade(config, "ffeec66eadb5")
+                command.downgrade(config, _PREVIOUS)
             assert "comment_replies" not in sa.inspect(engine).get_table_names()
             assert not {
                 "reply_count",
@@ -125,5 +134,9 @@ def test_comment_reply_schema(tmp_path: Path, source: str) -> None:
                 "last_reply_created_by",
                 "last_reply_created_at",
             }.intersection(column["name"] for column in sa.inspect(engine).get_columns("comments"))
+            downgraded = sa.Table("comments", sa.MetaData(), autoload_with=engine)
+            with engine.connect() as connection:
+                restored = sa.select(*(downgraded.c[name] for name in legacy))
+                assert connection.execute(restored).one()._asdict() == legacy
     finally:
         engine.dispose()
