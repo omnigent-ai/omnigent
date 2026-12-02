@@ -4919,6 +4919,32 @@ function ComposerImpl(
     dirtyRef.current = true;
     resetCursor();
   });
+  const openFilePicker = useStableCallback(() => fileInputRef.current?.click());
+  const openGoalDialog = useStableCallback(() => setGoalDialogOpen(true));
+  const togglePlanMode = useStableCallback(() => void toggleCodexPlanMode());
+  const startSideChatIn = useStableCallback((sessionId: string) => {
+    if (useChatStore.getState().conversationId !== sessionId) return;
+    if (usesNativeSideChatFork(sessionHarness)) {
+      // Codex forks in-process from a typed /side; prefill so
+      // the user types the question.
+      setValue(SIDE_CHAT_COMMAND_PREFIX);
+      setCommandError(null);
+      dirtyRef.current = true;
+      tailTextareaRef.current?.focus();
+      return;
+    }
+    const sourceId = useChatStore.getState().conversationId;
+    if (sourceId === null) return;
+    openPendingSideChat(sourceId);
+  });
+  // Bound to the session it was offered for, so a pick that lands after a switch does nothing.
+  const startSideChat = useMemo(
+    () => (composerSessionId ? () => startSideChatIn(composerSessionId) : undefined),
+    [composerSessionId, startSideChatIn],
+  );
+  const runSavedWorkflow = useStableCallback((workflow: SavedWorkflow) =>
+    openWorkflowDialog("", workflow),
+  );
   const hostBadge = useMemo(
     () =>
       composerSessionId && (
@@ -5310,15 +5336,15 @@ function ComposerImpl(
                 attachDisabled={
                   disabled || isReadOnly || hasPendingElicitation || composerLockedByBtw
                 }
-                onAttach={() => fileInputRef.current?.click()}
+                onAttach={openFilePicker}
                 paletteSource={composerSessionId ? `composer:${composerSessionId}` : undefined}
                 showGoal={showGoalControl || showClaudeGoalControl || showPollyCodexGoalControl}
-                onGoal={() => setGoalDialogOpen(true)}
+                onGoal={openGoalDialog}
                 goalDisabled={!composerSessionId || (!showGoalControl && isReadOnly)}
                 goalActive={goal !== null}
                 goalDescription={goal ? "View or update your goal" : "Set a goal for this session"}
                 showPlan={showCodexPlanMode}
-                onPlan={() => void toggleCodexPlanMode()}
+                onPlan={togglePlanMode}
                 planDisabled={isReadOnly || planModeBusy}
                 planActive={codexPlanMode}
                 planLabel={codexPlanMode ? "Exit Plan mode" : "Enter Plan mode"}
@@ -5326,29 +5352,13 @@ function ComposerImpl(
                   composerSessionId &&
                   !isReadOnly &&
                   supportsSideChat(sessionHarness, canStartSideChat)
-                    ? () => {
-                        if (useChatStore.getState().conversationId !== composerSessionId) return;
-                        if (usesNativeSideChatFork(sessionHarness)) {
-                          // Codex forks in-process from a typed /side; prefill so
-                          // the user types the question.
-                          setValue(SIDE_CHAT_COMMAND_PREFIX);
-                          setCommandError(null);
-                          dirtyRef.current = true;
-                          tailTextareaRef.current?.focus();
-                          return;
-                        }
-                        const sourceId = useChatStore.getState().conversationId;
-                        if (sourceId === null) return;
-                        openPendingSideChat(sourceId);
-                      }
+                    ? startSideChat
                     : undefined
                 }
                 onWorkflow={canStartWorkflow ? openWorkflowDialog : undefined}
                 savedWorkflows={savedWorkflows.workflows}
                 workflowPagination={savedWorkflows.pagination}
-                onRunSavedWorkflow={
-                  canStartWorkflow ? (workflow) => openWorkflowDialog("", workflow) : undefined
-                }
+                onRunSavedWorkflow={canStartWorkflow ? runSavedWorkflow : undefined}
                 onOpen={savedWorkflows.refresh}
               />
               {!subAgentLabel && composerSessionId && (
