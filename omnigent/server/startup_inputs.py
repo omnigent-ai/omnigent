@@ -405,7 +405,7 @@ class ManagedStartupInputs:
 
         :param session_id: Session/conversation identifier.
         :returns: ``(queued, failed)``, each a list of
-            ``{"pending_id", "content", "created_by"?}`` in submission order.
+            ``{"pending_id", "content", "created_by"?, "origin"?}`` in submission order.
             ``failed`` holds inputs no launch or delivery could hand over, so
             clients can show them as undelivered instead of dropping them.
             Each also carries ``preceding_item_ids`` and ``following_item_ids``,
@@ -423,6 +423,8 @@ class ManagedStartupInputs:
                 "content": input_content(item),
                 **({"created_by": item.created_by} if item.created_by else {}),
             }
+            if isinstance(item.data, MessageData) and item.data.origin is not None:
+                entry["origin"] = item.data.origin
             if item.status != "failed":
                 queued.append(entry)
                 continue

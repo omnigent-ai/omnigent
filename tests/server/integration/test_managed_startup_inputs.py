@@ -192,11 +192,13 @@ def _bind(env: _Env, session_id: str):
     ],
 )
 @pytest.mark.parametrize("scheduled", [False, True])
+@pytest.mark.parametrize("origin", [None, "loop"])
 async def test_saved_input_survives_service_recreation_and_dispatches_once(
     startup_env: _Env,
     monkeypatch: pytest.MonkeyPatch,
     name: str,
     native: bool,
+    origin: str | None,
     scheduled,
     scheduled_run_context,
     caplog,
@@ -207,7 +209,11 @@ async def test_saved_input_survives_service_recreation_and_dispatches_once(
     runner = _stub_runner(monkeypatch, forwarded)
     try:
         with scheduled_run_scope(scheduled_run_context if scheduled else None):
-            session_id = await _create(env, name=name)
+            session_id = await _create(
+                env,
+                name=name,
+                initial_input={**_INPUT, "data": {**_INPUT["data"], "origin": origin}},
+            )
         original = env.app.state.startup_inputs
         entry = env.conv_store.list_pending_inputs(session_id)[0]
         assert entry.status == "in_progress"
@@ -222,6 +228,10 @@ async def test_saved_input_survives_service_recreation_and_dispatches_once(
         snapshot = (await env.client.get(f"/v1/sessions/{session_id}")).json()
         assert snapshot["items"] == [], "accepted input must not be seeded as history"
         assert snapshot["pending_inputs"][0]["content"] == _INPUT["data"]["content"]
+        if origin is None:
+            assert "origin" not in snapshot["pending_inputs"][0]
+        else:
+            assert snapshot["pending_inputs"][0]["origin"] == origin
         pending_id = snapshot["pending_inputs"][0]["pending_id"]
         assert not [event for event in forwarded if event.get("type") == "message"]
 
@@ -261,9 +271,11 @@ async def test_saved_input_survives_service_recreation_and_dispatches_once(
         await runner.aclose()
 
 
+@pytest.mark.parametrize("origin", [None, "loop"])
 async def test_refused_delivery_retains_input_until_explicit_retry(
     startup_env: _Env,
     monkeypatch: pytest.MonkeyPatch,
+    origin: str | None,
     scheduled_run_context,
     caplog,
     debug_log_rows,
@@ -271,7 +283,10 @@ async def test_refused_delivery_retains_input_until_explicit_retry(
     caplog.set_level(logging.INFO)
     env = startup_env
     with scheduled_run_scope(scheduled_run_context):
-        session_id = await _create(env)
+        session_id = await _create(
+            env,
+            initial_input={**_INPUT, "data": {**_INPUT["data"], "origin": origin}},
+        )
     entry = _bind(env, session_id)
     startup = env.app.state.startup_inputs
     denied = True
@@ -325,6 +340,10 @@ async def test_refused_delivery_retains_input_until_explicit_retry(
         )
         [refused_input] = snapshot["failed_inputs"]
         assert refused_input["content"] == _INPUT["data"]["content"]
+        if origin is None:
+            assert "origin" not in refused_input
+        else:
+            assert refused_input["origin"] == origin
         assert snapshot["pending_inputs"] == []
         denied = False
         env.conv_store.set_runner_id(session_id, uuid4().hex)
