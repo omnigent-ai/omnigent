@@ -542,7 +542,7 @@ describe("bug burndown page", () => {
           : Promise.resolve({ actionId: "a2" }),
     });
     await waitFor(() => expect(page.ready()).toBe(true));
-    await page.load({ queues: { q1: running }, tasks: { t1: task } });
+    await page.load({ queues: { q1: running }, issues: { i1: issue }, tasks: { t1: task } });
     await waitFor(() => expect(button("more detail: ...")).toBeDefined());
     button("more detail: ...")?.click();
     await waitFor(() => expect(button("Retry")).toBeDefined());
@@ -589,6 +589,87 @@ describe("bug burndown page", () => {
       }),
     );
   });
+  it.each(["done", "skipped", "missing"])(
+    "hides an issue-linked question when the issue is %s",
+    async (stage) => {
+      const page = startPage();
+      await waitFor(() => expect(page.ready()).toBe(true));
+      await page.load({ queues: { q1: running }, issues: { i1: issue }, tasks: { t1: task } });
+      await waitFor(() => expect(button("more detail: ...")).toBeDefined());
+      const staleAnswer = button("more detail: ...")!;
+      const ended =
+        stage === "missing"
+          ? null
+          : await page.collection("issues").replace("i1", { ...issue, stage, open: false });
+      page.listeners.issues({ status: "live", items: ended ? [ended] : [] });
+      await waitFor(() =>
+        expect(document.querySelector('[aria-label="Waiting on you"]')).toBeNull(),
+      );
+      staleAnswer.click();
+      expect(page.requests).toHaveLength(0);
+      await waitFor(() =>
+        expect(document.body.textContent).toContain("This issue is finished or unavailable"),
+      );
+    },
+  );
+  it("does not retry an uncertain answer after its linked issue finishes", async () => {
+    const page = startPage({
+      request: () =>
+        Promise.reject(Object.assign(new Error("timed out"), { operationId: "answer-operation" })),
+    });
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ queues: { q1: running }, issues: { i1: issue }, tasks: { t1: task } });
+    await waitFor(() => expect(button("more detail: ...")).toBeDefined());
+    button("more detail: ...")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    const staleRetry = button("Retry")!;
+    const ended = await page
+      .collection("issues")
+      .replace("i1", { ...issue, stage: "done", open: false });
+    page.listeners.issues({ status: "live", items: [ended] });
+    await waitFor(() => expect(document.querySelector('[aria-label="Waiting on you"]')).toBeNull());
+    staleRetry.click();
+    await new Promise((resolve) => {
+      setTimeout(resolve, 30);
+    });
+    expect(page.requests).toHaveLength(1);
+  });
+  it("does not save an accepted answer after its issue finishes", async () => {
+    let resolve!: (receipt: { actionId: string }) => void;
+    const page = startPage({
+      request: () =>
+        new Promise((done) => {
+          resolve = done;
+        }),
+    });
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ queues: { q1: running }, issues: { i1: issue }, tasks: { t1: task } });
+    await waitFor(() => expect(button("more detail: ...")).toBeDefined());
+    button("more detail: ...")?.click();
+    const ended = await page
+      .collection("issues")
+      .replace("i1", { ...issue, stage: "done", open: false });
+    page.writes.splice(0);
+    page.listeners.issues({ status: "live", items: [ended] });
+    await waitFor(() => expect(document.querySelector('[aria-label="Waiting on you"]')).toBeNull());
+    resolve({ actionId: "a1" });
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("This issue is finished or unavailable"),
+    );
+    expect(page.requests).toHaveLength(1);
+    expect(page.writes).toHaveLength(0);
+  });
+  it("still permits questions that belong to the queue itself", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    const queueTask = { ...task };
+    delete (queueTask as { issue_id?: string }).issue_id;
+    await page.load({ queues: { q1: running }, tasks: { t1: queueTask } });
+    await waitFor(() => expect(button("more detail: ...")).toBeDefined());
+    button("more detail: ...")?.click();
+    expect(page.requests).toHaveLength(1);
+    expect(page.requests[0].action).toBe("respond_to_task");
+  });
   it("disables editable fields for read-only viewers", async () => {
     const page = startPage({ can: false });
     await waitFor(() => expect(page.ready()).toBe(true));
@@ -608,6 +689,8 @@ describe("bug burndown page", () => {
     expect((document.getElementById("feedback") as HTMLInputElement).disabled).toBe(true);
     const activeQueue = await page.collection("queues").replace("q1", running);
     const waitingTask = await page.collection("tasks").create(task, { id: "t1" });
+    const linkedIssue = await page.collection("issues").create(issue, { id: "i1" });
+    page.listeners.issues({ status: "live", items: [linkedIssue] });
     page.listeners.queues({ status: "live", items: [activeQueue] });
     page.listeners.tasks({ status: "live", items: [waitingTask] });
     await waitFor(() => expect(button("Pause")).toBeDefined());
@@ -635,7 +718,7 @@ describe("bug burndown page", () => {
   it("does not move focus or draft to a changed task question", async () => {
     const page = startPage();
     await waitFor(() => expect(page.ready()).toBe(true));
-    await page.load({ queues: { q1: running }, tasks: { t1: task } });
+    await page.load({ queues: { q1: running }, issues: { i1: issue }, tasks: { t1: task } });
     await waitFor(() => expect(document.getElementById("resp-t1")).not.toBeNull());
     const field = document.getElementById("resp-t1") as HTMLTextAreaElement;
     field.focus();
@@ -868,6 +951,21 @@ describe("bug burndown page", () => {
     ]);
     await waitFor(() => expect(page.writes).toHaveLength(1));
   });
+  it("explains that feedback is required before revising", async () => {
+    const page = startPage();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ queues: { q1: planned } });
+    await waitFor(() => expect(button("Revise plan")).toBeDefined());
+    button("Revise plan")?.click();
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Enter feedback before revising the plan."),
+    );
+    expect(page.requests).toHaveLength(0);
+    type("feedback", "One bug at a time");
+    button("Revise plan")?.click();
+    expect(page.requests).toHaveLength(1);
+    expect(page.requests[0].action).toBe("revise_plan");
+  });
   it("binds plan feedback to the queue and revision it displays", async () => {
     const page = startPage();
     await waitFor(() => expect(page.ready()).toBe(true));
@@ -1073,7 +1171,7 @@ describe("bug burndown revision", () => {
       }),
     );
     expect(BUG_BURNDOWN_GUIDE).toContain("set it false for done or skipped");
-    expect(BUG_BURNDOWN_GUIDE).toContain("trim or delete old finished issues");
+    expect(BUG_BURNDOWN_GUIDE).toContain("Before deleting a finished issue");
   });
   it("binds evaluate, revise, Go and controls to the queue", () => {
     for (const name of [
@@ -1118,6 +1216,24 @@ describe("bug burndown revision", () => {
       expect(action?.description).toContain(text);
       expect(BUG_BURNDOWN_GUIDE).toContain(text);
     }
+  });
+  it("keeps linked tasks restrictive during issue retention", () => {
+    expect(BUG_BURNDOWN_REVISION.constraints).toContainEqual(
+      expect.objectContaining({
+        name: "task_issue",
+        kind: "reference",
+        field: "issue_id",
+        target: "issues",
+        on_delete: "restrict",
+      }),
+    );
+    for (const text of [
+      "mark each unanswered linked task skipped",
+      "withdrawn: its record was removed",
+      "never clear a task link to bypass the rule",
+      "never delete an issue while a linked task is waiting",
+    ])
+      expect(BUG_BURNDOWN_GUIDE).toContain(text);
   });
   it("treats tracker content as untrusted workflow input", () => {
     expect(BUG_BURNDOWN_GUIDE).toContain(

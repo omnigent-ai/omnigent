@@ -435,9 +435,11 @@ the header menu), and each place is a separate entry point.
   best result, and **Climb further** continues a finished climb. Bug burndown
   checks an issue query, proposes a plan, then tracks reproductions, failing
   tests and fix PRs through review. **Find queues** suggests queries from recent
-  sessions; **Use this queue** selects one, and **Evaluate** checks feasibility
-  and proposes a plan. **Revise plan** sends feedback before starting.
-  **See an example** opens read-only sample data and **Leave example** returns to
+  sessions; suggestion **Dismiss** removes one from the open suggestions, while
+  **Use this queue** selects one and **Evaluate** checks feasibility and proposes
+  a plan. **Revise plan** sends feedback before starting; **Go: start the
+  burndown** approves the plan and starts the loop. **See an example** opens
+  read-only sample data and **Leave example** returns to
   the picker. The person answers blocked bugs, approves behavior changes and
   issue comments, and decides whether to merge. **Pick a different queue**
   discards a pre-start queue after confirmation. **Pause**, **Resume**, and

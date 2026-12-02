@@ -917,6 +917,152 @@ def test_bug_burndown_rule_guard_accepts_budgeted_records(spaces: Fixture) -> No
         )
 
 
+def test_bug_burndown_retention_cannot_unlink_waiting_tasks(spaces: Fixture) -> None:
+    fixture = json.loads((Path(__file__).parent / "bug_burndown_guard_rules.json").read_text())
+    service = spaces.service()
+    app = service.create("Synthetic bug queue")
+    revision = service.create_revision(
+        app["id"],
+        {
+            "html": "<main></main>",
+            "sdk_version": 1,
+            "capabilities": ["data.read", "data.write"],
+            "collections": fixture["collections"],
+            "constraints": fixture["constraints"],
+        },
+    )
+    app = service.publish(app["id"], {"revision_id": revision["id"], "if_version": None})
+    queue = rpc(
+        service,
+        app,
+        "create",
+        collection="queues",
+        id="q1",
+        value={"title": "Bugs", "stage": "draining"},
+        operation_id="queue",
+    )
+    issue_value = {
+        "queue_id": "q1",
+        "reference": "example/widgets#1",
+        "title": "A bug",
+        "stage": "done",
+        "open": False,
+    }
+    issue = rpc(
+        service,
+        app,
+        "create",
+        collection="issues",
+        id="i1",
+        value=issue_value,
+        operation_id="issue",
+    )
+    task_value = {
+        "queue_id": "q1",
+        "issue_id": "i1",
+        "title": "Approve merge",
+        "kind": "merge",
+        "status": "needs_approval",
+        "ask": "Merge this fix?",
+        "asked_at": "2026-01-01T00:00:00Z",
+    }
+    task = rpc(
+        service, app, "create", collection="tasks", id="t1", value=task_value, operation_id="task"
+    )
+
+    # Retention cannot remove the parent or silently turn this into a queue-level task.
+    with pytest.raises(ConstraintViolation) as error:
+        rpc(
+            service,
+            app,
+            "delete",
+            collection="issues",
+            id="i1",
+            if_version=issue["version"],
+            operation_id="delete-issue",
+        )
+    assert error.value.rule["name"] == "task_issue"
+    assert rpc(service, app, "get", collection="tasks", id="t1")["value"] == task_value
+    assert rpc(service, app, "get", collection="issues", id="i1")["value"] == issue_value
+
+    withdrawn = {**task_value, "status": "skipped", "result": "withdrawn: its record was removed"}
+    saved = rpc(
+        service,
+        app,
+        "replace",
+        collection="tasks",
+        id="t1",
+        value=withdrawn,
+        if_version=task["version"],
+        operation_id="withdraw",
+    )
+    with pytest.raises(ConstraintViolation):
+        rpc(
+            service,
+            app,
+            "delete",
+            collection="issues",
+            id="i1",
+            if_version=issue["version"],
+            operation_id="still-linked",
+        )
+    rpc(
+        service,
+        app,
+        "delete",
+        collection="tasks",
+        id="t1",
+        if_version=saved["version"],
+        operation_id="delete-task",
+    )
+    assert (
+        rpc(
+            service,
+            app,
+            "delete",
+            collection="issues",
+            id="i1",
+            if_version=issue["version"],
+            operation_id="delete-retired",
+        )["deleted"]
+        is True
+    )
+
+    # Deleting the queue still cascades both linked records in one operation.
+    rpc(
+        service,
+        app,
+        "create",
+        collection="issues",
+        id="i2",
+        value={**issue_value, "reference": "example/widgets#2"},
+        operation_id="issue2",
+    )
+    rpc(
+        service,
+        app,
+        "create",
+        collection="tasks",
+        id="t2",
+        value={**task_value, "issue_id": "i2"},
+        operation_id="task2",
+    )
+    assert (
+        rpc(
+            service,
+            app,
+            "delete",
+            collection="queues",
+            id="q1",
+            if_version=queue["version"],
+            operation_id="delete-queue",
+        )["deleted"]
+        is True
+    )
+    assert rpc(service, app, "get", collection="issues", id="i2") is None
+    assert rpc(service, app, "get", collection="tasks", id="t2") is None
+
+
 def test_hill_climber_rule_guard_accepts_budgeted_records(spaces: Fixture) -> None:
     # Mirrors the template's count and reference rules in hillClimberTemplate.ts.
     # The 4 KiB headroom below MAX_GUARD_BYTES covers pending-operation metadata,

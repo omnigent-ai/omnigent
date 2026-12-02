@@ -509,7 +509,7 @@
       "collection": "tasks",
       "field": "issue_id",
       "target": "issues",
-      "on_delete": "unset"
+      "on_delete": "restrict"
     }
   ]
 }

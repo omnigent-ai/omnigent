@@ -463,7 +463,22 @@ const PAGE_SCRIPT = `
     if ([...actions.values()].some((action) => OPEN.includes(action.status) && ["evaluate_queue", "revise_plan", "start_queue"].includes(action.action) && !(unresolved.has(key) && action.action === ({ eval: "evaluate_queue", rev: "revise_plan", go: "start_queue" })[key]))) return "Another action is running.";
     return "";
   }
-  const tools = createActionTools({ client, actions, tracked, recent, busy, unresolved, unresolvedTargets, unresolvedRequests, unresolvedByKey: unresolvedAnswers, errs, scheduleRender,
+  function taskIssueActive(task, records) {
+    if (!task.value.issue_id) return true;
+    const issue = records.issues.get(task.value.issue_id);
+    return !!issue && issue.value.queue_id === task.value.queue_id && !["done", "skipped"].includes(issue.value.stage);
+  }
+  const actionClient = { agent: {
+    request: (name, params, options) => {
+      if (name === "respond_to_task") {
+        const task = live.tasks.get(params.task_id);
+        if (!task || !taskIssueActive(task, live)) throw Object.assign(new Error("This issue is finished or unavailable; its question cannot be answered."), { code: "INVALID_ARGUMENT" });
+      }
+      return client.agent.request(name, params, options);
+    },
+    watch: (listener, options) => client.agent.watch(listener, options),
+  } };
+  const tools = createActionTools({ client: actionClient, actions, tracked, recent, busy, unresolved, unresolvedTargets, unresolvedRequests, unresolvedByKey: unresolvedAnswers, errs, scheduleRender,
     isDisabled: () => ui.demo || ui.preview || !client.can("action"), hideProgress: () => ui.demo, isProtected: (key) => ["eval", "rev", "go"].includes(key), blockedKey: "discard", openStatuses: OPEN,
     isKeyProtected: (key, name) => ["respond_to_task", "scan_queues", "control_queue", "refresh_queue"].includes(name), retryBlockedReason: preStartRetryBlock,
     currentTarget: current, bindingFor: binding, sameBinding, sameTarget: (original) => { const doc = current(); return !!doc && doc.id === original.targetId && (doc.createdAt || null) === original.createdAt; },
@@ -527,7 +542,7 @@ const PAGE_SCRIPT = `
   const openSessionBtn = (sessionId) => sessionId && !ui.demo ? h("button", { type: "button", class: "small", onclick: () => client.navigation.openSession(sessionId, { display: "tab" }).catch(() => {}) }, "Open session") : null;
   const TASK = { todo: ["To do", ""], running: ["Running", "accent"], needs_approval: ["Needs approval", "warn"], needs_input: ["Needs input", "warn"], blocked: ["Blocked", "serious"], done: ["Done", "good"], failed: ["Failed", "crit"], skipped: ["Skipped", ""] };
   const mine = (name, c) => [...store()[name].values()].filter((doc) => c && doc.value.queue_id === c.id);
-  const waiting = (task) => NEEDS.includes(task.value.status) && !task.value.response && !sentAnswers.has(task.id);
+  const waiting = (task) => NEEDS.includes(task.value.status) && !task.value.response && !sentAnswers.has(task.id) && taskIssueActive(task, store());
   const { needsPanel, tasksCard } = createTaskCards({ h, ui, busy, drafts, field, respondTask, refAttrs, badge, TASK, NEEDS, md, errLine, getTasks: (c) => mine("tasks", c), getRelated: (task) => task.value.issue_id && store().issues.get(task.value.issue_id), sentAnswers, waiting, rel, openSessionBtn, detailsBox, isAnswerLocked: (key, q) => unresolvedAnswers.get(key)?.question === q });
   async function addFeedback(c, text, kind, draftId) {
     return saveTextEntry({ text, draftId, drafts, canWrite: client.can("write"), run, key: "feedback", errorPrefix: "Sent, but saving feedback failed: ", save: async () => {
@@ -536,22 +551,29 @@ const PAGE_SCRIPT = `
   }
   function respondTask(task, decision, text) {
     const key = "resp:" + task.id, q = question(task.value);
+    const latestTask = live.tasks.get(task.id);
+    if (!latestTask || !taskIssueActive(latestTask, live)) { errs.set(key, { message: "This issue is finished or unavailable; its question cannot be answered." }); scheduleRender(); return; }
     const response = { decision, text: text || "", answer_id: randomId("answer"), at: nowIso() };
     const viewer = client.context.viewer && client.context.viewer.displayName; if (viewer) response.by = viewer;
     return request(key + ":a", "respond_to_task", { task_id: task.id, decision, text: text || "", asked_at: task.value.asked_at || "", answer_id: response.answer_id, question: questionDigest(q) }, async () => {
       const latest = live.tasks.get(task.id);
       if (!latest || question(latest.value) !== q) { questionChanged(task.id, q); return; }
+      if (!taskIssueActive(latest, live)) { errs.set(key, { message: "This issue is finished or unavailable; its question cannot be answered." }); scheduleRender(); return; }
       if (latest.value.response) { if (!sameAnswer(latest.value.response, response)) errs.set(key, { message: "Someone already answered this." }); scheduleRender(); return; }
       sentAnswers.set(task.id, { question: q, response });
       const draftKey = answerLock("resp-" + task.id, q);
       if ((drafts[draftKey] || "") === (text || "")) drafts[draftKey] = "";
       if (client.can("write")) await run(key, async () => {
-        let shortened = false;
-        const saved = await mutate("tasks", task.id, (value, doc) => applyFirstAnswer(value, doc, q, response, {
-          adopt: (current) => !!current.value.response || !NEEDS.includes(current.value.status), questionOf: question,
-          questionChanged: () => questionChanged(task.id, q), now: nowIso,
-          fit: (value) => { fitTextToBytes(value, value.response, "text", BUG_RECORD_BUDGET, "The task has no room for this answer."); shortened = value.response.text !== response.text; },
-        }));
+        let shortened = false, withdrawn = false;
+        const saved = await mutate("tasks", task.id, (value, doc) => {
+          if (!taskIssueActive(doc, live)) { withdrawn = true; sentAnswers.delete(task.id); errs.set(key, { message: "This issue is finished or unavailable; its question cannot be answered." }); scheduleRender(); return null; }
+          return applyFirstAnswer(value, doc, q, response, {
+            adopt: (current) => !!current.value.response || !NEEDS.includes(current.value.status), questionOf: question,
+            questionChanged: () => questionChanged(task.id, q), now: nowIso,
+            fit: (value) => { fitTextToBytes(value, value.response, "text", BUG_RECORD_BUDGET, "The task has no room for this answer."); shortened = value.response.text !== response.text; },
+          });
+        });
+        if (withdrawn) return;
         if (saved.value.response && !sameAnswer(saved.value.response, response)) { sentAnswers.delete(task.id); errs.set(key, { message: "Someone already answered this." }); scheduleRender(); }
         else if (shortened) { errs.set(key, { message: "The full answer was sent, but its saved copy was shortened to fit." }); scheduleRender(); }
       }, "Sent, but saving the answer failed: ");
@@ -696,7 +718,7 @@ const PAGE_SCRIPT = `
       out.push(errLine("eval"), errLine("rev"), errLine("go"), errLine("control"), errLine("refresh"));
       if (pre) {
         if (v.stage === "new" || v.stage === "not_feasible") out.push(h("section", { class: "card stack" }, h("h3", {}, "Check the queue"), h("p", {}, "Check tracker access, repository, test command, and a sample issue before planning."), field("context", { multiline: true, placeholder: "Repository, query, test command, or context (optional)", "data-omnigent-requires": "action" }), h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: pending, onclick: () => request("eval", "evaluate_queue", Object.assign({ queue_id: c.id }, (drafts.context || "").trim() ? { context: drafts.context.trim() } : {}), undefined, binding("eval", c)) }, "Evaluate")));
-        if (v.stage === "planned") out.push(h("section", { class: "card stack attn-soft attn-target" }, h("div", { class: "row", style: "justify-content:space-between" }, h("h3", {}, "Plan" + (v.plan && isNum(v.plan.revision) ? " · revision " + v.plan.revision : "")), badge("Waiting for your go", "warn")), (!v.plan || !isNum(v.plan.revision) || v.plan.revision < 1) ? h("p", { class: "error" }, "This plan needs a revision before it can be approved or revised. Ask the agent to update it.") : null, h("p", { class: "t" }, v.plan && v.plan.summary || "Review the plan before starting."), v.plan && v.plan.markdown ? md(v.plan.markdown) : null, v.plan && isNum(v.plan.interval_s) ? h("p", {}, "Schedule: " + cadence(v.plan.interval_s)) : null, h("h4", {}, "Your call"), field("feedback", { multiline: true, placeholder: "Feedback, or leave blank and press Go", "data-omnigent-requires": "action" }), h("div", { class: "row" }, h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: pending || !v.plan || !isNum(v.plan.revision) || v.plan.revision < 1, onclick: () => { const text = (drafts.feedback || "").trim(); const params = { queue_id: c.id }; if (v.plan && isNum(v.plan.revision)) params.plan_revision = v.plan.revision; if (text) params.note = text; return request("go", "start_queue", params, () => addFeedback(c, text || "Go", "go", "feedback"), binding("go", c)); } }, "Go: start the burndown"), h("button", { type: "button", "data-omnigent-requires": "action", disabled: pending || !v.plan || !isNum(v.plan.revision) || v.plan.revision < 1, onclick: () => { const text = (drafts.feedback || "").trim(); if (text) return request("rev", "revise_plan", { queue_id: c.id, plan_revision: v.plan && v.plan.revision, feedback: text }, () => addFeedback(c, text, "feedback", "feedback"), binding("rev", c)); } }, "Revise plan"), discardControl(c, pending))));
+        if (v.stage === "planned") out.push(h("section", { class: "card stack attn-soft attn-target" }, h("div", { class: "row", style: "justify-content:space-between" }, h("h3", {}, "Plan" + (v.plan && isNum(v.plan.revision) ? " · revision " + v.plan.revision : "")), badge("Waiting for your go", "warn")), (!v.plan || !isNum(v.plan.revision) || v.plan.revision < 1) ? h("p", { class: "error" }, "This plan needs a revision before it can be approved or revised. Ask the agent to update it.") : null, h("p", { class: "t" }, v.plan && v.plan.summary || "Review the plan before starting."), v.plan && v.plan.markdown ? md(v.plan.markdown) : null, v.plan && isNum(v.plan.interval_s) ? h("p", {}, "Schedule: " + cadence(v.plan.interval_s)) : null, h("h4", {}, "Your call"), field("feedback", { multiline: true, placeholder: "Feedback, or leave blank and press Go", "data-omnigent-requires": "action" }), h("div", { class: "row" }, h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: pending || !v.plan || !isNum(v.plan.revision) || v.plan.revision < 1, onclick: () => { const text = (drafts.feedback || "").trim(); const params = { queue_id: c.id }; if (v.plan && isNum(v.plan.revision)) params.plan_revision = v.plan.revision; if (text) params.note = text; return request("go", "start_queue", params, () => addFeedback(c, text || "Go", "go", "feedback"), binding("go", c)); } }, "Go: start the burndown"), h("button", { type: "button", "data-omnigent-requires": "action", disabled: pending || !v.plan || !isNum(v.plan.revision) || v.plan.revision < 1, onclick: () => { const text = (drafts.feedback || "").trim(); if (!text) { errs.set("rev", { message: "Enter feedback before revising the plan." }); scheduleRender(); return; } return request("rev", "revise_plan", { queue_id: c.id, plan_revision: v.plan && v.plan.revision, feedback: text }, () => addFeedback(c, text, "feedback", "feedback"), binding("rev", c)); } }, "Revise plan"), discardControl(c, pending))));
         if (["new", "not_feasible"].includes(v.stage)) out.push(discardControl(c, pending));
         out.push(errLine("discard"));
       } else {
@@ -753,7 +775,7 @@ export const BUG_BURNDOWN_GUIDE = [
   "",
   "## Loop and approval",
   "",
-  "The loop reads the matching issues in priority order, deduplicates by reference and respects the approved parallelism. Make one bounded `issues` record per issue. Set `open` true for queued, reproducing, cannot_reproduce, test_written, fixing, pr_open, in_review and merge_ready; set it false for done or skipped in the same conditional write as the stage. The open cap is 40. Before adding, trim or delete old finished issues and their finished tasks; never delete open work or unanswered tasks. Keep at most 200 issues total, 200 tasks total and 100 suggestions total (at most 30 open); trim oldest finished records as needed. Keep every record within 7,168 compact UTF-8 JSON bytes, leaving guard space for 200 unique issue entries and pending-operation metadata. Keep tasks under 5,120 bytes before a response and retain at most 50 feedback entries. Use UTC timestamps and if_version, reread on conflicts.",
+  'The loop reads the matching issues in priority order, deduplicates by reference and respects the approved parallelism. Make one bounded `issues` record per issue. Set `open` true for queued, reproducing, cannot_reproduce, test_written, fixing, pr_open, in_review and merge_ready; set it false for done or skipped in the same conditional write as the stage. The open cap is 40. Before deleting a finished issue, mark each unanswered linked task skipped with the result "withdrawn: its record was removed" using if_version when its status is needs_input, needs_approval or blocked. Stop or reconcile related todo and running work, and never delete an issue while a linked task is waiting, todo or running. Because `task_issue` restricts deletion while any task remains linked, delete only settled done or skipped task records after reconciliation, then delete the issue; never clear a task link to bypass the rule. Never delete open work or a still-waiting task. Keep at most 200 issues total, 200 tasks total and 100 suggestions total (at most 30 open); trim oldest finished records as needed. Keep every record within 7,168 compact UTF-8 JSON bytes, leaving guard space for 200 unique issue entries and pending-operation metadata. Keep tasks under 5,120 bytes before a response and retain at most 50 feedback entries. Use UTC timestamps and if_version, reread on conflicts.',
   "",
   "For each issue reproduce locally, record concise reproduction notes, write a failing regression test and record its path, then implement and verify the fix. When reproduction fails, set cannot_reproduce and create a needs_input task with options such as 'more detail: ...', 'skip', or 'close as not reproducible'. Closing or commenting on an issue is outward-facing: draft the exact text and wait for approval before posting; never close without explicit approval. If a fix changes behavior according to the plan, set behavior_change and create a needs_approval task for the proposed approach before implementing it. Do not claim a failing test was observed without running it.",
   "",
@@ -844,7 +866,7 @@ export const BUG_BURNDOWN_REVISION: CreateSpaceRevisionRequest = {
       collection: "tasks",
       field: "issue_id",
       target: "issues",
-      on_delete: "unset",
+      on_delete: "restrict",
     },
   ],
   actions: [
