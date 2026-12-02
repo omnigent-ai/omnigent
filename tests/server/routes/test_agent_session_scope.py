@@ -1,7 +1,7 @@
 """While Factory is on, an agent can't reach sessions in another project.
 
-With the ``factory`` flag off, an agent's reach stays its person's, exactly as before,
-and the scope runs no queries.
+With the ``factory`` flag off, an agent can reach every session its person can, exactly
+as before, and the scope runs no queries.
 """
 
 from __future__ import annotations
@@ -49,7 +49,8 @@ def _session(db_uri: str, agent_id: str, **values: Any) -> str:
 
 
 async def _alice_with_two_projects(client: httpx.AsyncClient, db_uri: str) -> dict[str, Any]:
-    """Alice's agent filed in one project, and her sessions in and around another."""
+    """Set up Alice's agent in project Own, with her other sessions: one in Own, one in
+    Other with a sub-agent and a worker the agent started there, and one in no project."""
     agent_id = (await create_test_agent(client, user=ALICE))["id"]
     own = await _project_id(client, "Own")
     other = await _project_id(client, "Other")
@@ -114,8 +115,8 @@ async def test_with_factory_on_an_agent_reaches_only_its_own_project_and_unfiled
 async def test_with_factory_on_a_runner_token_call_without_a_source_header_is_scoped_too(
     multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
 ) -> None:
-    """Leaving the source header off doesn't widen an agent's reach: its runner's sessions
-    stand in for it, on reads and on the session list."""
+    """Leaving the source header off doesn't widen an agent's reach: the sessions on its
+    runner are used in its place, on reads and on the session list."""
     _set_factory(multi_user_app, True)
     client = multi_user_client
     alice = await _alice_with_two_projects(client, db_uri)
@@ -157,9 +158,9 @@ def _token_only(headers: dict[str, str]) -> dict[str, str]:
 async def test_with_factory_on_a_token_for_a_runner_hosting_two_projects_reaches_neither(
     multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
 ) -> None:
-    """A runner token alone speaks for every session on its runner. Each refuses the other
-    project's sessions, so both projects are refused; the source header still reaches
-    its own."""
+    """A runner token alone speaks for every session on its runner. Each of those sessions
+    refuses the other project's sessions, so both projects are refused. With the source
+    header, the agent still reaches its own project."""
     _set_factory(multi_user_app, True)
     client = multi_user_client
     alice = await _alice_with_two_projects(client, db_uri)
@@ -183,7 +184,7 @@ async def test_with_factory_on_a_token_for_a_runner_hosting_two_projects_reaches
 async def test_with_factory_on_a_token_for_an_overflowing_runner_reaches_only_unfiled_sessions(
     multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
 ) -> None:
-    """More sessions on the runner than are checked counts as restricted, instead of
+    """A runner with more sessions than are checked is treated as restricted, instead of
     speaking for an arbitrary subset of them."""
     _set_factory(multi_user_app, True)
     client = multi_user_client
@@ -192,7 +193,8 @@ async def test_with_factory_on_a_token_for_an_overflowing_runner_reaches_only_un
     own = f"/v1/sessions/{alice['own_session']}"
     assert (await client.get(own, headers=token_only)).status_code == 200
 
-    # With the source session, Alice now owns one more session on the runner than are checked.
+    # Counting the source session, Alice now owns one more session on the runner than the
+    # limit checks.
     agent_id = SqlAlchemyConversationStore(db_uri).get_conversation(alice["unfiled"]).agent_id
     for _ in range(MAX_RUNNER_SESSIONS):
         _bind_runner(db_uri, _session(db_uri, agent_id))
@@ -316,7 +318,7 @@ async def test_a_persons_requests_never_reach_the_scope(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Calls without runner headers skip the scope inline, so the list and session reads
-    take no extra worker-thread hop, even with Factory on."""
+    don't add a trip to a worker thread, even with Factory on."""
     _set_factory(multi_user_app, True)
     client = multi_user_client
     alice = await _alice_with_two_projects(client, db_uri)
