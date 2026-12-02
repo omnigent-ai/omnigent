@@ -262,7 +262,7 @@ _engine_cache: dict[str, Engine] = {}
 _engine_lock = threading.Lock()
 
 
-def _create_engine(db_uri: str) -> Engine:
+def _create_engine(db_uri: str, *, pool: dict[str, Any] | None = None) -> Engine:
     """
     Create a SQLAlchemy engine with connection pool configuration.
 
@@ -286,6 +286,7 @@ def _create_engine(db_uri: str) -> Engine:
     :param db_uri: SQLAlchemy database connection string, e.g.
         ``"sqlite:///mydb.db"`` or
         ``"postgresql://<user>:<password>@host/dbname"``.
+    :param pool: Pool settings that replace the defaults, e.g. ``{"pool_size": 2}``.
     :returns: A configured :class:`~sqlalchemy.engine.Engine`.
     """
     db_uri = normalize_database_url(db_uri)
@@ -309,9 +310,7 @@ def _create_engine(db_uri: str) -> Engine:
             # worker threads thrash SQLite's page-cache mutex and burn CPU
             # instead of queuing cheaply on the pool. ~40 total clears the
             # exhaustion without inviting lock contention.
-            pool_size=15,
-            max_overflow=25,
-            pool_timeout=10,
+            **{"pool_size": 15, "max_overflow": 25, "pool_timeout": 10, **(pool or {})},
         )
 
         # Apply WAL + busy_timeout on every fresh DBAPI connection
@@ -362,6 +361,7 @@ def _create_engine(db_uri: str) -> Engine:
         # blocking indefinitely; surfaces real saturation as an
         # error rather than a hang.
         "pool_timeout": _env_float("OMNIGENT_DB_POOL_TIMEOUT", 10.0, minimum=0.0),
+        **(pool or {}),
     }
     if is_crdb:
         engine_kwargs["isolation_level"] = "READ COMMITTED"
@@ -488,6 +488,24 @@ def get_or_create_engine(db_uri: str) -> Engine:
                 instrument_sqlalchemy_engine(engine)
                 _engine_cache[db_uri] = engine
     return _engine_cache[db_uri]
+
+
+def create_small_pool_engine(db_uri: str, *, pool_size: int, pool_timeout: float) -> Engine:
+    """Return a new, uncached engine with a small pool of its own, so its load can't
+    starve the shared engine's pool. The schema is migrated through the shared engine.
+    Each call opens another pool, so create it once per process and dispose it on shutdown.
+
+    :param pool_size: Connections in the pool; there is no overflow.
+    :param pool_timeout: Seconds a checkout waits for a free connection.
+    """
+    get_or_create_engine(db_uri)
+    engine = _create_engine(
+        db_uri, pool={"pool_size": pool_size, "max_overflow": 0, "pool_timeout": pool_timeout}
+    )
+    from omnigent.runtime.telemetry import instrument_sqlalchemy_engine
+
+    instrument_sqlalchemy_engine(engine)
+    return engine
 
 
 def get_or_create_conversation_engine(conv_uri: str) -> Engine:
@@ -696,18 +714,19 @@ def run_migrations_with_retry(
             engine.dispose()
 
 
-def _get_current_db_revision(engine: Engine) -> str | None:
+def _get_current_db_revision(engine: Engine) -> str | tuple[str, ...] | None:
     """
-    Return the database's current Alembic revision, or ``None``.
+    Return the database's current Alembic revision or branch revisions.
 
     ``None`` means the database has no ``alembic_version`` table at
     all — i.e. nothing has ever been migrated against this database.
-    A database that exists at some revision (even if not head) returns
-    that revision string.
+    A single revision returns its string. An interrupted merge can leave
+    multiple branch heads; return those together so startup can verify every
+    revision before attempting recovery.
 
     :param engine: SQLAlchemy engine bound to the target database.
     :returns: The current revision hash (e.g. ``"c9d3a1f2e4b5"``) or
-        ``None`` if the ``alembic_version`` table is absent.
+        a tuple of branch heads, or ``None`` when no revision is recorded.
     """
     from alembic.runtime.migration import MigrationContext
 
@@ -717,7 +736,10 @@ def _get_current_db_revision(engine: Engine) -> str | None:
             return None
         with engine.connect() as connection:
             ctx = MigrationContext.configure(connection)
-            return ctx.get_current_revision()
+            heads = tuple(sorted(ctx.get_current_heads()))
+            if not heads:
+                return None
+            return heads[0] if len(heads) == 1 else heads
 
 
 def _get_head_db_revision(db_uri: str) -> str:
@@ -748,7 +770,7 @@ def _get_head_db_revision(db_uri: str) -> str:
 
 def _verify_db_revision_is_supported(
     db_uri: str,
-    current: str | None,
+    current: str | tuple[str, ...] | None,
     head: str,
 ) -> None:
     """Reject a database revision that is unknown to this build."""
@@ -760,7 +782,8 @@ def _verify_db_revision_is_supported(
 
     script = ScriptDirectory.from_config(_build_alembic_config(db_uri))
     try:
-        script.get_revision(current)
+        for revision in (current,) if isinstance(current, str) else current:
+            script.get_revision(revision)
     except CommandError as exc:
         raise RuntimeError(
             "Omnigent database schema is newer than this version of Omnigent "
@@ -1102,6 +1125,7 @@ def make_managed_session_maker(
     engine: Engine,
     *,
     immediate: bool = False,
+    reuse_shared_reads: bool = True,
 ) -> ManagedSessionMaker:
     """
     Create a context-manager factory for database sessions.
@@ -1126,6 +1150,8 @@ def make_managed_session_maker(
         the transaction with ``BEGIN IMMEDIATE`` to acquire the write
         lock before any read, preventing check-then-insert races.
         No-op on PostgreSQL (``SELECT ... FOR UPDATE`` is used there).
+    :param reuse_shared_reads: False when each read batch must end its own
+        transaction even inside a shared read scope.
     :returns: A callable that, when invoked, returns a context
         manager yielding a :class:`~sqlalchemy.orm.Session`.
     """
@@ -1168,7 +1194,7 @@ def make_managed_session_maker(
         scope's per-engine session is reused instead of a fresh checkout;
         the scope — not this block — owns its commit/close.
         """
-        if not immediate:
+        if not immediate and reuse_shared_reads:
             shared = _shared_read_sessions.get()
             if shared is not None:
                 key = id(engine)
@@ -1207,6 +1233,7 @@ def make_named_managed_session_maker(
     *,
     query_name_prefix: str,
     immediate: bool = False,
+    reuse_shared_reads: bool = True,
 ) -> NamedManagedSessionMaker:
     """Create managed sessions whose database work always has a semantic name.
 
@@ -1218,13 +1245,16 @@ def make_named_managed_session_maker(
     :param query_name_prefix: Stable namespace shared by the store's queries,
         e.g. ``"omnigent.file_store"``.
     :param immediate: Forwarded to :func:`make_managed_session_maker`.
+    :param reuse_shared_reads: Forwarded to :func:`make_managed_session_maker`.
     :returns: A callable accepting one semantic query-name suffix per session.
     """
     prefix = query_name_prefix.rstrip(".")
     if not prefix.strip():
         raise ValueError("query_name_prefix must not be empty")
 
-    managed_session = make_managed_session_maker(engine, immediate=immediate)
+    managed_session = make_managed_session_maker(
+        engine, immediate=immediate, reuse_shared_reads=reuse_shared_reads
+    )
 
     class _NamedManagedSessionMaker:
         """Bind transaction naming metadata to the managed session callable."""

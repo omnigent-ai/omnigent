@@ -19,8 +19,18 @@ comments, and schema on "scheduled task"; only presentation strings say
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal, get_args
 
 from pydantic import BaseModel, ConfigDict
+
+# The most automatic retries of a failed startup a task can have, and how many a
+# create that leaves them out gets on a server that supports retries.
+MAX_SCHEDULED_TASK_RETRIES = 5
+DEFAULT_SCHEDULED_TASK_RETRIES = 2
+
+# What a due occurrence can do while the task's previous run is still going.
+ScheduledTaskOverlapMode = Literal["allow", "skip", "queue"]
+SCHEDULED_TASK_OVERLAP_MODES: tuple[str, ...] = get_args(ScheduledTaskOverlapMode)
 
 
 class ScheduledRunLogContext(BaseModel):
@@ -44,7 +54,7 @@ class ScheduledTask:
 
     A task's trigger is a required recurring ``rrule``.
 
-    :param id: UUID primary key (bare 32-char hex string, no dashes).
+    :param id: Primary key from the store's allocator; by default a bare 32-char hex UUID.
     :param workspace_id: Tenant partition key that owns this row.
     :param name: Human-readable task name, e.g. ``"nightly triage"``.
     :param prompt: The instruction dispatched to the agent on each firing.
@@ -73,6 +83,16 @@ class ScheduledTask:
         blocks all models once cumulative spend reaches this limit. ``None``
         means no per-firing cost cap (the session runs unconstrained unless the
         agent spec or server-wide defaults impose one).
+    :param notifications: Whether the sessions its runs start, and the sessions
+        those runs launch, notify ``user_id``. ``False`` starts them muted;
+        sessions already started keep their own mute.
+    :param max_retries: How many times a run whose startup failed before its
+        prompt reached the agent is started again, e.g. ``3``. ``0`` (the
+        default) never retries.
+    :param overlap_mode: What a due occurrence does while the task's previous
+        run is still going: ``"allow"`` (default) starts it anyway, ``"skip"``
+        records it as a skipped run, and ``"queue"`` starts it once the previous
+        run finishes, keeping at most one queued.
     :param session_mode: ``"new"`` (default) starts a new session per firing;
         ``"continue"`` sends each firing's prompt into ``session_id``.
     :param session_id: The session a ``"continue"`` task sends its prompt to.
@@ -81,6 +101,11 @@ class ScheduledTask:
     :param source_session_id: The session each firing copies. Every run starts a
         new session that begins with that session's history. ``None`` for a
         task whose runs start empty.
+    :param workflow_id: The saved workflow every run starts as a run of, e.g.
+        ``"0123456789abcdef0123456789abcdef"``. ``prompt`` holds the message that
+        runs it. ``None`` for a task saved without one, whose prompt may still
+        run a workflow in the form older servers wrote (see
+        :func:`~omnigent.server.scheduled.workflow_automations.task_workflow_id`).
     :param workspace: Connected-host directory or managed-sandbox repository URL.
         ``None`` uses the execution target's default workspace.
     :param base_branch: Create a random worktree from this ref for each new
@@ -98,6 +123,10 @@ class ScheduledTask:
         firing, or ``None``.
     :param updated_at: Unix epoch seconds of the last write, or ``None`` if the
         row has never been updated.
+    :param kind: ``"automation"``, ``"reminder"`` for a one-time message an
+        agent set for its own session, or ``"timer"`` for a wake an agent set with
+        ``sys_timer_set``. Clients list both apart from automations, and only a
+        timer is scheduled and fired differently.
     """
 
     id: str
@@ -114,9 +143,14 @@ class ScheduledTask:
     permission_mode: str | None = None
     mcp_services: tuple[str, ...] = ()
     max_cost_usd: float | None = None
+    notifications: bool = True
+    max_retries: int = 0
+    overlap_mode: str = "allow"
     session_mode: str = "new"
+    kind: str = "automation"
     session_id: str | None = None
     source_session_id: str | None = None
+    workflow_id: str | None = None
     workspace: str | None = None
     base_branch: str | None = None
     execution_target: str = "connected_host"
@@ -143,8 +177,8 @@ class ScheduledTaskRun:
     table.
 
     :param id: UUID primary key (bare 32-char hex string, no dashes).
-    :param scheduled_task_id: The task this run belongs to (a bare 32-char hex
-        UUID string).
+    :param scheduled_task_id: The ID of the task this run belongs to; by default a
+        bare 32-char hex UUID.
     :param status: Lifecycle state — one of ``"scheduled"``, ``"starting"``, ``"running"``,
         ``"succeeded"``, ``"failed"``, ``"skipped"``.
     :param scheduled_at: Unix epoch seconds. Persistent dispatch records the
@@ -159,6 +193,10 @@ class ScheduledTaskRun:
     :param error_code: Short failure classification (e.g. ``"timeout"``,
         ``"rate_limited"``) for future retry logic; ``None`` unless
         ``status == "failed"``.
+    :param prompt_dispatch: ``"not_started"`` from the claim until the run's
+        prompt is about to leave its executor, then ``"started"``. ``None`` on a
+        run that was never claimed, or was claimed by a release that doesn't
+        record it.
     """
 
     id: str
@@ -174,3 +212,4 @@ class ScheduledTaskRun:
     trigger_key: str | None = None
     host_id: str | None = None
     lease_expires_at: int | None = None
+    prompt_dispatch: str | None = None

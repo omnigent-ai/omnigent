@@ -44,6 +44,8 @@ const state = vi.hoisted(() => ({
     error: unknown;
     isFetching: boolean;
   } | null,
+  // List rows' info by PR URL; rows without an entry read `info`.
+  infoByUrl: {} as Record<string, { data?: PullRequestInfo; isLoading: boolean; error: unknown }>,
   changes: null as {
     data?: {
       available: boolean;
@@ -56,17 +58,19 @@ const state = vi.hoisted(() => ({
     isFetching: boolean;
   } | null,
   // Per-file diffs the stubbed parsePatchFiles yields (name + optional
-  // rename fields), so tests can exercise renamed/pure-rename rendering.
+  // rename fields and hunk sizes), so tests can exercise renamed/pure-rename rendering.
   parsedFiles: [] as {
     name: string;
     prevName?: string;
     type?: string;
-    unifiedLineCount?: number;
+    hunks?: { unifiedLineCount: number; hunkContent: unknown[] }[];
   }[],
   // The whole-PR diff response; the panel parses its patch into per-file diffs.
   diff: null as PullRequestDiffResponse | null,
   diffError: null as Error | null,
   canEdit: true,
+  // The server's word on whether the viewer owns the session; null when it doesn't say.
+  sessionOwner: null as boolean | null,
   updateSessionPr: vi.fn(),
   realPrHooks: false,
   repoLabels: {
@@ -133,8 +137,14 @@ vi.mock("@/hooks/usePullRequests", async (importOriginal) => {
       isError: false,
     }),
     uploadPullRequestAttachment: vi.fn(),
+    usePullRequestReadPriority: vi.fn(),
     usePullRequestInfo: vi.fn((...args: Parameters<typeof original.usePullRequestInfo>) =>
       state.realPrHooks ? original.usePullRequestInfo(...args) : state.info,
+    ),
+    usePullRequestInfos: vi.fn((...args: Parameters<typeof original.usePullRequestInfos>) =>
+      state.realPrHooks
+        ? original.usePullRequestInfos(...args)
+        : args[1].map((prUrl) => state.infoByUrl[prUrl] ?? state.info),
     ),
     usePullRequestChangedFiles: vi.fn(() => state.changes),
     usePullRequestDiff: () => ({
@@ -182,7 +192,10 @@ vi.mock("@/hooks/useSessionPullRequests", async (importOriginal) => {
     useUnlinkSessionPr: () => state.unlink,
   };
 });
-vi.mock("@/hooks/usePermissions", () => ({ useCanEdit: () => state.canEdit }));
+vi.mock("@/hooks/usePermissions", () => ({
+  useCanEdit: () => state.canEdit,
+  useIsSessionOwner: () => state.sessionOwner,
+}));
 let sandboxStarting = false;
 vi.mock("@/hooks/useSessionReconnect", () => ({ useSandboxStarting: () => sandboxStarting }));
 vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => ({
@@ -196,7 +209,9 @@ vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => ({
 // stubbed to yield the files configured on `state` (name + optional rename
 // metadata), matching the whole-PR patch.
 vi.mock("@pierre/diffs", () => ({
-  parsePatchFiles: vi.fn(() => [{ files: state.parsedFiles }]),
+  parsePatchFiles: vi.fn(() => [
+    { files: state.parsedFiles.map((parsed) => ({ hunks: [], ...parsed })) },
+  ]),
 }));
 vi.mock("@pierre/diffs/react", () => ({
   FileDiff: ({
@@ -229,7 +244,9 @@ vi.mock("@/components/ai-elements/message", () => ({
 
 import {
   usePullRequestInfo,
+  usePullRequestInfos,
   usePullRequestChangedFiles,
+  usePullRequestReadPriority,
   usePullRequestRepoLabels,
   usePullRequestReviewCandidates,
 } from "@/hooks/usePullRequests";
@@ -239,6 +256,7 @@ import {
   selectPullRequestInPanel,
   derivePullRequestPanelState,
   LARGE_DIFF_THRESHOLD,
+  type PullRequestSubtab,
 } from "./PullRequestPanel";
 import { RunnerOfflineError } from "@/hooks/useWorkspaceChangedFiles";
 import { viewedStorageKey } from "@/lib/pullRequestViewed";
@@ -258,6 +276,11 @@ const OTHER_PR: PullRequestAssociation = {
   relationship: "attached",
 };
 
+/** A parsed hunk stub that renders `unifiedLineCount` lines. */
+function hunk(unifiedLineCount: number) {
+  return { unifiedLineCount, hunkContent: [] };
+}
+
 function file(
   path: string,
   status: PullRequestChangedFile["status"],
@@ -275,25 +298,36 @@ function file(
   };
 }
 
-function renderPanel(mobile = false, active?: boolean) {
+function renderPanel(
+  mobile = false,
+  active?: boolean,
+  onOpenPullRequest?: (url: string, section?: PullRequestSubtab) => void,
+) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return {
     client,
-    ...render(<PullRequestPanel conversationId="conv_1" active={active} />, {
-      wrapper: ({ children }) => (
-        <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, comment_anchor_metadata: true }}>
-          <QueryClientProvider client={client}>
-            {mobile ? (
-              <MobilePanelDrawer open title="Pull Requests" onClose={() => {}}>
-                {children}
-              </MobilePanelDrawer>
-            ) : (
-              children
-            )}
-          </QueryClientProvider>
-        </CapabilitiesProvider>
-      ),
-    }),
+    ...render(
+      <PullRequestPanel
+        conversationId="conv_1"
+        active={active}
+        onOpenPullRequest={onOpenPullRequest}
+      />,
+      {
+        wrapper: ({ children }) => (
+          <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, comment_anchor_metadata: true }}>
+            <QueryClientProvider client={client}>
+              {mobile ? (
+                <MobilePanelDrawer open title="Pull Requests" onClose={() => {}}>
+                  {children}
+                </MobilePanelDrawer>
+              ) : (
+                children
+              )}
+            </QueryClientProvider>
+          </CapabilitiesProvider>
+        ),
+      },
+    ),
   };
 }
 
@@ -346,6 +380,7 @@ beforeEach(() => {
   // The diff-layout toggle seeds from persisted prefs; start each test clean.
   window.localStorage.clear();
   state.realPrHooks = false;
+  state.infoByUrl = {};
   state.stored = {};
   state.unsynced = new Set();
   state.storedFetches = 0;
@@ -423,6 +458,7 @@ beforeEach(() => {
   state.diff = { object: "session.github.pr_diff", patch: "PATCH" };
   state.diffError = null;
   state.canEdit = true;
+  state.sessionOwner = null;
   state.repoLabels = { data: undefined, isPending: true, isError: false, error: null };
   state.updateLabels = { mutate: vi.fn(), isError: false, error: null };
 });
@@ -772,17 +808,16 @@ describe("PullRequestPanel", () => {
     expect(
       vi.mocked(usePullRequestInfo).mock.calls.every(([, options]) => options?.poll === false),
     ).toBe(true);
-    for (const pr of state.stored.conv_1) {
-      expect(usePullRequestInfo).toHaveBeenCalledWith("conv_1", { poll: false, prUrl: pr.url });
-    }
+    const rowUrls = state.stored.conv_1.map((pr) => pr.url);
+    expect(usePullRequestInfos).toHaveBeenLastCalledWith("conv_1", rowUrls, { poll: false });
+    expect(usePullRequestReadPriority).toHaveBeenLastCalledWith("conv_1", undefined);
 
     expect(refetchQueries).not.toHaveBeenCalled();
 
-    vi.mocked(usePullRequestInfo).mockClear();
     rerender(<PullRequestPanel conversationId="conv_1" active />);
-    for (const pr of state.stored.conv_1) {
-      expect(usePullRequestInfo).toHaveBeenCalledWith("conv_1", { poll: "list", prUrl: pr.url });
-    }
+    expect(usePullRequestInfos).toHaveBeenLastCalledWith("conv_1", rowUrls, { poll: "list" });
+    // List rows wait their turn; only an open details view reads ahead of them.
+    expect(usePullRequestReadPriority).toHaveBeenLastCalledWith("conv_1", undefined);
     // Turning the poll back on doesn't fetch by itself.
     expect(refetchQueries).toHaveBeenCalledWith({
       queryKey: ["github-info", "conv_1"],
@@ -793,6 +828,9 @@ describe("PullRequestPanel", () => {
       poll: true,
       prUrl: url,
     });
+    // Details don't poll the list rows.
+    expect(usePullRequestInfos).toHaveBeenLastCalledWith("conv_1", [], { poll: "list" });
+    expect(usePullRequestReadPriority).toHaveBeenLastCalledWith("conv_1", url);
     fireEvent.mouseDown(screen.getByRole("tab", { name: "Changes" }));
     expect(usePullRequestInfo).toHaveBeenLastCalledWith("conv_1", {
       poll: true,
@@ -803,17 +841,20 @@ describe("PullRequestPanel", () => {
       poll: false,
       prUrl: url,
     });
+    expect(usePullRequestReadPriority).toHaveBeenLastCalledWith("conv_1", undefined);
     rerender(<PullRequestPanel conversationId="conv_1" active />);
     expect(usePullRequestInfo).toHaveBeenLastCalledWith("conv_1", {
       poll: true,
       prUrl: url,
     });
+    expect(usePullRequestReadPriority).toHaveBeenLastCalledWith("conv_1", url);
     await user.click(screen.getByRole("button", { name: "All pull requests (2)" }));
     expect(screen.getByRole("list", { name: "Pull requests" })).toBeVisible();
     expect(usePullRequestInfo).toHaveBeenCalledWith("conv_1", {
       poll: "list",
       prUrl: url,
     });
+    expect(usePullRequestReadPriority).toHaveBeenLastCalledWith("conv_1", undefined);
     await user.click(screen.getByRole("button", { name: "acme/app #6000 — chore: dummy PR" }));
     expect(screen.getByRole("tab", { name: "Summary" })).toHaveAttribute("aria-selected", "true");
     expect(usePullRequestInfo).toHaveBeenLastCalledWith("conv_1", {
@@ -1079,13 +1120,11 @@ describe("PullRequestPanel", () => {
       expect(
         labels.compareDocumentPosition(checks) & Node.DOCUMENT_POSITION_FOLLOWING,
       ).toBeTruthy();
-      // Reviewers and labels share one row, split by a vertical divider, above a divider.
+      // Reviewers and labels share one row, the labels column bordering the reviewers,
+      // above a divider.
       const row = reviewers.parentElement!.parentElement!;
       expect(row).toContainElement(labels);
-      expect(row.querySelector('[data-slot="separator"]')).toHaveAttribute(
-        "data-orientation",
-        "vertical",
-      );
+      expect(labels.parentElement).toHaveClass("border-l");
       expect(row.nextElementSibling).toHaveAttribute("data-slot", "separator");
     });
 
@@ -1700,6 +1739,25 @@ describe("PullRequestPanel", () => {
     // Each file shows as a leaf keyed by its basename.
     expect(screen.getAllByRole("button", { name: /app\.py/ }).length).toBeGreaterThan(0);
     expect(screen.getAllByRole("button", { name: /util\.py/ }).length).toBeGreaterThan(0);
+  });
+
+  it("truncates a long file name in the sidebar tree from its middle, keeping its start", async () => {
+    state.changes = {
+      data: { available: true, data: [file("src/DataModelHandler.scala", "modified")] },
+      isLoading: false,
+      error: null,
+      isFetching: false,
+    };
+    renderChanges();
+    await screen.findByRole("button", { name: "src" });
+    // The section header carries aria-expanded; the sidebar row doesn't.
+    const row = fileRowButtons(/DataModelHandler\.scala/).find(
+      (button) => !button.hasAttribute("aria-expanded"),
+    )!;
+    const start = within(row).getByText("DataModelHandler.");
+    expect(start).toHaveClass("truncate");
+    expect(start.closest('[class~="[direction:rtl]"]')).toBeNull();
+    expect(within(row).getByText("scala")).toBeInTheDocument();
   });
 
   it("collapses a folder to hide its files in the sidebar tree", async () => {
@@ -2623,8 +2681,104 @@ describe("PullRequestPanel", () => {
     expect(screen.getByRole("button", { name: "Link a PR" })).toBeInTheDocument();
   });
 
-  it("shows the diff immediately when unifiedLineCount is at the threshold", async () => {
-    state.parsedFiles = [{ name: "hello.py", unifiedLineCount: LARGE_DIFF_THRESHOLD }];
+  it("shows someone other than the owner the PRs without the controls that change them", async () => {
+    const user = userEvent.setup();
+    const pr = state.info!.data!.pr!;
+    Object.assign(state.info!.data!, {
+      owner_only_changes: true,
+      // What the server sends a non-owner: only read capabilities stay on.
+      capabilities: {
+        account_switching: false,
+        base_remote_selection: false,
+        line_counts: true,
+        linked_pr_diff: true,
+        merging: false,
+      },
+      tracking_available: true,
+      prs: [
+        OTHER_PR,
+        {
+          url: pr.url,
+          repository: "example/repo",
+          host: "github.com",
+          number: pr.number,
+          relationship: "created",
+        },
+      ],
+    });
+    renderPanel();
+
+    expect(
+      screen.getByText(/Only the session’s owner can change its pull requests here/),
+    ).toHaveTextContent("Open the pull request on GitHub to make changes.");
+    expect(screen.queryByRole("button", { name: "Link a PR" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Merge" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Actions for example/repo #6000" }));
+    expect(screen.queryByRole("menuitem", { name: "Unlink PR" })).toBeNull();
+    expect(screen.getByRole("menuitem", { name: "Copy PR link" })).toBeEnabled();
+    await user.keyboard("{Escape}");
+  });
+
+  it("keeps a non-owner's PR changes hidden while the host is offline", async () => {
+    const user = userEvent.setup();
+    const url = "https://github.com/example/one/pull/42";
+    state.sessionOwner = false;
+    state.info = { isLoading: false, error: new RunnerOfflineError(), isFetching: false };
+    state.stored.conv_1 = [
+      { url, host: "github.com", repository: "example/one", number: 42, relationship: "created" },
+      { ...OTHER_PR },
+    ];
+    renderPanel();
+
+    await screen.findByRole("list", { name: "Pull requests" });
+    expect(screen.getByText(/Only the session’s owner can change/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Link a PR/ })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Actions for example/one #42" }));
+    expect(screen.queryByRole("menuitem", { name: "Unlink PR" })).toBeNull();
+    expect(screen.getByRole("menuitem", { name: "Copy PR link" })).toBeEnabled();
+  });
+
+  it("offers a non-owner no unlink on a PR's details, even while another PR's load", async () => {
+    const url = state.info!.data!.pr!.url;
+    Object.assign(state.info!.data!, {
+      owner_only_changes: true,
+      tracking_available: true,
+      selected_pr_url: url,
+      prs: [
+        { url, host: "github.com", repository: "acme/app", number: 6000, relationship: "attached" },
+      ],
+    });
+    // A server that doesn't say who owns the session: only the PR info's marker decides.
+    state.sessionOwner = null;
+    const { rerender } = renderPanel();
+    expect(await screen.findByRole("tab", { name: "Summary" })).toBeVisible();
+    expect(screen.getByText(/Only the session’s owner can change/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Unlink PR" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Link a PR" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled();
+
+    state.info = { isLoading: true, error: null, isFetching: true };
+    rerender(<PullRequestPanel conversationId="conv_1" />);
+    expect(screen.getByText(/Only the session’s owner can change/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Link a PR/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Unlink PR" })).toBeNull();
+  });
+
+  it("offers a non-owner no link in the empty state", () => {
+    Object.assign(state.info!.data!, {
+      pr: null,
+      prs: [],
+      tracking_available: true,
+      owner_only_changes: true,
+    });
+    renderPanel();
+    expect(screen.getByText(/Pull requests created in this session appear here/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Link a PR" })).toBeNull();
+    expect(screen.getByText(/Only the session’s owner can change/)).toBeVisible();
+  });
+
+  it("shows the diff immediately when its hunks render the threshold's lines", async () => {
+    state.parsedFiles = [{ name: "hello.py", hunks: [hunk(LARGE_DIFF_THRESHOLD)] }];
     state.changes = {
       data: { available: true, data: [file("hello.py", "modified")] },
       isLoading: false,
@@ -2637,9 +2791,9 @@ describe("PullRequestPanel", () => {
     expect(screen.queryByText(/Large diff/)).toBeNull();
   });
 
-  it("replaces a file's diff with a large-diff affordance when unifiedLineCount exceeds the threshold", async () => {
+  it("replaces a file's diff with a large-diff affordance when its hunks exceed the threshold", async () => {
     state.parsedFiles = [
-      { name: "hello.py", unifiedLineCount: LARGE_DIFF_THRESHOLD + 1 },
+      { name: "hello.py", hunks: [hunk(LARGE_DIFF_THRESHOLD), hunk(1)] },
       { name: "src/app.ts" },
     ];
     renderChanges();
@@ -2655,7 +2809,7 @@ describe("PullRequestPanel", () => {
   });
 
   it("reveals the diff after clicking Show diff", async () => {
-    state.parsedFiles = [{ name: "hello.py", unifiedLineCount: LARGE_DIFF_THRESHOLD + 1 }];
+    state.parsedFiles = [{ name: "hello.py", hunks: [hunk(LARGE_DIFF_THRESHOLD + 1)] }];
     state.changes = {
       data: { available: true, data: [file("hello.py", "modified")] },
       isLoading: false,
@@ -3128,6 +3282,105 @@ describe("session PR selection", () => {
     state.info = { isLoading: true, error: null, isFetching: true };
     rerender(<PullRequestPanel conversationId="conv_other" />);
     expect(screen.queryByRole("button", { name: /All pull requests/ })).toBeNull();
+  });
+
+  it("filters the list by each PR's live or last-known status", async () => {
+    const user = userEvent.setup();
+    const base = state.info!.data!;
+    const association = (number: number, title: string, extra = {}) => ({
+      url: `https://github.com/example/repo/pull/${number}`,
+      host: "github.com",
+      repository: "example/repo",
+      number,
+      title,
+      relationship: "attached" as const,
+      ...extra,
+    });
+    const liveInfo = (number: number, title: string, prState: string, isDraft: boolean) => ({
+      isLoading: false,
+      error: null,
+      data: {
+        ...base,
+        pr: {
+          ...base.pr!,
+          url: `https://github.com/example/repo/pull/${number}`,
+          number,
+          title,
+          state: prState,
+          is_draft: isDraft,
+        },
+      },
+    });
+    // Live details override a stale stored state; without them the stored state applies.
+    const prs = [
+      association(1, "Open work", { state: "OPEN" }),
+      association(2, "Draft work", { state: "OPEN", is_draft: false }),
+      association(3, "Shipped work", { state: "MERGED" }),
+      association(4, "Abandoned work", { state: "OPEN" }),
+      association(5, "Unchecked work"),
+    ];
+    state.infoByUrl = {
+      [prs[0].url]: liveInfo(1, "Open work", "OPEN", false),
+      [prs[1].url]: liveInfo(2, "Draft work", "OPEN", true),
+      [prs[3].url]: liveInfo(4, "Abandoned work", "CLOSED", false),
+    };
+    Object.assign(base, { tracking_available: true, selected_pr_url: prs[0].url, prs });
+    const { rerender } = renderPanel();
+    const list = () => screen.getByRole("list", { name: "Pull requests" });
+    const rowNames = () =>
+      within(list())
+        .getAllByRole("button", { name: /^example\/repo #\d+ — / })
+        .map((row) => row.getAttribute("aria-label"));
+
+    await user.click(screen.getByRole("button", { name: "Filter pull requests by status" }));
+    const counts = screen.getAllByRole("menuitemradio").map((option) => option.textContent);
+    expect(counts).toEqual(["All 5", "Open 1", "Draft 1", "Merged 1", "Closed 1"]);
+    expect(screen.getByRole("menuitemradio", { name: "All 5" })).toBeChecked();
+    await user.click(screen.getByRole("menuitemradio", { name: /^Closed/ }));
+    expect(rowNames()).toEqual(["example/repo #4 — Abandoned work"]);
+
+    // The filter survives opening a PR and returning to the list.
+    await user.click(screen.getByRole("button", { name: "example/repo #4 — Abandoned work" }));
+    expect(screen.queryByRole("button", { name: /Filter pull requests/ })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "All pull requests (5)" }));
+    expect(rowNames()).toEqual(["example/repo #4 — Abandoned work"]);
+
+    await user.click(screen.getByRole("button", { name: "Filter pull requests: Closed" }));
+    await user.click(screen.getByRole("menuitemradio", { name: /^Draft/ }));
+    expect(rowNames()).toEqual(["example/repo #2 — Draft work"]);
+
+    // A draft marked ready leaves the Draft filter on its next poll.
+    state.infoByUrl[prs[1].url] = liveInfo(2, "Draft work", "OPEN", false);
+    rerender(<PullRequestPanel conversationId="conv_1" />);
+    expect(screen.queryByRole("list", { name: "Pull requests" })).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("No draft pull requests");
+    await user.click(screen.getByRole("button", { name: "Show all pull requests" }));
+    expect(rowNames()).toHaveLength(5);
+    expect(screen.getByRole("button", { name: "Filter pull requests by status" })).toBeVisible();
+  });
+
+  it("ignores a remembered filter once a tab's list has one PR left", async () => {
+    const user = userEvent.setup();
+    const pr = (number: number, prState: string) => ({
+      url: `https://github.com/example/repo/pull/${number}`,
+      host: "github.com",
+      repository: "example/repo",
+      number,
+      relationship: "attached" as const,
+      state: prState,
+    });
+    const data = state.info!.data!;
+    data.tracking_available = true;
+    data.prs = [pr(1, "OPEN"), pr(2, "MERGED")];
+    const { rerender } = renderPanel();
+    await user.click(screen.getByRole("button", { name: "Filter pull requests by status" }));
+    await user.click(screen.getByRole("menuitemradio", { name: /^Merged/ }));
+    expect(screen.queryByRole("button", { name: "example/repo #1" })).toBeNull();
+
+    state.info = { ...state.info!, data: { ...data, prs: [pr(1, "OPEN")] } };
+    rerender(<PullRequestPanel conversationId="conv_1" onOpenPullRequest={vi.fn()} />);
+    expect(screen.getByRole("button", { name: "example/repo #1" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Filter pull requests/ })).toBeNull();
   });
 
   it("shows the server's stored PRs and lets them be unlinked while the host is offline", async () => {
@@ -3807,4 +4060,87 @@ it("saves a local comment as agent context and retains earlier revisions", async
     expect(screen.queryByRole("region", { name: "Local review comment" })).not.toBeInTheDocument(),
   );
   expect(contexts.result.current).toHaveLength(0);
+});
+
+describe("a host that shows each pull request in a place of its own", () => {
+  function listPrs(prs: PullRequestAssociation[]) {
+    state.storesPrs = false;
+    Object.assign(state.info!.data!, {
+      tracking_available: true,
+      selected_pr_url: prs[0]!.url,
+      prs,
+    });
+  }
+  const FIRST: PullRequestAssociation = {
+    ...OTHER_PR,
+    url: "https://github.com/acme/app/pull/6000",
+    number: 6000,
+  };
+
+  it("hands a chosen pull request to the host and keeps showing the list", async () => {
+    const user = userEvent.setup();
+    listPrs([FIRST, OTHER_PR]);
+    const onOpenPullRequest = vi.fn();
+    renderPanel(false, true, onOpenPullRequest);
+    const list = screen.getByRole("list", { name: "Pull requests" });
+    await user.click(within(list).getByRole("button", { name: "acme/app #6001" }));
+    expect(onOpenPullRequest).toHaveBeenCalledWith(OTHER_PR.url);
+    expect(screen.getByRole("list", { name: "Pull requests" })).toBeVisible();
+    expect(screen.queryByRole("tab", { name: "Summary" })).toBeNull();
+  });
+
+  it("lists a session's only pull request rather than opening it in the list's place", async () => {
+    const user = userEvent.setup();
+    listPrs([FIRST]);
+    const onOpenPullRequest = vi.fn();
+    renderPanel(false, true, onOpenPullRequest);
+    const list = screen.getByRole("list", { name: "Pull requests" });
+    expect(screen.queryByRole("tab", { name: "Summary" })).toBeNull();
+    await user.click(within(list).getByRole("button", { name: "acme/app #6000" }));
+    expect(onOpenPullRequest).toHaveBeenCalledWith(FIRST.url);
+  });
+  it.each([
+    {
+      shape: "an older host that sends only the branch's pull request",
+      setUp: () => {
+        state.storesPrs = false;
+      },
+    },
+    {
+      shape: "a host whose list of linked pull requests isn't synced yet",
+      setUp: () => {
+        state.storesPrs = true;
+        state.stored.conv_1 = [];
+        state.unsynced.add("conv_1");
+        Object.assign(state.info!.data!, { tracking_available: true });
+      },
+    },
+  ])("lists the branch's pull request from $shape, and hands it over too", async ({ setUp }) => {
+    const user = userEvent.setup();
+    setUp();
+    const url = state.info!.data!.pr!.url;
+    const onOpenPullRequest = vi.fn();
+    renderPanel(false, true, onOpenPullRequest);
+    expect(screen.queryByRole("tab", { name: "Summary" })).toBeNull();
+    const list = screen.getByRole("list", { name: "Pull requests" });
+    await user.click(
+      within(list).getByRole("button", { name: /^example\.com\/acme\/app #6000 \(from branch\)/ }),
+    );
+    expect(onOpenPullRequest).toHaveBeenCalledWith(url);
+  });
+
+  it("titles an older host's list and keeps its Refresh", () => {
+    state.storesPrs = false;
+    renderPanel(false, true, vi.fn());
+    expect(screen.getByRole("list", { name: "Pull requests" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Pull Requests" })).toBeVisible();
+    expect(screen.getByRole("button", { name: /Refresh/ })).toBeVisible();
+  });
+
+  it("still shows the branch's pull request itself without a host to hand it to", () => {
+    state.storesPrs = false;
+    renderPanel(false, true);
+    expect(screen.getByRole("tab", { name: "Summary" })).toBeVisible();
+    expect(screen.queryByRole("list", { name: "Pull requests" })).toBeNull();
+  });
 });

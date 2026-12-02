@@ -90,6 +90,9 @@ async def test_unprofiled_session_survives_provider_opt_in(env, controller, oper
     session_id = await env.settled(await env.create("json"))
     before = env.conversations.get_conversation(session_id)
     assert env.recording.allocations == [None]
+    # A long-lived host accumulates many older unprofiled sessions.
+    for _ in range(250):
+        env.conversations.create_conversation(host_id=before.host_id, workspace="/workspace")
 
     env.app.state.feature_flags = FeatureFlags(frozenset({Feature.SANDBOX_PROFILES}))
     env.app.state.sandbox_config = ManagedSandboxDeployment.single(enabled_config)
@@ -239,24 +242,11 @@ async def test_default_profile_is_authorized_like_an_explicit_selection(env):
     assert env.recording.allocations == []
 
 
-@pytest.mark.parametrize(
-    ("env", "reset"),
-    [
-        ("provider", "repo-change"),
-        ("controller", "repo-change"),
-        ("controller", "deleted-session"),
-        ("provider", "revoked"),
-        ("controller", "revoked"),
-    ],
-    indirect=["env"],
-)
-async def test_scheduled_sandbox_preserves_its_default_profile_after_reset(env, reset, db_uri):
-    _with_default_profile(env, "build")
+async def _first_continue_fire(env: _Env, db_uri: str) -> tuple[FireDeps, Any, str, str]:
+    """Fire a new continue automation once; return its deps, task, session, and host."""
     response = await env.client.post("/v1/sessions", json={"agent_id": env.agent_id})
     assert response.status_code == 201, response.text
     session_id = response.json()["id"]
-    conversation = env.conversations.get_conversation(session_id)
-    assert conversation is not None
     schedules = SqlAlchemyScheduledTaskStore(db_uri)
     deps = FireDeps(
         scheduled_task_store=schedules,
@@ -282,13 +272,37 @@ async def test_scheduled_sandbox_preserves_its_default_profile_after_reset(env, 
     )
     env.conversations.set_labels(session_id, _session_labels(task))
     host_id = continued_sandbox_host_id(task.id, task.workspace_id)
+    launch = await _fire_session(env, deps, task, session_id, host_id)
+    assert launch.error is None, launch.error
+    return deps, task, session_id, host_id
+
+
+async def _fire_session(env: _Env, deps: FireDeps, task: Any, session_id: str, host_id: str):
+    conversation = env.conversations.get_conversation(session_id)
+    assert conversation is not None
     launching = _make_managed_sandbox_start(deps)(
         conversation, task, host_id, _STAGED_LAUNCH_ERRORS
     )
     launch = env.app.state.managed_launches.get(session_id)
     assert launch is not None
     await asyncio.wait_for(launching, timeout=10)
-    assert launch.error is None, launch.error
+    return launch
+
+
+@pytest.mark.parametrize(
+    ("env", "reset"),
+    [
+        ("provider", "repo-change"),
+        ("controller", "repo-change"),
+        ("controller", "deleted-session"),
+        ("provider", "revoked"),
+        ("controller", "revoked"),
+    ],
+    indirect=["env"],
+)
+async def test_scheduled_sandbox_preserves_its_default_profile_after_reset(env, reset, db_uri):
+    _with_default_profile(env, "build")
+    deps, task, session_id, host_id = await _first_continue_fire(env, db_uri)
     snapshot = env.catalog.get_session_snapshot(session_id)
     assert snapshot is not None and snapshot["id"] == "build"
     assert env.recording.allocations == [_PROVIDER_CONFIG]
@@ -314,12 +328,7 @@ async def test_scheduled_sandbox_preserves_its_default_profile_after_reset(env, 
     replacement_id = response.json()["id"]
     replacement = env.conversations.get_conversation(replacement_id)
     assert replacement is not None and replacement.host_id is None
-    launching = _make_managed_sandbox_start(deps)(
-        replacement, task, host_id, _STAGED_LAUNCH_ERRORS
-    )
-    launch = env.app.state.managed_launches.get(replacement_id)
-    assert launch is not None
-    await asyncio.wait_for(launching, timeout=10)
+    launch = await _fire_session(env, deps, task, replacement_id, host_id)
     if reset == "revoked":
         assert launch.error is not None
         assert "access denied" in launch.error.lower()
@@ -331,6 +340,29 @@ async def test_scheduled_sandbox_preserves_its_default_profile_after_reset(env, 
         assert env.catalog.get_session_snapshot(replacement_id) == snapshot
         assert env.conversations.get_conversation(replacement_id).host_id == host_id
         assert env.recording.allocations == [_PROVIDER_CONFIG, _PROVIDER_CONFIG]
+
+
+async def test_scheduled_reset_after_its_sessions_are_deleted_takes_the_default(env, db_uri):
+    # The default provider cannot report a sandbox's profile, so the host's only
+    # record is the session the owner deletes.
+    _with_default_profile(env, "build")
+    deps, task, session_id, host_id = await _first_continue_fire(env, db_uri)
+    snapshot = env.catalog.get_session_snapshot(session_id)
+    assert snapshot is not None and snapshot["id"] == "build"
+    await env.conversations.delete_conversation(session_id)
+    assert env.catalog.get_host_snapshot(host_id) is None
+
+    response = await env.client.post("/v1/sessions", json={"agent_id": env.agent_id})
+    assert response.status_code == 201, response.text
+    replacement_id = response.json()["id"]
+    task = dataclasses.replace(task, last_run_conversation_id=session_id)
+    launch = await _fire_session(env, deps, task, replacement_id, host_id)
+
+    assert launch.error is None, launch.error
+    assert env.catalog.get_session_snapshot(replacement_id) == snapshot
+    assert env.conversations.get_conversation(replacement_id).host_id == host_id
+    assert env.catalog.get_host_snapshot(host_id) == snapshot
+    assert env.recording.allocations == [_PROVIDER_CONFIG, _PROVIDER_CONFIG]
 
 
 @pytest.mark.parametrize("mode", ["profile", "ordinary", "flag-off", "legacy-managed"])
@@ -571,6 +603,62 @@ async def test_explicit_managed_child_inherits_profile_and_parent_binding(
     assert routing_host_id(child, env.conversations) == parent.host_id
     assert env.catalog.get_session_snapshot(child.id) == env.profile
     assert len(env.recording.allocations) == 1
+
+
+@pytest.mark.parametrize("transport", ["json", "multipart"])
+async def test_cancelled_child_is_undone_after_its_profile_binds(env, monkeypatch, transport):
+    """A child cancelled while binding its inherited profile is undone once the binding lands.
+
+    The binding's thread outlives the cancelled await; deleting first would leave its
+    profile labels behind on a database that doesn't serialize the two.
+    """
+    from omnigent.db.db_models import SqlConversationLabel
+
+    parent_id = await env.settled(await env.create("json", sandbox_profile_id="build"))
+    env.app.state.tunnel_registry = env.app.state.profile_test_tunnels
+    register_test_runner(env.app, "parent-runner", harnesses=["codex"], owner=_OWNER)
+    env.conversations.replace_runner_id(parent_id, "parent-runner")
+    monkeypatch.setattr(sessions_routes, "_get_runner_client", AsyncMock(return_value=None))
+    binding, landed, deleted = threading.Event(), threading.Event(), threading.Event()
+    bound: list[str] = []
+    profiles = env.app.state.sandbox_profiles
+    bind = profiles.bind_session
+    delete = env.conversations.delete_conversation
+
+    def held_bind(session_id: str, snapshot: Any) -> Any:
+        if session_id != parent_id:
+            bound.append(session_id)
+            binding.set()
+            assert landed.wait(5)
+        return bind(session_id, snapshot)
+
+    async def noted_delete(*args: Any, **kwargs: Any) -> Any:
+        result = await delete(*args, **kwargs)
+        deleted.set()
+        return result
+
+    monkeypatch.setattr(profiles, "bind_session", held_bind)
+    monkeypatch.setattr(env.conversations, "delete_conversation", noted_delete)
+    request = asyncio.create_task(
+        env.create(transport, parent_session_id=parent_id, host_type="managed")
+    )
+    try:
+        assert await asyncio.to_thread(binding.wait, 5)
+        request.cancel()
+        # The binding has to land first, so nothing is deleted while it is held.
+        assert not await asyncio.to_thread(deleted.wait, 1)
+        landed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+    finally:
+        landed.set()
+    [child_id] = bound
+    assert env.conversations.get_conversation(child_id) is None
+    with env.conversations._conv_session_immediate("count_child_labels") as transaction:
+        labels = (
+            transaction.query(SqlConversationLabel).filter_by(conversation_id=child_id).count()
+        )
+    assert labels == 0
 
 
 @pytest.mark.parametrize("wake", [False, True])
