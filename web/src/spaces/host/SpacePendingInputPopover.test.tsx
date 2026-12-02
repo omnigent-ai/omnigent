@@ -1,0 +1,139 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { useRef } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { Conversation } from "@/hooks/useConversations";
+import * as viewport from "@/hooks/useIsMobileViewport";
+import type { InboxItem } from "@/lib/inbox";
+import { collectInboxItems } from "@/lib/inbox";
+import {
+  resetLocalElicitationResolutionsForTests,
+  useLocalElicitationResolutions,
+} from "@/lib/localElicitationResolutions";
+import * as sessionsApi from "@/lib/sessionsApi";
+
+import { SpacePendingInputPopover } from "./SpacePendingInputPopover";
+
+vi.mock("@/lib/sessionsApi", async (importActual) => ({
+  ...(await importActual<typeof sessionsApi>()),
+  approve: vi.fn(),
+}));
+vi.mock("@/hooks/useIsMobileViewport", async (importActual) => ({
+  ...(await importActual<typeof viewport>()),
+  useIsMobileViewport: vi.fn(() => false),
+}));
+
+function conversation(overrides: Partial<Conversation> = {}): Conversation {
+  return {
+    id: "sess_1",
+    title: "Deploy check",
+    updated_at: 1_700_000_000,
+    created_at: 1_700_000_000,
+    pending_elicitations_count: 1,
+    ...overrides,
+  } as Conversation;
+}
+
+function items(row: Conversation, ...messages: [string, string][]): InboxItem[] {
+  return collectInboxItems([
+    {
+      row,
+      pendingElicitations: messages.map(([id, message]) => ({
+        elicitation_id: id,
+        params: { message, mode: "form", requested_schema: {} },
+      })),
+    },
+  ]);
+}
+
+function Harness({ list, onClose }: { list: InboxItem[]; onClose: () => void }) {
+  const areaRef = useRef<HTMLDivElement>(null);
+  return (
+    <div ref={areaRef}>
+      <SpacePendingInputPopover
+        title="Deploy check"
+        items={list}
+        snapshotVersionKey="1"
+        anchor={{ x: 10, y: 10, width: 40, height: 20 }}
+        areaRef={areaRef}
+        onClose={onClose}
+      />
+    </div>
+  );
+}
+
+function AnsweredIds() {
+  const { answeredElicitationIds } = useLocalElicitationResolutions();
+  return <output data-testid="answered">{[...answeredElicitationIds].join(",")}</output>;
+}
+
+function renderPopover(list: InboxItem[], onClose = vi.fn()) {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={queryClient}>
+      <Harness list={list} onClose={onClose} />
+      <AnsweredIds />
+    </QueryClientProvider>,
+  );
+  return { onClose };
+}
+
+beforeEach(() => {
+  vi.mocked(sessionsApi.approve).mockResolvedValue(
+    {} as Awaited<ReturnType<typeof sessionsApi.approve>>,
+  );
+});
+
+afterEach(() => {
+  resetLocalElicitationResolutionsForTests();
+  vi.mocked(viewport.useIsMobileViewport).mockReturnValue(false);
+});
+
+describe("SpacePendingInputPopover", () => {
+  it("shows the session's own card for each waiting prompt, in order", () => {
+    renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"], ["eli_2", "Then prod?"]));
+
+    const popover = screen.getByTestId("space-pending-input-popover");
+    expect(popover).toHaveAttribute("aria-label", "Answer Deploy check");
+    const text = popover.textContent ?? "";
+    expect(text.indexOf("Deploy to staging?")).toBeGreaterThanOrEqual(0);
+    expect(text.indexOf("Then prod?")).toBeGreaterThan(text.indexOf("Deploy to staging?"));
+  });
+
+  it("answers through the Inbox's path, which every count reads at once", async () => {
+    renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
+
+    fireEvent.click(await screen.findByRole("button", { name: /^(Accept|Approve|Allow)/ }));
+
+    await waitFor(() =>
+      expect(sessionsApi.approve).toHaveBeenCalledWith(
+        "sess_1",
+        "eli_1",
+        expect.objectContaining({ action: "accept" }),
+      ),
+    );
+    // The local overlay holds the answer, so the sidebar, the Inbox and the space drop it now.
+    await waitFor(() => expect(screen.getByTestId("answered")).toHaveTextContent("eli_1"));
+  });
+
+  it("closes on Escape, the close button and a click outside it", () => {
+    const { onClose } = renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
+
+    fireEvent.keyDown(screen.getByTestId("space-pending-input-popover"), { key: "Escape" });
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    fireEvent.pointerDown(document.body);
+
+    expect(onClose).toHaveBeenCalledTimes(3);
+  });
+
+  it("is a sheet along the bottom on a phone", () => {
+    vi.mocked(viewport.useIsMobileViewport).mockReturnValue(true);
+    renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
+
+    const popover = screen.getByTestId("space-pending-input-popover");
+    expect(popover.className).toContain("fixed");
+    expect(popover.className).toContain("bottom-0");
+    expect(popover.style.left).toBe("");
+  });
+});

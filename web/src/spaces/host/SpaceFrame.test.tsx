@@ -23,6 +23,15 @@ import {
 } from "./spaceWatchCache";
 import { resetSpaceComposerDock, useSpaceComposerDock } from "@/lib/spaceComposerDock";
 import { useSpaceComposerQuotes, type SpaceComposerQuote } from "@/lib/spaceComposerQuotes";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { Conversation } from "@/hooks/useConversations";
+import { SidebarDataContext } from "@/hooks/useSidebarData";
+import * as sessionsApi from "@/lib/sessionsApi";
+
+vi.mock("@/lib/sessionsApi", async (importActual) => ({
+  ...(await importActual<typeof sessionsApi>()),
+  getSession: vi.fn(),
+}));
 
 // The New automation form needs the server's agents and hosts; here it only shows its draft.
 vi.mock("../ui/CreateSpaceAutomationDialog", () => ({
@@ -680,6 +689,146 @@ describe("SpaceFrame", () => {
       list("r2");
       await waitFor(() => expect(responseFor("r2")).toMatchObject({ ok: false }));
       expect(fetchMock).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("the viewer's sessions waiting for input", () => {
+    beforeEach(() => {
+      // The page has transient activation, as after any click in Omnigent.
+      Object.defineProperty(navigator, "userActivation", {
+        value: { isActive: true },
+        configurable: true,
+      });
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [
+          {
+            elicitation_id: "eli_1",
+            params: { message: "Deploy to staging?", mode: "form", requested_schema: {} },
+          },
+        ],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    });
+    afterEach(() => {
+      Reflect.deleteProperty(navigator, "userActivation");
+    });
+
+    const waitingRow = (count: number) =>
+      ({
+        id: "sess_1",
+        title: "Deploy check",
+        updated_at: 1_700_000_000,
+        created_at: 1_700_000_000,
+        pending_elicitations_count: count,
+      }) as Conversation;
+
+    function connectWithPendingInput() {
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      // The Inbox's rows: the server still counts the prompt while an answer is in flight.
+      const sidebars = [0, 1].map(
+        (count) => ({ inboxRows: [waitingRow(count)], serverInboxRows: [waitingRow(1)] }) as never,
+      );
+      const tree = (count: 0 | 1) => (
+        <QueryClientProvider client={queryClient}>
+          <SidebarDataContext.Provider value={sidebars[count]}>
+            <MemoryRouter>
+              <SpaceFrame
+                app={APP}
+                content={{ ...CONTENT, capabilities: ["data.read", "sessions.read"] }}
+                onRevisionChanged={() => {}}
+              />
+            </MemoryRouter>
+          </SidebarDataContext.Provider>
+        </QueryClientProvider>
+      );
+      const view = render(tree(1));
+      const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+      const frameWindow = frame.contentWindow as Window;
+      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+      greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+      const port = FakeMessageChannel.created[0].port1;
+      const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+      const call = (id: string, method: string, params: Record<string, unknown>) =>
+        act(() => {
+          onMessage(
+            new MessageEvent("message", {
+              data: { v: 1, kind: "request", id, method, params, deadlineMs: 5_000 },
+            }),
+          );
+        });
+      const posted = () =>
+        port.postMessage.mock.calls.map(
+          ([message]) => message as { kind: string; id?: string; event?: string },
+        );
+      const responseFor = (id: string) =>
+        posted().find((message) => message.kind === "response" && message.id === id);
+      const eventsOf = (event: string) => posted().filter((message) => message.event === event);
+      return {
+        frame,
+        call,
+        responseFor,
+        eventsOf,
+        setWaiting: (count: 0 | 1) => view.rerender(tree(count)),
+      };
+    }
+
+    it("says which sessions wait once the viewer allows it, and shows one's own card after a click", async () => {
+      const { frame, call, responseFor, eventsOf, setWaiting } = connectWithPendingInput();
+
+      call("p1", "sessions.v1.pendingInput", { subscribe: true });
+      fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+      await waitFor(() =>
+        expect(responseFor("p1")).toMatchObject({
+          ok: true,
+          result: {
+            items: [{ sessionId: "sess_1", kind: "permission", count: 1, since: 1_700_000_000 }],
+          },
+        }),
+      );
+      // Only which session and what kind: nothing of the prompt reaches the frame.
+      expect(JSON.stringify(responseFor("p1"))).not.toContain("Deploy to staging?");
+
+      act(() => frame.focus());
+      call("s1", "sessions.v1.showPendingInput", {
+        sessionId: "sess_1",
+        rect: { x: 10, y: 10, width: 40, height: 20 },
+      });
+      await waitFor(() => expect(responseFor("s1")).toMatchObject({ ok: true }));
+      const popover = await screen.findByTestId("space-pending-input-popover");
+      expect(popover).toHaveTextContent("Deploy to staging?");
+      expect(JSON.stringify(responseFor("s1"))).not.toContain("Deploy to staging?");
+      const token = (responseFor("s1") as unknown as { result: { token: string } }).result.token;
+
+      // Answered anywhere (its count drops): the card closes and the frame hears both.
+      setWaiting(0);
+      await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+        expect.objectContaining({ token, answered: true }),
+      ]);
+      expect(eventsOf("sessions.pendingInput")).toEqual([expect.objectContaining({ items: [] })]);
+    });
+
+    it("refuses to show a session that isn't waiting, or without a click in the space", async () => {
+      const { frame, call, responseFor, setWaiting } = connectWithPendingInput();
+      call("p1", "sessions.v1.pendingInput", {});
+      fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+      await waitFor(() => expect(responseFor("p1")).toMatchObject({ ok: true }));
+      const rect = { x: 0, y: 0, width: 1, height: 1 };
+
+      call("s1", "sessions.v1.showPendingInput", { sessionId: "sess_1", rect });
+      await waitFor(() =>
+        expect(responseFor("s1")).toMatchObject({
+          ok: false,
+          error: { code: "PERMISSION_DENIED" },
+        }),
+      );
+
+      setWaiting(0);
+      act(() => frame.focus());
+      call("s2", "sessions.v1.showPendingInput", { sessionId: "sess_1", rect });
+      await waitFor(() =>
+        expect(responseFor("s2")).toMatchObject({ ok: false, error: { code: "NOT_FOUND" } }),
+      );
+      expect(screen.queryByTestId("space-pending-input-popover")).toBeNull();
     });
   });
 

@@ -103,6 +103,7 @@ function startRadar({
   delivery = "sent",
   allowErrors = false,
   listSessions = () => Promise.resolve({ items: [] }),
+  pendingInput = false,
 }: {
   html?: string;
   preview?: boolean;
@@ -114,7 +115,15 @@ function startRadar({
   allowErrors?: boolean;
   /** The viewer's session list, one page per call, as the host answers sessions.v1.list. */
   listSessions?: (params: { limit?: number; after?: string }) => Promise<unknown>;
+  /** Whether the host reports the sessions waiting for the viewer's answer. */
+  pendingInput?: boolean;
 } = {}) {
+  // The SDK's pending-input listeners and the answer UIs the page asked Omnigent to show.
+  const pendingListeners = new Set<(items: unknown[]) => void>();
+  const shown: { sessionId: string; anchor: Element }[] = [];
+  const setPendingInput = (items: unknown[]) => {
+    for (const listener of pendingListeners) listener(items);
+  };
   const { listeners, writes, pages, failing, collection } = recordingCollections();
   let actionListener: Listener | null = null;
   const requests: { action: string; params: unknown }[] = [];
@@ -138,7 +147,22 @@ function startRadar({
     can: (requirement: string) => (requirement === "write" ? canWrite : canAct),
     ui: { colorScheme: "light" },
     data: { collection },
-    sessions: { canList: true, list: listSessions },
+    sessions: {
+      canList: true,
+      list: listSessions,
+      ...(pendingInput
+        ? {
+            onPendingInputChange: (listener: (items: unknown[]) => void) => {
+              pendingListeners.add(listener);
+              return () => pendingListeners.delete(listener);
+            },
+            showPendingInput: (sessionId: string, options: { anchor: Element }) => {
+              shown.push({ sessionId, anchor: options.anchor });
+              return Promise.resolve({ answered: true });
+            },
+          }
+        : {}),
+    },
     navigation: {
       openSession: () => Promise.resolve({ opened: true }),
       newAutomation: (params: unknown) => {
@@ -179,6 +203,9 @@ function startRadar({
     reports,
     requests,
     automations,
+    setPendingInput,
+    pendingListenerCount: () => pendingListeners.size,
+    shown,
     ready: () => listeners.radar !== undefined,
   };
 }
@@ -1118,10 +1145,42 @@ describe("where was I tasks", () => {
       ],
       nextCursor: null,
     });
-    await waitFor(() => expect(link()?.getAttribute("title")).toBe("Needs your input"));
+    await waitFor(() => expect(link()?.getAttribute("title")).toBe("Awaiting response"));
     expect(link()?.querySelector(".live-dot")?.getAttribute("data-live")).toBe("needs_input");
-    expect(card()?.textContent).toContain("Needs your input");
+    expect(card()?.textContent).toContain("Awaiting response");
     expect(card()?.querySelector(".live-dot")?.getAttribute("data-live")).toBe("needs_input");
+  });
+
+  it("shows Awaiting response with Answer while Omnigent says a session waits, and Answer asks Omnigent to show it", async () => {
+    const { emit, ready, setPendingInput, pendingListenerCount, shown } = startRadar({
+      pendingInput: true,
+      // The poll still says it needs input after the answer; Omnigent's report wins.
+      listSessions: () =>
+        Promise.resolve({ items: [{ id: "s1", status: "idle", needsInput: true }] }),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("radar", [{ id: "current", version: "v1", value: RADAR }]);
+    await waitFor(() => expect(button("Show live status")).toBeDefined());
+    const card = () => document.querySelector('.session[data-omnigent-label="Ramp checkout flag"]');
+    expect(card()?.querySelector("button.answer")).toBeNull();
+
+    button("Show live status")?.click();
+    await waitFor(() => expect(pendingListenerCount()).toBe(1));
+    setPendingInput([{ sessionId: "s1", kind: "question", count: 1, since: 1 }]);
+    await waitFor(() => expect(card()?.textContent).toContain("Awaiting response"));
+    const answer = card()?.querySelector("button.answer") as HTMLButtonElement;
+    expect(answer.textContent).toBe("Answer");
+    answer.click();
+    expect(shown).toEqual([{ sessionId: "s1", anchor: answer }]);
+
+    // Answered anywhere: Omnigent's next report drops it at once, ahead of the next poll.
+    setPendingInput([]);
+    await waitFor(() => expect(card()?.querySelector("button.answer")).toBeNull());
+    expect(card()?.textContent).not.toContain("Awaiting response");
+
+    // Turning live status off stops listening.
+    button("Live status on")?.click();
+    await waitFor(() => expect(pendingListenerCount()).toBe(0));
   });
 
   it("names where a next step sits on its task's track", async () => {

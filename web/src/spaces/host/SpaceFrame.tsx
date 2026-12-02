@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 
 import { SelectionPopupActions } from "@/components/chat/SelectionPopup";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
@@ -12,9 +20,13 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { useAutomationsEnabled } from "@/hooks/useConversations";
+import { usePendingApprovalItems } from "@/components/approvals/pendingApprovals";
+import { useAutomationsEnabled, type Conversation } from "@/hooks/useConversations";
+import { SidebarDataContext } from "@/hooks/useSidebarData";
 import { withBasePath } from "@/lib/basePath";
 import { getOmnigentSpaceFrame } from "@/lib/host";
+import type { InboxItem } from "@/lib/inbox";
+import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { randomUUID } from "@/lib/randomUUID";
 import { useNavigate, useRebasePath } from "@/lib/routing";
 import {
@@ -28,6 +40,7 @@ import type {
   SpaceActionRequest,
   SpaceBridge,
   SpacePageRequest,
+  SpacePendingInputShowRequest,
   SpaceSelection,
 } from "./spaceBridge";
 import { BridgeError, startSpaceBridge } from "./spaceBridge";
@@ -39,6 +52,8 @@ import {
   spaceSessionUrl,
 } from "./spacePages";
 import { createPreviewRpc } from "./previewRpc";
+import { spacePendingInputItems } from "./spacePendingInput";
+import { SpacePendingInputPopover } from "./SpacePendingInputPopover";
 import { SpaceComposerPopover } from "./SpaceComposerPopover";
 import {
   CreateSpaceAutomationDialog,
@@ -182,6 +197,60 @@ export interface SpaceFrameProps {
 interface PendingConfirmation {
   resolve: (allowed: boolean) => void;
 }
+
+/** A session's answer UI the frame asked to show, named by the token the frame got back. */
+interface ShownPendingInput {
+  token: string;
+  sessionId: string;
+  rect: SpacePendingInputShowRequest["rect"];
+}
+
+const NO_ROWS: Conversation[] = [];
+
+/** The waiting prompts behind the frame's sessions waiting for input, as their snapshots hold them. */
+interface PendingApprovalsState {
+  items: InboxItem[];
+  /** Whether a snapshot is still loading, so a session's kind may not be known yet. */
+  loading: boolean;
+  /** Changes when the snapshots refetch. */
+  versionKey: string;
+  /** False until the snapshots' first report. */
+  reported: boolean;
+}
+
+const NO_PENDING_APPROVALS: PendingApprovalsState = {
+  items: [],
+  loading: false,
+  versionKey: "",
+  reported: false,
+};
+
+/**
+ * Fetches the waiting prompts of `rows` the way the Inbox does and reports them. Mounted only once
+ * the frame asked about pending input and the viewer allowed it.
+ */
+function PendingApprovalsSource({
+  rows,
+  onChange,
+}: {
+  rows: Conversation[];
+  onChange: (state: PendingApprovalsState) => void;
+}) {
+  const { items, snapshotQueries } = usePendingApprovalItems(rows);
+  // A snapshot with no data yet, neither loaded nor failed.
+  const loading = snapshotQueries.some((query) => query.isPending);
+  const versionKey = snapshotQueries.map((query) => query.dataUpdatedAt ?? 0).join(",");
+  const itemsKey = items.map((item) => item.elicitation.elicitationId).join(",");
+  const latest = useRef(items);
+  latest.current = items;
+  useEffect(() => {
+    onChange({ items: latest.current, loading, versionKey, reported: true });
+  }, [itemsKey, loading, onChange, versionKey]);
+  useEffect(() => () => onChange(NO_PENDING_APPROVALS), [onChange]);
+  return null;
+}
+// How long a read of the sessions waiting for input waits for their prompts' kinds to load.
+const PENDING_INPUT_KINDS_WAIT_MS = 5_000;
 
 interface FrameMount {
   frameId: string;
@@ -394,20 +463,127 @@ export function SpaceFrame({
     return items.map((item) => ({ ...item }));
   }, []);
 
+  // A space that can read sessions and write shared data could copy what it learns about the
+  // viewer's sessions where its author can read them, so the viewer decides first.
+  const askSessionsAccess = useCallback(() => {
+    sessionsAccessRef.current ??= new Promise<boolean>((resolve) => {
+      setSessionsAccess({ resolve });
+    });
+    return sessionsAccessRef.current;
+  }, []);
+
   const listSessions = useCallback(
     async (request: SpaceSessionListRequest, signal: AbortSignal) => {
-      // A space that can read sessions and write shared data could copy the viewer's session
-      // titles where its author can read them, so the viewer decides first.
-      sessionsAccessRef.current ??= new Promise<boolean>((resolve) => {
-        setSessionsAccess({ resolve });
-      });
-      if (!(await sessionsAccessRef.current)) {
+      if (!(await askSessionsAccess())) {
         return null;
       }
       return listViewerSessions(request, signal);
     },
+    [askSessionsAccess],
+  );
+
+  // The viewer's sessions waiting for their answer: the Inbox's rows, with answers in flight
+  // already subtracted, and their prompts once the frame has asked and the viewer allowed it.
+  const sidebar = useContext(SidebarDataContext);
+  const [pendingInputActive, setPendingInputActive] = useState(false);
+  const [pendingApprovals, setPendingApprovals] =
+    useState<PendingApprovalsState>(NO_PENDING_APPROVALS);
+  const pendingRows = sidebar?.inboxRows ?? NO_ROWS;
+  const pendingInputItems = spacePendingInputItems(pendingRows, pendingApprovals.items);
+  const pendingInputKey = JSON.stringify(pendingInputItems);
+  const pendingKindsLoading = !pendingApprovals.reported || pendingApprovals.loading;
+  const snapshotVersionKey = pendingApprovals.versionKey;
+  const pendingLatestRef = useRef({ items: pendingInputItems, rows: pendingRows, sidebar });
+  pendingLatestRef.current = { items: pendingInputItems, rows: pendingRows, sidebar };
+  const kindsWaitersRef = useRef<(() => void)[]>([]);
+  useEffect(() => {
+    if (!pendingInputActive || pendingKindsLoading) return;
+    const waiters = kindsWaitersRef.current;
+    kindsWaitersRef.current = [];
+    for (const resolve of waiters) resolve();
+  });
+  useEffect(() => {
+    if (pendingInputActive) bridgeRef.current?.setPendingInput(pendingLatestRef.current.items);
+  }, [pendingInputActive, pendingInputKey]);
+
+  const sessionWaits = useCallback(
+    (waitingSessionId: string) =>
+      pendingLatestRef.current.rows.some(
+        (row) => row.id === waitingSessionId && (row.pending_elicitations_count ?? 0) > 0,
+      ),
     [],
   );
+
+  const readPendingInput = useCallback(
+    async (signal: AbortSignal) => {
+      if (!pendingLatestRef.current.sidebar) {
+        throw new BridgeError("UNSUPPORTED", "This page cannot say which sessions need input.");
+      }
+      if (!(await askSessionsAccess())) {
+        return null;
+      }
+      setPendingInputActive(true);
+      // Wait briefly for the prompts' kinds; a slow snapshot leaves its session's kind "other".
+      await new Promise<void>((resolve) => {
+        const timer = window.setTimeout(resolve, PENDING_INPUT_KINDS_WAIT_MS);
+        const done = () => {
+          window.clearTimeout(timer);
+          resolve();
+        };
+        signal.addEventListener("abort", done, { once: true });
+        kindsWaitersRef.current.push(done);
+      });
+      return pendingLatestRef.current.items;
+    },
+    [askSessionsAccess],
+  );
+
+  const [shownPendingInput, setShownPendingInput] = useState<ShownPendingInput | null>(null);
+  const shownPendingInputRef = useRef<ShownPendingInput | null>(null);
+  const closePendingInput = useCallback(() => {
+    const shown = shownPendingInputRef.current;
+    if (!shown) return;
+    shownPendingInputRef.current = null;
+    setShownPendingInput(null);
+    bridgeRef.current?.pendingInputClosed(shown.token, !sessionWaits(shown.sessionId));
+  }, [sessionWaits]);
+
+  const showPendingInput = useCallback(
+    async (request: SpacePendingInputShowRequest) => {
+      // Like actions and navigation, it opens only right after a click inside the space.
+      if (!claimGesture()) {
+        throw new BridgeError(
+          "PERMISSION_DENIED",
+          "Omnigent shows a session's input only right after a click in the space.",
+        );
+      }
+      if (!pendingLatestRef.current.sidebar) {
+        throw new BridgeError("UNSUPPORTED", "This page cannot show a session's input.");
+      }
+      if (!(await askSessionsAccess())) {
+        throw new BridgeError(
+          "PERMISSION_DENIED",
+          "The viewer did not allow this space to see their sessions.",
+        );
+      }
+      setPendingInputActive(true);
+      if (!sessionWaits(request.sessionId)) {
+        throw new BridgeError("NOT_FOUND", "That session isn't waiting for an answer.");
+      }
+      closePendingInput();
+      const shown = { token: randomUUID(), sessionId: request.sessionId, rect: request.rect };
+      shownPendingInputRef.current = shown;
+      setShownPendingInput(shown);
+      return { token: shown.token };
+    },
+    [askSessionsAccess, claimGesture, closePendingInput, sessionWaits],
+  );
+
+  // Answered here or anywhere else, the session stops waiting and its answer UI closes.
+  const shownSessionWaits = shownPendingInput !== null && sessionWaits(shownPendingInput.sessionId);
+  useEffect(() => {
+    if (shownPendingInput !== null && !shownSessionWaits) closePendingInput();
+  }, [closePendingInput, shownPendingInput, shownSessionWaits]);
 
   const settleSessionsAccess = useCallback((allowed: boolean) => {
     setSessionsAccess((pending) => {
@@ -419,6 +595,8 @@ export function SpaceFrame({
   const connect = useCallback(
     (frameWindow: Window) => {
       handshakeDoneRef.current = true;
+      // A new document starts without the answer UI the last one opened.
+      closePendingInput();
       bridgeRef.current?.dispose();
       const latest = latestRef.current;
       const context: SpaceInitContext = {
@@ -487,6 +665,7 @@ export function SpaceFrame({
         actionProgress: preview ? async () => [] : actionProgress,
         onSelection: preview ? undefined : showSelection,
         listSessions: preview ? undefined : listSessions,
+        pendingInput: preview ? undefined : { read: readPendingInput, show: showPendingInput },
         onRevisionChanged: () => latestRef.current.onRevisionChanged(),
         onClosed: (reason) => {
           if (reason === "protocol_violations") {
@@ -507,12 +686,15 @@ export function SpaceFrame({
     },
     [
       actionProgress,
+      closePendingInput,
       listSessions,
       mount,
       openPage,
       preview,
       previewRpc,
+      readPendingInput,
       requestAction,
+      showPendingInput,
       showSelection,
     ],
   );
@@ -546,6 +728,7 @@ export function SpaceFrame({
         // The reloaded space asks again before it reads the viewer's sessions.
         sessionsAccessRef.current = null;
         setSessionsAccess(null);
+        closePendingInput();
         setClosedReason("navigated");
         return;
       }
@@ -553,7 +736,7 @@ export function SpaceFrame({
         handleFrameMessage(pendingHelloRef.current);
       }
     },
-    [handleFrameMessage],
+    [closePendingInput, handleFrameMessage],
   );
 
   // The frame shows its actions as waiting while the viewer's space session is being created.
@@ -605,6 +788,19 @@ export function SpaceFrame({
     <div className="relative flex min-h-[480px] flex-1 flex-col">
       {sessionId !== undefined && !preview && (
         <SpaceComposerPopover spaceId={app.id} sessionId={sessionId} areaRef={frameHostRef} />
+      )}
+      {pendingInputActive && !preview && sidebar && (
+        <PendingApprovalsSource rows={sidebar.serverInboxRows} onChange={setPendingApprovals} />
+      )}
+      {shownPendingInput && (
+        <ShownPendingInputPopover
+          shown={shownPendingInput}
+          rows={pendingRows}
+          items={pendingApprovals.items}
+          snapshotVersionKey={snapshotVersionKey}
+          areaRef={frameHostRef}
+          onClose={closePendingInput}
+        />
       )}
       {popupPosition && (
         <SelectionPopupActions
@@ -707,5 +903,35 @@ export function SpaceFrame({
         </DialogContent>
       </Dialog>
     </div>
+  );
+}
+
+/** The answer UI for the session the frame named, with its title and waiting prompts. */
+function ShownPendingInputPopover({
+  shown,
+  rows,
+  items,
+  snapshotVersionKey,
+  areaRef,
+  onClose,
+}: {
+  shown: ShownPendingInput;
+  rows: Conversation[];
+  items: InboxItem[];
+  snapshotVersionKey: string;
+  areaRef: RefObject<HTMLElement | null>;
+  onClose: () => void;
+}) {
+  const row = rows.find((candidate) => candidate.id === shown.sessionId);
+  return (
+    <SpacePendingInputPopover
+      key={shown.token}
+      title={row ? conversationDisplayLabel(row) : "Session"}
+      items={items.filter((item) => item.row.id === shown.sessionId)}
+      snapshotVersionKey={snapshotVersionKey}
+      anchor={shown.rect}
+      areaRef={areaRef}
+      onClose={onClose}
+    />
   );
 }

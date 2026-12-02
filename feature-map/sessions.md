@@ -458,6 +458,12 @@ the header menu), and each place is a separate entry point.
   defaults, never the original's data. A space that asks to
   read the viewer's sessions waits for **Allow** / **Don’t allow** first; a space
   that navigated itself stops with **Reload space**, after which it asks again.
+  With that allowed, a space can show which of the viewer's sessions wait for an answer
+  (the ones the Inbox lists under Awaiting response). Its **Answer** button opens the
+  session's own question or approval card in a popover beside it (a sheet along the bottom
+  on a phone); answering there updates the session, the Inbox and the space at once, and an
+  answer given elsewhere closes the popover. Where was I shows **Awaiting response** and
+  **Answer** on its session cards while live status is on.
   The Space page lists the viewer's spaces and, with sharing, a **Shared with you** section
   (where the server can't list shares, the shared spaces the viewer has opened); each
   row's **⋯** menu has **Rename**, **Pin to sidebar** / **Unpin from sidebar** and

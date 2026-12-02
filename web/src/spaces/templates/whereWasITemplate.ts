@@ -496,7 +496,7 @@ ${SPACE_KIT_HELPERS}
     finished_unreported: 'Stopped before it reported',
     interrupted: 'Stopped before it finished',
   };
-  var LIVE_TEXT = { running: 'Running', needs_input: 'Needs your input', waiting: 'Waiting', failed: 'Failed', idle: 'Idle', done: 'Finished', unchecked: 'Not checked yet' };
+  var LIVE_TEXT = { running: 'Running', needs_input: 'Awaiting response', waiting: 'Waiting', failed: 'Failed', idle: 'Idle', done: 'Finished', unchecked: 'Not checked yet' };
   // Next up shows a step only when the session's estimate that the viewer clicks it reaches its
   // pattern's bar. A shown step nobody clicked or hid within IGNORED_MS counts as ignored.
   var DEFAULT_BAR = 0.7;
@@ -542,7 +542,9 @@ ${SPACE_KIT_HELPERS}
   // stopped, so a long list is covered over several polls. seen holds the walk in
   // progress, last the previous complete walk; a session in neither is not checked yet.
   var LIVE_PAGES_PER_POLL = 3;
-  var live = { on: false, timer: null, seen: dict(), last: dict(), cursor: null, polling: false, error: '' };
+  // pending: the sessions waiting for the viewer's answer, kept current by Omnigent while live
+  // status is on (null until it first reports); stopPending ends that.
+  var live = { on: false, timer: null, seen: dict(), last: dict(), cursor: null, polling: false, error: '', pending: null, stopPending: null };
   var renderQueued = false;
   var viewDirty = true;
   var previewSeeded = false;
@@ -994,9 +996,12 @@ ${SPACE_KIT_HELPERS}
     live.last = dict();
     live.cursor = null;
     live.walk = (live.walk || 0) + 1;
+    if (live.stopPending) { live.stopPending(); live.stopPending = null; }
+    live.pending = null;
     if (on) {
       pollLive();
       live.timer = setInterval(pollLive, 20000);
+      watchPendingInput();
     }
     schedule();
   }
@@ -1039,6 +1044,20 @@ ${SPACE_KIT_HELPERS}
       });
     })(live.cursor);
   }
+  // Which sessions wait for the viewer's answer, as Omnigent reports them the moment that changes
+  // (an answer given here, in the session or in the Inbox), between the slower polls.
+  function watchPendingInput() {
+    if (!client.sessions.onPendingInputChange) return;
+    live.stopPending = client.sessions.onPendingInputChange(function (items) {
+      var pending = dict();
+      (items || []).forEach(function (item) { if (item && typeof item.sessionId === 'string') pending[item.sessionId] = item; });
+      live.pending = pending;
+      schedule();
+    }, function () {
+      // Without it, the polls still say which sessions need input.
+      live.stopPending = null;
+    });
+  }
   // What the live poll last saw of a session, with when, or null when it hasn't seen it.
   function liveSeen(sessionId) {
     if (!live.on) return null;
@@ -1050,10 +1069,12 @@ ${SPACE_KIT_HELPERS}
   // and the poll hasn't reached it, and the scan's saved status with live status off.
   function liveState(sessionId, captured) {
     if (!live.on) return captured || '';
+    if (live.pending && owns(live.pending, sessionId)) return 'needs_input';
     var seen = liveSeen(sessionId);
     if (!seen) return 'unchecked';
     var session = seen.session;
-    if (session.needsInput) return 'needs_input';
+    // Once Omnigent reports what waits for the viewer, a poll's older reading doesn't override it.
+    if (session.needsInput && !live.pending) return 'needs_input';
     if (session.status === 'running' || session.backgroundWork) return 'running';
     return session.status;
   }
@@ -1249,6 +1270,17 @@ ${SPACE_KIT_HELPERS}
     return el('div', { class: 'next-item', id: 'next-' + step.id, 'data-nudge': step.nudge || null, 'data-omnigent-ref': ref('steps/' + step.id), 'data-omnigent-label': step.label }, children);
   }
 
+  // Answer, for a session waiting for the viewer: Omnigent shows the session's own question or
+  // approval beside the button and takes the answer there. Empty when there's nothing to answer.
+  function answerButton(sessionId) {
+    if (preview || liveState(sessionId) !== 'needs_input' || !client.sessions.showPendingInput) return document.createDocumentFragment();
+    return el('button', { type: 'button', class: 'link-button answer', text: 'Answer', on: { click: function (event) {
+      client.sessions.showPendingInput(sessionId, { anchor: event.currentTarget }).then(function () { schedule(); }, function (error) {
+        notice('Could not show what it asks: ' + message(error), 'error');
+      });
+    } } });
+  }
+
   // A session worth watching: a link with its live status, its reason and its journal outcome.
   function sessionCard(session) {
     var state = liveState(session.id, session.status);
@@ -1266,6 +1298,7 @@ ${SPACE_KIT_HELPERS}
         el('span', { text: session.title || 'Untitled session' }),
       ]),
       meta.length ? el('div', { class: 'session-meta', text: meta.join(' · ') }) : null,
+      state === 'needs_input' ? answerButton(session.id) : null,
       session.outcome ? el('div', { class: 'session-meta', text: session.outcome }) : null,
       steps.length ? el('div', { class: 'steps-bar', 'aria-hidden': 'true' }, steps.map(function (step) { return el('i', { 'data-s': step.status, title: step.step + ': ' + step.status }); })) : null,
     ]);
@@ -1319,7 +1352,7 @@ ${SPACE_KIT_HELPERS}
     openSteps: openSteps, laterSteps: laterSteps, sure: sure, patternOf: patternOf, hitRatio: hitRatio,
     ordered: ordered, stepState: stepState, requestStep: requestStep,
     stepButton: stepButton, stepCard: stepCard, sessionCard: sessionCard, sessionTitle: sessionTitle,
-    openSession: openSession, liveState: liveState, ref: ref, rerender: function () { schedule(); },
+    openSession: openSession, liveState: liveState, answerButton: answerButton, ref: ref, rerender: function () { schedule(); },
     calm: calm, canAct: false, canWrite: false, preview: false,
   };
   function syncKit() { kit.canAct = canAct; kit.canWrite = canWrite; kit.preview = preview; }
@@ -1969,8 +2002,10 @@ waits on or blocks; taskSessions(task) is one element with its sessions, session
 same sessions as data, and sessionLink(session) a short link with live status;
 dependents(task) are the tasks waiting on it; stepButton(task, step) is a next step that runs
 and shows its progress; stepCard(task, step) adds its reason, evidence and a way to hide it;
-sessionCard(session) is a session with its live status and journal outcome; liveState(id,
-saved) is a session's state, unchecked until live status has read it; openSession(id);
+sessionCard(session) is a session with its live status and journal outcome, with Answer while
+it waits for the viewer; liveState(id, saved) is a session's state, unchecked until live status
+has read it; answerButton(id) is Answer for a session waiting for the viewer (Omnigent shows
+the session's own question or approval beside it), empty otherwise; openSession(id);
 openSteps(task) are the steps sure enough to show (confidence at or above their pattern's bar)
 that the viewer has not hidden; laterSteps(task) are those Next up does not show already: draw
 only these as buttons; sure(step); patternOf(step) is its pattern or null; ordered(tasks) puts
