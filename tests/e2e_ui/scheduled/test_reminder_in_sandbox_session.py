@@ -33,6 +33,7 @@ from playwright.sync_api import Page, expect
 from tests._helpers.polling import poll_until
 from tests.e2e_ui.conftest import _find_free_port, configure_mock_llm, set_fallback_mock_llm
 from tests.e2e_ui.start_session._managed_replica_server import terminate
+from tests.e2e_ui.start_session.test_managed_first_message_routing import _persisted_messages
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _AGENT = "reminder_probe"
@@ -217,19 +218,6 @@ def _reminder_output(rig: _Rig, session_id: str) -> str:
     return outputs[0]
 
 
-def _messages(snapshot: dict[str, Any], role: str, text: str) -> list[dict[str, Any]]:
-    return [
-        item
-        for item in snapshot["items"]
-        if item.get("data", {}).get("role") == role
-        and any(
-            text in block.get("text", "")
-            for block in item["data"].get("content", [])
-            if block.get("type") in {"input_text", "output_text", "text"}
-        )
-    ]
-
-
 @pytest.mark.timeout(480)
 def test_a_reminder_set_in_a_sandbox_session_wakes_that_sandbox(
     reminder_rig: _Rig, mock_llm_server_url: str, page: Page
@@ -329,8 +317,8 @@ def test_a_reminder_set_in_a_sandbox_session_wakes_that_sandbox(
     # The stopped sandbox started again: its host is back, with a new runner.
     assert _get(f"{rig.server}/v1/hosts/{sandbox}")["status"] == "online"
     assert snapshot["runner_id"] not in (None, first_runner), snapshot["runner_id"]
-    assert len(_messages(snapshot, "user", message)) == 1
-    assert len(_messages(snapshot, "assistant", fired_reply)) == 1
+    assert len(_persisted_messages(snapshot, "user", message)) == 1
+    assert len(_persisted_messages(snapshot, "assistant", fired_reply)) == 1
     sessions = httpx.get(
         f"{rig.server}/v1/sessions", params={"visibility": "all"}, timeout=10, trust_env=False
     ).json()["data"]

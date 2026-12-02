@@ -205,6 +205,10 @@ _SESSION_BOUND_FIELDS = frozenset(
 )
 # Where a task runs. An update that changes one moves a reminder off its session's sandbox.
 _PLACEMENT_FIELDS = frozenset({"execution_target", "host_id", "workspace", "base_branch"})
+_UNKEYED_SANDBOX_REMINDER_MSG = (
+    "Reminders can't be set in this session on this server: its sandbox doesn't route by "
+    "its own host, so a reminder's run couldn't reach it."
+)
 _SESSION_SANDBOX_REMINDER_MSG = (
     "This reminder runs in its session's sandbox, so it must stay a one-time reminder "
     "for that session: an automation can't continue a session in a sandbox it didn't "
@@ -1118,6 +1122,10 @@ def create_scheduled_tasks_router(
 
         ``None`` for any other task, a reminder that pins its own target, host or
         workspace, or a session the owner does not own or that runs outside a sandbox.
+
+        :raises OmnigentError: On a deployment that shards hosts by id, for a sandbox
+            that doesn't route by its own id: the reminder's run is claimed by the
+            replica owning that id, which the sandbox may not connect to.
         """
         if (
             body.kind != "reminder"
@@ -1140,7 +1148,14 @@ def create_scheduled_tasks_router(
         if conv is None or conv.host_id is None or host_store is None:
             return None
         host = await asyncio.to_thread(host_store.get_host, conv.host_id)
-        return conv.host_id if host is not None and host.sandbox_provider is not None else None
+        if host is None or host.sandbox_provider is None:
+            return None
+        from omnigent.server.managed_hosts import host_slice_key_enabled
+        from omnigent.server.routes._host_launch import _deployment_is_sharded
+
+        if _deployment_is_sharded() and not host_slice_key_enabled(conv.labels, conv.host_id):
+            raise OmnigentError(_UNKEYED_SANDBOX_REMINDER_MSG, code=ErrorCode.INVALID_INPUT)
+        return conv.host_id
 
     def _require_mcp_services_fit_session(
         request: Request, session: Conversation, services: tuple[str, ...]

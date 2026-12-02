@@ -2417,6 +2417,56 @@ async def test_recovery_never_tears_down_a_continue_tasks_shared_sandbox(
     terminate.assert_not_awaited()
 
 
+@pytest.mark.parametrize("state", ["session deleted", "launch failed", "nothing delivered"])
+async def test_recovery_never_tears_down_the_sandbox_a_reminder_runs_in(
+    store, monkeypatch, state
+) -> None:
+    """The sandbox is the reminder's session's, not one the reminder started."""
+    from omnigent.server import managed_hosts
+
+    terminate = AsyncMock()
+    monkeypatch.setattr(managed_hosts, "terminate_managed_host", terminate)
+    sandbox = uuid.uuid5(uuid.NAMESPACE_DNS, "session sandbox").hex
+    created = store.create(
+        uuid.uuid4().hex,
+        "Reminder: check CI",
+        "check CI",
+        "FREQ=HOURLY;COUNT=1",
+        None,
+        _AGENT_ID,
+        "UTC",
+        execution_target="managed_sandbox",
+        host_id=sandbox,
+        session_mode="continue",
+        session_id=_CONV_ID,
+        kind="reminder",
+    )
+    task = store.get(created.id)
+    run = _expired_run(task, prompt_dispatch="started")
+    assert run.host_id == sandbox
+    labels = {STARTUP_LABEL: "failed"} if state == "launch failed" else {}
+    conversations = _RecoveryConversationStore(
+        None
+        if state == "session deleted"
+        else _FakeConversation(id=_CONV_ID, agent_id=_AGENT_ID, host_id=sandbox, labels=labels)
+    )
+    executor = ClaimedRunExecutor(
+        _deps(
+            store,
+            conversation_store=conversations,
+            host_store=_sandbox_hosts(task, run, "agent_sandbox"),
+            sandbox_config=_draining_sandbox_config(0),
+            managed_launches=ManagedLaunchTracker(),
+            startup_inputs=FakeStartupInputs(),
+        )
+    )
+
+    # The prompt may have gone out, and nothing shows it arrived.
+    assert await executor.recover(run) == "failed"
+    terminate.assert_not_awaited()
+    assert conversations.conversation is None or conversations.conversation.host_id == sandbox
+
+
 def _draining_sandbox_config(shutdown_drain_s: float) -> Any:
     from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
 
