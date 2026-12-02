@@ -143,24 +143,41 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
     session_id = None
     store = None
     stack = None
+    bridge_dir = None
 
-    def current_context():
+    def current_context(target_session_id: str | None = None):
+        target_session_id = target_session_id or session_id
         assert store is not None and session_id is not None
+        assert target_session_id is not None
         with store._session("test_observe_initial_native_pricing") as database:
             return database.scalar(
                 select(SqlConversationMetadata.launch_pricing_context_id).where(
                     SqlConversationMetadata.workspace_id == current_workspace_id(),
-                    SqlConversationMetadata.id == session_id,
+                    SqlConversationMetadata.id == target_session_id,
                 )
             )
 
     class ObserveBeforeResponse(_FakeGatewayHandler):
         def _observe_request(self, body: bytes) -> None:
             payload = json.loads(body)
-            context_id = current_context()
+            target_session_id = session_id
+            observed_bridge = (
+                read_bridge_state(bridge_dir)
+                if gate_admission and bridge_dir is not None
+                else None
+            )
+            if observed_bridge is not None and observed_bridge.thread_id == (
+                payload.get("client_metadata") or {}
+            ).get("thread_id"):
+                target_session_id = observed_bridge.session_id
+            context_id = current_context(target_session_id)
             request_details.append(
                 {
                     "context_id": context_id,
+                    "observed_session_id": target_session_id,
+                    "observed_bridge_thread_id": observed_bridge.thread_id
+                    if observed_bridge
+                    else None,
                     "path": self.path,
                     "generate": payload.get("generate"),
                     "model": payload.get("model"),
@@ -528,6 +545,9 @@ main()
                     ]
                     assert len(primary) == 1 and primary[0]["model"] == "mock-model"
                     assert primary[0]["context_id"] == context_id
+                    if gate_admission:
+                        assert primary[0]["observed_session_id"] == rotated.session_id
+                        assert primary[0]["observed_bridge_thread_id"] == rotated.thread_id
                     original = store.get_conversation(original_session_id)
                     assert original is not None and original.session_usage is not None
                     assert original.session_usage["input_tokens"] == 2
