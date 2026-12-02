@@ -1672,6 +1672,29 @@ describe("prompt URL handoff", () => {
     expect(screen.getByTestId("new-chat-landing-input")).toHaveValue("Start note\n\n> Card B");
   });
 
+  it.each([
+    ["with nothing here before", null, "Start note\n\n> Card B"],
+    ["after a parked draft", "My edited message", "My edited message\n\n> Card B"],
+  ])(
+    "adds a fresh mount's added text once under React's development replay, %s",
+    (_case, parkedText, expected) => {
+      if (parkedText !== null) {
+        const parked = renderLanding();
+        fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+          target: { value: parkedText },
+        });
+        parked.unmount();
+      }
+      renderLanding(
+        {},
+        "/?prompt=Start+note%0A%0A%3E+Card+B&prompt_append=%3E+Card+B",
+        undefined,
+        true,
+      );
+      expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(expected);
+    },
+  );
+
   it("overrides an old draft with a new link, then restores subsequent edits", () => {
     const first = renderLanding();
     fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
@@ -10599,6 +10622,16 @@ describe("NewChatLandingScreen @-file-mention", () => {
       expect(input()).toHaveValue("Ask @Plan");
       // The replacement's "@Plan" is literal text, not the parked session.
       expect(await sentText()).toBe("Ask @Plan");
+    });
+
+    it("keeps the parked draft's tags when a link adds text after it on mount", async () => {
+      const parked = renderLanding();
+      tagPlan();
+      parked.unmount();
+      renderLanding({}, "/?prompt=Start+note&prompt_append=%3E+Card+B");
+      expect(input()).toHaveValue("Read @Plan\n\n> Card B");
+      expect(screen.getByTestId("composer-mention-token").textContent).toBe("@Plan");
+      expect(await sentText()).toMatch(/^Read \[Session: "Plan" id=s_parked subagent=no\]/);
     });
 
     it("drops the tags when a prompt link replaces the text while mounted", async () => {

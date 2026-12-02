@@ -150,11 +150,20 @@ function PopoverFrame({
       );
     };
     measure();
-    if (typeof ResizeObserver === "undefined") return undefined;
-    const observer = new ResizeObserver(measure);
-    observer.observe(areaElement);
-    observer.observe(frame);
-    return () => observer.disconnect();
+    // A capped region's content can grow without the popover changing size: typing, or rows
+    // added or removed. Those measure again too.
+    frame.addEventListener("input", measure);
+    const mutations =
+      typeof MutationObserver === "undefined" ? null : new MutationObserver(measure);
+    mutations?.observe(frame, { childList: true, subtree: true });
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    observer?.observe(areaElement);
+    observer?.observe(frame);
+    return () => {
+      frame.removeEventListener("input", measure);
+      mutations?.disconnect();
+      observer?.disconnect();
+    };
   }, [areaRef]);
 
   useEffect(() => {

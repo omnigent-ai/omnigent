@@ -2672,8 +2672,17 @@ function NewChatLandingContent({
   // A handoff or prompt link replaces the parked draft's text, and with it the
   // tags that text's tokens pointed at.
   const restoresDraftText = handoff === null && !linkedPrompt?.trim() && !restoresKeptLinkedPrompt;
+  // A link that adds text after the parked message keeps that message, and so its tags.
+  const appendsToRestoredDraft =
+    handoff === null &&
+    Boolean(linkedPrompt?.trim()) &&
+    Boolean(linkedAppend?.trim()) &&
+    (restoredDraft?.message ?? "").trim() !== "";
   const [message, setMessage] = useState<string>(() => {
     if (handoff !== null) return handoff.text;
+    // Its tags only survive if the parked text is in the box from the start.
+    if (appendsToRestoredDraft)
+      return `${(restoredDraft?.message ?? "").trimEnd()}\n\n${linkedAppend}`;
     if (linkedPrompt?.trim()) return linkedPrompt;
     if (restoresKeptLinkedPrompt) return keptLinkedPrompt?.text ?? "";
     return restoredDraft?.message ?? "";
@@ -2685,8 +2694,14 @@ function NewChatLandingContent({
   );
   // Filled in once the mention browser below owns the tags.
   const clearTaggedMentionsRef = useRef<() => void>(() => {});
+  // The link last taken: React's development replay of this effect, before the link's query is
+  // removed, must not add its text a second time. Another navigation, even with the same text,
+  // is a new link.
+  const consumedLinkRef = useRef<URLSearchParams | null>(null);
   useEffect(() => {
     if (!searchParams.has("prompt") && handoffToken === null) return;
+    if (consumedLinkRef.current === searchParams) return;
+    consumedLinkRef.current = searchParams;
     if (linkedPrompt?.trim()) {
       const current = messageBeforeLinkRef.current ?? draftRef.current.message;
       messageBeforeLinkRef.current = null;
@@ -5704,7 +5719,8 @@ function NewChatLandingContent({
     text: message,
     setText: setMessage,
     textareaRef,
-    initialMentions: restoresDraftText ? restoredDraft?.mentions : undefined,
+    initialMentions:
+      restoresDraftText || appendsToRestoredDraft ? restoredDraft?.mentions : undefined,
   });
   clearTaggedMentionsRef.current = resetMentions;
   // The draft snapshot is built above the hook; add the tags it owns.

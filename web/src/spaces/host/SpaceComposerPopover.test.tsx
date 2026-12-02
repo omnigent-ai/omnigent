@@ -257,6 +257,12 @@ describe("the session's composer over a full screen space", () => {
     // The first measure caps the attachments (the short text keeps its height); then it stays put.
     expect(caps).toEqual(["60px/240px", "60px/240px", "60px/240px", "60px/240px"]);
     expect(heightOf(popover)).toBeLessThanOrEqual(400);
+
+    // The viewer types more: the text's region grows past its cap, and the room is shared again.
+    NATURAL.input = 300;
+    fireEvent.input(input);
+    expect(popover.style.getPropertyValue("--composer-input-max-height")).toBe("180px");
+    expect(popover.style.getPropertyValue("--composer-attachments-max-height")).toBe("120px");
     expect(popover).toHaveAttribute("data-composer-budget");
     expect(popover.style.top).toBe("8px");
   });

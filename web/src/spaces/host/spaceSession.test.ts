@@ -329,16 +329,16 @@ describe("space session", () => {
           }),
       ),
     );
+    const linkArrived = waitForRequest("put", `${API}/app-1/sessions/s_1`);
     const replied = quoteInSpaceSession(EDITOR, "reply", "Card A", navigate, undefined, {
       x: 1,
       y: 2,
       width: 3,
       height: 4,
     });
-    await waitFor(() => expect(queueSpaceComposerQuote).toHaveBeenCalled());
-    await new Promise<void>((resolve) => {
-      setTimeout(resolve, 20);
-    });
+    // The link request has arrived and is held.
+    await linkArrived;
+    expect(queueSpaceComposerQuote).toHaveBeenCalled();
     expect(useSpaceComposerDock.getState().open).toBe(false);
     expect(navigate).not.toHaveBeenCalled();
 
