@@ -159,6 +159,7 @@ def register_resource_routes(
     _hermes_terminal_ensure_locks: dict[str, asyncio.Lock],
     _kimi_terminal_ensure_locks: dict[str, asyncio.Lock],
     _kiro_terminal_ensure_locks: dict[str, asyncio.Lock],
+    _muse_terminal_ensure_locks: dict[str, asyncio.Lock],
     _native_pane_names: Callable[[str], set[str]],
     _opencode_terminal_ensure_locks: dict[str, asyncio.Lock],
     _pi_terminal_ensure_locks: dict[str, asyncio.Lock],
@@ -421,6 +422,7 @@ def register_resource_routes(
                     "qwen": _qwen_terminal_ensure_locks,
                     "kimi": _kimi_terminal_ensure_locks,
                     "devin": _devin_terminal_ensure_locks,
+                    "muse": _muse_terminal_ensure_locks,
                 }
             )[_ensure_agent.key]
             persist_resource_event = body.get("persist_resource_event") is not False

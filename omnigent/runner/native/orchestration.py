@@ -110,6 +110,7 @@ from omnigent.runner.resource_registry import (
     HERMES_NATIVE_TERMINAL_ROLE,
     KIMI_NATIVE_TERMINAL_ROLE,
     KIRO_NATIVE_TERMINAL_ROLE,
+    MUSE_NATIVE_TERMINAL_ROLE,
     OMNIGENT_REPL_TERMINAL_ROLE,
     OPENCODE_NATIVE_TERMINAL_ROLE,
     PI_NATIVE_TERMINAL_ROLE,
@@ -11296,6 +11297,91 @@ async def _launch_opencode(ctx: NativeLaunchContext) -> SessionResourceView:
 async def _launch_goose(ctx: NativeLaunchContext) -> SessionResourceView:
     """Adapter: build the goose-native terminal from a launch context."""
     return await _auto_create_goose_terminal(
+        ctx.session_id,
+        ctx.resource_registry,
+        ctx.publish_event,
+        server_client=ctx.server_client,
+        ensure_comment_relay=ctx.ensure_comment_relay,
+        agent_spec=ctx.agent_spec,
+    )
+
+
+async def _auto_create_muse_terminal(
+    session_id: str,
+    resource_registry: SessionResourceRegistry,
+    publish_event: Callable[[str, _JsonObject], None],
+    *,
+    server_client: httpx.AsyncClient | None,
+    ensure_comment_relay: _EnsureCommentRelay | None = None,
+    agent_spec: AgentSpec | ResolvedSpec | None = None,
+) -> SessionResourceView:
+    """Auto-create the native Muse TUI terminal for a ``muse-native`` session.
+
+    Launches ``muse`` in a runner-owned tmux pane and advertises its tmux
+    socket/target in the per-session bridge directory so
+    :class:`omnigent.inner.muse_native_executor.MuseNativeExecutor` can
+    inject web-UI turns and interrupts into the live pane.
+    """
+    del ensure_comment_relay
+    from omnigent.harnesses.muse_native.bridge import (
+        prepare_bridge_dir,
+        write_tmux_target,
+    )
+    from omnigent.harnesses.muse_native.main import resolve_muse_executable
+    from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
+
+    bridge_dir = prepare_bridge_dir(session_id)
+    launch_config = await _pi_native_launch_config(
+        session_id=session_id,
+        server_client=server_client,
+    )
+    workspace = os.path.realpath(str(launch_config.workspace))
+    muse_command = resolve_muse_executable()
+    muse_args = list(launch_config.terminal_launch_args or [])
+
+    agent_os_env = _agent_os_env_from_spec(agent_spec)
+    terminal_view = await resource_registry.launch_required_terminal(
+        session_id=session_id,
+        terminal_name="muse",
+        session_key="main",
+        resource_role=MUSE_NATIVE_TERMINAL_ROLE,
+        parent_os_env=agent_os_env,
+        spec=TerminalEnvSpec(
+            os_env=OSEnvSpec(
+                type="caller_process",
+                cwd=workspace,
+                sandbox=(agent_os_env.sandbox if agent_os_env is not None else None),
+            ),
+            command=muse_command,
+            args=muse_args,
+            scrollback=100_000,
+            tmux_allow_passthrough=True,
+            tmux_start_on_attach=False,
+        ),
+    )
+    metadata = terminal_view.metadata or {}
+    tmux_socket = metadata.get("tmux_socket")
+    tmux_target = metadata.get("tmux_target")
+    if (
+        isinstance(tmux_socket, str)
+        and tmux_socket
+        and isinstance(tmux_target, str)
+        and tmux_target
+    ):
+        write_tmux_target(bridge_dir, socket=tmux_socket, target=tmux_target)
+    publish_event(
+        session_id,
+        {
+            "type": "session.resource.created",
+            "resource": session_resource_view_to_dict(terminal_view),
+        },
+    )
+    return terminal_view
+
+
+async def _launch_muse(ctx: NativeLaunchContext) -> SessionResourceView:
+    """Adapter: build the muse-native terminal from a launch context."""
+    return await _auto_create_muse_terminal(
         ctx.session_id,
         ctx.resource_registry,
         ctx.publish_event,
