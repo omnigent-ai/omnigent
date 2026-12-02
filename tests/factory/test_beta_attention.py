@@ -45,13 +45,17 @@ def test_cap_evicts_oldest_across_projects_but_not_other_users(
     other_project = "a" * 32
     for n in range(500):
         assert store.put_attention(project, "alice", f"session{n}", "m", "completed")
-        clock.now += 1
+        if n >= 2:
+            clock.now += 1
     assert store.put_attention(project, "bob", "session0", "m", "completed")
     # An existing session can be refreshed while the inbox is full.
     assert store.put_attention(project, "alice", "session0", "new", "completed")
     clock.now += 1
     assert store.put_attention(other_project, "alice", "extra", "m", "completed")
     assert store.get_doc(_scope(store, "alice"), "attention", "session1") is None
+    assert store.get_doc(_scope(store, "alice"), "attention", "session2") is not None
+    assert store.put_attention(other_project, "alice", "extra2", "m", "completed")
+    assert store.get_doc(_scope(store, "alice"), "attention", "session2") is None
     assert store.get_doc(_scope(store, "alice"), "attention", "session0") is not None
     assert store.get_doc(_scope(store, "bob"), "attention", "session0") is not None
     keys = []

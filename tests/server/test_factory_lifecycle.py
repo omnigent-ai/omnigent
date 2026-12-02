@@ -290,23 +290,35 @@ async def test_retention_asks_the_gate_before_each_run(
     from omnigent.factory.beta import workers
 
     runs: list[str] = []
-    monkeypatch.setattr(workers, "run_purge", lambda store, holder: runs.append("purge") or 0)
-    monkeypatch.setattr(workers, "run_sweep", lambda store, holder: runs.append("sweep") or 0)
+    gate_checked, swept = asyncio.Event(), asyncio.Event()
+    loop = asyncio.get_running_loop()
     gate = {"on": False}
+
+    def enabled() -> bool:
+        loop.call_soon_threadsafe(gate_checked.set)
+        return gate["on"]
+
+    def sweep(store: Any, holder: str) -> int:
+        runs.append("sweep")
+        loop.call_soon_threadsafe(swept.set)
+        return 0
+
+    monkeypatch.setattr(workers, "run_purge", lambda store, holder: runs.append("purge") or 0)
+    monkeypatch.setattr(workers, "run_sweep", sweep)
     runtime = FactoryRuntime(
         db_uri, enabled_for=lambda _owner: True, access_provider=DefaultProjectAccessProvider()
     )
-    task = asyncio.create_task(
-        runtime.run_beta_retention(enabled=lambda: gate["on"], interval_seconds=0.01)
-    )
-    await asyncio.sleep(0.05)
-    assert runs == [] and runtime._stores == {}
-    gate["on"] = True
-    await asyncio.sleep(0.05)
-    task.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await task
-    runtime.close()
+    task = asyncio.create_task(runtime.run_beta_retention(enabled=enabled, interval_seconds=0.01))
+    try:
+        await asyncio.wait_for(gate_checked.wait(), 2)
+        assert runs == [] and runtime._stores == {}
+        gate["on"] = True
+        await asyncio.wait_for(swept.wait(), 2)
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        runtime.close()
     assert runs[:2] == ["purge", "sweep"]
 
 
