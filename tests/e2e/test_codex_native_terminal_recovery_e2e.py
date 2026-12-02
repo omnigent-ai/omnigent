@@ -100,9 +100,17 @@ def _wait_for_pane_text(socket: str, text: str) -> None:
 
 
 @pytest.mark.timeout(240)
-@pytest.mark.parametrize("first_entrypoint", ["terminal", "web"])
+@pytest.mark.parametrize(
+    ("first_entrypoint", "rotate_session"),
+    [
+        pytest.param("terminal", False, id="terminal"),
+        pytest.param("web", False, id="web"),
+        pytest.param("terminal", True, id="terminal-rotate"),
+        pytest.param("web", True, id="web-rotate"),
+    ],
+)
 def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
-    tmp_path: Path, first_entrypoint: str, record_property
+    tmp_path: Path, first_entrypoint: str, rotate_session: bool, record_property
 ) -> None:
     """Real runner admission and the first native hook publish before model work."""
     from sqlalchemy import select
@@ -278,14 +286,7 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
                     )
                 observations = []
 
-                def accounted(expected):
-                    conversation = store.get_conversation(session_id)
-                    usage = conversation.session_usage if conversation is not None else None
-                    return usage if usage and usage.get("input_tokens") == expected else None
-
-                for turn in (1, 2):
-                    prompt = f"Reply with a greeting for {first_entrypoint} turn {turn}"
-                    entrypoint = first_entrypoint if turn == 1 else "web"
+                def submit(entrypoint: str, prompt: str, target_session_id: str) -> None:
                     if entrypoint == "terminal":
                         _tmux(
                             metadata["tmux_socket"],
@@ -304,7 +305,17 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
                             "Enter",
                         )
                     else:
-                        send_user_text(client, session_id=session_id, text=prompt)
+                        send_user_text(client, session_id=target_session_id, text=prompt)
+
+                def accounted(expected):
+                    conversation = store.get_conversation(session_id)
+                    usage = conversation.session_usage if conversation is not None else None
+                    return usage if usage and usage.get("input_tokens") == expected else None
+
+                for turn in (1, 2):
+                    prompt = f"Reply with a greeting for {first_entrypoint} turn {turn}"
+                    entrypoint = first_entrypoint if turn == 1 else "web"
+                    submit(entrypoint, prompt, session_id)
                     try:
                         usage = _wait_for(
                             lambda expected=turn: accounted(expected),
@@ -373,6 +384,79 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
                 record_property("native_first_request_details", json.dumps(request_details))
                 record_property("native_first_primary_model", "mock-model")
                 record_property("native_fresh_tui_observations", json.dumps(observations))
+                if rotate_session:
+                    original_session_id = session_id
+                    original_context_id = context_id
+                    _wait_for(
+                        lambda: codex_terminal_interactive(
+                            bridge_dir,
+                            _tmux(metadata["tmux_socket"], "capture-pane", "-p", "-S", "-1000"),
+                        ),
+                        "native composer before session reset",
+                    )
+                    submit("terminal", "/new", original_session_id)
+                    rotated = _wait_for(
+                        lambda: (
+                            (current := read_bridge_state(bridge_dir))
+                            and current.session_id != original_session_id
+                            and current.thread_id != state.thread_id
+                            and current
+                        ),
+                        "replacement session and native thread",
+                    )
+                    session_id = rotated.session_id
+                    assert rotated.socket_path == state.socket_path
+                    assert current_context() is None
+                    submit(
+                        first_entrypoint,
+                        f"Reply with a greeting for {first_entrypoint} turn 3",
+                        session_id,
+                    )
+                    usage = _wait_for(
+                        lambda: accounted(1), "replacement session first-turn pricing"
+                    )
+                    assert usage["output_tokens"] == 1
+                    assert usage["total_cost_usd"] == pytest.approx(0.000018)
+                    context_id = current_context()
+                    assert context_id is not None and context_id != original_context_id
+                    primary = [
+                        item
+                        for item in request_details
+                        if item["native_thread_id"] == rotated.thread_id
+                    ]
+                    assert len(primary) == 1 and primary[0]["model"] == "mock-model"
+                    assert primary[0]["context_id"] == context_id
+                    original = store.get_conversation(original_session_id)
+                    assert original is not None and original.session_usage is not None
+                    assert original.session_usage["input_tokens"] == 2
+                    assert original.session_usage["output_tokens"] == 2
+                    assert original.session_usage["total_cost_usd"] == pytest.approx(0.000036)
+                    assert store.launch_pricing.get(session_id, original_context_id) is None
+                    assert store.launch_pricing.get(original_session_id, context_id) is None
+                    record = store.launch_pricing.get(session_id, context_id)
+                    assert record is not None
+                    artifact = json.loads(
+                        LocalArtifactStore(str(stack.artifact_location)).get(record.artifact_key)
+                    )
+                    assert artifact["baseline"] == {
+                        "input_tokens": 0,
+                        "cache_read_input_tokens": 0,
+                        "output_tokens": 0,
+                        "cache_creation_input_tokens": 0,
+                    }
+                    assert artifact["identity"]["provider_name"] == "first-native"
+                    assert artifact["identity"]["rates"]["input_per_million"] == 7
+                    assert _app_server_pid(rotated.socket_path) == original_pid
+                    _wait_for_pane_text(metadata["tmux_socket"], "gateway says hello")
+                    record_property("native_rotation_command", "/new")
+                    record_property("native_rotation_first_entrypoint", first_entrypoint)
+                    record_property("native_rotation_session_id", session_id)
+                    record_property("native_rotation_original_session_id", original_session_id)
+                    record_property("native_rotation_thread_id", rotated.thread_id)
+                    record_property("native_rotation_context_id", context_id)
+                    record_property("native_rotation_usage", json.dumps(usage))
+                    record_property("native_rotation_request_details", json.dumps(request_details))
+                    record_property("native_rotation_tui_ledger_verified", "true")
     except Exception:
         if stack is not None:
             record_property("native_first_stack_logs", stack.log_tail())

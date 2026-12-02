@@ -349,22 +349,37 @@ async def teardown_codex_native_app_server(session_id: str) -> None:
 
 async def publish_codex_initial_pricing(session_id: str, bridge_dir: Path) -> None:
     """A hook may request an observation, but cannot choose its source or counters."""
-    app_server = _AUTO_CODEX_APP_SERVERS.get(session_id)
+    from omnigent.harnesses.codex_native.bridge import read_bridge_state
+
+    state = read_bridge_state(bridge_dir)
+    target_session_id = state.session_id if state is not None else session_id
+    backend_key = _codex_backend_key_for_session(target_session_id, state)
+    if session_id not in {target_session_id, backend_key}:
+        return
+    app_server = _AUTO_CODEX_APP_SERVERS.get(backend_key)
     _logger.debug(
         "Native initial pricing hook: server=%s bridge=%s owner=%s client=%s",
         app_server is not None,
-        _AUTO_CODEX_BRIDGE_DIRS.get(session_id) == bridge_dir,
+        _AUTO_CODEX_BRIDGE_DIRS.get(backend_key) == bridge_dir,
         app_server is not None and app_server.pricing_owner is not None,
         app_server is not None and app_server.initial_pricing_client is not None,
     )
     if (
         app_server is not None
-        and _AUTO_CODEX_BRIDGE_DIRS.get(session_id) == bridge_dir
+        and _AUTO_CODEX_BRIDGE_DIRS.get(backend_key) == bridge_dir
+        and (state is None or state.socket_path == app_server.listen_url)
         and app_server.initial_pricing_hook
         and app_server.pricing_owner is not None
         and app_server.initial_pricing_client is not None
         and app_server.initial_pricing_client._pricing_owner is app_server.pricing_owner
     ):
+        owner = app_server.pricing_owner
+        if owner._publisher_session != target_session_id and (
+            state is None
+            or not state.thread_id
+            or not owner.activate_rotated_session(target_session_id, state.thread_id)
+        ):
+            return
         await app_server.initial_pricing_client.publish_initial_pricing()
 
 

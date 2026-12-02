@@ -3430,11 +3430,14 @@ async def _maybe_rotate_session_on_thread_started(
         app_server_url=app_server_url,
         new_thread_id=new_thread_id,
     )
+    pricing_owner = old_usage_coalescer._pricing_owner
+    if pricing_owner is not None:
+        pricing_owner.activate_rotated_session(new_session_id, new_thread_id)
     target.session_id = new_session_id
     target.thread_id = new_thread_id
     target.delta_coalescer = _OutputTextDeltaCoalescer(ap_client, new_session_id)
     target.usage_coalescer = _SessionUsageCoalescer(
-        ap_client, new_session_id, pricing_owner=old_usage_coalescer._pricing_owner
+        ap_client, new_session_id, pricing_owner=pricing_owner
     )
     target.elicitation_tracker = _CodexElicitationTaskTracker()
     await old_delta_coalescer.close()

@@ -1165,8 +1165,13 @@ Cross-harness journeys:
   and terminal arguments retain ordinary startup while their admission is open.
   `tests/e2e/test_codex_native_terminal_recovery_e2e.py::test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero`
   covers a first message typed in the native terminal or sent from Chat, then a
-  follow-up after configured rates change. Its model endpoint is local and its
-  ledger is real. Standalone CLI admission, child/fork/rotation delegation,
+  follow-up after configured rates change. Reset variants continue through a
+  native `/new` and a first message in either entry point: the replacement has
+  its own session admission and context, while the same native process keeps
+  its original rates. A reset does not by itself establish zero counters, and
+  previously reported legacy usage cannot acquire a new baseline. The model
+  endpoint is local and the ledger is real. Standalone CLI admission, child/fork
+  delegation, other transfer paths,
   durable recovery, live providers and other platforms remain separate gates.
 - **`resume`, bare picker scoped to this host:**
   `tests/e2e/test_native_resume_picker_cross_host_e2e.py::test_bare_resume_picker_excludes_other_hosts_sessions`

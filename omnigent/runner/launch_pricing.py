@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from omnigent.harnesses.codex_native.pricing import (
         NativeCodexPricingOwner,
         NativeCodexPricingPublisher,
+        NativeCodexSessionPricing,
         NativeCodexThreadPricing,
     )
 
@@ -154,7 +155,10 @@ class RunnerLaunchPricing:
         reserve_sequence: Callable[[str], int | None],
     ) -> None:
         """Bind one process-order slot and the current session lifetime before model work."""
-        from omnigent.harnesses.codex_native.pricing import NativeCodexPricingOwner
+        from omnigent.harnesses.codex_native.pricing import (
+            NativeCodexPricingOwner,
+            NativeCodexSessionPricing,
+        )
 
         lifetime = self._lifetimes.get(session_id)
         if (
@@ -164,8 +168,11 @@ class RunnerLaunchPricing:
         ):
             return
 
-        def prepare() -> NativeCodexPricingPublisher | None:
-            process_sequence = reserve_sequence(session_id)
+        def prepare_session(target_session_id: str) -> NativeCodexSessionPricing | None:
+            target_lifetime = self._lifetimes.get(target_session_id)
+            if target_lifetime is None or not self.native_reporting_available(target_session_id):
+                return None
+            process_sequence = reserve_sequence(target_session_id)
             if (
                 type(process_sequence) is not int
                 or not 0 < process_sequence < 2**63
@@ -174,13 +181,24 @@ class RunnerLaunchPricing:
                 return None
 
             async def publish(binding: NativeCodexThreadPricing) -> str | None:
-                if self._lifetimes.get(session_id) is not lifetime:
+                if self._lifetimes.get(target_session_id) is not target_lifetime:
                     return None
                 return await self.context_for_native(
-                    session_id, owner, binding, process_sequence=process_sequence
+                    target_session_id, owner, binding, process_sequence=process_sequence
                 )
 
-            return publish
+            return NativeCodexSessionPricing(
+                target_session_id,
+                publish,
+                lambda: (
+                    self._lifetimes.get(target_session_id) is target_lifetime
+                    and self.native_reporting_available(target_session_id)
+                ),
+            )
+
+        def prepare() -> NativeCodexPricingPublisher | None:
+            prepared = prepare_session(session_id)
+            return prepared.publish if prepared is not None else None
 
         owner.prepare_publisher(
             prepare,
@@ -190,6 +208,7 @@ class RunnerLaunchPricing:
                 and self._admissions.get(session_id) is not None
                 and self._server_client is not None
             ),
+            prepare_session=prepare_session,
         )
 
     async def context_for_native(

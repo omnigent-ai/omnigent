@@ -248,6 +248,15 @@ class NativeCodexThreadPricing:
 
 
 @dataclass(frozen=True)
+class NativeCodexSessionPricing:
+    """A runner-admitted publisher fenced to one session lifetime."""
+
+    session_id: str
+    publish: NativeCodexPricingPublisher = field(repr=False)
+    is_current: Callable[[], bool] = field(repr=False)
+
+
+@dataclass(frozen=True)
 class NativeCodexUsageContext:
     """An acknowledged context for one producer, thread and owning session."""
 
@@ -298,6 +307,13 @@ class NativeCodexPricingOwner:
     _publisher: NativeCodexPricingPublisher | None = field(default=None, init=False, repr=False)
     _publisher_session: str | None = field(default=None, init=False, repr=False)
     _publisher_current: Callable[[], bool] | None = field(default=None, init=False, repr=False)
+    _session_publishers: dict[str, NativeCodexSessionPricing] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _thread_sessions: dict[str, str] = field(default_factory=dict, init=False, repr=False)
+    _prepare_session: Callable[[str], NativeCodexSessionPricing | None] | None = field(
+        default=None, init=False, repr=False
+    )
     _usage_contexts: dict[str, NativeCodexUsageContext] = field(
         default_factory=dict, init=False, repr=False
     )
@@ -333,12 +349,16 @@ class NativeCodexPricingOwner:
         self._confirmations.clear()
         self._publisher = None
         self._publisher_current = None
+        self._session_publishers.clear()
+        self._prepare_session = None
         self._primary_thread_ready.set()
 
     def bind_primary_thread(self, thread_id: str) -> None:
         """The runner's original thread discovery fixes the only fresh probe target."""
         if self._live() and thread_id and self._primary_thread_id is None:
             self._primary_thread_id = thread_id
+            if self._publisher_session is not None:
+                self._thread_sessions.setdefault(thread_id, self._publisher_session)
             self._primary_thread_ready.set()
 
     def _publisher_live(self) -> bool:
@@ -383,6 +403,7 @@ class NativeCodexPricingOwner:
         *,
         session_id: str | None = None,
         is_current: Callable[[], bool] | None = None,
+        prepare_session: Callable[[str], NativeCodexSessionPricing | None] | None = None,
     ) -> None:
         """Reserve a publisher once for this process, including across reconnects."""
         if self._live() and self._publisher is None:
@@ -391,27 +412,87 @@ class NativeCodexPricingOwner:
                 self._publisher = publisher
                 self._publisher_session = session_id
                 self._publisher_current = is_current
+                self._prepare_session = prepare_session
+                if session_id is not None and is_current is not None:
+                    self._session_publishers[session_id] = NativeCodexSessionPricing(
+                        session_id, publisher, is_current
+                    )
+                    if self._primary_thread_id is not None:
+                        self._thread_sessions.setdefault(self._primary_thread_id, session_id)
+
+    def activate_rotated_session(self, session_id: str, thread_id: str) -> bool:
+        """Select a replacement session without adopting a prior thread's counters."""
+        if not self._live() or not session_id or not thread_id:
+            return False
+        if self._publisher_session == session_id and self._primary_thread_id == thread_id:
+            return self._publisher_live()
+        if (
+            self._prepare_session is None
+            or session_id in self._session_publishers
+            or thread_id in self._thread_sessions
+            or self._usage_modes.get((session_id, thread_id)) == "legacy"
+        ):
+            return False
+        try:
+            prepared = self._prepare_session(session_id)
+        except (RuntimeError, TypeError, ValueError):
+            _logger.warning("Native replacement pricing unavailable; retaining legacy accounting")
+            return False
+        if (
+            prepared is None
+            or prepared.session_id != session_id
+            or not self._live()
+            or not prepared.is_current()
+        ):
+            return False
+        self._session_publishers[session_id] = prepared
+        self._thread_sessions[thread_id] = session_id
+        self._publisher = prepared.publish
+        self._publisher_session = session_id
+        self._publisher_current = prepared.is_current
+        self._primary_thread_id = thread_id
+        self._primary_thread_ready.set()
+        return True
+
+    def _session_publisher_current(self, session_id: str) -> bool:
+        prepared = self._session_publishers.get(session_id)
+        if prepared is not None:
+            return prepared.is_current()
+        return (
+            session_id == self._publisher_session
+            and self._publisher_current is not None
+            and self._publisher_current()
+        )
 
     async def publish_thread(self, binding: NativeCodexThreadPricing) -> str | None:
         """Only the original live producer may use its session-bound publisher."""
+        session_id = self._thread_sessions.get(binding.thread_id)
+        if session_id is None:
+            if len(self._session_publishers) > 1 or (
+                self._primary_thread_id is not None
+                and self._primary_thread_id != binding.thread_id
+            ):
+                return None
+            session_id = self._publisher_session
+        prepared = self._session_publishers.get(session_id) if session_id is not None else None
+        publisher = prepared.publish if prepared is not None else self._publisher
+        is_current = prepared.is_current if prepared is not None else self._publisher_current
         if (
             not self.is_current(binding)
             or binding.usage_baseline is None
-            or self._publisher is None
-            or self._usage_modes.get((self._publisher_session or "", binding.thread_id))
-            == "legacy"
+            or publisher is None
+            or self._usage_modes.get((session_id or "", binding.thread_id)) == "legacy"
         ):
             return None
+        if session_id is not None:
+            self._thread_sessions.setdefault(binding.thread_id, session_id)
         try:
-            context_id = await self._publisher(binding)
+            context_id = await publisher(binding)
         except (RuntimeError, TypeError, ValueError):
             _logger.warning("Native launch pricing unavailable; retaining legacy accounting")
             return None
-        if not self.is_current(binding) or (
-            self._publisher_current is not None and not self._publisher_current()
-        ):
+        if not self.is_current(binding) or (is_current is not None and not is_current()):
             return None
-        session_id = self._publisher_session
         if session_id is not None:
             if self._usage_modes.get((session_id, binding.thread_id)) == "legacy":
                 return None
@@ -447,7 +528,7 @@ class NativeCodexPricingOwner:
             return None
         binding = self._confirmations.get(thread_id)
         context = self._usage_contexts.get(binding.invocation_id) if binding is not None else None
-        if self._publisher_current is None or not self._publisher_current():
+        if context is not None and not self._session_publisher_current(context.session_id):
             context = None
         return NativeCodexUsageFrame(
             self, thread_id, raw, binding, context, self._resume_captures.get(thread_id)
@@ -464,11 +545,7 @@ class NativeCodexPricingOwner:
         context = None
         if frame is not None and frame.owner is self and frame.thread_id == thread_id:
             context = frame.context
-            if (
-                context is None
-                and self._live()
-                and (self._publisher_current is not None and self._publisher_current())
-            ):
+            if context is None and self._live() and self._session_publisher_current(session_id):
                 binding = self._confirmations.get(thread_id)
                 if binding is not None and (
                     frame.binding is binding
@@ -561,7 +638,11 @@ class NativeCodexPricingOwner:
         self, binding: NativeCodexThreadPricing, session_id: str, process_sequence: int
     ) -> bool:
         """A surviving receipt cannot acquire another session or process-order slot."""
-        if not self.is_current(binding) or not session_id:
+        if (
+            not self.is_current(binding)
+            or not session_id
+            or self._thread_sessions.get(binding.thread_id, session_id) != session_id
+        ):
             return False
         claim = (session_id, process_sequence)
         return self._publication_claims.setdefault(binding.invocation_id, claim) == claim

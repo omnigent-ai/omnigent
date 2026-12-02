@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, Mock
@@ -821,6 +822,221 @@ async def test_prepared_native_publisher_keeps_one_slot_and_original_lifetime(
     )
     reserve.assert_called_once_with("session")
     server.post.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "none",
+        "missing-admission",
+        "legacy",
+        "exit",
+        "retire",
+        "process",
+        "candidate",
+        "invalid-slot",
+    ],
+)
+async def test_native_rotation_keeps_each_threads_admission_and_counter_boundary(
+    native_producer, change: str
+) -> None:
+    owner, original, _ = native_producer
+    original_context, next_context = uuid4().hex, uuid4().hex
+    server = AsyncMock(spec_set=httpx.AsyncClient)
+    server.post.return_value = httpx.Response(
+        200,
+        json={"context_id": original_context},
+        request=httpx.Request("POST", "https://server.test/launch-pricing"),
+    )
+    pricing = RunnerLaunchPricing(server)
+    reserve = Mock(side_effect=[2**32, 1 if change == "invalid-slot" else 3 * 2**32])
+    pricing.bind_admission("session", uuid4().hex)
+    owner.bind_primary_thread("owned")
+    pricing.prepare_native("session", owner, reserve_sequence=reserve)
+    assert await owner.publish_thread(original) == original_context
+    original_frame = owner.observe_usage(_usage_event("owned", (30, 9, 8), (7, 2, 3)))
+    assert original_frame is not None and original_frame.context is not None
+    admission = uuid4().hex
+    if change != "missing-admission":
+        pricing.bind_admission("rotated", admission)
+    if change == "legacy":
+        frame = owner.observe_usage(_usage_event("new-thread", (1, 0, 1), (1, 0, 1)))
+        assert owner.usage_context_for_frame("rotated", "new-thread", frame) == "legacy"
+    elif change == "exit":
+        owner.process.returncode = 0
+    elif change == "retire":
+        owner.retire()
+    elif change == "process":
+        owner.process = SimpleNamespace(returncode=None)
+    elif change == "candidate":
+        owner.candidate = replace(owner.candidate)
+    assert owner.activate_rotated_session("rotated", "new-thread") is (change == "none")
+    assert "new-thread" not in owner._baselines
+    assert reserve.call_count == (2 if change in {"none", "invalid-slot"} else 1)
+    server.post.assert_awaited_once()
+    if change != "none":
+        return
+
+    assert owner.activate_rotated_session("rotated", "new-thread")
+    assert not owner.activate_rotated_session("foreign", "owned")
+    assert not owner.activate_rotated_session("session", "new-thread")
+    assert reserve.call_count == 2
+    capture = owner.begin_resume_usage("new-thread")
+    assert capture is not None
+    owner.finish_resume_usage(capture, NativeCodexUsageBaseline(0, 0, 0))
+    binding = owner.confirm_thread(
+        "new-thread",
+        {"result": {"thread": {"id": "new-thread"}, "modelProvider": "native-provider"}},
+    )
+    assert binding is not None
+    assert (
+        await pricing.context_for_native("session", owner, binding, process_sequence=2**32) is None
+    )
+    server.post.return_value = httpx.Response(
+        200,
+        json={"context_id": next_context},
+        request=httpx.Request("POST", "https://server.test/launch-pricing"),
+    )
+    assert await owner.publish_thread(binding) == next_context
+    report = server.post.await_args.kwargs["json"]
+    assert server.post.await_args.args == ("/v1/sessions/rotated/launch-pricing",)
+    assert report["admission_id"] == admission
+    assert report["sequence"] == 3 * 2**32 + binding.sequence
+    assert report["baseline"] == NativeCodexUsageBaseline(0, 0, 0).as_report()
+    frame = owner.observe_usage(_usage_event("new-thread", (1, 0, 1), (1, 0, 1)))
+    assert frame is not None and frame.context is not None
+    assert frame.context.session_id == "rotated" and frame.context.context_id == next_context
+    pricing.forget_session("session")
+    assert original_frame.context.session_id == "session"
+    assert original_frame.context.context_id == original_context
+    late = owner.observe_usage(_usage_event("owned", (30, 9, 8), (7, 2, 3)))
+    assert late is not None and late.context is None
+    assert await owner.publish_thread(binding) == next_context
+    pricing.forget_session("rotated")
+    pricing.bind_admission("rotated", uuid4().hex)
+    assert not owner.activate_rotated_session("rotated", "new-thread")
+    assert await owner.publish_thread(binding) is None
+    assert server.post.await_count == 2 and reserve.call_count == 2
+
+
+async def test_native_rotation_does_not_reassign_an_original_pending_acknowledgement(
+    native_producer,
+) -> None:
+    owner, original, _ = native_producer
+    original_context, next_context = uuid4().hex, uuid4().hex
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def acknowledge(path, **kwargs):
+        if path == "/v1/sessions/session/launch-pricing":
+            entered.set()
+            await release.wait()
+            context_id = original_context
+        else:
+            assert path == "/v1/sessions/rotated/launch-pricing"
+            context_id = next_context
+        return httpx.Response(
+            200,
+            json={"context_id": context_id},
+            request=httpx.Request("POST", "https://server.test/launch-pricing"),
+        )
+
+    server = AsyncMock(spec_set=httpx.AsyncClient)
+    server.post.side_effect = acknowledge
+    pricing = RunnerLaunchPricing(server)
+    pricing.bind_admission("session", uuid4().hex)
+    pricing.bind_admission("rotated", uuid4().hex)
+    owner.bind_primary_thread("owned")
+    pricing.prepare_native("session", owner, reserve_sequence=Mock(return_value=2**32))
+    pending = asyncio.create_task(owner.publish_thread(original))
+    try:
+        async with asyncio.timeout(5):
+            await entered.wait()
+            assert owner.activate_rotated_session("rotated", "new-thread")
+            capture = owner.begin_resume_usage("new-thread")
+            assert capture is not None
+            owner.finish_resume_usage(capture, NativeCodexUsageBaseline(0, 0, 0))
+            binding = owner.confirm_thread(
+                "new-thread",
+                {"result": {"thread": {"id": "new-thread"}, "modelProvider": "native-provider"}},
+            )
+            assert binding is not None and await owner.publish_thread(binding) == next_context
+            release.set()
+            assert await pending == original_context
+        assert owner._usage_contexts[original.invocation_id].session_id == "session"
+        assert owner._usage_contexts[binding.invocation_id].session_id == "rotated"
+        assert server.post.await_count == 2
+    finally:
+        release.set()
+        if not pending.done():
+            pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        "current",
+        "launch-relay",
+        "unrelated-callback",
+        "wrong-bridge",
+        "missing-admission",
+        "wrong-client",
+        "wrong-socket",
+    ],
+)
+async def test_rotated_native_pricing_hook_resolves_only_its_original_owned_backend(
+    native_publisher, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str
+) -> None:
+    from omnigent.harnesses.codex_native.bridge import (
+        CodexNativeBridgeState,
+        write_bridge_state,
+    )
+    from omnigent.runner.native import orchestration
+
+    owner, _, pricing, _, _, _, _ = native_publisher
+    owner.bind_primary_thread("owned")
+    if boundary != "missing-admission":
+        pricing.bind_admission("rotated", uuid4().hex)
+    bridge_dir = tmp_path / "bridge"
+    write_bridge_state(
+        bridge_dir,
+        CodexNativeBridgeState(
+            session_id="rotated",
+            thread_id="new-thread",
+            socket_path="ws://127.0.0.1:8765",
+            codex_home=str(tmp_path / "codex"),
+        ),
+    )
+    observer = SimpleNamespace(
+        _pricing_owner=object() if boundary == "wrong-client" else owner,
+        publish_initial_pricing=AsyncMock(),
+    )
+    app_server = SimpleNamespace(
+        listen_url="ws://127.0.0.1:9999" if boundary == "wrong-socket" else "ws://127.0.0.1:8765",
+        pricing_owner=owner,
+        initial_pricing_hook=True,
+        initial_pricing_client=observer,
+    )
+    monkeypatch.setattr(orchestration, "_AUTO_CODEX_APP_SERVERS", {"session": app_server})
+    monkeypatch.setattr(
+        orchestration,
+        "_AUTO_CODEX_BRIDGE_DIRS",
+        {"session": tmp_path / "other" if boundary == "wrong-bridge" else bridge_dir},
+    )
+    callback_session = {"launch-relay": "session", "unrelated-callback": "unrelated"}.get(
+        boundary, "rotated"
+    )
+    await orchestration.publish_codex_initial_pricing(callback_session, bridge_dir)
+    assert "new-thread" not in owner._baselines
+    if boundary in {"current", "launch-relay"}:
+        observer.publish_initial_pricing.assert_awaited_once_with()
+        assert owner._publisher_session == "rotated"
+        assert owner._primary_thread_id == "new-thread"
+        await orchestration.publish_codex_initial_pricing("rotated", bridge_dir)
+        assert observer.publish_initial_pricing.await_count == 2
+    else:
+        observer.publish_initial_pricing.assert_not_awaited()
+        assert owner._publisher_session == "session"
 
 
 @pytest.mark.parametrize("sequence", [None, 0, True, 1, 2**32 + 1, 2**63])
