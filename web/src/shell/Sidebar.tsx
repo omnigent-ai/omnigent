@@ -458,8 +458,8 @@ function isDotMarker(state: SessionState | null): boolean {
   return state === null || state.kind !== "awaiting";
 }
 const SESSION_STATE_DOT_SLOT_CLASS = "w-6 justify-center";
-/** How far the docked sidebar's touch gutter reaches back over the sidebar from its divider. */
-const SIDEBAR_GUTTER_INSET_PX = 6;
+/** How far the docked sidebar's touch gutter reaches back over the sidebar, short of its buttons. */
+const SIDEBAR_GUTTER_INSET_PX = 16;
 
 // Per trailing slot: the title's right reserve, and with the w-6 shared icon,
 // a wider reserve plus the icon offset that sits it just left of the slot.
@@ -1285,11 +1285,17 @@ function SidebarImpl({
   // clear the legacy key so this runs at most once.
   useMigrateLocalPinsToServer(serverPinnedIdSet, pinnedLoaded, pinnedFilterHonored, ownedPinIds);
 
-  // Desktop-only drag-to-resize, mirroring the right rail. The width is
-  // exposed as a CSS variable consumed by the ``md:w-[var(--sidebar-width)]``
-  // class so it only applies on desktop — on mobile the sidebar is a
-  // full-screen overlay (``fixed inset-0``) and the variable is ignored.
-  const { width: sidebarWidth, resizing, handleProps: resizeHandleProps } = useResizableSidebar();
+  // A wide phone (unfolded foldable, landscape) docks the open sidebar beside
+  // the chat instead of over it.
+  const sideBySide = useIsSideBySideSidebarViewport();
+  // Drag-to-resize, mirroring the right rail. The width is exposed as a CSS
+  // variable for the desktop and docked mobile widths; the phone overlay drawer
+  // (``fixed inset-0``) ignores it. Docked, dragging past the floor closes it.
+  const {
+    width: sidebarWidth,
+    resizing,
+    handleProps: resizeHandleProps,
+  } = useResizableSidebar({ onCollapse: sideBySide ? onClose : undefined });
   const floatingPanes = useFloatingPanes();
 
   // On the mobile layout, a leftward swipe on the open drawer slides it shut and
@@ -1300,9 +1306,6 @@ function SidebarImpl({
   const [closeSwipeProgress, setCloseSwipeProgress] = useState<number | null>(null);
   const [openSwipeProgress, setOpenSwipeProgress] = useState<number | null>(null);
   const mobileLayout = useIsMobileViewport();
-  // A wide phone (unfolded foldable, landscape) docks the open sidebar beside
-  // the chat instead of over it.
-  const sideBySide = useIsSideBySideSidebarViewport();
   const closeSwipeEnabled = open && mobileLayout && dragProgress == null;
   const openSwipeEnabled = !open && !peek && mobileLayout && dragProgress == null;
   useSidebarSwipeToOpen({
@@ -1463,10 +1466,10 @@ function SidebarImpl({
           style={dragging ? { opacity: liveDragProgress, transition: "none" } : undefined}
         />
       )}
-      {/* Docked beside the chat, a finger aims at the divider line, so this
-        pointer-only band straddles it, mostly over the chat and clear of the
-        sidebar's own buttons. The separator inside the aside stays the
-        keyboard and screen-reader handle. */}
+      {/* Docked beside the chat, fingers aim at or just inside the divider, so
+        this pointer-only band straddles it, reaching over the sidebar up to its
+        buttons. The separator inside the aside stays the keyboard and
+        screen-reader handle. */}
       {sideBySide && effectiveOpen && (
         <div
           aria-hidden
@@ -1477,7 +1480,7 @@ function SidebarImpl({
           onPointerUp={resizeHandleProps.onPointerUp}
           onPointerCancel={resizeHandleProps.onPointerCancel}
           onLostPointerCapture={resizeHandleProps.onLostPointerCapture}
-          className="absolute inset-y-0 z-40 w-6 cursor-col-resize touch-none md:hidden"
+          className="absolute inset-y-0 z-40 w-[34px] cursor-col-resize touch-none md:hidden"
           style={{ left: sidebarWidth - SIDEBAR_GUTTER_INSET_PX }}
         />
       )}

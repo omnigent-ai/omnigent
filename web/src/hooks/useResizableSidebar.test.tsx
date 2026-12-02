@@ -1,5 +1,5 @@
 import { act, renderHook } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readPanelSizePreference } from "@/lib/panelSizePreferences";
 import { resetSidebarWidthStoreForTesting, useResizableSidebar } from "./useResizableSidebar";
 
@@ -129,6 +129,38 @@ describe("useResizableSidebar", () => {
     act(() => result.current.handleProps.onPointerCancel(pointer(1, 420, "touch")));
     expect(result.current.resizing).toBe(false);
     expect(readPanelSizePreference("sidebarWidthPx")).toBe(420);
+  });
+
+  it("collapses when dragged far enough below the floor, keeping the starting width", () => {
+    const onCollapse = vi.fn();
+    const { result } = renderHook(() => useResizableSidebar({ onCollapse }));
+
+    act(() => result.current.handleProps.onPointerDown(pointer(1, 320, "touch")));
+    // Below the floor the live width follows the finger toward the collapse.
+    act(() => result.current.handleProps.onPointerMove(pointer(1, 120, "touch")));
+    expect(result.current.width).toBe(120);
+    act(() => result.current.handleProps.onPointerUp(pointer(1, 120, "touch")));
+
+    expect(onCollapse).toHaveBeenCalledOnce();
+    expect(result.current.width).toBe(320);
+    expect(readPanelSizePreference("sidebarWidthPx")).toBe(320);
+  });
+
+  it("springs back to the floor without collapsing on a short or cancelled drag below it", () => {
+    const onCollapse = vi.fn();
+    const { result } = renderHook(() => useResizableSidebar({ onCollapse }));
+
+    // Released above the collapse point: held at the 220px floor.
+    dragTo(result, 200, "touch");
+    expect(result.current.width).toBe(220);
+
+    // Past the collapse point, but the system takes the touch away.
+    act(() => result.current.handleProps.onPointerDown(pointer(2, 220, "touch")));
+    act(() => result.current.handleProps.onPointerMove(pointer(2, 40, "touch")));
+    act(() => result.current.handleProps.onPointerCancel(pointer(2, 40, "touch")));
+
+    expect(onCollapse).not.toHaveBeenCalled();
+    expect(result.current.width).toBe(220);
   });
 
   it("clamps down on viewport shrink and springs back to the saved width on widen", () => {

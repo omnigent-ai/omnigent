@@ -1137,7 +1137,7 @@ describe("Sidebar session list", () => {
       expect(screen.getByRole("separator", { name: "Resize sidebar" })).toHaveClass("max-md:block");
       const gutter = screen.getByTestId("sidebar-resize-gutter");
       expect(gutter).toHaveAttribute("aria-hidden", "true");
-      expect(gutter).toHaveStyle({ left: "314px" }); // 320px default width, 6px back over the sidebar
+      expect(gutter).toHaveStyle({ left: "304px" }); // 320px default width, 16px back over the sidebar
       fireEvent.click(screen.getByTestId("settings-nav-appearance"));
       expect(onClose).not.toHaveBeenCalled();
       fireEvent.click(screen.getByRole("button", { name: "Close sidebar" }));

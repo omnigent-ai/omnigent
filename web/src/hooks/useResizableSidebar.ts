@@ -11,6 +11,7 @@
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { readPanelSizePreference, writePanelSizePreference } from "@/lib/panelSizePreferences";
+import { SWIPE_SETTLE_FRACTION } from "./useSidebarSwipeToClose";
 
 // Default 320px (20rem) — wider than the old fixed ``md:w-64`` (256px) sidebar
 // so conversation titles have more room before truncating. The floor keeps the
@@ -19,6 +20,9 @@ import { readPanelSizePreference, writePanelSizePreference } from "@/lib/panelSi
 const DEFAULT_WIDTH_PX = 320;
 const MIN_WIDTH_PX = 220;
 const MAX_WIDTH_RATIO = 0.5;
+// Dragging the edge this far below the floor collapses a sidebar that allows it,
+// matching how far a close swipe has to travel.
+const COLLAPSE_BELOW_PX = MIN_WIDTH_PX * (1 - SWIPE_SETTLE_FRACTION);
 
 function clamp(w: number): number {
   // No viewport available off the DOM (SSR / node test env) — this runs during
@@ -88,12 +92,22 @@ export function resetSidebarWidthStoreForTesting(): void {
  * handle element. Pointer events drive the drag, so mouse, pen and touch all
  * resize. Callers render the handle on desktop and beside a docked mobile
  * sidebar, not on the phone overlay drawer.
+ *
+ * With `onCollapse`, the drag may continue below the minimum width: the live
+ * width follows the pointer, and releasing far enough below the floor calls
+ * `onCollapse` and keeps the width the drag started from.
  */
-export function useResizableSidebar() {
+export function useResizableSidebar({ onCollapse }: { onCollapse?: () => void } = {}) {
   const raw = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
   const width = clamp(raw ?? DEFAULT_WIDTH_PX);
   // The pointer driving the current drag, so a second finger can't take it over.
   const activePointerId = useRef<number | null>(null);
+  const dragStartWidth = useRef<number | null>(null);
+  // Below the floor while dragging toward a collapse; null otherwise.
+  const [collapsingWidth, setCollapsingWidth] = useState<number | null>(null);
+  const collapsingWidthRef = useRef<number | null>(null);
+  const onCollapseRef = useRef(onCollapse);
+  onCollapseRef.current = onCollapse;
   // Mirrors the active drag for rendering, so the open/close width animation can
   // stay off while the user drags the edge.
   const [resizing, setResizing] = useState(false);
@@ -109,10 +123,18 @@ export function useResizableSidebar() {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  const endDrag = useCallback(() => {
+  const endDrag = useCallback((released: boolean) => {
     if (activePointerId.current === null) return;
     activePointerId.current = null;
     setResizing(false);
+    const collapseAt = collapsingWidthRef.current;
+    collapsingWidthRef.current = null;
+    setCollapsingWidth(null);
+    if (released && collapseAt !== null && collapseAt <= COLLAPSE_BELOW_PX) {
+      // Reopening restores the width the user had, not the floor.
+      setStoredWidth(dragStartWidth.current ?? DEFAULT_WIDTH_PX);
+      onCollapseRef.current?.();
+    }
     // Persist once on release to avoid a synchronous localStorage write per move.
     persistWidth(storedWidth);
     document.body.style.cursor = "";
@@ -131,6 +153,7 @@ export function useResizableSidebar() {
       // Keep dragging without capture.
     }
     activePointerId.current = e.pointerId;
+    dragStartWidth.current = storedWidth ?? DEFAULT_WIDTH_PX;
     setResizing(true);
     document.body.style.cursor = "col-resize";
     document.body.style.userSelect = "none";
@@ -140,11 +163,22 @@ export function useResizableSidebar() {
     if (e.pointerId !== activePointerId.current) return;
     // Left panel: width is the pointer's distance from the viewport's left edge.
     setStoredWidth(clamp(e.clientX));
+    const below = onCollapseRef.current && e.clientX < MIN_WIDTH_PX ? Math.max(0, e.clientX) : null;
+    collapsingWidthRef.current = below;
+    setCollapsingWidth(below);
   }, []);
 
-  const onPointerEnd = useCallback(
+  const onPointerUp = useCallback(
     (e: React.PointerEvent<HTMLElement>) => {
-      if (e.pointerId === activePointerId.current) endDrag();
+      if (e.pointerId === activePointerId.current) endDrag(true);
+    },
+    [endDrag],
+  );
+
+  // A cancelled or stolen pointer never collapses the sidebar.
+  const onPointerCancel = useCallback(
+    (e: React.PointerEvent<HTMLElement>) => {
+      if (e.pointerId === activePointerId.current) endDrag(false);
     },
     [endDrag],
   );
@@ -164,19 +198,19 @@ export function useResizableSidebar() {
     [width],
   );
 
-  useEffect(() => endDrag, [endDrag]);
+  useEffect(() => () => endDrag(false), [endDrag]);
 
   return {
-    /** Current sidebar width in px (already viewport-clamped). */
-    width,
+    /** Current sidebar width in px: viewport-clamped, or below the floor mid-collapse. */
+    width: collapsingWidth ?? width,
     /** True while the user drags the resize handle. */
     resizing,
     handleProps: {
       onPointerDown,
       onPointerMove,
-      onPointerUp: onPointerEnd,
-      onPointerCancel: onPointerEnd,
-      onLostPointerCapture: onPointerEnd,
+      onPointerUp,
+      onPointerCancel,
+      onLostPointerCapture: onPointerCancel,
       onKeyDown,
       role: "separator" as const,
       "aria-orientation": "vertical" as const,
