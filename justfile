@@ -56,7 +56,7 @@ _ensure-omnidev:
     fi
     if [ -n "$source_id" ] && command -v omnidev >/dev/null 2>&1 \
         && [ "$(omnidev --source-id 2>/dev/null)" = "$source_id" ]; then exit 0; fi
-    echo "omnidev is missing or was built from different source; reinstalling…"
+    echo "omnidev is missing or was built from other source (an older version or another checkout); reinstalling…"
     OMNIDEV_SOURCE_ID=$source_id just _install-omnidev
 
 # --- Aggregate setup checks / installs ---
