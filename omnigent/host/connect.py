@@ -1674,7 +1674,23 @@ class HostProcess:
                 completed.exception()
 
         task.add_done_callback(_release)
-        return await asyncio.shield(task)
+        try:
+            return await asyncio.shield(task)
+        except (OSError, RuntimeError) as exc:
+            from omnigent.util.process_pressure import resource_pressure_attributes
+
+            attributes = resource_pressure_attributes(exc, observer="host")
+            if attributes:
+                _logger.warning(
+                    "Host operation encountered a resource-admission failure",
+                    extra=debug_event(
+                        "host_resource_pressure",
+                        tracked_runners=len(self._runners),
+                        owned_subprocess_operations=self._owned_subprocess_ops,
+                        **attributes,
+                    ),
+                )
+            raise
 
     def _alive_runner_ids(self) -> list[str]:
         """Return runner IDs without waiting for forkserver control replies.

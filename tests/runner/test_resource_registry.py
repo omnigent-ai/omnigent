@@ -2821,6 +2821,35 @@ async def test_required_terminal_exit_while_running_is_failure(
     assert record.attributes["session_status_before_exit"] == "running"
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux observer-process diagnostic")
+async def test_required_terminal_resource_exit_records_observer_limits(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.util import process_pressure
+
+    monkeypatch.setattr(process_pressure, "_last_snapshot_at", float("-inf"))
+    registry = SessionResourceRegistry()
+    instance = make_test_terminal_instance("claude", "main", tmp_path)
+    instance._remember_pane_snapshot("hook failed: EAGAIN: resource temporarily unavailable")
+    instance._remember_exit_status("1 134")
+    with caplog.at_level(logging.INFO, logger="omnigent.runner.resource_registry"):
+        await registry._finalize_terminal_exit(
+            session_id="conv_pressure",
+            terminal_name="claude",
+            session_key="main",
+            lifecycle=TerminalLifecycle.REQUIRED,
+            instance=instance,
+            resource_role=CLAUDE_NATIVE_TERMINAL_ROLE,
+        )
+    row = next(
+        r for r in caplog.records if getattr(r, "event_name", None) == "terminal_exit_observed"
+    )
+    assert row.attributes["pressure_observer_pid"] == os.getpid()
+    assert row.attributes["pressure_scope"] == "observer_process"
+    assert row.attributes["pressure_observer"] == "runner"
+    assert row.attributes["terminal_exit_status"] == 134
+
+
 def test_trim_terminal_output_keeps_character_tail() -> None:
     # Over the char budget: keep the last N characters, marked as truncated.
     filler = "\n".join(f"line {i} " + "x" * 150 for i in range(30))

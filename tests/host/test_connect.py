@@ -3708,6 +3708,35 @@ async def test_cancelled_readiness_probe_keeps_orphan_reaper_paused(
     assert host._host_subprocess_tasks == set()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux observer-process diagnostic")
+async def test_host_worker_refusal_records_limits_without_starting_another_thread(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from omnigent.util import process_pressure
+
+    monkeypatch.setattr(process_pressure, "_last_snapshot_at", float("-inf"))
+    host = _make_host_process()
+    failure = RuntimeError("can't start new thread")
+
+    def refuse_worker(*args: object, **kwargs: object) -> None:
+        raise failure
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "run_in_executor", refuse_worker)
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.connect"):
+        with pytest.raises(RuntimeError) as raised:
+            await host._run_host_subprocess_in_thread(lambda: None)
+
+    assert raised.value is failure
+    assert host._owned_subprocess_ops == 0
+    assert host._host_subprocess_tasks == set()
+    row = next(
+        r for r in caplog.records if getattr(r, "event_name", None) == "host_resource_pressure"
+    )
+    assert row.attributes["pressure_observer_pid"] == os.getpid()
+    assert row.attributes["pressure_scope"] == "observer_process"
+    assert row.attributes["pressure_observer"] == "host"
+
+
 async def test_cancelled_account_probe_request_does_not_block_disconnect(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -48,6 +48,7 @@ from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.native.native_dispatch import resolve_hook_for_key
 from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.telemetry.surface import CLIENT_SURFACE_ENV_VAR, CLIENT_SURFACES
+from omnigent.util.process_pressure import resource_pressure_attributes
 
 if TYPE_CHECKING:
     from omnigent.harnesses.claude_native.bridge import BackgroundAgentsAfterTurnReader
@@ -2504,6 +2505,11 @@ class SessionResourceRegistry:
         ).lower()
         lifecycle_context["session_activity_epoch"] = str(self.session_activity_epoch(session_id))
         command, args_count, cwd, last_output, exit_status = _terminal_exit_diagnostics(instance)
+        pressure_attributes = (
+            resource_pressure_attributes(last_output or "", observer="runner")
+            if lifecycle == TerminalLifecycle.REQUIRED and exit_status not in (None, 0)
+            else {}
+        )
         expected_close = (
             instance is not None
             and resource_role == CLAUDE_NATIVE_TERMINAL_ROLE
@@ -2608,6 +2614,7 @@ class SessionResourceRegistry:
                 superseded=superseded_by is not None,
                 **output_attributes,
                 **lifecycle_context,
+                **pressure_attributes,
             ),
         )
         if superseded_by is not None:
