@@ -430,7 +430,9 @@ describe("desktop_updater — background downloads", () => {
     h.autoUpdater.emit("update-available", { version: "0.4.0" });
 
     pending.reject(new Error("socket hang up"));
-    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => {
+      setImmediate(resolve);
+    });
 
     assert.deepEqual(plain(h.updater.getStatus()), {
       state: "available",
@@ -446,7 +448,9 @@ describe("desktop_updater — background downloads", () => {
     h.autoUpdater.emit("update-available", { version: "0.4.0" });
 
     pending.reject(new Error("sha512 checksum mismatch"));
-    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => {
+      setImmediate(resolve);
+    });
 
     assert.equal(h.updater.getStatus().state, "error-security");
   });

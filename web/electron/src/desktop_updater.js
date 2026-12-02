@@ -248,9 +248,7 @@ function createDesktopUpdater({
         broadcast({ state: "none" });
       }
     });
-    autoUpdater.on("download-progress", (progress) =>
-      broadcast(downloadingStatus(progress)),
-    );
+    autoUpdater.on("download-progress", (progress) => broadcast(downloadingStatus(progress)));
     autoUpdater.on("update-downloaded", (info) => {
       backgroundDownload = false;
       broadcast({ state: "downloaded", currentVersion: getCurrentVersion(), info });

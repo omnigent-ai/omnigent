@@ -41,7 +41,7 @@ function updateRestoreTarget(serverUrl, currentUrl) {
  */
 function takeUpdateRestore(settings, savedServerUrl) {
   const recorded = settings[UPDATE_RESTORE_KEY];
-  delete settings[UPDATE_RESTORE_KEY];
+  Reflect.deleteProperty(settings, UPDATE_RESTORE_KEY);
   if (!recorded || typeof recorded !== "object") return null;
   const { serverUrl, path } = /** @type {Record<string, unknown>} */ (recorded);
   if (typeof serverUrl !== "string" || typeof path !== "string") return null;

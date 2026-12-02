@@ -1866,7 +1866,7 @@ const updater = createDesktopUpdater({
  */
 function rememberRouteForUpdateRestart() {
   const settings = loadSettings();
-  delete settings[UPDATE_RESTORE_KEY];
+  Reflect.deleteProperty(settings, UPDATE_RESTORE_KEY);
   const saved = normalizeSavedServerUrl(settings.server_url);
   const win = mainWindowsByRecency(mainWindowFocusOrder, mainWindows()).find((candidate) => {
     const state = windows.get(candidate);
