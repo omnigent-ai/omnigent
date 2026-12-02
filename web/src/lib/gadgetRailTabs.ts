@@ -57,6 +57,8 @@ export interface GadgetPromptReview {
   prompt: string;
   gadgetId: string;
   gadgetName: string;
+  /** Omnigent built it from the viewer's selections (Reply), rather than gadget code writing it. */
+  fromSelection?: boolean;
 }
 
 export const useGadgetRailRequest = create<GadgetRailState>(() => ({

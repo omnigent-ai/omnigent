@@ -457,8 +457,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   session menu. Escape, a click elsewhere or going back into the gadget closes
   it, a `Draft · N quotes` badge on the Open session button reopens it, its exit
   button leaves full screen with the same draft, and sending closes it. A parked
-  attachment failure shows "Couldn't send a message · leave full screen to
-  retry". Reply on a gadget's own page opens the gadget full screen beside its
+  attachment failure shows "Couldn't send a message · Leave full screen to
+  retry" in it, and a "Couldn't send" badge on the Open session button while it
+  is closed. Reply on a gadget's own page opens the gadget full screen beside its
   gadget session with that composer open; beside New session (no gadget session
   yet), Reply keeps full screen and adds the quote to the message the **Create
   session** menu shows.

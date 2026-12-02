@@ -662,7 +662,12 @@ export async function quoteInGadgetSession(
     if (kind === "reply" && gadgetFillsScreen(app.id)) {
       // The gadget stays full screen; the Create session menu beside it shows the message.
       navigate(gadgetBoardNewSessionUrl(app.id, prompt, { fullScreen: true }));
-      requestGadgetCreateSessionMenu({ prompt, gadgetId: app.id, gadgetName: app.name });
+      requestGadgetCreateSessionMenu({
+        prompt,
+        gadgetId: app.id,
+        gadgetName: app.name,
+        fromSelection: true,
+      });
       return;
     }
     navigate(gadgetBoardNewSessionUrl(app.id, prompt));

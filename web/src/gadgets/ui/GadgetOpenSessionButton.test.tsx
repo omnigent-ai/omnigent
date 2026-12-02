@@ -319,6 +319,24 @@ describe("GadgetOpenSessionButton", () => {
     );
   });
 
+  it("says a message Reply built came from a selection, not from the gadget", () => {
+    renderButton({ sessionId: null, gadgetId: "g1" });
+    act(() => {
+      requestGadgetCreateSessionMenu({
+        prompt: "> Signups climbed",
+        gadgetId: "g1",
+        gadgetName: "Synthetic board",
+        fromSelection: true,
+      });
+    });
+    act(() => {
+      vi.advanceTimersByTime(50);
+    });
+    const review = screen.getByTestId("gadget-open-session-review");
+    expect(review).toHaveTextContent("Message based on a selection from “Synthetic board”");
+    expect(review).not.toHaveTextContent("Written by the gadget");
+  });
+
   it("doesn't show another gadget's message", () => {
     renderButton({ sessionId: null, gadgetId: "g2" });
     act(() => {

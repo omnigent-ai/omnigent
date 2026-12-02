@@ -165,14 +165,16 @@ describe("the session's composer over a full screen gadget", () => {
     expect(useGadgetComposerDock.getState()).toMatchObject({ sessionId, gadgetId: "g1", anchor });
   });
 
-  it("says a message couldn't be sent while the session has a parked upload", () => {
+  it("says a message couldn't be sent while the session has a parked upload, and offers to leave full screen", () => {
     fillScreen();
     entry.failedUploads = [{ tempId: "t1" }];
     renderPopover();
     act(() => openGadgetComposerDock(sessionId, "g1", anchor));
-    expect(screen.getByRole("dialog")).toHaveTextContent(
-      "Couldn’t send a message · leave full screen to retry",
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Couldn’t send a message · Leave full screen to retry",
     );
+    fireEvent.click(screen.getByRole("button", { name: "Leave full screen to retry" }));
+    expect(useGadgetRailRequest.getState().exitFullScreen).toEqual({ conversationId: sessionId });
   });
 
   it("is a sheet along the bottom on a phone, above the iOS keyboard", () => {
@@ -193,6 +195,34 @@ describe("the session's composer over a full screen gadget", () => {
 });
 
 describe("the draft badge on the Open session button", () => {
+  it("shows Couldn't send once a send from the closed popover parks its upload, with an empty draft", () => {
+    fillScreen();
+    const area = createRef<HTMLDivElement>();
+    const view = render(
+      <div ref={area}>
+        <GadgetComposerPopover gadgetId="g1" sessionId={sessionId} areaRef={area} />
+        <GadgetDraftBadge sessionId={sessionId} />
+      </div>,
+    );
+    act(() => openGadgetComposerDock(sessionId, "g1", anchor));
+    // Sending closes it; the draft is empty now.
+    act(() => useGadgetComposerDock.setState({ open: false }));
+    expect(screen.queryByRole("button", { name: /Draft|Couldn’t send/ })).toBeNull();
+
+    // The attachment fails to upload, and the session parks the message.
+    entry.failedUploads = [{ tempId: "t1" }];
+    view.rerender(
+      <div ref={area}>
+        <GadgetComposerPopover gadgetId="g1" sessionId={sessionId} areaRef={area} />
+        <GadgetDraftBadge sessionId={sessionId} />
+      </div>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Couldn’t send" }));
+    expect(screen.getByRole("dialog", { name: "Reply" })).toHaveTextContent(
+      "Couldn’t send a message",
+    );
+  });
+
   it("shows for this gadget while another gadget's dock is open beside the same session", () => {
     fillScreen();
     act(() => setSessionDraft(sessionId, { text: "Earlier note", files: [] }));

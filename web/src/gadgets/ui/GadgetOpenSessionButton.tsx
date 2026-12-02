@@ -87,15 +87,26 @@ function CreateSlot({ onFilled }: { onFilled: (element: HTMLElement | null) => v
   );
 }
 
-/** The message gadget code wrote for the session, shown before Create session sends it. */
-function PromptReview({ gadgetName, prompt }: { gadgetName: string; prompt: string }) {
+/** The message for the session (gadget code's, or one Reply built), shown before Create session sends it. */
+function PromptReview({
+  gadgetName,
+  prompt,
+  fromSelection = false,
+}: {
+  gadgetName: string;
+  prompt: string;
+  fromSelection?: boolean;
+}) {
   return (
     <div
       data-testid="gadget-open-session-review"
       className="mb-2 max-w-[min(36rem,calc(100vw-2rem))] rounded-md border bg-muted/50 p-2 text-sm"
     >
       <p className="mb-1 text-xs text-muted-foreground">
-        Written by the gadget “{gadgetName}”. Create session sends it to your agent.
+        {fromSelection
+          ? `Message based on a selection from “${gadgetName}”.`
+          : `Written by the gadget “${gadgetName}”.`}{" "}
+        Create session sends it to your agent.
       </p>
       <p className="max-h-48 overflow-y-auto break-words whitespace-pre-wrap">{prompt}</p>
     </div>
@@ -379,7 +390,13 @@ export function GadgetOpenSessionButton({
           if (nestedOpen()) event.preventDefault();
         }}
       >
-        {review !== null && <PromptReview gadgetName={review.gadgetName} prompt={review.prompt} />}
+        {review !== null && (
+          <PromptReview
+            gadgetName={review.gadgetName}
+            prompt={review.prompt}
+            fromSelection={review.fromSelection}
+          />
+        )}
         <div
           ref={setContentRef}
           data-testid="gadget-open-session-controls"

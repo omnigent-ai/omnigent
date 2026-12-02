@@ -64,6 +64,7 @@ export function GadgetComposerPopover({
       mountedFrames.set(key, (mountedFrames.get(key) ?? 1) - 1);
       window.setTimeout(() => {
         if ((mountedFrames.get(key) ?? 0) > 0) return;
+        mountedFrames.delete(key);
         const dock = useGadgetComposerDock.getState();
         if (dock.sessionId === sessionId && dock.gadgetId === gadgetId) closeGadgetComposerDock();
       }, 0);
@@ -161,7 +162,21 @@ function PopoverFrame({
     >
       <div className="flex items-center gap-2 px-3 pt-2 text-sm text-muted-foreground">
         <span className="min-w-0 flex-1 truncate">
-          {parked ? "Couldn’t send a message · leave full screen to retry" : null}
+          {parked ? (
+            <span role="alert" className="text-destructive">
+              Couldn’t send a message ·{" "}
+              <Button
+                type="button"
+                variant="link"
+                size="xs"
+                className="h-auto p-0 text-destructive"
+                componentId="gadgets.composer_popover.retry_after_exit"
+                onClick={() => exitGadgetRailFullScreen(sessionId)}
+              >
+                Leave full screen to retry
+              </Button>
+            </span>
+          ) : null}
         </span>
         <Button
           type="button"
@@ -181,8 +196,9 @@ function PopoverFrame({
 }
 
 /**
- * On the Open session button of a gadget filling the screen: the session's draft while its
- * composer popover is closed. Clicking it opens the composer again where it last was.
+ * On the Open session button of a gadget filling the screen, while the session's composer popover
+ * is closed: "Couldn't send" when the session holds a parked upload failure, else the session's
+ * draft. Clicking it opens the composer again where it last was, with the failure's notice.
  */
 export function GadgetDraftBadge({ sessionId }: { sessionId: string }) {
   const gadgetId = useGadgetRailRequest((state) => state.fullScreenGadgetId);
@@ -190,17 +206,23 @@ export function GadgetDraftBadge({ sessionId }: { sessionId: string }) {
     (state) => state.open && state.sessionId === sessionId && state.gadgetId === gadgetId,
   );
   const { quotes, any } = useSessionDraftSummary(sessionId);
-  if (gadgetId === null || open || !any) return null;
+  const parked = useConversationEntryState(sessionId).failedUploads.length > 0;
+  if (gadgetId === null || open || !(parked || any)) return null;
   return (
     <Button
       type="button"
       variant="outline"
       size="xs"
-      componentId="gadgets.composer_popover.reopen"
-      className="pointer-events-auto rounded-full bg-background"
+      componentId={
+        parked ? "gadgets.composer_popover.reopen_failed" : "gadgets.composer_popover.reopen"
+      }
+      className={cn(
+        "pointer-events-auto rounded-full bg-background",
+        parked && "border-destructive text-destructive",
+      )}
       onClick={() => reopenGadgetComposerDock(sessionId, gadgetId)}
     >
-      {gadgetDraftLabel(quotes)}
+      {parked ? "Couldn’t send" : gadgetDraftLabel(quotes)}
     </Button>
   );
 }

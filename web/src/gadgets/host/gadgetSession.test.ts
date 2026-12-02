@@ -1095,6 +1095,7 @@ describe("gadget session", () => {
         prompt,
         gadgetId: "app-1",
         gadgetName: EDITOR.name,
+        fromSelection: true,
       });
       expect(exitGadgetRailFullScreen).not.toHaveBeenCalled();
     });
