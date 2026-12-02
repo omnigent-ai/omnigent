@@ -91,14 +91,13 @@ def runtime(db_uri: str, flag: dict[str, bool]) -> Iterator[FactoryRuntime]:
 
 
 def _project(db_uri: str, *, opted_in: bool = True) -> str:
-    """A single-user project with a mandate; opting in also creates its Lead."""
+    """A single-user project; opting in creates its Lead and mandate."""
     project_id = uuid.uuid4().hex
     SqlAlchemyProjectStore(db_uri).create(project_id, f"Board {project_id[:6]}", None)
-    changes: dict[str, Any] = {
-        "mandate": "Ship weekly.",
-        **({"enabled": True} if opted_in else {}),
-    }
-    SqlAlchemyFactorySettingsStore(db_uri).update(project_id, actor_user_id=None, changes=changes)
+    if opted_in:
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id=None, changes={"enabled": True, "mandate": "Ship weekly."}
+        )
     return project_id
 
 
