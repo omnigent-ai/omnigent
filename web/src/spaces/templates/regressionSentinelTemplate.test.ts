@@ -264,9 +264,13 @@ describe("Regression sentinel", () => {
     expect(page.__pollWatches).toHaveLength(5);
     expect(page.__pollWatches[0].intervalMs).toBe(3000);
     expect(new Set(page.__pollWatches.map((options) => options.walkDelayMs)).size).toBe(5);
-    for (let index = 0; index < 60; index++) page.__sentinelTrack("pending-" + index);
+    const SERVER_MAX_OPEN_ACTIONS = 10; // MAX_OPEN_ACTIONS in omnigent/spaces/service.py.
+    for (let index = 0; index < SERVER_MAX_OPEN_ACTIONS; index++)
+      page.__sentinelTrack("pending-" + index);
     const active = actionWatches.filter((watch) => !watch.disposed);
-    expect(active.filter((watch) => watch.options.actionIds)).toHaveLength(3);
+    expect(active.filter((watch) => watch.options.actionIds)).toHaveLength(
+      Math.ceil(SERVER_MAX_OPEN_ACTIONS / 20),
+    );
     expect(
       active
         .filter((watch) => watch.options.actionIds)
@@ -286,84 +290,6 @@ describe("Regression sentinel", () => {
     const fastestProgressInterval = Math.min(...active.map((watch) => watch.options.intervalMs));
     const actionRequests = active.length * Math.ceil(60000 / fastestProgressInterval);
     expect(collectionRequests + actionRequests).toBeLessThanOrEqual(180);
-  });
-
-  it("waits for action progress rather than opening more watch batches", async () => {
-    const { ready, load, progress, requests } = startSentinel({ capturePolling: true });
-    await waitFor(() => expect(ready()).toBe(true));
-    await load();
-    const page = document as Document & { __sentinelTrack: (id: string) => void };
-    for (let index = 0; index < 60; index++) page.__sentinelTrack("pending-" + index);
-    await waitFor(() => expect(button("Find metrics")).toBeDefined());
-    button("Find metrics")?.click();
-    await waitFor(() =>
-      expect(document.body.textContent).toContain(
-        "Wait for action progress before requesting more work.",
-      ),
-    );
-    expect(requests).toHaveLength(0);
-    progress[0]({
-      status: "live",
-      items: [{ id: "pending-0", action: "respond_to_task", status: "done" }],
-    });
-    await waitFor(() => expect(button("Find metrics")?.disabled).toBe(false));
-    button("Find metrics")?.click();
-    expect(requests).toHaveLength(1);
-  });
-
-  it("retains an uncertain retry while action progress slots are full", async () => {
-    let count = 0;
-    const { ready, load, listeners, progress, requests } = startSentinel({
-      capturePolling: true,
-      request: () =>
-        ++count === 1
-          ? Promise.reject(
-              Object.assign(new Error("timeout"), {
-                code: "DEADLINE_EXCEEDED",
-                operationId: "scan-op",
-              }),
-            )
-          : Promise.resolve({ actionId: "accepted" }),
-    });
-    await waitFor(() => expect(ready()).toBe(true));
-    await load();
-    await waitFor(() => expect(button("Find metrics")).toBeDefined());
-    button("Find metrics")?.click();
-    await waitFor(() => expect(button("Retry")).toBeDefined());
-    const page = document as Document & { __sentinelTrack: (id: string) => void };
-    for (let index = 0; index < 60; index++) page.__sentinelTrack("pending-" + index);
-    listeners.series?.({ status: "live", items: [], nextCursor: null } as never);
-    await waitFor(() => expect(button("Retry")?.disabled).toBe(true));
-    expect(document.body.textContent).toContain("Wait for action progress before retrying.");
-    progress[0]({
-      status: "live",
-      items: [{ id: "pending-0", action: "respond_to_task", status: "done" }],
-    });
-    await waitFor(() => expect(button("Retry")?.disabled).toBe(false));
-    button("Retry")?.click();
-    expect(requests).toHaveLength(2);
-    expect(requests[1].options).toEqual({ idempotencyKey: "scan-op" });
-  });
-
-  it("reserves a watch slot for each in-flight action request", async () => {
-    const { ready, load, requests } = startSentinel({
-      capturePolling: true,
-      request: () => new Promise(() => {}),
-    });
-    await waitFor(() => expect(ready()).toBe(true));
-    await load({ sentinels: { m1: { ...PLANNED, stage: "guarding" } } });
-    const page = document as Document & { __sentinelTrack: (id: string) => void };
-    for (let index = 0; index < 59; index++) page.__sentinelTrack("pending-" + index);
-    await waitFor(() => expect(button("Pause")).toBeDefined());
-    button("Pause")?.click();
-    button("Measure now")?.click();
-    expect(requests).toHaveLength(1);
-    expect(requests[0]).toMatchObject({ action: "control_guard", params: { command: "pause" } });
-    await waitFor(() =>
-      expect(document.body.textContent).toContain(
-        "Wait for action progress before requesting more work.",
-      ),
-    );
   });
 
   it("retains later-page suggestions between spaced walks", async () => {

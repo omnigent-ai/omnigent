@@ -355,7 +355,6 @@ const PAGE_SCRIPT = `
   const NEEDS = ["needs_approval", "needs_input", "blocked"];
   const COLLS = ["sentinels", "suggestions", "regressions", "tasks", "series"];
   const POLL_INTERVALS = { sentinels: 3000, suggestions: 20000, regressions: 15000, tasks: 7500, series: 15000 };
-  const ACTION_TRACK_LIMIT = 60;
   const ui = { demo: false, preview: false, confirm: null, open: {}, flash: null };
   const pagination = (() => { ${SPACE_KIT_HELPERS} return { watchEveryPage, mergeKnown }; })();
   ${SPACE_INTERACTION_HELPERS}
@@ -447,8 +446,6 @@ const PAGE_SCRIPT = `
   const fresh = new Map(), busy = new Set(), unresolved = new Map(), unresolvedAnswers = new Map(), errs = new Map(), drafts = {}, sentAnswers = new Map();
   const actions = new Map(), tracked = [], recent = [], unresolvedTargets = new Map(), unresolvedRequests = new Map();
   const pendingCreates = {};
-  // Count in-flight sends too, so concurrent receipts cannot exceed three progress-watch batches.
-  const progressCapacityReached = () => tracked.length + busy.size >= ACTION_TRACK_LIMIT;
   let pendingCreate = null, renderQueued = false;
   const chartObserver = typeof window.ResizeObserver === "function" ? new window.ResizeObserver(() => drawChart(current())) : null;
   window.addEventListener("resize", () => drawChart(current()));
@@ -497,7 +494,7 @@ const PAGE_SCRIPT = `
     if (doc) setLocal("tasks", doc); else scheduleRender();
   }
   const tools = createActionTools({ client, actions, tracked, recent, busy, unresolved, unresolvedByKey: unresolvedAnswers, unresolvedTargets, unresolvedRequests, errs, scheduleRender,
-    isDisabled: () => ui.demo || ui.preview || !client.can("action") || progressCapacityReached(), hideProgress: () => ui.demo, isProtected: (key) => ["eval", "rev", "go"].includes(key), blockedKey: "discard", openStatuses: OPEN,
+    isDisabled: () => ui.demo || ui.preview || !client.can("action"), hideProgress: () => ui.demo, isProtected: (key) => ["eval", "rev", "go"].includes(key), blockedKey: "discard", openStatuses: OPEN,
     isKeyProtected: (key, name) => ["respond_to_task", "scan_metrics", "control_guard", "measure_now"].includes(name), retryBlockedReason: preStartRetryBlock,
     recoveredMessage: "The earlier request finished. Review the current plan before continuing.",
     currentTarget: current, bindingFor: binding, sameBinding,
@@ -506,7 +503,6 @@ const PAGE_SCRIPT = `
     textFields: { scan_metrics: ["hint", 500], evaluate_metric: ["context", 4000], revise_plan: ["feedback", 4000], start_guard: ["note", 4000], respond_to_task: ["text", 4000] },
   });
   function request(key, name, params, after, original, taskQuestionValue) {
-    if (progressCapacityReached()) { errs.set(key, { message: "Wait for action progress before requesting more work." }); scheduleRender(); return Promise.resolve(null); }
     const pre = ["eval", "rev", "go"].includes(key);
     if (pre) {
       if (protectedBusy()) return Promise.resolve(null);
@@ -581,7 +577,7 @@ const PAGE_SCRIPT = `
   function errLine(key) {
     const e = errs.get(key); if (!e) return null;
     const writeRetry = key === "pick" || key === "discard" || key === "feedback" || key.startsWith("dismiss:") || (key.startsWith("resp:") && !key.endsWith(":a"));
-    const blocked = e.retry && !writeRetry && progressCapacityReached() ? "Wait for action progress before retrying." : e.retry && ["eval", "rev", "go"].includes(key) ? preStartRetryBlock(key) : "";
+    const blocked = e.retry && ["eval", "rev", "go"].includes(key) ? preStartRetryBlock(key) : "";
     return h("p", { class: "error", role: "alert" }, e.message, e.retry ? h("button", { type: "button", class: "link", "data-omnigent-requires": writeRetry ? "write" : "action", disabled: !!blocked, onclick: e.retry }, "Retry") : null, blocked ? " " + blocked : null);
   }
   function detailsBox(key, title, content) { const node = h("details", { class: "card" }, h("summary", {}, title), content); node.open = !!ui.open[key]; node.addEventListener("toggle", () => { ui.open[key] = node.open; }); return node; }
