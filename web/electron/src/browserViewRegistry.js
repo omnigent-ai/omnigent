@@ -193,6 +193,8 @@ function createBrowserViewRegistry({
   // Set by an SPA that opens `browser-open-tab` requests as new tabs; an older
   // SPA would drop them, so modifier-clicks navigate in place until declared.
   let openTabSupported = false;
+  // Settles once the newest app-link dialog in this registry's window has closed.
+  let lastExternalProtocolClosed = Promise.resolve();
 
   // Apply the current suppress flag to the active view (no-op with none active).
   function applyActiveVisibility() {
@@ -237,7 +239,7 @@ function createBrowserViewRegistry({
       // Enables navigation guards; renderer IPC always sets it.
       navigationPolicyEnforced: false,
       agentContext: null,
-      // One app-link prompt per document or user input, so a page cannot repeat prompts.
+      // One app-link prompt until the user's next click or key press, so a page cannot repeat prompts.
       externalProtocolArmed: true,
       externalProtocolPrompt: null,
       // Design-mode listeners + webContents, set by browserIpc's enable handler
@@ -404,8 +406,9 @@ function createBrowserViewRegistry({
     const controller = new AbortController();
     const wc = entry.view.webContents;
     const origin = navigationOrigin(event, wc);
-    // GTK cannot close a dialog while a newer modal dialog holds the window's input grab.
-    const closed = Promise.resolve(previous?.closed)
+    // GTK cannot close a dialog while a newer modal dialog holds the window's input grab,
+    // so a window shows one of these dialogs at a time.
+    const closed = lastExternalProtocolClosed
       .then(() =>
         controller.signal.aborted
           ? undefined
@@ -424,6 +427,7 @@ function createBrowserViewRegistry({
         }
       });
     entry.externalProtocolPrompt = { controller, closed };
+    lastExternalProtocolClosed = closed;
   }
 
   // Like Chrome, a page asks again only after the user's own click or key press;

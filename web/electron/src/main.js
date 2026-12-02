@@ -3933,7 +3933,7 @@ async function confirmBrowserViewProtocol(win, { url, scheme, origin, signal }) 
     requester: origin,
     signal,
   });
-  if (response === 1 && !signal?.aborted) void shell.openExternal(url);
+  if (response === 1 && !signal?.aborted) shell.openExternal(url).catch(() => {});
 }
 
 /**

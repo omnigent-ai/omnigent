@@ -70,7 +70,8 @@ async function withVerifyDesktop(name, journey) {
     ? process.env.OMNIGENT_DESKTOP_RECORD_DIR
     : path.join(scratch, "recordings");
   const fixture = http.createServer((request, response) => {
-    const launch = new URL(request.url, "http://localhost").searchParams.get("launch");
+    const requested = new URL(request.url, "http://localhost").searchParams.get("launch");
+    const launch = requested === "top" ? "top" : "iframe";
     response.writeHead(200, { "Content-Type": "text/html", "Cache-Control": "no-store" });
     response.end(verifyPage(launch));
   });
@@ -206,7 +207,7 @@ describe(
   },
   () => {
     it(
-      "hands an agent-opened sign-in page's Open Okta Verify click to the OS",
+      "asks before an agent-opened sign-in page's Open Okta Verify click opens the app",
       { timeout: 180_000 },
       () =>
         withVerifyDesktop("browser-external-protocol-agent", async (context) => {
@@ -232,7 +233,7 @@ describe(
     );
 
     it(
-      "hands an address-bar sign-in page's Open Okta Verify click to the OS",
+      "asks before an address-bar sign-in page's Open Okta Verify click opens the app",
       { timeout: 180_000 },
       () =>
         withVerifyDesktop("browser-external-protocol-address-bar", async (context) => {

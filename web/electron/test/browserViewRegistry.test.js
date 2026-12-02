@@ -818,6 +818,7 @@ describe("browserViewRegistry — app links a page opens", () => {
       "javascript:alert(1)",
       "data:text/html,hi",
       "chrome://settings",
+      "omnigent://localhost:8000/c/conv_abc",
       "http://10.0.0.1/",
     ]) {
       assert.equal(fire("will-navigate", url).prevented, true, url);
@@ -887,6 +888,31 @@ describe("browserViewRegistry — app links a page opens", () => {
     prompts[1].close();
     await settle();
     assert.equal(prompts.length, 2, "a page that moved on before its turn never asks");
+  });
+
+  it("keeps one app-link dialog open at a time across the window's tabs", async () => {
+    const prompts = [];
+    const { registry, fire } = makeEventCapturingRegistry({
+      confirmExternalProtocol: (request) =>
+        new Promise((resolve) => {
+          prompts.push({ request, close: resolve });
+        }),
+    });
+    for (const conversationId of ["a", "b"]) {
+      registry.openOrNavigate(conversationId, "https://login.example/", undefined, { agent: true });
+      fire("will-frame-navigate", OKTA_VERIFY, { isMainFrame: false });
+      // oxlint-disable-next-line no-await-in-loop -- each tab asks in turn.
+      await settle();
+    }
+    assert.equal(prompts.length, 1, "the second tab waits for the first tab's dialog");
+    registry.close("a");
+    assert.equal(prompts[0].request.signal.aborted, true);
+    await settle();
+    assert.equal(prompts.length, 1, "the closed tab's dialog is still closing");
+    prompts[0].close();
+    await settle();
+    assert.equal(prompts.length, 2);
+    assert.equal(prompts[1].request.webContents, registry.get("b").view.webContents);
   });
 
   it("does not take an agent's click as the user's request to ask again", async () => {

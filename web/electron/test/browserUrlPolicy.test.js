@@ -396,7 +396,7 @@ describe("browserUrlPolicy — loopback preview URLs", () => {
 });
 
 describe("browserUrlPolicy — external app links", () => {
-  it("names the scheme of a URL only an OS app opens", () => {
+  it("names the scheme of a URL only an OS app opens, except blocked app links", () => {
     assert.equal(
       externalAppScheme("com-okta-authenticator:/deviceChallenge?challengeRequest=x"),
       "com-okta-authenticator:",
@@ -415,6 +415,14 @@ describe("browserUrlPolicy — external app links", () => {
       "chrome://settings",
       "devtools://devtools/bundled/inspector.html",
       "view-source:https://example.com/",
+      "omnigent://localhost:8000/c/conv_abc",
+      "ms-msdt:/id PCWDiagnostic",
+      "MS-MSDT:/id PCWDiagnostic",
+      "search-ms:query=x&crumb=location:\\\\attacker.example\\share",
+      "search:query=x",
+      "ms-officecmd:{}",
+      "ms-cxh-full://0",
+      "smb://attacker.example/share",
       "not a url",
       undefined,
     ]) {
