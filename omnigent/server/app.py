@@ -385,6 +385,10 @@ class ServerInfoResponse(BaseModel):
     # ``POST /v1/sessions/{id}/timers`` saves sys_timer_set timers as scheduled tasks,
     # which needs the database scheduler; absent on older servers.
     session_timers: bool = False
+    # A ``/loop`` timer replaces the running loop in its session and
+    # ``DELETE /v1/sessions/{id}/timers?origin=loop`` stops it; absent on older servers.
+    session_loops: bool = False
+    session_loop_creation: bool = False
     automation_trigger_poll_minutes: int = 10
     # Longest session message this server delivers; older servers omit it and
     # deliver at most 8,000 characters.
@@ -2585,6 +2589,7 @@ def create_app(
                 executor = ClaimedRunExecutor(
                     fire_deps, fire_identity=dispatch_hooks.fire_identity
                 )
+
                 scheduled_task_scheduler = PersistentTaskScheduler(
                     store=scheduled_task_store,
                     on_fire=dispatch_hooks.on_fire or executor.fire,
@@ -4382,6 +4387,9 @@ def create_app(
                     if enabled and (automations_enabled or mode == "allow")
                 ],
                 "session_timers": bool(app.state.session_timers_enabled),
+                "session_loops": scheduled_task_store is not None,
+                "session_loop_creation": bool(app.state.session_timers_enabled)
+                and app.state.feature_flags.enabled(Feature.SESSION_LOOPS),
                 "session_move_source_checks": True,
                 "session_organize_source_checks": True,
                 "session_archive_runner_checks": True,

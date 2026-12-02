@@ -226,6 +226,7 @@ from omnigent.server.routes._sessions.helpers import (
     _session_status_from_cache,
     _set_read_state,
     _start_managed_launch_task,
+    _stop_superseded_loops,
     _surface_model_change_forward_failure,
     _title_content_from_item,
     _validate_terminal_launch_args,
@@ -6483,6 +6484,7 @@ def register_core_routes(
                         request, source.host_id if host_bound else None
                     )
                     raise
+                await _stop_superseded_loops(source.id, conversation_store)
                 # Placed and shared as the source is: now the owner's tabs list it.
                 _announce_session_added(user_id, fork.id)
 
