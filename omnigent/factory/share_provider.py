@@ -137,18 +137,12 @@ class SqlProjectShareProvider:
         skipped; keep reading while ``next_cursor`` is set.
         """
         limit = _page_limit(limit)
-        stmt = (
-            select(
-                SqlProjectShare.project_id,
-                SqlProjectShare.level,
-                SqlProject.user_id,
-                SqlProject.config,
-            )
-            .join(SqlProject, self._project_of_share())
-            .where(
-                SqlProjectShare.workspace_id == current_workspace_id(),
-                SqlProjectShare.user_id == user_id,
-            )
+        stmt = select(
+            SqlProjectShare.project_id,
+            SqlProjectShare.level,
+        ).where(
+            SqlProjectShare.workspace_id == current_workspace_id(),
+            SqlProjectShare.user_id == user_id,
         )
         if after is not None:
             cursor = parse_id(after)
@@ -158,15 +152,30 @@ class SqlProjectShareProvider:
         stmt = stmt.order_by(SqlProjectShare.project_id).limit(limit + 1)
         with self._session("list_projects_shared_with_user") as session:
             rows = session.execute(stmt).all()
-        page = rows[:limit]
+            page = rows[:limit]
+            projects = (
+                {
+                    project_id: (owner_id, config)
+                    for project_id, owner_id, config in session.execute(
+                        select(SqlProject.id, SqlProject.user_id, SqlProject.config).where(
+                            SqlProject.workspace_id == current_workspace_id(),
+                            SqlProject.id.in_([project_id for project_id, _ in page]),
+                        )
+                    )
+                }
+                if page
+                else {}
+            )
         turned_on = self._settings.projects_turned_on(
-            {project_id: decode_config(config) for project_id, _, _, config in page}
+            {project_id: decode_config(config) for project_id, (_, config) in projects.items()}
         )
         return Page(
             [
                 project_id
-                for project_id, stored, owner_id, config in page
-                if _granted(stored, owner_id, user_id, project_id in turned_on) is not None
+                for project_id, stored in page
+                if project_id in projects
+                and _granted(stored, projects[project_id][0], user_id, project_id in turned_on)
+                is not None
             ],
             page[-1][0] if len(rows) > limit else None,
         )

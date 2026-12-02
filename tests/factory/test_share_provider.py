@@ -11,6 +11,7 @@ import pytest
 import sqlalchemy as sa
 
 from omnigent.db.db_models import (
+    SqlProject,
     SqlProjectIdentity,
     SqlProjectShare,
     current_workspace_id,
@@ -171,6 +172,16 @@ def test_listings_page_by_key_and_skip_grants_that_dont_apply(
         provider.grant(project, VIEWER, LEVEL_READ, actor=OWNER)
     dark = make_project(factory_on=False)
     provider.grant(dark, VIEWER, LEVEL_READ, actor=OWNER)
+
+    orphan = make_project()
+    provider.grant(orphan, VIEWER, LEVEL_READ, actor=OWNER)
+    with provider._engine.begin() as connection:
+        connection.execute(sa.delete(SqlProject).where(SqlProject.id == orphan.id))
+    source_ids = sorted([project.id for project in shared] + [dark.id, orphan.id])
+    cursor = source_ids[source_ids.index(orphan.id) - 1] if source_ids.index(orphan.id) else None
+    orphan_page = provider.shared_with_me(VIEWER, after=cursor, limit=1)
+    assert orphan_page.items == []
+    assert orphan_page.next_cursor == (orphan.id if orphan.id != source_ids[-1] else None)
 
     seen, cursor = [], None
     while True:
