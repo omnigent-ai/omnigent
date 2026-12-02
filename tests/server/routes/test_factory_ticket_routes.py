@@ -13,7 +13,7 @@ import pytest
 import pytest_asyncio
 
 from omnigent.factory import tickets
-from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from tests._helpers.statements import recorded_statements
 from tests.server.routes.test_factory_routes import (
     AS_ALICE,
@@ -176,16 +176,17 @@ async def test_each_board_route_holds_its_level(board: Any, db_uri: str) -> None
     assert await status("GET", board) == 404
     _share(db_uri, project_id, LEVEL_READ)
     assert await status("GET", f"{board}/{open_ticket}") == 200
+    # Filing and commenting need EDIT, like every other write.
     assert await status("POST", board, {"title": "Mine"}) == 403
-    _share(db_uri, project_id, LEVEL_COMMENT)
-    assert await status("POST", board, {"title": "Mine"}) == 200
-    assert await status("POST", f"{board}/{open_ticket}/comments", {"text": "Hi"}) == 200
+    assert await status("POST", f"{board}/{open_ticket}/comments", {"text": "Hi"}) == 403
     assert await status("PATCH", f"{board}/{open_ticket}", {"title": "x"}) == 403
     final = {"text": FINAL, "final": True}
     assert await status("POST", f"{board}/{done}/comments", final) == 403
     session = f"{board}/{open_ticket}/sessions/{uuid.uuid4().hex}"
     assert await status("PUT", session, {}) == 403
     _share(db_uri, project_id, LEVEL_EDIT)
+    assert await status("POST", board, {"title": "Mine"}) == 200
+    assert await status("POST", f"{board}/{open_ticket}/comments", {"text": "Hi"}) == 200
     assert await status("PATCH", f"{board}/{open_ticket}", {"title": "x"}) == 200
     assert await status("POST", f"{board}/{done}/comments", final) == 200
     assert await status("PUT", session, {}) == 200

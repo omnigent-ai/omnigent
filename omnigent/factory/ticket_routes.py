@@ -19,7 +19,7 @@ from omnigent.factory import tickets
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
 from omnigent.factory.module import gate
 from omnigent.factory.ticket_store import EVENT_PAGE_MAX, RELATED_IDS_MAX, TICKET_PAGE_MAX
-from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT
+from omnigent.server.auth import LEVEL_EDIT
 
 #: Default page of the ticket and activity listings.
 TICKET_PAGE = 50
@@ -112,7 +112,6 @@ def _listing(page: dict[str, Any]) -> dict[str, Any]:
 def create_ticket_router(access: FactoryAccess) -> APIRouter:
     router = APIRouter(include_in_schema=False)
     reader = Annotated[FactoryCaller, Depends(gate(access))]
-    commenter = Annotated[FactoryCaller, Depends(gate(access, min_level=LEVEL_COMMENT))]
     editor = Annotated[FactoryCaller, Depends(gate(access, min_level=LEVEL_EDIT))]
     tickets_path = "/projects/{project_id}/tickets"
     ticket_path = tickets_path + "/{ticket_id}"
@@ -143,9 +142,9 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
 
     @router.post(tickets_path)
     async def create_ticket(
-        request: Request, body: TicketCreate, caller: commenter
+        request: Request, body: TicketCreate, caller: editor
     ) -> dict[str, Any]:
-        """File a ticket (Commenter); labels, related tickets or a later stage need Editor."""
+        """File a ticket, with any labels, related tickets or later stage (Editor)."""
         fields = body.model_dump()
         return await run(request, caller, tickets.create_ticket, **fields)
 
@@ -199,9 +198,9 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
 
     @router.post(ticket_path + "/comments")
     async def comment_on_ticket(
-        request: Request, ticket_id: TicketId, body: CommentCreate, caller: commenter
+        request: Request, ticket_id: TicketId, body: CommentCreate, caller: editor
     ) -> dict[str, Any]:
-        """Comment on a ticket (Commenter); a final update needs Editor."""
+        """Comment on a ticket, or post its final update (Editor)."""
         return await run(
             request, caller, tickets.comment_on_ticket, ticket_id, **body.model_dump()
         )
