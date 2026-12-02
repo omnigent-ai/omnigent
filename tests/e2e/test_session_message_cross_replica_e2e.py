@@ -515,12 +515,14 @@ def test_unkeyed_lead_messages_reach_worker_on_another_replica(
             and hop["source"] == lead
         ]
     route = "\n".join(_describe(hop, worker_host) for hop in attempts)
-    first = attempts[0] if attempts else {}
-    assert (first.get("replica"), first.get("code"), first.get("named_key")) == (
+    first = attempts[0] if attempts else {"key": "(no request)"}
+    # Unkeyed is the opt-out under test; the lead's own host key would also reach A.
+    assert (first["key"], first.get("replica"), first.get("code"), first.get("named_key")) == (
+        None,
         "a",
         "wrong_replica",
         worker_host,
-    ), f"The lead's first message was not refused by replica A for the worker's key:\n{route}"
+    ), f"The lead's first message was not sent unkeyed and refused by replica A:\n{route}"
     failures = []
     for outcome in outcomes:
         if _queued(outcome["result"]) is not True:
