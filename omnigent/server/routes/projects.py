@@ -76,6 +76,10 @@ from omnigent.server.role_session_modes import (
 from omnigent.server.role_side_chat import refuse_role_side_chat
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._session_create_validation import agent_owner_id
+from omnigent.server.routes.scheduled_task_permissions import (
+    refuse_agent_without_source,
+    request_from_agent,
+)
 from omnigent.server.routes.sessions import announce_projects_changed
 from omnigent.server.schemas import (
     CreateProjectRequest,
@@ -280,11 +284,12 @@ def _refuse_member_agent_choice(project: Project, user_id: str | None, changed: 
 
 
 def is_agent_call(request: Request) -> bool:
-    """Whether an agent's runner made the call: it carries a source or a runner token header."""
-    return (
-        ORCHESTRATION_SOURCE_HEADER in request.headers
-        or RUNNER_TUNNEL_TOKEN_HEADER in request.headers
-    )
+    """Whether an agent's runner made the call: it carries a source or a runner token header.
+
+    Either header is enough. An agent that leaves off its source header and sends only
+    its runner token is still an agent, never the person it runs for.
+    """
+    return request_from_agent(request)
 
 
 def _refuse_agent_mandate_write(request: Request, mandate: str | None) -> None:
@@ -924,7 +929,7 @@ def create_projects_router(
 
     def _refuse_agent_identity_delete(request: Request) -> None:
         """Agents may create and edit identities, but only the project owner removes them."""
-        if ORCHESTRATION_SOURCE_HEADER in request.headers:
+        if is_agent_call(request):
             raise OmnigentError(
                 "Only the project owner can remove a project's identities",
                 code=ErrorCode.FORBIDDEN,
@@ -1009,7 +1014,7 @@ def create_projects_router(
         choice it is the Lead, or the first persona once the Lead is removed.
         """
         user_id = require_user(request, auth_provider)
-        if ORCHESTRATION_SOURCE_HEADER in request.headers:
+        if is_agent_call(request):
             raise OmnigentError(
                 "Only the project owner can change who receives its routed events",
                 code=ErrorCode.FORBIDDEN,
@@ -1053,6 +1058,8 @@ def create_projects_router(
         source_session = _source_session(request)
         if ORCHESTRATION_SOURCE_HEADER in request.headers and source_session is None:
             raise OmnigentError("Invalid orchestration source", code=ErrorCode.INVALID_INPUT)
+        # Without its calling session, an agent's new role would count as owner-made.
+        refuse_agent_without_source(request, "Agents creating roles")
         if body.name is None:
             raise OmnigentError("name is required", code=ErrorCode.INVALID_INPUT)
         project = await _owned_project(project_id, user_id)
@@ -1096,7 +1103,7 @@ def create_projects_router(
         edit it. People with access edit its agent, model and effort (the project's
         session defaults); only the owner edits its charter, like the mandate.
         """
-        if ORCHESTRATION_SOURCE_HEADER in request.headers:
+        if is_agent_call(request):
             raise OmnigentError(
                 "Only the project's people can edit the Lead; agents can't",
                 code=ErrorCode.FORBIDDEN,
@@ -1193,7 +1200,7 @@ def create_projects_router(
             model=body.model or None,
             effort=body.effort or None,
             clear=clear,
-            agent_editor=ORCHESTRATION_SOURCE_HEADER in request.headers,
+            agent_editor=is_agent_call(request),
             scope=body.scope.model_dump() if body.scope is not None else None,
         )
         if identity is None:
@@ -1924,19 +1931,25 @@ def create_projects_router(
         unfile (clearing their ``project_id``). A project with tickets is
         refused unless ``delete_tickets`` is set, which removes its tickets and
         their history too. That is allowed only for a throwaway project (name
-        starting with ``zz-`` or containing "throwaway") and only for the owner,
-        never an agent tool.
+        starting with ``zz-`` or containing "throwaway"). Only the owner deletes a
+        project, never an agent.
 
         :param request: The incoming request, used to identify the user.
         :param project_id: The project to delete.
         :param delete_tickets: Also delete the project's tickets.
         :returns: ``{"id": ..., "object": "project.deleted", "deleted": True}``.
-        :raises OmnigentError: 401 if unauthenticated, 403 for an agent request
-            with ``delete_tickets``, 404 if not found / not owned by the caller,
+        :raises OmnigentError: 401 if unauthenticated, 403 for any agent request,
+            404 if not found / not owned by the caller,
             409 if the project has tickets and ``delete_tickets`` is unset or
             the project is not a throwaway project.
         """
         user_id = require_user(request, auth_provider)
+        # Deleting a project is the owner's own decision, never an agent's.
+        if is_agent_call(request):
+            raise OmnigentError(
+                "Only the project owner can delete a project; agents can't",
+                code=ErrorCode.FORBIDDEN,
+            )
         await _require_private_source(request, user_id)
         existing = await _owned_project(project_id, user_id)
         if existing.user_id != user_id:
@@ -1944,11 +1957,6 @@ def create_projects_router(
                 "Only the project owner can delete a project", code=ErrorCode.FORBIDDEN
             )
         if delete_tickets:
-            if ORCHESTRATION_SOURCE_HEADER in request.headers:
-                raise OmnigentError(
-                    "Only the project owner can delete a project's tickets",
-                    code=ErrorCode.FORBIDDEN,
-                )
             project = await _owned_project(project_id, user_id)
             if not _is_throwaway_project_name(project.name):
                 raise OmnigentError(

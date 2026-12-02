@@ -29,7 +29,11 @@ from omnigent.server.persona_mentions import person_display_name
 from omnigent.server.routes._auth_helpers import attribution_user, require_user
 from omnigent.server.routes.comments import AddCommentRequest, UpdateCommentRequest
 from omnigent.server.routes.project_ticket_attachments import PROJECT_METADATA_KEY
-from omnigent.server.session_orchestration import require_private_bound_source
+from omnigent.server.routes.scheduled_task_permissions import refuse_agent_without_source
+from omnigent.server.session_orchestration import (
+    require_named_source_private,
+    require_private_bound_source,
+)
 from omnigent.server.slack_responder import responder_write_guard
 from omnigent.server.system_turns import system_turn
 from omnigent.stores import ConversationStore, ProjectStore
@@ -227,8 +231,30 @@ def create_project_files_router(
 
     async def require_project(request: Request, project_id: str) -> str:
         user_id = require_user(request, auth_provider)
+        refuse_agent_without_source(request, "Project file tools")
         await asyncio.to_thread(store.require_project, project_id, user_id=user_id)
-        return uuid_to_bytes(project_id).hex()
+        project = uuid_to_bytes(project_id).hex()
+        await require_calling_session(request, user_id, project)
+        return project
+
+    async def require_calling_session(request: Request, user_id: str | None, project: str) -> None:
+        """An agent's call must come from its own session, on its runner, in this project."""
+        raw_source = request.headers.get(ORCHESTRATION_SOURCE_HEADER)
+        if raw_source is None or conversation_store is None:
+            return
+        await asyncio.to_thread(
+            require_named_source_private, request, user_id, conversation_store, permission_store
+        )
+        try:
+            source_id = uuid_to_bytes(raw_source).hex()
+        except InvalidUuidError as exc:
+            raise OmnigentError("Invalid calling session", code=ErrorCode.FORBIDDEN) from exc
+        source = await asyncio.to_thread(conversation_store.get_conversation, source_id)
+        if source is None or source.archived or source.project_id != project:
+            raise OmnigentError(
+                "Project file tools are scoped to their calling session's project",
+                code=ErrorCode.FORBIDDEN,
+            )
 
     async def project_file(project: str, file_id: str) -> StoredFile:
         stored = await asyncio.to_thread(file_store.get, _hex(file_id, "File"))
@@ -774,6 +800,7 @@ class _CommentAgents:
         otherwise it's refused rather than treated as the person it runs for.
         """
         if ORCHESTRATION_SOURCE_HEADER not in request.headers:
+            refuse_agent_without_source(request, "Agent file comments")
             return None
         if self.conversations is None or self.permissions is None:
             raise OmnigentError(

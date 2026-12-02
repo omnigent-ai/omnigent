@@ -101,7 +101,10 @@ from omnigent.server.routes._sessions.helpers import (
     _permission_level_from_grants,
     _resolve_harness,
 )
-from omnigent.server.routes.scheduled_task_permissions import request_from_agent
+from omnigent.server.routes.scheduled_task_permissions import (
+    refuse_agent_without_source,
+    request_from_agent,
+)
 from omnigent.server.session_orchestration import require_named_source_private
 from omnigent.server.slack_responder import responder_write_guard
 from omnigent.server.ticket_review import (
@@ -561,6 +564,7 @@ def create_project_tickets_router(
         user_id = require_user(request, auth_provider)
         raw_source = request.headers.get(ORCHESTRATION_SOURCE_HEADER)
         if raw_source is None:
+            refuse_agent_without_source(request, "Ticket tools")
             return TicketActor(user_id)
         if coordination is not None:
             await asyncio.to_thread(

@@ -94,6 +94,19 @@ def request_from_agent(request: Request) -> bool:
     )
 
 
+def refuse_agent_without_source(request: Request, action: str) -> None:
+    """Refuse an agent's request that doesn't name its calling session.
+
+    A runner token marks an agent. Without the source header, the request would
+    otherwise pass as the person the agent runs for.
+
+    :param action: What is refused, for the message, e.g. ``"Ticket tools"``.
+    :raises OmnigentError: 403 for a runner token sent without a source header.
+    """
+    if request_from_agent(request) and ORCHESTRATION_SOURCE_HEADER not in request.headers:
+        raise OmnigentError(f"{action} require the calling session", code=ErrorCode.FORBIDDEN)
+
+
 def owns_scheduled_task(task: ScheduledTask, owner_id: str | None) -> bool:
     """Whether *owner_id* (``None`` for the local user) owns the live *task*.
 
