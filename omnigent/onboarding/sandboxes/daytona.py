@@ -44,7 +44,7 @@ import os
 import time
 import uuid
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import click
 
@@ -111,6 +111,9 @@ _CREATE_TIMEOUT_S: float = 900.0
 # timeout as a cold create instead of Daytona's 60-second SDK default.
 _RESUME_TIMEOUT_S: float = 900.0
 
+# Snapshot states that never turn active without operator action.
+_SNAPSHOT_FAILED_STATES: frozenset[str] = frozenset({"error", "build_failed", "removing"})
+
 # Daytona's idle auto-stop default is 15 minutes; 0 disables it. An
 # Omnigent host must survive arbitrary idle gaps between turns, so
 # auto-stop is always disabled (sandbox lifecycle is owned by the
@@ -145,6 +148,12 @@ def _ensure_sdk() -> None:
             "then set DAYTONA_API_KEY (create a key at "
             "https://app.daytona.io)."
         ) from exc
+
+
+def _snapshot_state(info: object) -> str:
+    """Return a Daytona snapshot's state as its lowercase value, e.g. ``"active"``."""
+    state = getattr(info, "state", None)
+    return str(getattr(state, "value", state))
 
 
 def _unusable_state_error(
@@ -251,6 +260,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         memory: int | None = None,
         disk: int | None = None,
         auto_delete_interval: int | None = None,
+        snapshot: str | None = None,
     ) -> None:
         """
         Initialize the launcher.
@@ -282,6 +292,11 @@ class DaytonaSandboxLauncher(SandboxLauncher):
             Daytona's default (auto-delete disabled); ``0`` deletes on
             stop. The interval starts only once the sandbox is stopped;
             a failed delete request does not stop a running sandbox.
+        :param snapshot: Optional name of a snapshot registered in the
+            Daytona organization — ``sandbox.daytona.snapshot``. When set,
+            sandboxes are created from it instead of an image, and the
+            snapshot's own image and resources apply (*image*, *cpu*,
+            *memory* and *disk* are ignored).
         """
         self._image_ref = image
         self._env_names = tuple(env) if env is not None else None
@@ -289,6 +304,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         self._memory = memory if memory is not None else _SANDBOX_MEMORY_GIB
         self._disk = disk
         self._auto_delete_interval = auto_delete_interval
+        self._snapshot = snapshot
         self._client: daytona_sdk.Daytona | None = None
         self._sandboxes: dict[str, DaytonaSandbox] = {}
 
@@ -391,7 +407,8 @@ class DaytonaSandboxLauncher(SandboxLauncher):
 
     def provision(self, name: str) -> str:
         """
-        Create a new Daytona sandbox from the host image.
+        Create a new Daytona sandbox from the configured snapshot, else
+        from the host image.
 
         Idle auto-stop is disabled (Daytona's 15-minute default would
         kill a host sitting between turns); the sandbox lives until the
@@ -407,32 +424,44 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         _ensure_sdk()
         import daytona
 
-        resolved_ref = self._image_ref or os.environ.get(HOST_IMAGE_ENV_VAR) or DEFAULT_HOST_IMAGE
         env_vars = self._resolve_sandbox_env()
-        click.echo(f"▸ Creating Daytona sandbox '{name}' from {resolved_ref}")
+        settings: dict[str, Any] = {
+            "env_vars": env_vars or None,
+            "labels": {"omnigent-name": name},
+            # Disable idle auto-stop (Daytona's 15-minute default would
+            # kill the host between turns); the managed-session machinery
+            # owns sandbox termination.
+            "auto_stop_interval": _AUTO_STOP_DISABLED,
+            "outbound_proxy_url": os.environ.get(OUTBOUND_PROXY_URL_ENV_VAR) or None,
+            # None keeps Daytona's default (auto-delete disabled); a
+            # configured value reaps stopped sandboxes server-side.
+            "auto_delete_interval": self._auto_delete_interval,
+        }
+        image = self._image_ref or os.environ.get(HOST_IMAGE_ENV_VAR) or DEFAULT_HOST_IMAGE
+        source = f"snapshot {self._snapshot}" if self._snapshot else image
+        click.echo(f"▸ Creating Daytona sandbox '{name}' from {source}")
         try:
-            handle = self._daytona().create(
-                daytona.CreateSandboxFromImageParams(
-                    image=resolved_ref,
-                    env_vars=env_vars or None,
-                    labels={"omnigent-name": name},
-                    # Disable idle auto-stop (Daytona's 15-minute default
-                    # would kill the host between turns); the managed-
-                    # session machinery owns sandbox termination.
-                    auto_stop_interval=_AUTO_STOP_DISABLED,
-                    outbound_proxy_url=os.environ.get(OUTBOUND_PROXY_URL_ENV_VAR) or None,
-                    # None keeps Daytona's default (auto-delete disabled);
-                    # a configured value reaps stopped sandboxes server-side.
-                    auto_delete_interval=self._auto_delete_interval,
-                    resources=daytona.Resources(
-                        cpu=self._cpu, memory=self._memory, disk=self._disk
+            if self._snapshot:
+                self._ensure_snapshot_active(self._snapshot)
+                # The snapshot fixes the image and the sandbox resources.
+                handle = self._daytona().create(
+                    daytona.CreateSandboxFromSnapshotParams(snapshot=self._snapshot, **settings),
+                    timeout=_CREATE_TIMEOUT_S,
+                )
+            else:
+                handle = self._daytona().create(
+                    daytona.CreateSandboxFromImageParams(
+                        image=image,
+                        resources=daytona.Resources(
+                            cpu=self._cpu, memory=self._memory, disk=self._disk
+                        ),
+                        **settings,
                     ),
-                ),
-                timeout=_CREATE_TIMEOUT_S,
-                # First-use image pulls stream build logs; echo them so a
-                # slow cold create is visibly progressing in the server log.
-                on_snapshot_create_logs=click.echo,
-            )
+                    timeout=_CREATE_TIMEOUT_S,
+                    # First-use image pulls stream build logs; echo them so a
+                    # slow cold create is visibly progressing in the server log.
+                    on_snapshot_create_logs=click.echo,
+                )
         except daytona.DaytonaError as exc:
             # SDK boundary: surface the provider's reason (quota, image
             # pull failure, "verify your email" account suspensions, …)
@@ -444,6 +473,49 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         self._sandboxes[sandbox_id] = handle
         click.echo(f"  → created {sandbox_id}")
         return sandbox_id
+
+    def _ensure_snapshot_active(self, snapshot: str) -> None:
+        """
+        Wait until *snapshot* is active, activating it first if inactive.
+
+        Daytona deactivates a snapshot after two weeks without use, and a
+        create from an inactive snapshot fails.
+
+        :param snapshot: Name of the registered snapshot.
+        :raises click.ClickException: When activation is refused, the
+            snapshot is in a failed state, or it is not active within the
+            create timeout.
+        """
+        client = self._daytona()
+        info = client.snapshot.get(snapshot)
+        if _snapshot_state(info) == "inactive":
+            click.echo(f"  → activating Daytona snapshot '{snapshot}'")
+            try:
+                info = client.snapshot.activate(snapshot)
+            except Exception as exc:
+                # The SDK leaves this call's API errors unwrapped. A concurrent
+                # launch may have activated the snapshot already.
+                info = client.snapshot.get(snapshot)
+                if _snapshot_state(info) == "inactive":
+                    reason = getattr(exc, "body", None) or exc
+                    raise click.ClickException(
+                        f"Could not activate Daytona snapshot '{snapshot}': {reason}"
+                    ) from exc
+        deadline = time.monotonic() + _CREATE_TIMEOUT_S
+        while (state := _snapshot_state(info)) != "active":
+            if state in _SNAPSHOT_FAILED_STATES:
+                reason = getattr(info, "error_reason", None)
+                raise click.ClickException(
+                    f"Daytona snapshot '{snapshot}' is in state {state!r}"
+                    f"{f': {reason}' if reason else ''}; it cannot create sandboxes."
+                )
+            if time.monotonic() >= deadline:
+                raise click.ClickException(
+                    f"Timed out waiting for Daytona snapshot '{snapshot}' to become active "
+                    f"(state: {state!r})."
+                )
+            time.sleep(1.0)
+            info = client.snapshot.get(snapshot)
 
     def _wait_for_archive(self, handle: DaytonaSandbox, sandbox_id: str) -> None:
         """Wait for Daytona's archive transition, which has no SDK wait primitive."""

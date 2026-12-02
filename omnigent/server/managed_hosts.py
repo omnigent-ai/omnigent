@@ -87,6 +87,9 @@ stores into ``create_app``):
            # local: {home_dir: /data/boxlite, registry: {...}}  # LOCAL (default if omitted)
          daytona:                 # optional block (provider: daytona)
            image: docker.io/me/omnigent-host:latest  # default: official image
+           snapshot: omnigent-host-v1  # optional; create from this registered
+                                       # snapshot instead (excludes image,
+                                       # cpu, memory and disk)
            env: [OPENAI_API_KEY, GIT_TOKEN]  # SERVER env var NAMES whose
                                              # values are injected as
                                              # sandbox env
@@ -2013,9 +2016,20 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
         if section is not None:
             _reject_unknown_keys(
                 section,
-                {"image", "env", "cpu", "memory", "disk", "auto_delete_interval"},
+                {"image", "env", "cpu", "memory", "disk", "auto_delete_interval", "snapshot"},
                 "sandbox.daytona",
             )
+        snapshot = _parse_provider_string(raw, "daytona", "snapshot")
+        if section is not None and snapshot is not None:
+            fixed_by_snapshot = [
+                key for key in ("image", "cpu", "memory", "disk") if section.get(key) is not None
+            ]
+            if fixed_by_snapshot:
+                raise ValueError(
+                    "server config 'sandbox.daytona.snapshot' cannot be combined with "
+                    f"{', '.join(fixed_by_snapshot)}: the snapshot fixes the image and "
+                    "the sandbox resources"
+                )
         launcher_factory = _daytona_launcher_factory(
             image=_parse_provider_image(raw, "daytona"),
             env=_parse_provider_env(raw, "daytona"),
@@ -2025,6 +2039,7 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
             auto_delete_interval=_parse_provider_nonnegative_int(
                 raw, "daytona", "auto_delete_interval"
             ),
+            snapshot=snapshot,
         )
         token_ttl_s = DAYTONA_MANAGED_TOKEN_TTL_S
     elif provider == "blaxel":
@@ -2447,6 +2462,7 @@ def _daytona_launcher_factory(
     memory: int | None,
     disk: int | None,
     auto_delete_interval: int | None,
+    snapshot: str | None,
 ) -> Callable[[], SandboxHostLauncher]:
     """
     Build the launcher factory for the YAML ``provider: daytona`` path.
@@ -2468,6 +2484,9 @@ def _daytona_launcher_factory(
     :param auto_delete_interval: Minutes a STOPPED sandbox lingers
         before Daytona deletes it server-side, or ``None`` to leave
         auto-delete disabled.
+    :param snapshot: Name of a snapshot registered in the Daytona
+        organization to create sandboxes from instead of an image, e.g.
+        ``"omnigent-host-v1"``, or ``None`` to create from the image.
     :returns: A factory producing parameterized Daytona launchers.
     """
 
@@ -2482,6 +2501,7 @@ def _daytona_launcher_factory(
             memory=memory,
             disk=disk,
             auto_delete_interval=auto_delete_interval,
+            snapshot=snapshot,
         )
 
     return _build

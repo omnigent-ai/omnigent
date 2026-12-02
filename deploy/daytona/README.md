@@ -173,6 +173,31 @@ Resuming after expiry creates a fresh workspace, losing uncommitted changes.
 Sizing and auto-delete settings apply only to new sandboxes; resumed sandboxes
 keep the settings they were created with.
 
+To skip the slow first launch from an image, register the host image as a
+Daytona [snapshot](https://www.daytona.io/docs/en/snapshots) once and create
+sandboxes from it:
+
+```bash
+daytona-v0 snapshot create omnigent-host-<version> \
+  --image ghcr.io/omnigent-ai/omnigent-host:v<version> --cpu 2 --memory 4 --disk 10
+```
+
+```yaml
+sandbox:
+  provider: daytona
+  server_url: https://your-host
+  daytona:
+    snapshot: omnigent-host-<version>
+```
+
+A snapshot fixes the image and the sandbox size, so `snapshot` can't be
+combined with `image`, `cpu`, `memory` or `disk`; set the size when you
+register it. Daytona doesn't accept `latest` as a snapshot image, so
+register a new snapshot when you upgrade the server to keep new hosts on
+its version. Daytona deactivates a snapshot after two weeks without use;
+Omnigent reactivates it before the next launch, which needs an API key
+with `write:snapshots`.
+
 A top-level `sandbox.host_config:` (provider-agnostic) holds verbatim
 in-sandbox `~/.omnigent/config.yaml` content — e.g. a `providers:`
 block routing a harness through a self-hosted gateway — installed into
@@ -308,7 +333,8 @@ it.
   with `curl <server_url>/health` inside a sandbox. On Tier 3+, check
   `/tmp/omnigent-host.log` inside the sandbox.
 - **Slow first launch** — the initial create from a new image builds a
-  Daytona snapshot (minutes); subsequent launches are seconds.
+  Daytona snapshot (minutes); subsequent launches are seconds. Creating
+  from a [registered snapshot](#server-managed-sandboxes) skips this.
 - **"Organization is suspended: Please verify your email address"** —
   complete email verification in the
   [dashboard](https://app.daytona.io/dashboard/limits) (signing up via
@@ -322,7 +348,9 @@ it.
   between turns), and deletes the sandbox when its session is deleted.
 - **First launch per image is slow.** Daytona builds an internal
   snapshot from the image on first use (minutes for the ~1.4 GiB host
-  image); subsequent launches reuse it (seconds).
+  image); subsequent launches reuse it (seconds). A
+  [registered snapshot](#server-managed-sandboxes) avoids the slow first
+  launch.
 - **Custom images** work like Modal's: build the `host` target of
   [`deploy/docker/Dockerfile`](../docker/Dockerfile)
   (`--platform linux/amd64`) and push it to any registry Daytona can

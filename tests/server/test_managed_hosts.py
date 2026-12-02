@@ -451,8 +451,8 @@ def test_parse_daytona_without_section_defaults(
 ) -> None:
     """
     `provider: daytona` + `server_url` is a complete config: image,
-    env and sizing are optional and reach the launcher as None (its own
-    env-var fallbacks / official-image and size defaults apply).
+    env, sizing and snapshot are optional and reach the launcher as None
+    (its own env-var fallbacks / official-image and size defaults apply).
     """
     cfg = parse_sandbox_config({"provider": "daytona", "server_url": "https://s.example.com"})
     assert cfg is not None
@@ -463,6 +463,31 @@ def test_parse_daytona_without_section_defaults(
     assert fake.image is None
     assert fake.env is None
     assert (fake.cpu, fake.memory, fake.disk, fake.auto_delete_interval) == (None,) * 4
+    assert fake.snapshot_name is None
+
+
+def test_parse_daytona_snapshot_reaches_the_launcher(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A configured snapshot reaches the launcher alongside the keys it does not fix."""
+    cfg = parse_sandbox_config(
+        {
+            "provider": "daytona",
+            "server_url": "https://s.example.com",
+            "daytona": {
+                "snapshot": "omnigent-host-v1",
+                "env": ["OPENAI_API_KEY"],
+                "auto_delete_interval": 60,
+            },
+        }
+    )
+    assert cfg is not None
+    fake = FakeSandboxLauncher()
+    install_fake_daytona_launcher(monkeypatch, fake)
+    assert cfg.default.launcher_factory() is fake
+    assert fake.snapshot_name == "omnigent-host-v1"
+    assert fake.env == ["OPENAI_API_KEY"]
+    assert fake.auto_delete_interval == 60
 
 
 def test_parse_valid_blaxel_config_builds_parameterized_factory(
@@ -1912,6 +1937,19 @@ def test_parse_microsandbox_public_server_keeps_explicit_host_ports(
         (
             {"provider": "daytona", "server_url": "https://s", "daytona": {"momory": 8}},
             "sandbox.daytona",
+        ),
+        (
+            {"provider": "daytona", "server_url": "https://s", "daytona": {"snapshot": " "}},
+            "sandbox.daytona.snapshot",
+        ),
+        # The snapshot fixes the image and resources; silently ignoring these would mislead.
+        (
+            {
+                "provider": "daytona",
+                "server_url": "https://s",
+                "daytona": {"snapshot": "omnigent-host-v1", "image": "x", "cpu": 4},
+            },
+            "cannot be combined with image, cpu",
         ),
         # blaxel section present but malformed.
         ({"provider": "blaxel", "server_url": "https://s", "blaxel": "x"}, "sandbox.blaxel"),

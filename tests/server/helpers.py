@@ -447,6 +447,7 @@ def install_fake_daytona_launcher(
         memory: int | None = None,
         disk: int | None = None,
         auto_delete_interval: int | None = None,
+        snapshot: str | None = None,
     ) -> FakeSandboxLauncher:
         """Stand-in constructor recording the construction wiring."""
         fake.image = image
@@ -455,6 +456,7 @@ def install_fake_daytona_launcher(
         fake.memory = memory
         fake.disk = disk
         fake.auto_delete_interval = auto_delete_interval
+        fake.snapshot_name = snapshot
         return fake
 
     monkeypatch.setattr(daytona_mod, "DaytonaSandboxLauncher", _ctor)
