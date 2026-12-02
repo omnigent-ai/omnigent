@@ -14,7 +14,6 @@ import pytest
 import sqlalchemy as sa
 
 from omnigent.db.beta_factory_models import (
-    SqlBetaFactoryDoc,
     SqlBetaFactoryEvent,
     SqlBetaFactoryQueue,
 )
@@ -30,20 +29,9 @@ from omnigent.factory.beta.store import (
     day_of,
 )
 from omnigent.factory.beta.workers import Pacing, run_purge, run_sweep
-from tests.factory.conftest import FakeClock
-from tests.factory.test_beta_store import _statements
+from tests.factory._beta_helpers import FakeClock, _docs, _statements
 
-
-def _docs(db_uri: str, project: str, kind: int, workspace: int = 0) -> dict[bytes, Any]:
-    """A project's stored documents of one kind code, by key: ``(payload, expires_day)``."""
-    docs = SqlBetaFactoryDoc
-    with get_or_create_engine(db_uri).connect() as connection:
-        rows = connection.execute(
-            sa.select(docs.doc_key, docs.payload, docs.expires_day).where(
-                docs.workspace_id == workspace, docs.project_id == project, docs.kind == kind
-            )
-        )
-        return {row.doc_key: (row.payload, row.expires_day) for row in rows}
+pytestmark = pytest.mark.usefixtures("_beta_registry")
 
 
 def _no_sleep(_seconds: float) -> None:
@@ -369,6 +357,7 @@ def test_the_sweep_recovers_invalid_saved_state(
         assert messages == ["Restarting beta lease sweep: cursor has an invalid shape"]
 
 
+@pytest.mark.parametrize("workspace", [0, 3])
 def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
     store: SqlAlchemyBetaFactoryStore,
     project: str,
@@ -376,31 +365,33 @@ def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
     clock: FakeClock,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    workspace: int,
 ) -> None:
-    monkeypatch.setattr(beta_store, "DELETE_BATCH", 2)
-    for key in ("a", "b", "c"):
-        store.put_doc(project, "seen", key, {"v": 1})
-    store.put_doc(project, "note", "kept", {"v": 1})
-    store.append_events(project, "usage", [{"v": 1}] * 3)
-    day = day_of(clock.now)
-    clock.now += 31 * 86_400
-    store.put_doc(project, "seen", "fresh", {"v": 1})
-    closed.add(project)
-    documents = store.purge_steps()[0]
-    assert [documents(), documents(), documents()] == [2, 1, 0]
-    pauses: list[float] = []
-    assert run_purge(store, holder="worker", sleep=pauses.append) == 3
-    assert pauses == [Pacing().pause_seconds]
-    closed.clear()
-    assert [doc.key for doc in store.list_docs(project, "seen").items] == ["fresh"]
-    assert store.get_doc(project, "note", "kept") is not None
-    assert store.read_events(project, "usage", first_day=day, last_day=day).items == []
-    counters = _docs(db_uri, project, COUNTER_KIND_CODE)
-    assert {key: payload["n"] for key, (payload, _) in counters.items()} == {
-        (901).to_bytes(2, "big"): 1,
-        (902).to_bytes(2, "big"): 1,
-        b"total": 2,
-    }
+    with workspace_scope(workspace):
+        monkeypatch.setattr(beta_store, "DELETE_BATCH", 2)
+        for key in ("a", "b", "c"):
+            store.put_doc(project, "seen", key, {"v": 1})
+        store.put_doc(project, "note", "kept", {"v": 1})
+        store.append_events(project, "usage", [{"v": 1}] * 3)
+        day = day_of(clock.now)
+        clock.now += 31 * 86_400
+        store.put_doc(project, "seen", "fresh", {"v": 1})
+        closed.add(project)
+        documents = store.purge_steps()[0]
+        assert [documents(), documents(), documents()] == [2, 1, 0]
+        pauses: list[float] = []
+        assert run_purge(store, holder="worker", sleep=pauses.append) == 3
+        assert pauses == [Pacing().pause_seconds]
+        closed.clear()
+        assert [doc.key for doc in store.list_docs(project, "seen").items] == ["fresh"]
+        assert store.get_doc(project, "note", "kept") is not None
+        assert store.read_events(project, "usage", first_day=day, last_day=day).items == []
+        counters = _docs(db_uri, project, COUNTER_KIND_CODE, workspace)
+        assert {key: payload["n"] for key, (payload, _) in counters.items()} == {
+            (901).to_bytes(2, "big"): 1,
+            (902).to_bytes(2, "big"): 1,
+            b"total": 2,
+        }
 
 
 def test_purge_runs_stop_at_their_budget_and_after_a_slow_batch(
@@ -613,6 +604,11 @@ def test_the_sweep_clears_only_deleted_projects_and_resumes_its_walk(
     for owner in (alive, *gone):
         store.put_doc(owner, "note", "k", {"v": 1})
         store.append_events(owner, "usage", [{"v": 1}])
+    events_only = "6" * 32
+    store.append_events(events_only, "usage", [{"v": 1}])
+    gone.append(events_only)
+    assert _docs(db_uri, events_only, 901) == {}
+    assert _event_counts(db_uri, events_only) == {901: 1}
     store.put_doc(WORKSPACE_SCOPE, "note", "k", {"v": 1})
     store.put_doc(USER_SCOPE, "note", "user-hash:k", {"v": 1})
     with workspace_scope(3):
