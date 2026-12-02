@@ -13,7 +13,11 @@ import pytest
 import sqlalchemy as sa
 
 from omnigent.db import envelope
-from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryQueue
+from omnigent.db.beta_factory_models import (
+    SqlBetaFactoryDoc,
+    SqlBetaFactoryEvent,
+    SqlBetaFactoryQueue,
+)
 from omnigent.db.db_models import SqlProject, workspace_scope
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.db.utils import get_or_create_engine
@@ -128,8 +132,13 @@ def test_concurrent_claims_never_share_an_item(
     assert set(first).isdisjoint(second) and set(first) | set(second) == queued
 
 
+@pytest.mark.parametrize("counter_key", [DEAD_LETTER_KIND_CODE.to_bytes(2, "big"), b"total"])
 def test_failed_items_back_off_then_become_dead_letters(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, db_uri: str
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    db_uri: str,
+    counter_key: bytes,
 ) -> None:
     failing = store.enqueue("jobs", project, {"v": 1, "n": 1})
     for attempt, backoff in ((1, 10), (2, 20), (3, None)):
@@ -155,6 +164,43 @@ def test_failed_items_back_off_then_become_dead_letters(
         {"v": 1, "queue": "jobs", "attempts": 3, "item": {"v": 1, "n": 2}},
         expires,
     )
+    # An unreadable dead-letter counter must not discard a healthy leased neighbor.
+    exhausted = store.enqueue("jobs", project, {"v": 1, "n": 3})
+    for _ in range(3):
+        [last_attempt] = store.claim("jobs")
+        clock.now += 61
+    docs = SqlBetaFactoryDoc
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(docs)
+            .where(
+                docs.workspace_id == 0,
+                docs.project_id == project,
+                docs.kind == COUNTER_KIND_CODE,
+                docs.doc_key == counter_key,
+            )
+            .values(payload=sa.literal(b"unreadable counter", type_=sa.LargeBinary))
+        )
+    original = _raw_rows(store, docs, project)
+    healthy_project = uuid.uuid4().hex
+    healthy = store.enqueue("jobs", healthy_project, {"v": 1, "n": 4})
+    [claimed] = store.claim("jobs")
+    assert claimed.id == healthy and claimed.attempts == 1
+    assert store.ack(claimed)
+    assert store.ack(last_attempt) is False
+    assert exhausted is not None
+    assert _raw_rows(store, docs, project) == original
+    assert store.claim("jobs") == []
+    # Explicit retries use the same fallback and cannot remove a newer generation.
+    store.enqueue("jobs", project, {"v": 1, "n": 5})
+    for _ in range(3):
+        [claimed] = store.claim("jobs")
+        clock.now += 61
+    store.retry(replace(claimed, attempts=claimed.attempts + 1))
+    assert _raw_rows(store, SqlBetaFactoryQueue, project)
+    store.retry(claimed)
+    assert _raw_rows(store, SqlBetaFactoryQueue, project) == []
+    assert _raw_rows(store, docs, project) == original
 
 
 def test_claims_drop_items_of_gated_off_projects(
@@ -335,6 +381,7 @@ def test_worker_leases_are_exclusive_and_keep_their_state(
         assert connection.execute(sa.select(table.id)).first() is None
 
 
+@pytest.mark.parametrize("counter_key", [(902).to_bytes(2, "big"), b"total"])
 def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
     store: SqlAlchemyBetaFactoryStore,
     project: str,
@@ -342,6 +389,7 @@ def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
     clock: FakeClock,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    counter_key: bytes,
 ) -> None:
     monkeypatch.setattr(beta_store, "DELETE_BATCH", 2)
     for key in ("a", "b", "c"):
@@ -373,6 +421,47 @@ def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
         (902).to_bytes(2, "big"): 1,
         b"total": 2,
     }
+    damaged, healthy = "1" * 32, "2" * 32
+    for owner in (damaged, healthy):
+        for key in ("a", "b", "c"):
+            store.put_doc(owner, "seen", key, {"v": 1})
+        store.append_events(owner, "usage", [{"v": 1}] * 3)
+    docs = SqlBetaFactoryDoc
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(docs)
+            .where(
+                docs.workspace_id == 0,
+                docs.project_id == damaged,
+                docs.kind == COUNTER_KIND_CODE,
+                docs.doc_key == counter_key,
+            )
+            .values(payload=sa.literal(b"unreadable counter", type_=sa.LargeBinary))
+        )
+    original = _raw_rows(store, docs, damaged)
+    with pytest.raises(beta_store.BetaCounterUnreadableError):
+        store.put_doc(damaged, "seen", "blocked", {"v": 1})
+    assert _raw_rows(store, docs, damaged) == original
+    clock.now += (beta_store.UNKNOWN_STREAM_TTL_DAYS + 1) * 86_400
+    # Each run has time for one document page. Saved cursors must pass the damaged owner.
+    deleted = 0
+    for _ in range(12 + len(beta_store.EVENT_STREAMS)):
+        ticks = itertools.count(0, 1)
+        deleted += run_purge(
+            store,
+            holder="worker",
+            pacing=Pacing(budget_seconds=4),
+            monotonic=partial(next, ticks),
+            sleep=_no_sleep,
+        )
+    assert deleted == 10
+    assert _raw_rows(store, docs, damaged) == original
+    assert _docs(db_uri, healthy, 902) == {}
+    assert all(
+        payload["n"] == 0 for payload, _ in _docs(db_uri, healthy, COUNTER_KIND_CODE).values()
+    )
+    assert _raw_rows(store, SqlBetaFactoryEvent, damaged) == []
+    assert _raw_rows(store, SqlBetaFactoryEvent, healthy) == []
 
 
 def test_purge_runs_stop_at_their_budget_and_after_a_slow_batch(

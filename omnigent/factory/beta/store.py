@@ -122,6 +122,10 @@ class BetaStoreError(ValueError):
     """A beta read or write the store refuses."""
 
 
+class BetaCounterUnreadableError(BetaStoreError):
+    """An existing counter cannot safely participate in a document write."""
+
+
 class BetaCapError(BetaStoreError):
     """A new document would pass its kind's or its project's cap."""
 
@@ -828,7 +832,7 @@ class SqlAlchemyBetaFactoryStore:
 
     # ── Retention ───────────────────────────────────────────────────────────
 
-    def purge_steps(self) -> list[Callable[[], int]]:
+    def purge_steps(self, state: dict[str, Any] | None = None) -> list[Callable[[], int]]:
         """The purge's steps; each call deletes up to :data:`DELETE_BATCH` expired rows.
 
         Expired documents first, then events past the longest TTL and abandoned
@@ -838,11 +842,13 @@ class SqlAlchemyBetaFactoryStore:
         its lease must sit in one fixed workspace, ``DEFAULT_WORKSPACE_ID`` (0), for
         every pod to contend for it; :func:`~omnigent.factory.beta.workers.run_purge`
         takes it there. Not gated: retention runs while Factory is off.
+
+        ``state`` retains document scan progress, including skipped unreadable owners.
         """
-        streams = list(EVENT_STREAMS.values())
+        streams = sorted(EVENT_STREAMS.values(), key=lambda stream: stream.code)
         longest = max([UNKNOWN_STREAM_TTL_DAYS, *(stream.ttl_days for stream in streams)])
         return [
-            self._purge_documents,
+            partial(self._purge_documents, state),
             partial(self._purge_events, longest),
             self._purge_worker_leases,
         ]
@@ -875,34 +881,89 @@ class SqlAlchemyBetaFactoryStore:
 
         return self._write("purge_worker_leases", write)
 
-    def _purge_documents(self) -> int:
+    def _purge_documents(self, state: dict[str, Any] | None = None) -> int:
         """Delete a batch of expired documents and move their counters down with them."""
         docs, now = SqlBetaFactoryDoc, int(self._clock())
         key = (docs.workspace_id, docs.project_id, docs.kind, docs.doc_key)
         batch = (
-            select(*key)
+            select(docs.expires_day, *key)
             .where(docs.expires_day < day_of(now))
             .order_by(docs.expires_day, *key)
             .limit(DELETE_BATCH)
             .with_for_update(skip_locked=True)
         )
 
-        def write(session: Session) -> int:
-            rows = [tuple(row) for row in session.execute(batch)]
-            if rows:
-                session.execute(delete(docs).where(tuple_(*key).in_(rows)))
-            per_project: defaultdict[tuple[int, str], Counter[int]] = defaultdict(Counter)
-            for workspace, project, kind, _ in rows:
-                per_project[(workspace, project)][kind] += 1
-            for (workspace, project), kinds in sorted(per_project.items()):
-                for code, count in sorted(kinds.items()):
-                    kind_key = code.to_bytes(2, "big")
-                    self._move_counter(session, workspace, project, kind_key, -count, None, now)
-                total = -sum(kinds.values())
-                self._move_counter(session, workspace, project, _TOTAL_KEY, total, None, now)
-            return len(rows)
+        cursor = None if state is None else state.get("documents_after")
+        if cursor is not None:
+            try:
+                expires, workspace, project, kind, key_hex = cursor
+                if not (
+                    type(expires) is int
+                    and -(2**31) <= expires < 2**31
+                    and type(workspace) is int
+                    and 0 <= workspace < 2**63
+                    and isinstance(project, str)
+                    and _project(project) == project
+                    and type(kind) is int
+                    and 0 <= kind < 2**15
+                    and isinstance(key_hex, str)
+                    and len(key_hex) <= 2 * BETA_FACTORY_DOC_KEY_MAX_BYTES
+                ):
+                    raise ValueError("invalid document purge cursor")
+                after = (expires, workspace, project, kind, bytes.fromhex(key_hex))
+            except (TypeError, ValueError):
+                pass
+            else:
+                batch = batch.where(
+                    keyset_after(self._engine.dialect.name, (docs.expires_day, *key), after)
+                )
 
-        return self._write("purge_documents", write)
+        def write(session: Session) -> tuple[int, list[Any], int]:
+            rows = [tuple(row) for row in session.execute(batch)]
+            owners: defaultdict[tuple[int, str], list[tuple[Any, ...]]] = defaultdict(list)
+            for _, workspace, project, kind, doc_key in rows:
+                owners[(workspace, project)].append((workspace, project, kind, doc_key))
+            deleted = 0
+            for (workspace, project), owned in sorted(owners.items()):
+                try:
+                    with session.begin_nested():
+                        session.execute(delete(docs).where(tuple_(*key).in_(owned)))
+                        kinds = Counter(row[2] for row in owned if row[2] != COUNTER_KIND_CODE)
+                        for code, count in sorted(kinds.items()):
+                            self._move_counter(
+                                session,
+                                workspace,
+                                project,
+                                code.to_bytes(2, "big"),
+                                -count,
+                                None,
+                                now,
+                            )
+                        if kinds:
+                            self._move_counter(
+                                session,
+                                workspace,
+                                project,
+                                _TOTAL_KEY,
+                                -sum(kinds.values()),
+                                None,
+                                now,
+                            )
+                    deleted += len(owned)
+                except BetaCounterUnreadableError:
+                    _logger.warning(
+                        "Kept beta documents with unreadable counters in workspace %d, project %s",
+                        workspace,
+                        project,
+                    )
+            next_cursor = [*rows[-1][:-1], rows[-1][-1].hex()] if rows else []
+            return deleted, next_cursor, len(rows)
+
+        deleted, next_cursor, scanned = self._write("purge_documents", write)
+        if state is not None:
+            state["documents_after"] = next_cursor or cursor
+            state["documents_complete"] = scanned < DELETE_BATCH
+        return deleted
 
     def _purge_events(self, ttl_days: int) -> int:
         """Delete a batch across all streams older than *ttl_days*."""
@@ -1040,9 +1101,22 @@ class SqlAlchemyBetaFactoryStore:
     ) -> None:
         pk = _doc_pk(workspace, project, COUNTER_KIND_CODE, key)
         found = session.execute(
-            select(SqlBetaFactoryDoc.payload).where(*pk).with_for_update()
+            select(
+                type_coerce(SqlBetaFactoryDoc.payload, LargeBinary), SqlBetaFactoryDoc.expires_day
+            )
+            .where(*pk)
+            .with_for_update()
         ).first()
-        count = max(0, int(found.payload.get("n", 0)) if found is not None else 0) + delta
+        current = 0
+        if found is not None:
+            try:
+                payload = _payload(found[0])
+                current = payload.get("n")
+                if payload["v"] != 1 or type(current) is not int or current < 0:
+                    raise ValueError("invalid document counter")
+            except _UNREADABLE as error:
+                raise BetaCounterUnreadableError("unreadable document counter") from error
+        count = current + delta
         if cap is not None and delta > 0 and count > cap:
             raise BetaCapError(f"at most {cap} documents ({key.hex()} counter)")
         values = {"payload": {"v": 1, "n": max(0, count)}, "updated_at": now}
@@ -1081,8 +1155,7 @@ class SqlAlchemyBetaFactoryStore:
     def _dead_letter(
         self, spec: WorkQueue, item: QueueItem, *, attempts_used: int | None = None
     ) -> None:
-        """Replace an item that ran out of attempts with a dead-letter document. The
-        item is dropped instead when its project's dead letters are full or it won't fit."""
+        """Replace exhausted work with a dead letter, or drop it if it cannot be stored."""
         workspace, now = current_workspace_id(), int(self._clock())
         letter = {
             "v": 1,
@@ -1109,7 +1182,7 @@ class SqlAlchemyBetaFactoryStore:
 
         try:
             self._write("dead_letter_work", write)
-        except (BetaCapError, BetaValueTooLargeError) as exc:
+        except (BetaCapError, BetaValueTooLargeError, BetaCounterUnreadableError) as exc:
             _logger.warning(
                 "Dropped beta work item %s of queue %s without a dead letter (%s)",
                 item.id,
