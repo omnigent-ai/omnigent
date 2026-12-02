@@ -1,4 +1,5 @@
 import Combine
+import SwiftUI
 import XCTest
 
 @testable import Omnigent
@@ -265,6 +266,24 @@ final class WidgetSnapshotTests: XCTestCase {
     subscription.cancel()
   }
 
+  /// SwiftUI subscribes `onReceive` again for every new publisher it is handed, and a
+  /// new subscription replays a route not yet consumed. A handler that re-renders the
+  /// view must still get each route once, not reopen the page in a loop.
+  @MainActor
+  func testARerenderingSubscriberGetsEachRouteOnce() {
+    let inbox = WidgetRouteInbox()
+    let probe = RouteProbe()
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 200, height: 200))
+    window.rootViewController = UIHostingController(
+      rootView: RouteProbeView(inbox: inbox, probe: probe))
+    window.makeKeyAndVisible()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+    inbox.pending = .inbox
+    RunLoop.main.run(until: Date().addingTimeInterval(1))
+    XCTAssertEqual(probe.routes, [.inbox])
+    window.isHidden = true
+  }
+
   func testEachPageHasItsOwnParameterlessIntent() {
     XCTAssertTrue(OmnigentDestination.newSession.pageIntent is OpenNewSessionIntent)
     XCTAssertTrue(OmnigentDestination.inbox.pageIntent is OpenInboxIntent)
@@ -278,5 +297,26 @@ final class WidgetSnapshotTests: XCTestCase {
   func testPublicDeepLinksStillRejectWidgetPaths() {
     XCTAssertNil(DeepLink.parse(URL(string: "omnigent://localhost:8000/inbox")!))
     XCTAssertNil(DeepLink.parse(WidgetRoute.inbox.url))
+  }
+}
+
+/// Counts the routes a mounted view receives; each one re-renders it, as opening a page does.
+@MainActor
+private final class RouteProbe: ObservableObject {
+  @Published var routes: [WidgetRoute] = []
+}
+
+private struct RouteProbeView: View {
+  let inbox: WidgetRouteInbox
+  @ObservedObject var probe: RouteProbe
+
+  var body: some View {
+    Text("\(probe.routes.count)")
+      .onReceive(inbox.routes) { route in
+        // Stop re-rendering after a few, so a replay loop fails the test instead of hanging it.
+        guard probe.routes.count < 5 else { return }
+        probe.routes.append(route)
+        inbox.consume(route)
+      }
   }
 }

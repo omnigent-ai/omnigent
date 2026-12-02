@@ -403,9 +403,11 @@ final class WidgetRouteInbox: ObservableObject {
 
   /// Every route as it is set. Use the emitted value: `@Published` emits before it
   /// stores, so reading `pending` from the subscriber sees the previous route.
-  var routes: AnyPublisher<WidgetRoute, Never> {
+  /// Stored, not computed: SwiftUI's `onReceive` subscribes again whenever it gets a
+  /// new publisher, and each new subscription replays a route not yet consumed, so a
+  /// handler that re-renders the view would keep reopening the same page.
+  private(set) lazy var routes: AnyPublisher<WidgetRoute, Never> =
     $pending.compactMap { $0 }.eraseToAnyPublisher()
-  }
 
   /// Mark `route` handled once the assignment that emitted it has finished, unless a
   /// newer route replaced it meanwhile.
