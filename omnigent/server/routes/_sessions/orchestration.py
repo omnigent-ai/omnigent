@@ -13426,7 +13426,11 @@ async def _create_session_from_existing_agent(
             conversation_store,
         )
 
-    from omnigent.factory.role_launch import require_role_labels, role_requires_approval
+    from omnigent.factory.role_launch import (
+        require_role_labels,
+        require_role_launch_flags,
+        role_requires_approval,
+    )
 
     _parent_for_routing = (
         await asyncio.to_thread(conversation_store.get_conversation, body.parent_session_id)
@@ -13440,6 +13444,7 @@ async def _create_session_from_existing_agent(
     inherits_modes = not approval_required
     if approval_required:
         require_role_labels(body.labels)
+        require_role_launch_flags(body.terminal_launch_args)
 
     sandbox_profile = await prepare_profile(
         request, body, user_id=user_id, inherited_session_id=body.parent_session_id
@@ -14028,8 +14033,14 @@ async def _create_session_from_existing_agent(
                 code=ErrorCode.INVALID_INPUT,
             )
 
-    if approval_required and permission_launch_args is not None:
-        validated_launch_args = permission_launch_args
+    if approval_required and selected_harness is not None:
+        from omnigent.factory.role_launch import role_relaunch_args
+
+        validated_launch_args = role_relaunch_args(
+            selected_harness,
+            {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"},
+            validated_launch_args,
+        )
 
     if reasoning_effort is None:
         effort_spec: AgentSpec | None = sub_spec if sub_spec is not None else own_spec
