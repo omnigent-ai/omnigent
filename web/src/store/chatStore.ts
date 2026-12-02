@@ -7345,11 +7345,10 @@ if (typeof window !== "undefined") {
  * `ensureBoundSession` doesn't see a dead binding and rebind redundantly
  * during a transient gap) and cleared only when this loop exits.
  *
- * On a re-connect — but not the first connect, whose snapshot `bindStream`
- * already hydrates — the loop drops the stale in-flight bubble and
- * reconciles the committed snapshot concurrently with the live pump, so
- * the server's replay rebuilds the streaming turn without duplication and
- * a gap-completed turn isn't lost.
+ * On a reconnect or after a stale bind snapshot, the loop drops the stale
+ * in-flight bubble and reconciles the committed snapshot alongside the live
+ * pump, so replay rebuilds the streaming turn without duplication and a
+ * gap-completed turn isn't lost.
  */
 export async function startStreamPump(
   id: string,
@@ -7362,7 +7361,7 @@ export async function startStreamPump(
   let failedOpens = 0;
   let statusReconcileInFlight = false;
   // Ordinary failed opens still use bindStream's initial snapshot; successful
-  // connections and host readdresses need reconnect reconciliation.
+  // connections and stale bind snapshots need reconnect reconciliation.
   let hasConnected = false;
   // The open currently live, so routing changes and missed events can recycle it.
   let liveAttempt: AbortController | null = null;
@@ -7436,8 +7435,8 @@ export async function startStreamPump(
   let nonSseAnswersSince: number | null = null;
   let previousStreamEpoch: string | null = null;
   const nativePreviewBaselines = new Map<string, string>();
-  // A host learned while an open is pending or backing off, or an open that timed
-  // out, can leave the bind snapshot behind; reconcile even without a successful open.
+  // Host changes and timed-out or aborted opens can leave the bind snapshot
+  // behind, even before a successful open.
   let bindSnapshotStale = false;
   // The host the latest open was addressed to.
   let openedHost = getSessionHost(id);
@@ -7502,7 +7501,10 @@ export async function startStreamPump(
             if (controller.signal.aborted || isConversationDisposed(id)) break;
             // Only the attempt was aborted; reopen with current presence
             // and host routing without discarding the stream binding.
-            if (!openTimedOut) continue;
+            if (!openTimedOut) {
+              bindSnapshotStale = true;
+              continue;
+            }
           }
           if (isConversationDisposed(id)) break;
           if (openTimedOut) bindSnapshotStale = true;

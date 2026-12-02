@@ -7515,11 +7515,12 @@ describe("chatStore — startStreamPump reconnect loop", () => {
   });
 
   it.each([
-    ["first open", 1],
-    ["reconnect", 2],
+    ["first open", 1, false],
+    ["reconnect", 2, false],
+    ["first open recycled on wake", 1, true],
   ] as const)(
     "retries a %s that never gets a response and reconciles the gap",
-    async (_label, heldOpen) => {
+    async (_label, heldOpen, recycledOnWake) => {
       const preGap = [userMessage("held_pre", "before the drop")];
       seedSession("conv_held_open", preGap);
       const sinks = routeStreamOpens([], [heldOpen]);
@@ -7540,11 +7541,16 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       const gapItem = userMessage("held_gap", "committed while the open hangs");
       seedSessionItems("conv_held_open", [...preGap, gapItem]);
 
-      // The visible tab abandons the held open at its deadline, then backs off
-      // like any failed open before retrying.
-      await vi.advanceTimersByTimeAsync(SSE_STALL_TIMEOUT_MS);
-      expect(sinks).toHaveLength(answeredBefore);
-      await vi.advanceTimersByTimeAsync(RECONNECT_BASE_MS);
+      if (recycledOnWake) {
+        await vi.advanceTimersByTimeAsync(SSE_STALE_RECYCLE_MS + 1_000);
+        expect(sinks).toHaveLength(answeredBefore);
+        window.dispatchEvent(new Event("online"));
+      } else {
+        // A timed-out open backs off like any failed open before retrying.
+        await vi.advanceTimersByTimeAsync(SSE_STALL_TIMEOUT_MS);
+        expect(sinks).toHaveLength(answeredBefore);
+        await vi.advanceTimersByTimeAsync(RECONNECT_BASE_MS);
+      }
       await drainAsync();
       expect(sinks).toHaveLength(answeredBefore + 1);
       expect(useChatStore.getState().blocks.map((b) => b.ctx.itemId)).toContain(gapItem.id);
