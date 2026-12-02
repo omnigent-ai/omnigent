@@ -1291,6 +1291,7 @@ async def test_no_identity_session_skips_approval_even_when_its_owner_asks_in_pe
     client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+    from omnigent.server.routes._sessions.common import _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY
 
     safe_specs = (
         (uuid.uuid4().hex, "claude-native", "plan"),
@@ -1395,20 +1396,24 @@ async def test_no_identity_session_skips_approval_even_when_its_owner_asks_in_pe
         assert refused.status_code == 400, refused.text
 
     conversations = SqlAlchemyConversationStore(db_uri)
-    conversations.update_conversation(
-        lead.json()["id"],
-        harness_override="claude-native",
-        terminal_launch_args=["--permission-mode", "default"],
-    )
-    inherited = await client.post(
-        f"/v1/sessions/{lead.json()['id']}/fork", json={}, headers=HEADERS
-    )
-    assert inherited.status_code == 201, inherited.text
-    saved = conversations.get_conversation(inherited.json()["id"])
-    assert saved is not None
-    assert saved.harness_override == "claude-native"
-    assert saved.terminal_launch_args == ["--permission-mode", "default"]
-    assert saved.labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
+    for harness, mode in (("claude-native", "default"), ("codex-native", "read-only")):
+        expected_args = PERMISSION_LAUNCH_ARGS[harness][mode]
+        conversations.update_conversation(
+            lead.json()["id"], harness_override=harness, terminal_launch_args=expected_args
+        )
+        if harness == "codex-native":
+            conversations.set_labels(
+                lead.json()["id"], {_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: "acceptEdits"}
+            )
+        inherited = await client.post(
+            f"/v1/sessions/{lead.json()['id']}/fork", json={}, headers=HEADERS
+        )
+        assert inherited.status_code == 201, inherited.text
+        saved = conversations.get_conversation(inherited.json()["id"])
+        assert saved is not None
+        assert saved.harness_override == harness
+        assert saved.terminal_launch_args == expected_args
+        assert saved.labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
 
 
 #: Session edits that would skip approval, one per way to ask.

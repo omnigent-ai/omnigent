@@ -101,4 +101,18 @@ def role_codex_report_args(labels: Mapping[str, Any], args: list[str]) -> list[s
                 return role_permission_args("codex-native", mode)
         if args == profile:
             return role_permission_args("codex-native", None)
+        read_only = PERMISSION_LAUNCH_ARGS["codex-native"]["read-only"]
+        read_only_profile = [
+            "-c",
+            'default_permissions=":read-only"',
+            "-c",
+            'approval_policy="on-request"',
+        ]
+        user_reviewer = ["-c", 'approvals_reviewer="user"']
+        if args in (
+            [*read_only, *user_reviewer],
+            read_only_profile,
+            [*read_only_profile, *user_reviewer],
+        ):
+            return role_permission_args("codex-native", "read-only")
     return role_relaunch_args("codex-native", labels, args)
