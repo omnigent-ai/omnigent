@@ -841,7 +841,8 @@ class SqlAlchemyBetaFactoryStore:
         over a purge index, so
         its lease must sit in one fixed workspace, ``DEFAULT_WORKSPACE_ID`` (0), for
         every pod to contend for it; :func:`~omnigent.factory.beta.workers.run_purge`
-        takes it there. Not gated: retention runs while Factory is off.
+        takes it there. Retention requires the deployment-wide Factory gate but includes
+        individually disabled projects.
 
         ``state`` retains document scan progress, including skipped unreadable owners.
         """

@@ -73,21 +73,21 @@ def require_agent_keeps_approval(
 
 def require_cached_agent_keeps_approval(
     cache: AgentCache | None, agent: Agent, whose: str, *, sub_agent_name: str | None = None
-) -> None:
-    """Check an agent revision without depending on an enabled Factory runtime."""
+) -> AgentSpec:
+    """Return the validated effective spec without requiring an enabled Factory runtime."""
     if cache is None:
         raise _invalid("This server can't check the agents identities run")
     try:
         spec = cache.load_spec(agent.id, agent.bundle_location, expand_env=agent.operator_authored)
     except Exception as exc:
         raise _invalid(f"Couldn't read the agent {agent.name!r} to check how it runs") from exc
-    require_spec_keeps_approval(spec, whose, sub_agent_name=sub_agent_name)
+    return require_spec_keeps_approval(spec, whose, sub_agent_name=sub_agent_name)
 
 
 def require_spec_keeps_approval(
     spec: AgentSpec, whose: str, *, sub_agent_name: str | None = None
-) -> None:
-    """Check the effective role spec, including its selected sub-agent, before use."""
+) -> AgentSpec:
+    """Validate and return the effective role spec, including its selected sub-agent."""
     from omnigent.factory.role_launch import require_role_launch_flags
 
     require_role_launch_flags(spec.executor.config.get("terminal_launch_args"))
@@ -96,7 +96,7 @@ def require_spec_keeps_approval(
             f"The agent {spec.name!r} opts into skipping approval, so {whose} can't run it"
         )
     if sub_agent_name is None:
-        return
+        return spec
     sub_spec = _find_spec_by_name(spec, sub_agent_name)
     sub_agent = f"sub-agent {sub_agent_name!r}"
     if sub_spec is None:
@@ -104,3 +104,4 @@ def require_spec_keeps_approval(
     require_role_launch_flags(sub_spec.executor.config.get("terminal_launch_args"))
     if spec_skips_approval(sub_spec):
         raise _invalid(f"The {sub_agent} opts into skipping approval, so {whose} can't run it")
+    return sub_spec
