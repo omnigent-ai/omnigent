@@ -136,12 +136,41 @@ class PurgeBatch:
 
     deleted: int
     scanned: int
+    cursor: list[Any] | None = None
 
 
 @dataclass
 class _DocumentPurgeState:
     excluded: set[tuple[int, str]] = field(default_factory=set)
     after: tuple[Any, ...] | None = None
+
+
+def _purge_cursor(saved: Any) -> tuple[Any, ...] | None:
+    """Decode a saved expiry-index key, restarting the walk if it is malformed."""
+    if saved is None:
+        return None
+    valid = (
+        isinstance(saved, list)
+        and len(saved) == 5
+        and type(saved[0]) is int
+        and -(2**31) <= saved[0] < 2**31
+        and type(saved[1]) is int
+        and -(2**63) <= saved[1] < 2**63
+        and isinstance(saved[2], str)
+        and type(saved[3]) is int
+        and -(2**15) <= saved[3] < 2**15
+        and isinstance(saved[4], str)
+        and len(saved[4]) <= BETA_FACTORY_DOC_KEY_MAX_BYTES * 2
+    )
+    if valid:
+        try:
+            project, key = uuid_to_bytes(saved[2]), bytes.fromhex(saved[4])
+            if len(project) == 16 and len(saved[4]) == len(key) * 2:
+                return (saved[0], saved[1], project.hex(), saved[3], key)
+        except ValueError:
+            pass
+    _logger.warning("Restarting beta lease purge: cursor has an invalid shape")
+    return None
 
 
 class BetaCapError(BetaStoreError):
@@ -834,7 +863,7 @@ class SqlAlchemyBetaFactoryStore:
 
     # ── Retention ───────────────────────────────────────────────────────────
 
-    def purge_steps(self) -> list[Callable[[], int | PurgeBatch]]:
+    def purge_steps(self, after: Any = None) -> list[Callable[[], int | PurgeBatch]]:
         """The purge's steps; each call deletes up to :data:`DELETE_BATCH` expired rows.
 
         Expired documents first, then each registered stream's events past its TTL,
@@ -845,7 +874,7 @@ class SqlAlchemyBetaFactoryStore:
         longest = max(
             (UNKNOWN_STREAM_TTL_DAYS, *(stream.ttl_days for stream in EVENT_STREAMS.values()))
         )
-        state = _DocumentPurgeState()
+        state = _DocumentPurgeState(after=_purge_cursor(after))
         return [
             partial(self._purge_documents, state),
             *(
@@ -873,28 +902,39 @@ class SqlAlchemyBetaFactoryStore:
 
         def write(session: Session) -> tuple[PurgeBatch, tuple[Any, ...] | None]:
             candidates = [tuple(row) for row in session.execute(batch)]
-            rows = [row[1:] for row in candidates if (row[1], row[2]) not in state.excluded]
-            if rows:
-                session.execute(delete(docs).where(tuple_(*key).in_(rows)))
-            per_project: defaultdict[tuple[int, str], Counter[int]] = defaultdict(Counter)
-            for workspace, project, kind, _ in rows:
-                per_project[(workspace, project)][kind] += 1
-            for (workspace, project), kinds in sorted(per_project.items()):
-                for code, count in sorted(kinds.items()):
-                    kind_key = code.to_bytes(2, "big")
-                    self._move_counter(session, workspace, project, kind_key, -count, None, now)
-                total = -sum(kinds.values())
-                self._move_counter(session, workspace, project, _TOTAL_KEY, total, None, now)
-            after = candidates[-1] if candidates else state.after
-            return PurgeBatch(deleted=len(rows), scanned=len(candidates)), after
+            per_project: defaultdict[tuple[int, str], list[tuple[Any, ...]]] = defaultdict(list)
+            for _, workspace, project, kind, doc_key in candidates:
+                if (workspace, project) not in state.excluded:
+                    per_project[(workspace, project)].append((workspace, project, kind, doc_key))
+            deleted = 0
+            for (workspace, project), rows in sorted(per_project.items()):
+                try:
+                    # A bad owner's counters must not roll back healthy owners in this page.
+                    with session.begin_nested():
+                        session.execute(delete(docs).where(tuple_(*key).in_(rows)))
+                        for code, count in sorted(Counter(row[2] for row in rows).items()):
+                            self._move_counter(
+                                session,
+                                workspace,
+                                project,
+                                code.to_bytes(2, "big"),
+                                -count,
+                                None,
+                                now,
+                            )
+                        self._move_counter(
+                            session, workspace, project, _TOTAL_KEY, -len(rows), None, now
+                        )
+                except BetaUnreadableCounterError:
+                    state.excluded.add((workspace, project))
+                else:
+                    deleted += len(rows)
+            after = candidates[-1] if len(candidates) == DELETE_BATCH else None
+            cursor = [*after[:4], after[4].hex()] if after is not None else None
+            return PurgeBatch(deleted, len(candidates), cursor), after
 
-        try:
-            result, state.after = self._write("purge_documents", write)
-            return result
-        except BetaUnreadableCounterError as error:
-            # The transaction rolled back. Leave this owner alone for the rest of the run.
-            state.excluded.add(error.owner)
-            raise
+        result, state.after = self._write("purge_documents", write)
+        return result
 
     def _purge_events(self, stream: int | None, ttl_days: int) -> int:
         """Delete old events of one stream, or every stream when *stream* is None."""

@@ -101,11 +101,13 @@ class _Run:
             raise
         count = result.scanned if isinstance(result, beta_store.PurgeBatch) else result
         self.deleted += result.deleted if isinstance(result, beta_store.PurgeBatch) else result
-        if (
-            not self.slow(started)
-            and self.renew() is not None
-            and count >= beta_store.DELETE_BATCH
-        ):
+        stopped = self.slow(started)
+        if isinstance(result, beta_store.PurgeBatch):
+            # Save committed page progress even when this batch ends the run.
+            renewed = self.renew({"cursor": result.cursor})
+        else:
+            renewed = None if stopped else self.renew()
+        if not stopped and renewed is not None and count >= beta_store.DELETE_BATCH:
             self._sleep(self._pacing.pause_seconds)
         return count
 
@@ -126,10 +128,11 @@ def run_purge(
     :param holder: This worker's identity, unique per process, e.g. ``"host:pid"``.
     """
     run = _Run(store, "purge", holder, pacing, monotonic, sleep)
-    if run.renew() is None:
+    state = run.renew()
+    if state is None:
         return 0
     try:
-        steps = store.purge_steps()
+        steps = store.purge_steps(state.get("cursor"))
         while steps and not run.stopped:
             pending = []
             for step in steps:

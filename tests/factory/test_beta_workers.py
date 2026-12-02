@@ -424,6 +424,7 @@ def test_the_sweep_recovers_invalid_saved_state(
 
 @pytest.mark.parametrize("workspace", [0, 3])
 @pytest.mark.parametrize("counter_key", [(902).to_bytes(2, "big"), b"total"])
+@pytest.mark.parametrize("continuation", ["budget", "malformed"])
 def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
     store: SqlAlchemyBetaFactoryStore,
     project: str,
@@ -434,6 +435,7 @@ def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
     workspace: int,
     counter_key: bytes,
     caplog: pytest.LogCaptureFixture,
+    continuation: str,
 ) -> None:
     with workspace_scope(workspace):
         monkeypatch.setattr(beta_store, "DELETE_BATCH", 2)
@@ -485,6 +487,8 @@ def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
                 store.put_doc(project, "seen", key, {"v": 1})
             store.append_events(project, "usage", [{"v": 1}] * 3)
             store.append_events(damaged, "usage", [{"v": 1}])
+            assert _event_counts(db_uri, project, workspace) == {901: 3}
+            assert _event_counts(db_uri, damaged, workspace) == {901: 1}
             clock.now += 91 * 86_400
             with store._engine.begin() as connection:
                 connection.execute(
@@ -542,7 +546,11 @@ def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
             )
             closed.clear()
             assert _docs(db_uri, project, 902, workspace) == {}
-            assert _event_counts(db_uri, project) == _event_counts(db_uri, damaged) == {}
+            assert (
+                _event_counts(db_uri, project, workspace)
+                == _event_counts(db_uri, damaged, workspace)
+                == {}
+            )
             healthy_counters = _docs(db_uri, project, COUNTER_KIND_CODE, workspace)
             assert {key: payload["n"] for key, (payload, _) in healthy_counters.items()} == {
                 (901).to_bytes(2, "big"): 1,
@@ -560,6 +568,160 @@ def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
                 )
         assert damaged in caplog.text and "ValueError" in caplog.text
         assert "private damaged counter" not in caplog.text
+
+        while store.delete_project(damaged):
+            pass
+        if continuation == "malformed":
+            valid_cursor = [day_of(clock.now), workspace, project, 902, "6b"]
+            malformed = [
+                "private cursor",
+                [],
+                valid_cursor[:4],
+                [True, *valid_cursor[1:]],
+                [2**31, *valid_cursor[1:]],
+                [valid_cursor[0], True, *valid_cursor[2:]],
+                [valid_cursor[0], 2**64, *valid_cursor[2:]],
+                [*valid_cursor[:2], "private project", *valid_cursor[3:]],
+                [*valid_cursor[:3], 2**16, valid_cursor[4]],
+                [*valid_cursor[:4], 12],
+                [*valid_cursor[:4], "gg"],
+                [*valid_cursor[:4], "00" * 129],
+                [*valid_cursor[:4], "  "],
+            ]
+            for cursor in malformed:
+                store.put_doc(project, "seen", "restart", {"v": 1})
+                clock.now += 31 * 86_400
+                with workspace_scope(0):
+                    store.acquire_lease("purge", "seed", 60, state={"cursor": cursor})
+                    store.release_lease("purge", "seed")
+                caplog.clear()
+                assert run_purge(store, holder="worker", sleep=_no_sleep) == 1
+                assert store.get_doc(project, "seen", "restart") is None
+                with workspace_scope(0):
+                    assert store.acquire_lease("purge", "inspect", 60) == {"cursor": None}
+                    store.release_lease("purge", "inspect")
+                messages = [
+                    record.getMessage()
+                    for record in caplog.records
+                    if "beta lease purge" in record.getMessage()
+                ]
+                assert messages == ["Restarting beta lease purge: cursor has an invalid shape"]
+                assert "private" not in caplog.text
+            return
+
+        corrupt_owners = ["2" * 32, "4" * 32]
+        cutoff = day_of(clock.now) - 1000
+        for owner, count in zip(corrupt_owners, (3, 2), strict=True):
+            for index in range(count):
+                store.put_doc(owner, "seen", f"stuck-{index}", {"v": 1})
+        for key in ("healthy-a", "healthy-c", "healthy-☃"):
+            store.put_doc(project, "seen", key, {"v": 1})
+        corrupt_scope = (docs.workspace_id == workspace, docs.project_id.in_(corrupt_owners))
+        with store._engine.begin() as connection:
+            connection.execute(
+                sa.update(docs).where(*corrupt_scope, docs.kind == 902).values(expires_day=cutoff)
+            )
+            connection.execute(
+                sa.update(docs)
+                .where(
+                    docs.workspace_id == workspace, docs.project_id == project, docs.kind == 902
+                )
+                .values(expires_day=cutoff + 1)
+            )
+            connection.execute(
+                sa.update(docs)
+                .where(*corrupt_scope, docs.kind == COUNTER_KIND_CODE, docs.doc_key == counter_key)
+                .values(payload=sa.type_coerce(b"private counter", sa.LargeBinary))
+            )
+            untouched = connection.execute(
+                sa.select(
+                    docs.project_id,
+                    docs.kind,
+                    docs.doc_key,
+                    raw,
+                    docs.updated_at,
+                    docs.expires_day,
+                )
+                .where(*corrupt_scope)
+                .order_by(docs.project_id, docs.kind, docs.doc_key)
+            ).all()
+        elapsed = [0.0]
+        write = store._write
+
+        def timed_write(operation: str, callback: Any) -> Any:
+            try:
+                return write(operation, callback)
+            finally:
+                if operation == "purge_documents":
+                    elapsed[0] += 0.6
+
+        monkeypatch.setattr(store, "_write", timed_write)
+        deleted = []
+        first_saved = None
+        for index in range(3):
+            deleted.append(
+                run_purge(
+                    store,
+                    holder=f"worker-{index}",
+                    pacing=Pacing(budget_seconds=1),
+                    monotonic=lambda: elapsed[0],
+                    sleep=_no_sleep,
+                )
+            )
+            with store._engine.connect() as connection:
+                assert (
+                    connection.execute(
+                        sa.select(
+                            docs.project_id,
+                            docs.kind,
+                            docs.doc_key,
+                            raw,
+                            docs.updated_at,
+                            docs.expires_day,
+                        )
+                        .where(*corrupt_scope)
+                        .order_by(docs.project_id, docs.kind, docs.doc_key)
+                    ).all()
+                    == untouched
+                )
+            if index == 0:
+                with workspace_scope(0):
+                    first_saved = store.acquire_lease("purge", "inspect", 60)
+                    store.release_lease("purge", "inspect")
+        assert sum(deleted) == 3
+        assert first_saved is not None and isinstance(first_saved.get("cursor"), list)
+        assert len(first_saved["cursor"]) == 5 and first_saved["cursor"][:2] == [cutoff, workspace]
+        assert bytes.fromhex(first_saved["cursor"][4]).startswith(b"stuck-")
+        assert _docs(db_uri, project, 902, workspace) == {}
+        counters = _docs(db_uri, project, COUNTER_KIND_CODE, workspace)
+        assert counters[b"total"][0]["n"] == 1
+        assert counters[(902).to_bytes(2, "big")][0]["n"] == 0
+        with workspace_scope(0):
+            assert store.acquire_lease("purge", "inspect", 60) == {"cursor": None}
+            store.release_lease("purge", "inspect")
+        store.put_doc(project, "seen", "wrapped", {"v": 1})
+        with store._engine.begin() as connection:
+            connection.execute(
+                sa.update(docs)
+                .where(
+                    docs.workspace_id == workspace,
+                    docs.project_id == project,
+                    docs.kind == 902,
+                    docs.doc_key == b"wrapped",
+                )
+                .values(expires_day=cutoff - 1)
+            )
+        assert (
+            run_purge(
+                store,
+                holder="worker-wrap",
+                pacing=Pacing(budget_seconds=1),
+                monotonic=lambda: elapsed[0],
+                sleep=_no_sleep,
+            )
+            == 1
+        )
+        assert store.get_doc(project, "seen", "wrapped") is None
 
 
 def test_purge_runs_stop_at_their_budget_and_after_a_slow_batch(
@@ -659,7 +821,7 @@ def test_budget_limited_purges_share_time_between_documents_and_events(
         return batch
 
     steps = [timed(step) for step in store.purge_steps()]
-    monkeypatch.setattr(store, "purge_steps", lambda: steps)
+    monkeypatch.setattr(store, "purge_steps", lambda after=None: steps)
     # Allow one second for each initial step and the next document batch.
     pacing = Pacing(budget_seconds=4)
     assert (
@@ -680,13 +842,13 @@ def test_budget_limited_purges_share_time_between_documents_and_events(
     assert _event_counts(db_uri, project) == {}
 
 
-def _event_counts(db_uri: str, project: str) -> dict[int, int]:
+def _event_counts(db_uri: str, project: str, workspace: int = 0) -> dict[int, int]:
     """A project's stored events per stream code."""
     events = SqlBetaFactoryEvent
     with get_or_create_engine(db_uri).connect() as connection:
         rows = connection.execute(
             sa.select(events.stream, sa.func.count())
-            .where(events.workspace_id == 0, events.project_id == project)
+            .where(events.workspace_id == workspace, events.project_id == project)
             .group_by(events.stream)
         )
         return dict(rows.tuples().all())
