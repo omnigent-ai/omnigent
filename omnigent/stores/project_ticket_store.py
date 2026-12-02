@@ -74,6 +74,8 @@ from omnigent.stores.project_store.access import (
     accessible_project_ids,
     find_share,
     project_role,
+    same_member,
+    same_user_id,
 )
 from omnigent.stores.project_store.sqlalchemy_store import (
     _decode_config,
@@ -189,7 +191,7 @@ def _owner_column() -> Any:
 
 def _project_person(session: Session, project: SqlProject, user_id: str) -> str | None:
     """*user_id* as the project's owner or a shared member records them, else ``None``."""
-    if project.user_id is not None and project.user_id.lower() == user_id.lower():
+    if same_user_id(project.user_id, user_id):
         return project.user_id
     share = find_share(session, project.workspace_id, project.id, user_id)
     return share.user_id if share is not None else None
@@ -2536,7 +2538,7 @@ class ProjectTicketStore:
             )
         )
         if owned_by is not None:
-            stmt = stmt.where(_owner_column() == owned_by)
+            stmt = stmt.where(same_member(_owner_column(), owned_by))
         if ticket_ids is not None:
             stmt = stmt.where(
                 SqlProjectTicket.id.in_([_identifier(ticket_id) for ticket_id in ticket_ids])
@@ -2567,7 +2569,7 @@ class ProjectTicketStore:
             SqlProjectTicket.project_id == project.id,
         )
         if owned_by is not None:
-            stmt = stmt.where(_owner_column() == owned_by)
+            stmt = stmt.where(same_member(_owner_column(), owned_by))
         if ticket_ids is not None:
             stmt = stmt.where(
                 SqlProjectTicket.id.in_([_identifier(ticket_id) for ticket_id in ticket_ids])

@@ -124,3 +124,5 @@ async def test_your_tickets_are_the_ones_you_own(multi_user_client):
 
     assert await mine(ALICE) == {kept["id"]}
     assert await mine(BOB) == {handed["id"], bobs["id"]}
+    # Signing in with different letter case still finds the tickets handed to you.
+    assert await mine(BOB.capitalize()) == {handed["id"], bobs["id"]}
