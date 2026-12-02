@@ -60,9 +60,12 @@ together in Comments.
   (or the side chat) links with that number, at its stored URL, on any host. It
   stays text when no linked PR has it, when linked PRs in two repos share it, and
   for providers where `#N` isn't a pull request (GitLab and Azure DevOps use `!N`).
-  `owner/repo#12` links to github.com in a github.com checkout. All of them stay
-  text in tool output, code, existing links and after an escaped `#`. Full PR URLs
-  link as before.
+  `owner/repo#12` links to github.com in a github.com checkout. `PR 1234` and
+  `PRs 12 and 34` link each number to the session's linked PR with it, of any
+  provider, or else to the one linked repo whose PR numbers it falls near (half
+  the lowest to twice the highest), and stay text when two repos could be meant.
+  All of them stay text in tool output, code, existing links and after an
+  escaped `#`. Full PR URLs link as before.
 - `render-recovery`: A panel render failure shows **Try again** while chat,
   Workspace tabs and mobile Close remain usable.
 
@@ -180,12 +183,15 @@ Chat references have component coverage in
 repo choice is in `tests/runner/test_pr_resource.py`. Manually, in a github.com
 checkout, send `See #4242 and acme/lib#7` and have the agent repeat it; both link
 to github.com when the session links #4242. A number the session doesn't link
-stays text. Repeat in a side chat and through /btw.
+stays text. With #4242 linked, have the agent write "PR 4243": it links to pull
+4243 in #4242's repo by number range. Repeat in a side chat and through /btw.
 
 ## Gotchas
 
 - A bare chat reference follows the session's linked PRs, not the workspace's
-  repo, so a number the agent mentions without linking its PR stays text.
+  repo, so a `#N` the agent mentions without linking its PR stays text. A
+  `PR N` may still link by number range, so a year-like `PR 2024` can link
+  when the session only links PRs in the low thousands.
   `owner/repo#N` links only to github.com.
 
 - Browser stubs prove UI behavior; runner/host tests prove provider transport.

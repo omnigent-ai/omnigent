@@ -41,6 +41,7 @@ def _runs_schema_ddl(node: pytest.Item) -> bool:
     return (
         "db_uri" in fixtures
         or "dispatch_migration_engine" in fixtures
+        or "previous_revision_engine" in fixtures
         or parameters.get("db_engine") == "configured"
     )
 
