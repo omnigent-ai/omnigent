@@ -1572,9 +1572,24 @@ async def _codex_creator(auth_client, auth_app, db_uri, monkeypatch, permission_
             PERMISSION_LAUNCH_ARGS["codex-native"]["full-access"],
             id="explicit-own-host",
         ),
-        # Full Access was chosen for the run's host, not a new sandbox or another host.
-        pytest.param("full-access", "managed", None, None, None, id="approval-skipping-off-host"),
-        pytest.param("full-access", "other-host", None, None, None, id="explicit-other-host"),
+        # Full Access was chosen for the run's host, not a new sandbox or another host, so
+        # the worker starts in Codex's auto mode instead.
+        pytest.param(
+            "full-access",
+            "managed",
+            None,
+            None,
+            PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"],
+            id="approval-skipping-off-host",
+        ),
+        pytest.param(
+            "full-access",
+            "other-host",
+            None,
+            None,
+            PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"],
+            id="explicit-other-host",
+        ),
         pytest.param(
             "approve-for-me",
             "managed",
@@ -1582,6 +1597,17 @@ async def _codex_creator(auth_client, auth_app, db_uri, monkeypatch, permission_
             None,
             PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"],
             id="managed",
+        ),
+        # A creator in Codex's own default passes that on.
+        pytest.param("default", "same_host", None, None, None, id="creator-default"),
+        # A worker on another harness can't take its creator's mode, so it starts in auto.
+        pytest.param(
+            "approve-for-me",
+            "managed",
+            None,
+            {"harness": "claude-native"},
+            PERMISSION_LAUNCH_ARGS["claude-native"]["auto"],
+            id="other-harness-auto",
         ),
         # The call's own choice wins, even the harness default.
         pytest.param("full-access", "same_host", "default", None, None, id="requested-default"),
@@ -1633,7 +1659,7 @@ async def _codex_creator(auth_client, auth_app, db_uri, monkeypatch, permission_
             "managed",
             None,
             {"permission_mode": "full-access"},
-            None,
+            PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"],
             id="worker-spec-skip-off-host",
         ),
         pytest.param(

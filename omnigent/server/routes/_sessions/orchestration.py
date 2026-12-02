@@ -186,7 +186,7 @@ from omnigent.server.role_session_modes import (
     disallowed_role_launch_arg,
     is_role_session_create,
     refuse_role_session_start,
-    with_explicit_default_mode,
+    with_auto_mode_default,
 )
 from omnigent.server.routes._auth_helpers import (
     SessionAccess,
@@ -13669,10 +13669,14 @@ async def _create_session_from_existing_agent(
         )
         if creator_launch_options is not None:
             validated_launch_args, creator_permission_labels = creator_launch_options
-    # A Lead or role session that chose no mode names its harness's default, so the
-    # host CLI's own settings can't start it in another.
+        else:
+            # Nothing chose a mode and the creator's can't be passed on, so the session
+            # starts in its harness's auto mode rather than waiting on prompts.
+            validated_launch_args = with_auto_mode_default(selected_harness, None)
+    # A Lead or role session that chose no mode starts in its harness's auto mode, named
+    # so the host CLI's own settings can't start it in another.
     if role_session and not body.sub_agent_name:
-        validated_launch_args = with_explicit_default_mode(selected_harness, validated_launch_args)
+        validated_launch_args = with_auto_mode_default(selected_harness, validated_launch_args)
 
     if reasoning_effort is None:
         effort_spec: AgentSpec | None = sub_spec if sub_spec is not None else own_spec
@@ -14178,12 +14182,12 @@ def _create_session_from_bundle(
             terminal_launch_args = None
         if terminal_launch_args is not None:
             metadata = metadata.model_copy(update={"terminal_launch_args": terminal_launch_args})
-    # A Lead that chose no mode names its harness's default, so the host CLI's own
-    # settings can't start it in another.
+    # A Lead that chose no mode starts in its harness's auto mode, named so the host
+    # CLI's own settings can't start it in another.
     if metadata.project_main_session and metadata.parent_session_id is None:
         metadata = metadata.model_copy(
             update={
-                "terminal_launch_args": with_explicit_default_mode(
+                "terminal_launch_args": with_auto_mode_default(
                     _spec_harness(spec), metadata.terminal_launch_args
                 )
             }

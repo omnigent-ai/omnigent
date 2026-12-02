@@ -117,6 +117,25 @@ PERSON_APPROVAL_PERMISSION_MODES: frozenset[str] = frozenset(
 )
 
 
+# Each harness's auto mode: actions run without a prompt, but a classifier or reviewer
+# still checks them, so it isn't a mode that skips approval. Lead, role and
+# agent-started sessions start in it when nothing chose a mode.
+AUTO_PERMISSION_MODES: dict[str, str] = {
+    "claude-native": "auto",
+    "codex-native": "approve-for-me",
+}
+
+
+def auto_mode_launch_args(harness: str | None) -> list[str] | None:
+    """The launch args that start *harness* in its auto mode.
+
+    :param harness: A canonical harness, e.g. ``"codex-native"``.
+    :returns: The CLI args, or ``None`` when the harness has no auto mode.
+    """
+    mode = AUTO_PERMISSION_MODES.get(harness or "")
+    return None if mode is None else list(PERMISSION_LAUNCH_ARGS[harness or ""][mode])
+
+
 # Modes an agent's owner can pick in the agent editor as its sessions' default. Codex's
 # ``bypass`` rides a conversation label rather than launch args, so it isn't offered.
 AGENT_DEFAULT_PERMISSION_MODES: dict[str, tuple[str, ...]] = {

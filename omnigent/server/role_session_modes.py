@@ -18,6 +18,7 @@ from omnigent.harness_aliases import canonicalize_harness
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
+    auto_mode_launch_args,
 )
 from omnigent.stores.conversation_store import CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY
 
@@ -48,13 +49,6 @@ _KEEPING_MODE_ARGS: tuple[tuple[str, ...], ...] = tuple(
 )
 # The only other args a Lead or role session may carry, each with a value.
 _ALLOWED_VALUE_FLAGS = frozenset({"--model", "--effort"})
-# The mode a Lead or role session starts in when nothing chose one: its harness's own
-# default, named explicitly so the host CLI's settings can't choose another. Other
-# harnesses have no launch flag that pins their default.
-_EXPLICIT_DEFAULT_MODE_ARGS: dict[str, tuple[str, ...]] = {
-    "claude-native": tuple(PERMISSION_LAUNCH_ARGS["claude-native"]["default"]),
-    "codex-native": tuple(PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]),
-}
 
 
 def _split_keeping_mode_args(args: list[str]) -> tuple[list[str], bool]:
@@ -106,21 +100,23 @@ def disallowed_role_launch_arg(launch_args: Sequence[str]) -> str | None:
     return None
 
 
-def with_explicit_default_mode(
-    harness: str | None, launch_args: list[str] | None
-) -> list[str] | None:
-    """*launch_args* with the harness's default mode named, when they choose no mode.
+def with_auto_mode_default(harness: str | None, launch_args: list[str] | None) -> list[str] | None:
+    """*launch_args* with the harness's auto mode named, when they choose no mode.
+
+    A Lead or role session, or a session an agent starts, that nothing chose a mode for
+    starts in auto, so it works without waiting on prompts. The mode is named so the
+    host CLI's own settings can't start it in a mode that skips approvals.
 
     :param harness: The session's canonical harness, e.g. ``"claude-native"``.
     :param launch_args: The args the session would start with, or ``None``.
     :returns: The args to start with; unchanged when they already choose a mode or the
-        harness has no flag that pins its default.
+        harness has no auto mode.
     """
-    default = _EXPLICIT_DEFAULT_MODE_ARGS.get(canonicalize_harness(harness) or "")
-    if default is None:
+    auto_args = auto_mode_launch_args(canonicalize_harness(harness))
+    if auto_args is None:
         return launch_args
     _, chooses_mode = _split_keeping_mode_args([str(arg) for arg in launch_args or []])
-    return list(launch_args or []) if chooses_mode else [*(launch_args or []), *default]
+    return list(launch_args or []) if chooses_mode else [*(launch_args or []), *auto_args]
 
 
 def approval_skipping_choice(
@@ -193,7 +189,7 @@ def drop_stored_skip_modes(payload: dict[str, Any], *, project_id: str) -> None:
     """Remove stored launch settings that skip approvals from a role session's start.
 
     Projects may hold such settings from before this rule. The session starts in its
-    agent's default mode instead of failing, and the drop is logged.
+    harness's auto mode instead of failing, and the drop is logged.
 
     :param payload: The session-create payload built from the project's settings.
     :param project_id: The project, for the log line.

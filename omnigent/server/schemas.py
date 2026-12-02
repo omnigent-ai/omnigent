@@ -1727,8 +1727,9 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
         session's harness, e.g. ``"approve-for-me"`` for Codex, which the
         server turns into launch args. Set by ``sys_session_create``. Modes
         that skip approval are refused, and it can't be combined with
-        ``terminal_launch_args`` or ``sub_agent_name``. ``None`` keeps the
-        agent's default.
+        ``terminal_launch_args`` or ``sub_agent_name``. With ``None``, a
+        session an agent starts takes its creator's mode, else the agent's
+        own, else the harness's auto mode.
     :param model_override: Optional per-session LLM model override to
         persist at create time, e.g. ``"databricks-claude-sonnet-4-6"``.
         Set by ``sys_session_send``'s per-dispatch ``model`` arg so the

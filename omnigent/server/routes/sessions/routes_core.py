@@ -133,7 +133,7 @@ from omnigent.server.role_session_modes import (
     is_role_session_create,
     refuse_role_session_skip_mode,
     refuse_role_session_start,
-    with_explicit_default_mode,
+    with_auto_mode_default,
 )
 from omnigent.server.routes._auth_helpers import SessionAccess
 from omnigent.server.routes._auth_helpers import (
@@ -4450,7 +4450,7 @@ def register_core_routes(
                 agent_store=agent_store,
                 agent_cache=agent_cache,
             )
-            terminal_launch_args = with_explicit_default_mode(role_harness, terminal_launch_args)
+            terminal_launch_args = with_auto_mode_default(role_harness, terminal_launch_args)
         previous_runner_id = conv.runner_id
         previous_runner_binding = conv
         profile_catalog = getattr(request.app.state, "sandbox_profiles", None)

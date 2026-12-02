@@ -1165,8 +1165,9 @@ class SysSessionCreateTool(Tool):
                                 "approval, such as 'bypassPermissions' or 'full-access', "
                                 "are refused. Omit to start it in your current mode when both "
                                 "run Claude Code or Codex and its agent sets none (a mode that "
-                                "skips approval only on your own host), else in the agent's "
-                                "default."
+                                "skips approval only on your own host); else in the agent's "
+                                "own mode, or in its harness's auto mode when the agent sets "
+                                "none."
                             ),
                         },
                         "workflow_id": {

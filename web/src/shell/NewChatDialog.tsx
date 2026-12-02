@@ -235,7 +235,7 @@ import { reuseCreationAttempt, type CreationAttempt } from "@/lib/creationAttemp
 import type { ProjectTicket } from "@/lib/projectTicketsApi";
 import { AgentChatIdentity } from "@/components/chat/AgentChatIdentity";
 import { firstAvailableNativeAgent } from "@/projectHome/projectAgentDefaults";
-import { withoutApprovalSkippingModes } from "@/lib/roleSessionModes";
+import { leadManualModeLaunchArgs, withoutApprovalSkippingModes } from "@/lib/roleSessionModes";
 import { useLaunchModelOptions } from "@/hooks/useLaunchModelOptions";
 import {
   onProjectLaunchDefaultsCleared,
@@ -314,6 +314,7 @@ import {
 } from "@/lib/nativeCodingAgents";
 import {
   CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE,
+  CLAUDE_NATIVE_INITIAL_PERMISSION_MODE,
   CLAUDE_NATIVE_PERMISSION_MODES,
 } from "@/lib/claudePermissionMode";
 import {
@@ -328,6 +329,7 @@ import {
   CODEX_NATIVE_BYPASS_APPROVAL_VALUE,
   CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
   CODEX_NATIVE_DEFAULT_APPROVAL_MODE,
+  CODEX_NATIVE_INITIAL_APPROVAL_MODE,
   CURSOR_NATIVE_DEFAULT_EXEC_MODE,
   CURSOR_NATIVE_EXEC_MODES,
   DEVIN_NATIVE_DEFAULT_PERMISSION_MODE,
@@ -4973,8 +4975,9 @@ function NewChatLandingContent({
       );
     }
     if (supportsPermissionMode) {
+      // With no pick remembered, a new session starts in Auto.
       setPermissionMode(
-        resolve(CLAUDE_NATIVE_PERMISSION_MODES, CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE),
+        resolve(CLAUDE_NATIVE_PERMISSION_MODES, CLAUDE_NATIVE_INITIAL_PERMISSION_MODE),
       );
       // The model + effort picker remembers its own last pick (same per-harness
       // snapshot the mode knob uses), validated against the current vocab. With
@@ -5002,7 +5005,16 @@ function NewChatLandingContent({
           !leadSkipsApproval &&
           stored.mode === CODEX_NATIVE_BYPASS_APPROVAL_VALUE,
       );
-      setApprovalMode(resolve(CODEX_NATIVE_APPROVAL_MODES, CODEX_NATIVE_DEFAULT_APPROVAL_MODE));
+      // With no pick remembered, a new Codex session starts in its auto preset. OpenCode
+      // shares these presets but has no auto mode.
+      setApprovalMode(
+        resolve(
+          CODEX_NATIVE_APPROVAL_MODES,
+          selectedNativeHarness === "codex-native"
+            ? CODEX_NATIVE_INITIAL_APPROVAL_MODE
+            : CODEX_NATIVE_DEFAULT_APPROVAL_MODE,
+        ),
+      );
       // A remembered routing "on" outranks a remembered concrete model, and
       // also drops any model/effort left in the shared state (e.g. seeded for
       // Claude Code before the harness switch).
@@ -6681,8 +6693,19 @@ function NewChatLandingContent({
             title: "Lead",
           }
         : {};
-      // Preserve an explicit Default in Orchestrator's composer with an empty list.
-      const terminalLaunchArgs = smartRoutingHarnessSelected
+      // The server starts a Lead whose args name no mode in auto, so a Lead's manual
+      // pick is named.
+      const leadManualArgs =
+        projectMainSession && !smartRoutingHarnessSelected
+          ? leadManualModeLaunchArgs({
+              claudeMode: agentSupportsPermissionMode ? permissionMode : null,
+              codexMode:
+                agentSupportsApprovalMode && nativeAgent?.harness === "codex-native"
+                  ? approvalMode
+                  : null,
+            })
+          : null;
+      const pickedModeLaunchArgs = smartRoutingHarnessSelected
         ? undefined
         : agentSupportsPermissionMode && permissionMode !== CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE
           ? ["--permission-mode", permissionMode]
@@ -6700,6 +6723,7 @@ function NewChatLandingContent({
                   : projectMainSession && selectedNativeHarness !== null
                     ? []
                     : undefined;
+      const terminalLaunchArgs = leadManualArgs ?? pickedModeLaunchArgs;
       let data: { id: string };
       // The agent the create ran; a custom agent's id comes back from its create.
       let launchedAgentId = effectiveAgentId;

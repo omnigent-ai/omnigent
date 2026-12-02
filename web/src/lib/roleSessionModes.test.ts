@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { nativePermissionOptions } from "./nativeHarnessModes";
 import { PROJECT_IDENTITY_LABEL_KEY } from "./personaAvatar";
-import { isProjectRoleSession, withoutApprovalSkippingModes } from "./roleSessionModes";
+import {
+  isProjectRoleSession,
+  leadManualModeLaunchArgs,
+  withoutApprovalSkippingModes,
+} from "./roleSessionModes";
 
 describe("withoutApprovalSkippingModes", () => {
   it.each([
@@ -25,5 +29,28 @@ describe("isProjectRoleSession", () => {
     expect(isProjectRoleSession({ labels: { [PROJECT_IDENTITY_LABEL_KEY]: "role-1" } })).toBe(true);
     expect(isProjectRoleSession({ projectMainSession: false, labels: {} })).toBe(false);
     expect(isProjectRoleSession(null)).toBe(false);
+  });
+});
+
+describe("leadManualModeLaunchArgs", () => {
+  it("names a Lead's manual picks, since the server starts a Lead that names none in auto", () => {
+    expect(leadManualModeLaunchArgs({ claudeMode: "default", codexMode: null })).toEqual([
+      "--permission-mode",
+      "default",
+    ]);
+    expect(leadManualModeLaunchArgs({ claudeMode: null, codexMode: "default" })).toEqual([
+      "--sandbox",
+      "workspace-write",
+      "--ask-for-approval",
+      "on-request",
+      "-c",
+      'approvals_reviewer="user"',
+    ]);
+  });
+
+  it("leaves other picks to their own args", () => {
+    expect(leadManualModeLaunchArgs({ claudeMode: "auto", codexMode: null })).toBeNull();
+    expect(leadManualModeLaunchArgs({ claudeMode: null, codexMode: "read-only" })).toBeNull();
+    expect(leadManualModeLaunchArgs({ claudeMode: null, codexMode: null })).toBeNull();
   });
 });

@@ -1607,11 +1607,25 @@ describe("NewChatLandingScreen project Orchestrator", () => {
   }
 
   it.each([
-    ["a1", "claude-native", "bypassPermissions", "Manual", "auto"],
-    ["a2", "codex-native", "bypass", "Default", "approve-for-me"],
+    ["a1", "claude-native", "bypassPermissions", "Auto", "auto", ["--permission-mode", "auto"]],
+    [
+      "a2",
+      "codex-native",
+      "bypass",
+      "Approve for me",
+      "approve-for-me",
+      [
+        "--sandbox",
+        "workspace-write",
+        "--ask-for-approval",
+        "on-request",
+        "-c",
+        'approvals_reviewer="auto_review"',
+      ],
+    ],
   ] as const)(
-    "starts a %s Lead in its harness default and never offers a mode that skips approvals",
-    async (agentId, harness, skipping, label, auto) => {
+    "starts a %s Lead in its harness's auto mode and never offers a mode that skips approvals",
+    async (agentId, harness, skipping, label, auto, autoArgs) => {
       // An ordinary session's remembered bypass never carries onto a Lead.
       localStorage.setItem(
         "omnigent:last-mode-by-harness",
@@ -1627,17 +1641,30 @@ describe("NewChatLandingScreen project Orchestrator", () => {
       expect(screen.getByTestId(`new-chat-landing-permission-option-${auto}`)).toBeTruthy();
       closeMenu();
       const { body } = await submitAndReadBody();
-      expect(body.terminal_launch_args ?? []).toEqual([]);
+      expect(body.terminal_launch_args).toEqual(autoArgs);
       expect(body.labels).not.toHaveProperty("omnigent.codex_native.bypass_sandbox");
       await waitFor(() => expect(refreshProject).toHaveBeenCalledOnce());
       expect(readHarnessOptions(harness).mode).toBe(skipping);
     },
   );
 
+  // The server starts a Lead whose args name no mode in auto, so a manual pick is named.
   it.each([
-    ["a1", "default", "Manual", []],
+    ["a1", "default", "Manual", ["--permission-mode", "default"]],
     ["a1", "plan", "Plan", ["--permission-mode", "plan"]],
-    ["a2", "default", "Default", []],
+    [
+      "a2",
+      "default",
+      "Default",
+      [
+        "--sandbox",
+        "workspace-write",
+        "--ask-for-approval",
+        "on-request",
+        "-c",
+        'approvals_reviewer="user"',
+      ],
+    ],
   ] as const)(
     "keeps an explicit %s %s choice across a restored Orchestrator draft",
     async (agentId, mode, label, args) => {
@@ -1814,7 +1841,7 @@ describe("NewChatLandingScreen project Orchestrator", () => {
     renderMain();
     expect(screen.getByTestId("new-chat-landing-input")).toHaveValue("Unsent project question");
     expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
-      "Permission mode: Manual",
+      "Permission mode: Auto",
     );
     expect(createCalls()).toHaveLength(0);
   });
@@ -11434,7 +11461,7 @@ describe("NewChatLandingScreen agent picker + Edit settings", () => {
     fireEvent.pointerMove(screen.getByRole("menuitemradio", { name: "Plan" }));
     closeMenu();
     expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
-      "Permission mode: Manual",
+      "Permission mode: Auto",
     );
   });
 
@@ -13013,9 +13040,7 @@ describe("claude-code default permission mode (payload anchor for Auto)", () => 
     expect(input).not.toHaveAttribute("aria-keyshortcuts");
   });
 
-  it("omits terminal_launch_args when the permission mode is left on Default", async () => {
-    // The behavior Auto matches: Default = inherit the machine's own config, so
-    // the create call carries no permission flag at all.
+  it("starts a new Claude Code session in Auto when no mode was picked", async () => {
     authenticatedFetchMock.mockResolvedValue({
       ok: true,
       json: async () => ({ id: "conv_claude" }),
@@ -13025,6 +13050,26 @@ describe("claude-code default permission mode (payload anchor for Auto)", () => 
       expect(screen.getByTestId("new-chat-landing-workspace-chip").textContent).toContain("repo"),
     );
     selectAgent("a1");
+    expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
+      "Permission mode: Auto",
+    );
+    const { body } = await submitAndReadBody();
+    expect(body.agent_id).toBe("a1");
+    expect(body.terminal_launch_args).toEqual(["--permission-mode", "auto"]);
+  });
+
+  it("omits terminal_launch_args when Manual is picked", async () => {
+    // Manual is Claude Code's own default, so the create call carries no permission flag.
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_claude" }),
+    } as unknown as Response);
+    renderLanding();
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-workspace-chip").textContent).toContain("repo"),
+    );
+    selectAgent("a1");
+    pickPermissionOption("default");
     const { raw } = await submitAndReadBody();
     expect(JSON.parse(raw).agent_id).toBe("a1");
     expect(JSON.parse(raw).terminal_launch_args).toBeUndefined();

@@ -148,7 +148,7 @@ from omnigent.server.managed_hosts import (
 )
 from omnigent.server.role_session_modes import (
     disallowed_role_launch_arg,
-    with_explicit_default_mode,
+    with_auto_mode_default,
 )
 from omnigent.server.routes._auth_helpers import (
     require_access as _require_access,
@@ -2952,10 +2952,10 @@ async def _persist_external_permission_mode_change(
             session_id,
             mode,
         )
-        # Args saved before roles had to name a mode get the default mode added.
+        # Args saved before roles had to name a mode get the auto mode added.
         saved = conv.terminal_launch_args
         if disallowed_role_launch_arg(saved or []) is None:
-            pinned = with_explicit_default_mode("claude-native", saved)
+            pinned = with_auto_mode_default("claude-native", saved)
             if pinned != saved:
                 await asyncio.to_thread(
                     conversation_store.update_conversation,
@@ -3087,7 +3087,7 @@ async def _keep_role_codex_preset(
         return
     try:
         launch_args = _validate_terminal_launch_args(
-            with_explicit_default_mode(
+            with_auto_mode_default(
                 "codex-native",
                 _merge_codex_permission_launch_args(conv.terminal_launch_args, preset_args),
             )

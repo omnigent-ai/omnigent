@@ -23,7 +23,7 @@ from omnigent.server.role_session_modes import (
     is_role_session_create,
     refuse_role_session_start,
     refuse_stored_skip_modes,
-    with_explicit_default_mode,
+    with_auto_mode_default,
 )
 from omnigent.server.schemas import SessionCreateMetadata
 from omnigent.stores.conversation_store import CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY
@@ -105,24 +105,26 @@ def test_each_harnesss_own_args_for_a_mode_that_keeps_approvals_pass(harness, mo
 @pytest.mark.parametrize(
     ("harness", "launch_args", "expected"),
     [
-        ("claude-native", None, CLAUDE_ARGS["default"]),
-        ("claude-native", [], CLAUDE_ARGS["default"]),
-        ("claude-native", ["--model", "m1"], ["--model", "m1", *CLAUDE_ARGS["default"]]),
-        ("claude-native", CLAUDE_ARGS["auto"], CLAUDE_ARGS["auto"]),
-        ("codex-native", None, PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]),
+        ("claude-native", None, CLAUDE_ARGS["auto"]),
+        ("claude-native", [], CLAUDE_ARGS["auto"]),
+        ("claude-native", ["--model", "m1"], ["--model", "m1", *CLAUDE_ARGS["auto"]]),
+        # A mode someone chose, the manual one included, is kept.
+        ("claude-native", CLAUDE_ARGS["default"], CLAUDE_ARGS["default"]),
+        ("claude-native", CLAUDE_ARGS["plan"], CLAUDE_ARGS["plan"]),
+        ("codex-native", None, PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]),
         (
             "codex-native",
-            PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"],
-            PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"],
+            PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"],
+            PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"],
         ),
-        # No launch flag pins these harnesses' defaults.
+        # These harnesses have no auto mode to name.
         ("cursor-native", None, None),
         ("devin-native", [], []),
         (None, None, None),
     ],
 )
-def test_a_role_that_chose_no_mode_names_its_harness_default(harness, launch_args, expected):
-    assert with_explicit_default_mode(harness, launch_args) == expected
+def test_a_role_that_chose_no_mode_starts_in_its_harness_auto_mode(harness, launch_args, expected):
+    assert with_auto_mode_default(harness, launch_args) == expected
 
 
 async def test_a_lead_counts_even_when_the_caller_cant_read_its_project() -> None:
@@ -259,7 +261,7 @@ async def test_a_lead_may_start_in_auto(
 async def test_a_role_starts_without_a_skipping_mode_saved_before_the_rule(
     project_client: httpx.AsyncClient, db_uri: str, caller: str
 ) -> None:
-    """A role whose saved settings skip approvals starts in its default mode instead."""
+    """A role whose saved settings skip approvals starts in auto instead."""
     created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
     projects = SqlAlchemyProjectStore(db_uri)
     projects.update(
@@ -276,7 +278,7 @@ async def test_a_role_starts_without_a_skipping_mode_saved_before_the_rule(
     first = pm["active_session_id"]
     assert first is not None
     conversations = SqlAlchemyConversationStore(db_uri)
-    assert conversations.get_conversation(first).terminal_launch_args == CLAUDE_ARGS["default"]
+    assert conversations.get_conversation(first).terminal_launch_args == CLAUDE_ARGS["auto"]
     # A restart, whoever asks for it, starts without the saved mode too.
     assert (await project_client.delete(f"/v1/sessions/{first}")).status_code == 200
     headers = (
@@ -288,7 +290,7 @@ async def test_a_role_starts_without_a_skipping_mode_saved_before_the_rule(
     assert reopened.status_code == 200, reopened.text
     restarted = conversations.get_conversation(reopened.json()["session_id"])
     assert restarted.id != first
-    assert restarted.terminal_launch_args == CLAUDE_ARGS["default"]
+    assert restarted.terminal_launch_args == CLAUDE_ARGS["auto"]
     assert CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY not in restarted.labels
 
 
@@ -377,7 +379,7 @@ async def test_a_reported_skip_mode_is_never_kept_for_a_roles_next_launch(
     session_id = pm["active_session_id"] if target == "role" else created["main_session_id"]
     conversations = SqlAlchemyConversationStore(db_uri)
     saved = conversations.get_conversation(session_id).terminal_launch_args
-    assert saved == CLAUDE_ARGS["default"]
+    assert saved == CLAUDE_ARGS["auto"]
     for mode in ("bypassPermissions", "dontAsk"):
         await _report(
             project_client,
@@ -393,9 +395,11 @@ async def test_a_reported_skip_mode_is_never_kept_for_a_roles_next_launch(
         project_client,
         session_id,
         "external_permission_mode_change",
-        {"permission_mode": "auto", "initial_observation": False},
+        {"permission_mode": "default", "initial_observation": False},
     )
-    assert conversations.get_conversation(session_id).terminal_launch_args == CLAUDE_ARGS["auto"]
+    assert (
+        conversations.get_conversation(session_id).terminal_launch_args == CLAUDE_ARGS["default"]
+    )
 
 
 async def test_an_ordinary_session_still_keeps_a_reported_skip_mode(
@@ -469,14 +473,14 @@ async def test_a_codex_roles_next_launch_keeps_its_safe_switches_but_not_full_ac
     conversations = SqlAlchemyConversationStore(db_uri)
     assert (
         conversations.get_conversation(session_id).terminal_launch_args
-        == (CODEX_ARGS["ask-for-approval"])
+        == (CODEX_ARGS["approve-for-me"])
     )
     for preset, kept in (
-        ("full-access", "ask-for-approval"),
+        ("full-access", "approve-for-me"),
         ("read-only", "read-only"),
         ("full-access", "read-only"),
-        ("approve-for-me", "approve-for-me"),
         ("ask-for-approval", "ask-for-approval"),
+        ("approve-for-me", "approve-for-me"),
     ):
         await _report(
             project_client,
@@ -524,10 +528,10 @@ async def test_an_ordinary_codex_session_still_keeps_a_reported_full_access(
     assert stored.terminal_launch_args == report["terminal_launch_args"]
 
 
-async def test_a_declined_claude_report_names_the_default_on_mode_less_args(
+async def test_a_declined_claude_report_names_auto_on_mode_less_args(
     project_client: httpx.AsyncClient, db_uri: str
 ) -> None:
-    """A role whose args were saved before roles named a mode still gets the default."""
+    """A role whose args were saved before roles named a mode gets auto named."""
     created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
     identities = f"/v1/projects/{created['id']}/identities"
     pm = (await project_client.post(identities, json={"name": "PM", "instructions": "x"})).json()
@@ -541,14 +545,14 @@ async def test_a_declined_claude_report_names_the_default_on_mode_less_args(
         {"permission_mode": "bypassPermissions", "initial_observation": False},
     )
     stored = conversations.get_conversation(session_id)
-    assert stored.terminal_launch_args == ["--model", "m1", *CLAUDE_ARGS["default"]]
+    assert stored.terminal_launch_args == ["--model", "m1", *CLAUDE_ARGS["auto"]]
     assert stored.labels[CLAUDE_MODE_LABEL] == "bypassPermissions"
 
 
 async def test_editing_a_roles_args_keeps_its_mode_named(
     project_client: httpx.AsyncClient, db_uri: str
 ) -> None:
-    """New args that choose no mode still start the next launch in the named default."""
+    """New args that choose no mode start the next launch in auto, named explicitly."""
     created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
     identities = f"/v1/projects/{created['id']}/identities"
     pm = (await project_client.post(identities, json={"name": "PM", "instructions": "x"})).json()
@@ -557,8 +561,13 @@ async def test_editing_a_roles_args_keeps_its_mode_named(
             f"/v1/sessions/{session_id}", json={"terminal_launch_args": ["--model", "m1"]}
         )
         assert edited.status_code == 200, edited.text
-        assert edited.json()["terminal_launch_args"] == ["--model", "m1", *CLAUDE_ARGS["default"]]
+        assert edited.json()["terminal_launch_args"] == ["--model", "m1", *CLAUDE_ARGS["auto"]]
         cleared = await project_client.patch(
             f"/v1/sessions/{session_id}", json={"terminal_launch_args": []}
         )
-        assert cleared.json()["terminal_launch_args"] == CLAUDE_ARGS["default"]
+        assert cleared.json()["terminal_launch_args"] == CLAUDE_ARGS["auto"]
+        # Picking the manual mode keeps it.
+        manual = await project_client.patch(
+            f"/v1/sessions/{session_id}", json={"terminal_launch_args": CLAUDE_ARGS["default"]}
+        )
+        assert manual.json()["terminal_launch_args"] == CLAUDE_ARGS["default"]
