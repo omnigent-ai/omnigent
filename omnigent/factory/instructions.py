@@ -55,10 +55,13 @@ WRAPPER_TAGS = ("project_mandate", "project_identity_instructions")
 _DEFUSED_OPENING = "‹"
 # Invisible characters a lookalike tag could hide between its letters.
 _INVISIBLE = "[­᠎​-‏‪-‮⁠-⁤﻿]*"
-# Letters that look like a tag's ASCII letters, folded onto them before matching:
+# Characters that look like a tag's ASCII characters, folded before matching:
 # Cyrillic, Greek and Armenian homoglyphs. NFKC already folds fullwidth and small forms.
 _CONFUSABLES = str.maketrans(
     {
+        "〈": "<",
+        "〈": "<",
+        "⟨": "<",
         "а": "a",
         "е": "e",
         "о": "o",

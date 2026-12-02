@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import uuid
 from typing import Any
 
@@ -28,6 +29,10 @@ OWNER = "owner@example.com"
 MANAGER = "manager@example.com"
 # Owner-only because they pick the host, checkout and MCP credentials that run as the owner.
 PLACEMENT_AND_TOOL_OVERRIDES: dict[str, Any] = {
+    "agent_id": "agent-1",
+    "harness": "claude-native",
+    "permission_mode": "plan",
+    "terminal_launch_args": [],
     "host_id": "host-1",
     "workspace": "/srv/board",
     "base_branch": "release",
@@ -185,14 +190,9 @@ def test_identities_have_unique_names_and_a_bounded_count(
     )
 
 
-def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_owner(
-    store: SqlAlchemyProjectIdentityStore, project: str, db_uri: str
-) -> None:
-    SqlAlchemyFactorySettingsStore(db_uri).update(
-        project, actor_user_id=OWNER, changes={"enabled": True}
-    )
-    store.get_lead(project, actor_user_id=OWNER)
-    for overrides in (
+@pytest.mark.parametrize(
+    "overrides",
+    [
         {"icon": "x"},
         {"factory": {}},
         {"model": ""},
@@ -202,15 +202,38 @@ def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_own
         {"cost_control": None},
         {"permission_mode": "bypassPermissions"},
         {"mcp_services": os.urandom(5_000).hex()},
-    ):
-        _refused(
-            ErrorCode.INVALID_INPUT,
-            store.create_identity,
-            project,
-            actor_user_id=OWNER,
-            name="Bad",
-            session_overrides=overrides,
-        )
+    ],
+)
+def test_override_validator_refuses_invalid_values(overrides: dict[str, Any]) -> None:
+    _refused(ErrorCode.INVALID_INPUT, identity_store._overrides, overrides)
+
+
+@pytest.mark.parametrize("overrides", [{}, {"terminal_launch_args": []}])
+def test_override_validator_accepts_no_launch_arguments(overrides: dict[str, Any]) -> None:
+    stored = identity_store._overrides(overrides)
+    assert identity_store._stored_overrides(stored) == overrides
+
+
+def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_owner(
+    store: SqlAlchemyProjectIdentityStore, project: str, db_uri: str
+) -> None:
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project, actor_user_id=OWNER, changes={"enabled": True}
+    )
+    store.get_lead(project, actor_user_id=OWNER)
+    safe = {"permission_mode": "plan", "terminal_launch_args": []}
+    stored = store.create_identity(
+        project, actor_user_id=OWNER, name="Empty arguments", session_overrides=safe
+    )
+    assert stored.session_overrides == safe
+    _refused(
+        ErrorCode.INVALID_INPUT,
+        store.create_identity,
+        project,
+        actor_user_id=OWNER,
+        name="Invalid arguments",
+        session_overrides={"terminal_launch_args": ["--verbose"]},
+    )
     # A manager may set model keys, never what runs as the owner.
     _refused(
         ErrorCode.FORBIDDEN,
@@ -254,7 +277,7 @@ def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_own
 
 def test_only_model_effort_cost_and_routing_are_open_to_managers() -> None:
     assert set(MANAGER_OVERRIDES) == SESSION_OVERRIDE_KEYS - OWNER_ONLY_OVERRIDE_KEYS
-    assert set(PLACEMENT_AND_TOOL_OVERRIDES) <= OWNER_ONLY_OVERRIDE_KEYS
+    assert set(PLACEMENT_AND_TOOL_OVERRIDES) == OWNER_ONLY_OVERRIDE_KEYS
 
 
 @pytest.mark.parametrize(("key", "value"), sorted(PLACEMENT_AND_TOOL_OVERRIDES.items()))
@@ -529,15 +552,28 @@ def test_every_read_names_a_key_or_carries_a_limit(
     try:
         identity = store.create_identity(project, actor_user_id=OWNER, name="Bounded")
         store.update_identity(project, identity.id, actor_user_id=OWNER, name="Still bounded")
+        store.get_identity(project, identity.id)
         store.list_identities(project)
     finally:
         sa.event.remove(store._engine, "before_cursor_execute", record)
-    unbounded = [
-        statement
-        for statement in statements
-        if "LIMIT" not in statement.upper() and "WHERE" not in statement.upper()
-    ]
-    assert statements and not unbounded
+    for statement in statements:
+        if "LIMIT" in statement.upper():
+            continue
+        # A project predicate alone still scans all of its identities. An unlimited
+        # read must name every column of the table's primary key with equality.
+        table = re.search(r"\bFROM (\w+)\b", statement, re.IGNORECASE)
+        assert table is not None, statement
+        table_name = table.group(1)
+        keys = (
+            ("workspace_id", "project_id", "id")
+            if table_name == "project_identities"
+            else ("workspace_id", "id")
+        )
+        where = statement.upper().split("WHERE", 1)[-1]
+        assert all(
+            re.search(rf"\b{table_name}\.{key}\s*=\s*", where, re.IGNORECASE) for key in keys
+        ), statement
+    assert statements
 
 
 def test_only_the_owner_in_person_sets_what_runs_as_the_owner(
