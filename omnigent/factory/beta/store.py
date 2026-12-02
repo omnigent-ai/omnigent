@@ -30,7 +30,7 @@ import time
 import uuid
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, Generic, TypeVar
 
@@ -128,6 +128,20 @@ class BetaUnreadableCounterError(BetaStoreError):
     def __init__(self, workspace: int, project: str) -> None:
         super().__init__("a beta counter cannot be read")
         self.owner = (workspace, project)
+
+
+@dataclass(frozen=True)
+class PurgeBatch:
+    """Rows deleted and candidates scanned by one bounded purge page."""
+
+    deleted: int
+    scanned: int
+
+
+@dataclass
+class _DocumentPurgeState:
+    excluded: set[tuple[int, str]] = field(default_factory=set)
+    after: tuple[Any, ...] | None = None
 
 
 class BetaCapError(BetaStoreError):
@@ -817,7 +831,7 @@ class SqlAlchemyBetaFactoryStore:
 
     # ── Retention ───────────────────────────────────────────────────────────
 
-    def purge_steps(self) -> list[Callable[[], int]]:
+    def purge_steps(self) -> list[Callable[[], int | PurgeBatch]]:
         """The purge's steps; each call deletes up to :data:`DELETE_BATCH` expired rows.
 
         Expired documents first, then each registered stream's events past its TTL,
@@ -830,9 +844,9 @@ class SqlAlchemyBetaFactoryStore:
         longest = max(
             (UNKNOWN_STREAM_TTL_DAYS, *(stream.ttl_days for stream in EVENT_STREAMS.values()))
         )
-        excluded: set[tuple[int, str]] = set()
+        state = _DocumentPurgeState()
         return [
-            partial(self._purge_documents, excluded),
+            partial(self._purge_documents, state),
             *(
                 partial(self._purge_events, stream.code, stream.ttl_days)
                 for stream in EVENT_STREAMS.values()
@@ -840,25 +854,25 @@ class SqlAlchemyBetaFactoryStore:
             partial(self._purge_events, None, longest),
         ]
 
-    def _purge_documents(self, excluded: set[tuple[int, str]]) -> int:
+    def _purge_documents(self, state: _DocumentPurgeState) -> PurgeBatch:
         """Delete a batch of expired documents and move their counters down with them."""
         docs, now = SqlBetaFactoryDoc, int(self._clock())
         key = (docs.workspace_id, docs.project_id, docs.kind, docs.doc_key)
+        expiry_key = (docs.expires_day, *key)
         batch = (
-            select(*key)
+            select(*expiry_key)
             .where(docs.expires_day < day_of(now))
-            .order_by(docs.expires_day, *key)
+            .order_by(*expiry_key)
             .limit(DELETE_BATCH)
             .with_for_update(skip_locked=True)
         )
 
-        if excluded:
-            batch = batch.where(
-                tuple_(docs.workspace_id, docs.project_id).not_in(sorted(excluded))
-            )
+        if state.after is not None:
+            batch = batch.where(keyset_after(self._engine.dialect.name, expiry_key, state.after))
 
-        def write(session: Session) -> int:
-            rows = [tuple(row) for row in session.execute(batch)]
+        def write(session: Session) -> tuple[PurgeBatch, tuple[Any, ...] | None]:
+            candidates = [tuple(row) for row in session.execute(batch)]
+            rows = [row[1:] for row in candidates if (row[1], row[2]) not in state.excluded]
             if rows:
                 session.execute(delete(docs).where(tuple_(*key).in_(rows)))
             per_project: defaultdict[tuple[int, str], Counter[int]] = defaultdict(Counter)
@@ -870,13 +884,15 @@ class SqlAlchemyBetaFactoryStore:
                     self._move_counter(session, workspace, project, kind_key, -count, None, now)
                 total = -sum(kinds.values())
                 self._move_counter(session, workspace, project, _TOTAL_KEY, total, None, now)
-            return len(rows)
+            after = candidates[-1] if candidates else state.after
+            return PurgeBatch(deleted=len(rows), scanned=len(candidates)), after
 
         try:
-            return self._write("purge_documents", write)
+            result, state.after = self._write("purge_documents", write)
+            return result
         except BetaUnreadableCounterError as error:
             # The transaction rolled back. Leave this owner alone for the rest of the run.
-            excluded.add(error.owner)
+            state.excluded.add(error.owner)
             raise
 
     def _purge_events(self, stream: int | None, ttl_days: int) -> int:

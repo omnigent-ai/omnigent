@@ -88,13 +88,14 @@ class _Run:
             self.stopped = True
         return self.stopped
 
-    def batch(self, work: Callable[[], int]) -> int:
+    def batch(self, work: Callable[[], int | beta_store.PurgeBatch]) -> int:
         """Run one batch unless the run has stopped; returns its row count, 0 once stopped."""
         if self.out_of_time():
             return 0
         started = self._monotonic()
-        count = work()
-        self.deleted += count
+        result = work()
+        count = result.scanned if isinstance(result, beta_store.PurgeBatch) else result
+        self.deleted += result.deleted if isinstance(result, beta_store.PurgeBatch) else result
         if (
             not self.slow(started)
             and self.renew() is not None

@@ -421,7 +421,8 @@ def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
         store.put_doc(project, "seen", "fresh", {"v": 1})
         closed.add(project)
         documents = store.purge_steps()[0]
-        assert [documents(), documents(), documents()] == [2, 1, 0]
+        results = [documents(), documents(), documents()]
+        assert [getattr(result, "deleted", result) for result in results] == [2, 1, 0]
         pauses: list[float] = []
         assert run_purge(store, holder="worker", sleep=pauses.append) == 3
         assert pauses == [Pacing().pause_seconds]
@@ -437,7 +438,7 @@ def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
         }
 
         damaged = uuid.uuid4().hex
-        for key in ("stuck-a", "stuck-b", "stuck-c"):
+        for key in (f"stuck-{index}" for index in range(9)):
             store.put_doc(damaged, "seen", key, {"v": 1})
         docs = SqlBetaFactoryDoc
         owner_scope = (docs.workspace_id == workspace, docs.project_id == damaged)
@@ -467,7 +468,52 @@ def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
                     .values(stream=32000)
                 )
             closed.update((project, damaged))
-            assert run_purge(store, holder="worker", sleep=_no_sleep) == expected_deleted
+            pages: list[list[tuple[Any, ...]]] = []
+
+            def measure_page(
+                conn: Any,
+                cursor: Any,
+                statement: str,
+                parameters: Any,
+                context: Any,
+                executemany: bool,
+            ) -> None:
+                if (
+                    "FROM beta_factory_docs" not in statement
+                    or "ORDER BY beta_factory_docs.expires_day" not in statement
+                ):
+                    return
+                assert "NOT IN" not in statement
+                assert context.compiled.statement._limit_clause.value == beta_store.DELETE_BATCH
+                probe = conn.connection.cursor()
+                try:
+                    probe.execute(statement, parameters)
+                    rows = [tuple(row) for row in probe.fetchall()]
+                finally:
+                    probe.close()
+                assert len(rows) <= beta_store.DELETE_BATCH
+                assert all(len(row) == 5 for row in rows)
+                pages.append(rows)
+
+            sa.event.listen(store._engine, "before_cursor_execute", measure_page)
+            try:
+                assert run_purge(store, holder="worker", sleep=_no_sleep) == expected_deleted
+            finally:
+                sa.event.remove(store._engine, "before_cursor_execute", measure_page)
+            assert len(pages) >= 7
+            assert all(page == sorted(page) for page in pages)
+            assert all(
+                not left or not right or left[-1] <= right[0]
+                for left, right in zip(pages[1:], pages[2:])
+            )
+            assert (
+                sum(
+                    row[2] in (damaged, bytes.fromhex(damaged))
+                    for page in pages[2:]
+                    for row in page
+                )
+                >= 5
+            )
             closed.clear()
             assert _docs(db_uri, project, 902, workspace) == {}
             assert _event_counts(db_uri, project) == _event_counts(db_uri, damaged) == {}
