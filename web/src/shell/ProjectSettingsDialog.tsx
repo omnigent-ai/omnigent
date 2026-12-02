@@ -21,12 +21,14 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { nativeEffortOptions } from "@/components/HarnessConfigControls";
-import { useProjectConfig, useUpdateProjectConfig } from "@/hooks/useConversations";
+import { useProjectConfig, useProjects, useUpdateProjectConfig } from "@/hooks/useConversations";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
 import { useHostModelOptions, useHosts } from "@/hooks/useHosts";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
-import { sandboxOptionLabel } from "@/lib/capabilities";
+import { isFeatureEnabled, sandboxOptionLabel } from "@/lib/capabilities";
+import { setFactoryEnabled, writeErrorMessage } from "@/lib/factoryApi";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { readAlwaysUseWorktree } from "@/lib/worktreeDefaultPreferences";
 import { SANDBOX_HOST_CHOICE } from "@/lib/hostPreferences";
@@ -71,6 +73,56 @@ function Field({
       </label>
       <div className="sm:w-64">{children}</div>
     </div>
+  );
+}
+
+/**
+ * The project's Factory opt-in, for its owner alone: the project must be one of the
+ * caller's own. It reads the opt-in from the stored config and sends a request only
+ * when the owner flips it.
+ */
+function FactoryOptInField({
+  projectId,
+  enabled,
+  disabled,
+}: {
+  projectId: string;
+  enabled: boolean;
+  disabled: boolean;
+}) {
+  const own = useProjects().data?.some((project) => project.id === projectId) === true;
+  const queryClient = useQueryClient();
+  const toggle = useMutation({
+    mutationFn: (next: boolean) => setFactoryEnabled(projectId, next),
+    onSuccess: (settings) => {
+      queryClient.setQueryData<ProjectConfig>(["project-config", projectId], (config) => ({
+        ...config,
+        factory: { ...config?.factory, enabled: settings.enabled },
+      }));
+      void queryClient.invalidateQueries({ queryKey: ["factory", projectId] });
+    },
+  });
+  if (!own) return null;
+  return (
+    <Field
+      label="Factory"
+      hint="A ticket board and a team of roles whose sessions run as you. Turning it off hides them and keeps their data."
+    >
+      <div className="flex flex-col items-end gap-1">
+        <Switch
+          aria-label="Factory"
+          data-testid="project-settings-factory"
+          checked={enabled}
+          onCheckedChange={(next) => toggle.mutate(next)}
+          disabled={disabled || toggle.isPending}
+        />
+        {toggle.isError && (
+          <p className="text-destructive text-sm" role="alert">
+            {writeErrorMessage(toggle.error)}
+          </p>
+        )}
+      </div>
+    </Field>
   );
 }
 
@@ -121,6 +173,7 @@ export function ProjectSettingsDialog({
     pinnedAgentIds: [stored?.agent_id, launch?.agentId].filter((id): id is string => id != null),
   });
   const info = useServerInfo();
+  const factoryFeature = isFeatureEnabled(info, "factory");
   // Sandbox is only a real default when the server can provision managed
   // sandbox hosts — mirror the composer's gate so we don't offer a target that
   // can only fail on create.
@@ -661,6 +714,14 @@ export function ProjectSettingsDialog({
                 </SelectContent>
               </Select>
             </Field>
+          )}
+
+          {factoryFeature && projectId !== null && (
+            <FactoryOptInField
+              projectId={projectId}
+              enabled={stored?.factory?.enabled === true}
+              disabled={isLoading || loadFailed}
+            />
           )}
 
           {loadFailed && (

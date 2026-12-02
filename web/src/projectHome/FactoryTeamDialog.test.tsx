@@ -1,0 +1,449 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { ProjectHomePage } from "@/pages/ProjectHomePage";
+import { SNAPSHOT_NOTE } from "./FactoryTeamDialog";
+
+vi.mock("@/shell/Sidebar", () => ({ useProjectFolderMenu: vi.fn() }));
+vi.mock("@/shell/NewChatDialog", () => ({ NewChatLandingScreen: () => null }));
+vi.mock("@/projectHome/ProjectKanbanBoard", () => ({
+  ProjectKanbanBoard: () => <p data-testid="sessions-board">Sessions</p>,
+}));
+
+const PROJECT_ID = "0123456789abcdef0123456789abcdef";
+const REVIEWER_ID = "11111111111111111111111111111111";
+const DESIGNER_ID = "22222222222222222222222222222222";
+const LIVE_SESSION = "conv_live";
+const NEW_SESSION = "conv_new";
+const PROJECT = `/v1/projects/${PROJECT_ID}`;
+// Every Factory route a project home could call; none may be called while it's off.
+const FACTORY_ROUTE = /\/factory\b|\/tickets\b|\/read-state\b|\/identities\b/;
+const VIEWER = 1;
+const EDITOR = 2;
+const MANAGER = 3;
+const OWNER = 4;
+
+interface Recorded {
+  method: string;
+  path: string;
+  body: string | undefined;
+}
+
+type Reply = [status: number, body: unknown];
+
+function identity(overrides: Record<string, unknown>) {
+  return {
+    object: "project.identity",
+    project_id: PROJECT_ID,
+    is_lead: false,
+    instructions: "",
+    session_overrides: {},
+    active_session_id: null,
+    created_by_session_id: null,
+    created_at: 1_700_000_000,
+    updated_at: null,
+    router: false,
+    reviewer: false,
+    retired: null,
+    ...overrides,
+  };
+}
+
+const LEAD = identity({
+  id: "orchestrator",
+  name: "Lead",
+  is_lead: true,
+  router: true,
+  instructions: "Batch reviews into one summary.",
+});
+const REVIEWER = identity({ id: REVIEWER_ID, name: "Reviewer", reviewer: true });
+const DESIGNER = identity({
+  id: DESIGNER_ID,
+  name: "Designer",
+  instructions: "Own the layouts.",
+});
+
+/**
+ * A server for one Factory project named Payments: the caller's own when `owned`,
+ * else shared with them at `level`. `override` answers a request first.
+ */
+function serve({
+  owned,
+  optedIn = true,
+  level = OWNER,
+  identities = [LEAD, REVIEWER, DESIGNER],
+  override,
+}: {
+  owned: boolean;
+  optedIn?: boolean;
+  level?: number;
+  identities?: unknown[];
+  override?: (method: string, path: string, body: unknown) => Reply | undefined;
+}): Recorded[] {
+  const recorded: Recorded[] = [];
+  const settings = {
+    project_id: PROJECT_ID,
+    enabled: true,
+    mandate: "Keep payments safe.",
+    stages: { stages: [{ id: "open", name: "Open" }], initial_stage_id: "open" },
+    permission_level: owned ? OWNER : level,
+  };
+  const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
+  function answer(method: string, path: string, body: unknown): Reply {
+    const fromOverride = override?.(method, path, body);
+    if (fromOverride) return fromOverride;
+    if (path === "/v1/sessions/projects") {
+      return [200, owned ? [{ id: PROJECT_ID, name: "Payments" }] : []];
+    }
+    if (path === "/v1/projects") {
+      const shared = { id: PROJECT_ID, name: "Payments", shared: true, permission_level: level };
+      return [200, list(owned ? [] : [shared])];
+    }
+    if (path === PROJECT) {
+      return [200, { id: PROJECT_ID, name: "Payments", config: { factory: { enabled: optedIn } } }];
+    }
+    if (path === `${PROJECT}/factory`) return [200, settings];
+    if (path === `${PROJECT}/factory/settings` && method === "PATCH") {
+      return [200, { ...settings, ...(body as object) }];
+    }
+    if (path.startsWith(`${PROJECT}/tickets`) || path === `${PROJECT}/read-state`) {
+      return [200, path.endsWith("/summary") ? { stages: [] } : list([])];
+    }
+    if (path === `${PROJECT}/identities` && method === "GET") {
+      return [
+        200,
+        { ...list(identities), router_identity_id: "orchestrator", reviewer_identity_id: null },
+      ];
+    }
+    const match = new RegExp(`^${PROJECT}/identities/([^/]+)(/.*)?$`).exec(path);
+    if (match) {
+      const [, id, rest = ""] = match;
+      const found = (identities as { id: string }[]).find((item) => item.id === id) ?? {};
+      if (rest === "/session") {
+        return [200, { identity_id: id, session_id: NEW_SESSION, created: true }];
+      }
+      if (rest === "" && method === "PATCH") return [200, { ...found, ...(body as object) }];
+      if (rest === "" && method === "DELETE") return [200, { id, deleted: true }];
+      if (rest === "/retire") return [200, { ...found, retired: { retired_at: 1, reason: "x" } }];
+      if (rest === "/restore") return [200, { ...found, retired: null }];
+    }
+    return [404, { error: { code: "not_found", message: "Not found." } }];
+  }
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = init?.method ?? "GET";
+      const raw = typeof init?.body === "string" ? init.body : undefined;
+      recorded.push({ method, path: `${url.pathname}${url.search}`, body: raw });
+      const [status, reply] = answer(
+        method,
+        url.pathname,
+        raw === undefined ? undefined : JSON.parse(raw),
+      );
+      return new Response(JSON.stringify(reply), {
+        status,
+        headers: { "Content-Type": "application/json" },
+      });
+    }),
+  );
+  return recorded;
+}
+
+function LocationProbe() {
+  const location = useLocation();
+  return <output data-testid="location">{location.pathname}</output>;
+}
+
+function renderHome(factory = true) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={client}>
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, features: { factory } }}>
+        <MemoryRouter initialEntries={["/projects/Payments"]}>
+          <Routes>
+            <Route path="/projects/:projectName" element={<ProjectHomePage />} />
+            <Route path="/c/:sessionId" element={<p>Session page</p>} />
+          </Routes>
+          <LocationProbe />
+        </MemoryRouter>
+      </CapabilitiesProvider>
+    </QueryClientProvider>,
+  );
+}
+
+async function openTeam() {
+  fireEvent.click(await screen.findByRole("button", { name: "Team" }));
+  const dialog = await screen.findByTestId("factory-team-dialog");
+  await within(dialog).findByRole("navigation", { name: "Team" });
+  return dialog;
+}
+
+function pick(dialog: HTMLElement, name: string) {
+  fireEvent.click(within(within(dialog).getByRole("navigation")).getByRole("button", { name }));
+}
+
+const writes = (recorded: Recorded[]) => recorded.filter((call) => call.method !== "GET");
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+describe("the Factory Team", () => {
+  it("doesn't exist with the factory flag off, and requests nothing from Factory", async () => {
+    const recorded = serve({ owned: true });
+    renderHome(false);
+    expect(await screen.findByTestId("sessions-board")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Team" })).not.toBeInTheDocument();
+    expect(recorded.filter((call) => FACTORY_ROUTE.test(call.path))).toEqual([]);
+  });
+
+  it("doesn't exist for a project that hasn't opted in, and requests nothing from Factory", async () => {
+    const recorded = serve({ owned: true, optedIn: false });
+    renderHome();
+    expect(await screen.findByTestId("sessions-board")).toBeInTheDocument();
+    await waitFor(() => expect(recorded.some((call) => call.path === PROJECT)).toBe(true));
+    expect(screen.queryByRole("button", { name: "Team" })).not.toBeInTheDocument();
+    expect(recorded.filter((call) => FACTORY_ROUTE.test(call.path))).toEqual([]);
+  });
+
+  it("is read-only for a Viewer", async () => {
+    const recorded = serve({ owned: false, level: VIEWER });
+    renderHome();
+    const dialog = await openTeam();
+
+    pick(dialog, "Mandate");
+    expect(within(dialog).getByRole("textbox", { name: "Mandate" })).toHaveAttribute("readonly");
+    expect(within(dialog).queryByRole("button", { name: "Save mandate" })).toBeNull();
+    expect(within(dialog).queryByRole("button", { name: /New role/ })).toBeNull();
+
+    for (const name of ["Lead", "Reviewer", "Designer"]) {
+      pick(dialog, name);
+      expect(within(dialog).getByRole("textbox", { name: "Instructions" })).toHaveAttribute(
+        "readonly",
+      );
+      for (const action of [/^Save$/, /session/, /Retire/, /Delete/, /Restore/]) {
+        expect(within(dialog).queryByRole("button", { name: action })).toBeNull();
+      }
+    }
+    expect(writes(recorded)).toEqual([]);
+  });
+
+  it("lets a Manager add and edit roles, but not the protected ones or the owner's actions", async () => {
+    const recorded = serve({ owned: false, level: MANAGER });
+    renderHome();
+    const dialog = await openTeam();
+
+    for (const [name, rule] of [
+      ["Lead", "Only the project owner edits the Lead."],
+      ["Reviewer", "Only the project owner edits the project’s Reviewer."],
+    ]) {
+      pick(dialog, name);
+      expect(within(dialog).getByRole("textbox", { name: "Instructions" })).toHaveAttribute(
+        "readonly",
+      );
+      expect(within(dialog).queryByRole("button", { name: /^Save$/ })).toBeNull();
+      expect(within(dialog).getByText(rule)).toBeInTheDocument();
+    }
+
+    pick(dialog, "Designer");
+    expect(within(dialog).queryByRole("button", { name: /Retire|Delete|session/ })).toBeNull();
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Own the layouts and the copy." },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    expect(await within(dialog).findByText(SNAPSHOT_NOTE)).toBeInTheDocument();
+
+    pick(dialog, "New role");
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Name" }), {
+      target: { value: "  PM " },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add role" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(2));
+    expect(writes(recorded)).toEqual([
+      {
+        method: "PATCH",
+        path: `${PROJECT}/identities/${DESIGNER_ID}`,
+        body: JSON.stringify({ instructions: "Own the layouts and the copy." }),
+      },
+      {
+        method: "POST",
+        path: `${PROJECT}/identities`,
+        body: JSON.stringify({ name: "PM", instructions: "" }),
+      },
+    ]);
+  });
+
+  it("gives an Editor nothing to change", async () => {
+    const recorded = serve({ owned: false, level: EDITOR });
+    renderHome();
+    const dialog = await openTeam();
+    expect(within(dialog).queryByRole("button", { name: /New role|Save mandate/ })).toBeNull();
+    pick(dialog, "Designer");
+    expect(within(dialog).queryByRole("button", { name: /^Save$/ })).toBeNull();
+    expect(writes(recorded)).toEqual([]);
+  });
+
+  it("starts a role's session through its start route, with no body, and opens it", async () => {
+    const recorded = serve({ owned: true });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Start session" }));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(`/c/${NEW_SESSION}`),
+    );
+    expect(writes(recorded)).toEqual([
+      { method: "POST", path: `${PROJECT}/identities/${DESIGNER_ID}/session`, body: undefined },
+    ]);
+  });
+
+  it("opens the Lead's live session instead of starting another", async () => {
+    const recorded = serve({
+      owned: true,
+      identities: [{ ...LEAD, active_session_id: LIVE_SESSION }, REVIEWER],
+      override: (method, path) =>
+        method === "POST" && path === `${PROJECT}/identities/orchestrator/session`
+          ? [200, { identity_id: "orchestrator", session_id: LIVE_SESSION, created: false }]
+          : undefined,
+    });
+    renderHome();
+    const dialog = await openTeam();
+    expect(within(dialog).queryByRole("button", { name: "Start session" })).toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Open session" }));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(`/c/${LIVE_SESSION}`),
+    );
+    expect(writes(recorded)).toEqual([
+      { method: "POST", path: `${PROJECT}/identities/orchestrator/session`, body: undefined },
+    ]);
+  });
+
+  it("links others to a role's live session and starts nothing", async () => {
+    const recorded = serve({
+      owned: false,
+      level: MANAGER,
+      identities: [LEAD, { ...DESIGNER, active_session_id: LIVE_SESSION }],
+    });
+    renderHome();
+    const dialog = await openTeam();
+    expect(within(dialog).queryByRole("button", { name: /session/ })).toBeNull();
+    expect(
+      within(dialog).getByText("Only the project owner starts Lead’s sessions."),
+    ).toBeVisible();
+    pick(dialog, "Designer");
+    expect(within(dialog).getByRole("link", { name: "Open session" })).toHaveAttribute(
+      "href",
+      `/c/${LIVE_SESSION}`,
+    );
+    expect(writes(recorded)).toEqual([]);
+  });
+
+  it("says running sessions keep their instructions once the mandate is saved", async () => {
+    const recorded = serve({ owned: true });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Mandate");
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Mandate" }), {
+      target: { value: "Keep payments safe and fast." },
+    });
+    expect(within(dialog).queryByText(SNAPSHOT_NOTE)).toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save mandate" }));
+
+    expect(await within(dialog).findByText(SNAPSHOT_NOTE)).toBeInTheDocument();
+    expect(writes(recorded)).toEqual([
+      {
+        method: "PATCH",
+        path: `${PROJECT}/factory/settings`,
+        body: JSON.stringify({ mandate: "Keep payments safe and fast." }),
+      },
+    ]);
+  });
+
+  it("lets the owner edit the Lead, and retire, restore and delete roles", async () => {
+    const recorded = serve({ owned: true });
+    renderHome();
+    const dialog = await openTeam();
+    expect(within(dialog).queryByRole("textbox", { name: "Name" })).toBeNull();
+    expect(within(dialog).queryByRole("button", { name: /Retire/ })).toBeNull();
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Batch reviews daily." },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    expect(await within(dialog).findByText(SNAPSHOT_NOTE)).toBeInTheDocument();
+
+    pick(dialog, "Designer");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Retire…" }));
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Why retire this role" }), {
+      target: { value: "Design is done " },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Retire Designer" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(2));
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete…" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete Designer" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(3));
+    expect(writes(recorded)).toEqual([
+      {
+        method: "PATCH",
+        path: `${PROJECT}/identities/orchestrator`,
+        body: JSON.stringify({ instructions: "Batch reviews daily." }),
+      },
+      {
+        method: "POST",
+        path: `${PROJECT}/identities/${DESIGNER_ID}/retire`,
+        body: JSON.stringify({ reason: "Design is done" }),
+      },
+      { method: "DELETE", path: `${PROJECT}/identities/${DESIGNER_ID}`, body: undefined },
+    ]);
+  });
+
+  it("shows a refused save or start inline and keeps the draft", async () => {
+    serve({
+      owned: true,
+      override: (method, path) => {
+        if (method === "PATCH" && path === `${PROJECT}/identities/${REVIEWER_ID}`) {
+          return [
+            403,
+            {
+              error: { code: "forbidden", message: "Only the project owner, in person, can edit" },
+            },
+          ];
+        }
+        if (method === "POST" && path.endsWith("/session")) {
+          return [
+            400,
+            { error: { code: "invalid_input", message: "Reviewer is retired; restore it" } },
+          ];
+        }
+        return undefined;
+      },
+    });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Reviewer");
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Review everything." },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "You can't do this: Only the project owner, in person, can edit",
+    );
+    expect(within(dialog).getByRole("textbox", { name: "Instructions" })).toHaveValue(
+      "Review everything.",
+    );
+    expect(within(dialog).queryByText(SNAPSHOT_NOTE)).toBeNull();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Start session" }));
+    await waitFor(() =>
+      expect(within(dialog).getByText("Reviewer is retired; restore it")).toBeInTheDocument(),
+    );
+    expect(screen.getByTestId("location")).toHaveTextContent("/projects/Payments");
+  });
+});

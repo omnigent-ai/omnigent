@@ -1,5 +1,6 @@
 // A Factory project's home: its tickets in the project's stage lanes, with a
-// ticket's detail open in a side panel. Filing needs Editor; the server decides.
+// ticket's detail open in a side panel and the project's Team a click away.
+// Filing needs Editor; the server decides.
 
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -34,6 +35,7 @@ import {
   type Ticket,
 } from "@/lib/factoryApi";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
+import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { PROJECT_PANEL_TICKET_PARAM, projectTicketPanelSearch } from "./projectHomeNavigation";
 import { useFactoryProject } from "./useFactoryProject";
@@ -58,7 +60,7 @@ export function FactoryProjectGate({
   searchQuery: string;
   sessionsBoard: ReactNode;
 }) {
-  const { projectId, pending } = useFactoryProject(projectName);
+  const { projectId, pending, shared } = useFactoryProject(projectName);
   if (pending) {
     return (
       <div className="flex flex-1 justify-center py-10">
@@ -68,17 +70,25 @@ export function FactoryProjectGate({
   }
   if (projectId === null) return sessionsBoard;
   return (
-    <FactoryProjectHome projectId={projectId} projectName={projectName} searchQuery={searchQuery} />
+    <FactoryProjectHome
+      projectId={projectId}
+      projectName={projectName}
+      owner={shared === false}
+      searchQuery={searchQuery}
+    />
   );
 }
 
+/** :param owner: Whether the project is the caller's own, as the project listing says. */
 function FactoryProjectHome({
   projectId,
   projectName,
+  owner,
   searchQuery,
 }: {
   projectId: string;
   projectName: string;
+  owner: boolean;
   searchQuery: string;
 }) {
   const settings = useQuery({
@@ -132,6 +142,14 @@ function FactoryProjectHome({
         canEdit={canEditBoard(level)}
         searchQuery={searchQuery}
         selectedTicketId={ticketId}
+        team={
+          <FactoryTeamButton
+            projectId={projectId}
+            projectName={projectName}
+            settings={settings.data}
+            access={teamAccess(owner, level)}
+          />
+        }
       />
       {ticketId !== null && (
         <aside
@@ -160,6 +178,7 @@ function FactoryTicketBoard({
   canEdit,
   searchQuery,
   selectedTicketId,
+  team,
 }: {
   projectId: string;
   projectName: string;
@@ -167,6 +186,7 @@ function FactoryTicketBoard({
   canEdit: boolean;
   searchQuery: string;
   selectedTicketId: string | null;
+  team: ReactNode;
 }) {
   const searchTerm = useDebouncedValue(searchQuery.trim(), SEARCH_DEBOUNCE_MS);
   const summary = useQuery({
@@ -184,20 +204,21 @@ function FactoryTicketBoard({
   const counts = new Map((summary.data?.stages ?? []).map((stage) => [stage.id, stage]));
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      {(canEdit || searchTerm !== "") && (
-        <div className="flex shrink-0 items-center gap-3 px-4 pb-3">
-          {searchTerm !== "" && (
-            <p className="text-sm text-muted-foreground" aria-live="polite">
-              {search.isPending
-                ? "Searching…"
-                : search.isError
-                  ? "Couldn’t search tickets."
-                  : `${results.length}${search.hasNextPage ? "+" : ""} matching tickets`}
-            </p>
-          )}
+      <div className="flex shrink-0 items-center gap-3 px-4 pb-3">
+        {searchTerm !== "" && (
+          <p className="text-sm text-muted-foreground" aria-live="polite">
+            {search.isPending
+              ? "Searching…"
+              : search.isError
+                ? "Couldn’t search tickets."
+                : `${results.length}${search.hasNextPage ? "+" : ""} matching tickets`}
+          </p>
+        )}
+        <div className="ml-auto flex items-center gap-2">
+          {team}
           {canEdit && <NewTicketButton projectId={projectId} />}
         </div>
-      )}
+      </div>
       <div
         role="region"
         aria-label={`${projectName} ticket board`}
@@ -435,7 +456,7 @@ function NewTicketButton({ projectId }: { projectId: string }) {
   }
   return (
     <>
-      <Button size="sm" className="ml-auto" onClick={() => setOpen(true)}>
+      <Button size="sm" onClick={() => setOpen(true)}>
         <PlusIcon /> New ticket
       </Button>
       <Dialog

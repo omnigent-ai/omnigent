@@ -1,4 +1,5 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -36,7 +37,12 @@ vi.mock("@/hooks/useConversations", async (importOriginal) => {
   const actual = await importOriginal<typeof ConversationsModule>();
   return {
     ...actual,
-    useProjects: () => ({ data: [{ id: "project-1", name: "Payments" }], isLoading: false }),
+    useProjects: () => ({
+      data: [{ id: "project-1", name: "Payments" }],
+      isLoading: false,
+      isPending: false,
+      isSuccess: true,
+    }),
     useProjectConfig: () => ({ data: { icon: "💸" } }),
   };
 });
@@ -244,5 +250,77 @@ describe("the project's ⌘K commands", () => {
   it("offers nothing with the flag off", () => {
     renderTitle(false);
     expect(commands()).toEqual([]);
+  });
+});
+
+describe("the header on a Factory project", () => {
+  function renderFactoryTitle(projectName: string) {
+    const recorded: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const path = new URL(String(input), "http://localhost").pathname;
+        recorded.push(path);
+        const shared = { id: "project-2", name: "Shared", shared: true, permission_level: 3 };
+        const data = path === "/v1/projects" ? [shared] : [];
+        return new Response(JSON.stringify({ object: "list", data, next_cursor: null }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }),
+    );
+    const info = {
+      ...FALLBACK_SERVER_INFO,
+      features: { factory: true, quick_pick_palette: true },
+    };
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <CapabilitiesProvider info={info}>
+          <MemoryRouter initialEntries={[`/projects/${projectName}`]}>
+            <TooltipProvider>
+              <ProjectHomeTitle projectName={projectName} />
+            </TooltipProvider>
+          </MemoryRouter>
+        </CapabilitiesProvider>
+      </QueryClientProvider>,
+    );
+    return recorded;
+  }
+  const commands = () =>
+    Object.values(usePaletteCommandsStore.getState().groups).flatMap((group) => group.commands);
+
+  afterEach(() => {
+    usePaletteCommandsStore.setState({ groups: {} });
+    vi.unstubAllGlobals();
+  });
+
+  it("hides the owner's settings, rename and delete on a project shared with the caller", async () => {
+    const recorded = renderFactoryTitle("Shared");
+    await waitFor(() => expect(recorded).toContain("/v1/projects"));
+    expect(screen.queryByRole("button", { name: "Project settings" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Project actions for Shared" })).toBeNull();
+    expect(commands().map((command) => command.label)).toEqual(["New session in this project"]);
+  });
+
+  it("keeps them on the caller's own project", () => {
+    const recorded = renderFactoryTitle("Payments");
+    expect(screen.getByRole("button", { name: "Project settings" })).toBeInTheDocument();
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Project actions for Payments" }), {
+      button: 0,
+    });
+    expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+      "Rename project",
+      "Delete project",
+    ]);
+    expect(commands()).toHaveLength(4);
+    expect(recorded).toEqual([]);
+  });
+
+  it("keeps them on a folder of the caller's sessions that no one shared", async () => {
+    renderFactoryTitle("Drafts");
+    expect(
+      await screen.findByRole("button", { name: "Project actions for Drafts" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Project settings" })).toBeInTheDocument();
   });
 });

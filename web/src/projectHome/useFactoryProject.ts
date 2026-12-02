@@ -14,10 +14,15 @@ export function useFactoryFeature(): boolean {
  * the caller or the project. The opt-in is read as the server reports it: the owner's
  * `config.factory.enabled`, and for a project shared with the caller, its listing,
  * which the server gives only for a project that has Factory on.
+ *
+ * `shared` says whether the project is someone else's Factory project shared with
+ * the caller, so its owner's actions don't apply. It's `null` until that's known,
+ * and `false` while Factory is off for the caller.
  */
 export function useFactoryProject(projectName: string): {
   projectId: string | null;
   pending: boolean;
+  shared: boolean | null;
 } {
   const featureOn = useFactoryFeature();
   const projects = useProjects({ enabled: featureOn });
@@ -33,11 +38,12 @@ export function useFactoryProject(projectName: string): {
     enabled: lookShared,
     staleTime: 30_000,
   });
-  if (!featureOn) return { projectId: null, pending: false };
+  if (!featureOn) return { projectId: null, pending: false, shared: false };
   if (ownId !== null) {
     return {
       projectId: ownConfig.data?.factory?.enabled === true ? ownId : null,
       pending: ownConfig.isPending,
+      shared: false,
     };
   }
   const sharedProject = shared.data?.find(
@@ -46,5 +52,7 @@ export function useFactoryProject(projectName: string): {
   return {
     projectId: sharedProject?.id ?? null,
     pending: projects.isPending || (lookShared && shared.isPending),
+    // Unknown until both listings load, so a failed one keeps the owner's actions hidden.
+    shared: projects.isSuccess && shared.isSuccess ? sharedProject !== undefined : null,
   };
 }

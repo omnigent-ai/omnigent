@@ -102,8 +102,32 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
   );
 }
 
-/** Project settings, plus an overflow menu to rename or delete the project. */
+/**
+ * Project settings, plus an overflow menu to rename or delete the project. A Factory
+ * project someone shared with the caller isn't theirs to change, so those stay
+ * hidden; the flag check comes first so no Factory query runs while it's off.
+ */
 function ProjectHomeActions({ projectName }: { projectName: string }) {
+  return useFactoryFeature() ? (
+    <FactoryProjectHomeActions projectName={projectName} />
+  ) : (
+    <ProjectHomeActionsMenu projectName={projectName} ownerActions />
+  );
+}
+
+function FactoryProjectHomeActions({ projectName }: { projectName: string }) {
+  const { shared } = useFactoryProject(projectName);
+  return <ProjectHomeActionsMenu projectName={projectName} ownerActions={shared === false} />;
+}
+
+/** :param ownerActions: Whether to offer project settings, rename and delete. */
+function ProjectHomeActionsMenu({
+  projectName,
+  ownerActions,
+}: {
+  projectName: string;
+  ownerActions: boolean;
+}) {
   const isMobile = useIsMobileViewport();
   const navigate = useNavigate();
   const { projectId, config } = useProjectHomeConfig(projectName);
@@ -117,7 +141,7 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
   const setComposerOpen = useProjectComposerStore((state) => state.setOpen);
   useProjectHomePaletteCommands(
     projectName,
-    actions,
+    ownerActions ? actions : null,
     // As the New session button: the floating composer, or the full-screen one on phones.
     useCallback(() => {
       if (isMobile) void navigate(`/?project=${encodeURIComponent(projectName)}`);
@@ -127,24 +151,27 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
   const buttonClass = cn("text-muted-foreground", isMobile && "mobile-touch-target");
   const iconClass = isMobile ? "size-5" : undefined;
   const itemClass = cn("mobile-touch-target", isMobile && "gap-2.5 px-2.5 py-2");
+  if (!ownerActions && !actions.mute) return dialogs;
   return (
     <div className={isMobile ? "contents" : "flex shrink-0 items-center gap-0.5"}>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <MobileHeaderButton
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            aria-label="Project settings"
-            data-testid="project-home-settings"
-            className={buttonClass}
-            onClick={actions.openSettings}
-          >
-            <Settings2Icon className={iconClass} />
-          </MobileHeaderButton>
-        </TooltipTrigger>
-        <TooltipContent side="bottom">Project settings</TooltipContent>
-      </Tooltip>
+      {ownerActions && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <MobileHeaderButton
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label="Project settings"
+              data-testid="project-home-settings"
+              className={buttonClass}
+              onClick={actions.openSettings}
+            >
+              <Settings2Icon className={iconClass} />
+            </MobileHeaderButton>
+          </TooltipTrigger>
+          <TooltipContent side="bottom">Project settings</TooltipContent>
+        </Tooltip>
+      )}
       {/* Non-modal on phones, as in the session header: a modal menu leaves itself the only touch target. */}
       <DropdownMenu
         modal={!isMobile}
@@ -173,10 +200,12 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
           onCloseAutoFocus={actions.onCloseAutoFocus}
         >
           {isMobile && <SessionMenuHeader title={projectName} />}
-          <DropdownMenuItem className={itemClass} onSelect={actions.openRename}>
-            <PencilIcon className="size-3.5" />
-            Rename project
-          </DropdownMenuItem>
+          {ownerActions && (
+            <DropdownMenuItem className={itemClass} onSelect={actions.openRename}>
+              <PencilIcon className="size-3.5" />
+              Rename project
+            </DropdownMenuItem>
+          )}
           {actions.mute && (
             <DropdownMenuItem
               className={itemClass}
@@ -192,15 +221,19 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
               {actions.mute.muted ? "Unmute project" : "Mute project"}
             </DropdownMenuItem>
           )}
-          <DropdownMenuSeparator />
-          <DropdownMenuItem
-            className={itemClass}
-            variant="destructive"
-            onSelect={actions.openDelete}
-          >
-            <Trash2Icon className="size-3.5" />
-            Delete project
-          </DropdownMenuItem>
+          {ownerActions && (
+            <>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                className={itemClass}
+                variant="destructive"
+                onSelect={actions.openDelete}
+              >
+                <Trash2Icon className="size-3.5" />
+                Delete project
+              </DropdownMenuItem>
+            </>
+          )}
         </DropdownMenuContent>
       </DropdownMenu>
       {dialogs}

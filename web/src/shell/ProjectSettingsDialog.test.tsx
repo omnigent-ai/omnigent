@@ -43,8 +43,13 @@ function pickerAgent(overrides: Record<string, unknown> = {}) {
     ...overrides,
   };
 }
+const serverFeatures = vi.hoisted(() => ({ value: {} as Record<string, boolean> }));
 vi.mock("@/lib/CapabilitiesContext", () => ({
-  useServerInfo: () => ({ managed_sandboxes_enabled: false, sandbox_provider: null }),
+  useServerInfo: () => ({
+    managed_sandboxes_enabled: false,
+    sandbox_provider: null,
+    features: serverFeatures.value,
+  }),
 }));
 // The filesystem browser owns its own data-fetching; stub its explicit commit
 // action so this suite can drive the shared dialog without filesystem plumbing.
@@ -93,6 +98,91 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   localStorage.clear();
+  serverFeatures.value = {};
+  vi.unstubAllGlobals();
+});
+
+describe("ProjectSettingsDialog's Factory switch", () => {
+  /** Record each request; *own* lists p_1 among the caller's projects. */
+  function serve(own: boolean, putStatus = 200) {
+    const recorded: { method: string; path: string; body: unknown }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(String(input), "http://localhost").pathname;
+        const method = init?.method ?? "GET";
+        const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+        recorded.push({ method, path, body });
+        const reply =
+          path === "/v1/sessions/projects"
+            ? [200, own ? [{ id: "p_1", name: "Work" }] : []]
+            : putStatus === 200
+              ? [200, { enabled: (body as { enabled: boolean }).enabled }]
+              : [putStatus, { error: { code: "forbidden", message: "Only the owner" } }];
+        return new Response(JSON.stringify(reply[1]), {
+          status: reply[0] as number,
+          headers: { "Content-Type": "application/json" },
+        });
+      }),
+    );
+    return recorded;
+  }
+  const factoryCalls = (recorded: { path: string }[]) =>
+    recorded.filter((call) => call.path.includes("/factory"));
+
+  it("doesn't exist with the factory flag off, and requests nothing", async () => {
+    const recorded = serve(true);
+    getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
+    renderDialog();
+    await waitFor(() => expect(getProjectMock).toHaveBeenCalled());
+    expect(screen.queryByTestId("project-settings-factory")).toBeNull();
+    expect(recorded).toEqual([]);
+  });
+
+  it("turns Factory on for the owner, with no Factory request until they do", async () => {
+    serverFeatures.value = { factory: true };
+    const recorded = serve(true);
+    getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
+    renderDialog();
+    const toggle = await screen.findByTestId("project-settings-factory");
+    await waitFor(() => expect(toggle).not.toBeDisabled());
+    expect(toggle).toHaveAttribute("data-state", "unchecked");
+    expect(factoryCalls(recorded)).toEqual([]);
+
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggle).toHaveAttribute("data-state", "checked"));
+    expect(factoryCalls(recorded)).toEqual([
+      { method: "PUT", path: "/v1/projects/p_1/factory", body: { enabled: true } },
+    ]);
+  });
+
+  it("isn't offered for a project that isn't the caller's own", async () => {
+    serverFeatures.value = { factory: true };
+    const recorded = serve(false);
+    getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
+    renderDialog();
+    await waitFor(() =>
+      expect(recorded.map((call) => call.path)).toContain("/v1/sessions/projects"),
+    );
+    expect(screen.queryByTestId("project-settings-factory")).toBeNull();
+    expect(factoryCalls(recorded)).toEqual([]);
+  });
+
+  it("shows a refusal inline and keeps the switch as it was", async () => {
+    serverFeatures.value = { factory: true };
+    serve(true, 403);
+    getProjectMock.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { factory: { enabled: true } },
+    });
+    renderDialog();
+    const toggle = await screen.findByTestId("project-settings-factory");
+    await waitFor(() => expect(toggle).toHaveAttribute("data-state", "checked"));
+    fireEvent.click(toggle);
+    expect(await screen.findByRole("alert")).toHaveTextContent("You can't do this: Only the owner");
+    expect(toggle).toHaveAttribute("data-state", "checked");
+  });
 });
 
 describe("ProjectSettingsDialog", () => {

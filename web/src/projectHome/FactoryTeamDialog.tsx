@@ -1,0 +1,715 @@
+// A Factory project's Team: its mandate, its Lead and its roles with their
+// instructions for this project, and the owner's way into each role's session.
+// Controls follow the caller's level; anything the server refuses shows inline.
+
+import { useState, type FormEvent, type ReactNode } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { PlusIcon, UsersIcon } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Spinner } from "@/components/ui/spinner";
+import { Textarea } from "@/components/ui/textarea";
+import {
+  LEAD_IDENTITY_ID,
+  LEVEL_MANAGE,
+  createIdentity,
+  deleteIdentity,
+  factoryKeys,
+  listIdentities,
+  restoreIdentity,
+  retireIdentity,
+  startIdentitySession,
+  updateIdentity,
+  updateMandate,
+  writeErrorMessage,
+  type FactorySettings,
+  type IdentityEdit,
+  type ProjectIdentity,
+} from "@/lib/factoryApi";
+import { Link, useNavigate } from "@/lib/routing";
+import { cn } from "@/lib/utils";
+
+/** The server's limits, so the fields stop where it would refuse. */
+const NAME_MAX_CHARS = 60;
+const INSTRUCTIONS_MAX_CHARS = 8_000;
+const MANDATE_MAX_CHARS = 32_000;
+const RETIRE_REASON_MAX_CHARS = 200;
+
+/** Shown once the mandate or a role's instructions are saved. */
+export const SNAPSHOT_NOTE =
+  "Saved. Running sessions keep their current instructions until they’re restarted.";
+
+const MANDATE = "mandate";
+const NEW_ROLE = "new";
+
+/**
+ * Who the caller is to this project. `owner` means the project is the caller's own,
+ * which the project listing says, not a level. A Manager may add roles, edit the
+ * ones that aren't protected and change the mandate; everyone else reads.
+ */
+export interface TeamAccess {
+  owner: boolean;
+  canManage: boolean;
+}
+
+export function teamAccess(owner: boolean, level: number): TeamAccess {
+  return { owner, canManage: owner || level === LEVEL_MANAGE };
+}
+
+/** What makes an identity one only the owner, in person, edits; `null` when it's not protected. */
+function protectedAs(identity: ProjectIdentity): string | null {
+  if (identity.is_lead) return "the Lead";
+  if (identity.router) return "the role that receives the project’s routed events";
+  if (identity.reviewer) return "the project’s Reviewer";
+  return null;
+}
+
+/** Opens the project's Team. */
+export function FactoryTeamButton({
+  projectId,
+  projectName,
+  settings,
+  access,
+}: {
+  projectId: string;
+  projectName: string;
+  settings: FactorySettings;
+  access: TeamAccess;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
+        <UsersIcon /> Team
+      </Button>
+      {open && (
+        <FactoryTeamDialog
+          projectId={projectId}
+          projectName={projectName}
+          settings={settings}
+          access={access}
+          onClose={() => setOpen(false)}
+        />
+      )}
+    </>
+  );
+}
+
+export function FactoryTeamDialog({
+  projectId,
+  projectName,
+  settings,
+  access,
+  onClose,
+}: {
+  projectId: string;
+  projectName: string;
+  settings: FactorySettings;
+  access: TeamAccess;
+  onClose: () => void;
+}) {
+  const identities = useQuery({
+    queryKey: factoryKeys.identities(projectId),
+    queryFn: () => listIdentities(projectId),
+  });
+  // The mandate, the new-role form, or an identity's id.
+  const [selected, setSelected] = useState<string>(LEAD_IDENTITY_ID);
+  const all = identities.data?.data ?? [];
+  const lead = all.find((identity) => identity.is_lead);
+  const roles = all.filter((identity) => !identity.is_lead);
+  const current = all.find((identity) => identity.id === selected);
+  // With the Lead deleted, the Lead entry falls back to the mandate.
+  const pane =
+    selected === NEW_ROLE && access.canManage
+      ? NEW_ROLE
+      : current !== undefined
+        ? current.id
+        : MANDATE;
+  return (
+    <Dialog open onOpenChange={(next) => !next && onClose()}>
+      <DialogContent
+        className="max-h-[85dvh] overflow-y-auto sm:max-w-3xl"
+        data-testid="factory-team-dialog"
+      >
+        <DialogHeader>
+          <DialogTitle>Team</DialogTitle>
+          <DialogDescription>
+            The roles that work in <span className="font-medium">{projectName}</span>, and the
+            mandate they all follow.
+          </DialogDescription>
+        </DialogHeader>
+        {identities.isPending ? (
+          <Spinner className="size-5 text-muted-foreground" aria-label="Loading team" />
+        ) : identities.isError ? (
+          <div role="alert" className="flex flex-col items-start gap-2 text-sm">
+            <span className="text-muted-foreground">Couldn’t load this project’s team.</span>
+            <Button variant="outline" size="sm" onClick={() => void identities.refetch()}>
+              Try again
+            </Button>
+          </div>
+        ) : (
+          <div className="flex flex-col gap-4 sm:flex-row">
+            <nav aria-label="Team" className="flex shrink-0 flex-col gap-1 sm:w-48">
+              <TeamNavItem active={pane === MANDATE} onClick={() => setSelected(MANDATE)}>
+                Mandate
+              </TeamNavItem>
+              {lead && (
+                <TeamNavItem active={pane === lead.id} onClick={() => setSelected(lead.id)}>
+                  {lead.name}
+                </TeamNavItem>
+              )}
+              {roles.map((identity) => (
+                <TeamNavItem
+                  key={identity.id}
+                  active={pane === identity.id}
+                  onClick={() => setSelected(identity.id)}
+                >
+                  <span className={cn("truncate", identity.retired && "text-muted-foreground")}>
+                    {identity.name}
+                  </span>
+                  {identity.retired && <span className="sr-only"> (retired)</span>}
+                </TeamNavItem>
+              ))}
+              {access.canManage && (
+                <TeamNavItem active={pane === NEW_ROLE} onClick={() => setSelected(NEW_ROLE)}>
+                  <PlusIcon /> New role
+                </TeamNavItem>
+              )}
+              {!lead && access.owner && (
+                <RestoreLead projectId={projectId} onRestored={setSelected} />
+              )}
+            </nav>
+            <div className="flex min-w-0 flex-1 flex-col gap-3">
+              {pane === MANDATE ? (
+                <MandateEditor projectId={projectId} settings={settings} access={access} />
+              ) : pane === NEW_ROLE ? (
+                <NewRoleForm projectId={projectId} onCreated={setSelected} />
+              ) : current ? (
+                <IdentityPane
+                  key={current.id}
+                  projectId={projectId}
+                  identity={current}
+                  access={access}
+                  onDeleted={() => setSelected(MANDATE)}
+                />
+              ) : null}
+            </div>
+          </div>
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function TeamNavItem({
+  active,
+  onClick,
+  children,
+}: {
+  active: boolean;
+  onClick: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <Button
+      type="button"
+      variant={active ? "secondary" : "ghost"}
+      size="sm"
+      className="justify-start"
+      aria-current={active ? "true" : undefined}
+      onClick={onClick}
+    >
+      {children}
+    </Button>
+  );
+}
+
+function InlineError({ error }: { error: unknown }) {
+  if (!error) return null;
+  return (
+    <p role="alert" className="text-sm text-destructive">
+      {writeErrorMessage(error)}
+    </p>
+  );
+}
+
+function SavedNote({ children }: { children: ReactNode }) {
+  return (
+    <p role="status" className="text-sm text-muted-foreground" data-testid="factory-team-saved">
+      {children}
+    </p>
+  );
+}
+
+function useRefreshTeam(projectId: string) {
+  const queryClient = useQueryClient();
+  return () => queryClient.invalidateQueries({ queryKey: factoryKeys.identities(projectId) });
+}
+
+function MandateEditor({
+  projectId,
+  settings,
+  access,
+}: {
+  projectId: string;
+  settings: FactorySettings;
+  access: TeamAccess;
+}) {
+  const queryClient = useQueryClient();
+  const [draft, setDraft] = useState(settings.mandate);
+  const [saved, setSaved] = useState(false);
+  const save = useMutation({
+    mutationFn: () => updateMandate(projectId, draft),
+    onSuccess: (next) => {
+      queryClient.setQueryData(factoryKeys.settings(projectId), next);
+      setDraft(next.mandate);
+      setSaved(true);
+    },
+  });
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    save.mutate();
+  }
+  return (
+    <form onSubmit={submit} className="flex flex-col gap-3">
+      <label className="flex flex-col gap-1 text-sm">
+        <span className="font-medium">Mandate</span>
+        <span className="text-muted-foreground">
+          What the project is for. Every role, the Lead included, follows it.
+        </span>
+        <Textarea
+          aria-label="Mandate"
+          value={draft}
+          rows={8}
+          maxLength={MANDATE_MAX_CHARS}
+          readOnly={!access.canManage}
+          placeholder={access.canManage ? "e.g. Keep the payments service fast and safe." : ""}
+          onChange={(event) => {
+            setDraft(event.target.value);
+            setSaved(false);
+          }}
+        />
+      </label>
+      {access.canManage ? (
+        <div className="flex items-center gap-3">
+          <Button
+            type="submit"
+            size="sm"
+            loading={save.isPending}
+            disabled={draft === settings.mandate}
+          >
+            Save mandate
+          </Button>
+        </div>
+      ) : (
+        <p className="text-sm text-muted-foreground">
+          Only a Manager or the project owner changes the mandate.
+        </p>
+      )}
+      <InlineError error={save.error} />
+      {saved && <SavedNote>{SNAPSHOT_NOTE}</SavedNote>}
+    </form>
+  );
+}
+
+function NewRoleForm({
+  projectId,
+  onCreated,
+}: {
+  projectId: string;
+  onCreated: (identityId: string) => void;
+}) {
+  const refresh = useRefreshTeam(projectId);
+  const [name, setName] = useState("");
+  const [instructions, setInstructions] = useState("");
+  const create = useMutation({
+    mutationFn: () => createIdentity(projectId, { name: name.trim(), instructions }),
+    onSuccess: async (identity) => {
+      await refresh();
+      onCreated(identity.id);
+    },
+  });
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    if (name.trim()) create.mutate();
+  }
+  return (
+    <form onSubmit={submit} className="flex flex-col gap-3">
+      <h3 className="text-base font-medium">New role</h3>
+      <NameField value={name} onChange={setName} readOnly={false} />
+      <InstructionsField value={instructions} onChange={setInstructions} readOnly={false} />
+      <InlineError error={create.error} />
+      <div>
+        <Button type="submit" size="sm" loading={create.isPending} disabled={!name.trim()}>
+          Add role
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+function NameField({
+  value,
+  onChange,
+  readOnly,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  readOnly: boolean;
+}) {
+  return (
+    <label className="flex flex-col gap-1 text-sm">
+      <span className="font-medium">Name</span>
+      <Input
+        aria-label="Name"
+        value={value}
+        maxLength={NAME_MAX_CHARS}
+        readOnly={readOnly}
+        placeholder="e.g. Reviewer"
+        onChange={(event) => onChange(event.target.value)}
+      />
+    </label>
+  );
+}
+
+function InstructionsField({
+  value,
+  onChange,
+  readOnly,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  readOnly: boolean;
+}) {
+  return (
+    <label className="flex flex-col gap-1 text-sm">
+      <span className="font-medium">Instructions for this project</span>
+      <span className="text-muted-foreground">
+        What this role does here. Guidance for every project belongs in its agent’s own
+        instructions.
+      </span>
+      <Textarea
+        aria-label="Instructions"
+        value={value}
+        rows={8}
+        maxLength={INSTRUCTIONS_MAX_CHARS}
+        readOnly={readOnly}
+        onChange={(event) => onChange(event.target.value)}
+      />
+    </label>
+  );
+}
+
+function IdentityPane({
+  projectId,
+  identity,
+  access,
+  onDeleted,
+}: {
+  projectId: string;
+  identity: ProjectIdentity;
+  access: TeamAccess;
+  onDeleted: () => void;
+}) {
+  const refresh = useRefreshTeam(projectId);
+  const protection = protectedAs(identity);
+  // The server lets only the owner, in person, edit a protected identity.
+  const canEdit = protection !== null ? access.owner : access.canManage;
+  const [name, setName] = useState(identity.name);
+  const [instructions, setInstructions] = useState(identity.instructions);
+  const [saved, setSaved] = useState(false);
+  const edit: IdentityEdit = {};
+  if (!identity.is_lead && name.trim() !== identity.name) edit.name = name.trim();
+  if (instructions !== identity.instructions) edit.instructions = instructions;
+  const save = useMutation({
+    mutationFn: () => updateIdentity(projectId, identity.id, edit),
+    onSuccess: async (next) => {
+      setName(next.name);
+      setInstructions(next.instructions);
+      setSaved(true);
+      await refresh();
+    },
+  });
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    if (Object.keys(edit).length > 0 && name.trim()) save.mutate();
+  }
+  return (
+    <>
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 className="text-base font-medium">{identity.name}</h3>
+        {identity.is_lead && <Badge variant="outline">Lead</Badge>}
+        {identity.router && !identity.is_lead && <Badge variant="outline">Routes events</Badge>}
+        {identity.reviewer && <Badge variant="outline">Reviewer</Badge>}
+        {identity.retired && <Badge variant="outline">Retired</Badge>}
+      </div>
+      {identity.retired && (
+        <p className="text-sm text-muted-foreground">Retired: {identity.retired.reason}</p>
+      )}
+      <IdentitySessionAction projectId={projectId} identity={identity} owner={access.owner} />
+      <form onSubmit={submit} className="flex flex-col gap-3">
+        {!identity.is_lead && (
+          <NameField
+            value={name}
+            onChange={(value) => {
+              setName(value);
+              setSaved(false);
+            }}
+            readOnly={!canEdit}
+          />
+        )}
+        <InstructionsField
+          value={instructions}
+          onChange={(value) => {
+            setInstructions(value);
+            setSaved(false);
+          }}
+          readOnly={!canEdit}
+        />
+        {identity.created_by_session_id && (
+          <p className="text-sm text-muted-foreground">
+            An agent created this role, so agents can edit it too.
+          </p>
+        )}
+        {canEdit ? (
+          <div>
+            <Button
+              type="submit"
+              size="sm"
+              loading={save.isPending}
+              disabled={Object.keys(edit).length === 0 || !name.trim()}
+            >
+              Save
+            </Button>
+          </div>
+        ) : (
+          <p className="text-sm text-muted-foreground">
+            {protection !== null
+              ? `Only the project owner edits ${protection}.`
+              : "Only a Manager or the project owner edits roles."}
+          </p>
+        )}
+        <InlineError error={save.error} />
+        {saved && <SavedNote>{SNAPSHOT_NOTE}</SavedNote>}
+      </form>
+      {access.owner && (
+        <OwnerIdentityActions projectId={projectId} identity={identity} onDeleted={onDeleted} />
+      )}
+    </>
+  );
+}
+
+/**
+ * The owner opens the identity's live session or starts one, both through the
+ * identity's start route, which resumes a live session rather than starting
+ * another. Anyone else may follow the link to a session the identity holds.
+ */
+function IdentitySessionAction({
+  projectId,
+  identity,
+  owner,
+}: {
+  projectId: string;
+  identity: ProjectIdentity;
+  owner: boolean;
+}) {
+  const navigate = useNavigate();
+  const refresh = useRefreshTeam(projectId);
+  const start = useMutation({
+    mutationFn: () => startIdentitySession(projectId, identity.id),
+    onSuccess: (started) => {
+      void refresh();
+      void navigate(`/c/${encodeURIComponent(started.session_id)}`);
+    },
+  });
+  const live = identity.active_session_id;
+  if (identity.retired) {
+    return (
+      <p className="text-sm text-muted-foreground">
+        {owner ? "Restore this role to start its sessions." : "A retired role starts no sessions."}
+      </p>
+    );
+  }
+  if (!owner) {
+    return live ? (
+      <div>
+        <Button asChild size="sm" variant="outline">
+          <Link to={`/c/${encodeURIComponent(live)}`}>Open session</Link>
+        </Button>
+      </div>
+    ) : (
+      <p className="text-sm text-muted-foreground">
+        Only the project owner starts {identity.name}’s sessions.
+      </p>
+    );
+  }
+  return (
+    <div className="flex flex-col items-start gap-2">
+      <Button size="sm" loading={start.isPending} onClick={() => start.mutate()}>
+        {live ? "Open session" : "Start session"}
+      </Button>
+      <InlineError error={start.error} />
+    </div>
+  );
+}
+
+/** Retire, restore and delete: the owner's alone, for every identity. */
+function OwnerIdentityActions({
+  projectId,
+  identity,
+  onDeleted,
+}: {
+  projectId: string;
+  identity: ProjectIdentity;
+  onDeleted: () => void;
+}) {
+  const refresh = useRefreshTeam(projectId);
+  const [confirming, setConfirming] = useState<"retire" | "delete" | null>(null);
+  const [reason, setReason] = useState("");
+  const retire = useMutation({
+    mutationFn: () => retireIdentity(projectId, identity.id, reason.trim()),
+    onSuccess: async () => {
+      setConfirming(null);
+      setReason("");
+      await refresh();
+    },
+  });
+  const restore = useMutation({
+    mutationFn: () => restoreIdentity(projectId, identity.id),
+    onSuccess: () => refresh(),
+  });
+  const remove = useMutation({
+    mutationFn: () => deleteIdentity(projectId, identity.id),
+    onSuccess: async () => {
+      await refresh();
+      onDeleted();
+    },
+  });
+  const busy = retire.isPending || restore.isPending || remove.isPending;
+  return (
+    <section
+      aria-label="Owner actions"
+      className="flex flex-col gap-2 border-t border-border/60 pt-3"
+    >
+      <div className="flex flex-wrap gap-2">
+        {identity.retired ? (
+          <Button
+            size="sm"
+            variant="outline"
+            loading={restore.isPending}
+            disabled={busy}
+            onClick={() => restore.mutate()}
+          >
+            Restore
+          </Button>
+        ) : (
+          !identity.is_lead && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() => setConfirming("retire")}
+            >
+              Retire…
+            </Button>
+          )
+        )}
+        <Button
+          size="sm"
+          variant="ghost"
+          className="text-destructive"
+          disabled={busy}
+          onClick={() => setConfirming("delete")}
+        >
+          Delete…
+        </Button>
+      </div>
+      {confirming === "retire" && (
+        <form
+          className="flex flex-col gap-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (reason.trim()) retire.mutate();
+          }}
+        >
+          <Input
+            aria-label="Why retire this role"
+            placeholder="Why retire this role?"
+            value={reason}
+            maxLength={RETIRE_REASON_MAX_CHARS}
+            onChange={(event) => setReason(event.target.value)}
+          />
+          <div className="flex gap-2">
+            <Button type="submit" size="sm" loading={retire.isPending} disabled={!reason.trim()}>
+              Retire {identity.name}
+            </Button>
+            <Button type="button" size="sm" variant="ghost" onClick={() => setConfirming(null)}>
+              Cancel
+            </Button>
+          </div>
+        </form>
+      )}
+      {confirming === "delete" && (
+        <div className="flex flex-col gap-2">
+          <p className="text-sm">
+            Delete {identity.name}? Its sessions stay in the project.
+            {identity.is_lead && " You can restore the Lead later."}
+          </p>
+          <div className="flex gap-2">
+            <Button
+              size="sm"
+              variant="destructive"
+              loading={remove.isPending}
+              onClick={() => remove.mutate()}
+            >
+              Delete {identity.name}
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => setConfirming(null)}>
+              Cancel
+            </Button>
+          </div>
+        </div>
+      )}
+      <InlineError error={retire.error ?? restore.error ?? remove.error} />
+    </section>
+  );
+}
+
+function RestoreLead({
+  projectId,
+  onRestored,
+}: {
+  projectId: string;
+  onRestored: (identityId: string) => void;
+}) {
+  const refresh = useRefreshTeam(projectId);
+  const restore = useMutation({
+    mutationFn: () => restoreIdentity(projectId, LEAD_IDENTITY_ID),
+    onSuccess: async (lead) => {
+      await refresh();
+      onRestored(lead.id);
+    },
+  });
+  return (
+    <div className="mt-2 flex flex-col gap-1 border-t border-border/60 pt-2">
+      <Button
+        size="sm"
+        variant="ghost"
+        className="justify-start"
+        loading={restore.isPending}
+        onClick={() => restore.mutate()}
+      >
+        Restore the Lead
+      </Button>
+      <InlineError error={restore.error} />
+    </div>
+  );
+}

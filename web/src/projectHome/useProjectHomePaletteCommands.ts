@@ -23,11 +23,13 @@ interface ProjectHomeCommand {
 }
 
 /**
+ * :param actions: The header's settings, rename and delete handlers, or `null` when
+ *     the project isn't the caller's to change, so the palette offers none of them.
  * :param startSession: Opens the project's composer, as its New session button does.
  */
 export function useProjectHomePaletteCommands(
   projectName: string,
-  actions: Pick<ProjectFolderMenuActions, "openSettings" | "openRename" | "openDelete">,
+  actions: Pick<ProjectFolderMenuActions, "openSettings" | "openRename" | "openDelete"> | null,
   startSession: () => void,
 ): void {
   const commands = useMemo<PaletteCommand[]>(() => {
@@ -38,21 +40,25 @@ export function useProjectHomePaletteCommands(
         icon: MessageCirclePlusIcon,
         run: startSession,
       },
-      {
-        id: "settings",
-        label: "Project settings…",
-        icon: Settings2Icon,
-        run: actions.openSettings,
-      },
-      { id: "rename", label: "Rename project…", icon: PencilIcon, run: actions.openRename },
-      {
-        id: "delete",
-        label: "Delete project…",
-        icon: Trash2Icon,
-        destructive: true,
-        run: actions.openDelete,
-      },
     ];
+    if (actions !== null) {
+      entries.push(
+        {
+          id: "settings",
+          label: "Project settings…",
+          icon: Settings2Icon,
+          run: actions.openSettings,
+        },
+        { id: "rename", label: "Rename project…", icon: PencilIcon, run: actions.openRename },
+        {
+          id: "delete",
+          label: "Delete project…",
+          icon: Trash2Icon,
+          destructive: true,
+          run: actions.openDelete,
+        },
+      );
+    }
     // Each opens a composer or dialog, so it runs once the palette has closed.
     return entries.map(({ id, ...command }) => ({
       ...command,
