@@ -1196,7 +1196,7 @@ _LAUNCH_CONFIG_FETCH_ATTEMPTS = 3
 _LAUNCH_CONFIG_FETCH_BACKOFF_BASE_S = 0.5
 _LAUNCH_CONFIG_FETCH_BACKOFF_CAP_S = 4.0
 _LAUNCH_CONFIG_RETRY_MAX_DELAY_S = 10.0
-_LAUNCH_CONFIG_RETRYABLE_STATUS = frozenset({429, 502, 503, 504})
+_LAUNCH_CONFIG_RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
 
 
 def _launch_config_fetch_is_transient(exc: httpx.HTTPError) -> bool:
@@ -1246,7 +1246,7 @@ async def _fetch_native_launch_snapshot(
 
     Reads ``GET /v1/sessions/<id>`` and returns the parsed snapshot object.
     A transient runner->server condition (a read/connect timeout, or a
-    ``429``/``502``/``503``/``504``) is retried with bounded exponential
+    ``429``/``500``/``502``/``503``/``504``) is retried with bounded exponential
     backoff and jitter, honoring bounded ``Retry-After`` hints, so one blip
     under load does not tear through native terminal
     launch, ensure, and the next turn. A persistent transient failure, a 5xx,
