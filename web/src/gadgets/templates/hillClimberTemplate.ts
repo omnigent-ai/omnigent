@@ -667,18 +667,20 @@ const PAGE_SCRIPT = `
     return null;
   }
 
-  async function act(key, name, params, idem) {
-    if (ui.demo || ui.preview || busy.has(key)) return null;
+  async function act(key, name, params, idem, onAccepted) {
+    if (ui.demo || ui.preview || busy.has(key) || (busy.has("reset") && ["eval", "rev", "go"].includes(key))) return null;
     busy.add(key); errs.delete(key); scheduleRender();
+    let receipt;
     try {
-      const r = await client.agent.request(name, params, idem ? { idempotencyKey: idem } : undefined);
-      actions.set(r.actionId, { id: r.actionId, status: "pending", action: name, params, summary: null, sessionIds: [] });
-      track(r.actionId);
-      return r;
+      receipt = await client.agent.request(name, params, idem ? { idempotencyKey: idem } : undefined);
+      actions.set(receipt.actionId, { id: receipt.actionId, status: "pending", action: name, params, summary: null, sessionIds: [] });
+      track(receipt.actionId);
     } catch (error) {
-      errs.set(key, { gate: isGate(error), message: isGate(error) ? msg(error) : "Could not send the request: " + msg(error), retry: () => act(key, name, params, error.operationId || idem) });
+      errs.set(key, { gate: isGate(error), message: isGate(error) ? msg(error) : "Could not send the request: " + msg(error), retry: () => act(key, name, params, error.operationId || idem, onAccepted) });
       return null;
     } finally { busy.delete(key); scheduleRender(); }
+    if (onAccepted) await onAccepted();
+    return receipt;
   }
   async function run(key, fn, prefix) {
     if (ui.demo || ui.preview || busy.has(key)) return false;
@@ -749,9 +751,9 @@ const PAGE_SCRIPT = `
     if (!sessionId || ui.demo) return null;
     return h("button", { type: "button", class: "small", onclick: () => client.navigation.openSession(sessionId, { display: "tab" }).catch(() => {}) }, label || "Open session");
   }
-  function confirmInline(prompt, yesLabel, onYes) {
+  function confirmInline(prompt, yesLabel, onYes, disabled) {
     return h("span", { class: "confirm" }, prompt,
-      h("button", { type: "button", class: "small danger", onclick: () => { ui.confirm = null; onYes(); } }, yesLabel),
+      h("button", { type: "button", class: "small danger", disabled, onclick: () => { ui.confirm = null; onYes(); } }, yesLabel),
       h("button", { type: "button", class: "small", onclick: () => { ui.confirm = null; scheduleRender(); } }, "Cancel"));
   }
   function actionStatus(a, labels) {
@@ -1083,16 +1085,22 @@ const PAGE_SCRIPT = `
       if (draftId && (drafts[draftId] || "").trim() === text) drafts[draftId] = "";
     }, "Sent to the agent, but saving the note failed: ");
   }
+  function discardBlocked() {
+    return busy.has("reset") || busy.has("eval") || busy.has("rev") || busy.has("go") || !!workingAction();
+  }
   function changeTargetControl(c) {
-    if (ui.confirm === "reset") return confirmInline("Discard this target" + (c.value.plan ? " and its plan" : "") + "?", "Discard", () => resetTarget(c));
-    return h("button", { type: "button", "data-omnigent-requires": "write", disabled: busy.has("reset") || !!workingAction(),
+    if (ui.confirm === "reset") return confirmInline("Discard this target" + (c.value.plan ? " and its plan" : "") + "?", "Discard", () => resetTarget(c), discardBlocked());
+    return h("button", { type: "button", "data-omnigent-requires": "write", disabled: discardBlocked(),
       onclick: () => { ui.confirm = "reset"; scheduleRender(); } }, busy.has("reset") ? "Discarding…" : "Pick a different target");
   }
   function resetTarget(c) {
-    const status = c.value.stage === "not_feasible" ? "not_feasible" : "open";
+    if (discardBlocked()) return;
     return run("reset", async () => {
       const cur = await cols.climbs.get(c.id);
-      if (cur) await cols.climbs.delete(c.id, { ifVersion: cur.version });
+      if (!cur) throw new Error("This target was already deleted.");
+      if (!["new", "planned", "not_feasible"].includes(cur.value.stage)) throw new Error("This climb has already started or is being evaluated; it cannot be discarded.");
+      const status = cur.value.stage === "not_feasible" ? "not_feasible" : "open";
+      await cols.climbs.delete(c.id, { ifVersion: cur.version });
       setDeleted("climbs", c.id);
       for (const s of [...live.suggestions.values()]) {
         if (s.value.status !== "picked") continue;
@@ -1116,7 +1124,7 @@ const PAGE_SCRIPT = `
         h("p", { class: "sub small-text" }, "The agent checks for a clear metric with a direction, then where a change can be measured: locally, in a dev or staging environment, or only in prod. Then it drafts a plan, or explains why it can't."),
         field(ctxId, { multiline: true, rows: 2, placeholder: "Anything it should know? Dashboards, commands, constraints (optional)", "data-omnigent-requires": "action" }),
         h("div", { class: "row" },
-          h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: busy.has("eval"), onclick: go }, busy.has("eval") ? "Requesting…" : "Evaluate feasibility"),
+          h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: busy.has("eval") || busy.has("reset"), onclick: go }, busy.has("eval") ? "Requesting…" : "Evaluate feasibility"),
           changeTargetControl(c)),
         errLine("eval"), errLine("reset")));
     }
@@ -1124,17 +1132,15 @@ const PAGE_SCRIPT = `
 
     if (v.stage === "planned") {
       const fbId = "fb-plan";
-      const busyAny = !!working || busy.has("fb") || busy.has("rev") || busy.has("go");
+      const busyAny = !!working || busy.has("fb") || busy.has("rev") || busy.has("go") || busy.has("reset");
       const revise = async () => {
         const text = (drafts[fbId] || "").trim();
         if (!text) { errs.set("rev", { message: "Write some feedback first, or press Go." }); scheduleRender(); return; }
-        if (!(await act("rev", "revise_plan", { feedback: text }))) return;
-        await addFeedback(c, text, "feedback", fbId);
+        await act("rev", "revise_plan", { feedback: text }, undefined, () => addFeedback(c, text, "feedback", fbId));
       };
       const go = async () => {
         const text = (drafts[fbId] || "").trim();
-        if (!(await act("go", "start_climb", text ? { note: text } : {}))) return;
-        await addFeedback(c, text || "Go", "go", fbId);
+        await act("go", "start_climb", text ? { note: text } : {}, undefined, () => addFeedback(c, text || "Go", "go", fbId));
       };
       out.push(h("div", { class: "card" + (working ? "" : " attn-soft attn-target") },
         h("div", { class: "row", style: "justify-content:space-between" }, h("h3", {}, "Plan" + (v.plan && v.plan.revision ? " · revision " + v.plan.revision : "")), working ? null : badge("Waiting for your go", "warn")),
@@ -1153,8 +1159,7 @@ const PAGE_SCRIPT = `
       const ctxId = "ctx-reeval";
       const reeval = async () => {
         const text = (drafts[ctxId] || "").trim();
-        if (!(await act("eval", "evaluate_climb", text ? { context: text } : {}))) return;
-        if (text) await addFeedback(c, text, "context", ctxId);
+        await act("eval", "evaluate_climb", text ? { context: text } : {}, undefined, () => text ? addFeedback(c, text, "context", ctxId) : null);
       };
       out.push(h("div", { class: "card stack", style: "margin-top:14px" },
         h("h3", {}, "Think it can be done?"),
@@ -1162,7 +1167,7 @@ const PAGE_SCRIPT = `
         feedbackHistory(v),
         field(ctxId, { multiline: true, rows: 2, placeholder: "e.g. There's a staging environment for this service; use the load-test script in tools/bench", "data-omnigent-requires": "action" }),
         h("div", { class: "row" },
-          h("button", { type: "button", "data-omnigent-requires": "action", disabled: !!working || busy.has("eval"), onclick: reeval }, "Re-evaluate"),
+          h("button", { type: "button", "data-omnigent-requires": "action", disabled: !!working || busy.has("eval") || busy.has("reset"), onclick: reeval }, "Re-evaluate"),
           changeTargetControl(c)),
         errLine("eval"), errLine("fb"), errLine("reset")));
     }
@@ -1257,17 +1262,18 @@ const PAGE_SCRIPT = `
   async function respondTask(t, decision, text) {
     const key = "resp:" + t.id;
     // Request first (the host accepts an action only right after the click), then record the answer.
-    if (!(await act(key + ":a", "respond_to_task", { task_id: t.id, decision, text: text || "" }))) return;
-    const response = { decision, text: text || "", at: nowIso() };
-    const by = viewerName(); if (by) response.by = by;
-    sentAnswers.set(t.id, response);
-    drafts["resp-" + t.id] = "";
-    if (client.can("write")) await run(key, () => mutate("tasks", t.id, (v) => {
-      if (v.response) return null; // the agent already recorded it
-      v.response = response;
-      v.updated_at = nowIso();
-      return v;
-    }), "Sent to the agent, but saving your answer here failed: ");
+    await act(key + ":a", "respond_to_task", { task_id: t.id, decision, text: text || "" }, undefined, async () => {
+      const response = { decision, text: text || "", at: nowIso() };
+      const by = viewerName(); if (by) response.by = by;
+      sentAnswers.set(t.id, response);
+      if ((drafts["resp-" + t.id] || "") === (text || "")) drafts["resp-" + t.id] = "";
+      if (client.can("write")) await run(key, () => mutate("tasks", t.id, (v) => {
+        if (v.response) return null; // the agent already recorded it
+        v.response = response;
+        v.updated_at = nowIso();
+        return v;
+      }), "Sent to the agent, but saving your answer here failed: ");
+    });
   }
   function tiles(st, c) {
     const hy = mine("hypotheses", c);
@@ -1332,11 +1338,19 @@ const PAGE_SCRIPT = `
   }
   function niceTicks(lo, hi, count) {
     const span = hi - lo;
+    if (!isNum(lo) || !isNum(hi) || !isNum(span) || span <= 0) return [];
     const raw = span / Math.max(1, count);
     const mag = Math.pow(10, Math.floor(Math.log10(raw)));
-    const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => span / s <= count) || 10 * mag;
+    const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => s > 0 && span / s <= count);
+    if (!isNum(step) || step <= 0 || lo + step === lo) return [lo, hi];
+    const first = Math.ceil(lo / step);
+    if (!Number.isSafeInteger(first)) return [lo, hi];
     const out = [];
-    for (let t = Math.ceil(lo / step) * step; t <= hi + step * 1e-9; t += step) out.push(+t.toFixed(10));
+    for (let i = 0; i <= count + 1; i++) {
+      const tick = (first + i) * step;
+      if (!isNum(tick) || tick > hi + step * 1e-9) break;
+      if (tick >= lo && (out.length === 0 || tick > out[out.length - 1])) out.push(tick);
+    }
     return out;
   }
   function drawCharts() {
@@ -1354,16 +1368,20 @@ const PAGE_SCRIPT = `
     const m = { l: 56, r: 74, t: 12, b: 26 };
     const pw = W - m.l - m.r, ph = H - m.t - m.b;
     const vals = pts.map((p) => p.value).concat([st.baseline, st.target].filter(isNum));
-    let lo = Math.min(...vals), hi = Math.max(...vals);
-    if (lo === hi) { lo -= Math.abs(lo) * 0.1 || 1; hi += Math.abs(hi) * 0.1 || 1; }
-    const pad = (hi - lo) * 0.08; lo -= pad; hi += pad;
-    const ticks = niceTicks(lo, hi, small ? 3 : 5).filter((t) => t >= lo && t <= hi);
+    const largest = Math.max(...vals.map((value) => Math.abs(value)));
+    const scale = largest > 1e150 ? largest : 1;
+    let lo = Math.min(...vals.map((value) => value / scale)), hi = Math.max(...vals.map((value) => value / scale));
+    if (lo === hi) { const margin = Math.abs(lo) * 0.1 || 1; lo -= margin; hi += margin; }
+    const pad = (hi - lo) * 0.08;
+    if (isNum(lo - pad) && isNum(hi + pad)) { lo -= pad; hi += pad; }
+    const ticks = niceTicks(lo, hi, small ? 3 : 5).filter((t) => t >= lo && t <= hi && isNum(t * scale));
     const x = (i) => (pts.length <= 1 ? m.l + pw / 2 : m.l + (i * pw) / (pts.length - 1));
-    const y = (val) => m.t + ((hi - val) * ph) / (hi - lo);
+    const yScaled = (val) => m.t + ((hi - val) / (hi - lo)) * ph;
+    const y = (val) => yScaled(val / scale);
     let svg = '<svg width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + " " + H + '">';
     for (const t of ticks) {
-      svg += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + y(t) + '" y2="' + y(t) + '" stroke="var(--grid)" stroke-width="1"/>';
-      svg += '<text x="' + (m.l - 8) + '" y="' + (y(t) + 4) + '" text-anchor="end" font-size="11" fill="var(--text-2)">' + esc(fmt(t)) + "</text>";
+      svg += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + yScaled(t) + '" y2="' + yScaled(t) + '" stroke="var(--grid)" stroke-width="1"/>';
+      svg += '<text x="' + (m.l - 8) + '" y="' + (yScaled(t) + 4) + '" text-anchor="end" font-size="11" fill="var(--text-2)">' + esc(fmt(t * scale)) + "</text>";
     }
     svg += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + (H - m.b) + '" y2="' + (H - m.b) + '" stroke="var(--border)" stroke-width="1"/>';
     const refs = [];
@@ -1582,7 +1600,7 @@ export const HILL_CLIMBER_GUIDE = [
   "- While evaluating or scanning, split the reading: code paths, dashboards and sessions can be looked at side by side.",
   "- Keep measurements fair: runs that share a machine or an environment disturb each other's numbers, so take those one at a time, or give each experiment its own environment. Say where each ran in the point's `env`.",
   "- Combine winners one at a time and measure again after each, since gains don't always add up.",
-  "- The approval rules still apply: a worker that needs approval asks through its own `needs_approval` task.",
+  "- The approval rules still apply: a worker that needs approval asks through its own `needs_approval` task. The loop receives the task ID and answer from the gadget session and relays them with sys_session_send to the worker that owns the task; it continues the work itself if the worker has ended.",
   "",
   "## Checking for stalls",
   "",
@@ -1590,7 +1608,7 @@ export const HILL_CLIMBER_GUIDE = [
   "",
   "- When the climb starts or resumes, cancel the timer in `stall_timer_id` if there is one (sys_timer_cancel), then call sys_timer_set with `seconds` 3600, `repeat` true and a note naming this Hill climber's stall check, and save the returned `timer_id` in `stall_timer_id`. Keep one timer per climb.",
   "- If the result says `durable` is false, or sys_timer_set is not available, the check lasts only while this session's runner is up, or not at all: say so in `status_note`.",
-  "- When the timer fires, read the records and compare them with what is actually happening: tasks `running` or hypotheses `testing` with no update for over an hour, work sessions (each task's `session_id`, and the loop session) that ended or went idle without recording a result (sys_session_get_info, sys_session_get_history), and this gadget's actions still queued or running. Record results that were left unrecorded, nudge the loop session with sys_session_send, start a new loop session if it ended, or create a `needs_input` task when you cannot recover. If everything is progressing, change nothing and stay quiet.",
+  "- When the timer fires, read the records and compare them with what is actually happening: tasks `running` or hypotheses `testing` with no update for over an hour, the loop session that ended or went idle without recording a result (sys_session_get_info, sys_session_get_history), and this gadget's actions still queued or running. Ask the loop with sys_session_send to inspect its workers and record their missing results; if it ended, inspect accessible worker history or start a new loop to reconcile it. Record results that were left unrecorded, nudge the loop session with sys_session_send, start a new loop session if it ended, or create a `needs_input` task when you cannot recover. If everything is progressing, change nothing and stay quiet.",
   "- When the climb is paused, stopped or done, including when a firing finds it so, cancel the timer and clear `stall_timer_id`.",
   "",
   "## Conventions",
@@ -1759,9 +1777,10 @@ export const HILL_CLIMBER_REVISION: CreateGadgetRevisionRequest = {
       description:
         "The person answered params.task_id, a task that was waiting on them; the page usually also writes " +
         "the answer into the task's `response`, and writes it only after this request, so write it yourself " +
-        "if it is missing. Forward the answer to the session running the loop (the task's session_id, or the " +
-        "latest start_climb or control_climb session) with sys_session_send; if no loop session is alive, " +
-        "carry the step out yourself or start a new loop session. Decision `approve`: continue with the step " +
+        "if it is missing. Send the task ID and answer to the loop session from the latest start_climb or " +
+        "control_climb action with sys_session_send; the loop relays it to the worker owning that task. " +
+        "Do not send directly to the task's session from here: it may be a grandchild. If no loop session " +
+        "is alive, carry the step out yourself or start a new loop session. Decision `approve`: continue with the step " +
         "(status `todo` or `running`). `reject`: set the task `skipped` with the reason in `result` and " +
         "choose another route. `answer`: use params.text and continue. Summary: what happens next.",
       params: {

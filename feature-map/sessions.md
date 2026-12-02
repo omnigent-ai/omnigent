@@ -426,7 +426,9 @@ the header menu), and each place is a separate entry point.
   is made in one click. Hill climber starts with a target chosen from scanned
   sessions or entered directly, evaluates feasibility and proposes a plan. The
   person can revise the plan or approve it with **Go**, then follow the climb,
-  hypotheses and metric series and approve or answer tasks waiting on them. With
+  hypotheses and metric series and approve or answer tasks waiting on them.
+  **Pause** stops after the current step; **Resume** continues, **Stop** wraps up
+  with the best result, and **Climb further** continues a finished climb. With
   gadgets on, sessions keep this side panel even when
   `workspace_sidebar_v2` is on, because gadget tabs and full screen live only in
   it. A gadget's toolbar renames it in place from its name, and has **Comments**
@@ -1710,6 +1712,7 @@ outside the checkout to retain recordings.
 The component tests in `web/src/shell/HeaderConversationMenu.test.tsx` and
 `web/src/components/KeyboardShortcutsDialog.test.tsx` cover Cmd/Ctrl+Alt+A and
 its discoverability.
+
 - **`gadgets`:** no browser test drives it. `web/src/shell/AppShell.test.tsx`
   ("gadget full screen contract") renders the real shell: an in-app open keeps the
   sidebar as it was, a fresh link collapses it. `web/src/gadgets/host/gadgetSession.test.ts`
@@ -1723,8 +1726,10 @@ its discoverability.
   work** (before a story exists) and **Refresh data**; `web/src/gadgets/templates/*.test.ts`
   drive them. Hill climber's preview shows an example with controls off; **Use
   template** creates a gadget where a person picks a target, reviews the plan,
-  starts the climb with **Go**, and responds to approvals or questions. Its
-  template tests cover these actions. Once a story is built, Data story drops its
+  starts the climb with **Go**, and responds to approvals or questions. **Pause**,
+  **Resume**, **Stop**, and **Climb further** request the corresponding state
+  changes, including continuing a finished climb. Its template tests cover these
+  actions. Once a story is built, Data story drops its
   "How this works" guide. Neither Data story nor Where was I has a way back to an
   earlier look on the page; the gadget session restores one
   when asked or when a design fails to draw. Their scheduled refreshes (Data story weekly

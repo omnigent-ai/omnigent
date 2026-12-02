@@ -78,14 +78,36 @@ function startClimber({
   preview = false,
   refuseRequests = false,
   fastWalks = false,
+  guardTicks = false,
+  request,
 }: {
   preview?: boolean;
   /** Every action request is refused, as when the click that sent it was too long ago. */
   refuseRequests?: boolean;
   /** Shorten page-walk pacing so a test can exercise a subsequent poll. */
   fastWalks?: boolean;
+  guardTicks?: boolean;
+  request?: (
+    action: string,
+    options: { idempotencyKey?: string } | undefined,
+  ) => Promise<{ actionId: string }>;
 } = {}) {
-  const { listeners, writes, pages, failing, collection } = recordingCollections();
+  const { listeners, writes, pages, failing, collection: rawCollection } = recordingCollections();
+  const deletions: { collection: string; id: string }[] = [];
+  const deleted = new Set<string>();
+  const collection = (name: string) => {
+    const inner = rawCollection(name);
+    return {
+      ...inner,
+      get: (id: string) => (deleted.has(name + "/" + id) ? Promise.resolve(null) : inner.get(id)),
+      delete: async (id: string) => {
+        const result = await inner.delete();
+        deletions.push({ collection: name, id });
+        deleted.add(name + "/" + id);
+        return result;
+      },
+    };
+  };
   let actionListener: TemplateListener | null = null;
   const watchOptions: { actionIds?: string[]; intervalMs?: number }[] = [];
   /** Each request, with how many records the page had written before it. */
@@ -104,8 +126,9 @@ function startClimber({
     data: { collection },
     navigation: { openSession: () => Promise.resolve({ opened: true }) },
     agent: {
-      request: (action: string, params: unknown) => {
+      request: (action: string, params: unknown, options?: { idempotencyKey?: string }) => {
         requests.push({ action, params, writesBefore: writes.length });
+        if (request) return request(action, options);
         if (refuseRequests) return Promise.reject(gateRefusal());
         return Promise.resolve({ actionId: `a${requests.length}`, delivery: "sent" });
       },
@@ -119,12 +142,18 @@ function startClimber({
       },
     },
   };
-  const html = fastWalks
+  let html = fastWalks
     ? HILL_CLIMBER_HTML.replace(
         "walkEveryMs: 12000, walkDelayMs: index * 300",
         "walkEveryMs: 1, walkDelayMs: 0",
       )
     : HILL_CLIMBER_HTML;
+  // Guard the old unbounded loop in the regression so a failing test cannot freeze Vitest.
+  if (guardTicks)
+    html = html.replace(
+      "for (let t = Math.ceil(lo / step) * step; t <= hi + step * 1e-9; t += step) out.push(+t.toFixed(10));",
+      'for (let t = Math.ceil(lo / step) * step; t <= hi + step * 1e-9; t += step) { if (out.length > 100) { document.documentElement.dataset.tickStalled = "true"; break; } out.push(+t.toFixed(10)); }',
+    );
   bootTemplatePage(html, client);
 
   /** Stores the records so the page can read them back, then sends its first snapshots. */
@@ -148,10 +177,10 @@ function startClimber({
     actionListener?.({
       status: "live",
       items: requests
-        .map((request, index) => ({
+        .map((entry, index) => ({
           id: `a${index + 1}`,
-          action: request.action,
-          params: request.params,
+          action: entry.action,
+          params: entry.params,
           status: "done",
         }))
         .filter((action) => watchOptions.at(-1)?.actionIds?.includes(action.id)),
@@ -160,6 +189,7 @@ function startClimber({
     load,
     writes,
     requests,
+    deletions,
     pages,
     failing,
     listeners,
@@ -365,13 +395,12 @@ describe("hill climber template", () => {
     await waitFor(() => expect(button("Dismiss")).toBeDefined());
     button("Dismiss")?.click();
     await waitFor(() => expect(writes).toHaveLength(1));
-    const dismissed = writes[0].value as { status: string };
-    const open = Array.from({ length: 30 }, () => SUGGESTION);
-    const count = (items: { status: string }[]) =>
-      items.filter((item) => item.status === "open").length;
-    expect(count(open)).toBe(30);
-    expect(count([dismissed, ...open.slice(1)])).toBe(29);
-    expect(count([dismissed, ...open.slice(1), SUGGESTION])).toBe(30);
+    expect(writes[0]).toMatchObject({
+      collection: "suggestions",
+      op: "replace",
+      id: "g1",
+      value: { status: "dismissed" },
+    });
   });
 
   it("trims feedback to fit the document byte limit", async () => {
@@ -522,8 +551,170 @@ describe("hill climber template", () => {
     await waitFor(() => expect(document.querySelectorAll("table.data tbody tr")).toHaveLength(3));
   });
 
+  it("renders near-equal and constant series without freezing", async () => {
+    delete document.documentElement.dataset.tickStalled;
+    const { load, ready } = startClimber({ guardTicks: true });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      climbs: { c1: { ...CLIMBING, metric: { name: "Metric", direction: "lower" } } },
+      series: {
+        near: {
+          climb_id: "c1",
+          name: "Near",
+          direction: "lower",
+          role: "primary",
+          points: [{ value: 1 }, { value: 1.0000000000000002 }],
+        },
+        constant: {
+          climb_id: "c1",
+          name: "Constant",
+          role: "guardrail",
+          points: [{ value: 1 }, { value: 1 }],
+        },
+        extreme: {
+          climb_id: "c1",
+          name: "Extreme",
+          role: "guardrail",
+          points: [{ value: -1e308 }, { value: 1e308 }],
+        },
+      },
+    });
+    await waitFor(() => expect(document.querySelectorAll("[data-chart] svg")).toHaveLength(3));
+    expect(document.documentElement.dataset.tickStalled).toBeUndefined();
+    for (const chart of document.querySelectorAll("[data-chart] svg")) {
+      expect(chart.innerHTML).not.toMatch(/NaN|Infinity/);
+    }
+  });
+
+  it("cannot discard while Go is awaiting acceptance, even with confirmation open", async () => {
+    let accept: ((value: { actionId: string }) => void) | undefined;
+    const { load, deletions, ready } = startClimber({
+      request: () =>
+        new Promise((resolve) => {
+          accept = resolve;
+        }),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: PLANNED } });
+    await waitFor(() => expect(button("Pick a different target")).toBeDefined());
+    button("Pick a different target")?.click();
+    await waitFor(() => expect(button("Discard")).toBeDefined());
+    button("Go: start climbing")?.click();
+    await waitFor(() => expect(button("Discard")?.disabled).toBe(true));
+    button("Discard")?.click();
+    expect(deletions).toEqual([]);
+    accept?.({ actionId: "a1" });
+  });
+
+  it("refuses to discard a freshly started climb", async () => {
+    const { load, deletions, collection, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: PLANNED } });
+    await waitFor(() => expect(button("Pick a different target")).toBeDefined());
+    button("Pick a different target")?.click();
+    await waitFor(() => expect(button("Discard")).toBeDefined());
+    await collection("climbs").replace("c1", CLIMBING);
+    button("Discard")?.click();
+    await waitFor(() => expect(document.body.textContent).toContain("already started"));
+    expect(deletions).toEqual([]);
+  });
+
+  it("saves feedback and clears the draft after a failed request succeeds on Retry", async () => {
+    const options: ({ idempotencyKey?: string } | undefined)[] = [];
+    const { load, writes, requests, ready } = startClimber({
+      request: (_action, option) => {
+        options.push(option);
+        return options.length === 1
+          ? Promise.reject(Object.assign(new Error("temporary"), { operationId: "op1" }))
+          : Promise.resolve({ actionId: "a1" });
+      },
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: PLANNED } });
+    await waitFor(() => expect(document.querySelector("#fb-plan")).not.toBeNull());
+    typeInto("#fb-plan", "Measure five times");
+    button("Revise plan with feedback")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    expect(writes).toHaveLength(0);
+    button("Retry")?.click();
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(options).toEqual([undefined, { idempotencyKey: "op1" }]);
+    expect(requests).toHaveLength(2);
+    expect(writes[0]).toMatchObject({
+      collection: "climbs",
+      id: "c1",
+      value: { feedback: [{ text: "Measure five times", kind: "feedback" }] },
+    });
+    await waitFor(() =>
+      expect((document.querySelector("#fb-plan") as HTMLTextAreaElement).value).toBe(""),
+    );
+  });
+
+  it.each([
+    {
+      label: "Go",
+      climb: PLANNED,
+      selector: "#fb-plan",
+      buttonLabel: "Go: start climbing",
+      collection: "climbs",
+      kind: "go",
+    },
+    {
+      label: "re-evaluation",
+      climb: { ...PLANNED, stage: "not_feasible" },
+      selector: "#ctx-reeval",
+      buttonLabel: "Re-evaluate",
+      collection: "climbs",
+      kind: "context",
+    },
+    {
+      label: "task answer",
+      climb: CLIMBING,
+      selector: "#resp-t1",
+      buttonLabel: "Approve",
+      collection: "tasks",
+      kind: "approve",
+    },
+  ])("retains the $label continuation after request Retry", async (scenario) => {
+    let attempt = 0;
+    const { load, writes, requests, ready } = startClimber({
+      request: () => {
+        attempt += 1;
+        return attempt === 1
+          ? Promise.reject(Object.assign(new Error("temporary"), { operationId: "op1" }))
+          : Promise.resolve({ actionId: "a1" });
+      },
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      climbs: { c1: scenario.climb },
+      tasks: scenario.collection === "tasks" ? { t1: WAITING_TASK } : {},
+    });
+    await waitFor(() => expect(document.querySelector(scenario.selector)).not.toBeNull());
+    typeInto(scenario.selector, "Keep this note");
+    button(scenario.buttonLabel)?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    button("Retry")?.click();
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(requests).toHaveLength(2);
+    if (scenario.collection === "tasks") {
+      expect(writes[0]).toMatchObject({
+        collection: "tasks",
+        value: { response: { decision: scenario.kind, text: "Keep this note" } },
+      });
+    } else {
+      expect(writes[0]).toMatchObject({
+        collection: "climbs",
+        value: { feedback: [{ kind: scenario.kind, text: "Keep this note" }] },
+      });
+      await waitFor(() =>
+        expect((document.querySelector(scenario.selector) as HTMLTextAreaElement).value).toBe(""),
+      );
+    }
+  });
+
   it("puts a discarded target's suggestion back on the list", async () => {
-    const { load, writes, ready } = startClimber();
+    const { load, writes, deletions, collection, ready } = startClimber();
     await waitFor(() => expect(ready()).toBe(true));
     await load({
       climbs: { c1: PLANNED },
@@ -536,6 +727,8 @@ describe("hill climber template", () => {
     button("Discard")?.click();
 
     await waitFor(() => expect(document.body.textContent).toContain("What should get better?"));
+    expect(deletions).toEqual([{ collection: "climbs", id: "c1" }]);
+    expect(await collection("climbs").get("c1")).toBeNull();
     await waitFor(() => expect(writes).toHaveLength(1));
     expect(writes[0]).toMatchObject({
       collection: "suggestions",
@@ -563,7 +756,11 @@ describe("hill climber revision", () => {
   });
 
   it("uses only schema keywords the server accepts", () => {
-    for (const schema of Object.values(HILL_CLIMBER_REVISION.collections)) {
+    const schemas = [
+      ...Object.values(HILL_CLIMBER_REVISION.collections),
+      ...(HILL_CLIMBER_REVISION.actions ?? []).map((action) => action.params),
+    ];
+    for (const schema of schemas) {
       for (const keyword of schemaKeywords(schema)) {
         expect(SERVER_SCHEMA_KEYWORDS).toContain(keyword);
       }
@@ -571,6 +768,10 @@ describe("hill climber revision", () => {
   });
 
   it("fits the server's limits", () => {
+    expect(new TextEncoder().encode(HILL_CLIMBER_HTML).length).toBeLessThanOrEqual(1024 * 1024);
+    expect(new TextEncoder().encode(HILL_CLIMBER_REVISION.guide ?? "").length).toBeLessThanOrEqual(
+      16 * 1024,
+    );
     expect(Object.keys(HILL_CLIMBER_REVISION.collections).length).toBeLessThanOrEqual(16);
     expect(jsonBytes(HILL_CLIMBER_REVISION.collections)).toBeLessThanOrEqual(16 * 1024);
     for (const action of HILL_CLIMBER_REVISION.actions ?? []) {
@@ -584,6 +785,18 @@ describe("hill climber revision", () => {
     );
     expect([...requested].sort()).toEqual(
       HILL_CLIMBER_REVISION.actions?.map((action) => action.name).sort(),
+    );
+  });
+
+  it("routes task answers through the loop and has the loop relay to its worker", () => {
+    const action =
+      HILL_CLIMBER_REVISION.actions?.find((item) => item.name === "respond_to_task")?.description ??
+      "";
+    expect(action).toMatch(/task ID and answer to the loop session/);
+    expect(action).toMatch(/loop relays it to the worker/);
+    expect(action).toMatch(/Do not send directly to the task's session/);
+    expect(HILL_CLIMBER_REVISION.guide).toMatch(
+      /loop receives the task ID and answer[^.]*relays them with sys_session_send to the worker/,
     );
   });
 
