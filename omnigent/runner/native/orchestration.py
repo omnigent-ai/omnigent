@@ -349,6 +349,13 @@ async def teardown_codex_native_app_server(session_id: str) -> None:
 async def publish_codex_initial_pricing(session_id: str, bridge_dir: Path) -> None:
     """A hook may request an observation, but cannot choose its source or counters."""
     app_server = _AUTO_CODEX_APP_SERVERS.get(session_id)
+    _logger.debug(
+        "Native initial pricing hook: server=%s bridge=%s owner=%s client=%s",
+        app_server is not None,
+        _AUTO_CODEX_BRIDGE_DIRS.get(session_id) == bridge_dir,
+        app_server is not None and app_server.pricing_owner is not None,
+        app_server is not None and app_server.initial_pricing_client is not None,
+    )
     if (
         app_server is not None
         and _AUTO_CODEX_BRIDGE_DIRS.get(session_id) == bridge_dir

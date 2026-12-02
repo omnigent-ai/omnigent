@@ -1353,27 +1353,54 @@ class CodexAppServerClient:
     async def publish_initial_pricing(self) -> None:
         """Read a complete zero snapshot from the original primary thread before billing."""
         owner = self._pricing_owner
+        _logger.debug(
+            "Native initial pricing source: owner=%s connected=%s",
+            isinstance(owner, NativeCodexPricingOwner),
+            self._ws is not None,
+        )
         if not isinstance(owner, NativeCodexPricingOwner) or self._ws is None:
             return
         capture = None
         try:
             async with asyncio.timeout(3.0), self._initial_pricing_lock:
                 capture = await owner.begin_initial_usage()
+                _logger.debug(
+                    "Native initial pricing admission: capture=%s primary=%s publisher=%s "
+                    "current=%s sealed=%s prior_capture=%s legacy=%s",
+                    capture is not None,
+                    owner._primary_thread_id is not None,
+                    owner._publisher is not None,
+                    owner._publisher_live(),
+                    owner._primary_thread_id in owner._baselines,
+                    owner._primary_thread_id in owner._resume_captures,
+                    owner._usage_modes.get(
+                        (owner._publisher_session or "", owner._primary_thread_id or "")
+                    )
+                    == "legacy",
+                )
                 if capture is None:
                     return
                 with self.observe_events(capture.observe):
                     response = await self.request(
                         "thread/resume", {"threadId": capture.thread_id, "excludeTurns": True}
                     )
-                    baseline = (
-                        await capture.wait_initial_zero()
-                        if owner.confirm_thread(capture.thread_id, response) is not None
-                        else None
+                    binding = owner.confirm_thread(capture.thread_id, response)
+                    baseline = await capture.wait_initial_zero() if binding is not None else None
+                    _logger.debug(
+                        "Native initial pricing snapshot: matched=%s observed=%s raw=%s zero=%s",
+                        binding is not None,
+                        capture._observed,
+                        capture._baseline.as_report() if capture._baseline is not None else None,
+                        baseline is not None,
                     )
                     owner.finish_resume_usage(capture, baseline)
                     binding = owner.confirm_thread(capture.thread_id, response)
                     if binding is not None and baseline is not None:
-                        await owner.publish_thread(binding)
+                        context_id = await owner.publish_thread(binding)
+                        _logger.debug(
+                            "Native initial pricing publication: acknowledged=%s",
+                            context_id is not None,
+                        )
         except Exception:  # noqa: BLE001 - optional accounting cannot block a turn
             _logger.warning("Initial native pricing unavailable; retaining legacy accounting")
         finally:

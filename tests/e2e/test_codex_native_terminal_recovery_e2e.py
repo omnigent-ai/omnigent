@@ -5,6 +5,7 @@ Use empty CODEX_HOME and OMNIGENT_CONFIG_HOME.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
@@ -106,6 +107,8 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
     from sqlalchemy import select
 
     from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+    from omnigent.harnesses.codex_native.app_server import client_for_transport
+    from omnigent.harnesses.codex_native.bridge import codex_terminal_interactive
     from omnigent.stores.artifact_store.local import LocalArtifactStore
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
     from tests._helpers.operator_agents import operator_agent_store
@@ -169,6 +172,8 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
             "OMNIGENT_LAUNCH_PRICING_CONTEXTS": "1",
             "OPENAI_API_KEY": FRESH_TOKEN,
             "OPENAI_BASE_URL": gateway.host + "/v1",
+            "OMNIGENT_LOG_LEVEL": "DEBUG",
+            "OMNIGENT_HARNESS_STDERR_ENABLED": "1",
         }
         with server_runner(
             tmp_path / "stack",
@@ -227,6 +232,28 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
                 metadata = terminal.json()["metadata"]
                 hooks = json.loads((Path(state.codex_home) / "hooks.json").read_text())
                 assert "PreModelRequest" in hooks["hooks"]
+
+                async def list_hooks():
+                    observer = client_for_transport(
+                        state.socket_path, client_name="native-pricing-inspection"
+                    )
+                    await observer.connect()
+                    try:
+                        return await observer.request("hooks/list", {"cwds": [str(workspace)]})
+                    finally:
+                        await observer.close()
+
+                record_property(
+                    "native_first_registered_hooks", json.dumps(asyncio.run(list_hooks()))
+                )
+                if first_entrypoint == "terminal":
+                    _wait_for(
+                        lambda: codex_terminal_interactive(
+                            bridge_dir,
+                            _tmux(metadata["tmux_socket"], "capture-pane", "-p", "-S", "-1000"),
+                        ),
+                        "interactive native composer",
+                    )
                 observations = []
 
                 def accounted(expected):
@@ -257,6 +284,10 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
                         send_user_text(client, session_id=session_id, text=prompt)
                     usage = _wait_for(
                         lambda expected=turn: accounted(expected), f"native turn {turn} accounting"
+                    )
+                    record_property(
+                        f"native_first_pane_after_turn_{turn}",
+                        _tmux(metadata["tmux_socket"], "capture-pane", "-p", "-S", "-1000"),
                     )
                     assert usage["output_tokens"] == turn
                     assert usage["total_cost_usd"] == pytest.approx(turn * 0.000018)
@@ -302,6 +333,16 @@ def test_fresh_codex_terminal_prices_its_first_turn_from_an_observed_zero(
     except AssertionError:
         if stack is not None:
             record_property("native_first_stack_logs", stack.log_tail())
+            for log in stack.root.rglob("*.log"):
+                lines = log.read_text(errors="replace").splitlines()
+                selected = [
+                    line for line in lines if "pricing" in line.lower() or "hook" in line.lower()
+                ]
+                if selected:
+                    record_property(
+                        "native_first_hook_log_" + str(log.relative_to(stack.root)),
+                        "\n".join(selected[-80:]),
+                    )
         record_property("native_first_request_contexts", json.dumps(request_contexts))
         raise
     finally:
