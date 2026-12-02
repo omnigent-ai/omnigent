@@ -243,22 +243,75 @@ def test_failed_items_back_off_then_become_dead_letters(
     assert "private damaged counter" not in caplog.text and "queue payload" not in caplog.text
 
 
+@pytest.mark.parametrize("failure", ["unreadable", "drop_work", "dead_letter_work"])
 def test_claims_delete_unreadable_items_and_return_healthy_neighbors(
     store: SqlAlchemyBetaFactoryStore,
     project: str,
     db_uri: str,
     caplog: pytest.LogCaptureFixture,
+    closed: set[str],
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
 ) -> None:
-    damaged = store.enqueue("jobs", project, {"v": 1})
+    damaged_project = uuid.uuid4().hex
+    damaged = store.enqueue("jobs", damaged_project, {"v": 1, "secret": "private payload"})
     healthy = store.enqueue("jobs", project, {"v": 1, "ok": True})
-    with get_or_create_engine(db_uri).begin() as connection:
-        connection.execute(
-            sa.update(SqlBetaFactoryQueue)
-            .where(SqlBetaFactoryQueue.id == damaged)
-            .values(payload=sa.type_coerce(b"private damaged payload", sa.LargeBinary))
-        )
-    [item] = store.claim("jobs")
+    if failure == "unreadable":
+        with get_or_create_engine(db_uri).begin() as connection:
+            connection.execute(
+                sa.update(SqlBetaFactoryQueue)
+                .where(SqlBetaFactoryQueue.id == damaged)
+                .values(payload=sa.type_coerce(b"private damaged payload", sa.LargeBinary))
+            )
+    elif failure == "drop_work":
+        closed.add(damaged_project)
+    else:
+        with get_or_create_engine(db_uri).begin() as connection:
+            connection.execute(
+                sa.update(SqlBetaFactoryQueue)
+                .where(SqlBetaFactoryQueue.id == damaged)
+                .values(attempts=3)
+            )
+    write = store._write
+
+    def fail_cleanup(operation: str, callback: Any) -> Any:
+        if operation != failure:
+            return write(operation, callback)
+
+        def failed_transaction(session: Any) -> Any:
+            callback(session)
+            raise sa.exc.OperationalError("private statement", {}, RuntimeError("private payload"))
+
+        return write(operation, failed_transaction)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_write", fail_cleanup)
+        [item] = store.claim("jobs")
     assert item.id == healthy and item.payload == {"v": 1, "ok": True}
+    assert item.attempts == 1
+    with get_or_create_engine(db_uri).connect() as connection:
+        pending = connection.execute(
+            sa.select(
+                SqlBetaFactoryQueue.attempts,
+                SqlBetaFactoryQueue.lease_until,
+                SqlBetaFactoryQueue.due_at,
+            ).where(SqlBetaFactoryQueue.id == damaged)
+        ).first()
+    assert damaged in caplog.text
+    assert "private" not in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
+    if failure == "unreadable":
+        assert pending is None and "ValueError" in caplog.text
+        return
+    assert pending is not None
+    assert pending.attempts == (3 if failure == "dead_letter_work" else 1)
+    assert pending.lease_until == pending.due_at == clock.now + 60
+    assert "OperationalError" in caplog.text
+    assert _docs(db_uri, damaged_project, DEAD_LETTER_KIND_CODE) == {}
+    assert store.ack(item)
+    clock.now += 61
+    assert store.claim("jobs") == []
     with get_or_create_engine(db_uri).connect() as connection:
         assert (
             connection.execute(
@@ -266,8 +319,11 @@ def test_claims_delete_unreadable_items_and_return_healthy_neighbors(
             ).first()
             is None
         )
-    assert damaged in caplog.text and "ValueError" in caplog.text
-    assert "private damaged payload" not in caplog.text
+    letters = _docs(db_uri, damaged_project, DEAD_LETTER_KIND_CODE)
+    if failure == "dead_letter_work":
+        assert letters[f"901:{damaged}".encode()][0]["item"]["secret"] == "private payload"
+    else:
+        assert letters == {}
 
 
 @pytest.mark.parametrize("attempt", [1, 3], ids=["retry", "dead-letter"])

@@ -36,7 +36,7 @@ from typing import Any, Generic, TypeVar
 
 import zstandard
 from sqlalchemy import LargeBinary, delete, select, tuple_, type_coerce, update
-from sqlalchemy.exc import IntegrityError, StatementError
+from sqlalchemy.exc import IntegrityError, OperationalError, StatementError
 from sqlalchemy.orm import Session
 
 from omnigent.db.beta_factory_models import (
@@ -746,13 +746,21 @@ class SqlAlchemyBetaFactoryStore:
 
         items = []
         for item, exhausted in self._write("claim_work", write):
-            if not self._gate(item.project_id):
-                self.ack(item)
-            elif exhausted:
-                # Its last claim's lease ran out with no ack or retry.
-                self._dead_letter(spec, item)
-            else:
-                items.append(item)
+            try:
+                if not self._gate(item.project_id):
+                    self.ack(item)
+                elif exhausted:
+                    # Its last claim's lease ran out with no ack or retry.
+                    self._dead_letter(spec, item)
+                else:
+                    items.append(item)
+            except OperationalError as exc:
+                _logger.warning(
+                    "Deferred cleanup for beta work item %s of queue %s (%s)",
+                    item.id,
+                    item.queue,
+                    type(exc).__name__,
+                )
         return items
 
     def ack(self, item: QueueItem) -> bool:
