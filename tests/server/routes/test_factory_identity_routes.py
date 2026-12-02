@@ -227,24 +227,15 @@ def _choose_reviewer(
         )
 
 
-#: A value for each override a Manager may set, so every one is tried.
-MANAGER_OVERRIDES: dict[str, Any] = {
-    "base_branch": "main",
-    "cost_control": {"mode": "auto"},
-    "effort": "high",
-    "host_id": "0123456789abcdef0123456789abcdef",
-    "mcp_services": ["docs"],
-    "model": "m1",
-    "subagent_routing": {"mode": "auto"},
-    "use_worktree": True,
-    "workspace": "/work/x",
-}
-
-
 def _edits(name: str) -> list[dict[str, Any]]:
-    """One edit of each field an identity has, renaming it to *name*."""
+    """One edit of each field a Manager may change, renaming the identity to *name*."""
     overrides = [{"session_overrides": {key: value}} for key, value in MANAGER_OVERRIDES.items()]
     return [{"name": name}, {"instructions": f"{name}'s job."}, *overrides]
+
+
+def _launch_edits() -> list[dict[str, Any]]:
+    """One edit of each owner-only launch override."""
+    return [{"session_overrides": {key: value}} for key, (value, _) in LAUNCH_OVERRIDES.items()]
 
 
 async def test_only_the_owner_in_person_edits_the_lead_router_and_reviewer(
@@ -252,6 +243,7 @@ async def test_only_the_owner_in_person_edits_the_lead_router_and_reviewer(
 ) -> None:
     client, _, project_id = board
     assert set(MANAGER_OVERRIDES) == SESSION_OVERRIDE_KEYS - OWNER_ONLY_OVERRIDE_KEYS
+    assert set(LAUNCH_OVERRIDES) <= OWNER_ONLY_OVERRIDE_KEYS
     _share(db_uri, project_id, LEVEL_MANAGE)
     agent = _from_agent(db_uri, ALICE)
     # Agent-made, so without the protection an agent could edit them too.
@@ -266,7 +258,7 @@ async def test_only_the_owner_in_person_edits_the_lead_router_and_reviewer(
     _choose_reviewer(db_uri, project_id, reviewer, monkeypatch)
 
     for identity_id in (LEAD, router, reviewer):
-        for edit in _edits(f"Renamed {identity_id[:8]}"):
+        for edit in [*_edits(f"Renamed {identity_id[:8]}"), *_launch_edits()]:
             for headers in (AS_BOB, agent):
                 refused = await client.patch(
                     _url(project_id, f"/{identity_id}"), json=edit, headers=headers
