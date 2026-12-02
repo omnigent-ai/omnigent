@@ -47,15 +47,17 @@ from omnigent.factory.ticket_store import (
     move_locked_ticket,
     parse_id,
 )
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, level_satisfies
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY
+from omnigent.stores.project_store.access import GRANTABLE_LEVELS
 from omnigent.stores.project_store.sqlalchemy_store import (
     decode_config,
     encode_config,
     project_entity,
 )
 
-#: Settings someone other than the owner may change, with the project level each needs.
+#: Settings someone other than the owner may change, with the project level each needs:
+#: EDIT or MANAGE, never more, so a Manager can change every one of them.
 #: Every other key is owner-only, including keys this version doesn't know, so an older
 #: server never lets others write a newer one's owner-only setting. The opt-in
 #: (``enabled``), which creates the Lead that runs as the owner, is never listed here,
@@ -138,7 +140,11 @@ def _checked(key: str, value: object, project_id: str) -> object:
 def _require_allowed(
     row: SqlProject, keys: list[str], actor_user_id: str | None, actor_level: int | None
 ) -> None:
-    """Refuse unless the actor owns the project or holds each key's level in it."""
+    """Refuse unless the actor owns the project or holds each key's level in it.
+
+    The owner is the locked row's ``user_id``, never a level: a Manager holds MANAGE
+    too, but can't change an owner-only key.
+    """
     if row.user_id == actor_user_id:
         return
     # Without a user, nobody is attributable; on a single-user server the owner check
@@ -153,7 +159,12 @@ def _require_allowed(
             f"Only the project owner can change {', '.join(owner_only)}",
             code=ErrorCode.FORBIDDEN,
         )
-    if not all(level_satisfies(actor_level, NON_OWNER_SETTINGS[key]) for key in keys):
+    # Levels compare as ints; anything but READ, EDIT or MANAGE reaches no key.
+    if (
+        actor_level is None
+        or actor_level not in GRANTABLE_LEVELS
+        or not all(actor_level >= NON_OWNER_SETTINGS[key] for key in keys)
+    ):
         raise OmnigentError(
             f"You don't have access to change {', '.join(sorted(keys))}",
             code=ErrorCode.FORBIDDEN,
@@ -187,9 +198,10 @@ class SqlAlchemyFactorySettingsStore:
     ) -> Project | None:
         """Merge *changes* into the project's Factory settings; a ``None`` value removes a key.
 
-        The owner may change any key. Anyone else needs *actor_level*, their level in
-        the project as the caller resolved it, to satisfy each key's level in
-        :data:`NON_OWNER_SETTINGS`; both are checked against the locked row. Turning
+        The owner, the locked row's ``user_id`` and never a level, may change any key,
+        so a Manager can't change an owner-only one. Anyone else needs *actor_level*,
+        their level in the project as the caller resolved it, to reach each key's level
+        in :data:`NON_OWNER_SETTINGS`; both are checked against the locked row. Turning
         ``enabled`` on also creates the project's Lead when it has none, in the same
         transaction.
 
@@ -254,7 +266,7 @@ class SqlAlchemyFactorySettingsStore:
         moves, their ``updated`` events and the new document commit together, under the
         project row's lock, and at most :data:`STAGE_EDIT_TICKET_MAX` tickets move.
         The owner may edit stages; anyone else needs *actor_level* to satisfy the
-        ``stages`` level in :data:`NON_OWNER_SETTINGS`.
+        ``stages`` level in :data:`NON_OWNER_SETTINGS`, EDIT.
 
         :returns: The new stages, or ``None`` when the project doesn't exist.
         :raises OmnigentError: ``FORBIDDEN`` when the actor may not edit stages;

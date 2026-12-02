@@ -21,13 +21,20 @@ from omnigent.factory.project_settings import (
 )
 from omnigent.factory.stages import default_stages, project_stages
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
-from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.stores.project_store.access import (
+    GRANTABLE_LEVELS,
+    LEVEL_EDIT,
+    LEVEL_MANAGE,
+    LEVEL_READ,
+)
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
 OWNER = "owner@example.com"
 MANAGER = "manager@example.com"
 OWNER_ACTOR = EventActor(user_id=OWNER)
 EDITOR = EventActor(user_id="editor@example.com", session_id=uuid.uuid4().hex)
+# What an older server stored for a commenter; no longer a project level.
+LEGACY_COMMENT_LEVEL = 5
 
 
 @pytest.fixture
@@ -130,7 +137,7 @@ def test_writes_change_only_the_keys_they_name(
     [
         (None, False),
         (LEVEL_READ, False),
-        (LEVEL_COMMENT, False),
+        (LEGACY_COMMENT_LEVEL, False),
         (LEVEL_EDIT, False),
         (LEVEL_MANAGE, True),
     ],
@@ -144,6 +151,8 @@ def test_the_mandate_needs_manage_from_anyone_but_the_owner(
     project_id = uuid.uuid4().hex
     projects.create(project_id, "Board", OWNER)
     assert NON_OWNER_SETTINGS == {"stages": LEVEL_EDIT, "mandate": LEVEL_MANAGE}
+    # No key needs more than MANAGE, so the owner's rights are only the owner-only keys.
+    assert set(NON_OWNER_SETTINGS.values()) <= set(GRANTABLE_LEVELS)
     change = {"mandate": "Ship it."}
     if allowed:
         assert settings.update(
@@ -169,7 +178,8 @@ def test_the_mandate_needs_manage_from_anyone_but_the_owner(
         with pytest.raises(OmnigentError) as refused:
             anonymous()
         assert refused.value.code == ErrorCode.FORBIDDEN
-    # The owner needs no level, and a level never opens an owner-only key.
+    # The owner needs no level, and a level never opens an owner-only key: a Manager
+    # is refused each one, which the owner, checked by projects.user_id, then changes.
     assert settings.update(project_id, actor_user_id=OWNER, changes=change)
     for owner_only in ({"board_readers": []}, {"enabled": True}, {"router_identity": "x"}):
         with pytest.raises(OmnigentError) as refused:
@@ -177,6 +187,7 @@ def test_the_mandate_needs_manage_from_anyone_but_the_owner(
                 project_id, actor_user_id=MANAGER, actor_level=LEVEL_MANAGE, changes=owner_only
             )
         assert refused.value.code == ErrorCode.FORBIDDEN
+        assert settings.update(project_id, actor_user_id=OWNER, changes=owner_only)
 
 
 def test_known_settings_are_checked_before_they_are_stored(
@@ -259,7 +270,7 @@ def test_a_stage_edit_moves_the_tickets_of_removed_stages_with_the_document(
     assert settings.update_stages("nope", actor=OWNER_ACTOR, document=edited, moves={}) is None
 
 
-@pytest.mark.parametrize("level", [None, LEVEL_READ, LEVEL_COMMENT])
+@pytest.mark.parametrize("level", [None, LEVEL_READ, LEGACY_COMMENT_LEVEL])
 def test_stage_edits_need_edit_from_anyone_but_the_owner(
     projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore, level: int | None
 ) -> None:
