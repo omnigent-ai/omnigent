@@ -35,12 +35,13 @@ async def _settled(inputs: ManagedStartupInputs) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("restart", [False, True], ids=["reconnect", "restart"])
+@pytest.mark.parametrize("recovery", ["reconnect", "restart", "restart-no-receipt"])
 @pytest.mark.parametrize("host_id", [None, "e" * 32], ids=["no-host", "reconnecting-host"])
 async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
     db_uri: str,
     host_id: str | None,
-    restart: bool,
+    recovery: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     conversations = SqlAlchemyConversationStore(db_uri)
     session = conversations.create_conversation(
@@ -142,9 +143,19 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
         )
         here.state.tunnel_registry.pop(RUNNER)
         await _settled(inputs)
-        if restart:
+        if recovery != "reconnect":
             await inputs.shutdown()
             inputs = ManagedStartupInputs(conversations, HostRegistry())
+        expire_receipt = asyncio.Event()
+        if recovery == "restart-no-receipt":
+            expire = inputs._expire_unconfirmed
+
+            async def expire_after_signal(session_id: str, item_id: str, pending_id: str) -> None:
+                await expire_receipt.wait()
+                await expire(session_id, item_id, pending_id)
+
+            monkeypatch.setattr(inputs, "_expire_unconfirmed", expire_after_signal)
+            monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_TIMEOUT_S", 0)
         inputs.dispatch = dispatch
         # A replica without the runner cannot resume either accepted turn.
         inputs.runner_changed(here, RUNNER)
@@ -153,20 +164,28 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
         inputs.runner_changed(here, RUNNER)
         await poll_until_async(lambda: bool(inputs._drains), timeout_s=5)
         assert sent[-1] == "Before disconnect"
-        conversations.append(
-            session.id,
-            [
-                NewConversationItem(
-                    type="message",
-                    response_id="received-again",
-                    stable_id="3" * 32,
-                    replaces_pending_id="3" * 32,
-                    data=MessageData(
-                        role="user", content=[{"type": "input_text", "text": "Before disconnect"}]
-                    ),
-                )
-            ],
-        )
+        if recovery == "restart-no-receipt":
+            await poll_until_async(lambda: bool(inputs._receipt_watches), timeout_s=5)
+            inputs.runner_changed(here, RUNNER)
+            inputs._watch_receipt(session.id, "3" * 32)
+            assert len(inputs._receipt_watches) == 1
+            expire_receipt.set()
+        else:
+            conversations.append(
+                session.id,
+                [
+                    NewConversationItem(
+                        type="message",
+                        response_id="received-again",
+                        stable_id="3" * 32,
+                        replaces_pending_id="3" * 32,
+                        data=MessageData(
+                            role="user",
+                            content=[{"type": "input_text", "text": "Before disconnect"}],
+                        ),
+                    )
+                ],
+            )
         await poll_until_async(lambda: sent[-1] == "After reconnect", timeout_s=5)
         await _settled(inputs)
     finally:
@@ -180,7 +199,10 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
         "Before disconnect",
         "After reconnect",
     ]
-    assert conversations.list_pending_inputs(session.id) == []
+    pending = conversations.list_pending_inputs(session.id)
+    assert [(item.id, item.status) for item in pending] == (
+        [("3" * 32, "failed")] if recovery == "restart-no-receipt" else []
+    )
 
 
 @pytest.mark.asyncio

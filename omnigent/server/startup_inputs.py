@@ -251,7 +251,7 @@ class ManagedStartupInputs:
         ] = {}
         self._runner_workers: dict[tuple[int, str], tuple[Any, asyncio.Task[None]]] = {}
         self._deliveries: dict[tuple[int, str], asyncio.Task[Any]] = {}
-        self._receipt_watches: set[asyncio.Task[None]] = set()
+        self._receipt_watches: dict[tuple[int, str, str], asyncio.Task[None]] = {}
         # Sessions without a managed host, each drained by its own task while it has inputs.
         self._drains: dict[tuple[int, str], tuple[asyncio.Task[None], asyncio.Event]] = {}
         #: The session access the server's projects confer. Saved inputs are delivered
@@ -709,6 +709,8 @@ class ManagedStartupInputs:
                         delay = 0.25
                     else:
                         # Submitted and waiting for its receipt, or being delivered.
+                        if head.status == "incomplete":
+                            self._watch_receipt(session_id, head.id)
                         delay = min(delay * 2, 5.0)
                 except Exception:
                     _logger.exception("Unable to deliver saved inputs for session %s", session_id)
@@ -754,6 +756,8 @@ class ManagedStartupInputs:
                     self._deliver(app, session_id, head), name=f"startup-input-{session_id}"
                 )
                 self._deliveries[key] = task
+            elif head.status == "incomplete":
+                self._watch_receipt(session_id, head.id)
             return head.status == "in_progress"
         if state == "pending" and conv.runner_id is None:
             # The launch bound this host on a replica without its tunnel, so it
@@ -881,12 +885,7 @@ class ManagedStartupInputs:
                         cleared_pending_id=pending_inputs.make_pending_id(session_id, item.id),
                     )
                 elif pending_id := response.get("pending_id"):
-                    watch = asyncio.create_task(
-                        self._expire_unconfirmed(session_id, item.id, str(pending_id)),
-                        name=f"startup-input-receipt-{session_id}",
-                    )
-                    self._receipt_watches.add(watch)
-                    watch.add_done_callback(self._receipt_watches.discard)
+                    self._watch_receipt(session_id, item.id, str(pending_id))
                 await asyncio.to_thread(
                     self.conversations.set_labels, session_id, {STARTUP_LABEL: "ready"}
                 )
@@ -972,6 +971,23 @@ class ManagedStartupInputs:
         _logger.info("Saved message for session %s waits for /clear to finish", session_id)
         return True
 
+    def _watch_receipt(self, session_id: str, item_id: str, pending_id: str | None = None) -> None:
+        """Arm one receipt deadline for a fresh or recovered submission, without replaying it."""
+        key = (current_workspace_id(), session_id, item_id)
+        if key in self._receipt_watches:
+            return
+        pending_id = (
+            pending_id
+            or pending_inputs.pending_id_for_stable_id(session_id, item_id)
+            or pending_inputs.make_pending_id(session_id, item_id)
+        )
+        watch = asyncio.create_task(
+            self._expire_unconfirmed(session_id, item_id, pending_id),
+            name=f"startup-input-receipt-{session_id}",
+        )
+        self._receipt_watches[key] = watch
+        watch.add_done_callback(lambda _done: self._receipt_watches.pop(key, None))
+
     async def _expire_unconfirmed(self, session_id: str, item_id: str, pending_id: str) -> None:
         """Fail a submitted input whose transcript echo never came, freeing the ones behind it."""
         await asyncio.sleep(_RECEIPT_TIMEOUT_S)
@@ -994,6 +1010,8 @@ class ManagedStartupInputs:
         )
         if conv.host_id is not None:
             wake_startup_worker(conv.host_id)
+        if (drain := self._drains.get((current_workspace_id(), session_id))) is not None:
+            drain[1].set()
 
     async def retry(self, session_id: str) -> bool:
         changed = False
@@ -1075,7 +1093,7 @@ class ManagedStartupInputs:
             *(task for _, task in self._runner_workers.values()),
             *(task for task, _ in self._drains.values()),
             *self._deliveries.values(),
-            *self._receipt_watches,
+            *self._receipt_watches.values(),
         ]
         for task in tasks:
             task.cancel()
