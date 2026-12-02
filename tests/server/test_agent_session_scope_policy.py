@@ -179,6 +179,21 @@ def test_operation_table(policy, actor, target, expected, operation, index):
     assert status == expected[index]
 
 
+def test_permission_parent_reads_use_an_empty_label_projection(policy, monkeypatch):
+    scope, sessions, store, connection, create = policy
+    child = create("child", "P", parent=sessions["peer"].id)
+    permissions = Mock()
+    permissions.is_admin.return_value = False
+    permissions.check_access.return_value = True
+    scope._permission_store = permissions
+    monkeypatch.setattr(scope, "_calling_sessions", lambda connection, cache: [sessions["source"]])
+    scope.require(connection("named"), child.id)
+    store.get_conversation.assert_any_call(sessions["peer"].id, label_keys=())
+    assert all(
+        call.kwargs.get("label_keys") is not None for call in store.get_conversation.call_args_list
+    )
+
+
 @pytest.mark.parametrize("shape", ["allowed", "foreign", "overflow", "cycle"])
 def test_subtree_mutation_checks_every_node_with_a_bounded_walk(policy, monkeypatch, shape):
     from omnigent.server import agent_session_scope

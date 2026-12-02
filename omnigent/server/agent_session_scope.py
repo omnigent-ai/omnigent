@@ -36,6 +36,7 @@ from omnigent.util.uuid import normalize_uuid
 
 _MAX_LINEAGE = 32
 _MAX_MUTATION_SUBTREE = 256
+SESSION_SCOPE_LABEL_KEYS = (CREATED_BY_SESSION_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY)
 SessionOperation = Literal["read", "change", "own"]
 
 
@@ -77,7 +78,7 @@ class AgentSessionScope:
             return None
         if normalized not in cache:
             cache[normalized] = self._conversations.get_conversation(
-                normalized, label_keys=(CREATED_BY_SESSION_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY)
+                normalized, label_keys=SESSION_SCOPE_LABEL_KEYS
             )
         return cache[normalized]
 
@@ -198,6 +199,7 @@ class AgentSessionScope:
             self._permission_store,
             self._conversations,
             conversation=target,
+            label_keys=(),
         ):
             raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
         if operation == "read":
