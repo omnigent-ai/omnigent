@@ -1,0 +1,92 @@
+"""Server-written turns on sessions without a managed host: saved once, delivered in order."""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from omnigent.server.host_registry import HostRegistry
+from omnigent.server.schemas import SessionEventInput
+from omnigent.server.startup_inputs import (
+    ManagedStartupInputs,
+    StartupInputContext,
+    deliver_turn,
+)
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+RUNNER = "runner-1"
+
+
+async def _settled(inputs: ManagedStartupInputs) -> None:
+    for _ in range(200):
+        if not inputs._drains:
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("the session's inputs were never drained")
+
+
+@pytest.mark.asyncio
+async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
+    db_uri: str,
+) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session = conversations.create_conversation(agent_id=uuid.uuid4().hex, runner_id=RUNNER)
+    inputs = ManagedStartupInputs(conversations, HostRegistry())
+    sent: list[str] = []
+
+    async def dispatch(
+        context: StartupInputContext, session_id: str, event: SessionEventInput
+    ) -> dict[str, bool | str]:
+        assert await context.claim(conversations, session_id)
+        sent.append(event.data["content"][0]["text"])
+        return {"queued": True}
+
+    inputs.dispatch = dispatch
+    elsewhere = SimpleNamespace(state=SimpleNamespace(tunnel_registry={}))
+    here = SimpleNamespace(state=SimpleNamespace(tunnel_registry={RUNNER: object()}))
+    first, second = "a" * 32, "b" * 32
+    # A server without the session's runner saves nothing.
+    assert not await deliver_turn(elsewhere, inputs, session, "One", user_id=None, stable_id=first)
+    assert conversations.list_pending_inputs(session.id) == []
+    try:
+        for text, stable_id in (("One", first), ("One, retried", first), ("Two", second)):
+            assert await deliver_turn(
+                here, inputs, session, text, user_id=None, stable_id=stable_id
+            )
+        await _settled(inputs)
+    finally:
+        await inputs.shutdown()
+    assert sent == ["One", "Two"]
+    assert conversations.list_pending_inputs(session.id) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("automatic", [None, "ticket_update"])
+async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
+    db_uri: str, automatic: str | None
+) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session = conversations.create_conversation(agent_id=uuid.uuid4().hex, runner_id=RUNNER)
+    inputs = ManagedStartupInputs(conversations, HostRegistry())
+
+    async def refuse(*_args: Any) -> dict[str, bool | str]:
+        raise RuntimeError("the runner went away")
+
+    inputs.dispatch = refuse
+    app = SimpleNamespace(state=SimpleNamespace(tunnel_registry={RUNNER: object()}))
+    try:
+        assert await deliver_turn(
+            app, inputs, session, "Update", user_id=None, stable_id="c" * 32, automatic=automatic
+        )
+        await _settled(inputs)
+    finally:
+        await inputs.shutdown()
+    left = conversations.list_pending_inputs(session.id)
+    errors = [item for item in conversations.list_items(session.id).data if item.type == "error"]
+    # A turn a person's words are in stays as undelivered; an automatic one goes.
+    assert [item.status for item in left] == ([] if automatic else ["failed"])
+    assert len(errors) == (0 if automatic else 1)

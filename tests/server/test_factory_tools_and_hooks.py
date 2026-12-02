@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import queue
@@ -394,3 +395,38 @@ async def test_a_hook_event_from_a_shared_read_scope_opens_its_own_session(
     assert session_hooks.flush_session_hooks()
     # Both events still passed the gate, which read through a session of its own.
     assert seen == [None, None]
+
+
+@pytest.mark.asyncio
+@GATES
+async def test_a_turn_end_wakes_the_ticket_delivery_worker_only_in_factory_sessions(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    features: str,
+    opted_in: bool,
+    open_gate: bool,
+) -> None:
+    app = _app(db_uri, tmp_path, features)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            project = (await client.post("/v1/projects", json={"name": "Board"})).json()["id"]
+            if opted_in:
+                settings = SqlAlchemyFactorySettingsStore(db_uri)
+                settings.update(project, actor_user_id=None, changes={"enabled": True})
+            session_id = (await create_test_session(client))["id"]
+            SqlAlchemyConversationStore(db_uri).set_conversation_project(session_id, project)
+            with recorded_statements(db_uri) as statements:
+                session_hooks.notify_turn_end(session_id, "completed")
+                assert session_hooks.flush_session_hooks()
+                # The worker runs on this loop; give it time to read the outbox.
+                for _ in range(50):
+                    await asyncio.sleep(0.02)
+                    if any("project_ticket_events" in statement for statement in statements):
+                        break
+    outbox = [statement for statement in statements if "project_ticket_events" in statement]
+    assert bool(outbox) is open_gate
+    if not open_gate:
+        assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
+    assert session_hooks._worker is None

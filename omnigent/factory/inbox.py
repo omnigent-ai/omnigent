@@ -20,7 +20,6 @@ key, dropping asks whose ticket no longer has ``needs-human``.
 from __future__ import annotations
 
 import logging
-import re
 from collections.abc import Callable, Iterable
 from functools import lru_cache
 from typing import Any
@@ -32,7 +31,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.asks import ASK_MEMBERS_MAX, ASK_RESPONDERS_MAX, needs_human
 from omnigent.factory.assignees import project_roles
-from omnigent.factory.mentions import mentioned_people
+from omnigent.factory.mentions import mentioned_people, outside_code
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.seen import CC_MAX_AGE_SECONDS, SEEN_ROWS_PAGE_MAX, SeenState
 from omnigent.factory.ticket_store import TICKET_PAGE_MAX, Ticket, parse_id
@@ -44,7 +43,6 @@ _logger = logging.getLogger(__name__)
 #: Most tickets one Inbox page reads, by primary key.
 HUMAN_REQUEST_MAX = 100
 FAN_OUT_FAILURES_METRIC_NAME = "omnigent.factory.inbox.fan_out.failures"
-_CODE = re.compile(r"```[\s\S]*?```|`[^`\n]*`")
 
 
 def _reader(caller: FactoryCaller) -> str:
@@ -123,7 +121,7 @@ def cc_recipients(factory: FactoryRuntime, caller: FactoryCaller, text: str) -> 
     members = factory.project_members(caller.project, limit=ASK_MEMBERS_MAX)
     roles = project_roles(factory.identities, caller.project).names.values()
     others = [user for user in members if user != caller.user_id]
-    named = mentioned_people(_CODE.sub(" ", text), others, roles=roles)
+    named = mentioned_people(outside_code(text), others, roles=roles)
     return named[:ASK_RESPONDERS_MAX]
 
 

@@ -1926,8 +1926,7 @@ def register_events_routes(
             saved = await startup.enqueue(
                 session_id, body, user_id=user_id, headers=request.headers, first=False
             )
-            if current.host_id is not None:
-                startup.host_changed(request.app, current.host_id)
+            await startup.deliver_pending(request.app, session_id, current)
             return {
                 "queued": True,
                 "pending_id": pending_inputs.make_pending_id(session_id, saved.id),

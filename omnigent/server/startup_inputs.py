@@ -92,6 +92,16 @@ def _settled_startup(conv: Conversation) -> str | None:
     return None
 
 
+def automatic_kind(item: ConversationItem) -> str | None:
+    """What sent a saved input nobody typed, e.g. ``"ticket_update"``, or ``None``."""
+    options = (
+        item.data.startup_options
+        if isinstance(item.data, (MessageData, SlashCommandData))
+        else None
+    )
+    return options.automatic if options is not None else None
+
+
 def initial_input_id(session_id: str) -> str:
     """Stable identity for a create request's first input."""
     return uuid5(NAMESPACE_URL, f"initial-input:{session_id}").hex
@@ -178,6 +188,45 @@ def wake_startup_worker(host_id: str) -> None:
             entry[2].set()
 
 
+async def deliver_turn(
+    app: Any,
+    inputs: ManagedStartupInputs,
+    conv: Conversation,
+    text: str,
+    *,
+    user_id: str | None,
+    stable_id: str,
+    automatic: str | None = None,
+) -> bool:
+    """Save *text* as the session's next user turn and start delivering it.
+
+    Nothing is saved unless this server can deliver it now. A retry with the same
+    *stable_id*, 32 lowercase hex characters, finds the turn saved before rather than
+    adding another.
+
+    :returns: Whether the turn will be delivered.
+    """
+    if not inputs.drains_here(app, conv):
+        return False
+    event = SessionEventInput(
+        type="message",
+        data={
+            "role": "user",
+            "stable_id": stable_id,
+            "content": [{"type": "input_text", "text": text}],
+        },
+    )
+    try:
+        await inputs.enqueue(
+            conv.id, event, user_id=user_id, headers=Headers(), first=False, automatic=automatic
+        )
+    except OmnigentError as exc:
+        # The id names a turn saved by an earlier try, before its text changed.
+        if exc.code != ErrorCode.CONFLICT:
+            raise
+    return await inputs.deliver_pending(app, conv.id)
+
+
 class ManagedStartupInputs:
     """Recover pending conversation items on the replica connected to their host."""
 
@@ -191,6 +240,8 @@ class ManagedStartupInputs:
         ] = {}
         self._deliveries: dict[tuple[int, str], asyncio.Task[Any]] = {}
         self._receipt_watches: set[asyncio.Task[None]] = set()
+        # Sessions without a managed host, each drained by its own task while it has inputs.
+        self._drains: dict[tuple[int, str], tuple[asyncio.Task[None], asyncio.Event]] = {}
 
     async def enqueue(
         self,
@@ -200,7 +251,14 @@ class ManagedStartupInputs:
         user_id: str | None,
         headers: Headers,
         first: bool = True,
+        automatic: str | None = None,
     ) -> ConversationItem:
+        """Save *event* as the session's next input, to be delivered in order.
+
+        :param automatic: What sends an input nobody typed, e.g. ``"ticket_update"``.
+            Set it only when what the input says is kept elsewhere: such an input that
+            can't be delivered is dropped quietly instead of shown as undelivered.
+        """
         from omnigent.server.background_session_titles import background_session_titles_enabled
         from omnigent.server.routes._sessions.helpers import (
             _build_new_item,
@@ -235,6 +293,7 @@ class ManagedStartupInputs:
                     tools=event.tools,
                     background_titles_enabled=background_session_titles_enabled(headers),
                     scheduled_run=current_scheduled_run(),
+                    automatic=automatic,
                 )
             }
         )
@@ -498,6 +557,101 @@ class ManagedStartupInputs:
 
         task.add_done_callback(remove_worker)
 
+    def drains_here(self, app: Any, conv: Conversation) -> bool:
+        """Whether this server can deliver *conv*'s saved inputs now: it holds the tunnel
+        of the session's managed host, or else of its runner."""
+        if conv.archived or conv.agent_id is None:
+            return False
+        if conv.host_id is not None:
+            connection = self.hosts.get(conv.host_id)
+            if connection is not None and connection.registered_with_managed_token:
+                return True
+        tunnels = getattr(app.state, "tunnel_registry", None)
+        return (
+            conv.runner_id is not None
+            and tunnels is not None
+            and bool(tunnels.get(conv.runner_id))
+        )
+
+    async def deliver_pending(
+        self, app: Any, session_id: str, conv: Conversation | None = None
+    ) -> bool:
+        """Start delivering the session's saved inputs, in order; whether it started.
+
+        A managed host's worker delivers its sessions' inputs; any other session the
+        server can reach gets a task that delivers them until none are left. Inputs a
+        server can't deliver stay saved.
+
+        :param conv: The session, when the caller has just read it.
+        """
+        key = (current_workspace_id(), session_id)
+        if (drain := self._drains.get(key)) is not None:
+            drain[1].set()
+            return True
+        if conv is None:
+            conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+        if conv is None:
+            return False
+        if conv.host_id is not None:
+            connection = self.hosts.get(conv.host_id)
+            if connection is None or connection.registered_with_managed_token:
+                # This also retires the worker of a host that went away.
+                self.host_changed(app, conv.host_id)
+                return connection is not None and not conv.archived
+        if not self.drains_here(app, conv):
+            return False
+        wake = asyncio.Event()
+        task = asyncio.create_task(
+            self._drain(app, key, wake), name=f"session-inputs-{session_id}"
+        )
+        self._drains[key] = (task, wake)
+        return True
+
+    async def _drain(self, app: Any, key: tuple[int, str], wake: asyncio.Event) -> None:
+        session_id = key[1]
+        task = asyncio.current_task()
+        assert task is not None
+        delay = 0.25
+        try:
+            while True:
+                wake.clear()
+                try:
+                    conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+                    if (
+                        conv is None
+                        or conv.labels.get(STARTUP_LABEL) == "cancelled"
+                        or not self.drains_here(app, conv)
+                    ):
+                        return
+                    items = await asyncio.to_thread(
+                        self.conversations.list_pending_inputs, session_id
+                    )
+                    head = next((item for item in items if item.status != "failed"), None)
+                    if head is None:
+                        await self._finish(session_id)
+                        # Stop taking wakes before the last look, so an input saved
+                        # after it starts a new task instead of waking this one.
+                        if self._drains.get(key, (None, None))[1] is wake:
+                            self._drains.pop(key)
+                        if key in self._drains or not await self.has_undelivered(session_id):
+                            return
+                        self._drains[key] = (task, wake)
+                        continue
+                    if head.status == "in_progress" and key not in self._deliveries:
+                        await self._deliver(app, session_id, head)
+                        delay = 0.25
+                    else:
+                        # Submitted and waiting for its receipt, or being delivered.
+                        delay = min(delay * 2, 5.0)
+                except Exception:
+                    _logger.exception("Unable to deliver saved inputs for session %s", session_id)
+                    delay = 5.0
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(wake.wait(), timeout=delay)
+        finally:
+            if self._drains.get(key, (None, None))[1] is wake:
+                self._drains.pop(key, None)
+
     async def _recover_session(
         self, app: Any, session_id: str, connection: HostConnection
     ) -> bool:
@@ -694,6 +848,16 @@ class ManagedStartupInputs:
                 exception_type=type(exc).__name__,
             )
             _logger.exception("Unable to deliver saved message for session %s", session_id)
+            if (context is None or not context.submitted) and automatic_kind(item):
+                # Nobody typed it and what it said is kept elsewhere, so it's dropped.
+                await asyncio.to_thread(
+                    self.conversations.transition_pending_input,
+                    session_id,
+                    item.id,
+                    expected="in_progress",
+                    status=None,
+                )
+                return
             if context is None or not context.submitted:
                 await asyncio.to_thread(
                     self.conversations.transition_pending_input,
@@ -830,6 +994,7 @@ class ManagedStartupInputs:
     async def shutdown(self) -> None:
         tasks = [
             *(task for _, task, _ in self._workers.values()),
+            *(task for task, _ in self._drains.values()),
             *self._deliveries.values(),
             *self._receipt_watches,
         ]

@@ -11,7 +11,7 @@ import tarfile
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import AbstractContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
 from importlib import import_module
@@ -36,6 +36,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from omnigent._platform import resolve_repo_symlink
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import InvalidUuidError
 from omnigent.debug_logging import (
     add_audit_attrs,
@@ -71,6 +72,7 @@ from omnigent.extensions.registry import plugin_state as load_extension_plugin_s
 from omnigent.factory import module as factory_module
 from omnigent.factory.access import FactoryAccess
 from omnigent.factory.instructions import FactoryInstructionsProvider
+from omnigent.factory.notifications import FactoryNotifications
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.sharing_policy import SharingPolicyProvider
@@ -2715,10 +2717,24 @@ def create_app(
             if app.state.factory is not None
             else None
         )
+        # Idle until a Factory ticket write or turn end wakes it; with Factory off, none does.
+        factory_notifications = (
+            FactoryNotifications(
+                app.state.factory, deliver_factory_turn, owner_scope=factory_owner_scope
+            )
+            if app.state.factory is not None
+            else None
+        )
+        if factory_notifications is not None:
+            factory_notifications.start(
+                turn_end_enabled=lambda: factory_enabled(app.state.feature_flags)
+            )
         try:
             with monitor_event_loop():
                 yield
         finally:
+            if factory_notifications is not None:
+                await factory_notifications.stop()
             if unregister_factory_instructions is not None:
                 unregister_factory_instructions()
             if unregister_factory_tools is not None:
@@ -2757,6 +2773,8 @@ def create_app(
             )
             if startup_inputs is not None:
                 await startup_inputs.shutdown()
+            if factory_inputs is not None and factory_inputs is not startup_inputs:
+                await factory_inputs.shutdown()
             if host_session_recoverer is not None:
                 await host_session_recoverer.shutdown()
             await background_title_coordinator.shutdown()
@@ -2795,7 +2813,7 @@ def create_app(
     app.state.runner_session_initializer = runner_session_initializer
     app.state.background_title_coordinator = background_title_coordinator
     app.state.host_registry = host_registry
-    from omnigent.server.startup_inputs import ManagedStartupInputs
+    from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn
 
     # Only managed creates accept a durable first input, and only managed hosts
     # need their startup recovered on the replica holding the tunnel.
@@ -2805,6 +2823,44 @@ def create_app(
         else None
     )
     app.state.startup_inputs = startup_inputs
+    # Factory hands ticket activity to sessions through the same saved inputs; without
+    # managed launches it gets a queue of its own, which only Factory deliveries fill.
+    factory_inputs = (
+        startup_inputs
+        if startup_inputs is not None or project_store is None
+        else ManagedStartupInputs(conversation_store, host_registry)
+    )
+
+    async def deliver_factory_turn(
+        session: "Conversation",
+        text: str,
+        *,
+        user_id: str | None,
+        stable_id: str,
+        automatic: str | None,
+    ) -> bool:
+        if factory_inputs is None:
+            return False
+        return await deliver_turn(
+            app,
+            factory_inputs,
+            session,
+            text,
+            user_id=user_id,
+            stable_id=stable_id,
+            automatic=automatic,
+        )
+
+    def factory_owner_scope(owner_id: str | None) -> AbstractContextManager[None]:
+        """A project owner's account scope, at their account's current generation."""
+        account = (
+            permission_store.get_user(owner_id)
+            if permission_store is not None and owner_id
+            else None
+        )
+        generation = account.account_generation if account is not None else None
+        return account_authority_scope(owner_id, generation)
+
     app.state.permission_store = permission_store
     app.state.host_store = host_store
     app.state.scheduled_task_store = scheduled_task_store
@@ -4581,8 +4637,8 @@ def create_app(
             background_title_coordinator=background_title_coordinator,
             pull_request_refresher=pull_request_refresher,
             register_startup_dispatch=lambda handler: (
-                setattr(startup_inputs, "dispatch", handler)
-                if startup_inputs is not None
+                setattr(factory_inputs, "dispatch", handler)
+                if factory_inputs is not None
                 else None
             ),
             register_initial_file_upload=lambda handler: setattr(
