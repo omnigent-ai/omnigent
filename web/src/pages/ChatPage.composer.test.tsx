@@ -6240,7 +6240,10 @@ describe("Composer native shell mode", () => {
 });
 
 describe("Composer placeholder", () => {
-  afterEach(cleanup);
+  afterEach(() => {
+    cleanup();
+    clearSessionDrafts();
+  });
 
   it("shows the normal placeholder when the runner is live", () => {
     render(<Composer {...composerProps({})} />);
@@ -6284,14 +6287,18 @@ describe("Composer placeholder", () => {
     {
       viewport: "desktop",
       hostId: "host-a",
-      copy: "Session offline — reconnect below to continue",
+      copy: "Session offline — draft now, reconnect below to send",
     },
     {
       viewport: "mobile",
       hostId: "host-a",
-      copy: "Session offline — reconnect from the host menu",
+      copy: "Session offline — draft now, reconnect from the host menu to send",
     },
-    { viewport: "mobile", hostId: null, copy: "Session offline — reconnect below to continue" },
+    {
+      viewport: "mobile",
+      hostId: null,
+      copy: "Session offline — draft now, reconnect below to send",
+    },
   ])(
     "points an offline $viewport session with host $hostId at its reconnect control",
     ({ viewport, hostId, copy }) => {
@@ -6303,7 +6310,7 @@ describe("Composer placeholder", () => {
         composerSessionSnapshot.hostId = null;
       });
       render(<Composer {...composerProps({ unreachable: true })} />);
-      expect(textarea()).toBeDisabled();
+      expect(textarea()).toBeEnabled();
       expect(textarea().placeholder).toBe(copy);
     },
   );
@@ -6343,12 +6350,47 @@ describe("Composer placeholder", () => {
     expect(ta.placeholder).toMatch(/send a follow-up/i);
   });
 
-  it("unreachable (host offline / local-stranded): composer is blocked", () => {
-    // A message can't wake it, so the textarea is disabled and the banner
-    // below is the only affordance.
+  it("unreachable (host offline / local-stranded): drafting stays open, sending is blocked", () => {
+    // A message can't wake it, so only Send is disabled; the banner below
+    // is the way back online.
     render(<Composer {...composerProps({ unreachable: true })} />);
-    expect(textarea().disabled).toBe(true);
-    expect(textarea().placeholder).toMatch(/reconnect below/i);
+    expect(textarea().disabled).toBe(false);
+    expect(textarea().placeholder).toMatch(/reconnect below to send/i);
+    fireEvent.change(textarea(), { target: { value: "draft on the subway" } });
+    expect(textarea()).toHaveValue("draft on the subway");
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+  });
+
+  it("keeps an offline draft through every submit path, then sends it once reachable", () => {
+    const onSend = vi.fn();
+    const onSendSlashCommand = vi.fn();
+    const props = composerProps({ onSend, onSendSlashCommand, unreachable: true });
+    const view = render(<Composer {...props} />);
+    const input = textarea();
+    fireEvent.change(input, { target: { value: "draft on the subway" } });
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.keyDown(input, { key: "Enter", metaKey: true });
+    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    fireEvent.submit(input.closest("form")!);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(onSend).not.toHaveBeenCalled();
+    expect(onSendSlashCommand).not.toHaveBeenCalled();
+    expect(input).toHaveValue("draft on the subway");
+
+    view.rerender(<Composer {...props} unreachable={false} />);
+    expect(textarea()).toHaveValue("draft on the subway");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(onSend).toHaveBeenCalledExactlyOnceWith("draft on the subway", undefined);
+  });
+
+  it("keeps a slash command in the composer while the session is offline", () => {
+    const onSend = vi.fn();
+    render(<Composer {...composerProps({ onSend, unreachable: true })} />);
+    fireEvent.change(textarea(), { target: { value: "/clear" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(onSend).not.toHaveBeenCalled();
+    expect(textarea()).toHaveValue("/clear");
   });
 
   it.each([
@@ -6606,18 +6648,16 @@ describe("Composer reply quotes", () => {
     expect(document.activeElement).not.toBe(ta);
   });
 
-  it.each([
-    { disabled: true },
-    { permissionLevel: 1 },
-    { readOnlyReason: "Read-only session" },
-    { unreachable: true },
-  ])("does not insert into a disabled composer: %j", (overrides) => {
-    const ref = createRef<ComponentRef<typeof Composer>>();
-    render(<Composer {...composerProps(overrides)} ref={ref} />);
-    act(() => ref.current?.appendReplyQuote("Not editable"));
-    expect(textarea()).toHaveValue("");
-    expect(hasSessionDraft("conv_test")).toBe(false);
-  });
+  it.each([{ disabled: true }, { permissionLevel: 1 }, { readOnlyReason: "Read-only session" }])(
+    "does not insert into a disabled composer: %j",
+    (overrides) => {
+      const ref = createRef<ComponentRef<typeof Composer>>();
+      render(<Composer {...composerProps(overrides)} ref={ref} />);
+      act(() => ref.current?.appendReplyQuote("Not editable"));
+      expect(textarea()).toHaveValue("");
+      expect(hasSessionDraft("conv_test")).toBe(false);
+    },
+  );
 
   it("takes a queued quote only when the composer keeps it", () => {
     const ref = createRef<ComponentRef<typeof Composer>>();
@@ -6643,6 +6683,14 @@ describe("Composer reply quotes", () => {
     render(
       <Composer {...composerProps({ unreachable: true, sendReconnectsArca: true })} ref={ref} />,
     );
+    act(() => ref.current?.appendReplyQuote("Quoted while offline"));
+    expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Quoted while offline");
+    expect(hasSessionDraft("conv_test")).toBe(true);
+  });
+
+  it("inserts a quote into the draft while the session is offline", () => {
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    render(<Composer {...composerProps({ unreachable: true })} ref={ref} />);
     act(() => ref.current?.appendReplyQuote("Quoted while offline"));
     expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Quoted while offline");
     expect(hasSessionDraft("conv_test")).toBe(true);
@@ -9243,6 +9291,7 @@ describe("Composer config gear", () => {
 
   afterEach(() => {
     cleanup();
+    clearSessionDrafts();
     vi.restoreAllMocks();
   });
 

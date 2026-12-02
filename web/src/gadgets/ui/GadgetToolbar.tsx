@@ -13,6 +13,7 @@ import {
 import { toast } from "sonner";
 
 import { PermissionsModal } from "@/components/PermissionsModal";
+import { useAutomationsEnabled } from "@/hooks/useConversations";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -41,6 +42,10 @@ import { useRebasePath } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import type { Gadget, GadgetContent } from "@/gadgets/api/gadgetApi";
 import { CopyGadgetDialog } from "./CopyGadgetDialog";
+import {
+  CreateGadgetAutomationDialog,
+  gadgetAutomationDraft,
+} from "./CreateGadgetAutomationDialog";
 import { DeleteGadgetDialog } from "./DeleteGadgetDialog";
 import { MAX_GADGET_NAME_LENGTH } from "./GadgetTemplateGallery";
 import { gadgetErrorMessage, gadgetLink } from "./gadgetNavigation";
@@ -336,7 +341,10 @@ function GadgetDetailsDialog({
   );
 }
 
-/** Share and the ⋯ menu (Share where there's little room, Gadget details, Make a copy, Delete). */
+/**
+ * Share and the ⋯ menu (Share where there's little room, Gadget details, Create automation,
+ * Make a copy, Delete).
+ */
 export function GadgetActions({
   gadget,
   content,
@@ -355,6 +363,11 @@ export function GadgetActions({
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [copying, setCopying] = useState(false);
+  const [automating, setAutomating] = useState(false);
+  const automationsEnabled = useAutomationsEnabled();
+  // Those who can ask for the gadget's actions can schedule its work too, once the published
+  // revision (and the automation it suggests) has loaded.
+  const canAutomate = automationsEnabled && gadget.permissions.publish && content !== undefined;
   const menuTriggerRef = useRef<HTMLButtonElement>(null);
   // Templates can be shared through a deployment's own access rules without grants kept here.
   const canShare =
@@ -397,6 +410,11 @@ export function GadgetActions({
             </DropdownMenuItem>
           )}
           <DropdownMenuItem onSelect={() => setDetailsOpen(true)}>Gadget details</DropdownMenuItem>
+          {canAutomate && (
+            <DropdownMenuItem onSelect={() => setAutomating(true)}>
+              Create automation
+            </DropdownMenuItem>
+          )}
           {gadget.published_revision !== null && gadgetCopyAvailable(info) && (
             <DropdownMenuItem onSelect={() => setCopying(true)}>Make a copy</DropdownMenuItem>
           )}
@@ -420,6 +438,12 @@ export function GadgetActions({
         onOpenChange={setDetailsOpen}
         onCloseAutoFocus={focusTrigger(menuTriggerRef)}
       />
+      {automating && (
+        <CreateGadgetAutomationDialog
+          draft={gadgetAutomationDraft(gadget, content?.automation)}
+          onClose={() => setAutomating(false)}
+        />
+      )}
       {copying && (
         <CopyGadgetDialog
           gadget={gadget}

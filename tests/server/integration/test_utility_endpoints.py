@@ -103,6 +103,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "workflows": False,
         "session_overview": False,
         "project_kanban": True,
+        "vega_lite_charts": False,
         "project_repository_creation": True,
         "quick_pick_palette": False,
         "workspace_sidebar_v2": False,
@@ -118,6 +119,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "sidebar_saved_views": False,
         "shared_session_updates_socket": False,
         "pull_requests_v2": False,
+        "factory": False,
     }
     assert data["sibling_sessions"] is True
     # Gadgets are off: the top-level capabilities the web reads say so too.

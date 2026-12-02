@@ -29,8 +29,14 @@ vi.mock("@/lib/permissionsApi", async (importOriginal) => ({
 // The workspace-files toggle reads the session snapshot for its current state
 // and PATCHes it. Mock both so the toggle's presence and its write can be
 // driven without a live session fetch.
+const { fetchSessionMock } = vi.hoisted(() => ({ fetchSessionMock: vi.fn() }));
 vi.mock("@/hooks/useSession", () => ({
   useSession: vi.fn(() => ({ session: null, isLoading: false, error: null })),
+  // A fresh read of the session, as the file share check makes before it shares anything.
+  sessionQueryOptions: (sessionId: string | null) => ({
+    queryKey: ["session", sessionId],
+    queryFn: () => fetchSessionMock(sessionId),
+  }),
 }));
 vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SessionsApiModule>()),
@@ -194,6 +200,7 @@ beforeEach(() => {
   useSessionMock.mockReturnValue({ session: null, isLoading: false, error: null });
   updateSessionMock.mockReset();
   updateSessionMock.mockResolvedValue(sessionWith({}));
+  fetchSessionMock.mockReset();
 });
 
 afterEach(cleanup);
@@ -1147,9 +1154,9 @@ describe("PermissionsModal", () => {
         },
       );
 
-      expect(
-        screen.getByText(/Sharing enables files for every session reader/),
-      ).toBeInTheDocument();
+      expect(screen.getByRole("note")).toHaveTextContent(
+        "including anyone with its link, can read all of its workspace files, not just this one. Sharing this file turns that on.",
+      );
       await screen.findByText("No grants yet.");
       expect(updateSessionMock).not.toHaveBeenCalled();
       expect(grantMock).not.toHaveBeenCalled();
@@ -1583,7 +1590,7 @@ describe("PermissionsModal", () => {
         ),
       ).toBeInTheDocument();
       expect(screen.getByRole("note")).toHaveTextContent(
-        "Includes all messages. Sharing enables files for every session reader. New invites default to read-only; existing permissions stay.",
+        "Everyone with view access to this session, including anyone with its link, can read all of its workspace files, not just this one. Includes all messages. New invites default to read-only; existing permissions stay.",
       );
       expect(screen.getByRole("button", { name: "Copy file link" })).toBeEnabled();
       expect(
@@ -1766,6 +1773,160 @@ describe("PermissionsModal", () => {
         "data-value",
         `omnigent://host.example.com:8443/c/conv_abc?${query}`,
       );
+    });
+  });
+
+  describe("file sharing that can't turn workspace files on", () => {
+    const shared = (shareWorkspaceFiles: boolean) =>
+      sessionWith({ workspace: "/repo", shareWorkspaceFiles });
+
+    /** The dialog as Share file opens it, with the snapshot `cached` and the server's `fresh` one. */
+    async function renderFileShare({ cached, fresh }: { cached: boolean; fresh: boolean }) {
+      listMock.mockResolvedValue(
+        grantList([{ user_id: "alice", conversation_id: "conv_abc", level: 1 }]),
+      );
+      useSessionMock.mockReturnValue({ session: shared(cached), isLoading: false, error: null });
+      fetchSessionMock.mockResolvedValue(shared(fresh));
+      grantMock.mockResolvedValue({ user_id: "carol", conversation_id: "conv_abc", level: 1 });
+      render(
+        <PermissionsModal
+          sessionId="conv_abc"
+          filePath="report.html"
+          enablesWorkspaceSharing={false}
+          open
+          onOpenChange={() => {}}
+        />,
+        { wrapper: createWrapper() },
+      );
+      await screen.findByText("alice");
+    }
+
+    const NOT_SHARED =
+      "Workspace files aren't shared. Turn on Workspace files in this session's Share dialog to share this file.";
+
+    it("grants nothing, by invite, level change or General access, once the files aren't shared", async () => {
+      await renderFileShare({ cached: true, fresh: false });
+      fireEvent.change(screen.getByPlaceholderText("alice@example.com"), {
+        target: { value: "carol" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Grant" }));
+      expect(await screen.findByText(NOT_SHARED)).toBeInTheDocument();
+
+      const level = screen.getByRole("combobox", { name: "Permission level for alice" });
+      level.focus();
+      fireEvent.keyDown(level, { key: "Enter" });
+      fireEvent.click(await screen.findByRole("option", { name: "Edit" }));
+      await chooseGeneralAccess("Read");
+
+      await waitFor(() => expect(fetchSessionMock).toHaveBeenCalledTimes(3));
+      expect(grantMock).not.toHaveBeenCalled();
+      expect(updateSessionMock).not.toHaveBeenCalled();
+    });
+
+    it("rereads the session on Copy, and says the copied link won't open until files are shared", async () => {
+      Object.assign(navigator, { clipboard: { writeText: vi.fn(() => Promise.resolve()) } });
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        await renderFileShare({ cached: true, fresh: false });
+        fireEvent.click(screen.getByRole("button", { name: "Copy file link" }));
+        expect(
+          await screen.findByText(
+            "Link copied, but it won't open for anyone else until Workspace files is turned on in this session's Share dialog.",
+          ),
+        ).toBeInTheDocument();
+        expect(fetchSessionMock).toHaveBeenCalledWith("conv_abc");
+        expect(updateSessionMock).not.toHaveBeenCalled();
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it("offers no link while the snapshot says the files aren't shared", async () => {
+      await renderFileShare({ cached: false, fresh: false });
+      expect(screen.getByRole("button", { name: "Copy file link" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Open in mobile app" })).toBeDisabled();
+    });
+
+    it("shares once the files are shared, even where the snapshot hadn't caught up", async () => {
+      await renderFileShare({ cached: false, fresh: true });
+      expect(screen.getByRole("note")).toHaveTextContent(NOT_SHARED);
+      fireEvent.change(screen.getByPlaceholderText("alice@example.com"), {
+        target: { value: "carol" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Grant" }));
+      await waitFor(() => expect(grantMock).toHaveBeenCalledWith("conv_abc", "carol", 1, true));
+      expect(updateSessionMock).not.toHaveBeenCalled();
+    });
+
+    const workspaceSwitch = () =>
+      within(screen.getByTestId("share-workspace-files")).getByRole("switch");
+
+    it("lets its switch stop sharing workspace files, but never turn them back on", async () => {
+      updateSessionMock.mockImplementation(async (_id, { shareWorkspaceFiles }) =>
+        shared(shareWorkspaceFiles === true),
+      );
+      await renderFileShare({ cached: true, fresh: true });
+      fireEvent.click(workspaceSwitch());
+      await waitFor(() =>
+        expect(updateSessionMock).toHaveBeenCalledWith("conv_abc", { shareWorkspaceFiles: false }),
+      );
+      // The dialog's own snapshot now says off; the switch stays put.
+      useSessionMock.mockReturnValue({ session: shared(false), isLoading: false, error: null });
+      fireEvent.change(screen.getByPlaceholderText("alice@example.com"), {
+        target: { value: "carol" },
+      });
+      await waitFor(() => expect(workspaceSwitch()).toBeDisabled());
+      expect(screen.getByText("Turn this on in this session's Share dialog")).toBeInTheDocument();
+      fireEvent.click(workspaceSwitch());
+      expect(updateSessionMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("can't turn workspace files back on after a fresh read finds them turned off", async () => {
+      await renderFileShare({ cached: true, fresh: false });
+      // The switch is live while the snapshot says shared; the fresh read on Grant says not.
+      useSessionMock.mockReturnValue({ session: shared(false), isLoading: false, error: null });
+      fireEvent.change(screen.getByPlaceholderText("alice@example.com"), {
+        target: { value: "carol" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Grant" }));
+      expect(await screen.findByText(NOT_SHARED)).toBeInTheDocument();
+      expect(workspaceSwitch()).toBeDisabled();
+      fireEvent.click(workspaceSwitch());
+      expect(updateSessionMock).not.toHaveBeenCalled();
+      expect(grantMock).not.toHaveBeenCalled();
+    });
+
+    it("says so when it can't read the session, and opens no mobile link", async () => {
+      await renderFileShare({ cached: true, fresh: true });
+      fetchSessionMock.mockRejectedValue(new Error("Service unavailable"));
+      fireEvent.click(screen.getByRole("button", { name: "Open in mobile app" }));
+      expect(
+        await screen.findByText(
+          "Couldn't check whether workspace files are shared: Service unavailable",
+        ),
+      ).toBeInTheDocument();
+      expect(screen.queryByTestId("share-qr-code")).toBeNull();
+      expect(updateSessionMock).not.toHaveBeenCalled();
+    });
+
+    it("reads the session once for each grant", async () => {
+      await renderFileShare({ cached: true, fresh: true });
+      fireEvent.change(screen.getByPlaceholderText("alice@example.com"), {
+        target: { value: "carol" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Grant" }));
+      await waitFor(() => expect(grantMock).toHaveBeenCalledWith("conv_abc", "carol", 1, true));
+      await waitFor(() => expect(screen.getByPlaceholderText("alice@example.com")).toHaveValue(""));
+      expect(fetchSessionMock).toHaveBeenCalledTimes(1);
+      expect(updateSessionMock).not.toHaveBeenCalled();
+    });
+
+    it("opens no mobile link once the files aren't shared", async () => {
+      await renderFileShare({ cached: true, fresh: false });
+      fireEvent.click(screen.getByRole("button", { name: "Open in mobile app" }));
+      expect(await screen.findByText(NOT_SHARED)).toBeInTheDocument();
+      expect(screen.queryByTestId("share-qr-code")).toBeNull();
+      expect(updateSessionMock).not.toHaveBeenCalled();
     });
   });
 

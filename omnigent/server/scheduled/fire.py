@@ -849,7 +849,17 @@ async def _run_fire_for_task(
     if task.continues_session and not is_one_time_rule(task.rrule):
         # A one-time task, such as a reminder, belongs to its session: with the
         # session gone it fails instead of running in a new one without its context.
-        task = await _release_replaceable_session(deps, task)
+        await recorder.check()
+        try:
+            task = await _release_replaceable_session(deps, task)
+        except _CannotLaunchScheduledFire as exc:
+            await recorder.finish(
+                "failed",
+                conversation_id=task.session_id,
+                error=str(exc),
+                error_code=exc.error_code,
+            )
+            return
     if task.continues_session:
         await _continue_session(
             deps, task, fire_dispatch.reuse or _make_reuse_dispatch(deps), recorder
@@ -1187,6 +1197,13 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
     conv = await asyncio.to_thread(deps.conversation_store.get_conversation, session_id)
     if conv is not None and not await _sandbox_never_started(deps, task, conv):
         return task
+    if conv is not None and not await _discard_session(deps, conv):
+        # Keep the task's reference until deletion succeeds, including across a restart.
+        raise _CannotLaunchScheduledFire(
+            "the previous failed sandbox session could not be removed; retry cleanup "
+            "before starting another session",
+            error_code="session_cleanup_failed",
+        )
     _logger.info(
         "scheduled fire: task %s continues %s session %s; starting a new one",
         task.id,
@@ -1640,8 +1657,8 @@ async def _keep_first_session(
     return True
 
 
-async def _discard_session(deps: FireDeps, conv: Conversation) -> None:
-    """Delete a first firing's session that lost to another run's, before anything ran in it.
+async def _discard_session(deps: FireDeps, conv: Conversation) -> bool:
+    """Remove an unused session, reporting whether cleanup completed.
 
     Deleting the session also drops its owner grant.
     """
@@ -1678,8 +1695,10 @@ async def _discard_session(deps: FireDeps, conv: Conversation) -> None:
                             "scheduled fire: could not delete blob %s", blob_key, exc_info=True
                         )
         await deps.conversation_store.delete_conversation(conv.id)
+        return True
     except Exception:
         _logger.exception("scheduled fire: could not delete the unused session %s", conv.id)
+        return False
 
 
 async def _continued_host_binding(deps: FireDeps, task: ScheduledTask) -> tuple[str, str] | None:

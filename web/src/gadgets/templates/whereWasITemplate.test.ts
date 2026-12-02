@@ -1172,8 +1172,8 @@ describe("where was I designs", () => {
     await waitFor(() => expect(byId("lane-rollout").textContent).toContain("Working on it"));
   });
 
-  it("says what the look is and what changed, and offers the previous look", async () => {
-    const { emit, emitActions, requests, ready } = startRadar({ html: LANES_VIEW });
+  it("says what the look is and what changed, without a way back on the page", async () => {
+    const { emit, ready } = startRadar({ html: LANES_VIEW });
     await waitFor(() => expect(ready()).toBe(true));
     emit("radar", [{ id: "current", version: "v1", value: RADAR }]);
     emit("layout", [{ id: "current", version: "v1", value: LAYOUT }]);
@@ -1182,15 +1182,8 @@ describe("where was I designs", () => {
       expect(byId("look").textContent).toContain("Rollout stages and review lanes"),
     );
     expect(byId("look").textContent).toContain("Added a lane for reviews");
-
-    button("Back to the previous look")?.click();
-    expect(requests.at(-1)).toEqual({ action: "restore_look", params: { revision_id: PREVIOUS } });
-    emitActions([
-      { id: "a1", action: "restore_look", params: { revision_id: PREVIOUS }, status: "running" },
-    ]);
-    await waitFor(() =>
-      expect(byId("look").textContent).toContain("Going back to the previous look"),
-    );
+    // The gadget session restores an earlier look when asked or when a design fails.
+    expect(byId("look").querySelector("button")).toBeNull();
   });
 
   it("falls back to the plain view when a design throws while drawing", async () => {
@@ -1207,7 +1200,6 @@ describe("where was I designs", () => {
     expect(byId("lanes-style").getAttribute("media")).toBe("not all");
     await waitFor(() => expect(byId("look").dataset.kind).toBe("failed"));
     expect(byId("look").textContent).toContain("lanes exploded");
-    expect(button("Back to the previous look")).toBeTruthy();
     await waitFor(() =>
       expect(reports()).toEqual([
         expect.objectContaining({
@@ -1302,10 +1294,21 @@ describe("where was I revision", () => {
     expect(WHERE_WAS_I_REVISION.actions?.map((action) => action.name)).toEqual([
       "scan",
       "do_next_step",
-      "restore_look",
     ]);
     const doStep = WHERE_WAS_I_REVISION.actions?.find((action) => action.name === "do_next_step");
     expect(Object.keys(doStep?.params?.properties ?? {})).toContain("pattern");
+  });
+
+  it("suggests a daily rescan for the gadget's Create automation, without naming the gadget", () => {
+    expect(WHERE_WAS_I_REVISION.automation).toEqual({
+      name: "Rescan my changes",
+      prompt: expect.stringContaining("under Scan"),
+      schedule: "FREQ=DAILY;BYHOUR=8;BYMINUTE=0",
+    });
+    // A rescan keeps the window the viewer last scanned with, not a fixed one.
+    expect(WHERE_WAS_I_REVISION.automation?.prompt).toContain("window_days");
+    expect(WHERE_WAS_I_REVISION.automation?.prompt).not.toMatch(/last \d+ days/);
+    expect(WHERE_WAS_I_REVISION.guide).toContain("## Scan");
   });
 
   it("keeps the learned patterns in one record and tells the session to aim for clicks", () => {
