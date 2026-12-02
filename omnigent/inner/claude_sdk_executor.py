@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -170,6 +171,11 @@ _DATABRICKS_CODING_AGENT_HEADER = "x-databricks-use-coding-agent-mode: true"
 
 CLAUDE_AUTH_FAILED_CODE = "claude_sdk_auth_failed"
 CLAUDE_AUTH_FAILED_TITLE = "Claude Code could not authenticate"
+CLAUDE_SAFETY_CHECK_UNAVAILABLE_CODE = "claude_sdk_safety_check_unavailable"
+CLAUDE_SAFETY_CHECK_UNAVAILABLE_TITLE = "Claude Code's safety check is unavailable"
+# PermissionDenied ``reason`` prefixes for auto mode's safety classifier failing to
+# answer (rate limited, overloaded, network error) rather than judging the call.
+_TRANSIENT_CLASSIFIER_DENIAL_REASONS = ("Classifier unavailable", "Stage 2 classifier error")
 # Failed ResultMessages carry no structured auth signal (unlike api_retry's
 # status), so Claude Code's (2.1.x) failure wording is the only input. A bare
 # "Run /login" is insufficient: billing/device-enrollment errors suggest it too.
@@ -248,6 +254,10 @@ AskQuestionHandler: TypeAlias = Callable[
     [ToolArgs],
     Awaitable[dict[str, Any] | str],
 ]
+
+# Adapter bridge: reports a scheduled tool retry as
+# ``(tool_name, attempt, max_attempts, delay_seconds, error_code, message)``.
+ToolRetryNotifier: TypeAlias = Callable[[str, int, int, float, str, str], None]
 
 # Opaque SDK artifacts whose concrete shape we don't touch directly:
 # - ``SdkMcpTool``: returned by ``sdk.tool(...)`` decorator and passed back
@@ -1157,6 +1167,28 @@ class _ClaudeClientState:
     # Last measured window fill, reported again for a turn whose provider gives
     # only a multi-call total, which is not a context measurement.
     last_context_tokens: int | None = None
+    # Ends safety-check backoffs at once: set on interrupt or when retries run out.
+    interrupt_requested: asyncio.Event = field(default_factory=asyncio.Event)
+    # Retries granted this query while auto mode's safety check was unavailable.
+    safety_check_retries: int = 0
+    # The current retry round: the model step (message id) it began in and the loop
+    # time its backoff ends. Calls of that step, or denied before then, join it.
+    safety_check_round_step: str | None = None
+    safety_check_backoff_until: float = 0.0
+    # Tool calls of this query still awaiting a result: model step and ``_tool_call_key``.
+    safety_check_calls: dict[str, tuple[str | None, str]] = field(default_factory=dict)
+    # Keys of calls denied because the safety check was unavailable.
+    safety_check_denied_keys: set[str] = field(default_factory=set)
+    # Calls already granted a retry; a repeat denial of one never joins a round.
+    safety_check_retried_ids: set[str] = field(default_factory=set)
+    # Why the query was stopped after the safety-check retries ran out.
+    safety_check_failure: str | None = None
+
+
+def _tool_call_key(tool_name: str, tool_input: object) -> str:
+    """Identify a tool call by a digest of its name and input."""
+    encoded = json.dumps([tool_name, tool_input], sort_keys=True, default=str)
+    return hashlib.sha256(encoded.encode()).hexdigest()
 
 
 def _recording_consents(
@@ -2718,13 +2750,15 @@ class ClaudeSDKExecutor(Executor):
         self._elicitation_handler: ElicitationHandler | None = None
         # AskUserQuestion bridge installed by ExecutorAdapter; None until wired.
         self._ask_question_handler: AskQuestionHandler | None = None
+        # Retry-status bridge installed by ExecutorAdapter; None until wired.
+        self._tool_retry_notifier: ToolRetryNotifier | None = None
         # Live Claude SDK clients keyed by Omnigent session id.
         self._clients: dict[str, _ClaudeClientState] = {}
         self._pending_framework_context: dict[str, str] = {}
         # Session keys whose Claude harness process crashed and must not be reused.
         self._crashed_sessions: dict[str, str] = {}
-        # Force-close tasks for clients evicted on turn cancellation, kept
-        # referenced so they are not GC'd mid-close.
+        # Force-close tasks for clients evicted on turn cancellation and
+        # safety-check interrupts, kept referenced so they are not GC'd mid-run.
         self._cancel_close_tasks: set[asyncio.Task[None]] = set()
 
         # True when the gateway transport was derived from a ~/.databrickscfg
@@ -3421,11 +3455,14 @@ class ClaudeSDKExecutor(Executor):
         if state.interrupted:
             return True
         state.interrupted = True
+        state.interrupt_requested.set()
         try:
             await asyncio.wait_for(state.client.interrupt(), timeout=_INTERRUPT_TIMEOUT_SECONDS)
             return True
         except asyncio.CancelledError:
             state.interrupted = False
+            if state.safety_check_failure is None:
+                state.interrupt_requested.clear()
             raise
         except Exception as exc:  # noqa: BLE001 — interrupt is best-effort
             logger.warning(
@@ -3703,6 +3740,133 @@ class ClaudeSDKExecutor(Executor):
         hooks = dict(getattr(options, "hooks", None) or {})
         hooks.setdefault("UserPromptSubmit", []).append(hook_matcher(hooks=[add_context]))
         options.hooks = hooks
+
+    def _install_safety_check_retry_hook(
+        self, sdk: _ClaudeSDK, options: SdkOptions, session_key: str
+    ) -> None:
+        """Retry a tool call auto mode denied only because its safety check was unavailable.
+
+        Claude Code runs the auto-mode classifier itself and denies the call when the
+        classifier cannot be reached. Its ``PermissionDenied`` hook may answer
+        ``retry``, which tells the model to call the tool again; the denied call never
+        ran, so a retry cannot run it twice. Each retry round waits out a backoff from
+        the session's retry policy; calls denied in the same model step share it. When
+        the rounds run out, the query is stopped so the model does not follow the
+        denial's advice to switch to read-only tools, which need the same check.
+        """
+        hook_matcher = getattr(sdk, "HookMatcher", None)
+        if hook_matcher is None or self._permission_mode != "auto":
+            return
+        policy = self._retry_policy
+        # The CLI abandons a hook after its timeout, so no backoff may outlast it.
+        hook_timeout = policy.backoff_max_s * 2 + 30.0
+        max_delay = hook_timeout - 30.0
+
+        async def retry_unavailable_check(
+            payload: object, tool_use_id: str | None, _context: object
+        ) -> _JsonObject:
+            if not isinstance(payload, dict):
+                return {}
+            reason = payload.get("reason")
+            if not isinstance(reason, str) or not reason.startswith(
+                _TRANSIENT_CLASSIFIER_DENIAL_REASONS
+            ):
+                # A classifier verdict is final.
+                return {}
+            state = self._clients.get(session_key)
+            if state is None or getattr(state.client, "options", options) is not options:
+                # A hook of a client this session has since replaced.
+                return {}
+            # An interrupt aborts the classifier too, which reads as unavailable.
+            if state.interrupted or state.safety_check_failure is not None:
+                return {}
+            tool_name = str(payload.get("tool_name") or "the tool")
+            state.safety_check_denied_keys.add(
+                _tool_call_key(tool_name, payload.get("tool_input"))
+            )
+            step = state.safety_check_calls.get(tool_use_id or "", (None, ""))[0]
+            loop = asyncio.get_running_loop()
+            if tool_use_id not in state.safety_check_retried_ids and (
+                loop.time() < state.safety_check_backoff_until
+                or (step is not None and step == state.safety_check_round_step)
+            ):
+                # Calls denied together, or in the round's model step, share its backoff.
+                delay = max(0.0, state.safety_check_backoff_until - loop.time())
+            else:
+                if state.safety_check_retries >= policy.max_retries:
+                    self._stop_query_for_safety_check(session_key, state, tool_name)
+                    return {}
+                state.safety_check_retries += 1
+                attempt = state.safety_check_retries
+                delay = min(policy.compute_backoff_delay(retry_index=attempt), max_delay)
+                state.safety_check_backoff_until = loop.time() + delay
+                state.safety_check_round_step = step
+                logger.warning(
+                    "Auto-mode safety check unavailable for %s; retry %d/%d in %.1fs "
+                    "(session %s): %s",
+                    tool_name,
+                    attempt,
+                    policy.max_retries,
+                    delay,
+                    session_key,
+                    reason,
+                )
+                if self._tool_retry_notifier is not None:
+                    self._tool_retry_notifier(
+                        tool_name,
+                        attempt + 1,
+                        policy.max_retries + 1,
+                        round(delay, 2),
+                        "safety_check_unavailable",
+                        f"Waiting for Claude Code's auto-mode safety check to approve "
+                        f"{tool_name}; the check is temporarily unavailable "
+                        "(for example, rate limited).",
+                    )
+            with suppress(TimeoutError):
+                await asyncio.wait_for(state.interrupt_requested.wait(), timeout=delay)
+            if state.interrupted or state.safety_check_failure is not None:
+                return {}
+            if tool_use_id:
+                state.safety_check_retried_ids.add(tool_use_id)
+            return {"hookSpecificOutput": {"hookEventName": "PermissionDenied", "retry": True}}
+
+        hooks = dict(getattr(options, "hooks", None) or {})
+        hooks.setdefault("PermissionDenied", []).append(
+            hook_matcher(timeout=hook_timeout, hooks=[retry_unavailable_check])
+        )
+        options.hooks = hooks
+
+    def _stop_query_for_safety_check(
+        self, session_key: str, state: _ClaudeClientState, tool_name: str
+    ) -> None:
+        """Interrupt the query once safety-check retries run out; the turn reports why."""
+        if state.safety_check_failure is not None:
+            return
+        retries = self._retry_policy.max_retries
+        state.safety_check_failure = (
+            f"Claude Code's auto-mode safety check was still unavailable after {retries} "
+            f"{'retry' if retries == 1 else 'retries'}, so {tool_name} did not run. "
+            "The check is temporarily unavailable (for example, rate limited); "
+            "read-only Omnigent tools need the same check."
+        )
+        # Release sibling calls still waiting out a backoff.
+        state.interrupt_requested.set()
+
+        async def interrupt() -> None:
+            try:
+                await asyncio.wait_for(
+                    state.client.interrupt(), timeout=_INTERRUPT_TIMEOUT_SECONDS
+                )
+            except Exception as exc:  # noqa: BLE001 — the turn still ends with the explanation
+                logger.warning(
+                    "Claude SDK interrupt after safety-check retries failed for session %s: %s",
+                    session_key,
+                    exc,
+                )
+
+        task = asyncio.get_running_loop().create_task(interrupt())
+        self._cancel_close_tasks.add(task)
+        task.add_done_callback(self._cancel_close_tasks.discard)
 
     def _install_subagent_router_hook(
         self,
@@ -4458,6 +4622,7 @@ class ClaudeSDKExecutor(Executor):
 
         self._install_subagent_router_hook(sdk, options, model)
         self._install_framework_context_hook(sdk, options, session_key)
+        self._install_safety_check_retry_hook(sdk, options, session_key)
         self._install_ask_user_question_hook(sdk, options)
         if "Bash" in base_tools:
             self._install_bash_policy_hook(sdk, options)
@@ -4614,6 +4779,14 @@ class ClaudeSDKExecutor(Executor):
         )
         if client_state is not None:
             client_state.interrupted = False
+            client_state.interrupt_requested.clear()
+            client_state.safety_check_retries = 0
+            client_state.safety_check_round_step = None
+            client_state.safety_check_backoff_until = 0.0
+            client_state.safety_check_calls.clear()
+            client_state.safety_check_denied_keys.clear()
+            client_state.safety_check_retried_ids.clear()
+            client_state.safety_check_failure = None
         try:
             try:
                 sdk_prompt: str | AsyncIterator[_JsonObject]
@@ -4754,6 +4927,15 @@ class ClaudeSDKExecutor(Executor):
 
                     elif isinstance(message, sdk.AssistantMessage):
                         assistant_msg = cast(_AssistantMessageObj, message)
+                        if client_state is not None and self._permission_mode == "auto":
+                            step_id = getattr(assistant_msg, "message_id", None)
+                            for block in assistant_msg.content:
+                                if isinstance(block, sdk.ToolUseBlock):
+                                    tool_use = cast(_ToolUseBlockObj, block)
+                                    client_state.safety_check_calls[tool_use.id] = (
+                                        step_id,
+                                        _tool_call_key(tool_use.name, tool_use.input),
+                                    )
                         # Capture the concrete model the SDK used (the resolved
                         # config ``model`` is None when the spec pins none).
                         _am_model = concrete_reported_model(getattr(assistant_msg, "model", None))
@@ -4848,6 +5030,26 @@ class ClaudeSDKExecutor(Executor):
                                         result_block.tool_use_id,
                                         ("unknown", time.monotonic()),
                                     )
+                                    tracked_call = (
+                                        client_state.safety_check_calls.pop(
+                                            result_block.tool_use_id, None
+                                        )
+                                        if client_state is not None
+                                        else None
+                                    )
+                                    if (
+                                        client_state is not None
+                                        and tracked_call is not None
+                                        and not result_block.is_error
+                                        and tracked_call[1]
+                                        in client_state.safety_check_denied_keys
+                                    ):
+                                        # The check approved a call it could not judge
+                                        # before; a later outage gets a fresh budget.
+                                        client_state.safety_check_denied_keys.discard(
+                                            tracked_call[1]
+                                        )
+                                        client_state.safety_check_retries = 0
                                     duration_ms = (time.monotonic() - start) * 1000
                                     classification = classify_tool_result(
                                         result_block.content,
@@ -5106,6 +5308,24 @@ class ClaudeSDKExecutor(Executor):
             if compaction_occurred:
                 self._evict_client_on_cancel(session_key, expected_client=client)
             yield TurnCancelled(usage=turn_usage, runtime_connection=runtime_connection)
+            return
+
+        if (
+            client_state is not None
+            and client_state.safety_check_failure is not None
+            and not terminal_auth_failure
+        ):
+            if compaction_occurred:
+                self._evict_client_on_cancel(session_key, expected_client=client)
+            yield ExecutorError(
+                message=client_state.safety_check_failure,
+                usage=turn_usage,
+                code=CLAUDE_SAFETY_CHECK_UNAVAILABLE_CODE,
+                title=CLAUDE_SAFETY_CHECK_UNAVAILABLE_TITLE,
+                remediation='Send another message, such as "continue", to retry the call.',
+                runtime_connection=runtime_connection,
+                preserve_session=True,
+            )
             return
 
         if terminal_error:
