@@ -324,4 +324,9 @@ BIGINT epoch microseconds. The zero default supports existing rows and writers.
 Reply writers maintain these fields under the parent lock; deleting the latest
 reply uses one reverse thread-index read with LIMIT 1. Listings read the parent
 columns and cap checks read its count, without scanning the reply history. The
-summary contains no body. Identity remaps update both reply and summary authors.
+summary contains no body. Identity remaps update both reply and summary authors
+through `ix_comment_replies_author (workspace_id, created_by, conversation_id,
+comment_id, id)` and `ix_comments_last_reply_author (workspace_id,
+last_reply_created_by, conversation_id, id)`: bounded keyset batches, one
+transaction each, after the remap commits. Each reply append or latest-reply
+delete also maintains these index entries.

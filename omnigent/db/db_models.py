@@ -1766,6 +1766,14 @@ class SqlComment(OmnigentBase):
             "last_reply_created_at IS NULL OR typeof(last_reply_created_at) = 'integer'",
             name="ck_comments_last_reply_created_at_integer",
         ).ddl_if(callable_=_on_sqlite_family),
+        # Identity remapping walks one author's summaries in bounded keyset batches.
+        Index(
+            "ix_comments_last_reply_author",
+            "workspace_id",
+            "last_reply_created_by",
+            "conversation_id",
+            "id",
+        ),
     )
 
 
@@ -1828,6 +1836,15 @@ class SqlCommentReply(OmnigentBase):
             "conversation_id",
             "comment_id",
             "created_at",
+            "id",
+        ),
+        # Identity remapping walks one author's replies in bounded keyset batches.
+        Index(
+            "ix_comment_replies_author",
+            "workspace_id",
+            "created_by",
+            "conversation_id",
+            "comment_id",
             "id",
         ),
     )

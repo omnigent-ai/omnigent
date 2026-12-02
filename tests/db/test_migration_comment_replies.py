@@ -54,15 +54,33 @@ def test_comment_reply_schema(tmp_path: Path, source: str) -> None:
         assert all(
             column["default"] is None for column in inspector.get_columns("comment_replies")
         )
-        index = inspector.get_indexes("comment_replies")[0]
-        assert index["name"] == "ix_comment_replies_thread"
-        assert index["column_names"] == [
-            "workspace_id",
-            "conversation_id",
-            "comment_id",
-            "created_at",
-            "id",
-        ]
+        indexes = {
+            index["name"]: index["column_names"]
+            for table in ("comment_replies", "comments")
+            for index in inspector.get_indexes(table)
+        }
+        assert indexes == {
+            "ix_comment_replies_thread": [
+                "workspace_id",
+                "conversation_id",
+                "comment_id",
+                "created_at",
+                "id",
+            ],
+            "ix_comment_replies_author": [
+                "workspace_id",
+                "created_by",
+                "conversation_id",
+                "comment_id",
+                "id",
+            ],
+            "ix_comments_last_reply_author": [
+                "workspace_id",
+                "last_reply_created_by",
+                "conversation_id",
+                "id",
+            ],
+        }
         comments = sa.Table("comments", sa.MetaData(), autoload_with=engine)
         with engine.begin() as connection:
             if source == "model":

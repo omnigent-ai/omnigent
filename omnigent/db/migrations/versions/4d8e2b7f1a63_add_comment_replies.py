@@ -15,7 +15,8 @@ Parent comments carry reply_count and latest-author metadata, maintained under
 the parent lock so listings and cap checks never scan a whole thread. The count
 on this existing table defaults to zero for legacy writers and rows.
 The primary-key prefix supports thread/conversation cleanup; the thread index
-supports (created_at, id) pagination. SQLite/D1 CHECKs enforce types and bounds.
+supports (created_at, id) pagination. Author indexes on replies and on comment
+summaries bound identity remapping. SQLite/D1 CHECKs enforce types and bounds.
 """
 
 import sqlalchemy as sa
@@ -143,10 +144,22 @@ def upgrade() -> None:
         "comment_replies",
         ["workspace_id", "conversation_id", "comment_id", "created_at", "id"],
     )
+    op.create_index(
+        "ix_comment_replies_author",
+        "comment_replies",
+        ["workspace_id", "created_by", "conversation_id", "comment_id", "id"],
+    )
+    op.create_index(
+        "ix_comments_last_reply_author",
+        "comments",
+        ["workspace_id", "last_reply_created_by", "conversation_id", "id"],
+    )
 
 
 def downgrade() -> None:
     """Drop replies after all reply writers have stopped."""
+    op.drop_index("ix_comments_last_reply_author", table_name="comments")
+    op.drop_index("ix_comment_replies_author", table_name="comment_replies")
     op.drop_index("ix_comment_replies_thread", table_name="comment_replies")
     op.drop_table("comment_replies")
     with op.batch_alter_table("comments") as batch:
