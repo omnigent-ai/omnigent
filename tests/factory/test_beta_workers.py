@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import re
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -451,7 +452,8 @@ def test_budget_limited_purges_share_time_between_documents_and_events(
 
     steps = [timed(step) for step in store.purge_steps()]
     monkeypatch.setattr(store, "purge_steps", lambda: steps)
-    pacing = Pacing(budget_seconds=3)
+    # Allow one second for each initial step and the next document batch.
+    pacing = Pacing(budget_seconds=4)
     assert (
         run_purge(
             store, holder="worker", pacing=pacing, monotonic=lambda: elapsed[0], sleep=_no_sleep
@@ -489,8 +491,7 @@ def test_the_events_purge_keeps_each_streams_ttl_in_bounded_batches(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Each registered stream's events go at its own TTL, one stream per step; events of
-    a stream that is no longer registered are left for their project's deletion."""
+    """Registered streams expire at their TTL; unknown streams expire at the longest TTL."""
     audit = EventStream(code=902, ttl_days=90, day_cap=8, rows_per_second=1.0, burst=6)
     monkeypatch.setitem(kinds.EVENT_STREAMS, "audit", audit)
     monkeypatch.setattr(beta_store, "DELETE_BATCH", 2)
@@ -510,28 +511,81 @@ def test_the_events_purge_keeps_each_streams_ttl_in_bounded_batches(
         )
     clock.now += 31 * 86_400
     store.append_events(project, "usage", [{"v": 1}])
-    steps = dict(zip(kinds.EVENT_STREAMS, store.purge_steps()[1:], strict=True))
+    steps = dict(zip(kinds.EVENT_STREAMS, store.purge_steps()[1:-1], strict=True))
 
     # Past usage's 30 days but within audit's 90: only usage goes, two at a time.
     assert [steps["audit"](), *(steps["usage"]() for _ in range(3))] == [0, 2, 1, 0]
     assert _event_counts(db_uri, project) == {901: 1, 902: 3, 903: 1}
     clock.now += 60 * 86_400
-    assert run_purge(store, holder="worker", sleep=_no_sleep) == 4
-    assert _event_counts(db_uri, project) == {903: 1}
+    assert run_purge(store, holder="worker", sleep=_no_sleep) == 5
+    assert _event_counts(db_uri, project) == {}
 
 
+@pytest.mark.parametrize("registered_ttl", [None, 30, 120])
+def test_the_purge_expires_unknown_streams_at_the_longest_ttl(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    registered_ttl: int | None,
+) -> None:
+    if registered_ttl is None:
+        for name in list(kinds.EVENT_STREAMS):
+            monkeypatch.delitem(kinds.EVENT_STREAMS, name)
+    else:
+        monkeypatch.setitem(
+            kinds.EVENT_STREAMS,
+            "usage",
+            replace(kinds.EVENT_STREAMS["usage"], ttl_days=registered_ttl),
+        )
+    monkeypatch.setattr(beta_store, "DELETE_BATCH", 2)
+    today = day_of(clock.now)
+    longest = max(beta_store.UNKNOWN_STREAM_TTL_DAYS, registered_ttl or 0)
+    cutoff = today - longest
+    kept_days = [cutoff, cutoff + 1, today - beta_store.UNKNOWN_STREAM_TTL_DAYS]
+    events = SqlBetaFactoryEvent
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.insert(events),
+            [
+                {
+                    "workspace_id": 0,
+                    "project_id": project,
+                    "stream": 903,
+                    "day": day,
+                    "id": uuid.uuid4().hex,
+                    "payload": {"v": 1},
+                    "created_at": int(clock.now),
+                }
+                for day in [cutoff - 1] * 3 + kept_days
+            ],
+        )
+    assert run_purge(store, holder="worker", sleep=_no_sleep) == 3
+    assert _event_counts(db_uri, project) == {903: 3}
+    with store._engine.connect() as connection:
+        assert sorted(connection.scalars(sa.select(events.day))) == sorted(kept_days)
+
+
+@pytest.mark.parametrize("stream", [901, None], ids=["per-stream", "all-streams"])
 @pytest.mark.parametrize("missing_index", [False, True], ids=["indexed", "missing-index"])
 def test_sparse_stream_purge_uses_the_stream_led_index(
     store: SqlAlchemyBetaFactoryStore,
     project: str,
     clock: FakeClock,
     missing_index: bool,
+    stream: int | None,
 ) -> None:
     dialect = store._engine.dialect.name
     if dialect not in {"sqlite", "postgresql"}:
         pytest.skip("SQLite and PostgreSQL execution plans")
     events = SqlBetaFactoryEvent.__table__
-    index = next(i for i in events.indexes if i.name == "ix_beta_factory_events_purge_by_stream")
+    index_name = (
+        "ix_beta_factory_events_purge"
+        if stream is None
+        else "ix_beta_factory_events_purge_by_stream"
+    )
+    index = next(i for i in events.indexes if i.name == index_name)
     with store._engine.begin() as connection:
         connection.execute(
             events.insert(),
@@ -565,7 +619,9 @@ def test_sparse_stream_purge_uses_the_stream_led_index(
 
     sa.event.listen(store._engine, "before_cursor_execute", explain)
     try:
-        assert store._purge_events(901, 30) == 3
+        assert store._purge_events(stream, 30) == (
+            beta_store.DELETE_BATCH if stream is None else 3
+        )
     finally:
         sa.event.remove(store._engine, "before_cursor_execute", explain)
         if missing_index:
@@ -573,21 +629,25 @@ def test_sparse_stream_purge_uses_the_stream_led_index(
                 index.create(connection)
     assert len(plans) == 1
 
-    def assert_stream_seek() -> None:
+    def assert_index_seek() -> None:
         plan = plans[0]
-        assert index.name in plan, f"purge needs the stream-led index: {plan}"
+        assert re.search(rf"\b{re.escape(index.name)}\b", plan), (
+            f"purge needs its retention index: {plan}"
+        )
         if dialect == "sqlite":
-            assert "SEARCH" in plan and "stream=? AND day<?" in plan, plan
+            condition = "day<?" if stream is None else "stream=? AND day<?"
+            assert "SEARCH" in plan and condition in plan, plan
             assert "TEMP B-TREE" not in plan, plan
         else:
-            assert "Index Cond:" in plan and "stream =" in plan and "day <" in plan, plan
+            assert "Index Cond:" in plan and "day <" in plan, plan
+            assert ("stream =" in plan) == (stream is not None), plan
             assert "Sort" not in plan and "Seq Scan" not in plan, plan
 
     if missing_index:
-        with pytest.raises(AssertionError, match="purge needs the stream-led index"):
-            assert_stream_seek()
+        with pytest.raises(AssertionError, match="purge needs its retention index"):
+            assert_index_seek()
     else:
-        assert_stream_seek()
+        assert_index_seek()
 
 
 def test_the_sweep_clears_only_deleted_projects_and_resumes_its_walk(
