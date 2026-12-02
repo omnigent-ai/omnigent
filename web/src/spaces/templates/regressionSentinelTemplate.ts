@@ -569,12 +569,21 @@ const PAGE_SCRIPT = `
     const options = Object.assign({}, attrs, { id: fieldId, value: drafts[draftKey] || "" });
     delete options.multiline; delete options.draftKey;
     const node = h(attrs && attrs.multiline ? "textarea" : "input", options);
+    const target = current();
+    node.__focusKey = draftKey + ":" + (target ? target.id + ":" + (target.createdAt || "") : "");
     node.addEventListener("input", () => { drafts[draftKey] = node.value; }); return node;
   }
   function errLine(key) { const e = errs.get(key); if (!e) return null; const blocked = e.retry && ["eval", "rev", "go"].includes(key) ? preStartRetryBlock(key) : ""; return h("p", { class: "error", role: "alert" }, e.message, e.retry ? h("button", { type: "button", class: "link", "data-omnigent-requires": key === "pick" || key === "discard" || key === "feedback" || key.startsWith("dismiss:") || (key.startsWith("resp:") && !key.endsWith(":a")) ? "write" : "action", disabled: !!blocked, onclick: e.retry }, "Retry") : null, blocked ? " " + blocked : null); }
   function detailsBox(key, title, content) { const node = h("details", { class: "card" }, h("summary", {}, title), content); node.open = !!ui.open[key]; node.addEventListener("toggle", () => { ui.open[key] = node.open; }); return node; }
   const refAttrs = (doc, label) => ui.demo ? {} : { "data-omnigent-ref": "tasks/" + doc.id, "data-omnigent-label": label };
   const openSessionBtn = (sessionId) => sessionId && !ui.demo ? h("button", { type: "button", class: "small", onclick: () => client.navigation.openSession(sessionId, { display: "tab" }).catch(() => {}) }, "Open session") : null;
+  function actionStatus(...names) {
+    const action = names.map((name) => tools.openAction(name)).find(Boolean) || tools.lastTracked(...names);
+    if (!action) return null;
+    const title = { scan_metrics: "Find metrics", evaluate_metric: "Evaluate metric", revise_plan: "Revise plan", start_guard: "Start guarding", control_guard: "Update guard", measure_now: "Measure now", respond_to_task: "Task response" }[action.action] || "Action";
+    if (OPEN.includes(action.status)) return h("div", { class: "row sub small-text", role: "status" }, h("span", { class: "spinner" }), title + " (" + action.status.replace(/_/g, " ") + ")", openSessionBtn(action.sessionId || (action.sessionIds || [])[0]));
+    return h("div", { class: "stack small-text", role: "status" }, h("div", { class: action.status === "done" ? "sub" : "error" }, title + " · " + (action.status === "done" ? "Finished" : "Ended: " + action.status.replace(/_/g, " "))), action.summary ? md(action.summary, "small-text") : null);
+  }
   const TASK = { todo: ["To do", ""], running: ["Running", "accent"], needs_approval: ["Needs approval", "warn"], needs_input: ["Needs input", "warn"], blocked: ["Blocked", "serious"], done: ["Done", "good"], failed: ["Failed", "crit"], skipped: ["Skipped", ""] };
   const mine = (name, c) => [...store()[name].values()].filter((doc) => c && doc.value.sentinel_id === c.id);
   const answerOf = (task) => { const sent = sentAnswers.get(task.id); return sent && sent.question === taskQuestion(task.value) ? sent.response : null; };
@@ -720,6 +729,8 @@ const PAGE_SCRIPT = `
   }
   function render() {
     const root = document.getElementById("main"), c = current();
+    const active = document.activeElement;
+    const focus = active && root.contains(active) && active.id && active.__focusKey !== undefined ? { id: active.id, key: active.__focusKey, start: active.selectionStart, end: active.selectionEnd, direction: active.selectionDirection } : null;
     document.getElementById("crumb").textContent = c ? c.value.title : "Keep a metric from regressing";
     const needs = c ? mine("tasks", c).filter(waiting) : [];
     const planWaiting = !!c && c.value.stage === "planned" && !protectedBusy() && !["evaluate_metric", "revise_plan", "start_guard"].some((name) => tools.openAction(name));
@@ -731,7 +742,7 @@ const PAGE_SCRIPT = `
     if (!ui.demo && !COLLS.every((name) => loaded[name])) { root.replaceChildren(h("p", {}, "Loading…")); return; }
     if (!c) {
       out.push(h("h2", {}, "What should stay fast?"), h("p", { class: "sub" }, "Choose one metric to guard against regressions."), stepper("new"));
-      out.push(h("div", { class: "grid2" }, h("section", { class: "card stack" }, h("h3", {}, "Suggest metrics"), h("p", {}, "Look at recent sessions and finished Hill climber spaces."), field("hint", { "data-omnigent-requires": "action", placeholder: "Optional focus", maxlength: 500 }), h("button", { type: "button", "data-omnigent-requires": "action", disabled: busy.has("scan") || unresolvedAnswers.has("scan") || !!tools.openAction("scan_metrics"), onclick: () => request("scan", "scan_metrics", (drafts.hint || "").trim() ? { hint: drafts.hint.trim() } : {}) }, "Find metrics"), errLine("scan")),
+      out.push(h("div", { class: "grid2" }, h("section", { class: "card stack" }, h("h3", {}, "Suggest metrics"), h("p", {}, "Look at recent sessions and finished Hill climber spaces."), field("hint", { "data-omnigent-requires": "action", placeholder: "Optional focus", maxlength: 500 }), h("button", { type: "button", "data-omnigent-requires": "action", disabled: busy.has("scan") || unresolvedAnswers.has("scan") || !!tools.openAction("scan_metrics"), onclick: () => request("scan", "scan_metrics", (drafts.hint || "").trim() ? { hint: drafts.hint.trim() } : {}) }, "Find metrics"), errLine("scan"), actionStatus("scan_metrics")),
         h("section", { class: "card stack" }, h("h3", {}, "Name a metric"), field("title", { "data-omnigent-requires": "write", placeholder: "e.g. Build time", maxlength: 200 }), field("description", { "data-omnigent-requires": "write", multiline: true, placeholder: "How and where can it be measured?", maxlength: 4000 }), h("button", { type: "button", class: "primary", "data-omnigent-requires": "write", disabled: !complete.sentinels || busy.has("pick") || !!pendingCreate, onclick: () => pick(null) }, "Guard this metric"), errLine("pick"))));
       const suggestions = [...store().suggestions.values()].filter((suggestion) => suggestion.value.status === "open");
       if (suggestions.length) out.push(h("h4", {}, "Suggestions · " + suggestions.length), h("div", { class: "sugg-list" }, suggestions.map((suggestion) => h("section", { class: "card sugg" }, h("strong", {}, suggestion.value.title), h("p", { class: "sub" }, suggestion.value.description || ""), h("div", { class: "row actions" }, h("button", { type: "button", "data-omnigent-requires": "write", disabled: !complete.sentinels || busy.has("pick") || !!pendingCreate || busy.has("dismiss:" + suggestion.id), onclick: () => pick(suggestion) }, "Guard this"), h("button", { type: "button", "data-omnigent-requires": "write", disabled: busy.has("pick") || !!pendingCreate || busy.has("dismiss:" + suggestion.id), onclick: () => dismissSuggestion(suggestion) }, "Dismiss")), errLine("dismiss:" + suggestion.id)))));
@@ -741,9 +752,8 @@ const PAGE_SCRIPT = `
       const stage = STAGE[v.stage] || ["Status unavailable", ""];
       out.push(h("div", { class: "row" }, badge(stage[0], stage[1]), v.source ? h("span", { class: "muted small-text" }, v.source === "suggested" ? "Suggested from your sessions" : "You chose this metric") : null), h("h2", { style: "margin-top:6px" }, v.title), v.description ? md(v.description, "sub") : null, stepper(v.stage));
       if (v.owner_space_id && v.owner_space_id !== client.context.app.id) out.push(h("div", { class: "notice" }, "Copied from another space. Resume continues the sentinel here."));
-      out.push(errLine("scan"), errLine("eval"), errLine("rev"), errLine("go"), errLine("control"), errLine("measure"));
-      const working = ["evaluate_metric", "revise_plan", "start_guard", "control_guard", "measure_now"].map((name) => tools.openAction(name)).find(Boolean);
-      if (working) out.push(h("p", { role: "status", class: "sub" }, "Agent working: " + working.action.replace(/_/g, " ") + " (" + working.status + ")"));
+      out.push(errLine("scan"), errLine("eval"), errLine("rev"), errLine("go"), errLine("feedback"), errLine("control"), errLine("measure"));
+      out.push(actionStatus("scan_metrics"), actionStatus("evaluate_metric", "revise_plan", "start_guard"), actionStatus("respond_to_task"));
       if (pre && v.status_note) out.push(h("p", { class: "sub" }, v.status_note));
       const discardControl = () => ui.confirm === "discard" ? confirmInline(h, () => { ui.confirm = null; }, scheduleRender, "Discard this metric?", "Discard", () => discard(c), pending || busy.has("discard") || !!pendingCreate || !client.can("write")) : h("button", { type: "button", "data-omnigent-requires": "write", disabled: pending || busy.has("discard") || !!pendingCreate, onclick: () => { ui.confirm = "discard"; scheduleRender(); } }, "Pick a different metric");
       if (pre) {
@@ -763,6 +773,7 @@ const PAGE_SCRIPT = `
           v.stage === "done" ? h("button", { type: "button", "data-omnigent-requires": "action", disabled: controlBusy, onclick: () => control("resume") }, "Guard again") : null,
           v.stage !== "done" ? (ui.confirm === "stop" ? confirmInline(h, () => { ui.confirm = null; }, scheduleRender, "Stop guarding this metric?", "Stop", () => control("stop"), controlBusy) : h("button", { type: "button", class: "danger", "data-omnigent-requires": "action", disabled: controlBusy, onclick: () => { ui.confirm = "stop"; scheduleRender(); } }, "Stop")) : null,
           v.stage === "guarding" && !copied ? h("button", { type: "button", "data-omnigent-requires": "action", disabled: controlBusy, onclick: () => request("measure", "measure_now", {}) }, "Measure now") : null, v.status_note ? h("span", { class: "sub small-text" }, v.status_note) : null));
+        out.push(actionStatus("control_guard", "measure_now"));
         if (needs.length) out.push(needsPanel(needs));
         out.push(tiles(c), chart(c), h("div", { class: "grid2" }, regressionsCard(c), tasksCard(c)));
         const feasibility = feasibilityCard(v); if (feasibility) out.push(feasibility);
@@ -770,6 +781,13 @@ const PAGE_SCRIPT = `
       const conversation = conversationCard(h, ui.open, scheduleRender, rel, c.id, v.feedback || [], false); if (conversation) out.push(conversation);
     }
     root.replaceChildren(...out.filter(Boolean));
+    if (focus) {
+      const next = document.getElementById(focus.id);
+      if (next && next.__focusKey === focus.key && !next.disabled) {
+        next.focus({ preventScroll: true });
+        try { if (focus.start !== null && focus.start !== undefined) next.setSelectionRange(focus.start, focus.end, focus.direction); } catch (_) {}
+      }
+    }
     if (chartObserver) { chartObserver.disconnect(); const svg = document.querySelector("svg.chart"); if (svg) chartObserver.observe(svg); }
     drawChart(c);
   }

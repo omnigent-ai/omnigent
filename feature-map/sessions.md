@@ -1742,8 +1742,9 @@ its discoverability.
   its session suggests or evaluates a metric, starts scheduled measurements after
   Go, records regressions and bisect steps, and waits for approval to merge or
   revert. Dismissed metric suggestions free their open slots, and feasibility
-  blockers and connection state are visible. Its template tests cover its page,
-  action contracts and preview.
+  blockers and connection state are visible. **Measure now** requests one
+  measurement while guarding, and **Guard again** resumes a finished sentinel.
+  Its template tests cover its page, action contracts and preview.
   Once a story is built, Data story drops its "How this works" guide. Neither Data
   story nor Where was I has a way back to an earlier look on the page; the space session restores one
   when asked or when a design fails to draw. Their scheduled refreshes (Data story weekly

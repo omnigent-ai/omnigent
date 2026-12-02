@@ -40,6 +40,7 @@ function startSentinel({
   preview = false,
   request,
   createHook,
+  replaceHook,
   resizeObserver = false,
   can = () => true,
 }: {
@@ -57,6 +58,13 @@ function startSentinel({
     options: { id?: string; idempotencyKey?: string },
     create: (value: unknown, options: { id?: string }) => Promise<TemplateDoc>,
   ) => Promise<TemplateDoc>;
+  replaceHook?: (
+    name: string,
+    id: string,
+    value: unknown,
+    options: { ifVersion?: string } | undefined,
+    replace: (id: string, value: unknown) => Promise<TemplateDoc>,
+  ) => Promise<TemplateDoc>;
 } = {}) {
   const { listeners, writes, pages, failing, collection: raw } = recordingCollections();
   const requests: {
@@ -72,6 +80,10 @@ function startSentinel({
       ...inner,
       create: (value: unknown, options: { id?: string; idempotencyKey?: string } = {}) =>
         createHook ? createHook(name, value, options, inner.create) : inner.create(value, options),
+      replace: (id: string, value: unknown, options?: { ifVersion?: string }) =>
+        replaceHook
+          ? replaceHook(name, id, value, options, inner.replace)
+          : inner.replace(id, value),
     };
   };
   const html = resizeObserver
@@ -148,6 +160,7 @@ afterEach(() => {
 describe("Regression sentinel", () => {
   it("registers a bounded revision with declared actions and reference constraints", () => {
     expect(spaceTemplate("regression-sentinel")?.revision).toBe(REGRESSION_SENTINEL_REVISION);
+    expect(REGRESSION_SENTINEL_REVISION.capabilities).not.toContain("sessions.read");
     expect(new TextEncoder().encode(REGRESSION_SENTINEL_HTML).length).toBeLessThanOrEqual(
       1024 * 1024,
     );
@@ -326,31 +339,6 @@ describe("Regression sentinel", () => {
       }),
     );
     await waitFor(() => expect(button("Dismiss")).toBeUndefined());
-  });
-
-  it("shows feasibility and a plan-waiting pill", async () => {
-    const { ready, load } = startSentinel();
-    await waitFor(() => expect(ready()).toBe(true));
-    await load({
-      sentinels: {
-        m1: {
-          ...PLANNED,
-          feasibility: {
-            verdict: "caveats",
-            summary: "The baseline is noisy",
-            checks: ["Check the benchmark again"],
-          },
-        },
-      },
-    });
-    await waitFor(() => expect(document.body.textContent).toContain("Plan waiting for your go"));
-    expect(document.querySelector('[aria-label="Feasibility"]')?.textContent).toContain(
-      "The baseline is noisy",
-    );
-    expect(document.querySelector('[aria-label="Feasibility"]')?.textContent).toContain(
-      "Check the benchmark again",
-    );
-    expect(REGRESSION_SENTINEL_REVISION.capabilities).not.toContain("sessions.read");
   });
 
   it("shows not-feasible blockers and does not send a revision without a revision number", async () => {
@@ -597,6 +585,7 @@ describe("Regression sentinel", () => {
     expect(document.querySelector("#plan-waiting .needs-pill")?.textContent).toContain(
       "Plan waiting for your go",
     );
+    expect(document.querySelector("#plan-card")?.textContent).toContain("Waiting for your go");
     const go = button("Go: start guarding"),
       revise = button("Revise plan"),
       discard = button("Pick a different metric");
@@ -649,7 +638,14 @@ describe("Regression sentinel", () => {
     await waitFor(() => expect(ready()).toBe(true));
     await load({
       sentinels: {
-        m1: { ...PLANNED, feasibility: { verdict: "feasible", checks: ["Tool checked"] } },
+        m1: {
+          ...PLANNED,
+          feasibility: {
+            verdict: "feasible",
+            summary: "The baseline is noisy",
+            checks: ["Tool checked"],
+          },
+        },
       },
     });
     await waitFor(() =>
@@ -657,6 +653,9 @@ describe("Regression sentinel", () => {
     );
     expect(document.querySelector(".checks .icon")?.getAttribute("aria-label")).toBe(
       "Status not recorded",
+    );
+    expect(document.querySelector('[aria-label="Feasibility"]')?.textContent).toContain(
+      "The baseline is noisy",
     );
   });
 
@@ -685,6 +684,101 @@ describe("Regression sentinel", () => {
       expect(document.querySelector("table.data")?.textContent).toContain("70 s"),
     );
     expect(document.querySelector("table.data")?.textContent).toContain("abc");
+  });
+
+  it.each([
+    ["description", "#description", {}],
+    ["feedback", "#feedback", { sentinels: { m1: PLANNED } }],
+    [
+      "task answer",
+      "#resp-t1",
+      { sentinels: { m1: { ...PLANNED, stage: "guarding" } }, tasks: { t1: WAITING } },
+    ],
+  ])(
+    "preserves focus, draft and selection through a poll in %s",
+    async (_label, selector, records) => {
+      const { ready, load, listeners } = startSentinel();
+      await waitFor(() => expect(ready()).toBe(true));
+      await load(records);
+      await waitFor(() => expect(document.querySelector(selector)).not.toBeNull());
+      typeInto(selector, "A draft answer");
+      const before = document.querySelector(selector) as HTMLTextAreaElement;
+      before.focus();
+      before.setSelectionRange(2, 7, "backward");
+      listeners.series?.({ status: "live", items: [], nextCursor: null } as never);
+      await waitFor(() => expect(document.querySelector(selector)).not.toBe(before));
+      const after = document.querySelector(selector) as HTMLTextAreaElement;
+      expect(document.activeElement).toBe(after);
+      expect(after.value).toBe("A draft answer");
+      expect([after.selectionStart, after.selectionEnd, after.selectionDirection]).toEqual([
+        2,
+        7,
+        "backward",
+      ]);
+    },
+  );
+
+  it("does not restore answer focus onto a different question", async () => {
+    const { ready, load, listeners, collection } = startSentinel();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ sentinels: { m1: { ...PLANNED, stage: "guarding" } }, tasks: { t1: WAITING } });
+    await waitFor(() => expect(document.querySelector("#resp-t1")).not.toBeNull());
+    const before = document.querySelector("#resp-t1") as HTMLTextAreaElement;
+    before.focus();
+    const changed = await collection("tasks").replace("t1", {
+      ...WAITING,
+      ask: "Approve another change?",
+      asked_at: "2026-01-01T00:01:00Z",
+    });
+    listeners.tasks?.({ status: "live", items: [changed], nextCursor: null } as never);
+    await waitFor(() => expect(document.body.textContent).toContain("Approve another change?"));
+    expect(document.activeElement).not.toBe(document.querySelector("#resp-t1"));
+  });
+
+  it.each([
+    ["Go: start guarding", "start_guard", "go"],
+    ["Revise plan", "revise_plan", "feedback"],
+  ])("shows and retries only a failed feedback save after %s", async (label, action, kind) => {
+    const { ready, load, failing, requests, collection, listeners } = startSentinel();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ sentinels: { m1: PLANNED } });
+    await waitFor(() => expect(button("Go: start guarding")).toBeDefined());
+    typeInto("#feedback", "Use local runs");
+    failing.sentinels = 1;
+    button(label)?.click();
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Sent, but saving feedback failed"),
+    );
+    const guarding = await collection("sentinels").replace("m1", { ...PLANNED, stage: "guarding" });
+    listeners.sentinels?.({ status: "live", items: [guarding], nextCursor: null } as never);
+    await waitFor(() => expect(button("Measure now")).toBeDefined());
+    expect(document.body.textContent).toContain("Sent, but saving feedback failed");
+    button("Retry")?.click();
+    await waitFor(async () =>
+      expect((await collection("sentinels").get("m1"))?.value).toMatchObject({
+        feedback: [expect.objectContaining({ text: "Use local runs", kind })],
+      }),
+    );
+    expect(requests).toHaveLength(1);
+    expect(requests[0].action).toBe(action);
+  });
+
+  it.each([
+    ["scan_metrics", "Find metrics", "failed", "No metrics available"],
+    ["start_guard", "Go: start guarding", "done", "The plan changed; review it first"],
+  ])("shows the terminal summary for accepted %s", async (action, label, status, summary) => {
+    const { ready, load, progress } = startSentinel();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load(action === "scan_metrics" ? {} : { sentinels: { m1: PLANNED } });
+    await waitFor(() => expect(button(label)).toBeDefined());
+    button(label)?.click();
+    await waitFor(() => expect(progress.length).toBeGreaterThan(1));
+    progress[0]({
+      status: "live",
+      items: [{ id: "a1", action, status, summary: summary + " <img src=x onerror=alert(1)>" }],
+    });
+    await waitFor(() => expect(document.body.textContent).toContain(summary));
+    expect(document.querySelector("main img")).toBeNull();
   });
 
   it("shows the complete measurement plan before Go", async () => {
@@ -899,6 +993,35 @@ describe("Regression sentinel", () => {
     expect((await collection("tasks").get("t1"))?.value).toMatchObject({
       response: { answer_id: "first" },
     });
+  });
+
+  it("keeps a competing answer written between read and replace", async () => {
+    let competing = true;
+    const { ready, load, requests, collection } = startSentinel({
+      replaceHook: async (name, id, value, options, replace) => {
+        if (name === "tasks" && competing) {
+          expect(options).toEqual({ ifVersion: "v1" });
+          competing = false;
+          await replace(id, {
+            ...WAITING,
+            response: { decision: "reject", text: "Already decided", answer_id: "first" },
+          });
+          throw Object.assign(new Error("conflict"), { code: "CONFLICT" });
+        }
+        return replace(id, value);
+      },
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ sentinels: { m1: { ...PLANNED, stage: "guarding" } }, tasks: { t1: WAITING } });
+    await waitFor(() => expect(button("Approve")).toBeDefined());
+    button("Approve")?.click();
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Someone already answered this"),
+    );
+    expect((await collection("tasks").get("t1"))?.value).toMatchObject({
+      response: { answer_id: "first", decision: "reject", text: "Already decided" },
+    });
+    expect(requests).toHaveLength(1);
   });
 
   it("sends a question-bound first answer before writing it", async () => {
