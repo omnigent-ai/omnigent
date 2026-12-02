@@ -125,9 +125,10 @@ def scheduled_trigger_key(scheduled_at: int) -> str:
     return f"schedule:{scheduled_at}"
 
 
-def manual_trigger_key() -> str:
+def manual_trigger_key(authorized_session_id: str | None = None) -> str:
     """A fresh key for one Run now request; each request is its own occurrence."""
-    return f"manual:{uuid.uuid4().hex}"
+    key = f"manual:{uuid.uuid4().hex}"
+    return f"{key}:session:{authorized_session_id}" if authorized_session_id else key
 
 
 _RETRY_TRIGGER_PREFIX = "retry:"
@@ -186,6 +187,13 @@ def retry_trigger_key(trigger_key: str) -> str:
     """
     attempt = retry_attempt(trigger_key) + 1
     return f"{_RETRY_TRIGGER_PREFIX}{attempt}:{original_trigger_key(trigger_key)}"
+
+
+def manual_session_id(trigger_key: str | None) -> str | None:
+    """The authorized session pinned to a manual request, including its retries."""
+    key = original_trigger_key(trigger_key or "")
+    parts = key.split(":")
+    return parts[3] if len(parts) == 4 and parts[0] == "manual" and parts[2] == "session" else None
 
 
 def trigger_kind(trigger_key: str) -> str | None:

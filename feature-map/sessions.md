@@ -423,7 +423,17 @@ the header menu), and each place is a separate entry point.
   session, and **Close** shows the session again. New spaces start on the
   Space page's **New** button (also at `/space/new`): describe one and press
   **Build**, or open a template's **Preview** and press **Use template**; Blank
-  is made in one click. With spaces on, sessions keep this side panel even when
+  is made in one click. Hill climber starts with a target chosen from scanned
+  sessions or entered directly, evaluates feasibility and proposes a plan. The
+  person can revise the plan or approve it with **Go**, then follow the climb,
+  hypotheses and metric series and answer approvals, questions, or blocked tasks
+  in **Waiting on you**. Task-list badges and **Review and approve**, **Answer**,
+  and **Unblock** take the person to the matching controls. A separate
+  **Conversation** card shows the latest three notes or all notes. **See an example climb** shows a read-only example;
+  **Suggest more** and the hypothesis **Add** box propose further ideas. **Pause**
+  stops after the current step; **Resume** continues, **Stop** wraps up with the
+  best result, and **Climb further** continues a finished climb. With spaces on,
+  sessions keep this side panel even when
   `workspace_sidebar_v2` is on, because space tabs and full screen live only in
   it. A space's toolbar renames it in place from its name, and has **Comments**
   (where **Address all** sends the open comments to its session), **Share** (only where
@@ -1706,6 +1716,7 @@ outside the checkout to retain recordings.
 The component tests in `web/src/shell/HeaderConversationMenu.test.tsx` and
 `web/src/components/KeyboardShortcutsDialog.test.tsx` cover Cmd/Ctrl+Alt+A and
 its discoverability.
+
 - **`spaces`:** no browser test drives it. `web/src/shell/AppShell.test.tsx`
   ("space full screen contract") renders the real shell: an in-app open keeps the
   sidebar as it was, a fresh link collapses it. `web/src/spaces/host/spaceSession.test.ts`
@@ -1717,8 +1728,18 @@ its discoverability.
   copied link in a new tab (sidebar collapses). The templates' own buttons send
   actions to the space's session the same way: Data story's **Find stories in my
   work** (before a story exists) and **Refresh data**; `web/src/spaces/templates/*.test.ts`
-  drive them. Once a story is built, Data story drops its "How this works" guide. Neither
-  template has a way back to an earlier look on the page; the space session restores one
+  drive them. Hill climber's preview shows an example with controls off; **Use
+  template** creates a space where a person picks a target, reviews the plan,
+  starts the climb with **Go**, and responds to approvals, questions or blocked
+  tasks with a suggested option or free text. Before starting, **Pick a different
+  target** → **Discard** removes the target and its plan; a not-climbable target
+  can take more context via **Re-evaluate**. When a previously picked suggestion
+  is left without a target, **Offer again** makes it available. **See an example climb** opens sample
+  data; **Suggest more** requests hypotheses and the **Add** box adds the person's
+  idea. **Pause**, **Resume**, **Stop**, and **Climb further** request state changes,
+  including continuing a finished climb. Its template tests cover these actions.
+  Once a story is built, Data story drops its "How this works" guide. Neither Data
+  story nor Where was I has a way back to an earlier look on the page; the space session restores one
   when asked or when a design fails to draw. Their scheduled refreshes (Data story weekly
   on Monday, Where was I daily) come from the space's **⋯** → **Create automation**;
   `web/src/spaces/ui/SpaceToolbar.test.tsx` covers it.
