@@ -74,6 +74,18 @@ def test_upgrade_preserves_rows_and_appends_only_agent_id(db_uri: str, engine: s
 def test_retry_after_failed_version_stamp(
     db_uri: str, engine: sa.Engine, monkeypatch: pytest.MonkeyPatch, direction: str
 ) -> None:
+    with engine.begin() as connection:
+        connection.execute(
+            SqlProjectIdentity.__table__.insert(),
+            {
+                "workspace_id": 0,
+                "project_id": "a" * 32,
+                "id": "b" * 32,
+                "name": "Reviewer",
+                "instructions": "Keep these instructions",
+                "created_at": 1,
+            },
+        )
     upgrading = direction == "upgrade"
     start, target = (_PREVIOUS, _REVISION) if upgrading else (_REVISION, _PREVIOUS)
     _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
@@ -86,6 +98,10 @@ def test_retry_after_failed_version_stamp(
         patch.setattr(HeadMaintainer, "update_to_step", fail_stamp)
         with pytest.raises(RuntimeError, match="version stamp interrupted"):
             _migrate_on_one_connection(engine, target, downgrade=not upgrading)
+    if not upgrading and engine.dialect.name == "sqlite":
+        inspector = sa.inspect(engine)
+        assert "agent_id" in {column["name"] for column in inspector.get_columns(_TABLE)}
+        assert f"_alembic_tmp_{_TABLE}" not in inspector.get_table_names()
     assert _get_current_db_revision(engine) == start
     _migrate_on_one_connection(engine, target, downgrade=not upgrading)
     assert _get_current_db_revision(engine) == target
@@ -93,6 +109,23 @@ def test_retry_after_failed_version_stamp(
         any(column["name"] == "agent_id" for column in sa.inspect(engine).get_columns(_TABLE))
         == upgrading
     )
+
+    if not upgrading:
+        # Model a committed schema change whose version stamp was not saved.
+        with engine.begin() as connection:
+            connection.execute(
+                sa.text(
+                    "UPDATE alembic_version SET version_num = :start WHERE version_num = :target"
+                ),
+                {"start": start, "target": target},
+            )
+        _migrate_on_one_connection(engine, target, downgrade=True)
+        assert _get_current_db_revision(engine) == target
+    columns = SqlProjectIdentity.__table__.c
+    with engine.connect() as connection:
+        assert connection.execute(
+            sa.select(columns.name, columns.instructions, columns.created_at)
+        ).one() == ("Reviewer", "Keep these instructions", 1)
 
 
 def test_sqlite_agent_reference_has_uuid_length_check(db_uri: str, engine: sa.Engine) -> None:
