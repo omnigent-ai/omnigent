@@ -41,10 +41,8 @@ from omnigent.stores.project_store.sqlalchemy_store import (
     project_entity,
 )
 
-#: Settings someone other than the owner may change, given access the caller checked.
-#: Every other key is owner-only, including keys this version doesn't know, so an older
-#: server never lets others write a newer one's owner-only setting. The opt-in
-#: (``enabled``), which creates the Lead that runs as the owner, is never listed here.
+#: Only listed settings are writable by non-owners; unknown keys and ``enabled``
+#: remain owner-only.
 NON_OWNER_SETTINGS: frozenset[str] = frozenset()
 
 
