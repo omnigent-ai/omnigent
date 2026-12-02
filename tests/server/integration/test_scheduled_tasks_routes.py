@@ -3888,14 +3888,20 @@ async def test_session_mode_round_trips_and_a_null_session_starts_a_new_one(
 
 
 async def test_create_can_continue_a_session_the_owner_picked(
-    auth_client: httpx.AsyncClient, db_uri: str
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
 ) -> None:
-    session_id = _owned_session(db_uri)
+    project = await _make_project(auth_client, "Agent project")
+    session_id = _owned_session(db_uri, project_id=project)
+    headers = _agent_headers(db_uri)
+    SqlAlchemyConversationStore(db_uri).set_conversation_project(
+        headers[ORCHESTRATION_SOURCE_HEADER], project
+    )
+    auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
 
     resp = await auth_client.post(
         "/v1/scheduled-tasks",
         json=_create_body(session_mode="continue", session_id=session_id),
-        headers=_headers(),
+        headers=headers,
     )
 
     assert resp.status_code == 200, resp.text
@@ -6211,14 +6217,54 @@ async def test_scoped_agents_cannot_schedule_new_session_automations(
     ]
     assert [task["id"] for task in tasks] == [task_id]
 
-    # A scoped caller can still create an automation bound to its project's session.
-    continued = await auth_client.post(
-        "/v1/scheduled-tasks",
-        json=_create_body(session_mode="continue", session_id=target),
-        headers=headers,
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize("phase", ["unchanged", "request", "claim"])
+async def test_manual_agent_runs_preserve_the_authorized_target(
+    auth_app, auth_client, db_uri, monkeypatch, phase
+):
+    project = await _make_project(auth_client, "Agent project")
+    headers = _agent_headers(db_uri)
+    SqlAlchemyConversationStore(db_uri).set_conversation_project(
+        headers[ORCHESTRATION_SOURCE_HEADER], project
     )
-    assert continued.status_code == 200, continued.text
-    assert continued.json()["session_id"] == target
+    target = _owned_session(db_uri, project_id=project)
+    replacement = _owned_session(db_uri)
+    task_id = await _create_task(auth_client, session_mode="continue", session_id=target)
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    scheduler = auth_app.state.scheduled_task_scheduler
+    store = auth_app.state.scheduled_task_store
+    run_now = scheduler.run_now
+
+    async def request(task, **kwargs):
+        assert kwargs == {"authorized_session_id": target}
+        if phase == "request":
+            store.update(task_id, session_id=replacement)
+        return await run_now(task, **kwargs)
+
+    monkeypatch.setattr(scheduler, "run_now", request)
+    async with scheduler._poll_lock:
+        response = await auth_client.post(f"/v1/scheduled-tasks/{task_id}/run", headers=headers)
+        if phase == "request":
+            assert response.status_code == 409, response.text
+            assert store.list_pending_runs() == []
+        else:
+            assert response.status_code == 202, response.text
+            run = store.get_run(response.json()["run_id"])
+            if phase == "claim":
+                store.update(task_id, session_id=replacement)
+                assert (
+                    store.claim_pending_run(run, now=run.scheduled_at + 1, lease_seconds=60)
+                    is None
+                )
+                assert store.get_run(run.id).error_code == "authorized_session_changed"
+            else:
+                snapshot, _ = store.claim_pending_run(
+                    run, now=run.scheduled_at + 1, lease_seconds=60
+                )
+                assert snapshot.session_id == target
 
 
 @_SHARING
