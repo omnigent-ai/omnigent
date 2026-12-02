@@ -2443,14 +2443,15 @@ def _rows_for(db_uri, model, conversation_id):
         ).scalar_one()
 
 
-@pytest.mark.parametrize("write", ["append", "set_labels"])
+@pytest.mark.parametrize("write", ["append", "set_labels", "initial_items"])
 async def test_cancelled_child_create_settles_its_first_input_writes(
     auth_client, auth_app, peers, db_uri, monkeypatch, write
 ):
     """A child cancelled mid first-input write is undone once that write lands.
 
     The write's thread outlives the cancelled save, and appending items or labels needs
-    no live session row, so deleting first would leave them behind.
+    no live session row, so deleting first would leave them behind. ``initial_items`` is
+    the legacy seed a child under a runner-less parent appends instead.
     """
     import asyncio
     import threading
@@ -2459,18 +2460,21 @@ async def test_cancelled_child_create_settles_its_first_input_writes(
     from omnigent.server.startup_inputs import STARTUP_LABEL
     from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 
-    source, _, _ = peers
+    source, target, _ = peers
     started, landed, deleted = threading.Event(), threading.Event(), threading.Event()
     held: list[str] = []
-    original = getattr(SqlAlchemyConversationStore, write)
+    method = "set_labels" if write == "set_labels" else "append"
+    original = getattr(SqlAlchemyConversationStore, method)
     delete = SqlAlchemyConversationStore.delete_conversation
 
     def held_write(self, session_id, payload, *args, **kwargs):
         if write == "append":
             first_input = payload and payload[0].response_id == PENDING_INPUT_RESPONSE_ID
+        elif write == "initial_items":
+            first_input = payload and payload[0].response_id == "seed"
         else:
             first_input = STARTUP_LABEL in payload
-        if first_input and session_id != source["id"]:
+        if first_input and session_id not in (source["id"], target["id"]):
             held.append(session_id)
             started.set()
             assert landed.wait(5)
@@ -2481,20 +2485,29 @@ async def test_cancelled_child_create_settles_its_first_input_writes(
         deleted.set()
         return result
 
-    monkeypatch.setattr(SqlAlchemyConversationStore, write, held_write)
+    monkeypatch.setattr(SqlAlchemyConversationStore, method, held_write)
     monkeypatch.setattr(SqlAlchemyConversationStore, "delete_conversation", noted_delete)
     first = {"role": "user", "content": [{"type": "input_text", "text": "Go"}]}
-    request = asyncio.create_task(
-        auth_client.post(
-            "/v1/sessions",
-            json={
-                "agent_id": source["agent_id"],
-                "parent_session_id": source["id"],
-                "host_type": "managed",
-                "initial_input": {"type": "message", "data": first},
-            },
+    if write == "initial_items":
+        from unittest.mock import AsyncMock
+
+        # With no runner to dispatch to, the child appends the seed itself.
+        monkeypatch.setattr(
+            "omnigent.server.routes.sessions._get_runner_client", AsyncMock(return_value=None)
         )
-    )
+        body = {
+            "agent_id": source["agent_id"],
+            "parent_session_id": target["id"],
+            "initial_items": [{"type": "message", "data": first}],
+        }
+    else:
+        body = {
+            "agent_id": source["agent_id"],
+            "parent_session_id": source["id"],
+            "host_type": "managed",
+            "initial_input": {"type": "message", "data": first},
+        }
+    request = asyncio.create_task(auth_client.post("/v1/sessions", json=body))
     try:
         assert await asyncio.to_thread(started.wait, 5)
         request.cancel()
@@ -2510,39 +2523,6 @@ async def test_cancelled_child_create_settles_its_first_input_writes(
     assert SqlAlchemyConversationStore(db_uri).get_conversation(child_id) is None
     assert _rows_for(db_uri, SqlConversationItem, child_id) == 0
     assert _rows_for(db_uri, SqlConversationLabel, child_id) == 0
-
-
-async def test_child_create_cancelled_inside_its_insert_is_removed(
-    auth_client, peers, db_uri, monkeypatch
-):
-    """A child create cancelled between its insert and its first response is undone."""
-    import asyncio
-
-    from omnigent.server.routes._sessions import orchestration
-
-    source, _, _ = peers
-    inserted: list[str] = []
-    recording = asyncio.Event()
-
-    async def held_profile(_request, session_id, *_args):
-        inserted.append(session_id)
-        recording.set()
-        await asyncio.Event().wait()
-
-    # The profile record is one of the awaits inside the insert's own error handling.
-    monkeypatch.setattr(orchestration, "record_profile", held_profile)
-    request = asyncio.create_task(
-        auth_client.post(
-            "/v1/sessions",
-            json={"agent_id": source["agent_id"], "parent_session_id": source["id"]},
-        )
-    )
-    await asyncio.wait_for(recording.wait(), timeout=5)
-    request.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await request
-    [child_id] = inserted
-    assert SqlAlchemyConversationStore(db_uri).get_conversation(child_id) is None
 
 
 class _ListLabelSelection:

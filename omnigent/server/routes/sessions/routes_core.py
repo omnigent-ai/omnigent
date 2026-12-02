@@ -69,7 +69,7 @@ from omnigent.harnesses.codex_native.side_chat import EFFORT_RESET_LABEL, is_sid
 from omnigent.harnesses.codex_native.timeouts import (
     SETTINGS_FORWARD_TIMEOUT_SECONDS as _CODEX_SETTINGS_FORWARD_TIMEOUT_S,
 )
-from omnigent.inner._subprocess_lifecycle import await_cleanup_task
+from omnigent.inner._subprocess_lifecycle import await_cleanup_task, to_thread_joined
 from omnigent.models.model_override import validate_model_override
 from omnigent.native._native_supersession import supersession_notice_text
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
@@ -700,8 +700,6 @@ class _UnreturnedCreate:
     remove_worktree: Callable[[], Awaitable[None]] | None = None
     # Whether the create set the session's terminal spin-up flag.
     terminal_pending: bool = False
-    # Waits for the session's started first-input writes, when a startup store is set.
-    settle_inputs: Callable[[str], Awaitable[None]] | None = None
 
     def persisted(
         self,
@@ -894,10 +892,6 @@ def register_core_routes(
         session_id = unreturned.session_id
         steps: list[tuple[str, Callable[[], Awaitable[None]]]] = []
         if session_id is not None:
-            # Writes the stopped create left running land before the undo.
-            await asyncio.gather(*_move_writes.get(session_id, ()), return_exceptions=True)
-            if unreturned.settle_inputs is not None:
-                await unreturned.settle_inputs(session_id)
             if unreturned.terminal_pending:
                 # Otherwise the flag stays set for a session that no longer exists.
                 _publish_terminal_pending(session_id, False)
@@ -1273,7 +1267,7 @@ def register_core_routes(
             f"{MANAGED_REPO_LABEL_KEY}."
         )
 
-    # Store writes a move or create started, per session, until they land; a rollback
+    # Store writes a move started, per session, until they land; a rollback
     # waits for them so a write that outlives its cancelled request isn't missed.
     _move_writes: dict[str, set[asyncio.Future[Any]]] = {}
     # Rollbacks finishing after their request was cancelled.
@@ -1283,12 +1277,12 @@ def register_core_routes(
         session_id: str, call: Callable[..., Any], *args: Any, **kwargs: Any
     ) -> Any:
         """
-        Run a store write for a move or create in a thread that survives its cancellation.
+        Run a store write for a move in a thread that survives the request's cancellation.
 
         A cancelled ``asyncio.to_thread`` await still lets the thread commit, so
         the write is tracked until it lands for the rollback to wait on.
 
-        :param session_id: The session being moved or created.
+        :param session_id: The session being moved.
         :param call: The store method, e.g. ``conversation_store.set_labels``.
         :returns: What *call* returned.
         """
@@ -1932,8 +1926,6 @@ def register_core_routes(
         async with _create_undone_on_failure(
             undo_cancelled=body.parent_session_id is not None
         ) as unreturned:
-            startup = getattr(request.app.state, "startup_inputs", None)
-            unreturned.settle_inputs = startup.settle if startup is not None else None
             resp, conv, resolved_body = await _create_session_from_existing_agent(
                 conversation_store,
                 agent_store,
@@ -2041,12 +2033,11 @@ def register_core_routes(
             # POST /v1/hosts/{host_id}/runners via resolve_host_launch)
             # sees the grant.
             if permission_store is not None and user_id is not None:
-                # Tracked, so an undo after a cancellation waits for the grant to land.
+                # Joined, so a create undone after a cancellation deletes the grant too.
                 with creation_stage("create_identity_ms"):
-                    await _settled_write(resp.id, permission_store.ensure_user, user_id)
+                    await to_thread_joined(permission_store.ensure_user, user_id)
                 with creation_stage("create_acl_ms"):
-                    grant = await _settled_write(
-                        resp.id,
+                    grant = await to_thread_joined(
                         permission_store.grant,
                         user_id,
                         resp.id,
@@ -2458,8 +2449,6 @@ def register_core_routes(
                 undo_cancelled=parsed_metadata.parent_session_id is not None
             ) as unreturned:
                 unreturned.remove_worktree = remove_created_worktree
-                startup = getattr(request.app.state, "startup_inputs", None)
-                unreturned.settle_inputs = startup.settle if startup is not None else None
                 insert = asyncio.ensure_future(
                     asyncio.to_thread(
                         _create_session_from_bundle,
@@ -2532,18 +2521,12 @@ def register_core_routes(
                 # the just-persisted session unowned and thus invisible to the
                 # caller. Push to the caller's other open tabs, too.
                 if permission_store is not None and user_id is not None:
-                    # Tracked, so an undo after a cancellation waits for the grant to land.
+                    # Joined, so a create undone after a cancellation deletes the grant too.
                     with creation_stage("create_identity_ms"):
-                        await _settled_write(
-                            result.session_id, permission_store.ensure_user, user_id
-                        )
+                        await to_thread_joined(permission_store.ensure_user, user_id)
                     with creation_stage("create_acl_ms"):
-                        await _settled_write(
-                            result.session_id,
-                            permission_store.grant,
-                            user_id,
-                            result.session_id,
-                            LEVEL_OWNER,
+                        await to_thread_joined(
+                            permission_store.grant, user_id, result.session_id, LEVEL_OWNER
                         )
                 await _accept_initial_input(
                     request, result.session_id, parsed_metadata.initial_input, user_id

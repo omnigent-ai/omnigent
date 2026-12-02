@@ -149,10 +149,26 @@ async def await_cleanup_task(task: asyncio.Task[Any]) -> None:  # type: ignore[e
     task.result()
 
 
+async def to_thread_joined[T](func: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
+    """Run *func* in a thread; if the caller is cancelled first, let the thread finish.
+
+    A cancelled ``asyncio.to_thread`` await leaves its thread running, so work that
+    undoes the caller's effects must not start until that thread has finished.
+    """
+    task = asyncio.ensure_future(asyncio.to_thread(func, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with contextlib.suppress(Exception):
+            await await_cleanup_task(task)
+        raise
+
+
 __all__ = [
     "await_cleanup_task",
     "close_anyio_subprocess_transport",
     "close_subprocess_transport",
     "terminate_direct_subprocess",
     "terminate_subprocess",
+    "to_thread_joined",
 ]

@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 from typing import Any
 
 from fastapi import Request
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.inner._subprocess_lifecycle import await_cleanup_task
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.stores import ConversationStore
 
 _logger = logging.getLogger(__name__)
@@ -83,19 +82,11 @@ async def record_profile(
     conversation_store: ConversationStore,
 ) -> None:
     if snapshot is not None:
-        bind = asyncio.ensure_future(
-            asyncio.to_thread(
+        try:
+            # Joined, so a create undone after a cancellation deletes its labels too.
+            await to_thread_joined(
                 request.app.state.sandbox_profiles.bind_session, session_id, snapshot
             )
-        )
-        try:
-            await asyncio.shield(bind)
-        except asyncio.CancelledError:
-            # A cancelled await leaves the binding's thread running. Let it land, so a
-            # create undone after the cancellation deletes its profile labels too.
-            with contextlib.suppress(Exception):
-                await await_cleanup_task(bind)
-            raise
         except Exception:
             try:
                 await conversation_store.delete_conversation(session_id)
