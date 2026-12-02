@@ -81,7 +81,7 @@ class _Run:
         self.stopped = self.stopped or self._monotonic() >= self._deadline
         return self.stopped
 
-    def batch(self, work: Callable[[], int]) -> int:
+    def batch(self, work: Callable[[], int], *, state: dict[str, Any] | None = None) -> int:
         """Run one batch unless the run has stopped; returns its row count, 0 once stopped."""
         if self.out_of_time():
             return 0
@@ -91,7 +91,18 @@ class _Run:
         if self._monotonic() - started > self._pacing.slow_batch_seconds:
             _logger.info("Ending a beta %s run early after a slow batch", self._lease)
             self.stopped = True
-        elif self.renew() is not None and count >= beta_store.DELETE_BATCH:
+        if (
+            self.renew(state) is not None
+            and not self.stopped
+            and (
+                count >= beta_store.DELETE_BATCH
+                or (
+                    state is not None
+                    and state.get("step") == 0
+                    and not state.get("documents_complete")
+                )
+            )
+        ):
             self._sleep(self._pacing.pause_seconds)
         return count
 
@@ -112,15 +123,30 @@ def run_purge(
     :param holder: This worker's identity, unique per process, e.g. ``"host:pid"``.
     """
     run = _Run(store, "purge", holder, pacing, monotonic, sleep)
-    if run.renew() is None:
+    state = run.renew()
+    if state is None:
         return 0
+    steps = store.purge_steps(state)
+    index = state.get("step", 0)
+    if type(index) is not int or not 0 <= index < len(steps):
+        index = 0
+    state["step"] = index
     try:
-        for step in store.purge_steps():
-            while run.batch(step) >= beta_store.DELETE_BATCH:
-                pass
+        while index < len(steps) and not run.stopped:
+            count = run.batch(steps[index], state=state)
+            if run.stopped:
+                break
+            more = (
+                not state.get("documents_complete")
+                if index == 0
+                else count >= beta_store.DELETE_BATCH
+            )
+            if not more:
+                index += 1
+                state["step"] = index
+                run.renew(state)
     finally:
-        # A purge has no cursor to retain, even when its run stops early.
-        run.finish(completed=True)
+        run.finish(completed=index == len(steps) and not run.stopped)
     return run.deleted
 
 
