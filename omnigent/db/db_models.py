@@ -1205,11 +1205,21 @@ class SqlProjectTicketSession(OmnigentBase):
     # Unix epoch seconds.
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
-    __table_args__ = sqlite_value_checks(
-        "project_ticket_sessions",
-        binary_bytes={"involvement": PROJECT_TICKET_SESSION_INVOLVEMENT_MAX_STORED_BYTES},
-        uuids=("project_id", "ticket_id", "session_id"),
-        integers=("workspace_id", "created_at"),
+    __table_args__ = (
+        Index(
+            "ix_project_ticket_sessions_created",
+            "workspace_id",
+            "project_id",
+            "ticket_id",
+            "created_at",
+            "session_id",
+        ),
+        *sqlite_value_checks(
+            "project_ticket_sessions",
+            binary_bytes={"involvement": PROJECT_TICKET_SESSION_INVOLVEMENT_MAX_STORED_BYTES},
+            uuids=("project_id", "ticket_id", "session_id"),
+            integers=("workspace_id", "created_at"),
+        ),
     )
 
 
