@@ -420,16 +420,15 @@ describe("the header's freshness mark", () => {
     expect(view.container.querySelector("[data-pull-request-freshness]")).toBeNull();
   });
 
-  it("says Changes is updating to the latest push while it shows the previous push's", () => {
+  it("says Changes is updating to the latest push until it shows it", () => {
     updatingToLatestPush = true;
-    render(<Harness />);
+    const view = render(<Harness />);
     const status = screen.getByRole("status");
     expect(status).toHaveTextContent("Updating to the latest push…");
     expect(status.closest('[data-header-part="actions"]')).not.toBeNull();
-  });
 
-  it("says nothing about a push once Changes shows the latest one", () => {
-    render(<Harness />);
+    updatingToLatestPush = false;
+    view.rerender(<Harness />);
     expect(screen.queryByText("Updating to the latest push…")).toBeNull();
   });
 });

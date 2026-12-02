@@ -546,6 +546,7 @@ import type { ReviewThreadContext } from "./PullRequestReviewThread";
 import { usePullRequestListCounts } from "@/store/pullRequestListCounts";
 import { PullRequestListPage } from "@/pullRequestList/PullRequestListPage";
 import { AttachPullRequestDialog } from "../../shell/AttachPullRequestDialog";
+import { parsePatchFiles } from "@pierre/diffs";
 import {
   fetchPullRequestFileContents,
   pullRequestChangedFilesQueryOptions,
@@ -3394,19 +3395,38 @@ describe("on the new pull request page", () => {
       const canCreate = () => (sharedReview.props!.context as ReviewThreadContext).canCreate;
 
       it("starts no conversation on the previous push's lines once only the latest patch answered", async () => {
+        // Each push's patch parses to its own files, so the review shows which patch it draws.
+        vi.mocked(parsePatchFiles).mockImplementation(
+          (patch: string) =>
+            [
+              {
+                files:
+                  patch === "SECOND PATCH"
+                    ? [{ name: "added.py" }, { name: "other.py" }]
+                    : [{ name: "old.py" }],
+              },
+            ] as never,
+        );
+        const drawnPatch = () => [
+          ...(sharedReview.props!.filesByPath as Map<string, unknown>).keys(),
+        ];
         const view = await pushWhileOpen(async () => {
           await screen.findByTestId("shared-review");
           await waitFor(() => expect(canCreate()).toBe(true));
         });
         await waitFor(() => expect(sharedReview.props).toMatchObject({ outdated: true }));
         // The latest patch's head matches the PR's, but the review still draws the previous push.
+        expect(drawnPatch()).toEqual(["old.py"]);
         land(view, { patch: true });
         expect(sharedReview.props).toMatchObject({ outdated: true, revision: first });
+        // The latest patch has answered, but the review still draws the previous one.
+        expect(drawnPatch()).toEqual(["old.py"]);
         expect(canCreate()).toBe(false);
         expect(sharedReview.props!.context).toMatchObject({ waitingForLatestPush: true });
 
         land(view, { files: true });
         await waitFor(() => expect(sharedReview.props).toMatchObject({ outdated: false }));
+        expect(drawnPatch()).toEqual(["added.py", "other.py"]);
         await waitFor(() => expect(canCreate()).toBe(true));
       });
 
