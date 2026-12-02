@@ -58,7 +58,13 @@ _ensure-omnidev:
     fi
     if command -v omnidev >/dev/null 2>&1 && [ "$(reported_id)" = "$source_id" ]; then exit 0; fi
     echo "omnidev is missing or was built from other source (an older version or another checkout); reinstalling…"
-    OMNIDEV_SOURCE_ID=$source_id just _install-omnidev
+    if ! OMNIDEV_SOURCE_ID=$source_id just _install-omnidev; then
+        # Offline, an old toolchain or a broken build: keep a working setup rather than block `just dev`.
+        if ! command -v omnidev >/dev/null 2>&1; then exit 1; fi
+        echo "warning: could not rebuild omnidev (see the cargo output above); running the installed one," \
+            "which may be stale" >&2
+        exit 0
+    fi
     hash -r  # the check above may have cached the path of an older omnidev
     if [ "$(reported_id)" != "$source_id" ]; then
         if binary=$(command -v omnidev); then
