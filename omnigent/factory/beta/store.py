@@ -37,6 +37,7 @@ from typing import Any, Generic, TypeVar
 from sqlalchemy import LargeBinary, delete, select, tuple_, type_coerce, update
 from sqlalchemy.exc import IntegrityError, StatementError
 from sqlalchemy.orm import Session
+from zstandard import ZstdError
 
 from omnigent.db.beta_factory_models import (
     BETA_FACTORY_DOC_KEY_MAX_BYTES,
@@ -267,7 +268,7 @@ def _opened(stored: bytes) -> dict[str, Any] | None:
     """The stored payload, or ``None`` when it isn't a readable versioned payload."""
     try:
         payload = open_envelope(stored)
-    except ValueError:
+    except (ValueError, ZstdError):
         return None
     return payload if isinstance(payload, dict) and type(payload.get("v")) is int else None
 
