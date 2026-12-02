@@ -94,7 +94,8 @@ def test_retention_and_eviction_plans_use_ordered_indexes(engine: Engine, worklo
                     {
                         "workspace_id": 7,
                         "project_id": "a" * 32,
-                        "stream": index % 5,
+                        # A quiet stream must not scan other streams' expired rows.
+                        "stream": 2 if index >= 990 else 0,
                         "day": index,
                         "id": f"{index + 1:032x}",
                         "payload": {"v": 1},
