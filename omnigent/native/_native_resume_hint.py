@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import os
-import shlex
 
 import click
+
+from omnigent.command_text import join_command, split_command
 
 _RESUME_COMMAND_PREFIX_ENV_VAR = "OMNIGENT_RESUME_COMMAND_PREFIX"
 
@@ -34,18 +35,18 @@ def format_native_resume_command(
     prefix = os.environ.get(_RESUME_COMMAND_PREFIX_ENV_VAR)
     if prefix:
         try:
-            prefix_parts = shlex.split(prefix)
+            prefix_parts = split_command(prefix, consumer="terminal")
         except ValueError:
             prefix_parts = []
         if prefix_parts:
             parts = [*prefix_parts, native_command, "--resume", session_id]
-            return " ".join(shlex.quote(part) for part in parts)
+            return join_command(parts, consumer="terminal")
 
     parts = ["omnigent", native_command]
     if server is not None:
         parts.extend(["--server", server])
     parts.extend(["--resume", session_id])
-    return " ".join(shlex.quote(part) for part in parts)
+    return join_command(parts, consumer="terminal")
 
 
 def echo_native_resume_hint(
