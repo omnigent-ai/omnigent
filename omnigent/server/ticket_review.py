@@ -152,7 +152,7 @@ def approval_can_be_superseded(
     if stage_id is None or stage_id not in stage_ids:
         return False
     position = stage_ids.index(stage_id)
-    if review_stage in stage_ids:
+    if review_stage is not None and review_stage in stage_ids:
         return position <= stage_ids.index(review_stage)
     return position < len(stage_ids) - 2
 
