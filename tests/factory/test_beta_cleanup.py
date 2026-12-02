@@ -13,7 +13,13 @@ from omnigent.db.db_models import workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import cleanup, kinds
 from omnigent.factory.beta.kinds import Scope
-from omnigent.factory.beta.store import WORKSPACE_SCOPE, SqlAlchemyBetaFactoryStore, user_scope
+from omnigent.factory.beta.store import (
+    WORKSPACE_SCOPE,
+    Claimed,
+    SqlAlchemyBetaFactoryStore,
+    paired_kinds,
+    user_scope,
+)
 
 ALICE = "alice@example.com"
 
@@ -32,21 +38,23 @@ def _rows(db_uri: str, model: type, scope_id: str) -> int:
 
 
 def _write_everything(store: SqlAlchemyBetaFactoryStore, project: str, channel: str) -> None:
-    """One document of every kind, an event of every stream and an item of every queue."""
+    """One document of every kind, an event of every stream and an item of every queue.
+
+    Each owned kind is written with its owner, through the paired write; *channel* is
+    the owned document's key.
+    """
     scopes = {
         Scope.PROJECT: project,
         Scope.USER: user_scope(ALICE),
         Scope.WORKSPACE: WORKSPACE_SCOPE,
     }
-    # The fields the Slack channel cleaner follows: binding to channel, channel to project.
-    payloads = {
-        "slack_binding": {"v": 1, "channel_id": channel},
-        "slack_channel": {"v": 1, "project_id": project},
-    }
     for name, kind in kinds.DOC_KINDS.items():
-        key = channel if name == "slack_channel" else kind.key.example()
-        payload = payloads.get(name, {"v": 1})
-        assert store.put_doc(scopes[kind.scope], name, key, payload) is True
+        if (owner := kind.owned_by) is not None:
+            key = kinds.DOC_KINDS[owner.kind].key.example()
+            payload = {"v": 1, owner.key_field: channel}
+            assert store.put_with_reverse_doc(project, owner.kind, key, payload, reverse_kind=name)
+        elif name not in paired_kinds():
+            assert store.put_doc(scopes[kind.scope], name, kind.key.example(), {"v": 1}) is True
     for stream in kinds.EVENT_STREAMS:
         assert store.append_events(project, stream, [{"v": 1}]) == 1
     for queue in kinds.QUEUES:
@@ -59,10 +67,14 @@ def test_a_project_delete_leaves_nothing_of_any_kind_or_stream(
     project, other = uuid.uuid4().hex, uuid.uuid4().hex
     _write_everything(store, project, "C0PROJECT")
     _write_everything(store, other, "C0OTHER")
-    # A binding whose channel another project has claimed since leaves that claim.
+    # A binding whose channel another project has claimed since leaves that claim. The
+    # other project could take it over because this one has no projects row.
     taken = "C0TAKEN"
-    store.put_doc(project, "slack_binding", kinds.ID.example[::-1], {"v": 1, "channel_id": taken})
-    store.put_doc(WORKSPACE_SCOPE, "slack_channel", taken, {"v": 1, "project_id": other})
+    for owner, binding in ((project, kinds.ID.example[::-1]), (other, uuid.uuid4().hex)):
+        payload = {"v": 1, "channel_id": taken}
+        store.put_with_reverse_doc(
+            owner, "slack_binding", binding, payload, reverse_kind="slack_channel"
+        )
 
     assert cleanup.delete_project(store, project, max_batches=50) is True
 
@@ -70,8 +82,12 @@ def test_a_project_delete_leaves_nothing_of_any_kind_or_stream(
     assert _rows(db_uri, SqlBetaFactoryEvent, project) == 0
     claims = {doc.key for doc in store.list_docs(WORKSPACE_SCOPE, "slack_channel").items}
     assert claims == {"C0OTHER", taken}
-    # Each removed claim also left the workspace's counters, so it frees its place.
-    assert store.put_doc(WORKSPACE_SCOPE, "slack_channel", "C0PROJECT", {"v": 1}) is True
+    # The removed claim is gone, not left behind: another project claims the channel afresh.
+    payload = {"v": 1, "channel_id": "C0PROJECT"}
+    claimed = store.put_with_reverse_doc(
+        other, "slack_binding", uuid.uuid4().hex, payload, reverse_kind="slack_channel"
+    )
+    assert claimed == Claimed(took_over=False)
     # Kinds kept outside the project expire on their own.
     for name, kind in kinds.DOC_KINDS.items():
         if kind.scope is Scope.USER:

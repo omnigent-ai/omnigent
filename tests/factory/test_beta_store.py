@@ -34,6 +34,7 @@ from omnigent.factory.beta.store import (
     SqlAlchemyBetaFactoryStore,
     day_of,
     is_reserved_scope,
+    paired_kinds,
     user_scope,
 )
 from tests.db.test_migration_beta_factory_tables import _imported_modules
@@ -169,6 +170,10 @@ def test_every_kind_refuses_free_text_keys_on_writes_and_reads(
             with pytest.raises(BetaStoreError, match="has the form") as refused:
                 call()
             assert text not in str(refused.value)
+        if name in paired_kinds():
+            # Only the paired writes change these; reads take the same keys.
+            assert store.get_doc(scope, name, kind.key.example()) is None
+            continue
         assert store.put_doc(scope, name, kind.key.example(), {"v": 1}) is True
         assert store.get_doc(scope, name, kind.key.example()) is not None
     with pytest.raises(BetaStoreError, match="prefix"):

@@ -303,6 +303,30 @@ def _doc_kind(name: str, scope_id: str) -> DocKind:
     return spec
 
 
+def paired_kinds() -> frozenset[str]:
+    """Both kinds of every ``owned_by`` pair in the registry: each owner kind, and the
+    workspace-scope kind it owns.
+
+    Only the paired writes and the project-delete cleaner change these documents, so
+    neither side of a pair is ever written or deleted without the other.
+    """
+    return frozenset(
+        name
+        for owned, kind in DOC_KINDS.items()
+        if kind.owned_by is not None
+        for name in (owned, kind.owned_by.kind)
+    )
+
+
+def _refuse_paired(kind: str) -> None:
+    """Refuse a plain write or delete of a kind from an ``owned_by`` pair."""
+    if kind in paired_kinds():
+        raise BetaStoreError(
+            f"{kind} documents are written and deleted only together with the documents "
+            "they're paired with"
+        )
+
+
 def _reverse_kinds(kind: str, project: str, reverse_kind: str) -> _Reverse:
     """*kind* under *project*, with the workspace-scope *reverse_kind* it owns."""
     source, reverse = _doc_kind(kind, project), _doc_kind(reverse_kind, WORKSPACE_SCOPE)
@@ -463,7 +487,8 @@ class SqlAlchemyBetaFactoryStore:
     def put_doc(self, project_id: str, kind: str, key: str, payload: dict[str, Any]) -> bool:
         """Write a document, replacing one with the same key; ``False`` when gated off.
 
-        A new key counts toward its kind's cap and :data:`PROJECT_DOC_CAP`.
+        A new key counts toward its kind's cap and :data:`PROJECT_DOC_CAP`. A kind from
+        an ``owned_by`` pair is refused; :meth:`put_with_reverse_doc` writes it.
 
         :raises BetaRateLimitError: When this pod's rate for (project, kind) is spent.
         :raises BetaCapError: When a new key would pass a cap. Don't retry it in a loop.
@@ -472,6 +497,7 @@ class SqlAlchemyBetaFactoryStore:
         project = _project(project_id)
         spec = _doc_kind(kind, project)
         raw_key = _key(spec, key)
+        _refuse_paired(kind)
         _require_version(payload)
         if not self._gate(project):
             return False
@@ -545,13 +571,15 @@ class SqlAlchemyBetaFactoryStore:
         return Page(docs, page[-1].doc_key.hex() if len(rows) > limit else None)
 
     def delete_doc(self, project_id: str, kind: str, key: str) -> bool:
-        """Delete a document, freeing its place under the caps.
+        """Delete a document, freeing its place under the caps. A kind from an
+        ``owned_by`` pair is refused; :meth:`delete_with_reverse_doc` deletes it.
 
         :returns: Whether it existed; ``False`` when gated off.
         """
         project = _project(project_id)
         spec = _doc_kind(kind, project)
         raw_key = _key(spec, key)
+        _refuse_paired(kind)
         if not self._gate(project):
             return False
         workspace = current_workspace_id()

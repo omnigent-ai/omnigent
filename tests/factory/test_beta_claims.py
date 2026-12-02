@@ -13,7 +13,7 @@ from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
 from omnigent.db.db_models import SqlProject
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import cleanup, kinds
-from omnigent.factory.beta.kinds import COUNTER_KIND_CODE
+from omnigent.factory.beta.kinds import COUNTER_KIND_CODE, DocKind, OwnedBy, Scope
 from omnigent.factory.beta.store import (
     WORKSPACE_SCOPE,
     BetaCapError,
@@ -21,7 +21,9 @@ from omnigent.factory.beta.store import (
     BetaStoreError,
     Claimed,
     SqlAlchemyBetaFactoryStore,
+    paired_kinds,
 )
+from tests.factory.conftest import TEST_KEY
 from tests.factory.test_beta_store import _statements
 
 BINDING, CLAIM = "slack_binding", "slack_channel"
@@ -44,9 +46,13 @@ def _claims(store: SqlAlchemyBetaFactoryStore) -> dict[str, dict[str, Any]]:
     return {doc.key: doc.payload for doc in store.list_docs(WORKSPACE_SCOPE, CLAIM).items}
 
 
+def _code(kind: str) -> int:
+    return kinds.DOC_KINDS[kind].code
+
+
 def _counted(db_uri: str, scope: str, kind: str) -> int:
     """The store's own count of *scope*'s *kind* documents."""
-    key = kinds.DOC_KINDS[kind].code.to_bytes(2, "big")
+    key = _code(kind).to_bytes(2, "big")
     docs = SqlBetaFactoryDoc
     stmt = sa.select(docs.payload).where(
         docs.project_id == scope, docs.kind == COUNTER_KIND_CODE, docs.doc_key == key
@@ -137,11 +143,53 @@ def test_a_claim_is_taken_over_only_once_its_holder_is_gone(
     assert _claims(store)["C0SHARED"]["project_id"] == taker
 
     # A claim whose binding was lost, with its project still there, is taken over too.
-    lost = uuid.uuid4().hex
-    _link(store, other, lost, "C0LOST")
-    assert store.delete_doc(other, BINDING, lost) is True
+    _link(store, other, uuid.uuid4().hex, "C0LOST")
+    lost = (SqlBetaFactoryDoc.project_id == other) & (SqlBetaFactoryDoc.kind == _code(BINDING))
+    with get_or_create_engine(db_uri).begin() as connection:
+        assert connection.execute(sa.delete(SqlBetaFactoryDoc).where(lost)).rowcount == 1
     assert _link(store, taker, uuid.uuid4().hex, "C0LOST") == Claimed(took_over=True)
     assert _claims(store)["C0LOST"]["project_id"] == taker
+
+
+def test_plain_writes_refuse_both_kinds_of_every_owned_pair(
+    store: SqlAlchemyBetaFactoryStore, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pairs come from the registry, so a pair added later is refused the same way."""
+    owner = DocKind(code=905, cap=5, key=TEST_KEY)
+    owned = DocKind(
+        code=906,
+        cap=5,
+        key=TEST_KEY,
+        scope=Scope.WORKSPACE,
+        owned_by=OwnedBy("pair_owner", "target"),
+    )
+    monkeypatch.setitem(kinds.DOC_KINDS, "pair_owner", owner)
+    monkeypatch.setitem(kinds.DOC_KINDS, "pair_owned", owned)
+    paired = paired_kinds()
+    assert {BINDING, CLAIM, "pair_owner", "pair_owned"} <= paired
+    assert not {"note", "ws_note", "mandate_proposal"} & paired
+    scopes = {Scope.PROJECT: project, Scope.WORKSPACE: WORKSPACE_SCOPE}
+    for name in paired:
+        kind = kinds.DOC_KINDS[name]
+        scope, key = scopes[kind.scope], kind.key.example()
+        with pytest.raises(BetaStoreError, match=f"^{name} documents are written and deleted"):
+            store.put_doc(scope, name, key, {"v": 1, "channel_id": "C0X", "target": "k"})
+        with pytest.raises(BetaStoreError, match=f"^{name} documents are written and deleted"):
+            store.delete_doc(scope, name, key)
+
+    # The paired writes, and the project-delete cleaner, still change them.
+    binding = uuid.uuid4().hex
+    _link(store, project, binding, "C0PAIRED")
+    assert store.delete_with_reverse_doc(project, BINDING, binding, reverse_kind=CLAIM)
+    payload = {"v": 1, "target": "k"}
+    assert store.put_with_reverse_doc(
+        project, "pair_owner", "o", payload, reverse_kind="pair_owned"
+    )
+    _link(store, project, binding, "C0PAIRED")
+    assert set(_claims(store)) == {"C0PAIRED"}
+    assert cleanup.delete_project(store, project, max_batches=5) is True
+    assert _claims(store) == {} and store.list_docs(project, BINDING).items == []
+    assert store.list_docs(WORKSPACE_SCOPE, "pair_owned").items == []
 
 
 def test_paired_writes_are_gated_by_the_project_and_check_their_input(
