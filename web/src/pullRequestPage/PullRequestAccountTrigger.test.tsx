@@ -294,6 +294,30 @@ describe("headerAccountFor", () => {
     ).toBeUndefined();
   });
 
+  it("names none where no PR was read", () => {
+    expect(
+      headerAccountFor({
+        ...base,
+        prUrl: undefined,
+        conversationId: "conv_parent",
+        sessionFree: null,
+      }),
+    ).toBeUndefined();
+  });
+
+  it("names no account and offers none to switch to while a stand-in read shows", () => {
+    const read = account({ accounts: [{ login: "octo" }, { login: "work" }] as never }).info;
+    const shown = headerAccountFor({
+      ...base,
+      info: read,
+      conversationId: "conv_parent",
+      sessionFree: null,
+      standIn: true,
+    });
+    expect(shown?.info.auth).toMatchObject({ selected_account: null, accounts: null });
+    expect(read.auth.selected_account).toBe("octo");
+  });
+
   it("goes through the view's own session elsewhere", () => {
     expect(
       headerAccountFor({ ...base, conversationId: "conv_parent", sessionFree: null })
