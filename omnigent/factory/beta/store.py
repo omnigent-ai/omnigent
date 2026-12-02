@@ -378,6 +378,21 @@ def _opened_lease(stored: bytes) -> dict[str, Any] | None:
     return lease
 
 
+def _opened_attention(stored: bytes) -> dict[str, Any] | None:
+    attention = _opened(stored)
+    if (
+        attention is None
+        or attention["v"] != 1
+        or not isinstance(attention.get("project_id"), str)
+        or not isinstance(attention.get("message_id"), str)
+        or not isinstance(attention.get("status"), str)
+        or type(attention.get("generation")) is not int
+        or attention["generation"] < 0
+    ):
+        return None
+    return attention
+
+
 def _doc_pk(workspace: int, project: str, code: int, key: bytes) -> tuple[Any, ...]:
     return (
         SqlBetaFactoryDoc.workspace_id == workspace,
@@ -574,10 +589,9 @@ class SqlAlchemyBetaFactoryStore:
             found = session.execute(
                 select(type_coerce(table.payload, LargeBinary)).where(*pk).with_for_update()
             ).first()
-            previous = _opened(found[0]) if found is not None else None
+            previous = _opened_attention(found[0]) if found is not None else None
             if previous is not None and (
-                previous.get("message_id") == message_id
-                or previous.get("generation", -1) >= generation
+                previous.get("message_id") == message_id or previous["generation"] >= generation
             ):
                 return False
             bucket = ("doc", workspace, scope, spec.code)

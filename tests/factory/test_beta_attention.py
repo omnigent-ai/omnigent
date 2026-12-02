@@ -24,8 +24,21 @@ def writes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(DOC_KINDS, "attention", replace(DOC_KINDS["attention"], burst=1000))
 
 
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"generation": None},
+        {"generation": "later"},
+        {"generation": True},
+        {"generation": -1},
+        {"v": 2},
+        {"message_id": None},
+        {"status": None},
+        {"project_id": None},
+    ],
+)
 def test_repeated_turn_end_keeps_timestamp_and_expiry(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, invalid: dict
 ) -> None:
     assert store.put_attention(project, "alice", "session", "message1", "completed", generation=1)
     first = store.get_doc(_scope(store, "alice"), "attention", "session")
@@ -41,6 +54,13 @@ def test_repeated_turn_end_keeps_timestamp_and_expiry(
         project, "alice", "session", "message1", "completed", generation=1
     )
     assert store.get_doc(_scope(store, "alice"), "attention", "session") == changed
+    assert store.put_doc(
+        _scope(store, "alice"), "attention", "session", {**changed.payload, **invalid}
+    )
+    assert store.put_attention(project, "alice", "session", "message2", "failed", generation=2)
+    assert store.put_attention(project, "alice", "session", "message3", "completed", generation=3)
+    repaired = store.get_doc(_scope(store, "alice"), "attention", "session")
+    assert repaired is not None and repaired.payload["message_id"] == "message3"
 
 
 def test_cap_evicts_oldest_across_projects_but_not_other_users(
