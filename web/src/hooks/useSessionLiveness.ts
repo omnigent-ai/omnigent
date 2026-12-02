@@ -5,7 +5,7 @@
 // "is the runner asleep vs. is the host down vs. is this not host-bound"
 // inline at every render site.
 
-import { useRef } from "react";
+import { useEffect, useReducer, useRef } from "react";
 
 import type { Conversation } from "@/hooks/useConversations";
 import type { Session } from "@/lib/types";
@@ -234,6 +234,23 @@ function livenessEqual(a: SessionLiveness, b: SessionLiveness): boolean {
   return true;
 }
 
+/**
+ * Re-render the caller when a startup grace lapses. That moment changes no
+ * state, so without this "starting" lasts until something unrelated happens
+ * to re-render the caller.
+ */
+function useRenderWhenGraceEnds(createdGraceEndsAt: number, launchGraceEndsAt: number): void {
+  const [lapsed, markLapsed] = useReducer((count: number) => count + 1, 0);
+  useEffect(() => {
+    const now = Date.now();
+    const upcoming = [createdGraceEndsAt, launchGraceEndsAt].filter((endsAt) => endsAt > now);
+    if (upcoming.length === 0) return;
+    const timer = setTimeout(markLapsed, Math.min(...upcoming) - now);
+    return () => clearTimeout(timer);
+    // `lapsed` re-arms the timer for a later grace once an earlier one has ended.
+  }, [createdGraceEndsAt, launchGraceEndsAt, lapsed]);
+}
+
 function useSessionLivenessRaw(
   sessionId: string | undefined,
   conv: LivenessRow | null | undefined,
@@ -262,6 +279,17 @@ function useSessionLivenessRaw(
   if (runnerOnline === true) everOnlineRef.current.seen = true;
   const runnerEverOnline = everOnlineRef.current.seen;
 
+  // Epoch ms at which each startup grace below ends; 0 when it cannot apply.
+  const createdAt = conv?.created_at;
+  const launchedAt = opts?.launchedAt;
+  const waitingForRunner = runnerOnline !== true;
+  useRenderWhenGraceEnds(
+    waitingForRunner && typeof createdAt === "number" && createdAt > 0
+      ? (createdAt + STARTING_GRACE_S) * 1000
+      : 0,
+    waitingForRunner && typeof launchedAt === "number" ? launchedAt + STARTING_GRACE_S * 1000 : 0,
+  );
+
   // 1. A live runner tunnel is the only thing that means "chat normally".
   if (runnerOnline === true) return { kind: "online" };
 
@@ -276,7 +304,6 @@ function useSessionLivenessRaw(
   // session whose host hasn't registered yet doesn't flash "host offline"
   // either. `created_at` is Unix seconds; a missing/zero value (older
   // snapshot) yields a large delta and harmlessly skips the grace.
-  const createdAt = conv?.created_at;
   if (
     !runnerEverOnline &&
     !conv?.imported &&
@@ -292,7 +319,6 @@ function useSessionLivenessRaw(
   // `runnerEverOnline`: the point of a switch is that the previous runner
   // WAS online and is now gone, so the session genuinely re-enters cold
   // boot. Epoch ms, unlike `created_at`.
-  const launchedAt = opts?.launchedAt;
   if (typeof launchedAt === "number" && Date.now() - launchedAt < STARTING_GRACE_S * 1000) {
     return { kind: "starting" };
   }
