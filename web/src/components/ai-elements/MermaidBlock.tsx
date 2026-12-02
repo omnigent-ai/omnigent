@@ -10,6 +10,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -43,12 +44,24 @@ export function isMermaidPre(children: ReactNode): boolean {
 const DIAGRAM_SVG = 'svg[id^="mermaid-"]';
 export const PENDING_FULLSCREEN_MS = 3_000;
 
-const MermaidFullscreenContext = createContext<((svgMarkup: string) => void) | null>(null);
+type MermaidFullscreen = {
+  show: (svgMarkup: string | null) => void;
+  // Counts every open and close, so a pending click can tell it was superseded.
+  requests: number;
+};
+const MermaidFullscreenContext = createContext<MermaidFullscreen | null>(null);
 
 // Holds the fullscreen view above its diagrams so it stays open when their blocks remount.
 export function MermaidFullscreenScope({ children }: { children: ReactNode }) {
-  const [svgMarkup, setSvgMarkup] = useState<string | null>(null);
-  const close = useCallback(() => setSvgMarkup(null), []);
+  const [view, setView] = useState({ svgMarkup: null as string | null, requests: 0 });
+  const show = useCallback(
+    (svgMarkup: string | null) =>
+      setView((current) => ({ svgMarkup, requests: current.requests + 1 })),
+    [],
+  );
+  const close = useCallback(() => show(null), [show]);
+  const fullscreen = useMemo(() => ({ show, requests: view.requests }), [show, view.requests]);
+  const { svgMarkup } = view;
   useMarkFullscreenOverlayOpen(svgMarkup != null);
 
   useEffect(() => {
@@ -100,7 +113,7 @@ export function MermaidFullscreenScope({ children }: { children: ReactNode }) {
       : null;
 
   return (
-    <MermaidFullscreenContext.Provider value={setSvgMarkup}>
+    <MermaidFullscreenContext.Provider value={fullscreen}>
       {children}
       {overlay}
     </MermaidFullscreenContext.Provider>
@@ -109,23 +122,26 @@ export function MermaidFullscreenScope({ children }: { children: ReactNode }) {
 
 // Reuse the sanitized inline SVG without rerunning Mermaid or copying toolbar icons.
 function MermaidFullscreenButton({ blockRef }: { blockRef: RefObject<HTMLDivElement | null> }) {
-  const showFullscreen = useContext(MermaidFullscreenContext);
-  // A click while the block is still drawing (as a remounted block redraws) opens once drawn.
-  const [waiting, setWaiting] = useState(false);
+  const fullscreen = useContext(MermaidFullscreenContext);
+  const show = fullscreen?.show;
+  // A click while the block is still drawing (as a remounted block redraws) opens once drawn,
+  // unless another view opened or closed since.
+  const [pendingSince, setPendingSince] = useState<number | null>(null);
+  const waiting = pendingSince !== null && pendingSince === fullscreen?.requests;
   const openDrawn = useCallback(() => {
     const svg = blockRef.current?.querySelector(DIAGRAM_SVG);
-    if (svg) showFullscreen?.(svg.outerHTML);
+    if (svg) show?.(svg.outerHTML);
     return svg != null;
-  }, [blockRef, showFullscreen]);
+  }, [blockRef, show]);
   const onDrawn = useCallback(() => {
-    setWaiting(false);
+    setPendingSince(null);
     openDrawn();
   }, [openDrawn]);
   useMermaidDrawn(blockRef, waiting ? onDrawn : undefined);
   // A diagram that draws much later must not open fullscreen on its own.
   useEffect(() => {
     if (!waiting) return;
-    const timer = setTimeout(() => setWaiting(false), PENDING_FULLSCREEN_MS);
+    const timer = setTimeout(() => setPendingSince(null), PENDING_FULLSCREEN_MS);
     return () => clearTimeout(timer);
   }, [waiting]);
 
@@ -133,7 +149,7 @@ function MermaidFullscreenButton({ blockRef }: { blockRef: RefObject<HTMLDivElem
     <Button
       aria-label="View fullscreen"
       className="size-6 bg-sidebar/80 text-muted-foreground hover:bg-sidebar/80 hover:text-foreground dark:hover:bg-sidebar/80 supports-[backdrop-filter]:bg-sidebar/70 supports-[backdrop-filter]:backdrop-blur"
-      onClick={() => setWaiting(!openDrawn())}
+      onClick={() => setPendingSince(openDrawn() ? null : (fullscreen?.requests ?? null))}
       size="icon-sm"
       title="View fullscreen"
       type="button"

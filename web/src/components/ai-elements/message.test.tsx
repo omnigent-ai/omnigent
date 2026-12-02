@@ -1,5 +1,6 @@
 import userEvent from "@testing-library/user-event";
 import type { Element as HastElement, Root as HastRoot } from "hast";
+import type { ReactNode } from "react";
 import {
   act,
   cleanup,
@@ -23,7 +24,7 @@ import { setEmbedRoot } from "@/lib/host";
 import { useChatStore } from "@/store/chatStore";
 import { MermaidPreview } from "@/shell/MermaidPreview";
 import { ShellCommandContext } from "@/shell/ShellCommandContext";
-import { MermaidBlock, PENDING_FULLSCREEN_MS } from "./MermaidBlock";
+import { MermaidBlock, MermaidFullscreenScope, PENDING_FULLSCREEN_MS } from "./MermaidBlock";
 import { Reasoning, ReasoningContent } from "./reasoning";
 import {
   hasOpenCodeFence,
@@ -653,11 +654,12 @@ it("closes the fullscreen diagram when the theme changes", async () => {
 }, 15_000);
 
 it.each([
-  ["opens it once drawn", 0, true],
-  ["lapses if it draws much later", PENDING_FULLSCREEN_MS, false],
+  ["opens it once drawn", <svg id="mermaid-late" />, 0, true],
+  ["lapses if it draws much later", <svg id="mermaid-late" />, PENDING_FULLSCREEN_MS, false],
+  ["stays closed when it fails to draw", <div data-testid="mermaid-error" />, 0, false],
 ])(
   "a fullscreen click before the diagram draws %s",
-  async (_case, delayMs, opens) => {
+  async (_case, drawn, delayMs, opens) => {
     vi.useFakeTimers();
     try {
       const { rerender } = render(<MermaidBlock block={<div />} />);
@@ -665,7 +667,7 @@ it.each([
       expect(screen.queryByTitle("Exit fullscreen")).toBeNull();
 
       act(() => vi.advanceTimersByTime(delayMs));
-      rerender(<MermaidBlock block={<svg id="mermaid-late" />} />);
+      rerender(<MermaidBlock block={drawn} />);
       await act(async () => {});
       expect(screen.queryByTitle("Exit fullscreen") !== null).toBe(opens);
     } finally {
@@ -673,6 +675,26 @@ it.each([
     }
   },
 );
+
+it("drops a pending fullscreen click once another diagram's view opens", async () => {
+  const diagrams = (first: ReactNode) => (
+    <MermaidFullscreenScope>
+      <MermaidBlock block={first} />
+      <MermaidBlock block={<svg id="mermaid-second" />} />
+    </MermaidFullscreenScope>
+  );
+  const { rerender } = render(diagrams(<div />));
+  const [first, second] = screen.getAllByTitle("View fullscreen");
+  fireEvent.click(first);
+  fireEvent.click(second);
+  expect(document.querySelector("[data-fullscreen-overlay] #mermaid-second")).not.toBeNull();
+
+  rerender(diagrams(<svg id="mermaid-first" />));
+  await act(async () => {});
+  expect(document.querySelector("[data-fullscreen-overlay] #mermaid-first")).toBeNull();
+  fireEvent.click(screen.getByTitle("Exit fullscreen"));
+  expect(screen.queryByTitle("Exit fullscreen")).toBeNull();
+});
 
 it("preserves ordinary code fences in reasoning", () => {
   const { container } = render(

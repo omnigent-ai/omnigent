@@ -560,30 +560,33 @@ describe("BlockRenderer dispatch", () => {
       });
       return { settle: () => rerender(view("idle")) };
     };
-    const settleRenders = () =>
-      act(
-        () =>
-          new Promise((resolve) => {
-            setTimeout(resolve, 500);
-          }),
+    // The reply's settled render: its redrawn diagram, plus the resolved link if it defines one.
+    const settledRender = (marker: string) =>
+      waitFor(
+        () => {
+          expect(document.querySelector(marker)).not.toBeNull();
+          expect(document.querySelector('.chat-mermaid svg[id^="mermaid-"]')).not.toBeNull();
+        },
+        { timeout: 10_000 },
       );
     const replies = [
-      ["a plain reply", ""],
+      ["a plain reply", "", ".chat-mermaid"],
       [
         "a reply with a reference link",
         "\n\nSee the [guide][docs].\n\n[docs]: https://example.com/docs",
+        'a[href="https://example.com/docs"]',
       ],
     ];
 
     it.each(replies)(
       "stays open as %s settles",
-      async (_case, tail) => {
+      async (_case, tail, settledMarker) => {
         const { settle } = await renderSettlingReply(tail);
         fireEvent.click(screen.getByTitle("View fullscreen"));
         expect(screen.getByTitle("Exit fullscreen")).toBeInTheDocument();
 
         settle();
-        await settleRenders();
+        await settledRender(settledMarker);
         expect(screen.queryByTitle("Exit fullscreen")).toBeInTheDocument();
         expect(
           document.querySelector('[data-fullscreen-overlay] svg[id^="mermaid-"]'),
