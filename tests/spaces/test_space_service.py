@@ -818,15 +818,28 @@ def test_hill_climber_rule_guard_accepts_budgeted_records(spaces: Fixture) -> No
         return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
 
     climb_id = "c" * 64
+    source_value = {
+        "title": "Metric",
+        "stage": "planned",
+        "owner_session_id": "source-session",
+        "owner_space_id": app["id"],
+        "stall_timer_id": "source-timer",
+    }
     climb = rpc(
         service,
         app,
         "create",
         collection="climbs",
         id=climb_id,
-        value={"title": "Metric", "stage": "planned"},
+        value=source_value,
         operation_id="c" * 128,
     )
+    spaces.access.share(app, 2, READ)
+    reader = spaces.service(2)
+    copied = reader.copy(app["id"], {"include_data": True})
+    assert copied["id"] != app["id"]
+    assert rpc(reader, copied, "get", collection="climbs", id=climb_id)["value"] == source_value
+    assert rpc(service, app, "get", collection="climbs", id=climb_id)["value"] == source_value
     value = {
         "title": "Metric",
         "stage": "planned",

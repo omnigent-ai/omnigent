@@ -106,6 +106,7 @@ export const HILL_CLIMBER_CLIMB_SCHEMA = {
     ),
     status_note: text(2000),
     owner_session_id: text(100),
+    owner_space_id: text(100),
     stall_timer_id: id(100),
     updated_at: time,
   },
@@ -1471,9 +1472,10 @@ const PAGE_SCRIPT = `
     const sugg = openAction("suggest_hypotheses");
     const control = (command) => act("ctl", "control_climb", { command });
     const ctlBusy = !!ctl || busy.has("ctl");
+    const copied = !!v.owner_space_id && v.owner_space_id !== client.context.app.id;
     const buttons = [];
     if (v.stage === "climbing") buttons.push(h("button", { type: "button", "data-omnigent-requires": "action", disabled: ctlBusy, onclick: () => control("pause") }, "Pause"));
-    if (v.stage === "paused") buttons.push(h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: ctlBusy, onclick: () => control("resume") }, "Resume"));
+    if (v.stage === "paused" || (copied && v.stage === "climbing")) buttons.push(h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: ctlBusy, onclick: () => control("resume") }, "Resume"));
     if (v.stage !== "done") buttons.push(ui.confirm === "stop"
       ? confirmInline("Stop the climb and wrap up?", "Stop", () => control("stop"), ctlBusy)
       : h("button", { type: "button", class: "danger", "data-omnigent-requires": "action", disabled: ctlBusy, onclick: () => { ui.confirm = "stop"; scheduleRender(); } }, "Stop"));
@@ -1482,6 +1484,7 @@ const PAGE_SCRIPT = `
       ctl || start ? actionStatus(ctl || start, { open: ctl ? "Updating the climb…" : "Setting up the climb…" }) : null,
       v.status_note ? h("span", { class: "sub small-text" }, v.status_note) : null));
     out.push(errLine("ctl"), errLine("fb"), errLine("eval"), errLine("rev"), errLine("go"));
+    if (copied) out.push(h("div", { class: "notice" }, "Copied from another space. Resume continues the climb here."));
     out.push(mine("tasks", c).filter((t) => !waiting(t)).map((t) => errLine("resp:" + t.id + ":a")));
     if (v.stage === "done") out.push(h("div", { class: "notice" }, "This climb is finished. “Climb further” continues it with new hypotheses; for a different target, create another Hill climber from the template."));
 
@@ -1886,13 +1889,15 @@ ${PAGE_BODY}
 export const HILL_CLIMBER_GUIDE = [
   "# Hill climber",
   "",
-  "Each Hill climber works on one target metric, trying changes and keeping wins. Create another Hill climber for a different target.",
+  "One target metric per Hill climber. Try changes and keep wins; use another for a different target.",
   "",
   "## Single-owner climb",
   "",
-  "A shared space has one climb owner: the space session that starts the climb. `start_climb` stores that session's ID as `owner_session_id` with the conditional transition to `climbing`. Only that session can control the climb or answer its tasks. Check `sys_session_get_info` and `owner_session_id` before changing state or forwarding an answer. If ownership is missing or differs, or the loop belongs to another session, do not start a second loop, carry out its work, or cancel its timers; report `done` that only the person who started the climb can do that from their own space session. Only the owning session may replace its own loop after that child has ended.",
+  "Before Go, while stage is `new`, `evaluating`, `planned` or `not_feasible` and no owner is recorded, the receiving space session handles answers without an owner or loop. `start_climb` conditionally sets `climbing`, `owner_session_id` and `owner_space_id`. Once `owner_session_id` is set, only that session can control the climb or answer its tasks. Check `sys_session_get_info` and ownership; if missing or different, or the loop belongs to another session, refuse without starting a loop, doing its work or cancelling timers. Only the owner may replace its own ended loop.",
   "",
-  "This is agent-side guidance, not server-enforced: another editor's page records their answer briefly until their agent clears it. A page write that lands after cleanup can remain, so this is best effort. When refusing such an answer, remove the task's response only if its nonempty `response.answer_id` equals this action's `params.answer_id`; use sys_space_records with `if_version`, re-read on conflict, and leave any other response alone. Then report `done` that only the person who started the climb can answer it from their own space session. If no matching ID is available, do not clear any response.",
+  "This is agent-side guidance, not server-enforced: another editor's page records their answer briefly, and a page write after cleanup can remain. On refusal, remove a response only if its nonempty `response.answer_id` equals `params.answer_id`; use sys_space_records with `if_version`, re-read on conflict, and leave other responses alone. Report `done` that only the person who started the climb can answer from their own space session. Without a matching ID, do not clear a response.",
+  "",
+  "If `owner_space_id` is set and differs from this space's ID, this climb was copied. Before handling an action, adopt it: never message the source's loop; clear `stall_timer_id` without calling sys_timer_cancel (it belongs to the source). First repair copied tasks with `if_version`: clear their source `session_id`; move `running` tasks to `todo` with a note. A `ship` task waiting on a pull request or rollout becomes `blocked` with `ask` and options: Drive it from this space, or Leave it to the original climb (skip here). For a new question, clear the old response and set a new `asked_at`. Then set `owner_session_id` to this session and `owner_space_id` to this space using `if_version`, clear the timer ID, and if it was `climbing`, set `paused` with agent `feedback` and `status_note` that it was copied and Resume continues here. Re-read on conflict; if another session claimed it, stop. In the same space, a non-owner must still refuse. Missing `owner_space_id` alone is not proof of a copy. Re-read the task after adoption. Resume starts this space's loop and timer; Pause or Stop need no source loop. For an answer without a local loop, the owner starts a paused loop and relays the answer; it must not resume work until asked. A `done` copy can be resumed too.",
   "",
   "## Flow",
   "",
@@ -1912,14 +1917,14 @@ export const HILL_CLIMBER_GUIDE = [
   "3. Noise: is run-to-run variance small enough to see the expected gains?",
   "4. Cost of one iteration.",
   "",
-  "Write `feasibility`: verdict (`feasible`, `caveats` or `not_feasible`), clear_metric (yes, partial or no) with a note, environment with a note, `checks` as pass, warn or fail with notes, and `reasons`. Use `not_feasible` when there is no clear metric or no way to measure a change within a reasonable loop; then fill `unblockers` with what would make it climbable and set stage `not_feasible`. Otherwise write `plan`: summary (one sentence), markdown (approach, measurement and baseline protocol, environment, how a kept change reaches production (review, merge, deploy or release, rollout) and how its effect is measured there, which steps need the person's approval, stopping rule), `loop` (the steps of one iteration), `budget`, `risks`, and revision (1, or the previous one + 1). Delete the existing `proposed` hypotheses the agent wrote and create 3 to 6 new ones (status `proposed`, source `agent`, ordered by expected impact); keep the person's own (source `user`). Then set stage `planned`.",
+  "Write `feasibility`: verdict (`feasible`, `caveats` or `not_feasible`), clear_metric (yes, partial or no) and environment with notes, `checks` (pass, warn or fail with notes), and `reasons`. Without a clear metric or reasonable measurement loop, fill `unblockers` and set stage `not_feasible`. Otherwise write `plan`: one-sentence summary; markdown with approach, measurement and baseline protocol, environment, production path (review, merge, deploy or release, rollout) and measurement, approval steps and stopping rule; iteration `loop`, `budget`, `risks`, and revision (1 or previous + 1). Replace the agent's `proposed` hypotheses with 3 to 6 `proposed`, `agent`-source ideas ordered by impact; keep `user` ideas. Set stage `planned`.",
   "",
   'On the first evaluation, while the space is still named "Hill climber", rename it to "Hill climb: <target>" with `sys_space_rename` (the target part under 60 characters), so the person can tell their climbs apart; keep any other name.',
   "",
   "## Collections",
   "",
-  "- `climbs`: at most one record (rule `one_climb`); this is the climb. `metric`, `feasibility` and `plan` as above; `feedback` (the conversation: kinds feedback, go and context from the person, agent from you; keep at most 50 and drop oldest entries or shorten the newest as needed to fit the entire serialized UTF-8 record within 26,624 bytes, leaving room in the 30,720-byte rule guard for operation metadata), `evidence` (sessions that motivated it), `status_note` (a one-line live status shown next to the controls), `owner_session_id` (the owning space session), `stall_timer_id` (the stall check's timer; see Checking for stalls).",
-  "- `suggestions`: candidate targets from `scan_sessions` (title, description, evidence, draft metric). The page sets `status`: `open`, `picked` (became the climb), `dismissed`, `not_feasible` (picked, evaluated as not climbable, then discarded), or `saved` (available without counting toward the open limit). Keep each complete suggestion record within 26,624 UTF-8 bytes to leave room for the rule guard. Always set status explicitly. At most 30 may be open and at most 100 suggestions total are retained; before scanning, delete the oldest dismissed suggestions as needed to make room, retaining the rest for deduplication.",
+  "- `climbs`: at most one record (rule `one_climb`); this is the climb. `metric`, `feasibility` and `plan` as above; `feedback` (the conversation: kinds feedback, go and context from the person, agent from you; keep at most 50 and drop oldest entries or shorten the newest as needed to fit the entire serialized UTF-8 record within 26,624 bytes, leaving room in the 30,720-byte rule guard for operation metadata), `evidence` (sessions that motivated it), `status_note` (a one-line live status shown next to the controls), `owner_session_id` and `owner_space_id` (the owning session and its space), `stall_timer_id` (the stall check's timer; see Checking for stalls).",
+  "- `suggestions`: candidate targets from `scan_sessions` (title, description, evidence, draft metric). Set `status` explicitly: `open`, `picked`, `dismissed`, `not_feasible` (picked then discarded as not climbable), or `saved` (not counted as open). Keep each record within 26,624 UTF-8 bytes for the guard. At most 30 open and 100 total; before scanning, delete the oldest dismissed records as needed, retaining the rest for deduplication.",
   "- `hypotheses`: ideas to try. Status proposed, queued, testing, then won, lost, inconclusive or dropped. `delta` is the change in the primary metric's units caused by the change (negative is good when lower is better). Source `user` means the person added it on the page: try those early unless clearly worse, and say why if you drop one.",
   "- `tasks`: concrete work items. Status todo, running, needs_approval, needs_input, blocked, done, failed or skipped. Keep each task at most 20,480 UTF-8 bytes before its response and 26,624 bytes after, leaving room for the rule guard; shorten old details or result text as needed. A `blocked` task with no response asks the person how to unblock it (see Waiting on the person). Link one to its hypothesis with `hypothesis_id` where it applies, and set `session_id` to the session doing the work so the person can open it. A task of kind `ship` carries one kept change from its pull request to a measured rollout (see Shipping a win).",
   "- `series`: metric time series: exactly one with `role` `primary` (the climbed metric) and optional `guardrail` ones (metrics that must not regress). `points` are the runs in order: `{at, value, label, hypothesis_id, env, note}`, where `label` says what was tried and `env` where it ran (local, staging, prod). The page draws the primary series as a best-so-far line and guardrails as plain lines.",
@@ -1928,7 +1933,7 @@ export const HILL_CLIMBER_GUIDE = [
   "",
   "## Waiting on the person",
   "",
-  'A task with status `needs_approval`, `needs_input`, or `blocked` and no `response` shows in the page\'s highlighted "Waiting on you" panel, and a `planned` climb shows "Plan waiting for your go". Fill `ask` (Markdown: exactly what you will do, the question, or what is blocked and how to unblock it). For `needs_input` and `blocked`, give up to 8 `options` such as nudging someone, proceeding another approved way, or skipping; the person can also type free text. Set `asked_at` to a new ISO 8601 UTC timestamp whenever writing a new `ask` or `options`, changing the title, kind or detail of a waiting question, moving a task into `needs_approval`, `needs_input` or `blocked`, or removing `response` to ask again; use a distinct timestamp for each question. For question identity, compute the SHA-256 lowercase hex digest of UTF-8 `JSON.stringify([status, title || "", kind || "", ask || "", detail || "", options || [], asked_at || ""])`, using compact JSON and unescaped Unicode. Reject an answer if only one `asked_at` is present, if both present timestamps differ, if a supplied `question` digest differs, or if both timestamps are absent and the digest is absent or differs. The loop and worker repeat this check before acting. When they answer, the page requests `respond_to_task` with a unique `answer_id`, then conditionally writes `response` (`{decision: approve|reject|answer, text, answer_id, at, by}`). Before forwarding or acting, read the task and, if it still waits and has no response, write this response via sys_space_records with `if_version` (SDK `ifVersion`); on conflict, re-read and check again. Act only when nonempty `response.answer_id` equals `params.answer_id`, or when a legacy response has no `answer_id` and its decision and text match. If another answer won, do not forward or act. Repeated delivery after the task moved on is a no-op. Move the task on once you act (status `todo`, `running`, `skipped`, ...). To ask again on the same task, remove `response` first, or create a new task.',
+  'A task with status `needs_approval`, `needs_input`, or `blocked` and no `response` shows in "Waiting on you"; a `planned` climb shows "Plan waiting for your go". Fill `ask` with the action, question or blocker. Give `needs_input` and `blocked` up to 8 `options`; free text is also allowed. Set `asked_at` to a new ISO 8601 UTC timestamp for each new question, changing its status, title, kind, ask, detail or options, or removing `response` to ask again. For question identity, compute SHA-256 lowercase hex of UTF-8 `JSON.stringify([status, title || "", kind || "", ask || "", detail || "", options || [], asked_at || ""])` (compact JSON, unescaped Unicode). Reject if only one `asked_at` is present, both timestamps differ, a supplied `question` digest differs, or both timestamps are absent and the digest is absent or differs. After Go, the loop and worker repeat this check before acting. The page requests `respond_to_task` with a unique `answer_id`, then conditionally writes `response` (`{decision: approve|reject|answer, text, answer_id, at, by}`). Before acting, read the task; if it waits without a response, write it via sys_space_records with `if_version` (SDK `ifVersion`), re-reading on conflict. Act only when nonempty `response.answer_id` equals `params.answer_id`, or after Go when a legacy response has no `answer_id` and decision and text match. If another answer won, do not act. For a pre-start answer, require the matching `answer_id`, apply it directly to evaluation or the plan (bump the plan revision if changed), and move the task on without a loop. Re-read the climb before acting; if Go set an owner, follow the owner and loop rules. `approve` continues, `reject` skips with a reason, and `answer` unblocks. A repeat after the task moved on is a no-op. To ask again, remove `response` first, or create a new task.',
   "",
   "## Running the climb",
   "",
@@ -1964,11 +1969,11 @@ export const HILL_CLIMBER_GUIDE = [
   "",
   "## Checking for stalls",
   "",
-  "The loop can stall: a child session or subagent finishes or stops and nobody records its result, or the loop session itself ends. Only the owning space session may run, cancel, or restart its stall check. This space session runs an hourly stall check with sys_timer_set. Its own timers are saved on the server and wake it even after its runner stops; a timer set in a child session is kept only in that session's runner, so the loop session must not own it.",
+  "A copied climb's source timer is not this session's: clear its ID without cancelling it. Only the owning space session may run, cancel, or restart its hourly stall check with sys_timer_set. Its timers are saved on the server and wake it after its runner stops; a child session's timer is kept only in that runner, so the loop session must not own it.",
   "",
   "- When the climb starts or resumes, cancel the timer in `stall_timer_id` if there is one (sys_timer_cancel), then call sys_timer_set with `seconds` 3600, `repeat` true and a note naming this Hill climber's stall check, and save the returned `timer_id` in `stall_timer_id`. Keep one timer per climb.",
   "- If the result says `durable` is false, or sys_timer_set is not available, the check lasts only while this session's runner is up, or not at all: say so in `status_note`.",
-  "- When the timer fires, read the records and compare them with what is actually happening: tasks `running` or hypotheses `testing` with no update for over an hour, ship tasks whose pull request or rollout moved on (or stopped moving) since their last update, the loop session that ended or went idle without recording a result (sys_session_get_info, sys_session_get_history), and this space's actions still queued or running. Ask the loop with sys_session_send to inspect its workers and record their missing results; if it ended, inspect accessible worker history or start a new loop to reconcile it. Record results that were left unrecorded and nudge the loop with sys_session_send. Only the owning session may restart its own child if it ended; a send refusal is not proof it ended. Create a `needs_input` task when you cannot recover. If everything is progressing, change nothing and stay quiet.",
+  "- When the timer fires, check records against reality: `running` tasks or `testing` hypotheses without an update for an hour, ship tasks whose pull request or rollout progressed or stalled, an ended or idle loop without a result (sys_session_get_info, sys_session_get_history), and queued or running space actions. Ask the loop via sys_session_send to inspect workers and record missing results. If it ended, inspect accessible worker history or start a new loop to reconcile; record missing results. Only the owner may restart its ended child; a send refusal is not proof it ended. Create a `needs_input` task when recovery fails; if all is progressing, stay quiet.",
   "- When the climb is paused, stopped or done, including when a firing finds it so, cancel the timer and clear `stall_timer_id`.",
   "",
   "## Conventions",
@@ -2118,9 +2123,10 @@ export const HILL_CLIMBER_REVISION: CreateSpaceRevisionRequest = {
         "params.plan_revision are present and either does not match, do not start; leave the stage planned, " +
         "append agent feedback that the plan changed, and report `done`: 'The plan changed before it was " +
         "approved; review it and press Go again.' If either parameter is missing, behave as before. " +
+        "If `owner_space_id` is set and differs from this space, adopt the copy as the guide says. " +
         "Get this session ID with sys_session_get_info; refuse if `owner_session_id` names another. " +
-        "Check stage `planned` and the same revision, then set `climbing` and `owner_session_id` to this ID " +
-        "via sys_space_records using `if_version` (SDK `ifVersion`); on conflict re-read and " +
+        "Check stage `planned` and the same revision, then set `climbing`, `owner_session_id` to this ID " +
+        "and `owner_space_id` to this space via sys_space_records using `if_version` (SDK `ifVersion`); on conflict re-read and " +
         "recheck rather than starting a changed plan. " +
         "Start a child session (sys_session_create) with the space ID, plan and guide. Record it as this " +
         "action's session and report `done` once the loop and first tasks exist. Then, in this " +
@@ -2148,27 +2154,26 @@ export const HILL_CLIMBER_REVISION: CreateSpaceRevisionRequest = {
     {
       name: "respond_to_task",
       description:
-        "Compare this session ID (sys_session_get_info) to owner_session_id and verify the loop is its " +
-        "child. If ownership is missing, differs, or the loop is another session's, do not act, start a " +
-        "loop or cancel its timers. Read the task; if nonempty response.answer_id equals params.answer_id, " +
-        "remove only that response using `if_version`; re-read on conflict and leave other responses alone. " +
-        "Report `done`: 'Only the person who started the climb can answer it from their own space session.' " +
-        "Before acting, reject if params has asked_at but the task does not, or the task has asked_at but " +
-        "params does not; also reject if both asked_at values differ or a supplied question digest differs. " +
-        "When both timestamps are absent, require params.question to " +
-        "match the question digest in the guide. Leave the task waiting, add nothing to it and report `done`: " +
-        "'That answer was to an earlier question; the task asks again.' " +
-        "Before forwarding or acting, if the task waits without a response, write decision, text and " +
-        "answer_id via sys_space_records with `if_version` (SDK `ifVersion`); on conflict re-read. Act only if nonempty " +
-        "response.answer_id equals params.answer_id, or a legacy response has no answer_id and its " +
-        "decision and text match the params. Otherwise report `done`: 'That question was already answered.' " +
-        "A repeat after the task moved on is a no-op. Send the task ID and answer to the loop session " +
-        "with sys_session_send, including asked_at, question and answer_id; the loop relays it to the worker, and " +
-        "both recheck the question and authoritative response before acting. " +
-        "Do not send directly to the task's session: it may be a grandchild. Only the owner may restart its " +
-        "ended child; a send refusal is not proof it ended. If sending says it is not this session's child, " +
-        "apply the same ID-only cleanup and owner-only report. `approve`: continue; `reject`: skip with a " +
-        "reason; `answer`: for a blocked task use params.text to unblock it, then move it on. Summary: what happens next.",
+        "If `owner_space_id` is set and differs from this space, adopt as the guide says. Before Go, if stage is " +
+        "`new`, `evaluating`, `planned` or `not_feasible` and no `owner_session_id`, the receiving space " +
+        "session handles this answer itself; no owner or loop is required. Otherwise compare this session ID " +
+        "to owner_session_id and follow the guide's owner and child-loop checks. If refused, do not act or " +
+        "cancel timers; if nonempty response.answer_id equals params.answer_id, remove only " +
+        "that response using `if_version`; re-read on conflict and leave other responses alone. Then report `done` that " +
+        "only the person who started the climb can answer. Otherwise reject if params has asked_at but the task does not, " +
+        "or the task has asked_at but params does not; also reject if both asked_at values differ or a supplied " +
+        "question digest differs. When both timestamps are absent, require params.question to match the question " +
+        "digest in the guide. Leave the task waiting, add nothing to it and report `done`. For pre-start if " +
+        "params.answer_id is missing, do not act. Before forwarding or acting, if the task waits without a response, " +
+        "write decision, text and answer_id via sys_space_records with `if_version` (SDK `ifVersion`); re-read on " +
+        "conflict. Act only if nonempty response.answer_id equals params.answer_id, or after Go a legacy response " +
+        "has no answer_id and its decision and text match. Otherwise report `done`: 'That question was already answered.' " +
+        "Re-read the climb; if Go set an owner, apply the owner checks and route through the loop. For pre-start " +
+        "apply the answer to evaluation or the plan, bump its revision if changed, then move the task on; do not " +
+        "start climbing. After Go send the task ID and answer to the loop session with sys_session_send, including " +
+        "asked_at, question and answer_id; the loop relays it to the worker; both recheck. Do not " +
+        "send directly to the task's session. If sending says it is not this session's child, apply the same ID-only " +
+        "cleanup and report. See guide for blocked task.",
       params: {
         type: "object",
         additionalProperties: false,
@@ -2186,17 +2191,20 @@ export const HILL_CLIMBER_REVISION: CreateSpaceRevisionRequest = {
     {
       name: "control_climb",
       description:
-        "Change the climb's state. Compare this session ID (sys_session_get_info) to the climb's " +
-        "owner_session_id and verify the loop is its child. If missing, different or another session's, " +
-        "you must not start a new loop, carry out the work or cancel its timers; report `done` that only " +
+        "Change the climb's state. If `owner_space_id` is set and differs from this space, adopt as the guide says " +
+        "before handling the command. For an adopted copy, Pause or Stop needs no loop; Resume starts a new " +
+        "loop and timer here. Otherwise compare this session ID (sys_session_get_info) to the climb's " +
+        "owner_session_id; if a loop exists, verify it is this session's child. If ownership is missing or " +
+        "different, or the loop is another session's, you must not start a new loop, carry out the work or " +
+        "cancel its timers; report `done` that only " +
         "the person who started the climb can control it from their own space session. " +
         "Only the owner may replace its own ended loop; a send refusal is not proof it ended. If sending " +
         "says the loop is not this session's child, do not change state or cancel timers; report the same " +
         "owner-only message. `pause`: " +
-        "tell the loop session to stop after its current step, then set " +
+        "tell the local loop, if any, to stop after its current step, then set " +
         "stage `paused`. `resume`: set stage `climbing` and continue the loop (start a new loop session if " +
         "the old one ended); for a `done` climb this means climbing further with the remaining or new " +
-        "hypotheses. `stop`: stop the loop, mark open tasks `skipped`, set stage `done`, and write " +
+        "hypotheses. `stop`: stop the local loop if any, mark open tasks `skipped`, set stage `done`, and write " +
         "`status_note` with the final result (the best result against the baseline, the winning " +
         "changes, and any pull request or rollout still in flight). Pause and stop cancel the stall check's timer (sys_timer_cancel) and clear " +
         '`stall_timer_id`; resume sets it again, as the guide\'s "Checking for stalls" section says. ' +

@@ -1598,6 +1598,49 @@ describe("hill climber template", () => {
       value: { response: { decision: "answer", text: "Wait" } },
     });
     expect(requests).toHaveLength(1);
+    const action = HILL_CLIMBER_REVISION.actions?.find(
+      (item) => item.name === "respond_to_task",
+    )?.description;
+    expect(action).toMatch(
+      /no `owner_session_id`[^.]*receiving space session handles this answer itself/,
+    );
+    expect(action).toMatch(/no owner or loop is required/i);
+  });
+
+  it("offers Resume for a copied running climb but not one owned by this space", async () => {
+    const { load, requests, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: { ...CLIMBING, owner_space_id: "original-space" } } });
+    await waitFor(() => expect(button("Resume")).toBeDefined());
+    expect(button("Resume")?.disabled).toBe(false);
+    expect(document.body.textContent).toContain(
+      "Copied from another space. Resume continues the climb here.",
+    );
+    button("Resume")?.click();
+    expect(requests).toMatchObject([{ action: "control_climb", params: { command: "resume" } }]);
+  });
+
+  it.each([
+    { stage: "paused", label: "Resume" },
+    { stage: "done", label: "Climb further" },
+  ])("offers $label for a copied $stage climb", async ({ stage, label }) => {
+    const { load, requests, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: { ...CLIMBING, stage, owner_space_id: "original-space" } } });
+    await waitFor(() => expect(button(label)).toBeDefined());
+    expect(button(label)?.disabled).toBe(false);
+    expect(document.body.textContent).toContain("Copied from another space");
+    button(label)?.click();
+    expect(requests).toMatchObject([{ action: "control_climb", params: { command: "resume" } }]);
+  });
+
+  it("does not show copy adoption controls for the same space", async () => {
+    const { load, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: { ...CLIMBING, owner_space_id: "app1" } } });
+    await waitFor(() => expect(button("Pause")).toBeDefined());
+    expect(button("Resume")).toBeUndefined();
+    expect(document.body.textContent).not.toContain("Copied from another space");
   });
 
   it("does not ask again for a blocked task with a recorded response", async () => {
@@ -2765,6 +2808,15 @@ describe("hill climber revision", () => {
     const action =
       HILL_CLIMBER_REVISION.actions?.find((item) => item.name === "respond_to_task")?.description ??
       "";
+    expect(action).toMatch(/stage is `new`, `evaluating`, `planned` or `not_feasible`/);
+    expect(action).toMatch(
+      /no `owner_session_id`[^.]*receiving space session handles this answer itself/,
+    );
+    expect(action).toMatch(/no owner or loop is required/i);
+    expect(action).toMatch(/pre-start[^.]*params\.answer_id[^.]*missing[^.]*do not act/i);
+    expect(action).toMatch(/pre-start[^.]*revision[^.]*move the task on/i);
+    expect(action).toMatch(/if Go set an owner[^.]*owner checks[^.]*loop/i);
+    expect(action).toMatch(/Otherwise compare this session ID[^.]*owner_session_id/);
     expect(action).toMatch(/task ID and answer to the loop session/);
     expect(action).toMatch(/loop relays it to the worker/);
     expect(action).toMatch(/Do not send directly to the task's session/);
@@ -2811,6 +2863,9 @@ describe("hill climber revision", () => {
     expect(action).toMatch(/owner_session_id/);
     expect(action).toMatch(/response\.answer_id[^.]*params\.answer_id/);
     expect(action).toMatch(/remove[^.]*response[^.]*if_version/);
+    expect(action).toMatch(
+      /If refused[\s\S]*nonempty response\.answer_id[\s\S]*remove only[\s\S]*Then report `done`[\s\S]*Otherwise reject/,
+    );
     expect(action).toMatch(/re-read on conflict and leave other responses alone/);
     expect(action).toMatch(/not this session's child[^.]*same ID-only cleanup/);
     expect(action).toMatch(/only the person who started the climb/i);
@@ -2820,13 +2875,61 @@ describe("hill climber revision", () => {
     expect(control).toMatch(/owner_session_id/);
     expect(control).toMatch(/must not start[^.]*loop/i);
     expect(control).toMatch(/not this session's child[^.]*do not change state or cancel timers/);
-    expect(HILL_CLIMBER_REVISION.guide).toMatch(/not server-enforced/i);
-    expect(HILL_CLIMBER_REVISION.guide).toMatch(/records their answer briefly/i);
+    const guide = HILL_CLIMBER_REVISION.guide ?? "";
+    const ownerSection = guide.slice(
+      guide.indexOf("## Single-owner climb"),
+      guide.indexOf("## Flow"),
+    );
+    const waitingSection = guide.slice(
+      guide.indexOf("## Waiting on the person"),
+      guide.indexOf("## Running the climb"),
+    );
+    expect(ownerSection).toMatch(/Once `owner_session_id` is set[^.]*only that session/i);
+    expect(ownerSection).toMatch(
+      /Before Go[^.]*receiving space session[^.]*without an owner or loop/i,
+    );
+    expect(waitingSection).toMatch(/pre-start[^.]*answer_id[^.]*plan[^.]*revision/i);
+    expect(waitingSection).toMatch(/After Go[^.]*loop and worker/i);
+    expect(guide).toMatch(/not server-enforced/i);
+    expect(guide).toMatch(/records their answer briefly/i);
     expect(HILL_CLIMBER_REVISION.guide).toMatch(/`blocked`[^\n]*Waiting on you/);
     expect(HILL_CLIMBER_REVISION.guide).toMatch(/`blocked`[^\n]*`options`/);
     expect(HILL_CLIMBER_REVISION.guide).toMatch(
       /loop receives the task ID and answer[^.]*relays them with sys_session_send to the worker/,
     );
+  });
+
+  it("adopts copied climbs without touching the original loop or timer", () => {
+    const action = (name: string) =>
+      HILL_CLIMBER_REVISION.actions?.find((entry) => entry.name === name)?.description ?? "";
+    const guide = HILL_CLIMBER_REVISION.guide ?? "";
+    expect(HILL_CLIMBER_CLIMB_SCHEMA.properties.owner_space_id).toEqual({
+      type: "string",
+      maxLength: 100,
+    });
+    expect(action("start_climb")).toMatch(/owner_space_id[^.]*this space/i);
+    for (const name of ["respond_to_task", "control_climb"]) {
+      expect(action(name)).toMatch(/owner_space_id[^.]*differs[^.]*adopt/i);
+    }
+    expect(guide).toMatch(/owner_space_id[^.]*differs[^.]*copied/i);
+    expect(guide).toMatch(/clear `stall_timer_id` without calling sys_timer_cancel/i);
+    expect(guide).toMatch(/never message the source's loop/i);
+    expect(guide).toMatch(
+      /repair copied tasks with `if_version`[^.]*clear their source `session_id`/i,
+    );
+    expect(guide).toMatch(/owner_session_id[^.]*owner_space_id[^.]*using `if_version`/i);
+    expect(guide).toMatch(/`climbing`[^.]*`paused`[^.]*feedback[^.]*status_note/i);
+    expect(guide).toMatch(/`running`[^.]*`todo`[^.]*note/i);
+    expect(guide).toMatch(
+      /`ship`[^.]*pull request or rollout[^.]*`blocked`[^.]*`ask`[^.]*options/i,
+    );
+    expect(guide).toMatch(/same space[^.]*non-owner[^.]*refuse/i);
+    expect(guide).toMatch(/answer[^.]*paused loop[^.]*relay/i);
+    const stallSection = guide.slice(
+      guide.indexOf("## Checking for stalls"),
+      guide.indexOf("## Conventions"),
+    );
+    expect(stallSection).toMatch(/copied[^.]*source[^.]*timer/i);
   });
 
   it("has the space session, not the loop, run an hourly stall check that ends with the climb", () => {
