@@ -320,7 +320,9 @@ class _MetadataReadsServerClient(NullServerClient):
 
 
 @pytest.mark.asyncio
-async def test_upload_refuses_while_the_session_workspace_is_unreadable(tmp_path: Path) -> None:
+async def test_upload_refuses_while_the_session_workspace_is_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """
     While the session's metadata can't be read, its workspace is unknown: an upload
     is refused instead of reading the runner's workspace, though the file store
@@ -328,6 +330,7 @@ async def test_upload_refuses_while_the_session_workspace_is_unreadable(tmp_path
     resolved either, so the refusal is that the file tools aren't known to be on.
     Once the metadata reads, the session uploads its own file.
     """
+    monkeypatch.setattr(http_retry, "_sleep", AsyncMock())
     runner_root = tmp_path / "runner"
     session_root = tmp_path / "session"
     for root, content in ((runner_root, "runner copy"), (session_root, "session copy")):
