@@ -53,6 +53,10 @@ struct Args {
 
     #[command(flatten)]
     run: RunArgs,
+
+    /// Print the source fingerprint this binary was built from (set by `just _ensure-omnidev`).
+    #[arg(long, hide = true)]
+    source_id: bool,
 }
 
 /// Top-level subcommands. Install management works anywhere; the `omnigent`
@@ -161,6 +165,10 @@ struct RunArgs {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.source_id {
+        println!("{}", option_env!("OMNIDEV_SOURCE_ID").unwrap_or_default());
+        return Ok(());
+    }
 
     // Install-management subcommands manage a global tool and must work from
     // anywhere — dispatch them before any checkout discovery. `omnigent …` is
