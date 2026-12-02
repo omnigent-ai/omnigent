@@ -7,9 +7,7 @@ import subprocess
 import sys
 import threading
 import uuid
-from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -41,7 +39,9 @@ from omnigent.factory.beta.store import (
     day_of,
 )
 from tests.db.test_migration_beta_factory_tables import _imported_modules
-from tests.factory.conftest import FakeClock
+from tests.factory._beta_helpers import FakeClock, _docs, _statements
+
+pytestmark = pytest.mark.usefixtures("_beta_registry")
 
 
 def _pages(fetch: Any) -> list[list[Any]]:
@@ -52,23 +52,6 @@ def _pages(fetch: Any) -> list[list[Any]]:
         if page.next_cursor is None:
             return pages
         cursor = page.next_cursor
-
-
-@contextmanager
-def _statements(engines: list[sa.Engine]) -> Iterator[list[str]]:
-    """Record the SQL each engine runs inside the ``with`` block."""
-    statements: list[str] = []
-
-    def record(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
-        statements.append(statement)
-
-    for engine in engines:
-        sa.event.listen(engine, "before_cursor_execute", record)
-    try:
-        yield statements
-    finally:
-        for engine in engines:
-            sa.event.remove(engine, "before_cursor_execute", record)
 
 
 def test_documents_replace_by_key_and_list_in_key_order(
@@ -359,8 +342,6 @@ def test_queue_mutations_leave_other_workspaces_unchanged(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from tests.factory.test_beta_workers import _docs
-
     with workspace_scope(1):
         queued = {store.enqueue("jobs", project, {"v": 1}) for _ in range(3)}
     with workspace_scope(2):
@@ -527,3 +508,15 @@ def test_importing_the_server_app_does_not_load_the_beta_package() -> None:
         cwd=Path(omnigent.__file__).parent.parent,
     )
     assert result.stdout.strip().splitlines()[-1] == "[]"
+
+
+def test_queue_delays_cannot_exceed_seven_days(
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
+) -> None:
+    with pytest.raises(BetaStoreError, match="at most seven days"):
+        store.enqueue("jobs", project, {"v": 1}, delay_seconds=beta_store.MAX_DELAY_SECONDS + 1)
+    item = store.enqueue("jobs", project, {"v": 1}, delay_seconds=beta_store.MAX_DELAY_SECONDS)
+    clock.now += beta_store.MAX_DELAY_SECONDS - 1
+    assert store.claim("jobs") == []
+    clock.now += 1
+    assert [claimed.id for claimed in store.claim("jobs")] == [item]

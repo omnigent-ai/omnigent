@@ -11,17 +11,10 @@ from omnigent.db.db_models import workspace_scope
 from omnigent.factory.beta import kinds
 from omnigent.factory.beta.kinds import DocKind, EventStream, WorkQueue
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
+from tests.factory._beta_helpers import FakeClock
 
 
-class FakeClock:
-    def __init__(self) -> None:
-        self.now = 1_800_000_000.0
-
-    def __call__(self) -> float:
-        return self.now
-
-
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def _beta_registry(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     # High codes, clear of the kinds features register.
     monkeypatch.setitem(kinds.DOC_KINDS, "note", DocKind(code=901, cap=5))

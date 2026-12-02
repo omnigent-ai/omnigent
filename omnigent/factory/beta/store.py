@@ -92,6 +92,8 @@ TRACKED_KEYS_MAX = 10_000
 CLAIM_MAX = 32
 #: Longest retry delay.
 BACKOFF_MAX_SECONDS = 3_600
+#: Longest delay a queue item may ask for.
+MAX_DELAY_SECONDS = 7 * 86_400
 #: Dead letters one project keeps, and for how long.
 DEAD_LETTER_CAP = 1_000
 DEAD_LETTER_TTL_DAYS = 7
@@ -603,11 +605,14 @@ class SqlAlchemyBetaFactoryStore:
     ) -> str | None:
         """Add a work item, due after *delay_seconds*; its id, or ``None`` when gated off.
 
+        :raises BetaStoreError: When the delay exceeds seven days.
         :raises BetaRateLimitError: When this pod's rate for (project, queue) is spent.
         :raises BetaValueTooLargeError: When the stored payload is too large.
         """
         project, spec = _project(project_id), _queue(queue)
         _require_version(payload)
+        if delay_seconds > MAX_DELAY_SECONDS:
+            raise BetaStoreError("a queue item can be delayed by at most seven days")
         if not self._gate(project):
             return None
         workspace = current_workspace_id()
