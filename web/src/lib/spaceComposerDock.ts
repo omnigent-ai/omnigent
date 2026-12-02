@@ -148,6 +148,7 @@ export interface SpaceComposerScrollBudget {
 }
 
 const MIN_INPUT_HEIGHT = 48;
+const MIN_EDITOR_HEIGHT = 24;
 const MIN_ATTACHMENTS_HEIGHT = 40;
 // Attachments get at most this share of the room when both can't fit.
 const ATTACHMENTS_SHARE = 0.4;
@@ -184,4 +185,12 @@ export function spaceComposerScrollBudget(
     attachmentsCap = Math.max(MIN_ATTACHMENTS_HEIGHT, room - input.content);
   }
   return { input: inputCap, attachments: attachmentsCap };
+}
+
+/**
+ * The cap for the composer's editor in an input region capped at `inputCap`: what the region's
+ * padding and quote cards (`chrome`) leave, so a full editor doesn't push the region past its cap.
+ */
+export function spaceComposerEditorCap(inputCap: number, chrome: number): number {
+  return Math.max(MIN_EDITOR_HEIGHT, inputCap - chrome);
 }

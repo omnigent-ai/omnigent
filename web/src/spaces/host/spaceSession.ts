@@ -2,6 +2,7 @@
 // delivery.
 
 import { randomUUID } from "@/lib/randomUUID";
+import { newSessionHoldsSpaceDraft } from "@/shell/landingDrafts";
 import { sendUserMessage } from "@/lib/sessionsApi";
 import { queueSpaceComposerQuote } from "@/lib/spaceComposerQuotes";
 import {
@@ -210,12 +211,6 @@ function markPending(appId: string, actionId?: string, message?: string): void {
     messages: message ? [message] : [],
     onDelivered: [],
   });
-}
-
-/** Whether this tab opened New session for `appId`'s space session recently, and it isn't started. */
-function hasPendingStart(appId: string): boolean {
-  const current = pendingStarts.get(appId);
-  return current !== undefined && Date.now() - current.at <= PENDING_TTL_MS;
 }
 
 /**
@@ -659,9 +654,9 @@ export async function quoteInSpaceSession(
     .join("\n");
   if (app.permissions.publish) {
     // New session may already hold this space's start message, as the viewer edited it: the
-    // quote goes after that text, so a quote they removed doesn't come back. A fresh composer
-    // gets the start message with this quote.
-    const continuing = hasPendingStart(app.id);
+    // quote goes after that text, so a quote they removed doesn't come back. A fresh composer,
+    // or one holding a draft from elsewhere, gets the start message with this quote.
+    const continuing = newSessionHoldsSpaceDraft(app.id);
     addPendingRequest(app.id, quoted);
     const prompt = `${composeSpaceSessionPrompt(app)}\n\n${quoted}\n\n`;
     const append = continuing ? `${quoted}\n\n` : undefined;

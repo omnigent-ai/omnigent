@@ -21,6 +21,7 @@ import {
   resetSpaceComposerDock,
   setSpaceComposerDockElement,
   SPACE_COMPOSER_MARGIN,
+  spaceComposerEditorCap,
   spaceComposerScrollBudget,
   type SpaceComposerScrollBudget,
   useSpaceComposerDock,
@@ -119,7 +120,9 @@ function PopoverFrame({
   const [area, setArea] = useState({ width: 0, height: 0 });
   const [size, setSize] = useState({ width: WIDTH, height: 0 });
   // Caps for the composer's scrolling regions, so a tall draft keeps Send in view.
-  const [budget, setBudget] = useState<SpaceComposerScrollBudget | null>(null);
+  const [budget, setBudget] = useState<(SpaceComposerScrollBudget & { editor: number }) | null>(
+    null,
+  );
 
   // The composer renders into the body through a portal from the session page.
   const bodyRef = useCallback((element: HTMLDivElement | null) => {
@@ -135,18 +138,31 @@ function PopoverFrame({
       setSize({ width: frame.offsetWidth, height: frame.offsetHeight });
       const input = frame.querySelector<HTMLElement>("[data-composer-input-area]");
       const attachments = frame.querySelector<HTMLElement>("[data-composer-attachments]");
+      const editor = input?.querySelector<HTMLElement>("textarea, .cm-scroller") ?? null;
+      // The input region's padding and quote cards, around the editor.
+      const chrome = input && editor ? input.scrollHeight - editor.offsetHeight : 0;
       const region = (element: HTMLElement | null) => ({
         shown: element?.offsetHeight ?? 0,
         content: element?.scrollHeight ?? 0,
       });
-      const next = spaceComposerScrollBudget(
+      // The input's content counts the editor's whole text, not its capped height, so applying
+      // the caps changes nothing the next time they're measured.
+      const inputRegion = editor
+        ? { shown: input?.offsetHeight ?? 0, content: chrome + editor.scrollHeight }
+        : region(input);
+      const caps = spaceComposerScrollBudget(
         areaElement.clientHeight - 2 * SPACE_COMPOSER_MARGIN,
         frame.offsetHeight,
-        region(input),
+        inputRegion,
         region(attachments),
       );
+      const next = { ...caps, editor: spaceComposerEditorCap(caps.input, chrome) };
       setBudget((current) =>
-        current?.input === next.input && current.attachments === next.attachments ? current : next,
+        current?.input === next.input &&
+        current.attachments === next.attachments &&
+        current.editor === next.editor
+          ? current
+          : next,
       );
     };
     measure();
@@ -213,6 +229,7 @@ function PopoverFrame({
               ...(budget && {
                 "--composer-input-max-height": `${budget.input}px`,
                 "--composer-attachments-max-height": `${budget.attachments}px`,
+                "--composer-editor-max-height": `${budget.editor}px`,
               }),
             } as CSSProperties)
       }

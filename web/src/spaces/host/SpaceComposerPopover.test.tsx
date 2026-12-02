@@ -180,26 +180,26 @@ describe("the session's composer over a full screen space", () => {
     });
     fillScreen();
     // A 416 tall space (400 of room inside its margins); the popover's fixed rows, Send among
-    // them, are 100 tall; the draft's text is 60 tall, and its file and review-comment rows,
-    // one capped region, 400. Capped regions shrink to their cap, as the CSS does.
-    const NATURAL = { input: 60, attachments: 400 };
+    // them, are 100 tall. The draft's text is 44 tall, in an input region with 16 of padding;
+    // its file and review-comment rows, one capped region, are 400. Capped elements shrink to
+    // their cap, as the CSS does.
+    const PADDING = 16;
+    const NATURAL = { editor: 44, attachments: 400 };
     let popover: HTMLElement | null = null;
     const cap = (name: string, natural: number) => {
       const value = popover?.style.getPropertyValue(name);
       return value ? Math.min(natural, Number.parseInt(value, 10)) : natural;
     };
+    const editorHeight = () => cap("--composer-editor-max-height", NATURAL.editor);
+    const inputHeight = () => cap("--composer-input-max-height", PADDING + editorHeight());
     const heightOf = (element: HTMLElement): number => {
       if (element.dataset.testid === "area") return 416;
-      if (element.hasAttribute("data-composer-input-area"))
-        return cap("--composer-input-max-height", NATURAL.input);
+      if (element.tagName === "TEXTAREA") return editorHeight();
+      if (element.hasAttribute("data-composer-input-area")) return inputHeight();
       if (element.hasAttribute("data-composer-attachments"))
         return cap("--composer-attachments-max-height", NATURAL.attachments);
       if (element.dataset.testid === "space-composer-popover")
-        return (
-          100 +
-          cap("--composer-input-max-height", NATURAL.input) +
-          cap("--composer-attachments-max-height", NATURAL.attachments)
-        );
+        return 100 + inputHeight() + cap("--composer-attachments-max-height", NATURAL.attachments);
       return 0;
     };
     vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (
@@ -212,11 +212,12 @@ describe("the session's composer over a full screen space", () => {
     ) {
       return heightOf(this);
     });
-    // A capped region still scrolls through all its content.
+    // A capped element still scrolls through all its content.
     vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(function (
       this: HTMLElement,
     ) {
-      if (this.hasAttribute("data-composer-input-area")) return NATURAL.input;
+      if (this.tagName === "TEXTAREA") return NATURAL.editor;
+      if (this.hasAttribute("data-composer-input-area")) return PADDING + editorHeight();
       if (this.hasAttribute("data-composer-attachments")) return NATURAL.attachments;
       return heightOf(this);
     });
@@ -243,26 +244,36 @@ describe("the session's composer over a full screen space", () => {
     const body = screen.getByTestId("space-composer-popover-body");
     const input = document.createElement("div");
     input.setAttribute("data-composer-input-area", "");
+    const editor = document.createElement("textarea");
+    input.append(editor);
     const attachments = document.createElement("div");
     attachments.setAttribute("data-composer-attachments", "");
     body.append(input, attachments);
 
-    const caps: string[] = [];
+    const caps = () =>
+      [
+        "--composer-input-max-height",
+        "--composer-editor-max-height",
+        "--composer-attachments-max-height",
+      ]
+        .map((name) => popover?.style.getPropertyValue(name))
+        .join("/");
+    const rounds: string[] = [];
     for (let round = 0; round < 4; round += 1) {
       act(() => resize());
-      caps.push(
-        `${popover.style.getPropertyValue("--composer-input-max-height")}/${popover.style.getPropertyValue("--composer-attachments-max-height")}`,
-      );
+      rounds.push(caps());
     }
     // The first measure caps the attachments (the short text keeps its height); then it stays put.
-    expect(caps).toEqual(["60px/240px", "60px/240px", "60px/240px", "60px/240px"]);
+    expect(rounds).toEqual(Array(4).fill("60px/44px/240px"));
     expect(heightOf(popover)).toBeLessThanOrEqual(400);
 
-    // The viewer types more: the text's region grows past its cap, and the room is shared again.
-    NATURAL.input = 300;
-    fireEvent.input(input);
-    expect(popover.style.getPropertyValue("--composer-input-max-height")).toBe("180px");
-    expect(popover.style.getPropertyValue("--composer-attachments-max-height")).toBe("120px");
+    // The viewer types more: the text grows past its share, and the room is shared again. The
+    // editor's cap leaves room for the region's padding, so the whole popover still fits.
+    NATURAL.editor = 284;
+    fireEvent.input(editor);
+    for (let round = 0; round < 3; round += 1) act(() => resize());
+    expect(caps()).toBe("180px/164px/120px");
+    expect(heightOf(popover)).toBeLessThanOrEqual(400);
     expect(popover).toHaveAttribute("data-composer-budget");
     expect(popover.style.top).toBe("8px");
   });

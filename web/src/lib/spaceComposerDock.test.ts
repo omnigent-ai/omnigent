@@ -8,6 +8,7 @@ import {
   reopenSpaceComposerDock,
   resetSpaceComposerDock,
   setSpaceComposerDockElement,
+  spaceComposerEditorCap,
   spaceComposerScrollBudget,
   thenCloseSpaceComposerDock,
   useSpaceComposerDock,
@@ -122,6 +123,11 @@ describe("the composer's scroll caps in the popover", () => {
 
   it("never cap the input below a usable height", () => {
     expect(spaceComposerScrollBudget(150, 600, region(300), region(0)).input).toBe(48);
+  });
+
+  it("leave the input region's padding and quotes out of the editor's cap, down to one line", () => {
+    expect(spaceComposerEditorCap(180, 16)).toBe(164);
+    expect(spaceComposerEditorCap(60, 200)).toBe(24);
   });
 });
 

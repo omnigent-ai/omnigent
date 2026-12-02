@@ -1,6 +1,8 @@
 import { waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { resetSpaceComposerDock, useSpaceComposerDock } from "@/lib/spaceComposerDock";
+import { landingDrafts } from "@/shell/landingDrafts";
+import type { LandingDraft } from "@/shell/NewChatDialog";
 
 import type * as IdentityModule from "@/lib/identity";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
@@ -1123,7 +1125,14 @@ describe("space session", () => {
   });
 
   describe("with no space session, while the space fills the screen", () => {
+    // New session parks the draft a link gave it, edits included, with the link's space.
+    const parkNewSessionDraft = (message: string, spaceId?: string) => {
+      landingDrafts.set(null, { draft: { message, spaceId } as LandingDraft, revision: 1 });
+    };
+    const startMessageOf = (url: string) => parse(url).searchParams.get("prompt") ?? "";
+
     beforeEach(() => {
+      landingDrafts.clear();
       fillsScreen = true;
       server.use(
         rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
@@ -1151,6 +1160,13 @@ describe("space session", () => {
 
     it("adds a later Reply after New session's own text, so a quote the viewer removed stays removed", async () => {
       await quoteInSpaceSession(EDITOR, "reply", "Card A", navigate);
+      parkNewSessionDraft("My own note", "app-1");
+      // Long after the first Reply: New session still holds the draft, so it is still added to.
+      const later = Date.now() + 2 * 60 * 60 * 1000;
+      vi.spyOn(Date, "now").mockReturnValue(later);
+      onTestFinished(() => {
+        vi.restoreAllMocks();
+      });
       await quoteInSpaceSession(EDITOR, "reply", "Card B", navigate);
 
       const opened = parse(navigate.mock.calls[1][0]);
@@ -1166,6 +1182,7 @@ describe("space session", () => {
 
     it("adds a quote again when Reply is chosen on it again, as each Reply adds its quote", async () => {
       await quoteInSpaceSession(EDITOR, "reply", "Card A", navigate);
+      parkNewSessionDraft(startMessageOf(navigate.mock.calls[0][0]), "app-1");
       await quoteInSpaceSession(EDITOR, "reply", "Card A", navigate);
 
       expect(parse(navigate.mock.calls[1][0]).searchParams.get("prompt_append")).toBe(
@@ -1175,6 +1192,7 @@ describe("space session", () => {
 
     it("adds Ask in side chat's quote after the earlier Reply when it leaves full screen", async () => {
       await quoteInSpaceSession(EDITOR, "reply", "Card A", navigate);
+      parkNewSessionDraft(startMessageOf(navigate.mock.calls[0][0]), "app-1");
       await quoteInSpaceSession(EDITOR, "side_chat", "Card B", navigate);
 
       const opened = parse(navigate.mock.calls[1][0]);
@@ -1185,12 +1203,31 @@ describe("space session", () => {
 
     it("adds a quote after an action requested before it", async () => {
       await openSpaceSession(EDITOR, "Space action\n{}", navigate, { deliver: true });
+      parkNewSessionDraft(startMessageOf(navigate.mock.calls[0][0]), "app-1");
       await quoteInSpaceSession(EDITOR, "reply", "Card A", navigate);
 
       expect(parse(navigate.mock.calls[1][0]).searchParams.get("prompt_append")).toBe(
         "> Card A\n\n",
       );
     });
+
+    it.each([
+      ["a link from elsewhere", undefined],
+      ["another space", "app-2"],
+    ])(
+      "replaces a New session draft from %s, rather than adding to it",
+      async (_label, spaceId) => {
+        parkNewSessionDraft("Unrelated text", spaceId);
+        await quoteInSpaceSession(EDITOR, "reply", "Card A", navigate);
+
+        const opened = parse(navigate.mock.calls[0][0]);
+        expect(opened.searchParams.get("prompt_append")).toBeNull();
+        expect(opened.searchParams.get("prompt")).toContain("> Card A");
+        expect(requestSpaceCreateSessionMenu).toHaveBeenLastCalledWith(
+          expect.objectContaining({ spaceId: "app-1" }),
+        );
+      },
+    );
   });
 
   it("links the space to the session it opens, so its side panel shows the space", async () => {

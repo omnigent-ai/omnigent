@@ -4,6 +4,7 @@ import {
   removeNestedSessionDraft,
 } from "@/lib/nestedSessionDrafts";
 import { PROMPT_APPEND_PARAM, SPACE_START_PARAM } from "@/spaces/host/spacePages";
+import { landingDrafts } from "./landingDrafts";
 import { useSiblingSessionDestinations } from "@/hooks/useSharing";
 import { useLoadedConversations } from "@/hooks/useSidebarData";
 import { useComposerContext } from "@/hooks/useComposerContext";
@@ -2139,9 +2140,14 @@ export function AgentHarnessPicker({
 
 // Drafts survive navigation within this page load, with one slot per source.
 // Successful creation clears only its slot; a page refresh starts clean.
-interface LandingDraft {
+export interface LandingDraft {
   /** Parked at prompt-link consumption: the composer keeps it in step with edits. */
   fromLink?: boolean;
+  /**
+   * The space whose start message a link put in this draft. A link from anywhere else, or a
+   * copied message, replaces the text and clears it.
+   */
+  spaceId?: string;
   mcpRegistryServices: string[];
   // `?project=` context the draft was composed under ("" = plain visit).
   // A draft restored under a DIFFERENT project only brings back its text and
@@ -2180,12 +2186,11 @@ interface LandingDraft {
 }
 
 const LANDING_IMPORT_DISMISSED_STORAGE_KEY = "omnigent:landing-import-dismissed";
-interface LandingDraftState {
+export interface LandingDraftState {
   draft: LandingDraft | null;
   revision: number;
   nestedProvisional?: ReturnType<typeof newTempConversation>;
 }
-const landingDrafts = new Map<string | null, LandingDraftState>();
 
 function writeLandingDraft(state: LandingDraftState, draft: LandingDraft | null): void {
   state.draft = draft;
@@ -2698,6 +2703,8 @@ function NewChatLandingContent({
   // removed, must not add its text a second time. Another navigation, even with the same text,
   // is a new link.
   const consumedLinkRef = useRef<URLSearchParams | null>(null);
+  // The space whose start message is in the draft; see `LandingDraft.spaceId`.
+  const linkSpaceRef = useRef<string | undefined>(restoredDraft?.spaceId);
   useEffect(() => {
     if (!searchParams.has("prompt") && handoffToken === null) return;
     if (consumedLinkRef.current === searchParams) return;
@@ -2707,6 +2714,8 @@ function NewChatLandingContent({
       messageBeforeLinkRef.current = null;
       const appending = Boolean(linkedAppend?.trim()) && current.trim() !== "";
       const next = appending ? `${current.trimEnd()}\n\n${linkedAppend}` : linkedPrompt;
+      // Added text keeps the draft's space; a replacing link's text is from its own.
+      if (!appending) linkSpaceRef.current = searchParams.get(SPACE_START_PARAM) ?? undefined;
       setMessage(next);
       // Added text keeps the message's tags; a replacing link's text is literal, so the parked
       // copy carries none of the old tags.
@@ -2716,11 +2725,13 @@ function NewChatLandingContent({
         message: next,
         ...(appending ? {} : { mentions: undefined }),
         fromLink: true,
+        spaceId: linkSpaceRef.current,
       });
       syncsParkedDraftRef.current = true;
       keptLinkedRef.current = keepLinkedPrompt(siblingSourceId, next);
     } else if (handoff !== null) {
       // The handoff replaced the draft, so a prompt kept for this composer is stale.
+      linkSpaceRef.current = undefined;
       keptLinkedRef.current = null;
       forgetKeptLinkedPrompt(siblingSourceId, null);
     }
@@ -3267,6 +3278,7 @@ function NewChatLandingContent({
     costControlMode,
     agentFromConfig: agentFromConfigRef.current,
     workspaceFromConfig: workspaceFromConfigRef.current,
+    spaceId: linkSpaceRef.current,
   };
   useEffect(() => {
     // Re-set on setup so StrictMode's setup→cleanup→setup double-invoke

@@ -93,6 +93,7 @@ import {
   NewChatLandingScreen,
   resetLandingDraft,
 } from "./NewChatDialog";
+import { newSessionHoldsSpaceDraft } from "./landingDrafts";
 import {
   useSandboxModelOptions,
   useSandboxUnsupportedAgents,
@@ -1667,9 +1668,17 @@ describe("prompt URL handoff", () => {
     expect(input()).toHaveValue("Start note\n\n> Card B");
   });
 
-  it("takes a fresh mount's prompt once when its link also adds text, with nothing here before", () => {
-    renderLanding({}, "/?prompt=Start+note%0A%0A%3E+Card+B&prompt_append=%3E+Card+B");
-    expect(screen.getByTestId("new-chat-landing-input")).toHaveValue("Start note\n\n> Card B");
+  it("remembers which space's link its draft came from, through edits, until another link replaces it", () => {
+    renderLanding({}, "/?prompt=Start+note&space_start=app-1");
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "Start note\n\nMy comment" },
+    });
+    expect(newSessionHoldsSpaceDraft("app-1")).toBe(true);
+    expect(newSessionHoldsSpaceDraft("app-2")).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Open another prompt link" }));
+    expect(screen.getByTestId("new-chat-landing-input")).toHaveValue("Another request");
+    expect(newSessionHoldsSpaceDraft("app-1")).toBe(false);
   });
 
   it.each([
@@ -4080,7 +4089,7 @@ describe("NewChatLandingScreen", () => {
     expect(screen.getByTestId("new-chat-landing-input")).not.toHaveClass("min-h-[42px]");
     expect(screen.getByTestId("new-chat-landing-input")).toHaveClass("md:min-h-[42px]");
     expect(screen.getByTestId("new-chat-landing-input")).toHaveClass(
-      "max-h-[min(180px,var(--composer-input-max-height,180px))]",
+      "max-h-[min(180px,var(--composer-editor-max-height,180px))]",
       "overflow-y-auto",
       "p-0",
       "text-ui",

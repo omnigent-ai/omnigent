@@ -509,10 +509,10 @@ function theme(heightMode: ComposerInputHeightMode): Extension {
       lineHeight: "inherit",
       overflowX: "hidden",
       overflowY: unbounded ? "visible" : "auto",
-      // A host can lower the cap with `--composer-input-max-height`, as a space's popover does.
+      // A host can lower the cap with `--composer-editor-max-height`, as a space's popover does.
       maxHeight: unbounded
         ? "none"
-        : `min(${COMPOSER_MAX_HEIGHT_PX}px, var(--composer-input-max-height, ${COMPOSER_MAX_HEIGHT_PX}px))`,
+        : `min(${COMPOSER_MAX_HEIGHT_PX}px, var(--composer-editor-max-height, ${COMPOSER_MAX_HEIGHT_PX}px))`,
       scrollbarWidth: "thin",
       scrollbarColor: "color-mix(in srgb, var(--foreground) 28%, transparent) transparent",
     },
