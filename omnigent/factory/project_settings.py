@@ -94,6 +94,10 @@ class SqlAlchemyFactorySettingsStore:
             query_name_prefix="omnigent.factory.project_settings",
             immediate=True,
         )
+        self._read_session = make_named_managed_session_maker(
+            get_or_create_engine(storage_location),
+            query_name_prefix="omnigent.factory.project_settings",
+        )
 
     def snapshot(self, project: Project) -> FactorySettingsSnapshot:
         """Capture a project's settings and memoize its opt-in check for this read."""
@@ -113,7 +117,7 @@ class SqlAlchemyFactorySettingsStore:
         ]
         if not candidates:
             return set()
-        with self._session("select_projects_with_lead") as session:
+        with self._read_session("select_projects_with_lead") as session:
             return set(
                 session.scalars(
                     select(SqlProjectIdentity.project_id).where(

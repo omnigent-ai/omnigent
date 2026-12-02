@@ -167,21 +167,20 @@ def test_only_the_owner_or_a_manager_can_share(
 def test_listings_page_by_key_and_skip_grants_that_dont_apply(
     provider: SqlProjectShareProvider, make_project: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    shared = sorted((make_project() for _ in range(3)), key=lambda project: project.id)
+    shared = sorted((make_project() for _ in range(4)), key=lambda project: project.id)
     for project in shared:
         provider.grant(project, VIEWER, LEVEL_READ, actor=OWNER)
     dark = make_project(factory_on=False)
     provider.grant(dark, VIEWER, LEVEL_READ, actor=OWNER)
 
-    orphan = make_project()
-    provider.grant(orphan, VIEWER, LEVEL_READ, actor=OWNER)
+    orphan = shared.pop(0)
     with provider._engine.begin() as connection:
         connection.execute(sa.delete(SqlProject).where(SqlProject.id == orphan.id))
     source_ids = sorted([project.id for project in shared] + [dark.id, orphan.id])
     cursor = source_ids[source_ids.index(orphan.id) - 1] if source_ids.index(orphan.id) else None
     orphan_page = provider.shared_with_me(VIEWER, after=cursor, limit=1)
     assert orphan_page.items == []
-    assert orphan_page.next_cursor == (orphan.id if orphan.id != source_ids[-1] else None)
+    assert orphan_page.next_cursor == orphan.id
 
     seen, cursor = [], None
     while True:
@@ -339,7 +338,7 @@ def _default_workspace() -> Iterator[None]:
 
 
 @pytest.fixture
-def identity_queries(provider: SqlProjectShareProvider) -> Iterator[list[str]]:
+def access_queries(provider: SqlProjectShareProvider) -> Iterator[list[str]]:
     queries: list[str] = []
 
     def record(
@@ -350,8 +349,7 @@ def identity_queries(provider: SqlProjectShareProvider) -> Iterator[list[str]]:
         context: Any,
         executemany: bool,
     ) -> None:
-        if statement.lstrip().upper().startswith("SELECT") and "project_identities" in statement:
-            queries.append(statement)
+        queries.append(statement)
 
     sa.event.listen(provider._engine, "before_cursor_execute", record)
     try:
@@ -395,7 +393,7 @@ def test_batches_read_leads_once_only_when_enabled(
     db_uri: str,
     provider: SqlProjectShareProvider,
     make_project: Any,
-    identity_queries: list[str],
+    access_queries: list[str],
     path: str,
     enabled: bool | None,
 ) -> None:
@@ -411,7 +409,7 @@ def test_batches_read_leads_once_only_when_enabled(
         session_id = conversations.create_conversation(title="work").id
         conversations.set_conversation_project(session_id, project.id)
         session_ids.append(session_id)
-    identity_queries.clear()
+    access_queries.clear()
     if path == "levels":
         result = provider.levels([project.id for project in projects], VIEWER)
         expected = {project.id: LEVEL_READ for project in projects}
@@ -422,7 +420,10 @@ def test_batches_read_leads_once_only_when_enabled(
         result = provider.session_levels(VIEWER, session_ids)
         expected = dict.fromkeys(session_ids, LEVEL_READ)
     assert result == (expected if enabled else ([] if path == "listing" else {}))
-    assert len(identity_queries) == (1 if enabled else 0)
+    assert sum("project_identities" in query for query in access_queries) == (1 if enabled else 0)
+    assert not any(
+        query.lstrip().upper().startswith("BEGIN IMMEDIATE") for query in access_queries
+    )
 
 
 @pytest.mark.parametrize("enabled", [False, None])
@@ -430,7 +431,7 @@ def test_single_project_without_enabled_does_not_read_identities(
     db_uri: str,
     provider: SqlProjectShareProvider,
     make_project: Any,
-    identity_queries: list[str],
+    access_queries: list[str],
     enabled: bool | None,
 ) -> None:
     project = make_project(factory_on=enabled is False)
@@ -440,9 +441,9 @@ def test_single_project_without_enabled_does_not_read_identities(
         )
         assert project is not None
     provider.grant(project, VIEWER, LEVEL_READ, actor=OWNER)
-    identity_queries.clear()
+    access_queries.clear()
     assert provider.level(project, VIEWER) is None
-    assert identity_queries == []
+    assert access_queries == []
 
 
 @pytest.mark.parametrize("has_lead", [True, False])
