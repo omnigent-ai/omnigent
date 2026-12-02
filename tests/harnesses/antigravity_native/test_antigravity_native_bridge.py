@@ -2162,20 +2162,28 @@ def test_seed_isolated_agy_home_leaves_malformed_settings_untouched(
             },
             id="enterprise",
         ),
-        pytest.param(
-            {
-                "consumerOnboardingComplete": True,
-                "enterpriseOnboardingComplete": False,
-                "onboardingComplete": True,
-            },
-            id="consumer",
+        *(
+            pytest.param(
+                {
+                    "consumerOnboardingComplete": False,
+                    "enterpriseOnboardingComplete": False,
+                    "onboardingComplete": False,
+                    completed_flag: True,
+                },
+                id=f"only-{completed_flag}",
+            )
+            for completed_flag in (
+                "consumerOnboardingComplete",
+                "enterpriseOnboardingComplete",
+                "onboardingComplete",
+            )
         ),
     ],
 )
 def test_seed_isolated_agy_home_prefers_real_onboarding_marker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, real_state: dict[str, object]
 ) -> None:
-    """The user's real onboarding marker is copied over the synthetic default.
+    """A real marker with any completed flow is copied byte for byte over the synthetic default.
 
     The real marker carries auth-flow state the synthetic one lacks
     (``enterpriseOnboardingComplete``, ``previousAuthMethod``); without it an
@@ -2185,7 +2193,8 @@ def test_seed_isolated_agy_home_prefers_real_onboarding_marker(
     fake_home = tmp_path / "real-home"
     real_marker = fake_home / ".gemini" / "antigravity-cli" / "cache" / "onboarding.json"
     real_marker.parent.mkdir(parents=True)
-    real_marker.write_text(json.dumps(real_state), encoding="utf-8")
+    real_content = json.dumps(real_state, indent=4)
+    real_marker.write_text(real_content, encoding="utf-8")
     monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
 
     bridge_dir = tmp_path / "bridge"
@@ -2193,11 +2202,11 @@ def test_seed_isolated_agy_home_prefers_real_onboarding_marker(
     seed_isolated_agy_home(bridge_dir)
 
     iso_marker = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "cache" / "onboarding.json"
-    assert json.loads(iso_marker.read_text(encoding="utf-8")) == real_state
+    assert iso_marker.read_bytes() == real_content.encode()
 
 
 @pytest.mark.parametrize(
-    ("real_content", "preserved"),
+    ("real_content", "preserved", "readable"),
     [
         pytest.param(
             json.dumps(
@@ -2209,11 +2218,18 @@ def test_seed_isolated_agy_home_prefers_real_onboarding_marker(
                 }
             ),
             {"previousAuthMethod": "api_key"},
+            True,
             id="all-flags-false",
         ),
-        pytest.param("{}", {}, id="empty-object"),
-        pytest.param("[]", {}, id="non-object"),
-        pytest.param("{not json", {}, id="corrupt"),
+        pytest.param("{}", {}, True, id="empty-object"),
+        pytest.param("[]", {}, True, id="non-object"),
+        pytest.param("{not json", {}, True, id="corrupt"),
+        pytest.param(
+            json.dumps({"onboardingComplete": True, "previousAuthMethod": "gcp"}),
+            {},
+            False,
+            id="unreadable",
+        ),
     ],
 )
 def test_seed_isolated_agy_home_completes_unfinished_real_onboarding_marker(
@@ -2221,6 +2237,7 @@ def test_seed_isolated_agy_home_completes_unfinished_real_onboarding_marker(
     monkeypatch: pytest.MonkeyPatch,
     real_content: str,
     preserved: dict[str, object],
+    readable: bool,
 ) -> None:
     """A real marker without a completed flow cannot reopen the first-run wizard."""
     fake_home = tmp_path / "real-home"
@@ -2228,6 +2245,15 @@ def test_seed_isolated_agy_home_completes_unfinished_real_onboarding_marker(
     real_marker.parent.mkdir(parents=True)
     real_marker.write_text(real_content, encoding="utf-8")
     monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+    if not readable:
+        read_bytes = Path.read_bytes
+
+        def unreadable(path: Path) -> bytes:
+            if path == real_marker:
+                raise PermissionError("marker unreadable")
+            return read_bytes(path)
+
+        monkeypatch.setattr(Path, "read_bytes", unreadable)
 
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir()
