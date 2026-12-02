@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session, undefer
 from omnigent.db.db_models import (
     SqlProjectTicket,
     SqlProjectTicketEvent,
+    SqlProjectTicketHandoff,
     SqlProjectTicketSession,
     workspace_scope,
 )
@@ -116,7 +117,7 @@ def ticket_store_engine(previous_revision_engine: sa.Engine) -> sa.Engine:
     if engine.dialect.name == "cockroachdb":
         # Only store tests need these tables; the migration changes project_tickets alone.
         metadata = sa.MetaData()
-        for model in (SqlProjectTicketEvent, SqlProjectTicketSession):
+        for model in (SqlProjectTicketEvent, SqlProjectTicketSession, SqlProjectTicketHandoff):
             table = model.__table__.to_metadata(metadata)
             for constraint in list(table.constraints):
                 if isinstance(constraint, sa.CheckConstraint):
@@ -125,6 +126,9 @@ def ticket_store_engine(previous_revision_engine: sa.Engine) -> sa.Engine:
             conn.execute(sa.text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
             metadata.create_all(conn)
             conn.commit()
+    else:
+        # Current ticket cleanup needs its independent handoff table on either filter schema.
+        SqlProjectTicketHandoff.__table__.create(engine, checkfirst=True)
     return engine
 
 
