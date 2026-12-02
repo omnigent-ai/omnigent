@@ -1432,6 +1432,87 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
     )
     assert refused.status_code == 400, refused.text
 
+    if native:
+        from omnigent.factory.role_launch import ROLE_CONTINUATION_SOURCE_LABEL_KEY
+        from omnigent.native._native_supersession import clear_replacement_create_body
+
+        conversations = SqlAlchemyConversationStore(db_uri)
+        identities = client._transport.app.state.factory.identities
+        set_active = identities.set_active_session
+        old_id = session.id
+        # The unchanged installed clients copy all labels from a real snapshot.
+        for turn in range(2):
+            snapshot = (await client.get(role, headers=HEADERS)).json()
+            labels = dict(snapshot["labels"])
+            labels.setdefault("omnigent.claude_native.bridge_id", old_id)
+            replacement = clear_replacement_create_body(
+                snapshot, agent_id=snapshot["agent_id"], labels=labels
+            )
+            assert labels[ROLE_CONTINUATION_SOURCE_LABEL_KEY] == snapshot["id"]
+            before = {row.id for row in conversations.list_conversations(limit=100).data}
+            for headers, changes, status in (
+                (AS_BOB, {}, 403),
+                (_token_only(ALICE), {}, 403),
+                (HEADERS, {"permission_mode": "bypassPermissions"}, 400),
+                (
+                    HEADERS,
+                    {"labels": {**labels, PROJECT_IDENTITY_LABEL_KEY: uuid.uuid4().hex}},
+                    400,
+                ),
+                (
+                    HEADERS,
+                    {
+                        "labels": {
+                            key: value
+                            for key, value in labels.items()
+                            if key != ROLE_CONTINUATION_SOURCE_LABEL_KEY
+                        }
+                    },
+                    400,
+                ),
+            ):
+                refused = await client.post(
+                    "/v1/sessions", json={**replacement, **changes}, headers=headers
+                )
+                assert refused.status_code == status, refused.text
+            assert {row.id for row in conversations.list_conversations(limit=100).data} == before
+            if turn:
+
+                def change_before_binding(
+                    project: str, identity: str, target: str | None, *, expected: object = None
+                ) -> bool:
+                    assert set_active(project, identity, old_id, expected=expected)
+                    return set_active(project, identity, target, expected=expected)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(identities, "set_active_session", change_before_binding)
+                    refused = await client.post("/v1/sessions", json=replacement, headers=HEADERS)
+                assert refused.status_code == 409, refused.text
+                assert {
+                    row.id for row in conversations.list_conversations(limit=100).data
+                } == before
+                assert identities.get_identity(project_id, identity_id).active_session_id == old_id
+                assert set_active(project_id, identity_id, snapshot["id"], expected=old_id)
+            continuation_headers = HEADERS
+            if turn:
+                token = f"runner-{uuid.uuid4().hex}"
+                conversations.set_runner_id(snapshot["id"], token_bound_runner_id(token))
+                continuation_headers = {**HEADERS, RUNNER_TUNNEL_TOKEN_HEADER: token}
+            continued = await client.post(
+                "/v1/sessions", json=replacement, headers=continuation_headers
+            )
+            assert continued.status_code == 201, continued.text
+            role = f"/v1/sessions/{continued.json()['id']}"
+            active = conversations.get_conversation(continued.json()["id"])
+            assert active is not None and active.terminal_launch_args == expected_args
+            assert active.labels[PROJECT_IDENTITY_LABEL_KEY] == identity_id
+            assert active.labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
+            assert ROLE_CONTINUATION_SOURCE_LABEL_KEY not in active.labels
+            assert identities.get_identity(project_id, identity_id).active_session_id == active.id
+            for edit in APPROVAL_SKIPPING_EDITS:
+                refused = await client.patch(role, json=edit, headers=HEADERS)
+                assert refused.status_code == 400, refused.text
+
     if original_id is not None:
         contents = await client.get(f"{role}/agent/contents", headers=HEADERS)
         assert contents.status_code == 200, contents.text
