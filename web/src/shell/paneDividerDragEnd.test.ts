@@ -8,8 +8,8 @@ afterEach(() => {
 
 describe("a divider drag's end line", () => {
   it("names the session, the handle and the reason", () => {
-    expect(formatDividerDragEnd("conv_1", "corner", "pointer-lost")).toBe(
-      "[pane-divider] drag ended unsaved session=conv_1 handle=corner reason=pointer-lost",
+    expect(formatDividerDragEnd("conv_1", "corner", "pointer-cancelled")).toBe(
+      "[pane-divider] drag ended unsaved session=conv_1 handle=corner reason=pointer-cancelled",
     );
   });
 

@@ -30,21 +30,22 @@ const allTwoBlocked =
   "Your browser blocked all 2 pull requests from opening. Allow pop-ups for this site, then try again.";
 const oneBlocked =
   "Your browser blocked the pull request from opening. Allow pop-ups for this site, then try again.";
-/** Waits out the Toaster's close animation, after which a dismissed toast is marked removed. */
+/** Longer than the Toaster's close animation, after which a dismissed toast is marked removed. */
+const CLOSE_ANIMATION_MS = 500;
 const settle = () =>
   act(async () => {
-    await new Promise((resolve) => {
-      setTimeout(resolve, 500);
-    });
+    await vi.advanceTimersByTimeAsync(CLOSE_ANIMATION_MS + 1);
   });
 
 beforeEach(() => {
+  vi.useFakeTimers();
   outcome.mockReset().mockReturnValue("blocked");
   render(<Toaster />);
 });
 afterEach(() => {
   toast.dismiss();
   cleanup();
+  vi.useRealTimers();
 });
 
 describe("openSelectionLinks's blocked notice", () => {
@@ -53,7 +54,8 @@ describe("openSelectionLinks's blocked notice", () => {
       href === linkTo(1).href ? "opened" : "blocked",
     );
     act(() => openSelectionLinks("conv_1", [linkTo(1), linkTo(2), linkTo(3)]));
-    fireEvent.click(await screen.findByRole("button", { name: "Open the Rest" }));
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    fireEvent.click(screen.getByRole("button", { name: "Open the Rest" }));
     await settle();
     expect(shownNotices()).toEqual([expect.stringContaining(allTwoBlocked)]);
     expect(screen.getByRole("button", { name: "Try Again" })).toBeVisible();

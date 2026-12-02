@@ -1,16 +1,38 @@
 // The chat pane's own row with floating panes, at the top of a terminal-first session's card:
-// it names the pane and holds the Chat/Terminal switch at its end, moved from the header.
+// it names the pane and holds the Chat/Terminal switch at its end, moved from the header. While
+// the agent pane's row holds the switch instead, as Terminal shows it, this row hides, so the
+// card has one toolbar.
 
-import { useChatPaneViewToggleHostRef } from "./chatPaneToolbarHost";
+import { useCallback, useState } from "react";
+
+import { cn } from "@/lib/utils";
+
+import { useChatPaneViewToggleHost, useChatPaneViewToggleHostRef } from "./chatPaneToolbarHost";
 
 export function ChatPaneStrip({ conversationId }: { conversationId: string }) {
-  const viewToggleHostRef = useChatPaneViewToggleHostRef(conversationId);
+  // A fallback: a pane row that holds the switch keeps it, whichever of the two mounted last.
+  const claim = useChatPaneViewToggleHostRef(conversationId, { fallback: true });
+  const [ownHost, setOwnHost] = useState<HTMLElement | null>(null);
+  const viewToggleHostRef = useCallback(
+    (element: HTMLElement | null) => {
+      claim(element);
+      setOwnHost(element);
+    },
+    [claim],
+  );
+  const host = useChatPaneViewToggleHost(conversationId);
+  // Kept mounted while hidden, so its claim returns the switch here when the pane's row goes.
+  const holdsSwitch = ownHost === null || host === ownHost;
   return (
     <div
       role="group"
       aria-label="Chat pane"
       data-chat-pane-strip=""
-      className="relative z-10 flex h-7 shrink-0 items-center gap-1 px-1 text-xs"
+      hidden={!holdsSwitch}
+      className={cn(
+        "relative z-10 flex h-7 shrink-0 items-center gap-1 px-1 text-xs",
+        !holdsSwitch && "hidden",
+      )}
     >
       {/* With one pane there's nothing to tell it from, so only assistive tech hears its name. */}
       <span className="sr-only">Chat</span>

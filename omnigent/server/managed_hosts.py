@@ -671,6 +671,42 @@ class ManagedLaunch:
     # The sandbox host this launch bound the session to, once it has.
     host_id: str | None = None
     host_online_failure_hint: Callable[[], str | None] | None = None
+    # The scheduled-task run that began this launch, if one did. The tracker keeps one
+    # entry per session, so that run tells its own launch from a later one by this.
+    scheduled_run_id: str | None = None
+
+
+@dataclass(eq=False)
+class ManagedLaunchWatch:
+    """
+    One caller's view of a session's launches while it decides whether to begin one.
+
+    Opened by :meth:`ManagedLaunchTracker.watch`. Compared by identity: two callers
+    watching one session hold equal fields and are still separate watches.
+
+    :param tracker: The tracker the watch was opened on.
+    :param session_id: Session/conversation identifier.
+    :param seen: The launch in flight when the watch opened, replaced by each
+        launch begun since. ``None`` when there has been none.
+    """
+
+    tracker: ManagedLaunchTracker
+    session_id: str
+    seen: ManagedLaunch | None = None
+
+    def joinable(self) -> ManagedLaunch | None:
+        """
+        Return the launch the caller should wait on instead of beginning one.
+
+        :returns: The session's in-flight launch, or one that succeeded since the
+            watch opened (the tracker no longer holds it). ``None`` when there is
+            no such launch or the latest one failed; the caller begins a new one.
+        """
+        tracked = self.tracker.get(self.session_id)
+        launch = tracked if tracked is not None else self.seen
+        if launch is None or launch.error is not None:
+            return None
+        return launch
 
 
 # An unattended caller (an automation run) does not wake a session's sandbox again
@@ -738,6 +774,7 @@ class ManagedLaunchTracker:
         """
         self._by_session: dict[str, ManagedLaunch] = {}
         self._failure_streaks: dict[str, LaunchFailureStreak] = {}
+        self._watches: dict[str, list[ManagedLaunchWatch]] = {}
         self._clock = clock
 
     def begin(self, session_id: str) -> None:
@@ -750,7 +787,35 @@ class ManagedLaunchTracker:
         :param session_id: Session/conversation identifier,
             e.g. ``"conv_abc123"``.
         """
-        self._by_session[session_id] = ManagedLaunch(settled=asyncio.Event())
+        launch = ManagedLaunch(settled=asyncio.Event())
+        self._by_session[session_id] = launch
+        for watch in self._watches.get(session_id, ()):
+            watch.seen = launch
+
+    @contextmanager
+    def watch(self, session_id: str) -> Iterator[ManagedLaunchWatch]:
+        """
+        Follow *session_id*'s launches while a caller decides whether to begin one.
+
+        A successful launch is forgotten as it settles, so a caller that awaits
+        between :meth:`get` and :meth:`begin` cannot tell "no launch" from "one ran
+        and succeeded meanwhile" and would begin a second. Open the watch before
+        the first await and ask it, not :meth:`get`, for the launch to join.
+
+        :param session_id: Session/conversation identifier.
+        :returns: A context manager yielding the caller's :class:`ManagedLaunchWatch`.
+        """
+        current = self._by_session.get(session_id)
+        in_flight = current if current is not None and not current.settled.is_set() else None
+        watch = ManagedLaunchWatch(tracker=self, session_id=session_id, seen=in_flight)
+        watches = self._watches.setdefault(session_id, [])
+        watches.append(watch)
+        try:
+            yield watch
+        finally:
+            watches.remove(watch)
+            if not watches:
+                self._watches.pop(session_id, None)
 
     def get(self, session_id: str) -> ManagedLaunch | None:
         """

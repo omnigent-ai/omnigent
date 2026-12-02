@@ -254,6 +254,8 @@ export interface StripTabMenuItem {
   id: string;
   label: string;
   disabled: boolean;
+  /** Why a disabled row can't run, shown under its label. */
+  description?: string;
   shortcut?: ShortcutId;
   onSelect: () => void;
   separatorBefore?: boolean;
@@ -274,6 +276,7 @@ export function StripTabMenu({
       <ContextMenuItem
         {...(item.id === target ? MENU_FILTER_TARGET_PROPS : {})}
         disabled={item.disabled}
+        description={item.description}
         onSelect={item.onSelect}
       >
         {item.label}

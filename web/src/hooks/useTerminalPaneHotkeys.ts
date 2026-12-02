@@ -28,14 +28,17 @@ import {
   isComposerSteerAllKey,
   readSubmitWithModEnter,
 } from "@/lib/composerSendShortcutPreferences";
+import { useDesktopCommand } from "@/lib/desktopCommands";
 import { isFocusInDialogOrMenu } from "@/lib/hotkeys";
+import type { DesktopCommandEvent } from "@/lib/nativeBridge";
 import {
   terminalLayoutKeys,
   type TerminalPaneDirection,
   type TerminalSplitState,
 } from "@/lib/paneSplitLayout";
 import { paneCommandLabel, PANE_ZOOM_LABELS } from "@/shell/paneCommandTable";
-import { domPaneFocus, focusInChatPane, type PaneFocus } from "@/shell/paneFocus";
+import { isAppPaneKey } from "@/shell/appPanes";
+import { domPaneFocus, focusInChatPane, type PaneFocus, paneUnderFocus } from "@/shell/paneFocus";
 import {
   movePaneCommand,
   moveSplitPane,
@@ -73,6 +76,11 @@ import {
 } from "@/store/paletteCommands";
 
 export const SPLIT_PENDING_REASON = "Wait for the new pane to open.";
+/** ⌘W in the agent's pane of a split, which stays while other panes are open. */
+export const AGENT_PANE_CLOSE_HINT =
+  "The agent's pane can't be closed. Move to another pane to close that one.";
+/** Close answers a focused split pane first, ahead of the app's other Close handlers. */
+export const PANE_CLOSE_PRIORITY = 20;
 
 /** The ⌘K heading the panes' commands are listed under. */
 export const PANE_COMMANDS_HEADING = "Panes";
@@ -288,6 +296,28 @@ export function useTerminalPaneHotkeys({
     window.addEventListener("keydown", handler, true);
     return () => window.removeEventListener("keydown", handler, true);
   }, [focus]);
+
+  // Close (⌘W) with focus in a pane of this split closes that pane, before the tab or window.
+  // The agent's pane stays and says so; anything else passes Close on.
+  const answerClose = (event: DesktopCommandEvent): boolean => {
+    const { enabled: live, paneKeys: keys, actions: liveActions } = latest.current;
+    if (!live || event.browserViewId !== null || keys.length < 2 || isFocusInDialogOrMenu()) {
+      return false;
+    }
+    // An app pane has no terminal surface: focus anywhere in it, its toolbar too, is its own.
+    const underFocus = paneUnderFocus(panesRef.current);
+    const paneKey =
+      focus.focusedPane() ?? (underFocus !== null && isAppPaneKey(underFocus) ? underFocus : null);
+    if (paneKey === null || !keys.includes(paneKey)) return false;
+    if (!liveActions.canClosePane(paneKey)) {
+      showToast(AGENT_PANE_CLOSE_HINT);
+      return true;
+    }
+    focus.focus(paneKey);
+    liveActions.closePane(paneKey);
+    return true;
+  };
+  useDesktopCommand("close", isSplit ? answerClose : null, { priority: PANE_CLOSE_PRIORITY });
 
   // The keyboard coming into these panes makes them the ones ⌘K lists commands for.
   useEffect(() => {

@@ -22,6 +22,10 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from omnigent.entities.scheduled_task import (
+    DEFAULT_SCHEDULED_TASK_RETRIES,
+    MAX_SCHEDULED_TASK_RETRIES,
+)
 from omnigent.tools.base import Tool
 
 # Shorter waits belong to sys_timer_set. Rounding up to the minute can add up to
@@ -49,6 +53,33 @@ _WORKFLOW_DETAILS_DESC = (
     "workflow, e.g. 'Only the upload tests'."
 )
 
+# The retry count, the same in the create and update schemas.
+_MAX_RETRIES_PROPERTY: dict[str, Any] = {
+    "type": "integer",
+    "minimum": 0,
+    "maximum": MAX_SCHEDULED_TASK_RETRIES,
+    "description": (
+        "Optional. How many times a run is started again, right away, when its startup "
+        "fails before the prompt reaches the agent (for example, its sandbox fails to "
+        "start). 0 never retries. Left out, a new automation gets "
+        f"{DEFAULT_SCHEDULED_TASK_RETRIES} where the server supports retries, unless it "
+        "is a trigger, and 0 elsewhere; an update keeps the saved number. Once the next "
+        "scheduled run is due it takes the place of a retry. A run whose prompt was "
+        "delivered is never retried."
+    ),
+}
+# The overlap mode, the same in the create and update schemas.
+_OVERLAP_MODE_PROPERTY: dict[str, Any] = {
+    "type": "string",
+    "enum": ["allow", "skip", "queue"],
+    "description": (
+        "Optional. What a scheduled run does while the previous run is still going (its "
+        "session busy or waiting on an approval): 'allow' (default) starts it anyway, "
+        "'skip' records it as skipped, 'queue' starts it once the previous run finishes, "
+        "keeping at most one queued (later runs are skipped meanwhile). Run now always "
+        "starts."
+    ),
+}
 _RRULE_DESC = (
     "RFC 5545 recurrence rule, e.g. 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0' (daily at "
     "9am) or 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=0' (weekday "
@@ -169,6 +200,8 @@ class SysScheduledTaskCreateTool(Tool):
                                 "Omit for no automation-specific cap."
                             ),
                         },
+                        "max_retries": _MAX_RETRIES_PROPERTY,
+                        "overlap_mode": _OVERLAP_MODE_PROPERTY,
                         "session_mode": {
                             "type": "string",
                             "enum": ["new", "continue"],
@@ -380,6 +413,8 @@ class SysScheduledTaskUpdateTool(Tool):
                                 "calls and may leave the task incomplete."
                             ),
                         },
+                        "max_retries": _MAX_RETRIES_PROPERTY,
+                        "overlap_mode": _OVERLAP_MODE_PROPERTY,
                         "session_mode": {
                             "type": "string",
                             "enum": ["new", "continue"],

@@ -357,8 +357,8 @@ export function PullRequestPagePreview({
 
 /**
  * Changes while they read, in the review's own frame: its toolbar as tall as it last drew at
- * this width, then the files beside the diff where the review shows them as a column, so the
- * review fills in without moving.
+ * this width, then the files at the diff's right where the review shows them as a column, so
+ * the review fills in without moving.
  */
 function PullRequestChangesPreview() {
   const [frame, setFrame] = useState<HTMLDivElement | null>(null);
@@ -385,23 +385,24 @@ function PullRequestChangesPreview() {
         <Placeholder className="h-4 w-40" />
       </div>
       <div className="relative flex min-h-0 flex-1">
-        {treeColumn && (
-          <div
-            data-diff-review-tree-column
-            style={{ width: `${treeWidth}px` }}
-            className="shrink-0 space-y-2 border-r border-border p-3"
-          >
-            {["w-40", "w-32", "w-44", "w-28", "w-36"].map((rowWidth) => (
-              <Placeholder key={rowWidth} className={cn("h-4", rowWidth)} />
-            ))}
-          </div>
-        )}
         <div data-diff-review-content className="relative min-w-0 flex-1 space-y-3 p-4">
           <Placeholder className="h-6 w-1/3" />
           <Placeholder className="h-40 w-full" />
           <Placeholder className="h-6 w-1/4" />
           <Placeholder className="h-24 w-full" />
         </div>
+        {/* At the right, where the loaded review docks its tree. */}
+        {treeColumn && (
+          <div
+            data-diff-review-tree-column
+            style={{ width: `${treeWidth}px` }}
+            className="shrink-0 space-y-2 border-l border-border p-3"
+          >
+            {["w-40", "w-32", "w-44", "w-28", "w-36"].map((rowWidth) => (
+              <Placeholder key={rowWidth} className={cn("h-4", rowWidth)} />
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );

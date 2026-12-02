@@ -139,6 +139,9 @@ class _Served:
     optional_features: Callable[[], tuple[str, ...]] | None = None
 
 
+# A PR's info names the account its writes use: a client may then offer changes as that account.
+WRITE_ACCOUNT_FEATURE = "pull_request_account.write_account"
+
 # The methods this host answers. Only these, and GetCapabilities, are dispatched.
 _SERVED: dict[str, _Served] = {
     "ListDirectory": _Served(
@@ -164,6 +167,8 @@ _SERVED: dict[str, _Served] = {
     "ResolveRepositoryContext": _Served(tool="git"),
     # Served only over the tunnel, for a call the server sent with its session.
     **{name: _Served(tool="gh") for name in PULL_REQUEST_METHODS},
+    # The info names the account writes run as, a sandbox's own one included.
+    "SetPullRequestAccount": _Served(features=(WRITE_ACCOUNT_FEATURE,), tool="gh"),
 }
 
 

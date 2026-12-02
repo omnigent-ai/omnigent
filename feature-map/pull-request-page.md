@@ -39,6 +39,13 @@ answer, how a pending review is finished or discarded, and the commit history.
   timeline. A card opens the commit's changes; ⌘-click opens them in a new tab.
   A pull request with no commits shows **No commits**. The tab is not shown
   where no read path for commits is available.
+- `header-account`: The header's top-right corner names the GitHub account that
+  changes to the pull request use, as **@login**. Hovering shows **Changes as
+  @login**. While the pull request's own read loads, or where the host names no
+  account, it shows **Account unknown**. Where the host offers more than one
+  account, it is a menu headed **For owner/repo on this session’s host**. Its
+  choice applies to that repository for every session on the host. The menu
+  waits while a change to the repository is unconfirmed.
 
 ## How to get to it (user POV)
 
@@ -91,6 +98,11 @@ manual steps after them check the labels.
   `web/src/pullRequestCommitHistory/PullRequestCommitHistory.test.tsx`.
   Manually, open Commits, type part of a commit SHA in **Find commits**, and
   open the matching card. Its changes show.
+- `header-account`: unit tests only, in
+  `web/src/pullRequestPage/PullRequestAccountTrigger.test.tsx` and the header's
+  account tests in `web/src/newPullRequestPage/shell/PullRequestPanel.test.tsx`.
+  Manually, open a pull request and confirm the top-right **@login** matches the
+  account `gh` uses for that repository on the session's host.
 
 The flag's default is covered by
 `tests/server/test_feature_flags.py::test_pull_requests_v2_is_opt_in_and_does_not_follow_workspace_sidebar_v2`.

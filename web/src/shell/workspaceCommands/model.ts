@@ -111,6 +111,7 @@ export type WorkspaceTabAction =
   | "move-right"
   | "toggle-pin"
   | "search-tabs"
+  | "open-as-pane"
   | WorkspaceTabGroupCloseAction;
 
 /** Closing a kind of tab at once, from the all-tabs list's headings and ⌘K. */
@@ -380,6 +381,8 @@ export interface WorkspaceTabListFacts {
    * absent offers none of them.
    */
   groupCloseCounts?: Readonly<Record<WorkspaceTabGroupCloseAction, number>>;
+  /** Why the selected tab can't show as a pane beside the chat; absent when it can. */
+  selectedPaneRefusal?: string;
 }
 
 export const SIDEBAR_CLOSED_REASON = "The workspace sidebar is closed.";
@@ -393,6 +396,7 @@ export const TAB_NOT_CLOSABLE_REASON = "You need edit access to close this shell
 export const NO_TABS_REASON = "No workspace tabs are open.";
 export const SEARCH_TABS_LABEL = "Search tabs…";
 export const PINNED_EDGE_REASON = "Pinned tabs stay before the other tabs.";
+export const OPEN_AS_PANE_LABEL = "Open as Pane";
 
 /** Each group close: its ⌘K label, its heading's label, and why it can't run with none to close. */
 const GROUP_CLOSES: Record<
@@ -553,6 +557,18 @@ export function workspaceTabActionCommands(
         onScreen(count > 0 ? AVAILABLE : unavailableBecause(close.none)),
       );
     }),
+    // Shown beside the chat and terminals, the tab leaves the sidebar until its pane closes.
+    command(
+      "open-as-pane",
+      "Open workspace tab as pane",
+      OPEN_AS_PANE_LABEL,
+      ["pane", "split", "beside", "side by side", "window"],
+      !selected
+        ? unavailableBecause(NO_TAB_REASON)
+        : facts.selectedPaneRefusal
+          ? unavailableBecause(facts.selectedPaneRefusal)
+          : AVAILABLE,
+    ),
   ];
 }
 

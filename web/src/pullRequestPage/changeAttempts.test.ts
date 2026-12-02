@@ -1,3 +1,4 @@
+// @vitest-environment node
 // Check Again reports a change only where the fresh read shows that very change made: a closed
 // PR keeps its draft flag, so it never confirms Ready or Convert, and a report goes once.
 

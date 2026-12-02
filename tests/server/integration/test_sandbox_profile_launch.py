@@ -605,6 +605,62 @@ async def test_explicit_managed_child_inherits_profile_and_parent_binding(
     assert len(env.recording.allocations) == 1
 
 
+@pytest.mark.parametrize("transport", ["json", "multipart"])
+async def test_cancelled_child_is_undone_after_its_profile_binds(env, monkeypatch, transport):
+    """A child cancelled while binding its inherited profile is undone once the binding lands.
+
+    The binding's thread outlives the cancelled await; deleting first would leave its
+    profile labels behind on a database that doesn't serialize the two.
+    """
+    from omnigent.db.db_models import SqlConversationLabel
+
+    parent_id = await env.settled(await env.create("json", sandbox_profile_id="build"))
+    env.app.state.tunnel_registry = env.app.state.profile_test_tunnels
+    register_test_runner(env.app, "parent-runner", harnesses=["codex"], owner=_OWNER)
+    env.conversations.replace_runner_id(parent_id, "parent-runner")
+    monkeypatch.setattr(sessions_routes, "_get_runner_client", AsyncMock(return_value=None))
+    binding, landed, deleted = threading.Event(), threading.Event(), threading.Event()
+    bound: list[str] = []
+    profiles = env.app.state.sandbox_profiles
+    bind = profiles.bind_session
+    delete = env.conversations.delete_conversation
+
+    def held_bind(session_id: str, snapshot: Any) -> Any:
+        if session_id != parent_id:
+            bound.append(session_id)
+            binding.set()
+            assert landed.wait(5)
+        return bind(session_id, snapshot)
+
+    async def noted_delete(*args: Any, **kwargs: Any) -> Any:
+        result = await delete(*args, **kwargs)
+        deleted.set()
+        return result
+
+    monkeypatch.setattr(profiles, "bind_session", held_bind)
+    monkeypatch.setattr(env.conversations, "delete_conversation", noted_delete)
+    request = asyncio.create_task(
+        env.create(transport, parent_session_id=parent_id, host_type="managed")
+    )
+    try:
+        assert await asyncio.to_thread(binding.wait, 5)
+        request.cancel()
+        # The binding has to land first, so nothing is deleted while it is held.
+        assert not await asyncio.to_thread(deleted.wait, 1)
+        landed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+    finally:
+        landed.set()
+    [child_id] = bound
+    assert env.conversations.get_conversation(child_id) is None
+    with env.conversations._conv_session_immediate("count_child_labels") as transaction:
+        labels = (
+            transaction.query(SqlConversationLabel).filter_by(conversation_id=child_id).count()
+        )
+    assert labels == 0
+
+
 @pytest.mark.parametrize("wake", [False, True])
 async def test_foreign_saved_identity_is_rejected_before_credentials_or_provider(
     env, monkeypatch, wake

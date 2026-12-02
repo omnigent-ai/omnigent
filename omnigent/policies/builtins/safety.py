@@ -416,6 +416,8 @@ _SCHEDULED_TASK_SETTINGS = (
     "session_id",
     "permission_mode",
     "max_cost_usd",
+    "max_retries",
+    "overlap_mode",
     "model_override",
     "reasoning_effort",
     "workflow_id",
@@ -655,7 +657,7 @@ def check_scheduled_task_change(event: PolicyEvent) -> PolicyResponse:
     """Refuse a malformed scheduled-task change or reminder, and allow most valid ones.
 
     The policy builder uses it instead of :func:`ask_on_scheduled_task_change` in a
-    session whose own mode doesn't ask a person, so the same requests are refused
+    session whose harness doesn't ask a person, so the same requests are refused
     there. A change still asks when its unattended runs could skip approval in a mode
     no person picked: every update, and a create that :func:`_create_may_skip_review`
     doesn't clear.

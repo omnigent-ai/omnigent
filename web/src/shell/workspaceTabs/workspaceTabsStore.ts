@@ -147,6 +147,11 @@ export type WorkspaceTabsResting = "new-tab" | "empty";
 export interface WorkspaceTabsStoreOptions {
   /** Whose tabs these are: a session's ID, or a page's own key for a sidebar without one. */
   scopeId: string;
+  /**
+   * A New tab became another tab: an open one it selected, or a new one taking its slot. What
+   * held the New tab elsewhere, such as a pane, follows it to `to`.
+   */
+  onTabReplaced?: (from: TabId, to: TabId) => void;
   /** Defaults to "new-tab". */
   resting?: WorkspaceTabsResting;
   initial: WorkspaceTabsSessionState;
@@ -216,6 +221,7 @@ export interface TabLanding {
 export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   const {
     scopeId,
+    onTabReplaced,
     resting = "new-tab",
     save,
     requestLeave,
@@ -264,6 +270,11 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   // Most recently selected first, for "the most recently selected tab showing that file".
   let recentlySelected: TabId[] = selectedTabId === null ? [] : [selectedTabId];
   const listeners = new Set<() => void>();
+  // Tabs hosts show elsewhere, such as panes beside the chat, one check per host: the sidebar's
+  // own placeholder rules count only the others.
+  const shownElsewhere = new Set<(tabId: TabId) => boolean>();
+  const isShownElsewhere = (tabId: TabId) => [...shownElsewhere].some((shown) => shown(tabId));
+  const sidebarTabs = () => tabs.filter((tab) => !isShownElsewhere(tab.id));
   // Inside a transaction, commits wait for its end, so a step and its landing publish once.
   let transactionDepth = 0;
   let commitPending = false;
@@ -346,9 +357,10 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
    * no history is left. With nothing selected, the commit shows the tab that arrived.
    */
   function takeEmptyNewTabsPlace() {
-    if (!isOnlyEmptyNewTab(tabs)) return;
-    const [placeholder] = tabs;
-    tabs = [];
+    const shown = sidebarTabs();
+    if (!isOnlyEmptyNewTab(shown)) return;
+    const [placeholder] = shown;
+    tabs = tabs.filter((tab) => tab.id !== placeholder.id);
     recentlySelected = recentlySelected.filter((id) => id !== placeholder.id);
     history.removeTab(placeholder.id);
     if (selectedTabId === placeholder.id) selectedTabId = null;
@@ -767,7 +779,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     } = {},
   ): Promise<GuardedResult> {
     if (!tabs.some((tab) => tab.id === tabId)) return { ok: false, reason: MISSING_TAB_REASON };
-    if (isOnlyEmptyNewTab(tabs, tabId)) return { ok: false, reason: LAST_NEW_TAB_REASON };
+    if (isOnlyEmptyNewTab(sidebarTabs(), tabId)) return { ok: false, reason: LAST_NEW_TAB_REASON };
     const planned = stamp();
     const guarded = await guardThen([tabId], "close", () => ({ ok: true as const }));
     if (!guarded.ok) return guarded;
@@ -922,10 +934,12 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   async function closeOthers(
     keepTabId: TabId,
     releaseFor: (tab: WorkspaceTab) => (() => Promise<boolean>) | undefined,
+    /** Tabs the caller doesn't show, such as one shown as a pane, which stay open. */
+    spare: (tabId: TabId) => boolean = () => false,
   ): Promise<GuardedResult> {
     if (!tabs.some((tab) => tab.id === keepTabId)) return { ok: false, reason: MISSING_TAB_REASON };
     const targetIds = tabs
-      .filter((tab) => tab.id !== keepTabId && isBatchClosable(tab))
+      .filter((tab) => tab.id !== keepTabId && !spare(tab.id) && isBatchClosable(tab))
       .map((tab) => tab.id);
     const guarded = await guardThen(targetIds, "close", () => ({ ok: true as const }));
     if (!guarded.ok) return guarded;
@@ -1055,7 +1069,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       (entry) => placeIdentity(entry.tab.place) === identity,
     );
     if (openTab) {
-      return transact(() => {
+      const shown = transact(() => {
         // Selected as any tab is (marked seen, a history step) before the page goes, so the
         // page isn't selected when it's removed and nothing else lands.
         if (!select(openTab.id)) return { ok: false as const, reason: MISSING_TAB_REASON };
@@ -1065,17 +1079,22 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
         commit();
         return { ok: true as const, tabId: openTab.id };
       });
+      // What held the page elsewhere, such as a pane, follows it to the tab it became.
+      if (shown.ok) onTabReplaced?.(pageTabId, shown.tabId);
+      return shown;
     }
     if (closedIndex === -1) return { ok: false, reason: RECENT_GONE_REASON };
     const refusal = closedEntryRefusal(closed[closedIndex]);
     if (refusal !== null) return { ok: false, reason: refusal };
     // No tab limit to check: the new-tab page gives way, so the count never grows.
-    return transact(() => {
+    const reopened = transact(() => {
       const tabId = reopenClosedEntry(closedIndex);
       removeTab(pageTabId, false);
       commit();
       return { ok: true as const, tabId };
     });
+    onTabReplaced?.(pageTabId, reopened.tabId);
+    return reopened;
   }
 
   function move(tabId: TabId, index: number) {
@@ -1350,13 +1369,15 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
         : placeIdentity(candidate.place) === identity;
     });
     if (existing) {
-      return transact(() => {
+      const shown = transact(() => {
         // Selected first, as openRecent does, so removing the New tab lands nowhere else.
         if (!select(existing.id)) return null;
         removeTab(tabId, false);
         commit();
         return existing.id;
       });
+      if (shown !== null) onTabReplaced?.(tabId, shown);
+      return shown;
     }
     const filesTab = knownTabs().some((candidate) => candidate.role === "files");
     const next: WorkspaceTab = {
@@ -1376,6 +1397,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     history.replaceNewTab(tabId, { tabId: next.id, place });
     commit();
     noteFileOpened(next.id);
+    if (next.id !== tabId) onTabReplaced?.(tabId, next.id);
     return next.id;
   }
 
@@ -1403,6 +1425,20 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     navigate,
     /** Whether `tabId` is selected right now, even inside a transition not yet published. */
     isSelected: (tabId: TabId) => selectedTabId === tabId,
+    /** Whether the sidebar shows only an empty New tab, leaving out tabs shown elsewhere. */
+    showsOnlyEmptyNewTab: () => isOnlyEmptyNewTab(sidebarTabs()),
+    /**
+     * Name the tabs a host shows elsewhere, such as panes beside the chat, until the returned
+     * call. A New tab beside only those is the sidebar's placeholder: the next tab takes its place.
+     */
+    setShownElsewhere(predicate: (tabId: TabId) => boolean): () => void {
+      // Its own check, so hosts that come and go in any order keep each other's.
+      const check = (tabId: TabId) => predicate(tabId);
+      shownElsewhere.add(check);
+      return () => {
+        shownElsewhere.delete(check);
+      };
+    },
     select,
     selectAmong,
     go,

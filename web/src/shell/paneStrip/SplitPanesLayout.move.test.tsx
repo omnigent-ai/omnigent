@@ -355,7 +355,7 @@ describe("SplitPanesLayout: dragging a pane by its row", () => {
     expect(onMovePane).not.toHaveBeenCalled();
   });
 
-  it("shows where the pane would land, and moves it there once on the drop", () => {
+  it("previews the half of the pane it splits, and moves it there once on the drop", () => {
     vi.useFakeTimers();
     const { onMovePane, refocusPane } = setup();
     press("a", 100);
@@ -365,13 +365,13 @@ describe("SplitPanesLayout: dragging a pane by its row", () => {
     expect(dividerDrag.dragging()).toBe(true);
     // Over a itself: nowhere to drop.
     expect(dropShown()).toBeUndefined();
-    // Near b's right edge: a would leave its place and take the right half, edged where it
-    // meets b.
+    // Near b's right edge: the preview covers b's right half, edged where it meets b, though a
+    // ends up taking the whole right half once it leaves its place.
     moveTo(780, 300);
     expect(dropShown()).toBe("b:right");
     const drop = document.querySelector<HTMLElement>("[data-pane-drop]")!;
-    expect(drop.style.left).toBe("50%");
-    expect(drop.style.width).toBe("50%");
+    expect(drop.style.left).toBe("75%");
+    expect(drop.style.width).toBe("25%");
     expect(drop.className).toContain("border-l-2");
     expect(drop.className).toContain("bg-primary/15");
     // A slow drag still drops on release.

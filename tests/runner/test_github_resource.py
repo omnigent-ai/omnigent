@@ -12,6 +12,7 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import shutil
 import subprocess
 import threading
 from collections.abc import Sequence
@@ -231,27 +232,35 @@ def _run(argv: list[str], cwd: Path) -> None:
     subprocess.run(argv, cwd=cwd, check=True, capture_output=True, env=_git_env())
 
 
+@pytest.fixture(scope="module")
+def repo_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Builds :func:`repo`'s history once; each test works on its own copy."""
+    template = tmp_path_factory.mktemp("repo-template")
+    _run(["git", "init"], template)
+    (template / "fileA.py").write_text("A base")
+    (template / "fileB.py").write_text("B base")
+    (template / "fileC.py").write_text("C base")
+    _run(["git", "add", "."], template)
+    _run(["git", "commit", "-m", "base"], template)
+    _run(["git", "branch", "-M", "main"], template)
+
+    _run(["git", "checkout", "-b", "feature"], template)
+    (template / "fileA.py").write_text("A changed")
+    (template / "newfile.py").write_text("new content")
+    _run(["git", "rm", "fileB.py"], template)
+    _run(["git", "add", "."], template)
+    _run(["git", "commit", "-m", "feature"], template)
+    return template
+
+
 @pytest.fixture
-def repo(tmp_path: Path) -> Path:
+def repo(tmp_path: Path, repo_template: Path) -> Path:
     """A repo with a ``main`` base and a ``feature`` branch that adds/edits/deletes.
 
     ``main``: fileA="A base", fileB="B base", fileC="C base".
     ``feature``: fileA→"A changed", fileB deleted, newfile added, fileC untouched.
     """
-    _run(["git", "init"], tmp_path)
-    (tmp_path / "fileA.py").write_text("A base")
-    (tmp_path / "fileB.py").write_text("B base")
-    (tmp_path / "fileC.py").write_text("C base")
-    _run(["git", "add", "."], tmp_path)
-    _run(["git", "commit", "-m", "base"], tmp_path)
-    _run(["git", "branch", "-M", "main"], tmp_path)
-
-    _run(["git", "checkout", "-b", "feature"], tmp_path)
-    (tmp_path / "fileA.py").write_text("A changed")
-    (tmp_path / "newfile.py").write_text("new content")
-    _run(["git", "rm", "fileB.py"], tmp_path)
-    _run(["git", "add", "."], tmp_path)
-    _run(["git", "commit", "-m", "feature"], tmp_path)
+    shutil.copytree(repo_template, tmp_path, symlinks=True, dirs_exist_ok=True)
     return tmp_path
 
 
@@ -707,6 +716,68 @@ def test_github_info_enumerates_accounts_only_when_repo_unreachable(
     assert "remotes" not in info and "default_remote" not in info
 
 
+def _two_accounts_unreachable_repo(monkeypatch: pytest.MonkeyPatch, *, saved: str | None) -> None:
+    """gh signed in as alice (active) and bob, a saved login, and a repo that can't be reached."""
+    hosts = {
+        "hosts": {
+            "github.com": [
+                {"login": "alice", "active": True, "state": "success"},
+                {"login": "bob", "active": False, "state": "success"},
+            ]
+        }
+    }
+    monkeypatch.setattr(github_resource, "_workspace_key", lambda _root: "/ws/x")
+    monkeypatch.setattr(github_resource._config, "github_account_preference", lambda _key: saved)
+
+    def fake_gh(
+        argv: Sequence[str], *, cwd: str, token: str | None = None
+    ) -> tuple[int, str, str]:
+        if list(argv[:4]) == ["auth", "status", "--json", "hosts"]:
+            return (0, json.dumps(hosts), "")
+        return (1, "", "no access")
+
+    monkeypatch.setattr(github_resource, "_gh", fake_gh)
+    monkeypatch.setattr(github_resource.shutil, "which", lambda _name: "/usr/bin/gh")
+
+
+def test_github_info_in_a_sandbox_names_only_the_account_its_writes_use(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sandbox writes as gh's active account whatever is saved, so the info names only it."""
+    _two_accounts_unreachable_repo(monkeypatch, saved="bob")
+    monkeypatch.setattr(github_resource, "_in_sandbox", lambda: True)
+
+    info = github_info(str(repo))
+
+    assert [a["login"] for a in info["accounts"]] == ["alice"]
+    assert info["selected_account"] == "alice"
+
+
+def test_github_info_outside_a_sandbox_names_the_saved_account(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _two_accounts_unreachable_repo(monkeypatch, saved="bob")
+    monkeypatch.setattr(github_resource, "_in_sandbox", lambda: False)
+
+    info = github_info(str(repo))
+
+    assert {a["login"] for a in info["accounts"]} == {"alice", "bob"}
+    assert info["selected_account"] == "bob"
+
+
+def test_reference_info_in_a_sandbox_names_only_the_account_its_writes_use(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _two_accounts_unreachable_repo(monkeypatch, saved="bob")
+    monkeypatch.setattr(github_resource, "_in_sandbox", lambda: True)
+    reference = PullRequestRef.from_url("https://github.com/example/app/pull/7")
+
+    info = github_resource._reference_info(str(repo), reference)
+
+    assert [a["login"] for a in info["accounts"]] == ["alice"]
+    assert info["selected_account"] == "alice"
+
+
 def test_github_info_skips_account_enumeration_on_happy_path(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -881,11 +952,10 @@ def test_github_file_diff_deleted(repo: Path) -> None:
     assert diff["after"] is None
 
 
-@pytest.fixture
-def diverged_repo(tmp_path: Path) -> Path:
-    """Two branch tips share a base with an older parent for shallow-clone tests."""
-    source = tmp_path / "source"
-    source.mkdir()
+@pytest.fixture(scope="module")
+def diverged_repo_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Builds :func:`diverged_repo`'s history once; each test works on its own copy."""
+    source = tmp_path_factory.mktemp("diverged-template")
     _run(["git", "init", "-b", "main"], source)
     for content in ("A old", "A base"):
         (source / "fileA.py").write_text(content)
@@ -898,6 +968,14 @@ def diverged_repo(tmp_path: Path) -> Path:
     (source / "fileA.py").write_text("A main advanced")
     _run(["git", "commit", "-am", "main advanced"], source)
     _run(["git", "checkout", "feature"], source)
+    return source
+
+
+@pytest.fixture
+def diverged_repo(tmp_path: Path, diverged_repo_template: Path) -> Path:
+    """Two branch tips share a base with an older parent for shallow-clone tests."""
+    source = tmp_path / "source"
+    shutil.copytree(diverged_repo_template, source, symlinks=True)
     return source
 
 

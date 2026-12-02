@@ -80,24 +80,24 @@ async def test_framework_skills_load_only_when_server_and_tool_group_enable_them
 
 
 @pytest.mark.parametrize("workflows_enabled", [False, True])
-@pytest.mark.parametrize("gadgets", [False, True])
-def test_the_gadget_skill_loads_exactly_when_the_gadget_tools_are_offered(
-    tmp_path: Path, isolated_home: Path, workflows_enabled: bool, gadgets: bool
+@pytest.mark.parametrize("spaces", [False, True])
+def test_the_space_skill_loads_exactly_when_the_space_tools_are_offered(
+    tmp_path: Path, isolated_home: Path, workflows_enabled: bool, spaces: bool
 ) -> None:
-    from omnigent.automations_availability import without_gadget_tools
+    from omnigent.automations_availability import without_space_tools
 
     spec = AgentSpec(spec_version=1, skills_filter="none")
-    if not gadgets:
-        spec = without_gadget_tools(spec)
+    if not spaces:
+        spec = without_space_tools(spec)
     loaded = _execute_skill_tool(
         "load_skill",
-        {"name": "gadget"},
+        {"name": "space"},
         agent_spec=spec,
         runner_workspace=tmp_path,
         workflows_enabled=workflows_enabled,
     )
-    if gadgets:
-        assert "# Gadgets" in loaded and "client.agent.watch" in loaded
+    if spaces:
+        assert "# Spaces" in loaded and "client.agent.watch" in loaded
     else:
         assert "not found" in loaded
 

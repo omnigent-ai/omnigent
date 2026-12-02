@@ -379,7 +379,31 @@ describe("workspaceTabActionCommands", () => {
       unavailableBecause(LAST_TAB_REASON),
       AVAILABLE,
       AVAILABLE,
+      // Open as Pane
+      AVAILABLE,
     ]);
+  });
+
+  it("offers a tab as a pane unless it's refused or none is selected, even with the sidebar closed", () => {
+    const openAsPane = (overrides: Partial<Parameters<typeof workspaceTabActionCommands>[0]>) =>
+      tabActionCommandFor(
+        workspaceTabActionCommands({
+          canReopen: false,
+          selectedIndex: 0,
+          tabCount: 1,
+          ...overrides,
+        }),
+        "open-as-pane",
+      );
+    expect(openAsPane({}).menuLabel).toBe("Open as Pane");
+    expect(openAsPane({}).availability).toEqual(AVAILABLE);
+    expect(openAsPane({ sidebarOpen: false }).availability).toEqual(AVAILABLE);
+    expect(openAsPane({ selectedPaneRefusal: "No room for another pane." }).availability).toEqual(
+      unavailableBecause("No room for another pane."),
+    );
+    expect(openAsPane({ selectedIndex: -1 }).availability).toEqual(
+      unavailableBecause(NO_TAB_REASON),
+    );
   });
 
   describe("with pinned tabs", () => {

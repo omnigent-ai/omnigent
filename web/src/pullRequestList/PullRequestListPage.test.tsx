@@ -400,24 +400,14 @@ describe("a finished group's Remove All", () => {
       await expectNothingRemoved(user, busy, onUnlink);
     });
 
+    // Only a single removal's reason depends on what the page passes; the stopping and waiting
+    // reasons are removalProgress.test.ts's.
     it.each([
       [
         "a single removal, which has no Stop",
         { done: 0, total: 1, stop: "none" as const },
         "Removing…",
         "Removing this pull request…",
-      ],
-      [
-        "a batch asked to stop",
-        { stop: "requested" as const },
-        "Stopping…",
-        "Stopping after the requests already sent…",
-      ],
-      [
-        "a removal queued behind another",
-        { phase: "waiting" as const, done: null, stop: "none" as const },
-        "Waiting…",
-        "Waiting for another removal to finish.",
       ],
     ])("says so for %s", (_case, over, label, reason) => {
       closedFromChild();
@@ -3449,7 +3439,11 @@ describe("a list with rows its search found that it hasn't loaded yet", () => {
     act(() => grid.focus());
     const user = userEvent.setup();
     await user.keyboard("x");
-    expect(screen.getByRole("button", { name: "Select All 3 Loaded" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Select All 3 Loaded" }));
+    expect(selectedCount()).toBe("3 selected");
+    for (const loaded of fixture.rows) {
+      expect(within(rowFor(loaded.url)).getByRole("checkbox")).toBeChecked();
+    }
   });
 
   it("keeps its first page without windowing, the rollback", () => {

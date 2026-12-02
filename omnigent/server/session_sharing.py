@@ -33,21 +33,21 @@ SCHEDULED_TASK_GRANT_LEVELS: frozenset[int] = frozenset({LEVEL_READ})
 # The permission store enforces it; widening it needs no migration.
 WORKFLOW_GRANT_LEVELS: frozenset[int] = frozenset({LEVEL_READ})
 
-# Levels a gadget may grant: Can view, Can edit (records and versions) and Can manage.
-# "Can use as template": create one's own gadget from its published code, without opening it.
+# Levels a space may grant: Can view, Can edit (records and versions) and Can manage.
+# "Can use as template": create one's own space from its published code, without opening it.
 # Below Can view, so a grant at any other level (or a group's) gives more.
-LEVEL_GADGET_TEMPLATE = 0
-GADGET_GRANT_LEVELS: frozenset[int] = frozenset(
-    {LEVEL_GADGET_TEMPLATE, LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE}
+LEVEL_SPACE_TEMPLATE = 0
+SPACE_GRANT_LEVELS: frozenset[int] = frozenset(
+    {LEVEL_SPACE_TEMPLATE, LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE}
 )
-# Levels a read-only sharing mode allows for a gadget on top of Can view: "Can use as template",
-# which gives less than Can view (published code only, never the gadget's data). Only gadget
+# Levels a read-only sharing mode allows for a space on top of Can view: "Can use as template",
+# which gives less than Can view (published code only, never the space's data). Only space
 # grants add this; sessions, automations and workflows get READ_ONLY_MODE_LEVELS alone.
-GADGET_EXTRA_READ_ONLY_LEVELS: frozenset[int] = frozenset({LEVEL_GADGET_TEMPLATE})
-# The levels each share mode takes: a template-mode gadget only "Can use as template".
-GADGET_GRANT_LEVELS_BY_MODE: dict[str, frozenset[int]] = {
-    "gadget": frozenset({LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE}),
-    "template": frozenset({LEVEL_GADGET_TEMPLATE}),
+SPACE_EXTRA_READ_ONLY_LEVELS: frozenset[int] = frozenset({LEVEL_SPACE_TEMPLATE})
+# The levels each share mode takes: a template-mode space only "Can use as template".
+SPACE_GRANT_LEVELS_BY_MODE: dict[str, frozenset[int]] = {
+    "space": frozenset({LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE}),
+    "template": frozenset({LEVEL_SPACE_TEMPLATE}),
 }
 
 
@@ -89,7 +89,7 @@ def require_sharing_mode_allows_grant(
         without a known workspace. The session share route allows it; automation
         runs fail closed instead.
     :param also_read_only: Levels the caller's resource adds to what read-only modes allow
-        (a gadget: :data:`GADGET_EXTRA_READ_ONLY_LEVELS`). Read at call time with
+        (a space: :data:`SPACE_EXTRA_READ_ONLY_LEVELS`). Read at call time with
         :data:`READ_ONLY_MODE_LEVELS`, so a deployment that patches that constant still applies.
     :raises OmnigentError: ``FORBIDDEN`` naming the refused policy.
     """

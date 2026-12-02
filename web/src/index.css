@@ -1170,11 +1170,11 @@ html:not(.dark) .conversations-sidebar:not(.is-peek) {
   }
 }
 
-/* A gadget's Create session menu dims the whole page, the sidebar included: the sidebar's own
+/* A space's Create session menu dims the whole page, the sidebar included: the sidebar's own
    z-50 would lift it above the dimming (z-49) and leave it looking highlighted. The menu marks
    the root element while it shows; a :has() selector there would restyle the page on every
    DOM change. */
-:root[data-gadget-session-scrim] .conversations-sidebar {
+:root[data-space-session-scrim] .conversations-sidebar {
   z-index: auto;
 }
 
@@ -1400,7 +1400,14 @@ aside[aria-label="Workspace"][data-maximized] {
     > main[data-session-id][data-shell-header="hidden"] {
     margin-top: var(--pane-gap);
   }
-  .dark .app-shell[data-floating-panes] [data-main-view="chat"] > main[data-session-id] {
+  /* A chat shows on the same dark surface alone in its card or as a split's chat pane. */
+  .dark .app-shell[data-floating-panes] [data-main-view="chat"] > main[data-session-id],
+  .dark .app-shell[data-floating-panes] [data-main-view] [data-chat-pane-surface],
+  .dark
+    .app-shell[data-floating-panes]
+    [data-main-view]
+    [data-chat-pane-surface]
+    > [data-chat-pane-body-host] {
     background: var(--floating-card-canvas);
   }
   /* The session header is the top row, not a pane's: it sits on the backdrop with no glass. */
@@ -1541,6 +1548,35 @@ aside[aria-label="Workspace"][data-maximized] {
       var(--floating-backdrop-image), linear-gradient(var(--sidebar), var(--sidebar)) !important;
     background-attachment: fixed !important;
     background-color: var(--background) !important;
+  }
+
+  /* A shell split shows its panes as floating cards: the body drops its own card, so they float
+   * on the backdrop as the session's panes do. :root outranks the body's card rules above. */
+  :root
+    .app-shell[data-floating-panes]
+    [data-main-view]
+    aside[aria-label="Workspace"]
+    [data-workspace-panel-content][data-panes-float] {
+    margin: 0;
+    border-width: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+  /* Docked, the first card sits as far from the chat's card as the cards sit from each other. */
+  :root
+    .app-shell[data-floating-panes]
+    [data-main-view]
+    aside[aria-label="Workspace"]:not([data-maximized])
+    [data-workspace-panel-content][data-panes-float] {
+    margin-left: calc(var(--pane-cell-gap) - var(--pane-gap));
+  }
+  /* Full screen, the first card starts where the chat's card does: an open sidebar owns the gap. */
+  :root
+    .app-shell[data-floating-panes]
+    [data-main-view]
+    aside[aria-label="Workspace"][data-maximized]
+    [data-workspace-panel-content][data-panes-float] {
+    margin-left: var(--pane-gap-start, var(--pane-gap));
   }
 
   /* The sidebar's tabs sit on the backdrop: the selected tab takes the card's color and a soft

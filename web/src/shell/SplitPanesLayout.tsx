@@ -334,6 +334,9 @@ export function SplitPanesLayout({
         const focusShown = rowed && splitShown && !isZoomed && focused;
         // Held by its row, to move: the pane lifts from the press until the drag ends.
         const held = paneDrag.heldKey === pane.key;
+        // As a floating card, the pane showing the web chat keeps the app's theme, as a lone chat
+        // card does; the others take the terminal's.
+        const chatSurface = carded && bodySlot?.paneKey === pane.key;
         return (
           <div
             key={`${conversationId}:${paneIdOf(pane.key)}`}
@@ -366,7 +369,8 @@ export function SplitPanesLayout({
             }
           >
             <div
-              style={rowed ? surfaceStyle : undefined}
+              style={rowed && !chatSurface ? surfaceStyle : undefined}
+              data-chat-pane-surface={chatSurface ? "" : undefined}
               className={cn(
                 "relative flex min-h-0 min-w-0 flex-1 flex-col",
                 rowed && "overflow-hidden bg-background",

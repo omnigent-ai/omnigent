@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import socket
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -37,6 +38,7 @@ from omnigent.runner import (
 )
 from omnigent.runner.github_images import ImageRefused, PullRequestImage
 from omnigent.runner.pull_request_errors import (
+    SANDBOX_ACCOUNT_MESSAGE,
     CommentChangedError,
     PullRequestChangedError,
     PullRequestError,
@@ -135,6 +137,21 @@ async def test_capabilities_list_pull_requests_only_for_a_call_with_a_session(
 
     assert set(_PULL_REQUEST_METHODS) <= _capabilities(with_session)
     assert not set(_PULL_REQUEST_METHODS) & _capabilities(without)
+
+
+async def test_capabilities_say_the_info_names_the_write_account_only_with_pull_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A client offers changes as the account the info names only where the host lists this."""
+    monkeypatch.setattr("shutil.which", lambda tool: f"/usr/bin/{tool}")
+    with_session, _, _ = await _answer(_frame(tmp_path, "GetCapabilities"))
+    without, _, _ = await _answer(_frame(tmp_path, "GetCapabilities", session_id=None))
+    monkeypatch.setattr("shutil.which", lambda _tool: None)
+    without_gh, _, _ = await _answer(_frame(tmp_path, "GetCapabilities"))
+
+    assert "pull_request_account.write_account" in _capabilities(with_session)
+    assert "pull_request_account.write_account" not in _capabilities(without)
+    assert "pull_request_account.write_account" not in _capabilities(without_gh)
 
 
 async def test_the_host_refuses_a_pr_another_session_recorded(
@@ -1487,14 +1504,65 @@ async def test_a_pull_requests_account_is_saved_for_its_repository_alone(
     assert account_store == []
 
 
-async def test_an_empty_account_keeps_the_saved_one(
-    tmp_path: Path, account_store: list[list[str]]
+async def test_a_sandbox_refuses_an_account_switch_before_anything_is_saved(
+    tmp_path: Path, account_store: list[list[str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Its writes run as its own identity, so a saved login would never be the one used."""
+    monkeypatch.setattr(pr_resource, "in_managed_sandbox", lambda: True)
+    selected: list[object] = []
+    monkeypatch.setattr(pr_resource, "_selected_pr", lambda *args: selected.append(args))
+
+    code, message = await _set_account(tmp_path, pr_url=_PR, account="octocat")
+
+    # A definite refusal a client may show and retry past, never UNKNOWN.
+    assert code == Code.FAILED_PRECONDITION.value
+    assert message == SANDBOX_ACCOUNT_MESSAGE
+    assert _saved_accounts() == {}
+    assert account_store == []
+    assert selected == []
+
+
+@pytest.mark.parametrize("sandbox", [False, True], ids=["host", "sandbox"])
+async def test_an_empty_account_keeps_the_saved_one(
+    tmp_path: Path, account_store: list[list[str]], monkeypatch: pytest.MonkeyPatch, sandbox: bool
+) -> None:
+    """An empty choice changes nothing, so a sandbox answers it as any host does."""
     await _set_account(tmp_path, pr_url=_PR, account="octocat")
+    monkeypatch.setattr(pr_resource, "in_managed_sandbox", lambda: sandbox)
     code, _ = await _set_account(tmp_path, pr_url=_PR, account="")
 
     assert code is None
     assert _saved_accounts() == {"github.com/example/app": "octocat"}
+
+
+def test_a_sandbox_still_clears_a_saved_account_on_the_direct_route(
+    tmp_path: Path, account_store: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REST and the host's direct op send an empty account to clear the saved login."""
+    cleared: list[str | None] = []
+    monkeypatch.setattr(pr_resource, "in_managed_sandbox", lambda: True)
+    monkeypatch.setattr(
+        pr_resource,
+        "_selected_pr",
+        lambda *_args: pytest.fail("a clear reads nothing it doesn't need"),
+    )
+
+    class _Facet:
+        def set_preference(
+            self, _root: str, _reference: object, *, account: str | None, remote: str | None
+        ) -> None:
+            cleared.append(account)
+
+    monkeypatch.setattr(pr_resource, "_facet", lambda _provider: _Facet())
+    monkeypatch.setattr(
+        pr_resource,
+        "offered_capabilities",
+        lambda _facet, _host: SimpleNamespace(account_switching=True, base_remote_selection=False),
+    )
+
+    pr_resource.set_pr_preference(str(tmp_path), account="")
+
+    assert cleared == [""]
 
 
 @pytest.mark.parametrize(

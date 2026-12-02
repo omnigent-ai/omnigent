@@ -1291,12 +1291,28 @@ def _workspace_github_info(root: str) -> dict[str, Any]:
     # the account selector (the only state where it's shown).
     authenticated, accounts = _list_accounts(root)
     payload["authenticated"] = authenticated
-    payload["accounts"] = accounts
     workspace_key = _workspace_key(root)
     pref_login = _config.github_account_preference(workspace_key) if workspace_key else None
-    active_login = next((a["login"] for a in accounts if a.get("active")), None)
-    payload["selected_account"] = pref_login or active_login
+    payload["accounts"], payload["selected_account"] = _reported_accounts(accounts, pref_login)
     return payload
+
+
+def _reported_accounts(
+    accounts: list[dict[str, Any]], preferred: str | None
+) -> tuple[list[dict[str, Any]], str | None]:
+    """The accounts the info offers and the one it names, as the account writes run as.
+
+    A sandbox's writes run as its one identity, gh's active account, whatever login is
+    saved, so there it offers only that account and names it.
+
+    :param accounts: ``gh``'s accounts, e.g. ``[{"login": "octo", "active": True}]``.
+    :param preferred: The login saved for the repository or workspace, if any.
+    :returns: The accounts to list, and the selected login or ``None``.
+    """
+    active = next((a["login"] for a in accounts if a.get("active")), None)
+    if _in_sandbox():
+        return [a for a in accounts if a.get("active")], active
+    return accounts, preferred or active
 
 
 def _repo_argument(ref: PullRequestRef) -> str:
@@ -1412,10 +1428,9 @@ def _reference_info(root: str, reference: PullRequestRef) -> dict[str, Any]:
     if not info["gh_available"]:
         return info
     _, accounts = _list_accounts(root)
-    info["accounts"] = [a for a in accounts if a.get("host") == reference.host]
-    preferred = _config.github_account_preference(_repo_argument(reference))
-    info["selected_account"] = preferred or next(
-        (a["login"] for a in info["accounts"] if a.get("active")), None
+    info["accounts"], info["selected_account"] = _reported_accounts(
+        [a for a in accounts if a.get("host") == reference.host],
+        _config.github_account_preference(_repo_argument(reference)),
     )
     data = _pr_json(
         root,

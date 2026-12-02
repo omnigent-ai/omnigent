@@ -6,7 +6,7 @@
 import type { KeyboardEvent } from "react";
 
 import { matchesShortcut, type ShortcutId } from "@/lib/shortcuts/registry";
-import { isCommandAvailable } from "@/store/paletteCommands";
+import { type CommandAvailability, isCommandAvailable } from "@/store/paletteCommands";
 
 import {
   tabActionCommandFor,
@@ -79,7 +79,12 @@ export interface WorkspaceSidebarTabActionsOptions {
    */
   moveEntry?: (tabId: TabId, delta: -1 | 1) => boolean;
   /** The actions only some hosts offer. */
-  offers?: { newTab?: () => void; searchTabs?: () => void };
+  offers?: {
+    newTab?: () => void;
+    searchTabs?: () => void;
+    /** Shows a tab as a pane beside the chat; `refusalFor` says why a tab can't. */
+    openAsPane?: { open: (tabId: TabId) => void; refusalFor: (tabId: TabId) => string | undefined };
+  };
   /** Offers Pin and Unpin, for a strip that shows pinned tabs; `refusalFor` says why a tab can't. */
   pinning?: { refusalFor?: (tabId: TabId) => string | undefined };
   /**
@@ -92,6 +97,22 @@ export interface WorkspaceSidebarTabActionsOptions {
   };
   /** Puts the sidebar on screen, as reopening a tab does. */
   onReveal?: () => void;
+  /**
+   * Tabs the sidebar doesn't show, such as one shown as a pane: they're never the selected tab
+   * here, and the counts and commands leave them out.
+   */
+  isHidden?: (tabId: TabId) => boolean;
+}
+
+/** A menu row's disabled state for `availability`, with why it can't run when there's a reason. */
+function unavailableRow(availability: CommandAvailability): {
+  disabled: boolean;
+  description?: string;
+} {
+  if (availability.available) return { disabled: false };
+  return availability.reason === undefined
+    ? { disabled: true }
+    : { disabled: true, description: availability.reason };
 }
 
 function focusStripTab(tabId: TabId) {
@@ -117,8 +138,15 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     pinning,
     tabGroups,
     onReveal,
+    isHidden = () => false,
   } = options;
-  const { tabs, selectedTabId, canReopen } = store.snapshot();
+  const snapshot = store.snapshot();
+  const { canReopen } = snapshot;
+  const tabs = snapshot.tabs.filter((tab) => !isHidden(tab.id));
+  const selectedTabId =
+    snapshot.selectedTabId !== null && !isHidden(snapshot.selectedTabId)
+      ? snapshot.selectedTabId
+      : null;
 
   // A close by the × or a middle click holds tab widths while the pointer stays on the strip.
   // `fromSidebar` is what the ⌘W that asked for the close knew, where the page's focus is stale.
@@ -152,16 +180,25 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
   };
   // Shells stay: closing others shouldn't end every shell with a dialog each.
   const closeOtherTabs = (keepTabId: TabId) => {
-    void store.closeOthers(keepTabId, releaseFor ?? (() => undefined));
+    if (isHidden(keepTabId)) return;
+    // Only the tabs this sidebar shows: one shown as a pane stays with its pane.
+    void store.closeOthers(keepTabId, releaseFor ?? (() => undefined), isHidden);
   };
+  // Past its neighbour in the strip, stepping over tabs the sidebar doesn't show.
   const moveTab = (tabId: TabId, delta: -1 | 1) => {
-    if (moveEntry?.(tabId, delta)) return;
-    const index = store.tabs().findIndex((tab) => tab.id === tabId);
-    if (index !== -1) store.move(tabId, index + delta);
+    if (isHidden(tabId) || moveEntry?.(tabId, delta)) return;
+    const all = store.tabs();
+    const shown = all.filter((tab) => !isHidden(tab.id));
+    const neighbour = shown[shown.findIndex((tab) => tab.id === tabId) + delta];
+    if (!neighbour) return;
+    store.move(
+      tabId,
+      all.findIndex((tab) => tab.id === neighbour.id),
+    );
   };
   const togglePin = (tabId: TabId) => {
     const tab = store.findTab(tabId);
-    if (!tab || pinning?.refusalFor?.(tabId)) return;
+    if (!tab || isHidden(tabId) || pinning?.refusalFor?.(tabId)) return;
     store.setPinned([tabId], !isPinnedTab(tab));
     // The tab moves to the other group and mounts again there, taking the focus it or its
     // menu had along with it; give it back, unless something else has taken it since.
@@ -219,11 +256,14 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
           ) as Record<WorkspaceTabGroupCloseAction, number>,
         }
       : {}),
+    selectedPaneRefusal:
+      selectedTabId === null ? undefined : offers.openAsPane?.refusalFor(selectedTabId),
   };
   const commands = workspaceTabActionCommands(facts).filter(
     (command) =>
       (command.action !== "new-tab" || offers.newTab !== undefined) &&
       (command.action !== "search-tabs" || offers.searchTabs !== undefined) &&
+      (command.action !== "open-as-pane" || offers.openAsPane !== undefined) &&
       (command.action !== "toggle-pin" || pinning !== undefined),
   );
   // A tab's menu shows the chord of the command each row matches, from the registry.
@@ -255,6 +295,9 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
         return;
       case "toggle-pin":
         if (selectedTabId !== null) togglePin(selectedTabId);
+        return;
+      case "open-as-pane":
+        if (selectedTabId !== null) offers.openAsPane?.open(selectedTabId);
         return;
       case "search-tabs":
         offers.searchTabs?.();
@@ -293,6 +336,8 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
 
   /** The menu every ordinary tab shows: close it or the others, move it, reopen one. */
   const menuItemsFor = (tabId: TabId, label: string, closable: boolean): StripTabMenuItem[] => {
+    // A tab the sidebar doesn't show has no sidebar menu: its pane has its own.
+    if (isHidden(tabId)) return [];
     // This tab's own commands, so its rows read as the menus and ⌘K do, and Close names it
     // even while another tab is selected.
     const rowTab = store.findTab(tabId);
@@ -303,6 +348,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
       selectedLabel: label,
       selectedPinned: rowTab !== undefined && isPinnedTab(rowTab),
       selectedPinRefusal: pinning?.refusalFor?.(tabId),
+      selectedPaneRefusal: offers.openAsPane?.refusalFor(tabId),
     });
     const rowCommand = (action: WorkspaceTabAction) => tabActionCommandFor(rowCommands, action);
     const menuLabel = (action: WorkspaceTabAction) =>
@@ -322,6 +368,18 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
         disabled: tabs.length < 2,
         onSelect: () => closeOtherTabs(tabId),
       },
+      // Offered where the session's view can show the tab beside the chat.
+      ...(offers.openAsPane
+        ? [
+            {
+              id: "open-as-pane",
+              label: menuLabel("open-as-pane"),
+              ...unavailableRow(rowCommand("open-as-pane").availability),
+              onSelect: () => offers.openAsPane?.open(tabId),
+              separatorBefore: true,
+            },
+          ]
+        : []),
       // Split shells can't be pinned, so their menu has no row for it.
       ...(pinning && !pinning.refusalFor?.(tabId)
         ? [

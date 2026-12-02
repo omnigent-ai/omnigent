@@ -3,7 +3,7 @@ import {
   updateNestedSessionDraft,
   removeNestedSessionDraft,
 } from "@/lib/nestedSessionDrafts";
-import { GADGET_START_PARAM } from "@/gadgets/host/gadgetPages";
+import { SPACE_START_PARAM } from "@/spaces/host/spacePages";
 import { useSiblingSessionDestinations } from "@/hooks/useSharing";
 import { useLoadedConversations } from "@/hooks/useSidebarData";
 import { useComposerContext } from "@/hooks/useComposerContext";
@@ -216,7 +216,7 @@ import {
   noteSessionCreationFailed,
   noteFirstInputAccepted,
 } from "@/lib/sessionCreations";
-import { useGadgetRailRequest } from "@/lib/gadgetRailTabs";
+import { useSpaceRailRequest } from "@/lib/spaceRailTabs";
 import { appendPromptHistoryEntry } from "@/hooks/usePromptHistory";
 import { DesktopWindowContext, useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { MODEL_PICKER_KEYS, useModelPickerHotkey } from "@/hooks/useModelPickerHotkey";
@@ -5026,23 +5026,23 @@ function NewChatLandingContent({
     selectedAgent?.harness,
     harnessWarningHost,
   );
-  // What Create session in a full screen gadget's menu sends: the composer's own text, which
-  // full screen hides, however it got there (typed, a prompt link, or the gadget). The menu
-  // shows it unless that same menu already shows the same text as one its gadget wrote.
-  const gadgetWrittenReview = useGadgetRailRequest((state) => state.createSessionReview);
-  const gadgetReviewShownFor = useGadgetRailRequest((state) => state.createSessionReviewShownFor);
-  const gadgetCreateDraft = message.trim();
-  const gadgetCreateDraftShown =
-    gadgetCreateDraft !== "" &&
+  // What Create session in a full screen space's menu sends: the composer's own text, which
+  // full screen hides, however it got there (typed, a prompt link, or the space). The menu
+  // shows it unless that same menu already shows the same text as one its space wrote.
+  const spaceWrittenReview = useSpaceRailRequest((state) => state.createSessionReview);
+  const spaceReviewShownFor = useSpaceRailRequest((state) => state.createSessionReviewShownFor);
+  const spaceCreateDraft = message.trim();
+  const spaceCreateDraftShown =
+    spaceCreateDraft !== "" &&
     !(
-      gadgetWrittenReview !== null &&
-      gadgetReviewShownFor === gadgetWrittenReview.gadgetId &&
-      gadgetWrittenReview.prompt.trim() === gadgetCreateDraft
+      spaceWrittenReview !== null &&
+      spaceReviewShownFor === spaceWrittenReview.spaceId &&
+      spaceWrittenReview.prompt.trim() === spaceCreateDraft
     );
   // New session only warns about a harness the host can't run (the host re-checks at launch),
-  // but a full screen gadget's menu hides that warning: there Create session waits for one the
+  // but a full screen space's menu hides that warning: there Create session waits for one the
   // host can run, and says why.
-  const gadgetCreateHarnessBlocker =
+  const spaceCreateHarnessBlocker =
     selectedAgentUnconfigured &&
     harnessWarningHost != null &&
     !harnessReadinessOnHost(selectedAgent?.harness, harnessWarningHost).selectable
@@ -6329,7 +6329,7 @@ function NewChatLandingContent({
       createToken: string;
     } | null = null;
     let createdSessionId: string | undefined;
-    // A page waiting on this create (a gadget's New session) learns of the session only once
+    // A page waiting on this create (a space's New session) learns of the session only once
     // it took its first message; any other end of this call reports the attempt failed.
     const creationAttempt = beginSessionCreation();
     let creationNoted = false;
@@ -6345,10 +6345,10 @@ function NewChatLandingContent({
       const wasViewing = removeLocalConversation(localConv.tempConvId);
       // Gated on `wasViewing` (not `onScreenRef` — the landing already unmounted).
       if (wasViewing && stillOnTempRoute) {
-        // Back where the create started, keeping a gadget's New session (and full screen):
-        // a failed create is not the viewer leaving the gadget behind.
+        // Back where the create started, keeping a space's New session (and full screen):
+        // a failed create is not the viewer leaving the space behind.
         navigate(
-          returnToCanvas || siblingSourceId || searchParams.has(GADGET_START_PARAM)
+          returnToCanvas || siblingSourceId || searchParams.has(SPACE_START_PARAM)
             ? { pathname: "/", search: `?${searchParams.toString()}` }
             : "/",
         );
@@ -8219,8 +8219,8 @@ function NewChatLandingContent({
                 ),
                 trailing: (
                   <>
-                    {/* Create session, in the full screen gadget's menu: starts this session
-                    as the Start button does, while the gadget stays full screen. */}
+                    {/* Create session, in the full screen space's menu: starts this session
+                    as the Start button does, while the space stays full screen. */}
                     <SessionControlPortal sessionId={null} slot="create" inPlace={false}>
                       <div className="flex flex-col gap-2">
                         {createError && (
@@ -8228,10 +8228,10 @@ function NewChatLandingContent({
                             {createError}
                           </p>
                         )}
-                        {gadgetCreateDraftShown && (
+                        {spaceCreateDraftShown && (
                           <div
-                            data-testid="gadget-create-session-draft"
-                            data-gadget-draft-review
+                            data-testid="space-create-session-draft"
+                            data-space-draft-review
                             className="max-w-[min(36rem,calc(100vw-2rem))] rounded-md border bg-muted/50 p-2 text-sm"
                           >
                             <p className="mb-1 text-xs text-muted-foreground">
@@ -8246,13 +8246,13 @@ function NewChatLandingContent({
                           <p className="text-xs text-muted-foreground">{submitDisabledReason}</p>
                         )}
                         {submitDisabledReason === null &&
-                          gadgetCreateHarnessBlocker !== null &&
+                          spaceCreateHarnessBlocker !== null &&
                           !creating && (
                             <p
                               className="text-xs text-muted-foreground"
-                              data-testid="gadget-create-session-harness"
+                              data-testid="space-create-session-harness"
                             >
-                              {gadgetCreateHarnessBlocker} Pick another harness to start here.
+                              {spaceCreateHarnessBlocker} Pick another harness to start here.
                             </p>
                           )}
                         <Button
@@ -8262,10 +8262,10 @@ function NewChatLandingContent({
                           disabled={
                             creating ||
                             submitDisabledReason !== null ||
-                            gadgetCreateHarnessBlocker !== null
+                            spaceCreateHarnessBlocker !== null
                           }
                           loading={creating}
-                          data-testid="gadget-create-session"
+                          data-testid="space-create-session"
                           onClick={() => void handleCreate()}
                         >
                           <PlusIcon className="size-4" aria-hidden />
@@ -8273,7 +8273,7 @@ function NewChatLandingContent({
                         </Button>
                       </div>
                     </SessionControlPortal>
-                    {/* The harness New session will start, on the full screen gadget's Open
+                    {/* The harness New session will start, on the full screen space's Open
                     session button. */}
                     {selectedAgent && (
                       <SessionControlPortal sessionId={null} slot="icon" inPlace={false}>

@@ -5,8 +5,8 @@
  */
 
 /** The selectable tabs in the right workspace rail, in display order.
- *  "browser", "sidechat" and "gadget" are dynamic-tab modes (a browser tab / a
- *  side-chat tab / a gadget tab is selected), not fixed nav tabs — the nav strip
+ *  "browser", "sidechat" and "space" are dynamic-tab modes (a browser tab / a
+ *  side-chat tab / a space tab is selected), not fixed nav tabs — the nav strip
  *  renders the first four.
  *  "github" is a stable stored id for the Pull Requests tab; renaming it drops saved choices. */
 export type RightRailTab =
@@ -18,7 +18,7 @@ export type RightRailTab =
   | "browser"
   | "sidechat"
   | "content-search"
-  | "gadget";
+  | "space";
 
 /**
  * Count/status badge geometry. Fixed height with min-width == height keeps a

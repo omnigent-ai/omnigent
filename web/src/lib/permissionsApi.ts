@@ -1,10 +1,10 @@
 /**
  * Typed client for the `/v1/sessions/{id}/permissions`,
  * `/v1/scheduled-tasks/{id}/permissions`, `/v1/workflows/{id}/permissions` and
- * `/v1/gadgets/{id}/permissions` endpoints. Mirrors the handlers in
+ * `/v1/spaces/{id}/permissions` endpoints. Mirrors the handlers in
  * `omnigent/server/routes/sessions/routes_permissions.py`,
  * `omnigent/server/routes/scheduled_task_permissions.py`,
- * `omnigent/server/routes/workflow_permissions.py` and the gadget sharing routes.
+ * `omnigent/server/routes/workflow_permissions.py` and the space sharing routes.
  */
 
 import { isTempConvId } from "@/lib/tempConversationId";
@@ -23,13 +23,13 @@ import { authenticatedFetch } from "./identity";
 /**
  * What a share dialog shares: a session, an automation whose runs' sessions follow
  * it, a saved workflow, which people it is shared with can view, run and copy, or a
- * gadget, which they can view, edit or manage.
+ * space, which they can view, edit or manage.
  */
 export type ShareTarget =
   | { kind: "session"; id: string }
   | { kind: "automation"; id: string }
   | { kind: "workflow"; id: string }
-  | { kind: "gadget"; id: string };
+  | { kind: "space"; id: string };
 
 /** Numeric read level, the only level an automation or a workflow can be shared at. */
 export const LEVEL_READ = 1;
@@ -204,9 +204,9 @@ export interface WorkflowPermission extends ShareGrant {
   display_name: string;
 }
 
-/** One grant on a gadget; each carries the grantee's display name. */
-export interface GadgetPermission extends ShareGrant {
-  gadget_id: string;
+/** One grant on a space; each carries the grantee's display name. */
+export interface SpacePermission extends ShareGrant {
+  space_id: string;
   display_name: string;
 }
 
@@ -230,7 +230,7 @@ const PERMISSION_COLLECTIONS: Record<ShareTarget["kind"], string> = {
   session: "sessions",
   automation: "scheduled-tasks",
   workflow: "workflows",
-  gadget: "gadgets",
+  space: "spaces",
 };
 
 function permissionsPath(target: ShareTarget): string {
@@ -288,11 +288,9 @@ export async function listWorkflowPermissions(
   return listAllGrants<WorkflowPermission>({ kind: "workflow", id: workflowId });
 }
 
-/** Everyone a gadget is shared with, which only its managers may list. */
-export async function listGadgetPermissions(
-  gadgetId: string,
-): Promise<GrantList<GadgetPermission>> {
-  return listAllGrants<GadgetPermission>({ kind: "gadget", id: gadgetId });
+/** Everyone a space is shared with, which only its managers may list. */
+export async function listSpacePermissions(spaceId: string): Promise<GrantList<SpacePermission>> {
+  return listAllGrants<SpacePermission>({ kind: "space", id: spaceId });
 }
 
 export async function getSessionOwner(sessionId: string): Promise<string | null> {
@@ -426,33 +424,33 @@ export function workflowSharingAvailable(info: ServerInfo | "loading"): boolean 
 }
 
 /**
- * Whether the server has gadgets, keeps their grants and has other users to share
- * them with; a viewer also needs manage access to the gadget.
+ * Whether the server has spaces, keeps their grants and has other users to share
+ * them with; a viewer also needs manage access to the space.
  */
-/** Whether the server makes copies of gadgets; an older server that doesn't say can't. */
-export function gadgetCopyAvailable(info: ServerInfo | "loading"): boolean {
-  return isFeatureEnabled(info, "gadgets") && info !== "loading" && info.gadget_copy === true;
+/** Whether the server makes copies of spaces; an older server that doesn't say can't. */
+export function spaceCopyAvailable(info: ServerInfo | "loading"): boolean {
+  return isFeatureEnabled(info, "spaces") && info !== "loading" && info.space_copy === true;
 }
 
-/** Whether gadgets can be shared as templates: gadget sharing, on a server that says it can. */
+/** Whether spaces can be shared as templates: space sharing, on a server that says it can. */
 /**
  * Whether templates can be shared with the viewer: the server says so, through its own grants
- * or a deployment's access rules, so not only where it keeps gadget grants (gadget_sharing).
+ * or a deployment's access rules, so not only where it keeps space grants (space_sharing).
  */
-export function gadgetTemplatesAvailable(info: ServerInfo | "loading"): boolean {
+export function spaceTemplatesAvailable(info: ServerInfo | "loading"): boolean {
   return (
-    isFeatureEnabled(info, "gadgets") &&
+    isFeatureEnabled(info, "spaces") &&
     info !== "loading" &&
-    info.gadget_template_links === true &&
+    info.space_template_links === true &&
     !isSingleUserMode(info)
   );
 }
 
-export function gadgetSharingAvailable(info: ServerInfo | "loading"): boolean {
+export function spaceSharingAvailable(info: ServerInfo | "loading"): boolean {
   return (
-    isFeatureEnabled(info, "gadgets") &&
+    isFeatureEnabled(info, "spaces") &&
     info !== "loading" &&
-    info.gadget_sharing === true &&
+    info.space_sharing === true &&
     !isSingleUserMode(info)
   );
 }

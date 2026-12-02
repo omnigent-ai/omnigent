@@ -114,29 +114,29 @@ const WorkflowDetailPage = withPageView(
     ),
   ),
 );
-const GadgetListPage = withPageView(
-  "gadgets",
+const SpaceListPage = withPageView(
+  "spaces",
   withPaneLoading(
-    lazy(() => import("@/gadgets/ui/GadgetListPage").then((m) => ({ default: m.GadgetListPage }))),
+    lazy(() => import("@/spaces/ui/SpaceListPage").then((m) => ({ default: m.SpaceListPage }))),
   ),
 );
-const GadgetStartPage = withPageView(
-  "gadgets.new",
+const SpaceStartPage = withPageView(
+  "spaces.new",
   withPaneLoading(
-    lazy(() => import("@/gadgets/ui/GadgetStart").then((m) => ({ default: m.GadgetStartPage }))),
+    lazy(() => import("@/spaces/ui/SpaceStart").then((m) => ({ default: m.SpaceStartPage }))),
   ),
 );
-const GadgetOpenPage = withPageView(
-  "gadgets.open",
+const SpaceOpenPage = withPageView(
+  "spaces.open",
   withPaneLoading(
-    lazy(() => import("@/gadgets/ui/GadgetOpenPage").then((m) => ({ default: m.GadgetOpenPage }))),
+    lazy(() => import("@/spaces/ui/SpaceOpenPage").then((m) => ({ default: m.SpaceOpenPage }))),
   ),
 );
-const GadgetTemplatePage = withPageView(
-  "gadgets.template",
+const SpaceTemplatePage = withPageView(
+  "spaces.template",
   withPaneLoading(
     lazy(() =>
-      import("@/gadgets/ui/GadgetTemplatePage").then((m) => ({ default: m.GadgetTemplatePage })),
+      import("@/spaces/ui/SpaceTemplatePage").then((m) => ({ default: m.SpaceTemplatePage })),
     ),
   ),
 );
@@ -362,34 +362,34 @@ function AppRoutes({ basename }: AppProps) {
             }
           />
           <Route
-            path={`${prefix}/gadget`}
+            path={`${prefix}/space`}
             element={
-              <FeatureGatedPage feature="gadgets">
-                <GadgetListPage />
+              <FeatureGatedPage feature="spaces">
+                <SpaceListPage />
               </FeatureGatedPage>
             }
           />
           <Route
-            path={`${prefix}/gadget/new`}
+            path={`${prefix}/space/new`}
             element={
-              <FeatureGatedPage feature="gadgets">
-                <GadgetStartPage />
+              <FeatureGatedPage feature="spaces">
+                <SpaceStartPage />
               </FeatureGatedPage>
             }
           />
           <Route
-            path={`${prefix}/gadget/template/:templateId`}
+            path={`${prefix}/space/template/:templateId`}
             element={
-              <FeatureGatedPage feature="gadgets">
-                <GadgetTemplatePage />
+              <FeatureGatedPage feature="spaces">
+                <SpaceTemplatePage />
               </FeatureGatedPage>
             }
           />
           <Route
-            path={`${prefix}/gadget/:gadgetId`}
+            path={`${prefix}/space/:spaceId`}
             element={
-              <FeatureGatedPage feature="gadgets">
-                <GadgetOpenPage />
+              <FeatureGatedPage feature="spaces">
+                <SpaceOpenPage />
               </FeatureGatedPage>
             }
           />

@@ -1,3 +1,4 @@
+// @vitest-environment node
 // A repository header's links: the repositories its rows sit in by provider and host, the
 // links each GitHub one gets, and none guessed for another provider.
 

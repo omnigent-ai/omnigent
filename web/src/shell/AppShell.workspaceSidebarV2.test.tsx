@@ -473,10 +473,10 @@ describe("workspace_sidebar_v2", () => {
     expect(await screen.findAllByTestId("file-action-host")).toHaveLength(1);
   });
 
-  it("keeps the classic sidebar, which has gadget tabs, when the server has gadgets too", async () => {
+  it("keeps the classic sidebar, which has space tabs, when the server has spaces too", async () => {
     setViewport(DESKTOP);
     const info = withFlag(true);
-    renderShell({ ...info, features: { ...info.features, gadgets: true } });
+    renderShell({ ...info, features: { ...info.features, spaces: true } });
 
     expect(await screen.findByRole("tab", { name: /^Files$/ })).toBeInTheDocument();
     expect(screen.queryByTestId("tabs-host")).toBeNull();

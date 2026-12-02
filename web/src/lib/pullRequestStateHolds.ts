@@ -484,6 +484,27 @@ export function pullRequestStateChangesHeld(prUrl: string): boolean {
   return unconfirmedFor(key);
 }
 
+/**
+ * Whether any PR of a repository has a change in flight, or one GitHub may have made, for the
+ * current workspace user. `repository` is a PR identity without its number: `host\nowner/name`.
+ */
+export function pullRequestRepositoryChangesHeld(repository: string): boolean {
+  const inRepository = (identity: string) =>
+    identity.slice(0, identity.lastIndexOf("\n")) === repository;
+  for (const held of heldStateChanges.values()) {
+    if (inRepository(held)) return true;
+  }
+  const owner = draftOwner();
+  for (const source of unconfirmedStateChangeSources) {
+    for (const change of source()) {
+      if (change.owner !== owner) continue;
+      const identity = "identity" in change ? change.identity : pullRequestUrlKey(change.prUrl);
+      if (identity !== null && inRepository(identity)) return true;
+    }
+  }
+  return false;
+}
+
 /** Forget every hold and unconfirmed queue change, so a test starts clean. */
 export function resetPullRequestStateHoldsForTests(): void {
   heldStateChanges.clear();

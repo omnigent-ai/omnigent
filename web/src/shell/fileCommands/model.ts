@@ -6,12 +6,15 @@
 // the surfaces and in the action host.
 
 import { CODE_EDITORS, type CodeEditor } from "@/lib/editorLinks";
+import { workspaceSharingBlocked } from "@/lib/permissionsApi";
 import {
   AVAILABLE,
   type CommandAvailability,
   HIDDEN,
+  isCommandAvailable,
   unavailableBecause,
 } from "@/store/paletteCommands";
+import { sessionShareAvailability, type SessionShareFacts } from "../sessionCommands/model";
 import type { CodeHostFileLink } from "./codeHostFileLink";
 
 /** Every file action, in the order a full menu lists them. */
@@ -24,6 +27,7 @@ export const FILE_COMMAND_IDS = [
   "copy-relative-path",
   "copy-previous-path",
   "copy-link",
+  "share",
   "reveal",
   "open-in-vscode",
   "open-in-cursor",
@@ -45,6 +49,50 @@ export const COPY_PATH_LABELS = {
 
 /** A renamed file's path before the rename, in a diff review's menu and ⌘K. */
 export const COPY_PREVIOUS_PATH_LABEL = "Copy previous path";
+
+/** Opens the Share dialog for one file, whose link opens it full screen. */
+export const SHARE_FILE_LABEL = "Share file";
+
+/**
+ * Whether `relativePath` can go in a share link: a path inside the workspace, never one
+ * that's absolute, starts at home, or climbs out with `..`.
+ */
+export function isShareableWorkspacePath(relativePath: string | null): relativePath is string {
+  return (
+    !!relativePath &&
+    !/^(?:[/\\~]|[a-z]:)/i.test(relativePath) &&
+    !relativePath.split(/[/\\]/).includes("..")
+  );
+}
+
+/** Share file never turns on workspace file sharing itself, so it waits for the owner to. */
+export const WORKSPACE_FILES_NOT_SHARED_REASON =
+  "Workspace files aren't shared. Turn on Workspace files in this session's Share dialog first.";
+
+/** A read-only server keeps a home-folder workspace's files private. */
+export const WORKSPACE_SHARING_BLOCKED_REASON =
+  "This server doesn't allow sharing files from a home-folder workspace.";
+
+/** What sharing one of a session's workspace files depends on, beyond sharing the session. */
+export type FileShareFacts = SessionShareFacts & {
+  /** The session's workspace as its snapshot says; `null` until the snapshot loads. */
+  workspace: { path: string | null | undefined; filesShared: boolean } | null;
+  /** The server shares read-only and keeps home-folder workspaces private. */
+  restrictedReadOnly: boolean;
+};
+
+/** Whether the viewer can share a file of the session, by the session's rules and then its workspace's. */
+export function fileShareAvailability(facts: FileShareFacts): CommandAvailability {
+  // A session with no workspace has no files to share, whoever is asking.
+  if (facts.workspace && !facts.workspace.path) return HIDDEN;
+  const session = sessionShareAvailability(facts);
+  if (!isCommandAvailable(session) || !facts.workspace) return session;
+  const { path, filesShared } = facts.workspace;
+  if (facts.restrictedReadOnly && workspaceSharingBlocked(path)) {
+    return unavailableBecause(WORKSPACE_SHARING_BLOCKED_REASON);
+  }
+  return filesShared ? AVAILABLE : unavailableBecause(WORKSPACE_FILES_NOT_SHARED_REASON);
+}
 
 /** ⌘K's names for the viewed file's actions, matching VS Code's commands. */
 export const ACTIVE_FILE_PALETTE_LABELS: Partial<Record<FileCommandId, string>> = {
@@ -75,6 +123,10 @@ export interface FileCommandFacts {
   rootable: boolean;
   /** A session is open, so a link can point at the file in it. */
   linkable: boolean;
+  /** The surface offers sharing; a surface with its own Share item leaves it out. */
+  shareOffered: boolean;
+  /** Whether the viewer can share the session the file is in, and why not. */
+  share: CommandAvailability;
   /** It's on this machine and the desktop app can show it in the file manager. */
   revealable: boolean;
   /** This OS's file manager, such as "Finder". */
@@ -161,6 +213,20 @@ export function fileCommands(facts: FileCommandFacts): FileCommand[] {
       keywords: ["url", "clipboard", "share"],
       // A link opens the file in the session's viewer, which shows files, not folders.
       availability: when(facts.linkable && facts.relativePath !== null && !facts.directory),
+    },
+    {
+      id: "share",
+      label: SHARE_FILE_LABEL,
+      keywords: ["share", "link", "invite", "access", "permissions", "full screen"],
+      // A shared link opens one file full screen, so folders and gone files can't be shared.
+      availability: when(
+        facts.shareOffered &&
+          facts.linkable &&
+          present &&
+          !facts.directory &&
+          isShareableWorkspacePath(facts.relativePath),
+        facts.share,
+      ),
     },
     {
       id: "reveal",

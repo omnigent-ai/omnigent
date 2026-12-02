@@ -8,6 +8,7 @@ list, so a test can assert both that a wake was kicked and where it ended.
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
@@ -28,6 +29,7 @@ from omnigent.server.routes._sessions.common import (
     _COMPACT_TYPE,
 )
 from omnigent.stores.host_store import HostStore
+from tests._helpers.polling import poll_until
 from tests.server.helpers import build_agent_bundle
 from tests.server.integration.test_sessions_subagent_context import (
     two_replica_stack as two_replica_stack,
@@ -327,10 +329,19 @@ async def test_host_keyed_request_wakes_a_paused_host_whose_row_still_reads_live
 
 
 @pytest.mark.parametrize("two_replica_stack", ["managed"], indirect=True)
+@pytest.mark.parametrize("last_answer", ["during-wake", "after-wake"])
 async def test_concurrent_requests_waiting_on_the_provider_share_one_wake(
-    two_replica_stack: Any, managed_wake: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    two_replica_stack: Any,
+    managed_wake: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    last_answer: str,
 ) -> None:
-    """Two requests that both wait on a slow provider status start one wake and both settle."""
+    """Two requests that both wait on a slow provider status start one wake and both settle.
+
+    The provider's second answer arrives while the first request's wake runs, or only
+    once that wake has finished.
+    """
     from starlette.requests import Request
 
     arrange, events = managed_wake
@@ -338,9 +349,14 @@ async def test_concurrent_requests_waiting_on_the_provider_share_one_wake(
     HostStore(db_uri).upsert_on_connect(HOST_ID, "managed-wake-host", OWNER)
     conv = two_replica_stack.conv_store.get_conversation(session_id)
     assert conv is not None
+    both_asked = threading.Barrier(2)
 
     def slow_stopped(_host: object, _config: object) -> bool:
-        time.sleep(0.3)
+        if last_answer == "during-wake":
+            time.sleep(0.3)
+        elif both_asked.wait(timeout=10) == 1:
+            # Hold this answer back until the other request's wake has finished.
+            poll_until(lambda: "ready" in events, timeout_s=10, interval_s=0.01)
         return False
 
     monkeypatch.setattr(orchestration, "host_sandbox_is_running", slow_stopped)

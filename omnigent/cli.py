@@ -1325,29 +1325,43 @@ def _default_db_uri() -> str:
     return f"sqlite:///{_local_data_dir() / 'chat.db'}"
 
 
-def _default_gadget_location() -> str:
-    """Default gadget directory for ``omnigent server`` — ``<data_dir>/gadgets``.
+def _default_space_location() -> str:
+    """Default space directory for ``omnigent server`` — ``<data_dir>/spaces``.
 
     Beside the default database and artifacts, so ``OMNIGENT_DATA_DIR`` isolates
-    gadgets too. The config file's ``gadget_location`` overrides it.
+    spaces too. The config file's ``space_location`` overrides it.
 
-    :returns: e.g. ``"/home/alice/.omnigent/gadgets"``.
+    :returns: e.g. ``"/home/alice/.omnigent/spaces"``.
     """
     from omnigent.host.local_server import _local_data_dir
 
-    return str(_local_data_dir() / "gadgets")
+    return str(_local_data_dir() / "spaces")
 
 
-def _gadget_location(cfg: dict[str, Any], config_path: str | None) -> str:  # type: ignore[explicit-any]
-    """Where ``omnigent server`` keeps gadgets for this config.
+def _warn_retired_gadget_location(cfg: dict[str, Any]) -> None:  # type: ignore[explicit-any]
+    """Warn when a pre-rename config still sets ``gadget_location``.
 
-    The config's ``gadget_location``, relative to the config file, or the default.
+    The value is ignored: it neither names where spaces are kept nor falls back
+    to the old gadget directory. :func:`_space_location` and the account
+    migration both read the server config, so both warn through this.
+    """
+    if "gadget_location" in cfg:
+        logging.getLogger(__name__).warning(
+            "gadget_location has been retired; use space_location (the old value is ignored)"
+        )
+
+
+def _space_location(cfg: dict[str, Any], config_path: str | None) -> str:  # type: ignore[explicit-any]
+    """Where ``omnigent server`` keeps spaces for this config.
+
+    The config's ``space_location``, relative to the config file, or the default.
 
     :param cfg: The server config, as :func:`_load_config` reads it.
     :param config_path: The config file it came from, or ``None``.
-    :returns: e.g. ``"/srv/omnigent/gadgets"``.
+    :returns: e.g. ``"/srv/omnigent/spaces"``.
     """
-    location = cfg.get("gadget_location") or _default_gadget_location()
+    _warn_retired_gadget_location(cfg)
+    location = cfg.get("space_location") or _default_space_location()
     if config_path and not Path(location).is_absolute():
         location = str(Path(config_path).parent / location)
     return location
@@ -5053,15 +5067,15 @@ def server(
 
         preference_store = SqlAlchemyPreferenceStore(db_uri, authority_id=authority_id)
     artifact_store = _create_artifact_store(art_loc)
-    from omnigent.stores.gadget_store.local import LocalGadgetStore
+    from omnigent.stores.space_store.local import LocalSpaceStore
 
-    gadget_location = _gadget_location(cfg, config_path)
-    # With gadgets off the store does no cleanup and touches nothing until a deleted account
-    # notes its gadgets' cleanup, which waits until gadgets are on again.
+    space_location = _space_location(cfg, config_path)
+    # With spaces off the store does no cleanup and touches nothing until a deleted account
+    # notes its spaces' cleanup, which waits until spaces are on again.
     from omnigent.server.feature_flags import Feature, resolve_feature_flags
 
-    gadget_store = LocalGadgetStore(
-        gadget_location, maintain=resolve_feature_flags().enabled(Feature.GADGETS)
+    space_store = LocalSpaceStore(
+        space_location, maintain=resolve_feature_flags().enabled(Feature.SPACES)
     )
 
     # Initialize the runtime with store references so workflow code
@@ -5273,7 +5287,7 @@ def server(
         project_store=project_store,
         preference_store=preference_store,
         memory_store=memory_store,
-        gadget_store=gadget_store,
+        space_store=space_store,
         auth_provider=auth_provider,
         host_store=host_store,
         account_store=account_store,
@@ -13232,62 +13246,65 @@ def debug_db_upgrade(url: str) -> None:
     click.echo("Upgrade complete.")
 
 
-def _migration_gadget_location(
-    gadget_dir: str | None, config_path: str | None, no_gadgets: bool
+def _migration_space_location(
+    space_dir: str | None, config_path: str | None, no_spaces: bool
 ) -> str | None:
-    """The gadget directory ``migrate-accounts-to-oidc`` checks, or ``None`` for none.
+    """The space directory ``migrate-accounts-to-oidc`` checks, or ``None`` for none.
 
-    The server's own location, from --gadget-dir or a --config that sets
-    gadget_location; a config without one is refused, since its default depends on the
+    The server's own location, from --space-dir or a --config that sets
+    space_location; a config without one is refused, since its default depends on the
     server's data directory. With none of the options (the command's form from before
-    gadgets) this machine's default directory is checked when it exists, and a warning
-    says gadgets went unchecked when it doesn't.
+    spaces) this machine's default directory is checked when it exists, and a warning
+    says spaces went unchecked when it doesn't.
 
-    :param gadget_dir: ``--gadget-dir``, which must exist.
+    :param space_dir: ``--space-dir``, which must exist.
     :param config_path: ``--config``, the server's config file.
-    :param no_gadgets: ``--no-gadgets``: the server never kept gadgets.
-    :returns: The directory to check; ``None`` with ``--no-gadgets``. A configured
-        location that doesn't exist holds no gadgets, so the caller skips it.
+    :param no_spaces: ``--no-spaces``: the server never kept spaces.
+    :returns: The directory to check; ``None`` with ``--no-spaces``. A configured
+        location that doesn't exist holds no spaces, so the caller skips it.
     :raises click.UsageError: When a given option can't establish the location.
     """
-    if no_gadgets and (gadget_dir is not None or config_path is not None):
-        raise click.UsageError("--no-gadgets can't be combined with --config or --gadget-dir")
-    if no_gadgets:
+    if no_spaces and (space_dir is not None or config_path is not None):
+        raise click.UsageError("--no-spaces can't be combined with --config or --space-dir")
+    if no_spaces:
         return None
-    if gadget_dir is not None:
-        # A typo would otherwise skip the gadget check.
-        if not Path(gadget_dir).is_dir():
+    if space_dir is not None:
+        # A typo would otherwise skip the space check.
+        if not Path(space_dir).is_dir():
             raise click.BadParameter(
-                f"{gadget_dir!r} is not a directory", param_hint="'--gadget-dir'"
+                f"{space_dir!r} is not a directory", param_hint="'--space-dir'"
             )
-        return gadget_dir
+        return space_dir
     if config_path is not None:
         cfg = _load_config(config_path)
-        if cfg.get("gadget_location"):
-            location = _gadget_location(cfg, config_path)
+        if cfg.get("space_location"):
+            # Warns about a retired gadget_location alongside resolving the location.
+            location = _space_location(cfg, config_path)
             if not Path(location).is_dir():
                 raise click.BadParameter(
-                    f"the config's gadget_location {location!r} is not a directory",
+                    f"the config's space_location {location!r} is not a directory",
                     param_hint="'--config'",
                 )
             return location
+        # A config without space_location never reaches _space_location's warning.
+        _warn_retired_gadget_location(cfg)
         # The default is under the data directory, which this process can't see the
         # server's value of, so a guess could skip the check.
         raise click.UsageError(
-            "the config doesn't set gadget_location, so where the server keeps gadgets "
-            "depends on its data directory: pass --gadget-dir with the server's gadget "
-            "directory, or --no-gadgets if it never kept any"
+            "the config doesn't set space_location, so where the server keeps spaces "
+            "depends on its data directory: pass --space-dir with the server's space "
+            "directory, or --no-spaces if it never kept any"
         )
-    # None of them, as before gadgets existed: check this machine's default directory when
-    # it is there, and otherwise say plainly that gadgets went unchecked.
-    location = _default_gadget_location()
+    # None of them, as before spaces existed: check this machine's default directory when
+    # it is there, and otherwise say plainly that spaces went unchecked.
+    location = _default_space_location()
     if Path(location).is_dir():
         return location
     click.echo(
-        f"WARNING: no gadget directory at {location}, so gadget owners were not checked. "
-        "If the server keeps gadgets elsewhere, pass --gadget-dir with its gadget directory "
-        "(or --config with a config that sets gadget_location) before running with --commit; "
-        "pass --no-gadgets to silence this for a server that never kept any.",
+        f"WARNING: no space directory at {location}, so space owners were not checked. "
+        "If the server keeps spaces elsewhere, pass --space-dir with its space directory "
+        "(or --config with a config that sets space_location) before running with --commit; "
+        "pass --no-spaces to silence this for a server that never kept any.",
         err=True,
     )
     return None
@@ -13332,20 +13349,20 @@ def _migration_gadget_location(
     type=click.Path(exists=True, dir_okay=False),
     default=None,
     help="The config file the server runs with (`omnigent server --config`). Its "
-    "gadget_location is where the server's gadgets are checked, so users with gadgets are "
-    "refused rather than cut off from them. Without one, pass --gadget-dir or --no-gadgets.",
+    "space_location is where the server's spaces are checked, so users with spaces are "
+    "refused rather than cut off from them. Without one, pass --space-dir or --no-spaces.",
 )
 @click.option(
-    "--gadget-dir",
+    "--space-dir",
     default=None,
     metavar="DIR",
-    help="The server's gadget directory, overriding --config. It must exist.",
+    help="The server's space directory, overriding --config. It must exist.",
 )
 @click.option(
-    "--no-gadgets",
+    "--no-spaces",
     is_flag=True,
     default=False,
-    help="The server never kept gadgets, so there is no gadget directory to check.",
+    help="The server never kept spaces, so there is no space directory to check.",
 )
 def debug_migrate_accounts_to_oidc(
     url: str,
@@ -13354,8 +13371,8 @@ def debug_migrate_accounts_to_oidc(
     commit: bool,
     force: bool,
     config_path: str | None,
-    gadget_dir: str | None,
-    no_gadgets: bool,
+    space_dir: str | None,
+    no_spaces: bool,
 ) -> None:
     """Remap user identities when switching the accounts provider to OIDC.
 
@@ -13374,20 +13391,20 @@ def debug_migrate_accounts_to_oidc(
     Examples:
       # Dry run: append the org domain to every username
       omnigent debug migrate-accounts-to-oidc sqlite:///chat.db --domain example.com \\
-        --gadget-dir /data/gadgets
+        --space-dir /data/spaces
       # Apply it
       omnigent debug migrate-accounts-to-oidc sqlite:///chat.db --domain example.com \\
-        --gadget-dir /data/gadgets --commit
+        --space-dir /data/spaces --commit
       # Explicit per-user mapping (add --commit to apply)
       omnigent debug migrate-accounts-to-oidc sqlite:///chat.db --map alice=alice@corp.com \\
-        --gadget-dir /data/gadgets
+        --space-dir /data/spaces
 
-    Gadgets are not moved: a user who owns gadgets or has pinned ones is
+    Spaces are not moved: a user who owns spaces or has pinned ones is
     refused, and their rows stay as they are. Delete or hand off those
-    gadgets first, then run it again. Say where the server keeps them
-    with --config (when it sets gadget_location) or --gadget-dir, or pass
-    --no-gadgets for a server that never kept any. With none of these it
-    checks this machine's default gadget directory, or warns that gadgets
+    spaces first, then run it again. Say where the server keeps them
+    with --config (when it sets space_location) or --space-dir, or pass
+    --no-spaces for a server that never kept any. With none of these it
+    checks this machine's default space directory, or warns that spaces
     went unchecked when there is none.
 
     \b
@@ -13416,15 +13433,15 @@ def debug_migrate_accounts_to_oidc(
         if not mapping:
             raise click.UsageError("nothing to migrate: pass --domain DOMAIN and/or --map OLD=NEW")
 
-        gadget_location = _migration_gadget_location(gadget_dir, config_path, no_gadgets)
-        gadget_store = None
-        if gadget_location is not None:
-            from omnigent.stores.gadget_store.local import LocalGadgetStore
+        space_location = _migration_space_location(space_dir, config_path, no_spaces)
+        space_store = None
+        if space_location is not None:
+            from omnigent.stores.space_store.local import LocalSpaceStore
 
             # Read only: no cleanup step, no directories made and no index repairs.
-            gadget_store = LocalGadgetStore(gadget_location, maintain=False, read_only=True)
+            space_store = LocalSpaceStore(space_location, maintain=False, read_only=True)
         report = remap_identities(
-            engine, mapping, dry_run=not commit, force=force, gadget_store=gadget_store
+            engine, mapping, dry_run=not commit, force=force, space_store=space_store
         )
     finally:
         engine.dispose()
@@ -13465,10 +13482,10 @@ def debug_migrate_accounts_to_oidc(
             "  REFUSED (NEW id already exists — re-run with --force to merge): "
             + ", ".join(report.refused)
         )
-    if report.refused_gadgets:
+    if report.refused_spaces:
         click.echo(
-            "  REFUSED (has gadgets this remap can't move — delete or hand them off, then "
-            "re-run): " + ", ".join(report.refused_gadgets)
+            "  REFUSED (has spaces this remap can't move — delete or hand them off, then "
+            "re-run): " + ", ".join(report.refused_spaces)
         )
 
     if not report.committed:

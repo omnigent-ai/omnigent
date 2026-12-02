@@ -1,3 +1,4 @@
+// @vitest-environment node
 // A group header's actions: Select All in Group where the list selects rows, the page's own
 // after it, and those on the group's rows held while it's collapsed.
 

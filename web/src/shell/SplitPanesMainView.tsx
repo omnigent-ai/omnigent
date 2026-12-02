@@ -425,8 +425,10 @@ function MainSplitPanes({
     if (!terminal) return null;
     const focus = () => givePaneKeyboard(paneKey);
     // The agent's pane is the session's chat pane: it reads a step stronger than the panes
-    // beside it. It carries the Chat/Terminal switch only while a split keeps these panes up in
-    // both views; otherwise the switch stays put in the header as the view changes.
+    // beside it. It carries the Chat/Terminal switch while a split keeps these panes up in both
+    // views, and, with floating panes, while Terminal shows it alone: the chat card's own row
+    // holds the switch in Chat, so the pane's row takes it, beside the split buttons, in Terminal.
+    // Otherwise the switch stays put in the header as the view changes.
     if (paneKey === agentKey) {
       return {
         ...sessionPaneStrip(
@@ -435,7 +437,8 @@ function MainSplitPanes({
           { icon: chatInPane ? <MessageSquareIcon /> : undefined, focus },
         ),
         primary: true,
-        viewToggleHostRef: visible && splitBesideChat ? setViewToggleHost : undefined,
+        viewToggleHostRef:
+          visible && (splitBesideChat || (cards && !chatShown)) ? setViewToggleHost : undefined,
       };
     }
     const row = sessionPaneStrip(terminalDisplayLabel(terminal), paneMenuFor(paneKey), { focus });

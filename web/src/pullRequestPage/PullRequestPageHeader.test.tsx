@@ -281,6 +281,52 @@ function focusIn(root: HTMLElement): boolean {
   return focused;
 }
 
+describe("the header's account", () => {
+  const withAccount = (selected: string | null): PullRequestDetailsState => ({
+    ...state(),
+    account: {
+      changeSession: "conv_1",
+      prUrl: "https://github.com/acme/app/pull/362",
+      repository: "acme/app",
+      info: {
+        auth: {
+          authenticated: true,
+          hint: null,
+          cli: null,
+          accounts: null,
+          selected_account: selected,
+        },
+        capabilities: {} as NonNullable<PullRequestDetailsState["account"]>["info"]["capabilities"],
+      },
+    },
+  });
+
+  it("names the account the PR's changes use in the top-right corner, and measures it", () => {
+    render(
+      <Tabs value="summary">
+        <PullRequestPageHeader state={withAccount("octo")} options={{}} />
+      </Tabs>,
+    );
+    const top = document.querySelector(".pr-page-header-top")!;
+    expect(within(top as HTMLElement).getByLabelText("Changes as @octo")).toHaveTextContent(
+      "@octo",
+    );
+    const sizers = document.querySelector("[data-header-sizers]")!;
+    expect(sizers.querySelector('[data-header-source="full"]')).toHaveTextContent("@octo");
+    expect(sizers.querySelector('[data-header-source="icon"]')).toHaveTextContent("");
+  });
+
+  it("shows no account where no session changes the PR", () => {
+    render(
+      <Tabs value="summary">
+        <PullRequestPageHeader state={state()} options={{}} />
+      </Tabs>,
+    );
+    expect(screen.queryByLabelText(/^Changes as/)).toBeNull();
+    expect(document.querySelector("[data-header-source]")).toBeNull();
+  });
+});
+
 describe("focusSectionControl", () => {
   it("focuses the picker standing in for the tabs, else the selected tab", () => {
     fit.current = MENU;

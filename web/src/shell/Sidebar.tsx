@@ -344,7 +344,7 @@ import {
 } from "@/lib/sidebarViewPreferences";
 import { ExtensionPrimaryNavigation } from "@/extensions/ExtensionPrimaryNavigation";
 import { PrimaryNavLink } from "@/shell/PrimaryNavLink";
-import { GadgetSidebarNav, useFullScreenGadgetId } from "@/gadgets/ui/GadgetSidebarNav";
+import { SpaceSidebarNav, useFullScreenSpaceId } from "@/spaces/ui/SpaceSidebarNav";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useExtensions } from "@/extensions/ExtensionProvider";
 import { extensionPathParts, resolveExtensionPageFromPath } from "@/extensions/catalog";
@@ -687,7 +687,7 @@ function useActiveNavItem(): {
   isCanvasPage: boolean;
   isTasksPage: boolean;
   isWorkflowsPage: boolean;
-  isGadgetPage: boolean;
+  isSpacePage: boolean;
   isUsagePage: boolean;
   activeExtensionPageId: string | null;
   newSessionProjectName: string | null;
@@ -713,8 +713,8 @@ function useActiveNavItem(): {
   // Likewise /workflows (list) and /workflows/:workflowId (a workflow's page).
   const isWorkflowsPage =
     !isExtensionRoute && (leaf === "workflows" || segments.at(-2) === "workflows");
-  // /gadget (list), /gadget/new and /gadget/:gadgetId.
-  const isGadgetPage = !isExtensionRoute && (leaf === "gadget" || segments.at(-2) === "gadget");
+  // /space (list), /space/new and /space/:spaceId.
+  const isSpacePage = !isExtensionRoute && (leaf === "space" || segments.at(-2) === "space");
   const isUsagePage = !isExtensionRoute && leaf === "usage";
   const activeExtensionPageId =
     resolveExtensionPageFromPath(extensions, location.pathname)?.page.id ?? null;
@@ -729,7 +729,7 @@ function useActiveNavItem(): {
     !isCanvasPage &&
     !isTasksPage &&
     !isWorkflowsPage &&
-    !isGadgetPage &&
+    !isSpacePage &&
     !isUsagePage &&
     !isExtensionRoute;
   const searchParams = new URLSearchParams(location.search);
@@ -747,7 +747,7 @@ function useActiveNavItem(): {
     isCanvasPage,
     isTasksPage,
     isWorkflowsPage,
-    isGadgetPage,
+    isSpacePage,
     isUsagePage,
     activeExtensionPageId,
     newSessionProjectName,
@@ -1179,15 +1179,15 @@ function SidebarImpl({
     isCanvasPage,
     isTasksPage,
     isWorkflowsPage,
-    isGadgetPage,
+    isSpacePage,
     isUsagePage,
     activeExtensionPageId,
     newSessionProjectName,
     projectHomeName,
   } = useActiveNavItem();
-  // A gadget filling the screen beside New session is what the sidebar marks, not New session.
-  const fullScreenGadgetId = useFullScreenGadgetId();
-  const isNewChatPage = isNewChatRoute && fullScreenGadgetId === null;
+  // A space filling the screen beside New session is what the sidebar marks, not New session.
+  const fullScreenSpaceId = useFullScreenSpaceId();
+  const isNewChatPage = isNewChatRoute && fullScreenSpaceId === null;
   const navigate = useNavigate();
   const projectKanban = useProjectKanbanEnabled();
   const openProjectHome = useStableCallback((projectName: string) => {
@@ -1795,7 +1795,7 @@ function SidebarImpl({
                   )}
                 </Link>
               </Button>
-              <GadgetSidebarNav active={isGadgetPage} onNavigate={onNavClick} />
+              <SpaceSidebarNav active={isSpacePage} onNavigate={onNavClick} />
               {canvasEnabled && (
                 <PrimaryNavLink
                   to={navDestinations.canvas.to}

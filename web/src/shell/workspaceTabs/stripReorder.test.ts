@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { reorderStripEntries, type StripReorderEntry } from "./stripReorder";
+import { reorderStripEntries, type StripReorderEntry, withUnshownInPlace } from "./stripReorder";
 
 const tab = (id: string): StripReorderEntry<string> => ({ key: id, tabIds: [id] });
 const split = (key: string, ...tabIds: string[]): StripReorderEntry<string> => ({ key, tabIds });
@@ -44,5 +44,20 @@ describe("reorderStripEntries", () => {
       "S1",
       "S2",
     ]);
+  });
+});
+
+describe("withUnshownInPlace", () => {
+  // P shows as a pane: the strip shows A, B and C only.
+  const all = ["A", "P", "B", "C"];
+
+  it("keeps a tab the strip doesn't show in its place as the shown tabs reorder", () => {
+    expect(withUnshownInPlace(all, ["C", "A", "B"])).toEqual(["C", "P", "A", "B"]);
+    expect(withUnshownInPlace(all, ["A", "B", "C"])).toEqual(all);
+  });
+
+  it("is null for an order that isn't a reordering of the shown tabs", () => {
+    expect(withUnshownInPlace(all, ["A", "B", "gone"])).toBeNull();
+    expect(withUnshownInPlace(all, ["A", "A", "B"])).toBeNull();
   });
 });

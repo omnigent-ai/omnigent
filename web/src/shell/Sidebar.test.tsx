@@ -1987,7 +1987,7 @@ describe("Sidebar failed session indicator", () => {
     );
   });
 
-  it("keeps the background icon on the open session", () => {
+  it("shows the open session’s live turn over a stale background row", () => {
     const session = conv("conv_background", "Claude Code", {
       status: "idle",
       background_work_running: true,
@@ -2001,6 +2001,14 @@ describe("Sidebar failed session indicator", () => {
     const background = within(row).getByRole("img", { name: "Working in the background" });
     expect(background).toHaveAttribute("data-state", "running");
     expect(within(background).queryByTestId("running-dot")).toBeNull();
+
+    act(() => useChatStore.setState({ conversationId: session.id, sessionStatus: "running" }));
+    expect(within(row).getByRole("img", { name: "Session running" })).toContainElement(
+      within(row).getByTestId("running-dot"),
+    );
+
+    act(() => useChatStore.setState({ sessionStatus: "idle" }));
+    expect(within(row).getByRole("img", { name: "Working in the background" })).toBeInTheDocument();
   });
 
   it("shows the starting spinner over background work while a send wakes the session", () => {

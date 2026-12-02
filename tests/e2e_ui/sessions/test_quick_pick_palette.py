@@ -53,6 +53,7 @@ from tests.e2e_ui.conftest import (
     _server_state,
 )
 from tests.e2e_ui.sessions._sidebar_helpers import (
+    mark_other_sessions_read,
     patch_session,
     session_archived,
     sidebar_row,
@@ -334,7 +335,7 @@ def _viewer_unread(base_url: str, session_id: str) -> bool:
 
 
 def test_quick_pick_marks_all_read_and_filters_the_inbox(
-    request: pytest.FixtureRequest, seeded_session: tuple[str, str]
+    request: pytest.FixtureRequest, pytestconfig: pytest.Config, seeded_session: tuple[str, str]
 ) -> None:
     """Mark all as read clears an unread dot and tells the server; the Inbox filter picks a tab."""
     base_url, session_id = seeded_session
@@ -361,6 +362,8 @@ def test_quick_pick_marks_all_read_and_filters_the_inbox(
         page.get_by_test_id("mark-unread-conversation").click()
     expect(unread_dot(row)).to_be_visible()
 
+    # The shared server may hold other tests' sessions; only this one should count as unread.
+    mark_other_sessions_read(pytestconfig, base_url, keep_id=session_id)
     # From the Inbox no session is open, and the sidebar row keeps its dot.
     page.goto(f"{base_url}/inbox")
     row = sidebar_row(page, session_id)

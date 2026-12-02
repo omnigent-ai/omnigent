@@ -1,7 +1,7 @@
 // One row of the new Pull Requests list, with its avatars, CI ring and hover actions. The
 // row's menu and its hover buttons run the same shared actions as ⌘K.
 
-import { memo, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { memo, type MouseEvent as ReactMouseEvent, type ReactNode, useEffect, useRef } from "react";
 import { LinkIcon, UsersIcon, XIcon } from "lucide-react";
 import { PullRequestFreshness } from "@/components/PullRequestFreshness";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
@@ -77,6 +77,7 @@ export const PullRequestListPageRow = memo(function PullRequestListPageRow({
   onOpen,
   onToggle,
   onToggleStack,
+  onMenuOpenChange,
 }: {
   entry: PullRequestListEntry;
   actions: RowAction[];
@@ -103,6 +104,8 @@ export const PullRequestListPageRow = memo(function PullRequestListPageRow({
   tree?: { level: number; expanded?: boolean };
   stack?: ListStackRowView;
   onToggleStack?: (url: string) => void;
+  /** The row's menu opened or closed, so the list holds the row in place while it's open. */
+  onMenuOpenChange?: (url: string, open: boolean) => void;
   onActivate: (url: string, event: ReactMouseEvent) => void;
   onOpen: (url: string, gesture?: OpenGesture) => void;
   onToggle: (url: string, extend: boolean) => void;
@@ -122,8 +125,25 @@ export const PullRequestListPageRow = memo(function PullRequestListPageRow({
     status.meaning === "not-linked" ? actions.find((action) => action.id === "link") : undefined;
   const labels = (pr?.labels ?? []).filter((item) => item.name);
   const host = association.host;
+  // A menu that goes with its row, as the row leaves the list or a placeholder takes its place,
+  // never says it closed: the row says so, so the list stops holding it.
+  const menuOpen = useRef(false);
+  const menuOpenChange = useRef(onMenuOpenChange);
+  menuOpenChange.current = onMenuOpenChange;
+  const url = row.url;
+  useEffect(
+    () => () => {
+      if (menuOpen.current) menuOpenChange.current?.(url, false);
+    },
+    [url],
+  );
   return (
-    <ContextMenu>
+    <ContextMenu
+      onOpenChange={(open) => {
+        menuOpen.current = open;
+        onMenuOpenChange?.(row.url, open);
+      }}
+    >
       <ContextMenuTrigger asChild>
         <div
           className={[

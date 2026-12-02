@@ -25,6 +25,7 @@ from omnigent.entities.conversation import (
     StartupInputOptions,
 )
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runtime import pending_inputs
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.scheduled.telemetry import (
@@ -123,6 +124,7 @@ async def restore_pending_inputs(store: ConversationStore, session_id: str) -> N
                 input_content(item),
                 stable_id=item.id,
                 created_by=item.created_by,
+                origin=item.data.origin if isinstance(item.data, MessageData) else None,
                 background_titles_enabled=bool(options and options.background_titles_enabled),
             )
             conv = await asyncio.to_thread(store.get_conversation, session_id)
@@ -236,13 +238,14 @@ class ManagedStartupInputs:
                 )
             }
         )
-        saved = await asyncio.to_thread(self.conversations.append, session_id, [item])
+        # Joined, so a create undone after a cancellation deletes this input too.
+        saved = await to_thread_joined(self.conversations.append, session_id, [item])
         if saved[0].deduplicated and not _stable_id_reuse_is_exact_retry(saved[0], item):
             raise OmnigentError(
                 "This input id already belongs to a different message", code=ErrorCode.CONFLICT
             )
         if first:
-            await asyncio.to_thread(
+            await to_thread_joined(
                 self.conversations.set_labels, session_id, {STARTUP_LABEL: "pending"}
             )
         else:
@@ -404,7 +407,7 @@ class ManagedStartupInputs:
 
         :param session_id: Session/conversation identifier.
         :returns: ``(queued, failed)``, each a list of
-            ``{"pending_id", "content", "created_by"?}`` in submission order.
+            ``{"pending_id", "content", "created_by"?, "origin"?}`` in submission order.
             ``failed`` holds inputs no launch or delivery could hand over, so
             clients can show them as undelivered instead of dropping them.
             Each also carries ``preceding_item_ids`` and ``following_item_ids``,
@@ -422,6 +425,8 @@ class ManagedStartupInputs:
                 "content": input_content(item),
                 **({"created_by": item.created_by} if item.created_by else {}),
             }
+            if isinstance(item.data, MessageData) and item.data.origin is not None:
+                entry["origin"] = item.data.origin
             if item.status != "failed":
                 queued.append(entry)
                 continue

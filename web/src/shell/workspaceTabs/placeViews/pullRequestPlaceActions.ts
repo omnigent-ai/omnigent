@@ -87,28 +87,21 @@ function withListOf(current: PullRequestPlace, place: PullRequestPlace): PullReq
 }
 
 /**
- * The section a pull request chosen from a list opens on: the one the tab shows, or the one it
- * showed last (`lastShown`) while only the list shows.
+ * The section a pull request chosen from a list opens on: from the list beside a pull request,
+ * the one it shows, so a review moves PR to PR; from the list alone, its overview.
  */
-export function chosenPullRequestSection(
-  current: PullRequestPlace,
-  lastShown: PullRequestSubtab = "summary",
-): PullRequestSubtab {
-  return current.kind === "pull" ? current.view : lastShown;
+export function chosenPullRequestSection(current: PullRequestPlace): PullRequestSubtab {
+  return current.kind === "pull" ? current.view : "summary";
 }
 
 /**
  * A pull request chosen in a list that shows pull requests in this tab: the tab steps to it,
  * beside the list, on the same sub-view as the one it leaves so a review moves file to file.
  */
-export function listedPullRequestChosen(
-  current: PullRequestPlace,
-  url: string,
-  lastShown?: PullRequestSubtab,
-): PlaceViewAction {
+export function listedPullRequestChosen(current: PullRequestPlace, url: string): PlaceViewAction {
   if (current.kind === "pull" && current.url === url) return NONE;
   const chosen = pullRequestPlaceFor(
-    viewForChosenPullRequest(url, chosenPullRequestSection(current, lastShown)),
+    viewForChosenPullRequest(url, chosenPullRequestSection(current)),
   );
   if (chosen.kind !== "pull") return NONE;
   return { type: "navigate", place: { ...chosen, list: true }, replace: false };

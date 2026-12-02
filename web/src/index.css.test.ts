@@ -745,7 +745,7 @@ describe("index.css native safe-area layout on the rendered WorkspacePanel", () 
       {
         container: shell,
         // The panel reads session snapshots for its tab labels, and the URL for
-        // a gadget filling the screen.
+        // a space filling the screen.
         wrapper: ({ children }) =>
           createElement(
             MemoryRouter,
@@ -1032,6 +1032,13 @@ describe("index.css floating panes", () => {
     expect(token("--floating-backdrop-image")).toBe(
       "linear-gradient(transparent 35%, rgb(255 255 255 / 6%)), linear-gradient( 135deg, rgb(255 255 255 / 4%), transparent calc(0.6 * (var(--app-sidebar-width, 0px) + 100dvh) * 0.7071) )",
     );
+  });
+
+  it("paints a split's chat pane on the lone chat card's dark surface", () => {
+    const chatSurface = ruleFor(
+      '.dark .app-shell[data-floating-panes] [data-main-view="chat"] > main[data-session-id], .dark .app-shell[data-floating-panes] [data-main-view] [data-chat-pane-surface], .dark .app-shell[data-floating-panes] [data-main-view] [data-chat-pane-surface] > [data-chat-pane-body-host]',
+    );
+    expect(chatSurface).toContain("background: var(--floating-card-canvas)");
   });
 
   it("sets the cards' canvas on the shell, where the sidebar width it is placed by is known", () => {
@@ -1921,9 +1928,9 @@ describe("index.css pane strip window-corner inset", () => {
   });
 });
 
-describe("gadget Create session dimming", () => {
+describe("space Create session dimming", () => {
   const rule = topLevelRules(indexCssSource).find((candidate) =>
-    candidate.selector.includes("[data-gadget-session-scrim]"),
+    candidate.selector.includes("[data-space-session-scrim]"),
   );
 
   it("drops the sidebar under the dimming only while the root is marked", () => {
@@ -1940,9 +1947,9 @@ describe("gadget Create session dimming", () => {
       `.conversations-sidebar { z-index: 50; }\n${rule?.selector} { ${rule?.body} }`,
       () => {
         expect(getComputedStyle(sidebar).zIndex).toBe("50");
-        root.setAttribute("data-gadget-session-scrim", "");
+        root.setAttribute("data-space-session-scrim", "");
         expect(getComputedStyle(sidebar).zIndex).toBe("auto");
-        root.removeAttribute("data-gadget-session-scrim");
+        root.removeAttribute("data-space-session-scrim");
         expect(getComputedStyle(sidebar).zIndex).toBe("50");
       },
     );

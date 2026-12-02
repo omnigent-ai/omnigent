@@ -63,17 +63,16 @@ describe("pull request tab", () => {
       place: { kind: "pull", url: other, view: "changes", list: true },
       replace: false,
     });
-    // From the list alone, on the section last shown here, a commit of the PR it left left behind.
-    expect(listedPullRequestChosen({ kind: "pulls" }, other, "commits")).toEqual({
+    // From the list alone, on its overview, whatever the last pull request showed.
+    expect(listedPullRequestChosen({ kind: "pulls" }, other)).toEqual({
       type: "navigate",
-      place: { kind: "pull", url: other, view: "commits", list: true },
+      place: { kind: "pull", url: other, view: "summary", list: true },
       replace: false,
     });
     expect(
       listedPullRequestChosen(
         { kind: "pull", url: PR, view: "commits", commit: "abc1", list: true },
         other,
-        "changes",
       ),
     ).toEqual({
       type: "navigate",

@@ -14,6 +14,8 @@ import {
 } from "@/hooks/useFileContent";
 import type { CodeMirrorFileEditor } from "@/shell/codeMirror/CodeMirrorFileEditor";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { readFileViewPreferences, writeStickyScroll } from "@/lib/fileViewPreferences";
 import type { FileViewer } from "@/shell/FileViewer";
 import { useFileFinderStore } from "@/store/fileFinder";
@@ -132,6 +134,35 @@ describe("showsInFileViewer", () => {
 });
 
 describe("FilesPageViewer", () => {
+  it.each(["charts/sales.vl.json", "charts/sales.vega-lite.json"])(
+    "routes %s to the chart-capable viewer only while charts are on",
+    (path) => {
+      const content = '{"mark":"bar","data":{"values":[]}}';
+      vi.mocked(useFileContent).mockReturnValue({
+        isFetching: false,
+        data: file(path, content),
+      } as FileResult);
+      const chartViewer = (enabled: boolean) => (
+        <CapabilitiesProvider
+          info={{ ...FALLBACK_SERVER_INFO, features: { vega_lite_charts: enabled } }}
+        >
+          <FilesPageViewer conversationId="conv_1" path={path} active onClose={() => {}} />
+        </CapabilitiesProvider>
+      );
+      const { rerender } = render(chartViewer(false), { wrapper: Providers });
+      expect(screen.getByTestId("editor")).toHaveTextContent(content);
+      expect(screen.queryByTestId("file-viewer")).toBeNull();
+
+      rerender(chartViewer(true));
+      expect(screen.getByTestId("file-viewer")).toHaveTextContent(path);
+      expect(screen.queryByTestId("editor")).toBeNull();
+
+      rerender(chartViewer(false));
+      expect(screen.getByTestId("editor")).toHaveTextContent(content);
+      expect(screen.queryByTestId("file-viewer")).toBeNull();
+    },
+  );
+
   it("gives the app's viewer the diff under the session's comparison, and leaves the text editor out of it", () => {
     const diff = { base: "comparison", changed: true, deleted: false, query: {} } as ReturnType<
       typeof useComparisonFileDiff

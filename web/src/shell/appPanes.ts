@@ -17,7 +17,7 @@ import {
   type PaneDragOutside,
   paneDropSpot,
   placedLayout,
-  placedPaneArea,
+  paneDropPreviewArea,
   splitOfSide,
   splitPanesRoot,
 } from "./paneMove";
@@ -240,7 +240,7 @@ const DROPPED_PANE = "\u0000dropped";
 export interface AppPaneDrop {
   targetKey: string;
   side: TerminalPaneSide;
-  /** Where the tab's pane would sit once dropped, in percent of the panes' view. */
+  /** What the preview covers: the half of the target the drop splits, in percent of the view. */
   area: TerminalRect;
 }
 
@@ -269,7 +269,7 @@ export function appPaneDropAt(
   if (!spot) return null;
   const { axis, placement } = splitOfSide(spot.side);
   if (!roomToSplit(target, spot.targetKey, axis, placement, agentKey)) return null;
-  const area = placedPaneArea(layout, {
+  const area = paneDropPreviewArea(layout, {
     kind: "insert",
     key: DROPPED_PANE,
     targetKey: spot.targetKey,

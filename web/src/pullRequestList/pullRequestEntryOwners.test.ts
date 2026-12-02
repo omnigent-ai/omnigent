@@ -1,3 +1,4 @@
+// @vitest-environment node
 // Which mounted list a page's PR menu comes from: the table for what it lists while it's
 // mounted, else the source beside it, and nothing once neither has the PR.
 

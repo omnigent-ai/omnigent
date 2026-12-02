@@ -21,6 +21,21 @@ class PullRequestError(ValueError):
     reason: str | None = None
 
 
+SANDBOX_ACCOUNT_MESSAGE = (
+    "A sandbox makes changes only as its own GitHub account, so its account can't be"
+    " switched. Nothing was changed."
+)
+
+
+class SandboxAccountError(PullRequestError):
+    """An account switch on a sandbox host, whose writes ignore it; nothing was saved."""
+
+    reason = "sandbox_account"
+
+    def __init__(self) -> None:
+        super().__init__(SANDBOX_ACCOUNT_MESSAGE)
+
+
 class PullRequestChangedError(PullRequestError):
     """The pull request's head moved since the user saw it; nothing was written."""
 
