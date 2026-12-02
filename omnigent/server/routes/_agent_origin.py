@@ -15,7 +15,11 @@ from fastapi import Request
 from starlette.requests import HTTPConnection
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider, bind_host_is_loopback
 from omnigent.server.routes.runner_tunnel import _expected_runner_id_from_headers
 from omnigent.server.session_orchestration import require_owned_session
@@ -195,7 +199,12 @@ def runner_hosts_session(
         runner_id = _token_runner(connection)
     except ValueError:
         return False
-    if runner_id is None or target.runner_id != runner_id:
+    if runner_id is None:
+        token = connection.headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
+        if not token:
+            return False
+        runner_id = token_bound_runner_id(token)
+    if target.runner_id != runner_id:
         return False
     if auth_provider is None or owner == RESERVED_USER_LOCAL:
         return True

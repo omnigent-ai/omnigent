@@ -6112,6 +6112,39 @@ def _agent_headers(db_uri: str) -> dict[str, str]:
     }
 
 
+@pytest.mark.parametrize("denial", ["snapshot", "locked", "human"])
+async def test_retained_automation_target_is_checked_before_and_during_update(
+    auth_app, auth_client, db_uri, monkeypatch, denial
+):
+    from omnigent.errors import ErrorCode, OmnigentError
+
+    target = _owned_session(db_uri)
+    task_id = await _create_task(auth_client, session_mode="continue", session_id=target)
+    url = f"/v1/scheduled-tasks/{task_id}"
+    before = (await auth_client.get(url, headers=_headers())).json()
+    auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    checked = []
+
+    def require(connection, session_id, operation="change"):
+        checked.append(session_id)
+        if denial == "snapshot" or len(checked) > 1:
+            raise OmnigentError("Session scope denied", code=ErrorCode.NOT_FOUND)
+
+    monkeypatch.setattr(auth_app.state.agent_session_scope, "require", require)
+    response = await auth_client.patch(
+        url,
+        json={"prompt": "Updated reminder"},
+        headers=_headers() if denial == "human" else _agent_headers(db_uri),
+    )
+    if denial == "human":
+        assert response.status_code == 200, response.text
+        assert checked == []
+    else:
+        assert response.status_code == 404, response.text
+        assert checked == [target] * (1 if denial == "snapshot" else 2)
+        assert (await auth_client.get(url, headers=_headers())).json() == before
+
+
 @_SHARING
 @pytest.mark.parametrize(
     "field",

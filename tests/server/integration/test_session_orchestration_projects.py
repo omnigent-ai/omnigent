@@ -13,6 +13,7 @@ from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.managed_hosts import parse_sandbox_config
 from omnigent.server.routes import sessions as sessions_module
 from omnigent.server.routes._sessions import common as sessions_common
@@ -75,6 +76,7 @@ async def _start_worker(
     *,
     body: dict | None = None,
     tool_args: dict | None = None,
+    runner_headers: dict[str, str] | None = None,
 ) -> str:
     """Start a managed worker from ``source``.
 
@@ -84,7 +86,7 @@ async def _start_worker(
     """
     from omnigent.server.routes.sessions import routes_core
 
-    auth_client.headers.update(_bind_runner(db_uri, source["id"]))
+    auth_client.headers.update(runner_headers or _bind_runner(db_uri, source["id"]))
     _stub_late_runner_bind(monkeypatch)
     launched = asyncio.Event()
 
@@ -147,10 +149,18 @@ _NESTED_ONLY = pytest.mark.parametrize(
 )
 
 
+@pytest.mark.parametrize("factory", [False, True])
 @pytest.mark.parametrize("filed", [True, False])
 @pytest.mark.parametrize("child_sender", [True, False])
 async def test_worker_is_filed_in_the_project_of_the_session_that_started_it(
-    auth_client, auth_app, db_uri, monkeypatch, filed, child_sender, orchestration_environment
+    auth_client,
+    auth_app,
+    db_uri,
+    monkeypatch,
+    filed,
+    child_sender,
+    orchestration_environment,
+    factory,
 ):
     auth_client.headers["X-Forwarded-Email"] = "alice"
     source = await _create_session_as(auth_client, "", "alice")
@@ -165,6 +175,14 @@ async def test_worker_is_filed_in_the_project_of_the_session_that_started_it(
         )
         await _file(auth_client, db_uri, source["id"], project_id)
 
+    runner_headers = None
+    if factory:
+        flags = "factory," + (
+            "sibling_sessions" if orchestration_environment else "-sibling_sessions"
+        )
+        auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": flags})
+        runner_headers = _bind_runner(db_uri, source["id"])
+        auth_client.headers.update(runner_headers)
     sender = source
     if child_sender:
         response = await auth_client.post(
@@ -173,7 +191,12 @@ async def test_worker_is_filed_in_the_project_of_the_session_that_started_it(
         )
         assert response.status_code == 201, response.text
         sender = response.json()
-    worker_id = await _start_worker(auth_client, auth_app, db_uri, monkeypatch, sender)
+        child = SqlAlchemyConversationStore(db_uri).get_conversation(sender["id"])
+        assert child.workspace != "/project-default"
+        assert child.git_branch is None
+    worker_id = await _start_worker(
+        auth_client, auth_app, db_uri, monkeypatch, sender, runner_headers=runner_headers
+    )
 
     worker = SqlAlchemyConversationStore(db_uri).get_conversation(worker_id)
     assert worker.labels[CREATED_BY_SESSION_LABEL_KEY] == sender["id"]

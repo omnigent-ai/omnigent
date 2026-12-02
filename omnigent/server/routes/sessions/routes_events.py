@@ -1226,21 +1226,22 @@ def register_events_routes(
         entries. Messages count as in flight for the whole request, including
         runner launch.
         """
+        if isinstance(body, list):
+            if not body:
+                raise OmnigentError(
+                    "session event batch must not be empty",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            if len(body) > MAX_SESSION_EVENT_BATCH_EVENTS:
+                raise OmnigentError(
+                    "session event batch exceeds the 100-event limit",
+                    code=ErrorCode.INVALID_INPUT,
+                )
         await require_session_events(
             request, session_id, body if isinstance(body, list) else [body]
         )
         with contextlib.ExitStack() as in_flight:
             if isinstance(body, list):
-                if not body:
-                    raise OmnigentError(
-                        "session event batch must not be empty",
-                        code=ErrorCode.INVALID_INPUT,
-                    )
-                if len(body) > MAX_SESSION_EVENT_BATCH_EVENTS:
-                    raise OmnigentError(
-                        "session event batch exceeds the 100-event limit",
-                        code=ErrorCode.INVALID_INPUT,
-                    )
                 # A sub-agent transcript arrives as one array of up to 100 items with a
                 # 10 s client timeout, and persisting it per entry on a store with
                 # per-append overhead outlasts that. Each run of batchable entries is

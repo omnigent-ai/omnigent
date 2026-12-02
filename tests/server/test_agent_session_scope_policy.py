@@ -65,11 +65,15 @@ def policy():
     )
 
     def connection(actor):
+        app.state.runner_tunnel_tokens = {"mixed"} if actor == "allowed" else None
         headers = {}
         if actor != "person":
-            runner = {"named": "mixed", "named_unfiled": "unfiled", "named_broken": "broken"}.get(
-                actor, actor
-            )
+            runner = {
+                "named": "mixed",
+                "named_unfiled": "unfiled",
+                "named_broken": "broken",
+                "allowed": "mixed",
+            }.get(actor, actor)
             headers[RUNNER_TUNNEL_TOKEN_HEADER] = runner
         named = {
             "named": "source",
@@ -106,6 +110,9 @@ def policy():
         ("named", "hosted_unfiled", (200, 403, 403)),
         ("named", "broken", (404, 404, 404)),
         ("mixed", "source", (200, 200, 200)),
+        ("allowed", "source", (200, 200, 200)),
+        ("allowed", "single", (404, 404, 404)),
+        ("allowed", "started_foreign", (404, 404, 404)),
         ("mixed", "hosted_foreign", (200, 200, 200)),
         ("mixed", "hosted_unfiled", (200, 200, 200)),
         ("single", "peer", (200, 200, 403)),
@@ -124,6 +131,7 @@ def policy():
         ("named_broken", "broken_peer", (404, 404, 404)),
         ("named_broken", "unfiled", (404, 404, 404)),
         ("unknown", "peer", (404, 404, 404)),
+        ("unknown", "started_foreign", (404, 404, 404)),
         ("unknown", "unfiled", (200, 403, 403)),
         ("invalid_named", "peer", (404, 404, 404)),
         ("invalid_named", "unfiled", (200, 403, 403)),
