@@ -2783,9 +2783,10 @@ describe("hill climber template", () => {
     expect(writes).toHaveLength(0);
   });
 
-  it("keeps its polling within the space bridge's request budget", () => {
-    // Worst-case reads per rolling minute: every collection's first-page poll, each
-    // continuation walk's extra pages, and the action-progress watches.
+  it("keeps its steady-state polling within the space bridge's request budget", () => {
+    // A steady-state configuration guard, not a strict rolling-window maximum. Per minute it
+    // counts every collection's first-page polls, each continuation walk's extra pages, and the
+    // action-progress watches.
     const minute = 60000;
     const poll = /const POLL_INTERVAL_MS = \{([^}]*)\}/.exec(HILL_CLIMBER_HTML)?.[1] ?? "";
     const intervals = Object.fromEntries(
@@ -2798,8 +2799,12 @@ describe("hill climber template", () => {
     const firstPages = Object.values(intervals).reduce((sum, ms) => sum + minute / ms, 0);
     const walks = Object.keys(intervals).length * (minute / walkEveryMs) * extraPages;
     // Action progress: one general watch plus tracked batches of at most 20 IDs each
-    // (modeled at up to 40 open actions), all at the kit's polling interval.
-    const progressInterval = Number(/intervalMs: (\d+)/.exec(SPACE_INTERACTION_HELPERS)?.[1]);
+    // (modeled at up to 40 open actions), all at the kit's fastest progress-watch interval.
+    const progressIntervals = [...SPACE_INTERACTION_HELPERS.matchAll(/intervalMs: (\d+)/g)].map(
+      (match) => Number(match[1]),
+    );
+    expect(progressIntervals.length).toBeGreaterThanOrEqual(2);
+    const progressInterval = Math.min(...progressIntervals);
     const progress = (1 + Math.ceil(40 / 20)) * (minute / progressInterval);
     expect(Math.round(firstPages + walks + progress)).toBeLessThanOrEqual(180);
     // The climb that drives the page keeps the fastest first-page poll.

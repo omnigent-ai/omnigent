@@ -376,9 +376,9 @@ const PAGE_SCRIPT = `
   const OPEN = ["pending", "queued", "running", "needs_input"];
   const NEEDS = ["needs_approval", "needs_input", "blocked"];
   const COLLS = ["climbs", "suggestions", "hypotheses", "tasks", "series"];
-  // The space bridge allows 240 requests per rolling minute. First-page polls and the
-  // continuation walks below stay near 100 per minute, leaving room for the action-progress
-  // watches; the climb itself keeps the fastest poll. A budget test pins these numbers.
+  // The space bridge allows 240 requests per rolling minute. In steady state, first-page polls
+  // and the once-a-minute walks (staggered so they tend not to line up) stay near 100 per
+  // minute; the climb itself keeps the fastest poll. A budget test pins these numbers.
   const POLL_INTERVAL_MS = { climbs: 3000, hypotheses: 5000, tasks: 5000, series: 15000, suggestions: 15000 };
   const WALK_EVERY_MS = 60000;
   const WALK_STAGGER_MS = 3000;
