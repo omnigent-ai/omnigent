@@ -2733,9 +2733,10 @@ async def test_turn_usage_keeps_its_connection_and_legacy_usage_clears_the_bindi
         assert ctx.provider_usage is usage
         assert ctx.runtime_connection is connection
         assert "runtime_connection" not in ctx.provider_usage
-        legacy_usage = {"input_tokens": 5, "output_tokens": 2}
-        _keep_turn_usage(TurnComplete(usage=legacy_usage), ctx)
-        assert ctx.provider_usage is legacy_usage and ctx.runtime_connection is None
+        if outcome == "complete":
+            legacy_usage = {"input_tokens": 5, "output_tokens": 2}
+            _keep_turn_usage(TurnComplete(usage=legacy_usage), ctx)
+            assert ctx.provider_usage is legacy_usage and ctx.runtime_connection is None
     finally:
         await adapter.on_shutdown()
 
@@ -3570,6 +3571,8 @@ class _KeptSessionExecutor(Executor):
         self.runtime_connection = ExecutorRuntimeConnection(
             id="interrupted-connection", harness="test", session_key="sk"
         )
+        self.clients = {"sk": object()}
+        self.replacement_client = None
         self.turn_started = asyncio.Event()
         self.stop_requested = asyncio.Event()
         self.turn_unwound = False
@@ -3620,6 +3623,15 @@ class _KeptSessionExecutor(Executor):
                     usage=dict(_INTERRUPTED_TURN_USAGE),
                     runtime_connection=self.runtime_connection,
                 )
+            elif self.stop_outcome == "errors_with_replacement":
+                self.replacement_client = object()
+                self.clients["sk"] = self.replacement_client
+                yield ExecutorError(
+                    message="original client crashed",
+                    usage=dict(_INTERRUPTED_TURN_USAGE),
+                    runtime_connection=self.runtime_connection,
+                    preserve_session=True,
+                )
             elif self.stop_outcome == "streams_then_cancels_with_usage":
                 yield TextChunk(text=" more")
                 yield TurnCancelled(
@@ -3656,6 +3668,7 @@ class _KeptSessionExecutor(Executor):
         self.close_requested.set()
         await self.close_released.wait()
         self.closed.append(session_key)
+        self.clients.pop(session_key, None)
 
 
 class _DroppedSessionExecutor(_KeptSessionExecutor):
@@ -3704,6 +3717,7 @@ async def _interrupt_kept_session_turn(
         ("streams_then_cancels_with_usage", _KeptSessionExecutor),
         ("completes_with_usage", _KeptSessionExecutor),
         ("errors_with_usage", _KeptSessionExecutor),
+        ("errors_with_replacement", _KeptSessionExecutor),
         ("cancels_with_usage", _DroppedSessionExecutor),
     ],
 )
@@ -3732,6 +3746,11 @@ async def test_interrupted_turn_keeps_the_usage_it_reports_as_it_ends(
     assert ctx.provider_usage == _INTERRUPTED_TURN_USAGE
     assert ctx.runtime_connection is executor.runtime_connection
     assert ctx.runtime_connection is not previous_connection
+    if stop_outcome == "errors_with_replacement":
+        assert adapter._executor is executor
+        assert executor.replacement_client is not None
+        assert executor.clients["sk"] is executor.replacement_client
+        assert executor.closed == []
 
 
 @pytest.mark.asyncio
