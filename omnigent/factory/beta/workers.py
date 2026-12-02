@@ -123,9 +123,15 @@ def run_purge(
     if run.renew() is None:
         return 0
     try:
-        for step in store.purge_steps():
-            while run.batch(step) >= beta_store.DELETE_BATCH:
-                pass
+        steps = store.purge_steps()
+        while steps and not run.stopped:
+            pending = []
+            for step in steps:
+                if run.batch(step) >= beta_store.DELETE_BATCH:
+                    pending.append(step)
+                if run.stopped:
+                    break
+            steps = pending
     finally:
         run.finish()
     return run.deleted

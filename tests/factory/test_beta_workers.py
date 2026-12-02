@@ -437,6 +437,48 @@ def test_purge_runs_stop_at_their_budget_and_after_a_slow_batch(
     assert run_purge(store, holder="worker", sleep=_no_sleep) == 2
 
 
+def test_budget_limited_purges_share_time_between_documents_and_events(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(beta_store, "DELETE_BATCH", 2)
+    for index in range(12):
+        store.put_doc(project, "seen", str(index), {"v": 1})
+    store.append_events(project, "usage", [{"v": 1}] * 3)
+    clock.now += 31 * 86_400
+    elapsed = [0.0]
+
+    def timed(step: Any) -> Any:
+        def batch() -> int:
+            elapsed[0] += 1
+            return step()
+
+        return batch
+
+    steps = [timed(step) for step in store.purge_steps()]
+    monkeypatch.setattr(store, "purge_steps", lambda: steps)
+    pacing = Pacing(budget_seconds=3)
+    assert (
+        run_purge(
+            store, holder="worker", pacing=pacing, monotonic=lambda: elapsed[0], sleep=_no_sleep
+        )
+        == 6
+    )
+    assert len(store.list_docs(project, "seen").items) == 8
+    assert _event_counts(db_uri, project) == {901: 1}
+    assert (
+        run_purge(
+            store, holder="worker", pacing=pacing, monotonic=lambda: elapsed[0], sleep=_no_sleep
+        )
+        == 5
+    )
+    assert len(store.list_docs(project, "seen").items) == 4
+    assert _event_counts(db_uri, project) == {}
+
+
 def _event_counts(db_uri: str, project: str) -> dict[int, int]:
     """A project's stored events per stream code."""
     events = SqlBetaFactoryEvent
