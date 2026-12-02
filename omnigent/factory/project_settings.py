@@ -77,13 +77,7 @@ from omnigent.stores.project_store.sqlalchemy_store import (
     project_entity,
 )
 
-#: Settings someone other than the owner may change, with the project level each needs:
-#: EDIT or MANAGE, never more, so a Manager can change every one of them.
-#: Every other key is owner-only, including keys this version doesn't know, so an older
-#: server never lets others write a newer one's owner-only setting. The opt-in
-#: (``enabled``), which creates the Lead that runs as the owner, is never listed here,
-#: nor are settings that act as the owner (``landing``) or steer other projects' Leads
-#: (``board_readers``).
+#: Non-owner writes require the listed project level; unlisted and unknown keys are owner-only.
 NON_OWNER_SETTINGS: Mapping[str, int] = MappingProxyType(
     {STAGES_SETTING: LEVEL_EDIT, "mandate": LEVEL_MANAGE}
 )

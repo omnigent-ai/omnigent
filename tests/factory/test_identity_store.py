@@ -197,6 +197,7 @@ def test_identities_have_unique_names_and_a_bounded_count(
         {"factory": {}},
         {"model": ""},
         {"use_worktree": "yes"},
+        {"terminal_launch_args": None},
         {"terminal_launch_args": "--verbose"},
         {"terminal_launch_args": ["--verbose"]},
         {"cost_control": None},
@@ -226,6 +227,7 @@ def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_own
         project, actor_user_id=OWNER, name="Empty arguments", session_overrides=safe
     )
     assert stored.session_overrides == safe
+    before = store.list_identities(project).items
     _refused(
         ErrorCode.INVALID_INPUT,
         store.create_identity,
@@ -234,6 +236,7 @@ def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_own
         name="Invalid arguments",
         session_overrides={"terminal_launch_args": ["--verbose"]},
     )
+    assert store.list_identities(project).items == before
     # A manager may set model keys, never what runs as the owner.
     _refused(
         ErrorCode.FORBIDDEN,
@@ -243,6 +246,7 @@ def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_own
         name="Runner",
         session_overrides={"agent_id": uuid.uuid4().hex},
     )
+    assert store.list_identities(project).items == before
     identity = store.create_identity(
         project,
         actor_user_id=OWNER,
@@ -269,6 +273,7 @@ def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_own
         actor_user_id=MANAGER,
         session_overrides={"model": "m2"},
     )
+    assert store.get_identity(project, identity.id) == moved
     cleared = store.update_identity(
         project, identity.id, actor_user_id=OWNER, session_overrides={}
     )
