@@ -67,3 +67,13 @@ def role_relaunch_args(
             return role_permission_args(harness, mode)
     require_role_launch_flags(args)
     return role_permission_args(harness, None)
+
+
+def role_codex_report_args(labels: Mapping[str, Any], args: list[str]) -> list[str] | None:
+    """Expand the forwarder's omitted default selectors before role validation."""
+    if PROJECT_IDENTITY_LABEL_KEY in labels:
+        for mode in ("ask-for-approval", "approve-for-me"):
+            canonical = PERMISSION_LAUNCH_ARGS["codex-native"][mode]
+            if args == canonical[4:]:
+                return role_permission_args("codex-native", mode)
+    return role_relaunch_args("codex-native", labels, args)

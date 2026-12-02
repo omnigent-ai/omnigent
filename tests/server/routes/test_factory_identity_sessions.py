@@ -997,17 +997,34 @@ APPROVAL_SKIPPING_EDITS: list[dict[str, Any]] = [
 ]
 
 
+@pytest.mark.parametrize("native", [False, True])
 async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
-    client_for: Any, db_uri: str
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, native: bool
 ) -> None:
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    host_id = None
+    if native:
+        host_id = _online_host(client._transport.app, monkeypatch)
+        SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+            project_id,
+            identity_id,
+            actor_user_id=ALICE,
+            session_overrides={
+                "agent_id": NATIVE_AGENT_ID,
+                "host_id": host_id,
+                "workspace": "/work/reviewer",
+            },
+        )
     started = await client.post(
         "/v1/sessions",
         json={"project_id": project_id, "project_identity_id": identity_id},
         headers=HEADERS,
     )
     assert started.status_code == 201, started.text
+    if native:
+        assert started.json()["host_id"] == host_id
+        assert started.json()["runner_id"] is not None
     role = f"/v1/sessions/{started.json()['id']}"
     # Refused for the owner too: a role's session runs with the owner's credentials.
     for edit in APPROVAL_SKIPPING_EDITS:
@@ -1015,7 +1032,12 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
         assert refused.status_code == 400, (edit, refused.text)
         assert "skips approval" in refused.text, (edit, refused.text)
     session = SqlAlchemyConversationStore(db_uri).get_conversation(started.json()["id"])
-    assert session is not None and not session.terminal_launch_args
+    expected_args = ["--permission-mode", "default"] if native else None
+    assert session is not None and session.terminal_launch_args == expected_args
+    cleared = await client.patch(role, json={"terminal_launch_args": []}, headers=HEADERS)
+    assert cleared.status_code == 200, cleared.text
+    session = SqlAlchemyConversationStore(db_uri).get_conversation(started.json()["id"])
+    assert session is not None and session.terminal_launch_args == expected_args
     assert CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY not in session.labels
     # Even flags unrelated to permission modes need an explicit role allowlist.
     refused = await client.patch(

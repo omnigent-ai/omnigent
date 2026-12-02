@@ -403,7 +403,12 @@ def _update_skips_approval(body: UpdateSessionRequest) -> bool:
 
 
 async def _validate_factory_role_edit(
-    session_id: str, conversation_store: ConversationStore, body: UpdateSessionRequest
+    session_id: str,
+    conversation_store: ConversationStore,
+    body: UpdateSessionRequest,
+    *,
+    agent_store: AgentStore,
+    agent_cache: AgentCache | None,
 ) -> None:
     """Validate a Factory role's permission or launch-argument edit.
 
@@ -424,10 +429,11 @@ async def _validate_factory_role_edit(
                 "A Factory role's session can't use a mode that skips approval",
                 code=ErrorCode.INVALID_INPUT,
             )
+        harness = _resolve_harness(session, agent_store=agent_store, agent_cache=agent_cache)
         if body.permission_mode is not None or body.approval_mode is not None:
-            role_permission_args(
-                session.harness_override, body.permission_mode or body.approval_mode
-            )
+            role_permission_args(harness, body.permission_mode or body.approval_mode)
+        if body.terminal_launch_args is not None:
+            body.terminal_launch_args = role_permission_args(harness, None)
 
 
 def _without_side_chats(conversations: list[Conversation]) -> list[Conversation]:
@@ -2063,7 +2069,7 @@ def register_core_routes(
                 # self-heal, or the host-launch-failure path below.
                 _terminal_first_create = (
                     conv is not None
-                    and body.host_id is not None
+                    and resolved_body.host_id is not None
                     and conv.labels.get(_CLAUDE_NATIVE_UI_LABEL_KEY)
                     == _CLAUDE_NATIVE_UI_LABEL_VALUE
                 )
@@ -2163,7 +2169,7 @@ def register_core_routes(
             # tracker entry registered here (see post_event). Config
             # problems and malformed repo workspaces still fail the POST
             # synchronously.
-            launch_host_id = body.host_id
+            launch_host_id = resolved_body.host_id
             try:
                 if resolved_body.host_type == "managed" and resp.runner_id is None:
                     await _schedule_managed_launch(
@@ -4151,7 +4157,13 @@ def register_core_routes(
             user_id, session_id, required_level, permission_store, conversation_store
         )
         if set_launch_args:
-            await _validate_factory_role_edit(session_id, conversation_store, body)
+            await _validate_factory_role_edit(
+                session_id,
+                conversation_store,
+                body,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+            )
         # A session shared with edit access must not let collaborators refile,
         # rename, pin or archive the owner's other sessions through agent tools.
         # Only those tools name a calling session, so other PATCHes are unaffected.

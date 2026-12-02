@@ -3194,15 +3194,16 @@ async def _persist_external_codex_approval_mode_change(
             "or data.approval_mode",
             code=ErrorCode.INVALID_INPUT,
         )
-    from omnigent.factory.role_launch import role_permission_args, role_relaunch_args
+    from omnigent.factory.role_launch import (
+        role_codex_report_args,
+        role_permission_args,
+        role_relaunch_args,
+    )
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
-    if PROJECT_IDENTITY_LABEL_KEY in conv.labels:
-        if raw_mode is not None:
-            role_permission_args("codex-native", raw_mode)
-        role_relaunch_args("codex-native", conv.labels, conv.terminal_launch_args)
-        if raw_args is not None:
-            role_relaunch_args("codex-native", conv.labels, raw_args)
+    is_role = PROJECT_IDENTITY_LABEL_KEY in conv.labels
+    if is_role and raw_mode is not None:
+        role_permission_args("codex-native", raw_mode)
 
     if raw_args is not None:
         if not isinstance(raw_args, list):
@@ -3212,6 +3213,9 @@ async def _persist_external_codex_approval_mode_change(
             )
         try:
             permission_args = _validate_terminal_launch_args(raw_args)
+            if is_role:
+                permission_args = role_codex_report_args(conv.labels, permission_args or [])
+                role_relaunch_args("codex-native", conv.labels, conv.terminal_launch_args)
             terminal_launch_args = _validate_terminal_launch_args(
                 _merge_codex_permission_launch_args(
                     conv.terminal_launch_args, permission_args or []
@@ -3222,6 +3226,10 @@ async def _persist_external_codex_approval_mode_change(
                 f"invalid terminal_launch_args: {exc}",
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
+        if is_role:
+            terminal_launch_args = role_relaunch_args(
+                "codex-native", conv.labels, terminal_launch_args
+            )
         if conv.terminal_launch_args != terminal_launch_args:
             await asyncio.to_thread(
                 conversation_store.update_conversation,
