@@ -207,7 +207,7 @@ jobs:
                   df -h / "$RUNNER_TEMP"
                   printf 'Process count: '
                   ps -e -o pid= | wc -l
-                  ps -eo rss,pid,etime,cmd --sort=-rss | head -6 | cut -c 1-120
+                  ps -eo rss,pid,etime,comm --sort=-rss | head -6
                 } 2>&1 | sed 's/^/[resource-monitor] /' || true
               done
             ) &
