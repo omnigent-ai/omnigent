@@ -511,6 +511,20 @@ describe("Composer over a full screen gadget", () => {
     }
   });
 
+  it("takes focus when it opens in the popover", () => {
+    const popover = document.createElement("div");
+    document.body.append(popover);
+    const props = composerProps();
+    const view = render(<Composer {...props} />);
+    try {
+      (document.activeElement as HTMLElement | null)?.blur();
+      view.rerender(<Composer {...props} portalTarget={popover} />);
+      expect(textarea()).toHaveFocus();
+    } finally {
+      popover.remove();
+    }
+  });
+
   it("brings nothing back after sending from the popover and closing it", () => {
     const popover = document.createElement("div");
     document.body.append(popover);
@@ -10788,6 +10802,39 @@ describe("Composer with the CodeMirror release flag on", () => {
   const codeMirrorInfo = codeMirrorServerInfo;
   beforeEach(() => resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule));
   afterEach(() => resetCodeMirrorComposerLoadForTests());
+
+  it("keeps the CodeMirror draft and its quote card moving into a gadget's popover and back", async () => {
+    const popover = document.createElement("div");
+    document.body.append(popover);
+    onTestFinished(() => popover.remove());
+    const props = composerProps();
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    const ui = (target: HTMLElement | null) => (
+      <CapabilitiesProvider info={codeMirrorInfo}>
+        <TooltipProvider>
+          <Composer {...props} ref={ref} portalTarget={target} />
+        </TooltipProvider>
+      </CapabilitiesProvider>
+    );
+    const view = render(ui(null));
+    let editor = await editorReady();
+    act(() => ref.current?.appendReplyQuote("Signups climbed"));
+    editor = await editorReady();
+    act(() => insertComposerText(composerTargetOf(editor)!, "Make it bars"));
+
+    view.rerender(ui(popover));
+    await waitFor(() => expect(popover.querySelector(".cm-content")).not.toBeNull());
+    expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Signups climbed");
+    view.rerender(ui(null));
+    await waitFor(() => expect(popover.querySelector(".cm-content")).toBeNull());
+    editor = await editorReady();
+    expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Signups climbed");
+
+    fireEvent.keyDown(editor, { key: "Enter" });
+    const [sentText, , sentReply] = vi.mocked(props.onSend).mock.calls[0]!;
+    expect(sentText).toBe("> Signups climbed\n\nMake it bars");
+    expect(sentReply?.quotes).toEqual([{ before: "", text: "Signups climbed" }]);
+  });
 
   it("renders the main composer on CodeMirror and sends a typed message", async () => {
     const props = composerProps();

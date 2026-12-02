@@ -4103,6 +4103,12 @@ function ComposerImpl(
   useEffect(() => {
     if (canTakeQuoteNow) retryGadgetComposerQuotes();
   }, [canTakeQuoteNow]);
+  // Shown in a full screen gadget's popover (by Reply or its draft badge), it takes focus; not on
+  // phones, where that would raise the keyboard.
+  useEffect(() => {
+    if (portalTarget === null || isMobileRef.current) return;
+    textareaRef.current?.focus({ preventScroll: true });
+  }, [portalTarget]);
   useImperativeHandle(ref, () => ({
     focus() {
       if (isMobileRef.current || composerLockedByBtw) return;

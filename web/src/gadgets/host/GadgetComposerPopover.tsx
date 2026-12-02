@@ -19,6 +19,9 @@ import { cn } from "@/lib/utils";
 
 const WIDTH = 576;
 
+// How many frames of each session and gadget pair are mounted, for closing on navigation.
+const mountedFrames = new Map<string, number>();
+
 // Menus and dialogs the composer opens render outside the popover; a click there stays in it.
 const COMPOSER_LAYERS =
   '[data-radix-popper-content-wrapper], [role="menu"], [role="listbox"], [role="dialog"]';
@@ -52,6 +55,20 @@ export function GadgetComposerPopover({
     if (ours && wasFullScreen.current && !fullScreen) resetGadgetComposerDock();
     wasFullScreen.current = fullScreen;
   }, [ours, fullScreen]);
+  // Leaving the page while it's open (navigation) closes it, keeping where it was for the badge.
+  // It waits a tick, so a remount of the same frame (React's development double mount) keeps it.
+  useEffect(() => {
+    const key = `${sessionId}\n${gadgetId}`;
+    mountedFrames.set(key, (mountedFrames.get(key) ?? 0) + 1);
+    return () => {
+      mountedFrames.set(key, (mountedFrames.get(key) ?? 1) - 1);
+      window.setTimeout(() => {
+        if ((mountedFrames.get(key) ?? 0) > 0) return;
+        const dock = useGadgetComposerDock.getState();
+        if (dock.sessionId === sessionId && dock.gadgetId === gadgetId) closeGadgetComposerDock();
+      }, 0);
+    };
+  }, [sessionId, gadgetId]);
   if (!ours || !open || !fullScreen) return null;
   return <PopoverFrame sessionId={sessionId} areaRef={areaRef} />;
 }
@@ -138,7 +155,8 @@ function PopoverFrame({
         "z-30 flex flex-col rounded-xl border border-border bg-background shadow-lg",
         isMobile
           ? "fixed inset-x-0 bottom-0 rounded-b-none border-x-0 border-b-0"
-          : "absolute max-h-[calc(100%-1rem)] overflow-auto",
+          : // No overflow clipping: the composer's slash and "@" menus open above it.
+            "absolute",
       )}
     >
       <div className="flex items-center gap-2 px-3 pt-2 text-sm text-muted-foreground">
