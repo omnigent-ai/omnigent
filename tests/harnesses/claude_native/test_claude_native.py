@@ -39,6 +39,7 @@ from websockets.frames import Close
 from omnigent._runner_startup import RunnerStartupProgress
 from omnigent._startup_profile import StartupProfiler
 from omnigent._terminal_picker_theme import PICKER_ACCENT, PICKER_MUTED
+from omnigent.cli_auth import open_server_client
 from omnigent.harnesses.claude_native import main as claude_native
 from omnigent.inner.native_attachments import attachment_cache_dir
 from omnigent.models.databricks_model_discovery import DatabricksClaudeCatalog
@@ -54,6 +55,7 @@ from omnigent.terminals.ws_common import (
     WS_CLOSE_TERMINAL_NOT_FOUND,
 )
 from tests._helpers.managed_mcp import expand_entry_value
+from tests._helpers.silent_http import silent_http_server
 from tests._image_fixtures import (
     _TINY_CMYK_JPEG_BASE64,
     _TINY_GIF_BASE64,
@@ -3658,6 +3660,46 @@ async def test_resume_transcript_falls_back_to_local_file_when_history_unfetchab
     # The untouched local transcript is used as-is, never overwritten with
     # partial server state.
     assert local.read_text(encoding="utf-8") == '{"type":"user"}\n'
+
+
+@pytest.mark.asyncio
+async def test_resume_transcript_falls_back_when_server_never_answers_a_runner_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A silent server cannot hold a cold resume on a client that never times out reads."""
+    projects = tmp_path / "projects"
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", projects)
+    # Only the page bound shrinks; the client never times out reads, like the runner's.
+    monkeypatch.setattr(
+        claude_native, "_RESUME_HISTORY_PAGE_TIMEOUT", httpx.Timeout(5.0, read=0.2)
+    )
+    workspace = Path("/work/some-repo")
+    target_dir = projects / claude_native._sanitize_claude_project_name(str(workspace))
+    target_dir.mkdir(parents=True)
+    local = target_dir / "sid123.jsonl"
+    local.write_text('{"type":"user"}\n', encoding="utf-8")
+
+    async with (
+        silent_http_server() as server,
+        open_server_client(server.base_url, timeout=httpx.Timeout(5.0, read=None)) as client,
+        asyncio.timeout(10),
+    ):
+        written = await claude_native._ensure_local_claude_resume_transcript(
+            client,
+            session_id="conv_abc",
+            external_session_id="sid123",
+            workspace=workspace,
+        )
+
+    assert written == local
+    assert local.read_text(encoding="utf-8") == '{"type":"user"}\n'
+    requested_limits = [
+        int(re.search(rb"[?&]limit=(\d+)", line).group(1)) for line in server.request_lines
+    ]
+    # Each stalled page ends at the bound and retries smaller, down to the floor.
+    assert requested_limits[0] == claude_native._CLAUDE_RESUME_ITEMS_PAGE_LIMIT
+    assert requested_limits[-1] == claude_native._CLAUDE_RESUME_ITEMS_PAGE_LIMIT_FLOOR
 
 
 @pytest.mark.asyncio

@@ -155,6 +155,9 @@ from omnigent.native.native_terminal import (
     DAEMON_TERMINAL_READY_TIMEOUT_S as _DAEMON_TERMINAL_READY_TIMEOUT_S,
 )
 from omnigent.native.native_terminal import (
+    RESUME_HISTORY_PAGE_TIMEOUT as _RESUME_HISTORY_PAGE_TIMEOUT,
+)
+from omnigent.native.native_terminal import (
     bind_session_runner as _bind_session_runner,
 )
 from omnigent.native.native_terminal import (
@@ -6295,6 +6298,7 @@ async def _fetch_all_session_items_for_claude_resume(
                     client.get,
                     f"/v1/sessions/{url_component(session_id)}/items",
                     params=params,
+                    timeout=_RESUME_HISTORY_PAGE_TIMEOUT,
                 )
             )
         except httpx.TransportError as exc:
