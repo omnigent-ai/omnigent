@@ -1303,6 +1303,13 @@ async def test_no_identity_session_skips_approval_even_when_its_owner_asks_in_pe
         executor = f"harness: {harness}\n    permission_mode: {mode}"
         monkeypatch.setitem(AGENT_SPECS, agent_id, (name, executor))
         monkeypatch.setitem(SUB_AGENTS, name, executor)
+    unmapped_agents = [uuid.uuid4().hex, uuid.uuid4().hex]
+    for agent_id, mode in zip(
+        unmapped_agents, ("", "\n    permission_mode: default"), strict=True
+    ):
+        monkeypatch.setitem(
+            AGENT_SPECS, agent_id, (f"unmapped-{agent_id}", f"harness: cursor-native{mode}")
+        )
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     as_identity = {"project_id": project_id, "project_identity_id": identity_id}
@@ -1331,6 +1338,35 @@ async def test_no_identity_session_skips_approval_even_when_its_owner_asks_in_pe
             assert SqlAlchemyProjectIdentityStore(db_uri).set_active_session(
                 project_id, identity_id, None, expected=session.id
             )
+    # Final role-mode validation finishes before any worktree request reaches the host.
+    from omnigent.host.frames import HostStatFrame, decode_host_frame
+
+    app = client._transport.app
+    host_id = _online_host(app, monkeypatch)
+    answer_host = app.state.host_registry.send_text
+    host_frames = []
+
+    def capture_host_frame(connection, payload):
+        host_frames.append(decode_host_frame(payload))
+        answer_host(connection, payload)
+
+    monkeypatch.setattr(app.state.host_registry, "send_text", capture_host_frame)
+    for agent_id in unmapped_agents:
+        refused = await client.post(
+            "/v1/sessions",
+            json={
+                **as_identity,
+                "agent_id": agent_id,
+                "host_id": host_id,
+                "git": {"branch_name": "role-work", "base_branch": "main"},
+            },
+            headers=HEADERS,
+        )
+        assert refused.status_code == 400, refused.text
+        assert "no explicit approval-asking default" in refused.text
+    assert host_frames and all(isinstance(frame, HostStatFrame) for frame in host_frames)
+    identity = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, identity_id)
+    assert identity is not None and identity.active_session_id is None
     # Naming an agent whose spec skips approval isn't choosing that mode, whichever way
     # the spec says it.
     for agent_id in (BYPASS_AGENT_ID, YOLO_AGENT_ID, SDK_BYPASS_AGENT_ID):
