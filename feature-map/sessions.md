@@ -426,7 +426,8 @@ the header menu), and each place is a separate entry point.
   is made in one click. Hill climber starts with a target chosen from scanned
   sessions or entered directly, evaluates feasibility and proposes a plan. The
   person can revise the plan or approve it with **Go**, then follow the climb,
-  hypotheses and metric series and approve or answer tasks waiting on them.
+  hypotheses and metric series and approve or answer tasks waiting on them. A
+  separate **Conversation** card shows the latest three notes or all notes.
   **Pause** stops after the current step; **Resume** continues, **Stop** wraps up
   with the best result, and **Climb further** continues a finished climb. With
   gadgets on, sessions keep this side panel even when

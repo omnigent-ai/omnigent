@@ -80,6 +80,7 @@ function startClimber({
   fastWalks = false,
   guardTicks = false,
   request,
+  htmlOverride,
 }: {
   preview?: boolean;
   /** Every action request is refused, as when the click that sent it was too long ago. */
@@ -87,6 +88,7 @@ function startClimber({
   /** Shorten page-walk pacing so a test can exercise a subsequent poll. */
   fastWalks?: boolean;
   guardTicks?: boolean;
+  htmlOverride?: string;
   request?: (
     action: string,
     options: { idempotencyKey?: string } | undefined,
@@ -142,12 +144,13 @@ function startClimber({
       },
     },
   };
+  const sourceHtml = htmlOverride ?? HILL_CLIMBER_HTML;
   let html = fastWalks
-    ? HILL_CLIMBER_HTML.replace(
+    ? sourceHtml.replace(
         "walkEveryMs: 12000, walkDelayMs: index * 300",
         "walkEveryMs: 1, walkDelayMs: 0",
       )
-    : HILL_CLIMBER_HTML;
+    : sourceHtml;
   // Guard the old unbounded loop in the regression so a failing test cannot freeze Vitest.
   if (guardTicks)
     html = html.replace(
@@ -260,6 +263,120 @@ describe("hill climber template", () => {
       id: "g1",
       value: { status: "picked" },
     });
+  });
+
+  it("shows the conversation in its own card with the latest 3 entries, and all after Show all", async () => {
+    const { load, listeners, ready } = startClimber();
+    const feedback = [
+      { text: "Note 1", kind: "feedback" },
+      { text: "Note 2", kind: "feedback" },
+      { text: "<b>Note 3</b>", kind: "agent" },
+      { text: "Note 4", kind: "go" },
+      { text: "Note 5", kind: "feedback" },
+    ];
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: { ...PLANNED, feedback } } });
+    const card = () => document.querySelector('section[aria-label="Conversation"]') as HTMLElement;
+    const entries = () => [...card().querySelectorAll(".item")].map((item) => item.textContent);
+    await waitFor(() => expect(card()).not.toBeNull());
+    const plan = document.querySelector("#fb-plan")?.closest(".card");
+    expect(plan?.contains(card())).toBe(false);
+    expect(plan?.nextElementSibling).toBe(card());
+    expect(entries()).toEqual(["Agent: <b>Note 3</b>", "You · said go: Note 4", "You: Note 5"]);
+    expect(card().querySelector(".item b")).toBeNull();
+    expect(button("Show all (5)")?.getAttribute("aria-expanded")).toBe("false");
+    button("Show all (5)")?.click();
+    await waitFor(() => expect(button("Show fewer")).toBeDefined());
+    expect(button("Show fewer")?.getAttribute("aria-expanded")).toBe("true");
+    expect(entries()).toEqual([
+      "You: Note 1",
+      "You: Note 2",
+      "Agent: <b>Note 3</b>",
+      "You · said go: Note 4",
+      "You: Note 5",
+    ]);
+    listeners.climbs?.({
+      status: "live",
+      items: [
+        {
+          id: "c1",
+          version: "v2",
+          value: { ...PLANNED, plan: { ...PLANNED.plan, summary: "Updated plan" }, feedback },
+        },
+      ],
+      nextCursor: null,
+    } as never);
+    await waitFor(() => expect(document.body.textContent).toContain("Updated plan"));
+    expect(button("Show fewer")).toBeDefined();
+    expect(entries()).toHaveLength(5);
+    button("Show fewer")?.click();
+    await waitFor(() => expect(button("Show all (5)")).toBeDefined());
+    expect(entries()).toHaveLength(3);
+  });
+
+  it.each(["climbing", "paused", "done"])(
+    "shows the conversation outside the collapsed plan when %s",
+    async (stage) => {
+      const { load, ready } = startClimber();
+      await waitFor(() => expect(ready()).toBe(true));
+      await load({
+        climbs: { c1: { ...CLIMBING, stage, feedback: [{ text: "Kept note", kind: "feedback" }] } },
+      });
+      const card = () => document.querySelector('section[aria-label="Conversation"]');
+      await waitFor(() => expect(card()).not.toBeNull());
+      const plan = [...document.querySelectorAll("details")].find((item) =>
+        item.querySelector("summary")?.textContent?.startsWith("Plan"),
+      );
+      expect(plan).toBeDefined();
+      expect(plan?.open).toBe(false);
+      expect(plan?.contains(card())).toBe(false);
+      expect(card()?.nextElementSibling?.contains(plan ?? null)).toBe(true);
+      expect(card()?.querySelector("button")).toBeNull();
+    },
+  );
+
+  it.each(["evaluating", "not_feasible"])("shows conversation on a %s climb", async (stage) => {
+    const { load, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      climbs: { c1: { ...PLANNED, stage, feedback: [{ text: "Context note", kind: "context" }] } },
+    });
+    await waitFor(() =>
+      expect(document.querySelector('section[aria-label="Conversation"]')?.textContent).toContain(
+        "Context note",
+      ),
+    );
+  });
+
+  it.each(["planned", "evaluating", "not_feasible", "climbing", "paused", "done"])(
+    "hides the empty conversation card when %s",
+    async (stage) => {
+      const { load, ready } = startClimber();
+      await waitFor(() => expect(ready()).toBe(true));
+      await load({ climbs: { c1: { ...PLANNED, stage } } });
+      await waitFor(() => expect(document.querySelector(".stepper")).not.toBeNull());
+      expect(document.querySelector('section[aria-label="Conversation"]')).toBeNull();
+    },
+  );
+
+  it("allows expanding the conversation in preview mode", async () => {
+    const old = '{ text: "Go", kind: "go", at: "2026-11-24T10:15:00Z" }]';
+    const replacement =
+      '{ text: "Go", kind: "go", at: "2026-11-24T10:15:00Z" }, { text: "Fourth example" }, { text: "Fifth example" }]';
+    expect(HILL_CLIMBER_HTML).toContain(old);
+    const { load, ready } = startClimber({
+      preview: true,
+      htmlOverride: HILL_CLIMBER_HTML.replace(old, replacement),
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load();
+    await waitFor(() => expect(button("Show all (5)")).toBeDefined());
+    expect(button("Show all (5)")?.disabled).toBe(false);
+    button("Show all (5)")?.click();
+    await waitFor(() => expect(button("Show fewer")).toBeDefined());
+    expect(document.querySelector('section[aria-label="Conversation"]')?.textContent).toContain(
+      "Also watch the error rate",
+    );
   });
 
   it("sends Go before it saves the Go note", async () => {

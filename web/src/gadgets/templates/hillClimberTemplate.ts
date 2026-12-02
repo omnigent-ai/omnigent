@@ -1045,11 +1045,16 @@ const PAGE_SCRIPT = `
       (p.risks || []).length ? [h("h4", {}, "Risks"), h("ul", { class: "small-text" }, p.risks.map((s) => h("li", {}, s)))] : null,
     ];
   }
-  function feedbackHistory(v) {
-    const fb = v.feedback || [];
+  function conversationCard(c, afterGrid) {
+    const fb = c.value.feedback || [];
     if (!fb.length) return null;
-    return [h("h4", {}, "Conversation"), fb.slice(-10).map((f) => h("div", { class: "item small-text" },
-      h("span", { class: "muted" }, (f.kind === "agent" ? "Agent" : f.by || "You") + (f.at ? " · " + rel(f.at) : "") + (f.kind === "go" ? " · said go" : "") + ": "), f.text))];
+    const key = "conversation/" + c.id;
+    const expanded = !!ui.open[key];
+    return h("section", { class: "card", "aria-label": "Conversation", style: afterGrid ? "margin-top:14px" : "" },
+      h("h3", {}, "Conversation"),
+      (expanded ? fb : fb.slice(-3)).map((f) => h("div", { class: "item small-text" },
+        h("span", { class: "muted" }, (f.kind === "agent" ? "Agent" : f.by || "You") + (f.at ? " · " + rel(f.at) : "") + (f.kind === "go" ? " · said go" : "") + ": "), f.text)),
+      fb.length > 3 ? h("button", { type: "button", class: "small", "aria-expanded": expanded ? "true" : "false", onclick: () => { ui.open[key] = !expanded; scheduleRender(); } }, expanded ? "Show fewer" : "Show all (" + fb.length + ")") : null);
   }
   // The document limit counts compact JSON in UTF-8, including the rest of the climb.
   function jsonBytes(value) { return unescape(encodeURIComponent(JSON.stringify(value))).length; }
@@ -1145,7 +1150,6 @@ const PAGE_SCRIPT = `
       out.push(h("div", { class: "card" + (working ? "" : " attn-soft attn-target") },
         h("div", { class: "row", style: "justify-content:space-between" }, h("h3", {}, "Plan" + (v.plan && v.plan.revision ? " · revision " + v.plan.revision : "")), working ? null : badge("Waiting for your go", "warn")),
         planBody(v),
-        feedbackHistory(v),
         h("h4", {}, "Your call"),
         field(fbId, { multiline: true, rows: 3, placeholder: "Feedback on the plan: change the target value, budget, environment, hypotheses… (or leave empty and press Go)", "data-omnigent-requires": "action" }),
         h("div", { class: "row", style: "margin-top:8px" },
@@ -1154,6 +1158,7 @@ const PAGE_SCRIPT = `
           changeTargetControl(c)),
         errLine("fb"), errLine("rev"), errLine("go"), errLine("reset")));
     }
+    out.push(conversationCard(c, false));
     out.push(h("div", { class: "grid2" }, feasibilityCard(v), metricCard(v)));
     if (v.stage === "not_feasible") {
       const ctxId = "ctx-reeval";
@@ -1164,7 +1169,6 @@ const PAGE_SCRIPT = `
       out.push(h("div", { class: "card stack", style: "margin-top:14px" },
         h("h3", {}, "Think it can be done?"),
         h("p", { class: "sub small-text" }, "Add what the agent missed, such as a staging setup, a benchmark command or a dashboard, and it evaluates again. Or pick a different target for this Hill climber."),
-        feedbackHistory(v),
         field(ctxId, { multiline: true, rows: 2, placeholder: "e.g. There's a staging environment for this service; use the load-test script in tools/bench", "data-omnigent-requires": "action" }),
         h("div", { class: "row" },
           h("button", { type: "button", "data-omnigent-requires": "action", disabled: !!working || busy.has("eval") || busy.has("reset"), onclick: reeval }, "Re-evaluate"),
@@ -1205,8 +1209,9 @@ const PAGE_SCRIPT = `
     if (guards.length) out.push(h("div", { class: "grid2", style: "margin-bottom:14px" }, guards.map((g) => chartCard(seriesStats(g), true))));
 
     out.push(h("div", { class: "grid2" }, hypothesesCard(c, sugg), tasksCard(c)));
-    out.push(h("div", { style: "margin-top:14px" },
-      detailsBox("plan", "Plan" + (v.plan && v.plan.revision ? " · revision " + v.plan.revision : ""), [planBody(v), feedbackHistory(v)]),
+    out.push(conversationCard(c, true));
+    out.push(h("div", { style: (v.feedback || []).length ? "" : "margin-top:14px" },
+      detailsBox("plan", "Plan" + (v.plan && v.plan.revision ? " · revision " + v.plan.revision : ""), [planBody(v)]),
       feasibilityCard(v, true), evidenceCard(v)));
     return out;
   }
