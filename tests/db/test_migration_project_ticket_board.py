@@ -150,7 +150,15 @@ _INDEXES = {
             "id",
         ],
     },
-    "project_ticket_sessions": {},
+    "project_ticket_sessions": {
+        "ix_project_ticket_sessions_created": [
+            "workspace_id",
+            "project_id",
+            "ticket_id",
+            "created_at",
+            "session_id",
+        ],
+    },
     "project_identities": {
         "ix_project_identities_created": ["workspace_id", "project_id", "created_at", "id"],
     },
