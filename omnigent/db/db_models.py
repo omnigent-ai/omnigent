@@ -1219,6 +1219,41 @@ class SqlProjectTicketEvent(OmnigentBase):
     )
 
 
+class SqlProjectTicketHandoff(OmnigentBase):
+    """Pending handoff counts and reply generations for one ticket recipient.
+
+    Event payloads retain each assignment's generation. A reply advances the
+    generation and clears its count atomically, leaving later assignments pending.
+    """
+
+    __tablename__ = "project_ticket_handoffs"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, nullable=False, default=current_workspace_id
+    )
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    ticket_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    session_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    pending_count: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    __table_args__ = (
+        Index(
+            "ix_project_ticket_handoffs_pending",
+            "workspace_id",
+            "project_id",
+            "ticket_id",
+            "pending_count",
+            "session_id",
+        ),
+        *sqlite_value_checks(
+            "project_ticket_handoffs",
+            uuids=("project_id", "ticket_id", "session_id"),
+            integers=("workspace_id", "generation", "pending_count"),
+        ),
+    )
+
+
 class SqlProjectTicketSession(OmnigentBase):
     """
     SQLAlchemy model for the ``project_ticket_sessions`` table.
