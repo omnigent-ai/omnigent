@@ -4316,18 +4316,28 @@ async def test_source_copy_takes_the_browser_tools_mode_from_the_create_request(
 
 
 @pytest.mark.parametrize(
-    ("role", "mode"),
+    ("role", "mode", "source_harness", "source_mode"),
     [
-        (False, None),
-        (False, "bypassPermissions"),
-        (True, None),
-        (True, "default"),
-        (True, "bypassPermissions"),
+        (False, None, "claude-native", None),
+        (False, "bypassPermissions", "claude-native", None),
+        (True, None, "claude-native", None),
+        (True, "default", "claude-native", None),
+        (True, "bypassPermissions", "claude-native", None),
+        (True, "default", "claude-native", "plan"),
+        (True, "ask-for-approval", "codex-native", "read-only"),
+        (True, "ask", "cursor-native", "ask"),
     ],
 )
 async def test_create_from_a_session_copies_it_for_the_runs(
-    auth_client: httpx.AsyncClient, db_uri: str, role: bool, mode: str | None
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    role: bool,
+    mode: str | None,
+    source_harness: str,
+    source_mode: str | None,
 ) -> None:
+    from omnigent.factory.role_launch import role_permission_args
+    from omnigent.native.native_coding_agents import native_coding_agent_for_harness
     from omnigent.server.auth import LEVEL_OWNER
     from omnigent.stores.conversation_store import (
         ROLE_APPROVAL_REQUIRED_LABEL_KEY,
@@ -4335,11 +4345,19 @@ async def test_create_from_a_session_copies_it_for_the_runs(
     )
 
     labels = {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"} if role else {}
-    source_id = _session_with_history(db_uri, labels=labels)
+    native = native_coding_agent_for_harness(source_harness)
+    assert native is not None
+    agent_id = builtin_agent_id(native.agent_name)
+    source_args = role_permission_args(source_harness, source_mode) if source_mode else None
+    source_id = _session_with_history(
+        db_uri, labels=labels, agent_id=agent_id, terminal_launch_args=source_args
+    )
 
     resp = await auth_client.post(
         "/v1/scheduled-tasks",
-        json=_create_body(source_session_id=source_id, prompt="", permission_mode=mode),
+        json=_create_body(
+            source_session_id=source_id, prompt="", permission_mode=mode, agent_id=agent_id
+        ),
         headers=_headers(),
     )
 
@@ -4360,7 +4378,9 @@ async def test_create_from_a_session_copies_it_for_the_runs(
     assert source_copy is not None
     if role:
         assert source_copy.labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
-        assert source_copy.terminal_launch_args == ["--permission-mode", "default"]
+        assert source_copy.terminal_launch_args == role_permission_args(
+            source_harness, source_mode
+        )
         rejected = await auth_client.patch(
             f"/v1/scheduled-tasks/{body['id']}",
             json={"permission_mode": "bypassPermissions"},
