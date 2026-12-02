@@ -47,6 +47,7 @@ export function createFakeComposerSurface(
     get selectionEnd() {
       return selection[1];
     },
+    readOnly: locked,
     scrollTop: 0,
     scrollLeft: 0,
     setSelectionRange(start, end) {

@@ -27,6 +27,7 @@ import {
   type ComposerInputProps,
   type ComposerKeyboardEvent,
   type ComposerTextTarget,
+  isComposerTargetLocked,
 } from "@/components/composer/engine/composerInput";
 import { useCodeMirrorComposerLoad } from "@/components/composer/engine/composerEnginePolicy";
 import { useComposerEngineHandoff } from "@/components/composer/engine/useComposerEngineHandoff";
@@ -475,7 +476,11 @@ function handleComposerKeyDown<Event extends ComposerKeyboardEvent>(
       : null;
   const target = event.currentTarget;
   const listIndentEdit =
-    event.key === "Tab" && !event.altKey && !event.metaKey && !event.ctrlKey
+    event.key === "Tab" &&
+    !event.altKey &&
+    !event.metaKey &&
+    !event.ctrlKey &&
+    !isComposerTargetLocked(target)
       ? composerListIndentEdit(
           target.value,
           target.selectionStart,

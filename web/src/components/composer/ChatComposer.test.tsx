@@ -135,6 +135,18 @@ describe("ChatComposer", () => {
     );
   });
 
+  it("leaves Tab to the browser on a list item in a read-only composer", () => {
+    const { input, onKeyDown } = renderEditor("  - a\n  - b");
+    input.readOnly = true;
+    caretToEnd(input);
+    expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(true);
+    expect(input).toHaveValue("  - a\n  - b");
+    expect(onKeyDown).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({ takesListIndentKey: false }),
+    );
+  });
+
   it("leaves a list item's Tab to a route handler that prevents it, as a completion menu does", () => {
     const { input, onKeyDown } = renderEditor("  - a\n  - b");
     onKeyDown.mockImplementation((event) => event.preventDefault());

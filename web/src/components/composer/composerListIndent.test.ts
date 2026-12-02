@@ -28,6 +28,18 @@ describe("composerListIndentEdit", () => {
     ["across a blank line", "  - a\n\n  - b|", "  - a\n\n    - b|"],
     ["a second level", "- a\n  - b\n  - c|", "- a\n  - b\n    - c|"],
     ["with the caret before the marker", "  - a\n|  - b", "  - a\n    - |b"],
+    ["tab-indented item, indenting with spaces", "\t- a\n\t- b|", "\t- a\n      - b|"],
+    [
+      "item with its children",
+      "  - a\n  - b|\n    - c\n      - d\n  - e",
+      "  - a\n    - b|\n      - c\n        - d\n  - e",
+    ],
+    [
+      "item with a blank line inside its body",
+      "  - a\n  - b|\n\n    more\n\nnext",
+      "  - a\n    - b|\n\n      more\n\nnext",
+    ],
+    ["numbered item whose marker narrows", "1. a\n10. b|\n    - c", "1. a\n   1. b|\n      - c"],
   ])("nests a %s", (_case, draft, expected) => {
     expect(press(draft)).toBe(expected);
   });
@@ -48,6 +60,12 @@ describe("composerListIndentEdit", () => {
     ["numbered item, continuing the parent's numbering", "1. a\n   1. x|", "1. a\n2. x|"],
     ["past nested siblings", "- a\n  - x\n    - deep\n  - y|", "- a\n  - x\n    - deep\n- y|"],
     ["a bullet into a numbered parent list", "1. a\n   - b|", "1. a\n2. b|"],
+    ["tab-indented item", "- a\n\t- b|", "- a\n- b|"],
+    [
+      "item with its children",
+      "  - a\n    - b|\n      - c\n  - d",
+      "  - a\n  - b|\n    - c\n  - d",
+    ],
   ])("outdents a %s", (_case, draft, expected) => {
     expect(press(draft, true)).toBe(expected);
   });

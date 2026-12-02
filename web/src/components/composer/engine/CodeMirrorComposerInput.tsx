@@ -642,6 +642,9 @@ function createSurface(view: EditorView): ComposerEditorSurface {
     get selectionEnd() {
       return view.state.selection.main.to;
     },
+    get readOnly() {
+      return view.state.readOnly;
+    },
     get scrollTop() {
       return view.scrollDOM.scrollTop;
     },
