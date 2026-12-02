@@ -768,40 +768,44 @@ describe("kpi keeper template", () => {
   });
 
   it("refuses triage while the change still has a linked waiting task", async () => {
-    const { load, writes, requests, ready, collection, listeners } = startKeeper();
+    const { load, writes, requests, ready, collection, listeners, pages } = startKeeper();
     await waitFor(() => expect(ready()).toBe(true));
-    await load({
-      watches: { w1: WATCHING },
-      changes: { r1: NEW_CHANGE },
-      tasks: {
-        t1: {
-          watch_id: "w1",
-          change_id: "r1",
-          title: "Roll back the checkout deploy",
-          kind: "rollback",
-          status: "needs_approval",
-          ask: "Roll back yesterday's deploy?",
-        },
-      },
-    });
-    await waitFor(() => expect(button("Ignore")).toBeDefined());
-    expect(button("Ignore")?.disabled).toBe(true);
-    expect(button("Dismiss")?.disabled).toBe(true);
-    expect(document.body.textContent).toContain("Answer or reject its open task first");
-    button("Ignore")?.click();
+    await load({ watches: { w1: WATCHING }, changes: { r1: NEW_CHANGE } });
+    const linkedTask = {
+      watch_id: "w1",
+      change_id: "r1",
+      title: "Roll back the checkout deploy",
+      kind: "rollback",
+      status: "needs_approval",
+      ask: "Roll back yesterday's deploy?",
+    };
+    // A question is created in storage without a snapshot, so the page's cached task
+    // view does not know it when triage is confirmed.
+    const created = await collection("tasks").create(linkedTask, { id: "t1" });
+    pages.tasks = { "": { items: [created], nextCursor: null } };
+    writes.splice(0); // the test's own task write is not the page's doing
+    await waitFor(() => expect(button("Dismiss")).toBeDefined());
     button("Dismiss")?.click();
+    // The mutation's storage re-read finds the question and refuses the dismissal.
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Answer or reject its open task first."),
+    );
     await new Promise((resolve) => {
       setTimeout(resolve, 50);
     });
     expect(writes).toHaveLength(0);
+    // Once the question reaches the page it stays visible and answerable, never
+    // hidden by a triaged parent.
+    listeners.tasks?.({ status: "live", items: [created], nextCursor: null } as never);
+    await waitFor(() =>
+      expect(document.querySelector('section[aria-label="Waiting on you"]')).not.toBeNull(),
+    );
+    expect(button("Approve")?.disabled).toBe(false);
     // The pending approval is retired first; then the dismissal goes through and
     // retires the question: it leaves Waiting on you and cannot be answered.
-    const linked = (await collection("tasks").get("t1")) as {
-      value: Record<string, unknown> | undefined;
-    };
-    if (!linked.value) throw new Error("The linked task vanished.");
-    const skipped = await collection("tasks").replace("t1", { ...linked.value, status: "skipped" });
+    const skipped = await collection("tasks").replace("t1", { ...linkedTask, status: "skipped" });
     expect(skipped.value).toMatchObject({ change_id: "r1", status: "skipped" });
+    pages.tasks = { "": { items: [skipped], nextCursor: null } };
     listeners.tasks?.({ status: "live", items: [skipped], nextCursor: null } as never);
     await waitFor(() => expect(button("Dismiss")?.disabled).toBe(false));
     writes.splice(0); // the test's own skip write is not the page's doing
@@ -1000,15 +1004,16 @@ describe("kpi keeper template", () => {
     const extraPages = Number(/var MAX_EXTRA_PAGES = (\d+)/.exec(SPACE_KIT_HELPERS)?.[1]);
     const firstPages = Object.values(intervals).reduce((sum, ms) => sum + minute / ms, 0);
     const walks = Object.keys(intervals).length * (minute / walkEveryMs) * extraPages;
-    // Action progress: one general watch plus tracked batches of at most 20 IDs each
-    // (modeled at up to 40 open actions). Take the fastest interval the kit declares
-    // for any progress watch, so a quicker general watch cannot be missed.
+    // Action progress: one general watch plus tracked batches of at most 20 IDs each.
+    // The server caps a space at 10 open actions, so one batch is the worst case. Take
+    // the fastest interval the kit declares for any progress watch, so a quicker
+    // general watch cannot be missed.
     const progressInterval = Math.min(
       ...[...SPACE_INTERACTION_HELPERS.matchAll(/intervalMs: (\d+)/g)].map((match) =>
         Number(match[1]),
       ),
     );
-    const progress = (1 + Math.ceil(40 / 20)) * (minute / progressInterval);
+    const progress = (1 + Math.ceil(10 / 20)) * (minute / progressInterval);
     expect(Math.round(firstPages + walks + progress)).toBeLessThanOrEqual(180);
     // The watched KPI itself keeps the fastest first-page poll.
     expect(intervals.watches).toBe(Math.min(...Object.values(intervals)));
@@ -1224,7 +1229,7 @@ describe("kpi keeper revision", () => {
       minLength: 1,
       maxLength: 100,
     });
-    expect(guide).toMatch(/sys_timer_set \(`seconds` = the plan's/);
+    expect(guide).toMatch(/sys_timer_set, `seconds` = the plan's/);
     expect(guide).toMatch(/intervals under 120 seconds[^.]*report that instead of pretending/);
     expect(actionText("start_watch")).toMatch(/in this session and not the loop session/);
     const action = actionText("control_watch");
@@ -1288,9 +1293,12 @@ describe("kpi keeper revision", () => {
     expect(text).toMatch(/investigates read-only/);
     expect(text).toMatch(/owner-to-loop-to-worker route of respond_to_task/);
     expect(text).toMatch(
-      /If the relay cannot be delivered[^.]*return the\s+change to `new`[^.]*Resume the watch/,
+      /If it cannot be\s+delivered[^.]*return the change to `new`[^.]*Resume the watch/,
     );
     expect(text).toMatch(/never leave it `investigating` without a worker/);
+    expect(text).toMatch(
+      /After the loop creates a task\s+linked to the change, re-read the change[^.]*retire the task/,
+    );
     expect(text).toMatch(/fix pull request is allowed/);
     expect(text).toMatch(/changing shared, staging or production systems need a/);
     expect(text).toMatch(/`needs_approval` task/);
@@ -1320,5 +1328,12 @@ describe("kpi keeper revision", () => {
     expect(guide).toMatch(/not server-enforced/i);
     expect(guide).toMatch(/stops the related `todo` or `running` work/);
     expect(guide).toMatch(/answering it does no work/);
+    expect(guide).toMatch(/re-reading the linked tasks from storage right before writing/);
+    expect(guide).toMatch(
+      /a question that races with a dismissal is retired with a reason, never left waiting invisibly/,
+    );
+    expect(guide).toMatch(
+      /re-read the change: if it is now triaged, retire the new task[^.]*closes the window/,
+    );
   });
 });
