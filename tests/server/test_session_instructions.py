@@ -1,0 +1,295 @@
+"""The session-init message carries the registered providers' text to the runner."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+from collections.abc import Callable
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, Mock
+
+import httpx
+import pytest
+from pydantic import create_model
+
+from omnigent.entities import Conversation
+from omnigent.runner.session_init_protocol import (
+    SESSION_INIT_PAYLOAD_KEY,
+    RunnerSessionInitEnvelope,
+    build_runner_session_init_payload,
+    parse_runner_session_init_envelope,
+)
+from omnigent.server import session_instructions
+from omnigent.server.session_instructions import (
+    current_session_instructions,
+    has_session_instructions_providers,
+    register_session_instructions_provider,
+    with_session_instructions,
+)
+from tests.server.helpers import create_test_agent
+
+
+class _Provider:
+    def __init__(self, answer: Callable[[], str | None]) -> None:
+        self.answer = answer
+        self.threads: list[int] = []
+
+    def current_instructions(self, conversation: Conversation) -> str | None:
+        self.threads.append(threading.get_ident())
+        return self.answer()
+
+
+_Register = Callable[[Callable[[], str | None]], _Provider]
+
+
+@pytest.fixture
+def register(monkeypatch: pytest.MonkeyPatch) -> _Register:
+    """Register providers in a registry private to the test, so none outlives it."""
+    monkeypatch.setattr(session_instructions, "_providers", [])
+
+    def _register(answer: Callable[[], str | None]) -> _Provider:
+        provider = _Provider(answer)
+        register_session_instructions_provider(provider)
+        return provider
+
+    return _register
+
+
+def _conversation() -> Conversation:
+    return Conversation(
+        id="conv_instr",
+        created_at=10,
+        updated_at=11,
+        root_conversation_id="conv_instr",
+        agent_id="agent_instr",
+        runner_id="runner_instr",
+        labels={"example": "value"},
+    )
+
+
+def test_registry_joins_providers_in_order_and_skips_failures(
+    register: _Register, caplog: pytest.LogCaptureFixture
+) -> None:
+    assert not has_session_instructions_providers()
+
+    register(lambda: "  First.  ")
+    register(_raise)
+    register(lambda: None)
+    register(lambda: " \n ")
+    unregister = register_session_instructions_provider(_Provider(lambda: "Second."))
+
+    assert has_session_instructions_providers()
+    assert current_session_instructions(_conversation()) == "First.\n\nSecond."
+    assert "provider _Provider failed" in caplog.text
+    unregister()
+    unregister()  # A second call is harmless.
+    assert current_session_instructions(_conversation()) == "First."
+
+
+async def test_without_a_provider_the_init_message_is_unchanged(register: _Register) -> None:
+    payload = build_runner_session_init_payload(_conversation(), server_version="1.0")
+    envelope = payload[SESSION_INIT_PAYLOAD_KEY]
+    assert isinstance(envelope, dict)
+    # The envelope has every field except session_instructions.
+    assert set(envelope) == set(RunnerSessionInitEnvelope.model_fields) - {"session_instructions"}
+    original = json.dumps(payload)
+
+    assert await with_session_instructions(payload, _conversation()) is payload
+    assert json.dumps(payload) == original
+
+
+def _raise() -> str:
+    raise RuntimeError("provider down")
+
+
+@pytest.mark.parametrize(
+    ("answers", "sent"),
+    [
+        ([_raise], None),
+        ([lambda: None, lambda: " "], ""),
+        ([_raise, lambda: "Project guidance."], None),
+    ],
+    ids=["failed-read-leaves-it", "no-text-clears-it", "failure-beside-text-leaves-it"],
+)
+async def test_reconnect_init_clears_only_on_a_successful_read(
+    answers: list[Callable[[], str | None]],
+    sent: str | None,
+    register: _Register,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With a provider registered, the reconnect init sends "" to clear the runner's text.
+
+    Any failed read leaves the field out, so the runner keeps its last complete text.
+    """
+    from omnigent.runner import session_instructions as runner_instructions
+
+    monkeypatch.setattr(runner_instructions, "_latest", {"conv_instr": "Earlier text."})
+    for answer in answers:
+        register(answer)
+    bodies: list[dict[str, Any]] = []
+    async with _recording_runner(bodies) as runner:
+        await _initializer(_conversation(), runner, monkeypatch)
+
+    [body] = bodies
+    assert body[SESSION_INIT_PAYLOAD_KEY].get("session_instructions", None) == sent
+    assert ("session_instructions" in body[SESSION_INIT_PAYLOAD_KEY]) is (sent is not None)
+    envelope = RunnerSessionInitEnvelope.model_validate(body[SESSION_INIT_PAYLOAD_KEY])
+    runner_instructions.remember_session_instructions("conv_instr", envelope.session_instructions)
+    kept = runner_instructions.latest_session_instructions("conv_instr")
+    assert kept == ("Earlier text." if sent is None else None)
+
+
+def test_old_and_new_runners_parse_either_envelope() -> None:
+    payload = build_runner_session_init_payload(_conversation(), server_version="1.0")
+    envelope: Any = payload[SESSION_INIT_PAYLOAD_KEY]
+    with_text = {**payload, SESSION_INIT_PAYLOAD_KEY: {**envelope, "session_instructions": "T."}}
+    old_runner_envelope = create_model(
+        "OldEnvelope",
+        __config__=RunnerSessionInitEnvelope.model_config,
+        **{
+            name: (field.annotation, field)
+            for name, field in RunnerSessionInitEnvelope.model_fields.items()
+            if name != "session_instructions"
+        },
+    )
+
+    assert old_runner_envelope.model_validate(with_text[SESSION_INIT_PAYLOAD_KEY]).session_id
+    assert parse_runner_session_init_envelope(with_text).session_instructions == "T."  # type: ignore[union-attr]
+    assert parse_runner_session_init_envelope(payload).session_instructions is None  # type: ignore[union-attr]
+
+
+def _recording_runner(bodies: list[dict[str, Any]]) -> httpx.AsyncClient:
+    def record(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            bodies.append(json.loads(request.content))
+        return httpx.Response(201, json={"status": "initialized"})
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(record), base_url="http://runner")
+
+
+async def _ensure_initialized(
+    conv: Conversation, runner: httpx.AsyncClient, monkeypatch: Any
+) -> None:
+    from omnigent.server.routes._sessions.orchestration import _ensure_runner_session_initialized
+
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._publish_runner_recovered_status", AsyncMock()
+    )
+    await _ensure_runner_session_initialized(conv.id, conv, runner, Mock())
+
+
+async def _initializer(conv: Conversation, runner: httpx.AsyncClient, monkeypatch: Any) -> None:
+    from omnigent.server.runner_session_init import RunnerSessionInitializer
+
+    registry = SimpleNamespace(get=lambda _runner_id: SimpleNamespace(generation=1))
+    initializer = RunnerSessionInitializer(registry, server_version="1.0")  # type: ignore[arg-type]
+    await initializer.initialize(conv, runner, timeout=10)
+
+
+async def _bundled_child(conv: Conversation, runner: httpx.AsyncClient, monkeypatch: Any) -> None:
+    from omnigent.server.routes._sessions import helpers
+
+    monkeypatch.setattr(helpers, "_get_runner_client", AsyncMock(return_value=runner))
+    await helpers._notify_runner_of_bundled_child(conv.id, "agent_instr", None, conversation=conv)
+
+
+@pytest.mark.parametrize("registered", [False, True], ids=["no-provider", "provider"])
+@pytest.mark.parametrize("site", [_ensure_initialized, _initializer, _bundled_child])
+async def test_init_call_sites_carry_text_only_with_a_provider(
+    site: Callable[..., Any],
+    registered: bool,
+    register: _Register,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = register(lambda: "Project guidance.") if registered else None
+    bodies: list[dict[str, Any]] = []
+    async with _recording_runner(bodies) as runner:
+        await site(_conversation(), runner, monkeypatch)
+
+    [body] = bodies
+    envelope = body[SESSION_INIT_PAYLOAD_KEY]
+    assert ("session_instructions" in envelope) is registered
+    if provider is not None:
+        assert envelope["session_instructions"] == "Project guidance."
+        # The provider ran on a worker thread, not on the event loop's thread.
+        assert provider.threads and threading.get_ident() not in provider.threads
+
+
+@pytest.mark.parametrize("site", [_ensure_initialized, _initializer, _bundled_child])
+async def test_no_provider_does_no_instructions_work_and_leaves_the_init_unchanged(
+    site: Callable[..., Any], register: _Register, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no provider registered, a launch does no instructions work.
+
+    with_session_instructions awaits nothing, so it finishes on its first step: it
+    starts no thread, takes no store slot and reads nothing. Each init call site then
+    sends its message without a session_instructions field.
+    """
+    assert not has_session_instructions_providers()
+    work: list[str] = []
+
+    def no_thread(*_args: object, **_kwargs: object) -> object:
+        work.append("worker thread")
+        raise AssertionError("no provider is registered, so no thread should start")
+
+    def no_read(_conversation: Conversation) -> tuple[str | None, bool]:
+        work.append("provider read")
+        raise AssertionError("no provider is registered, so nothing should be read")
+
+    monkeypatch.setattr(session_instructions, "asyncio", SimpleNamespace(to_thread=no_thread))
+    monkeypatch.setattr(session_instructions, "_read_providers", no_read)
+
+    payload = build_runner_session_init_payload(_conversation(), server_version="1.0")
+    original = json.dumps(payload)
+    # A semaphore with no free slot would make the call wait if it tried to take one.
+    call = with_session_instructions(payload, _conversation(), store_slots=asyncio.Semaphore(0))
+    with pytest.raises(StopIteration) as finished:
+        call.send(None)
+    assert finished.value.value is payload
+    assert json.dumps(payload) == original
+
+    bodies: list[dict[str, Any]] = []
+    async with _recording_runner(bodies) as runner:
+        await site(_conversation(), runner, monkeypatch)
+
+    [body] = bodies
+    assert "session_instructions" not in body[SESSION_INIT_PAYLOAD_KEY]
+    assert work == []
+
+
+@pytest.mark.parametrize("registered", [False, True], ids=["no-provider", "provider"])
+async def test_create_and_bind_init_messages_carry_text_only_with_a_provider(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    registered: bool,
+    register: _Register,
+) -> None:
+    from omnigent.server.routes import sessions as sessions_module
+
+    provider = register(lambda: "Project guidance.") if registered else None
+    bodies: list[dict[str, Any]] = []
+    monkeypatch.setattr(sessions_module, "_ensure_runner_relay_ready", AsyncMock())
+    monkeypatch.setattr(
+        sessions_module, "_registered_runner_id", lambda _router, raw, *, user_id=None: raw
+    )
+    async with _recording_runner(bodies) as runner:
+        monkeypatch.setattr(sessions_module, "_get_runner_client", AsyncMock(return_value=runner))
+        agent = await create_test_agent(client)
+        created = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+        assert created.status_code == 201, created.text
+        create_notifies = len(bodies)
+        bound = await client.patch(
+            f"/v1/sessions/{created.json()['id']}", json={"runner_id": "runner_bound"}
+        )
+        assert bound.status_code == 200, bound.text
+
+    assert 0 < create_notifies < len(bodies), "create and bind each notify the runner"
+    for body in bodies:
+        envelope = body[SESSION_INIT_PAYLOAD_KEY]
+        assert ("session_instructions" in envelope) is registered
+        if provider is not None:
+            assert envelope["session_instructions"] == "Project guidance."
+    if provider is not None:
+        assert threading.get_ident() not in provider.threads
