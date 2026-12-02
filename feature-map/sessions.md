@@ -1738,6 +1738,35 @@ its discoverability.
   data; **Suggest more** requests hypotheses and the **Add** box adds the person's
   idea. **Pause**, **Resume**, **Stop**, and **Climb further** request state changes,
   including continuing a finished climb. Its template tests cover these actions.
+
+  Experiment runner adds one production A/B test per space: pick a suggested or
+  named change, check flag access and per-variant metrics read-only, and review
+  the sample-size estimate and plan. **Go: approve this plan** saves that exact
+  revision; the first ramp and every later ramp still need task approval.
+  The guardrail stop setting is visible on the plan and running view:
+  **Ask me first** is the default and leaves the flag unchanged on breach until approval;
+  **Stop on its own** must be chosen by the person and approved with Go, and
+  permits only an emergency return to control for the whole approved population.
+  **Turn the flag off** offers a
+  separate inline confirmation that approves only a scope-bound return to control
+  for the whole approved population, including while a revision waits or after
+  Stop. Existing shutdown approvals survive revisions and Stop. Ramps, shipping, merges and deployments
+  still need approved tasks. Missing legacy shutdown-card fields default to the
+  approved scope; explicit mismatches are refused. **Review live targeting**
+  offers a read-only scope-resolution question; a corrected scope still needs
+  Go and a fresh shutdown approval. Adoption retains the approved scope but
+  clears automatic-stop authority until Go. All exposure-increasing approval
+  kinds wait while a shutdown is pending. Go stays disabled while plan feedback has text;
+  send it with Revise or clear it before approving the displayed revision.
+  The space session owns
+  daily metric-check and hourly stall timers; **Pause** and **Stop** cancel both
+  without changing the flag, and **Resume** revalidates before scheduling again.
+  The running view shows paired variant charts with guardrail thresholds,
+  bounded ramp history, Waiting on you, Conversation and the final readout.
+  Its preview and **See an example experiment** use made-up data with controls
+  off. `web/src/spaces/templates/experimentRunnerTemplate.test.ts` covers the
+  revision contract, approval bindings, example mode and controls.
+
   Once a story is built, Data story drops its "How this works" guide. Neither Data
   story nor Where was I has a way back to an earlier look on the page; the space session restores one
   when asked or when a design fails to draw. Their scheduled refreshes (Data story weekly
