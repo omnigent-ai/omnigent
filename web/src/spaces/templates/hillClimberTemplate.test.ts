@@ -973,6 +973,103 @@ describe("hill climber template", () => {
     });
   });
 
+  it("keeps an oversized multibyte answer and sends one at the byte budget", async () => {
+    const { load, requests, writes, ready } = startClimber();
+    const task = { ...WAITING_TASK, status: "needs_input" };
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: CLIMBING }, tasks: { t1: task } });
+    await waitFor(() => expect(button("Send answer")).toBeDefined());
+
+    const params = {
+      task_id: "t1",
+      decision: "answer",
+      text: "",
+      asked_at: "",
+      answer_id: "answer-" + "0".repeat(32),
+      question: "0".repeat(64),
+    };
+    const budget = 8192 - 128;
+    const room = budget - jsonBytes(params);
+    const under = "🙂".repeat(Math.floor(room / 4)) + "x".repeat(room % 4);
+    const over = under + "x";
+    typeInto("#resp-t1", over);
+    button("Send answer")?.click();
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("This is too long to send (1 byte over)"),
+    );
+    expect(requests).toHaveLength(0);
+    expect(writes).toHaveLength(0);
+    expect((document.querySelector("#resp-t1") as HTMLTextAreaElement).value).toBe(over);
+
+    typeInto("#resp-t1", under);
+    button("Send answer")?.click();
+    await waitFor(() => expect(requests).toHaveLength(1));
+    expect((requests[0].params as { text: string }).text).toBe(under);
+    expect(jsonBytes(requests[0].params)).toBe(budget);
+  });
+
+  it.each([
+    { stage: "new", label: "Evaluate feasibility", selector: "#ctx-eval" },
+    { stage: "not_feasible", label: "Re-evaluate", selector: "#ctx-reeval" },
+    { stage: "planned", label: "Revise plan with feedback", selector: "#fb-plan" },
+    { stage: "planned", label: "Go: start climbing", selector: "#fb-plan" },
+  ])("does not send an oversized $label draft", async ({ stage, label, selector }) => {
+    const { load, requests, writes, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: { ...PLANNED, stage } } });
+    await waitFor(() => expect(button(label)).toBeDefined());
+    const draft = "🙂".repeat(2100);
+    typeInto(selector, draft);
+    button(label)?.click();
+    await waitFor(() => expect(document.body.textContent).toContain("This is too long to send"));
+    expect(requests).toHaveLength(0);
+    expect(writes).toHaveLength(0);
+    expect((document.querySelector(selector) as HTMLTextAreaElement).value).toBe(draft);
+  });
+
+  it("rejects feedback above its character schema limit before requesting", async () => {
+    const { load, requests, writes, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: PLANNED } });
+    await waitFor(() => expect(button("Revise plan with feedback")).toBeDefined());
+    typeInto("#fb-plan", "a".repeat(4001));
+    button("Revise plan with feedback")?.click();
+    await waitFor(() => expect(document.body.textContent).toContain("This is too long to send"));
+    expect(requests).toHaveLength(0);
+    expect(writes).toHaveLength(0);
+    expect((document.querySelector("#fb-plan") as HTMLTextAreaElement).value).toHaveLength(4001);
+  });
+
+  it("counts JSON escaping when checking the serialized feedback size", async () => {
+    const { load, requests, writes, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: PLANNED } });
+    await waitFor(() => expect(button("Revise plan with feedback")).toBeDefined());
+    const feedback = '"'.repeat(4000);
+    typeInto("#fb-plan", feedback);
+    button("Revise plan with feedback")?.click();
+    await waitFor(() => expect(document.body.textContent).toContain("This is too long to send"));
+    expect(requests).toHaveLength(0);
+    expect(writes).toHaveLength(0);
+    expect((document.querySelector("#fb-plan") as HTMLTextAreaElement).value).toBe(feedback);
+  });
+
+  it("checks the scan hint's character schema before sending", async () => {
+    const { load, requests, writes, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load();
+    await waitFor(() => expect(button("Scan recent sessions")).toBeDefined());
+    const hint = "a".repeat(501);
+    typeInto("#scan-hint", hint);
+    button("Scan recent sessions")?.click();
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("This is too long to send (1 character over)"),
+    );
+    expect(requests).toHaveLength(0);
+    expect(writes).toHaveLength(0);
+    expect((document.querySelector("#scan-hint") as HTMLInputElement).value).toBe(hint);
+  });
+
   it("sends the SHA-256 digest of the exact legacy question content", async () => {
     const { load, requests, ready } = startClimber();
     const task = {
@@ -1191,7 +1288,7 @@ describe("hill climber template", () => {
       ask: "a".repeat(4000),
       detail: "😀".repeat(3900),
     };
-    const answer = "🙂".repeat(2000);
+    const answer = "🙂".repeat(1900);
     await waitFor(() => expect(ready()).toBe(true));
     await load({ climbs: { c1: CLIMBING }, tasks: { t1: task } });
     await waitFor(() => expect(document.querySelector("#resp-t1")).not.toBeNull());

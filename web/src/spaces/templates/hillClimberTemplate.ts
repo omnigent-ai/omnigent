@@ -366,6 +366,9 @@ const PAGE_SCRIPT = `
   const OPEN = ["pending", "queued", "running", "needs_input"];
   const NEEDS = ["needs_approval", "needs_input", "blocked"];
   const COLLS = ["climbs", "suggestions", "hypotheses", "tasks", "series"];
+  // The host limits serialized action params to 8 KiB; leave 128 bytes of headroom.
+  const ACTION_PARAMS_BUDGET = 8192 - 128;
+  const ACTION_TEXT_FIELDS = { scan_sessions: ["hint", 500], evaluate_climb: ["context", 4000], revise_plan: ["feedback", 4000], start_climb: ["note", 4000], respond_to_task: ["text", 4000] };
   const ui = { demo: false, preview: false, confirm: null, open: {} };
   const pagination = (() => {
     ${SPACE_KIT_HELPERS}
@@ -765,6 +768,15 @@ const PAGE_SCRIPT = `
     const binding = preStart ? originalBinding || preStartBinding(key, theClimb()) : null;
     const targetId = binding && binding.targetId;
     if (preStart && !retrying) params = Object.assign({}, params, { request_id: randomId("request") });
+    const textField = ACTION_TEXT_FIELDS[name];
+    const charsOver = textField && typeof params[textField[0]] === "string" ? Array.from(params[textField[0]]).length - textField[1] : 0;
+    const bytesOver = jsonBytes(params) - ACTION_PARAMS_BUDGET;
+    if (charsOver > 0 || bytesOver > 0) {
+      const count = charsOver > 0 ? charsOver : bytesOver;
+      const unit = charsOver > 0 ? "character" : "byte";
+      errs.set(key, { question, binding, message: "This is too long to send (" + count + " " + unit + (count === 1 ? "" : "s") + " over). Shorten it and try again." });
+      scheduleRender(); return null;
+    }
     const attempt = preStart ? unresolvedRequests.get(key) || { name, params: JSON.stringify(stableParams(params)), requestId: params.request_id || null, startedAt: Date.now(), seen: new Set(actions.keys()), binding } : null;
     busy.add(lock); errs.delete(key); scheduleRender();
     let receipt;
