@@ -1357,6 +1357,15 @@ async def _fetch_native_launch_snapshot(
     return snapshot
 
 
+def _factory_launch_args(snapshot: dict[str, Any], harness: str) -> list[str] | None:
+    """Apply the role policy to launch metadata, including legacy server reads."""
+    from omnigent.factory.role_launch import role_relaunch_args
+
+    return role_relaunch_args(
+        harness, snapshot.get("labels") or {}, snapshot.get("terminal_launch_args")
+    )
+
+
 async def _kiro_native_launch_config(
     *,
     session_id: str,
@@ -1368,7 +1377,7 @@ async def _kiro_native_launch_config(
         session_id=session_id,
         runtime_label="Kiro",
     )
-    terminal_launch_args = snapshot.get("terminal_launch_args")
+    terminal_launch_args = _factory_launch_args(snapshot, "kiro-native")
     if terminal_launch_args is not None and not (
         isinstance(terminal_launch_args, list)
         and all(isinstance(arg, str) for arg in terminal_launch_args)
@@ -1408,6 +1417,7 @@ async def _pi_native_launch_config(
     *,
     session_id: str,
     server_client: httpx.AsyncClient | None,
+    harness: str = "pi-native",
 ) -> _PiNativeLaunchConfig:
     """
     Fetch and validate a session's persisted native-terminal launch config.
@@ -1423,7 +1433,7 @@ async def _pi_native_launch_config(
         session_id=session_id,
         runtime_label="Pi",
     )
-    terminal_launch_args = snapshot.get("terminal_launch_args")
+    terminal_launch_args = _factory_launch_args(snapshot, harness)
     if terminal_launch_args is not None and not (
         isinstance(terminal_launch_args, list)
         and all(isinstance(arg, str) for arg in terminal_launch_args)
@@ -1546,7 +1556,7 @@ async def _codex_native_launch_config(
             session_id=session_id,
             runtime_label="Codex",
         )
-    terminal_launch_args = snapshot.get("terminal_launch_args")
+    terminal_launch_args = _factory_launch_args(snapshot, "codex-native")
     if terminal_launch_args is not None and not (
         isinstance(terminal_launch_args, list)
         and all(isinstance(arg, str) for arg in terminal_launch_args)
@@ -1709,7 +1719,7 @@ async def _opencode_native_launch_config(
         session_id=session_id,
         runtime_label="OpenCode",
     )
-    terminal_launch_args = snapshot.get("terminal_launch_args")
+    terminal_launch_args = _factory_launch_args(snapshot, "opencode-native")
     if terminal_launch_args is not None and not (
         isinstance(terminal_launch_args, list)
         and all(isinstance(arg, str) for arg in terminal_launch_args)
@@ -3494,6 +3504,7 @@ async def _auto_create_cursor_terminal(
     # Shared native-terminal snapshot reader (workspace + terminal_launch_args
     # + model_override), also used by the pi-native launch.
     launch_config = await _pi_native_launch_config(
+        harness="cursor-native",
         session_id=session_id,
         server_client=server_client,
     )
@@ -3779,6 +3790,7 @@ async def _auto_create_goose_terminal(
     # ``_pi_native_launch_config`` is a generic session-snapshot reader
     # (workspace + terminal_launch_args); reused here, not Pi-specific.
     launch_config = await _pi_native_launch_config(
+        harness="goose-native",
         session_id=session_id,
         server_client=server_client,
     )
@@ -3990,6 +4002,7 @@ async def _auto_create_hermes_terminal(
     # ``_pi_native_launch_config`` is a generic session-snapshot reader
     # (workspace + terminal_launch_args); reused here, not Pi-specific.
     launch_config = await _pi_native_launch_config(
+        harness="hermes-native",
         session_id=session_id,
         server_client=server_client,
     )
@@ -4383,6 +4396,7 @@ async def _auto_create_devin_terminal(
     # (workspace + terminal_launch_args + model_override); reused here, not
     # Pi-specific.
     launch_config = await _pi_native_launch_config(
+        harness="devin-native",
         session_id=session_id,
         server_client=server_client,
     )
@@ -4730,6 +4744,7 @@ async def _auto_create_qwen_terminal(
     # ``_pi_native_launch_config`` is a generic session-snapshot reader
     # (workspace + terminal_launch_args); reused here, not Pi-specific.
     launch_config = await _pi_native_launch_config(
+        harness="qwen-native",
         session_id=session_id,
         server_client=server_client,
     )
@@ -5026,6 +5041,7 @@ async def _auto_create_kimi_terminal(
     # ``_pi_native_launch_config`` is a generic session-snapshot reader
     # (workspace + terminal_launch_args); reused here, not Pi-specific.
     launch_config = await _pi_native_launch_config(
+        harness="kimi-native",
         session_id=session_id,
         server_client=server_client,
     )
@@ -7342,7 +7358,7 @@ async def _auto_create_antigravity_terminal(
     # The user's pass-through agy args (e.g. ``--dangerously-skip-permissions``)
     # persisted by the CLI/web launch. Appended verbatim — bypass only happens
     # when the user put the flag here (see the docstring on web-attended perms).
-    raw_launch_args = snapshot.get("terminal_launch_args")
+    raw_launch_args = _factory_launch_args(snapshot, "antigravity-native")
     terminal_launch_args: tuple[str, ...] = ()
     if raw_launch_args is not None:
         if not (
@@ -9441,7 +9457,7 @@ def _claude_launch_metadata_from_envelope(
         turn_routing=routing_class.turn_routing,
         reasoning_effort=snapshot.reasoning_effort,
         model_override=snapshot.model_override,
-        terminal_launch_args=snapshot.terminal_launch_args,
+        terminal_launch_args=_factory_launch_args(snapshot.model_dump(), "claude-native"),
         external_session_id=snapshot.external_session_id,
         fork_source_external_id=(
             fork_source if isinstance(fork_source, str) and fork_source else None
@@ -9466,25 +9482,13 @@ async def _load_legacy_claude_launch_metadata(
         SIDE_CHAT_LABEL_KEY,
     )
 
-    try:
-        response = await server_client.get(
-            f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
-            params=_SESSION_METADATA_PARAMS,
-            timeout=_LAUNCH_CONFIG_FETCH_TIMEOUT_S,
-        )
-    except httpx.HTTPError:
-        _logger.debug(
-            "Could not fetch session launch config for %s; terminal will use Claude's defaults",
-            session_id,
-        )
-        return _ClaudeSessionLaunchMetadata()
-    if response.status_code != 200:
-        return _ClaudeSessionLaunchMetadata()
-
-    snapshot = response.json()
+    # Without metadata we cannot know whether this is a role session.
+    snapshot = await _fetch_native_launch_snapshot(
+        server_client=server_client, session_id=session_id, runtime_label="Claude"
+    )
     effort = snapshot.get("reasoning_effort")
     model_override = snapshot.get("model_override")
-    launch_args = snapshot.get("terminal_launch_args")
+    launch_args = _factory_launch_args(snapshot, "claude-native")
     external_session_id = snapshot.get("external_session_id")
     labels = snapshot.get("labels")
     labels = labels if isinstance(labels, dict) else {}
@@ -9531,7 +9535,7 @@ async def _load_legacy_claude_launch_metadata(
         "model_override_set=%s launch_args_count=%d permission_mode=%s "
         "external_session_id_set=%s",
         session_id,
-        response.status_code,
+        200,
         metadata.reasoning_effort is not None,
         metadata.model_override is not None,
         len(metadata.terminal_launch_args or []),

@@ -310,7 +310,9 @@ async def test_identity_launch_args_and_approval_skipping_modes_are_refused(
         identity_create_fields(overrides, explicit=set())
 
 
-async def test_a_requests_own_launch_args_still_apply(client_for: Any, db_uri: str) -> None:
+async def test_a_requests_own_launch_args_are_refused_for_roles(
+    client_for: Any, db_uri: str
+) -> None:
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     response = await client.post(
@@ -322,8 +324,8 @@ async def test_a_requests_own_launch_args_still_apply(client_for: Any, db_uri: s
         },
         headers=HEADERS,
     )
-    assert response.status_code == 201, response.text
-    assert response.json()["agent_id"] == IDENTITY_AGENT_ID
+    assert response.status_code == 400, response.text
+    assert "launch args" in response.text
 
 
 async def test_a_failed_binding_doesnt_fail_the_create(
@@ -398,7 +400,7 @@ async def test_the_lead_starts_without_a_bypass_mode_or_launch_args_and_override
     client_for: Any, db_uri: str
 ) -> None:
     client = client_for("factory")
-    # The project's own config names a bypass mode and launch args; neither reaches the Lead.
+    # Project launch flags are refused even when identity overrides omit them.
     created = await client.post(
         "/v1/projects",
         json={
@@ -436,13 +438,17 @@ async def test_the_lead_starts_without_a_bypass_mode_or_launch_args_and_override
 
     cleared = await client.patch(lead_url, json={"session_overrides": {}}, headers=HEADERS)
     assert cleared.status_code == 200, cleared.text
+    assert (await _start(client, project_id, "orchestrator")).status_code == 400
+    SqlAlchemyProjectStore(db_uri).update(
+        project_id, user_id=ALICE, config={"agent_id": NATIVE_AGENT_ID}
+    )
     started = await _start(client, project_id, "orchestrator")
     assert started.status_code == 200, started.text
     conversations = SqlAlchemyConversationStore(db_uri)
     session = conversations.get_conversation(started.json()["session_id"])
     assert session is not None and (session.agent_id, session.title) == (NATIVE_AGENT_ID, "Lead")
     assert session.labels[PROJECT_IDENTITY_LABEL_KEY] == LEAD_IDENTITY_UUID
-    assert session.terminal_launch_args is None
+    assert session.terminal_launch_args == ["--permission-mode", "default"]
     assert not [key for key in session.labels if "permission_mode" in key]
 
     # A mode that keeps approval applies, as its harness's own args.
@@ -673,9 +679,11 @@ async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
         for extra in ({}, {"terminal_launch_args": ["--verbose"]}):
             refused = await start_as(sub_agent, HEADERS, **extra)
             assert refused.status_code == 400, (sub_agent, extra, refused.text)
-            assert (
-                f"sub-agent {sub_agent!r}" in refused.text and "skipping approval" in refused.text
-            )
+            if extra:
+                assert "launch args" in refused.text
+            else:
+                assert f"sub-agent {sub_agent!r}" in refused.text
+                assert "skipping approval" in refused.text
     # An agent can't start one through session create at all.
     for sub_agent in SUB_AGENTS:
         chosen = await start_as(sub_agent, agent)
@@ -904,7 +912,7 @@ async def test_an_identity_session_takes_no_mode_from_whoever_starts_it(
 
     # It starts in its harness's default, whatever mode its starter runs in, and where
     # the identity works, not on the agent's own workspace.
-    assert await start() == (None, "/work/reviewer")
+    assert await start() == (["--permission-mode", "default"], "/work/reviewer")
     # With a mode of its own, it runs in that one.
     identities.update_identity(
         project_id,
@@ -1004,9 +1012,11 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
     session = SqlAlchemyConversationStore(db_uri).get_conversation(started.json()["id"])
     assert session is not None and not session.terminal_launch_args
     assert CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY not in session.labels
-    # Launch args that keep approval are still the owner's to set.
-    kept = await client.patch(role, json={"terminal_launch_args": ["--verbose"]}, headers=HEADERS)
-    assert kept.status_code == 200, kept.text
+    # Even flags unrelated to permission modes need an explicit role allowlist.
+    refused = await client.patch(
+        role, json={"terminal_launch_args": ["--verbose"]}, headers=HEADERS
+    )
+    assert refused.status_code == 400, refused.text
 
 
 @pytest.mark.parametrize("features", ["factory", ""], ids=["factory-on", "factory-off"])
@@ -1037,3 +1047,44 @@ async def test_an_ordinary_session_edit_is_unchanged_and_reads_no_factory_table(
     session = SqlAlchemyConversationStore(db_uri).get_conversation(created.json()["id"])
     assert session is not None
     assert session.terminal_launch_args == ["--dangerously-skip-permissions"]
+
+
+@pytest.mark.parametrize("layer", ["project", "identity", "spec"])
+@pytest.mark.parametrize(
+    "flag", ["--yes", "--auto-approve", "--trust-all-tools", "--plugin-dir", "--agents"]
+)
+async def test_role_launch_flags_are_checked_in_each_layer(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, layer: str, flag: str
+) -> None:
+    if layer == "spec":
+        name, executor = AGENT_SPECS[NATIVE_AGENT_ID]
+        monkeypatch.setitem(
+            AGENT_SPECS,
+            NATIVE_AGENT_ID,
+            (name, executor + f"\n    terminal_launch_args: ['{flag}']"),
+        )
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    overrides: dict[str, Any] = {"agent_id": NATIVE_AGENT_ID}
+    if layer == "identity":
+        overrides["terminal_launch_args"] = [flag]
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id, identity_id, actor_user_id=ALICE, session_overrides=overrides
+    )
+    if layer == "project":
+        SqlAlchemyProjectStore(db_uri).update(
+            project_id,
+            user_id=ALICE,
+            config={"agent_id": NATIVE_AGENT_ID, "terminal_launch_args": [flag]},
+        )
+    response = await client.post(
+        "/v1/sessions",
+        json={
+            "project_id": project_id,
+            "project_identity_id": identity_id,
+            "permission_mode": "default",
+        },
+        headers=HEADERS,
+    )
+    assert response.status_code == 400, response.text
+    assert "launch args" in response.text

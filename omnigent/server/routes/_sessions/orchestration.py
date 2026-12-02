@@ -13273,14 +13273,8 @@ async def _create_session_from_existing_agent(
     project_identity_id = project_resolution.project_identity_id
     # Set when another start of the same identity bound its session first.
     taken_by: str | None = None
-    # An identity's session that anyone but the owner in person starts takes the
-    # identity's own settings, never a creator's, automation's or parent's mode.
-    owner_in_person = (
-        created_by_session_id is None
-        and identity_source_session_id is None
-        and not request_from_agent(request)
-    )
-    inherits_modes = project_identity_id is None or owner_in_person
+    # Roles take explicit identity or request modes, never a starter's mode.
+    inherits_modes = project_identity_id is None
     if (
         project_id is None
         and created_by_project_id is not None
@@ -13771,6 +13765,11 @@ async def _create_session_from_existing_agent(
         except ValueError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
 
+    if project_identity_id is not None:
+        from omnigent.factory.role_launch import role_permission_args
+
+        permission_launch_args = role_permission_args(selected_harness, body.permission_mode)
+
     # Git worktree options (optional). Two modes on body.git:
     #  - create (default): make a worktree; it becomes the stored
     #    workspace and its branch is recorded.
@@ -13838,7 +13837,9 @@ async def _create_session_from_existing_agent(
         )
         try:
             validated_launch_args = (
-                _derive_terminal_launch_args_from_spec(sub_spec)
+                _derive_terminal_launch_args_from_spec(
+                    sub_spec, headless_defaults=project_identity_id is None
+                )
                 if sub_spec is not None and _spec_harness(sub_spec) == selected_harness
                 else None
             )
@@ -13989,6 +13990,9 @@ async def _create_session_from_existing_agent(
                 "An identity's session can't start in a mode that skips approval",
                 code=ErrorCode.INVALID_INPUT,
             )
+
+    if project_identity_id is not None and permission_launch_args is not None:
+        validated_launch_args = permission_launch_args
 
     if reasoning_effort is None:
         effort_spec: AgentSpec | None = sub_spec if sub_spec is not None else own_spec

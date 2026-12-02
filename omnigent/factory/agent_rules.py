@@ -74,6 +74,9 @@ def require_agent_keeps_approval(
         )
     except Exception as exc:
         raise _invalid(f"Couldn't read the agent {agent.name!r} to check how it runs") from exc
+    from omnigent.factory.role_launch import require_role_launch_flags
+
+    require_role_launch_flags(spec.executor.config.get("terminal_launch_args"))
     if spec_skips_approval(spec):
         raise _invalid(
             f"The agent {agent.name!r} opts into skipping approval, so {whose} can't run it"
@@ -84,5 +87,6 @@ def require_agent_keeps_approval(
     sub_agent = f"sub-agent {sub_agent_name!r}"
     if sub_spec is None:
         raise _invalid(f"Couldn't find the {sub_agent} of {agent.name!r} to check how it runs")
+    require_role_launch_flags(sub_spec.executor.config.get("terminal_launch_args"))
     if spec_skips_approval(sub_spec):
         raise _invalid(f"The {sub_agent} opts into skipping approval, so {whose} can't run it")

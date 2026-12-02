@@ -121,6 +121,44 @@ async def _run(client: _Client | None, session_id: str = "conv_1") -> Any:
     return await _codex_native_launch_config(session_id=session_id, server_client=client)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("harness", ["claude-native", "codex-native"])
+@pytest.mark.parametrize("forbidden", [False, True])
+async def test_role_relaunch_checks_the_persisted_mode(harness: str, forbidden: bool) -> None:
+    from omnigent.factory.role_launch import role_permission_args
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    args = ["--plugin-dir", "/tmp/plugin"] if forbidden else None
+    client = _Client(
+        _Resp(
+            200,
+            {
+                "labels": {PROJECT_IDENTITY_LABEL_KEY: "reviewer"},
+                "terminal_launch_args": args,
+                "workspace": "/tmp/repo",
+            },
+        )
+    )
+    loader = (
+        _orchestration._load_legacy_claude_launch_metadata
+        if harness == "claude-native"
+        else _codex_native_launch_config
+    )
+    if forbidden:
+        with pytest.raises(OmnigentError, match="launch args"):
+            await loader(server_client=client, session_id="role-session")
+    else:
+        config = await loader(server_client=client, session_id="role-session")
+        assert config.terminal_launch_args == role_permission_args(harness, None)
+
+
+@pytest.mark.asyncio
+async def test_legacy_claude_does_not_launch_without_role_metadata() -> None:
+    client = _Client(_Resp(503, None))
+    with pytest.raises(OmnigentError, match="returned 503"):
+        await _orchestration._load_legacy_claude_launch_metadata(client, "role-session")
+
+
 def _init_payload(snapshot: dict[str, Any]) -> dict[str, Any]:
     """Build current wire metadata with explicit defaults for optional fields."""
     return {

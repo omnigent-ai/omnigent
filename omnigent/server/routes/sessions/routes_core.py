@@ -402,10 +402,10 @@ def _update_skips_approval(body: UpdateSessionRequest) -> bool:
     )
 
 
-async def _require_not_a_factory_role(
-    session_id: str, conversation_store: ConversationStore
+async def _validate_factory_role_edit(
+    session_id: str, conversation_store: ConversationStore, body: UpdateSessionRequest
 ) -> None:
-    """Refuse when *session_id* is a Factory role's session.
+    """Validate a Factory role's permission or launch-argument edit.
 
     A role's session runs with the project owner's credentials, so it never switches to
     a mode that skips approval, even at the owner's request. The server sets the role
@@ -416,10 +416,18 @@ async def _require_not_a_factory_role(
     """
     session = await asyncio.to_thread(conversation_store.get_conversation, session_id)
     if session is not None and PROJECT_IDENTITY_LABEL_KEY in (session.labels or {}):
-        raise OmnigentError(
-            "A Factory role's session can't use a mode that skips approval",
-            code=ErrorCode.INVALID_INPUT,
-        )
+        from omnigent.factory.role_launch import require_role_launch_flags, role_permission_args
+
+        require_role_launch_flags(body.terminal_launch_args)
+        if _update_skips_approval(body):
+            raise OmnigentError(
+                "A Factory role's session can't use a mode that skips approval",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        if body.permission_mode is not None or body.approval_mode is not None:
+            role_permission_args(
+                session.harness_override, body.permission_mode or body.approval_mode
+            )
 
 
 def _without_side_chats(conversations: list[Conversation]) -> list[Conversation]:
@@ -4141,8 +4149,8 @@ def register_core_routes(
         await _require_access(
             user_id, session_id, required_level, permission_store, conversation_store
         )
-        if set_launch_args and _update_skips_approval(body):
-            await _require_not_a_factory_role(session_id, conversation_store)
+        if set_launch_args:
+            await _validate_factory_role_edit(session_id, conversation_store, body)
         # A session shared with edit access must not let collaborators refile,
         # rename, pin or archive the owner's other sessions through agent tools.
         # Only those tools name a calling session, so other PATCHes are unaffected.
