@@ -159,7 +159,10 @@ the header menu), and each place is a separate entry point.
   (`web/src/shell/projectCommands/ProjectActionHost.test.tsx`,
   `web/src/shell/NewProjectButton.test.tsx`).
 - `archive`: archived sessions leave the main list and appear in the archived
-  view, which can be filtered by project and paged. On a server with worktree
+  view (Settings › Archived), which can be searched by title or message text,
+  filtered by project, and paged. A search with no match names the query;
+  clearing it restores the list. A failed load or search shows Retry instead
+  of an empty list. On a server with worktree
   cleanup, archiving a session that has a git worktree first asks whether to
   also delete the worktree (the branch is kept); Remember my choice saves the
   answer, which Settings → Git can change later. Archiving a session whose agent
@@ -194,7 +197,8 @@ the header menu), and each place is a separate entry point.
   interleaved comments and existing attachments; removing a quote keeps its comments.
   Live side chats accept pasted images in every reply text field.
 - `unarchive`: offered on archived rows, in bulk selection, and in the header
-  menu of an archived session. An archived session opened from ⌘K search or a
+  menu of an archived session. Unarchiving a row in Settings › Archived opens
+  the restored session, unless you have moved on before it finishes. An archived session opened from ⌘K search or a
   link also gets its row on the live sidebar views while it is open, outside
   Pinned and project folders, so you can unarchive it from that row. A shared
   session opened from search lists on All and Shared, without Unarchive unless
@@ -210,6 +214,10 @@ the header menu), and each place is a separate entry point.
   on each run that started a session: a run that succeeds while the page is open
   is marked unread, and opening its session from the run row clears it there and
   in the sidebar.
+- `background-work-notifications`: Settings → General → **Wait for background
+  work before notifying** holds a finished turn's notification and unread dot
+  while the session's background work outlives the turn, then delivers them
+  once it ends. Approvals, questions, failures and Mark as unread are not held.
 - `project`: **Move session → Projects** in the sidebar (Add to project in the header) puts a session in a
   project folder from the row menu, the header menu, or the header's folder tag.
   Agents file sessions the same way with `sys_session_update` (see
@@ -420,8 +428,12 @@ the header menu), and each place is a separate entry point.
   it. A gadget's toolbar renames it in place from its name, and has **Comments**
   (where **Address all** sends the open comments to its session), **Share** (only where
   the server offers gadget sharing; the bundled SQL store doesn't yet), and a **⋯** menu with
-  **Gadget details**, **Make a copy** (for a published gadget: a copy the viewer owns, with
-  its data if they check **Copy its data too**) and **Delete gadget**.
+  **Gadget details**, **Create automation** (for viewers who can edit it: New automation
+  opens over the gadget, filled in from the revision's `automation`, or a generic refresh,
+  with the gadget's name and ID added to the prompt), **Make a copy** (for a published
+  gadget: a copy the viewer owns, with its data if they check **Copy its data too**) and
+  **Delete gadget**. A gadget's own `navigation.newAutomation` opens the same dialog in
+  place, whatever `display` it asks for.
   A gadget's collections are shared, or per viewer (`collection_scopes`): in a
   per-viewer collection each viewer, even one who can only view, keeps their own
   records, which no one else sees and a copy never takes.
@@ -592,6 +604,19 @@ session's own menu reads Muted with project; choose Unmute project to undo.
 Sessions outside the project, such as one coordinating it, still notify.
 The item appears only on servers that advertise `project_mute` in `/v1/info`.
 
+**Wait for background work:** Settings → General → Notifications →
+**Wait for background work before notifying** (off by default, saved per
+browser). While it is on, a turn that ends with background work still running
+(the row's grey terminal icon: a background shell, agent or MCP task, or a Codex
+goal) raises no notification, adds nothing to the app badge, and shows that icon
+instead of the unread dot. Once the work ends, the dot appears and, after the
+usual 10-second settle, one notification. Resuming the session, its runner going
+offline, muting or archiving it, or reading it drops the held notification.
+Mark all as read skips a held session, as it skips a running one.
+Sub-agents and async waits already show the session as running, so their parent
+never notifies early. Approvals, questions, failed turns and Mark as unread
+notify or show as before. Turning the setting off releases held notifications.
+
 **Project folder:** right-click its header or open its three-dot menu, then
 choose Rename project. Start typing as soon as the dialog opens. Or double-click
 the folder's name (not its chevron) to edit it in place: Enter or blur saves,
@@ -706,8 +731,14 @@ every sidebar row; the session header never had them. On desktop the row menu's
 Pin item is shown only while the setting is off (mobile always shows it), and
 only for standalone sessions and family representatives.
 
+**Archived settings:** open Settings → Archived sessions, or choose its search
+control from Settings search. Search by title or message text, optionally narrow
+by project, then choose Unarchive to open a restored session. A direct link to
+the search control focuses it. The page is also available in mobile browsers.
+
 **Archived view:** choose Display → Archived sessions in the sidebar filter
-menu, then filter by project.
+menu to show archived sessions in the sidebar. This is separate from the
+searchable list in Settings.
 
 **Sidebar filter menu:** with `sidebar_grouping_ui` on (the default), the funnel on the
 Projects header holds Grouping, Display, Ordering and Show. In
@@ -1120,9 +1151,13 @@ plain `uv run pytest`, which starts a private server for the test.
   covered in `web/src/shell/Sidebar.openSession.test.tsx`. Direct link,
   manually: archive one of your sessions, paste its `/c/<id>` URL into a new
   tab, and expect its row in the sidebar with Unarchive on hover.
-- **`unarchive`, Archived view row and bulk selection:** web unit coverage
-  only. Manually: archive a session, open the archived view, choose Unarchive
-  on the row, and expect the session back in the main list.
+- **`archive`, Archived view search, and `unarchive` from its row:**
+  `tests/e2e_ui/sessions/test_archived_search.py::test_search_finds_an_archived_session_and_unarchives_it`
+  searches Settings › Archived (no match, clear, combined with a project), then
+  unarchives a match and lands in the restored session.
+- **`unarchive`, Archived view bulk selection:** web unit coverage only.
+  Manually: archive two sessions, open the archived view, choose Select, pick
+  both, and choose Unarchive; expect both back in the main list.
 - **`unarchive`, Undo toast:**
   `tests/e2e_ui/sessions/test_sidebar_lifecycle.py::test_sidebar_session_organization_round_trip`
   archives two sessions and restores both to Mine through Undo, including after
@@ -1143,6 +1178,11 @@ plain `uv run pytest`, which starts a private server for the test.
   in `web/src/shell/Sidebar.readStateActions.test.tsx`. Right-click read-state
   actions need a manual check: mark an idle row unread, expect its dot, then
   choose Mark as read and expect it cleared.
+- **`background-work-notifications`:**
+  `tests/e2e_ui/sessions/test_background_work_notifications.py::test_turn_end_waits_for_background_work`
+  posts `external_background_work` reports for the session, the way a native
+  runner does. The setting's persistence is in `web/src/pages/SettingsPage.test.tsx`;
+  release, drop and prompt cases are in `web/src/hooks/useIdleNotifications.test.tsx`.
 - **`unread`, bulk selection:** coverage in
   `web/src/shell/Sidebar.readStateActions.test.tsx`, without a browser test. Select
   idle sessions with at least one unread row, choose Mark as read, and expect
@@ -1676,11 +1716,12 @@ its discoverability.
   from the Gadget page, open it from the sidebar pin (sidebar stays) and from its
   copied link in a new tab (sidebar collapses). The templates' own buttons send
   actions to the gadget's session the same way: Data story's **Find stories in my
-  work** (before a story exists) and **Refresh data**, and the agent-designed views'
-  **Back to the previous look**; `web/src/gadgets/templates/*.test.ts` drive them.
-  Once a story is built, Data story drops its "How this works" guide and shows
-  **Refresh every Monday** (a weekly automation) beside **Refresh data**, to viewers
-  who can run actions.
+  work** (before a story exists) and **Refresh data**; `web/src/gadgets/templates/*.test.ts`
+  drive them. Once a story is built, Data story drops its "How this works" guide. Neither
+  template has a way back to an earlier look on the page; the gadget session restores one
+  when asked or when a design fails to draw. Their scheduled refreshes (Data story weekly
+  on Monday, Where was I daily) come from the gadget's **⋯** → **Create automation**;
+  `web/src/gadgets/ui/GadgetToolbar.test.tsx` covers it.
 
 ## Gotchas
 

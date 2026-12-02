@@ -53,6 +53,7 @@ from omnigent.gadgets.access import (
 from omnigent.gadgets.accounts import DeletedAccountGadgets
 from omnigent.gadgets.actions import (
     validate_actions,
+    validate_automation,
     validate_request,
     validate_session_id,
     validate_update,
@@ -76,6 +77,7 @@ from omnigent.gadgets.progress import (
     derive_ledger_progress,
     session_tree_status,
 )
+from omnigent.server.scheduled.rrule import RRuleValidationError, validate_rrule
 from omnigent.stores.gadget_store import (
     MAX_FILE_BYTES,
     MAX_GADGET_NAME_CHARS,
@@ -326,7 +328,7 @@ def _schema_mismatch(collection: str, error: jsonschema.ValidationError) -> Inva
 
 def _frontend_input(
     body: dict,
-) -> tuple[str, list[str], dict, str | None, list[dict], list[dict]]:
+) -> tuple[str, list[str], dict, str | None, list[dict], list[dict], dict | None]:
     html = body.get("html")
     if not isinstance(html, str) or not html.strip() or len(html.encode()) > MAX_HTML_BYTES:
         raise InvalidInput("Frontend HTML must be non-empty and at most 1 MiB")
@@ -351,7 +353,8 @@ def _frontend_input(
     guide = validate_guide(body.get("guide"))
     constraints = validate_constraints(body.get("constraints"), collections)
     actions = validate_actions(body.get("actions"), _validate_schema)
-    return html, sorted(set(capabilities)), collections, guide, constraints, actions
+    automation = validate_automation(body.get("automation"))
+    return html, sorted(set(capabilities)), collections, guide, constraints, actions, automation
 
 
 COLLECTION_SCOPES = ("shared", "viewer")
@@ -621,6 +624,7 @@ _REVISION_FIELDS = (
     "guide",
     "constraints",
     "actions",
+    "automation",
 )
 MAX_REVISION_EDITS = 32
 
@@ -1371,6 +1375,7 @@ class GadgetService:
                 "collections": revision["collections"],
                 "collection_scopes": revision.get("collection_scopes", {}),
                 "actions": revision.get("actions", []),
+                "automation": revision.get("automation"),
                 "guide": revision.get("guide"),
                 "default_records": {
                     name: len(records)
@@ -1847,7 +1852,9 @@ class GadgetService:
             body = derived
         elif "edits" in body:
             raise InvalidInput("edits need base_revision_id, the revision they change")
-        html, capabilities, collections, guide, constraints, actions = _frontend_input(body)
+        html, capabilities, collections, guide, constraints, actions, automation = _frontend_input(
+            body
+        )
         revision_id = uuid.uuid4().hex
         value: dict[str, Any] = {
             "id": revision_id,
@@ -1863,6 +1870,14 @@ class GadgetService:
             value["constraints"] = constraints
         if actions:
             value["actions"] = actions
+        if automation is not None:
+            # Only on upload, so a stored revision never stops loading over a stricter check.
+            if "schedule" in automation:
+                try:
+                    validate_rrule(automation["schedule"])
+                except RRuleValidationError as exc:
+                    raise InvalidInput(f"automation schedule can't be used: {exc}") from exc
+            value["automation"] = automation
         scopes = _collection_scopes(body.get("collection_scopes"), collections, constraints)
         if scopes:
             value["collection_scopes"] = scopes
@@ -2036,6 +2051,7 @@ class GadgetService:
             "sdk_version": 1,
             "capabilities": sorted(granted),
             "collection_scopes": scopes,
+            "automation": revision.get("automation"),
             "viewer": {
                 "id": self._gadget_user_id(gadget, self.viewer.user_id),
                 "display_name": self._shown_name(),
@@ -2127,6 +2143,7 @@ class GadgetService:
             "guide": revision.get("guide"),
             "constraints": revision.get("constraints", []),
             "actions": revision.get("actions", []),
+            "automation": revision.get("automation"),
         }
 
     def describe(self, app_id: str) -> dict:
@@ -2152,6 +2169,8 @@ class GadgetService:
             "collection_defaults": revision.get("collection_defaults", {}),
             "constraints": revision.get("constraints", []),
             "actions": revision.get("actions", []),
+            # What the gadget menu's Create automation starts from.
+            "automation": revision.get("automation"),
             "next_steps": _NEXT_STEPS_UNPUBLISHED if publication is None else _NEXT_STEPS,
         }
 

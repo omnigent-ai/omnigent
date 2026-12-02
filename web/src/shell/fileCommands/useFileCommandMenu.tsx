@@ -111,7 +111,7 @@ export function FileCommandMenuAt({
 /** Mounted only while the menu is open, so closed rows don't derive their actions. */
 function FileRowMenuItems({ target, opens }: { target: FileCommandTarget; opens?: FileRowOpens }) {
   // The row opens its file itself, so its menu doesn't repeat that.
-  const { commands, run } = useFileCommandsForTarget(target, opens);
+  const { commands, run } = useFileCommandsForTarget(target, { ...opens, shareable: true });
   return commands.map((command) => (
     <FileCommandMenuItem key={command.id} command={command} onRun={run} Item={DropdownMenuItem} />
   ));
