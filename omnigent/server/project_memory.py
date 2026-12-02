@@ -37,12 +37,11 @@ def memory_switch_on(config: dict[str, Any] | None) -> bool:
 
 
 def project_memory_available(app: Any) -> bool:
-    """Whether this deployment can serve project memory: a store, and no ``-memory``."""
-    from omnigent.server.feature_flags import Feature, FeatureFlags
-
-    flags = getattr(app.state, "feature_flags", FeatureFlags())
-    store = getattr(app.state, "memory_store", None)
-    return store is not None and not flags.explicitly_disabled(Feature.MEMORY)
+    """Whether this deployment can serve project memory: it has a memory store."""
+    # HACK: project memory ignores the deployment's ``memory`` flag, even ``-memory``.
+    # A production release should put a deployment-wide memory kill switch back
+    # behind a real setting.
+    return getattr(app.state, "memory_store", None) is not None
 
 
 def project_memory_enabled(app: Any, project: Any) -> bool:

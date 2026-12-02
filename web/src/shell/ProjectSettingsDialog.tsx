@@ -126,7 +126,7 @@ export function ProjectSettingsDialog({
     pinnedAgentIds: [stored?.agent_id, launch?.agentId].filter((id): id is string => id != null),
   });
   const info = useServerInfo();
-  // A deployment's -memory (or an older server) leaves every project's memory off.
+  // A server without a memory store (or an older server) leaves every project's memory off.
   const memoryKilled = info !== "loading" && info.project_memory !== true;
   // Sandbox is only a real default when the server can provision managed
   // sandbox hosts — mirror the composer's gate so we don't offer a target that

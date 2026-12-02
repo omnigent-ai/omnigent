@@ -15,8 +15,9 @@ Project memory and personal memory are switched separately:
   memory review*, off until turned on, and only while agent memory is on). Turning it
   off keeps every memory; they come back when it's turned on again. While it's off the
   project's sessions get no memory tools and no startup note, the branch route
-  refuses, and its branches are left alone. `OMNIGENT_FEATURES=-memory` turns memory
-  off for every project on the server; the switch then shows as disabled.
+  refuses, and its branches are left alone. For now project memory ignores
+  `OMNIGENT_FEATURES`, even `-memory`; a production release should restore a
+  server-wide kill switch behind a setting.
 - **Personal memory**, a user's own memory outside projects, is off by default and on
   for a server with `OMNIGENT_FEATURES=memory`. While it is off, sessions outside
   projects get no memory tools and no startup note.

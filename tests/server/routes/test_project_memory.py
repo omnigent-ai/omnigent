@@ -463,7 +463,6 @@ async def test_each_project_can_turn_its_own_agent_memory_off(
         memory_store=SqlAlchemyMemoryStore(db_uri),
         feature_flags=resolve_feature_flags({FEATURES_ENV_VAR: features} if features else {}),
     )
-    killed = features == "-memory"
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
@@ -506,25 +505,11 @@ async def test_each_project_can_turn_its_own_agent_memory_off(
             return bundle.headers[MEMORY_HEADER], bundle.headers[PROJECT_MEMORY_HEADER]
 
         info = (await client.get("/v1/info")).json()
-        assert (info["memory"], info["project_memory"]) == (personal, not killed)
+        # Project memory ignores the deployment flag, even -memory.
+        assert (info["memory"], info["project_memory"]) == (personal, True)
         # Personal memory keeps the deployment flag.
         mine = await client.get("/v1/memory/entries", headers=_as_user(ALICE))
         assert mine.status_code == (200 if personal else 404)
-        if killed:
-            # The deployment's -memory turns memory off for every project, whatever its
-            # switch: the memory routes are gone, and branching and the tools with them.
-            assert (await write(pm_agent)).status_code == 404
-            assert (
-                await client.get(f"{base}/entries", headers=_as_user(ALICE))
-            ).status_code == 404
-            branched = await client.post(
-                f"{identities}/{pm['id']}/branches", json={}, headers=_as_user(ALICE)
-            )
-            assert branched.status_code == 403
-            assert await tool_headers() == ("0", "0")
-            assert (await switch(True)).status_code == 200
-            assert (await write(pm_agent)).status_code == 404
-            return
 
         # On by default, for a project that never touched the switch.
         assert (await write(pm_agent)).status_code == 200
