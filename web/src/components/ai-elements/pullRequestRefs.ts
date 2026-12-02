@@ -20,8 +20,7 @@ export interface PullRequestRef {
 
 // Unicode letters, digits and marks on either side block a reference, as does an
 // extension (`#4242.md`); Han, kana and Hangul may border one outside a path segment.
-// Owners may hold `_`, as managed users' logins do. A captured prefix replaces lookbehind for
-// Safari < 16.4.
+// A captured prefix replaces lookbehind for Safari < 16.4.
 const UNSPACED_SCRIPT = "\\p{scx=Han}\\p{scx=Hiragana}\\p{scx=Katakana}\\p{scx=Hangul}";
 // `PR 12`, `pull requests 12, 34 and 56`, within one line. A number after the word must
 // stand alone: `PR 1.5`, `PR 1,234`, `PR 12/7` and `PR 12-3` stay text.
@@ -47,8 +46,9 @@ const WORD_REF_HREF_NUMBER = /^pr-(\d+)$/;
 const UNSPACED_CHAR = new RegExp(`^[${UNSPACED_SCRIPT}]$`, "u");
 const PATH_SEPARATOR = /[/\\]/;
 const PULL_REQUEST_NUMBER = /^[1-9]\d{0,9}$/;
-// GitHub owners can't end in `-`; a managed user's login ends in `_` and its enterprise's code.
-const GITHUB_OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,37}[A-Za-z0-9])?$/;
+// GitHub owners can't end in `-`. A managed user's login adds one `_` and its enterprise's short
+// code, as in `name_corp`; nothing tells that from a name like `my_pkg`, which links too.
+const GITHUB_OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:_[A-Za-z0-9]+)?$/;
 const GITHUB_REPO = /^[A-Za-z0-9._-]{1,100}$/;
 // `docs/setup.md#3` and `assets/logo.png#3` are file paths; an extensionless `src/foo#12`
 // still links. This also leaves dotted repos like `vercel/next.js#1` as text; a wrong link

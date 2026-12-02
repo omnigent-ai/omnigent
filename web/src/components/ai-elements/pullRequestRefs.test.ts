@@ -71,6 +71,8 @@ describe("splitPullRequestRefs", () => {
     ["name_corp/app#12", [`${PULL_REQUEST_REF_HREF_PREFIX}name_corp/app/12`]],
     ["octo-user_acme/app#2", [`${PULL_REQUEST_REF_HREF_PREFIX}octo-user_acme/app/2`]],
     ["See name_corp/app#12.", [`${PULL_REQUEST_REF_HREF_PREFIX}name_corp/app/12`]],
+    // Accepted: a name with one `_` reads the same as a managed user's login.
+    ["my_pkg/utils#12", [`${PULL_REQUEST_REF_HREF_PREFIX}my_pkg/utils/12`]],
     // Accepted: an all-digit hex color reads the same as a PR number.
     ["#123456", [`${PULL_REQUEST_REF_HREF_PREFIX}123456`]],
     ["Fixed in #1234", [`${PULL_REQUEST_REF_HREF_PREFIX}1234`]],
@@ -154,9 +156,12 @@ describe("splitPullRequestRefs", () => {
     "feature/login#12",
     "docs/README#3",
     "acme-/app#12",
-    // An owner can't start or end with `_`.
+    // A managed user's login has one `_`, between a name and a short code.
     "acme_/app#12",
     "_acme/app#12",
+    "a_b_c/app#1",
+    "a__b/c#1",
+    "acme-_corp/app#12",
     // Emails and paths through an underscored name stay text.
     "name_corp@example.com#12",
     "name_corp@example.com/app#12",
@@ -415,6 +420,7 @@ describe("parsePullRequestRefHref", () => {
       `${PULL_REQUEST_REF_HREF_PREFIX}pr-`,
       `${PULL_REQUEST_REF_HREF_PREFIX}name_/app/12`,
       `${PULL_REQUEST_REF_HREF_PREFIX}_name/app/12`,
+      `${PULL_REQUEST_REF_HREF_PREFIX}a_b_c/app/12`,
       "https://github.com/acme/app/pull/12",
       // A hand-written fragment can't forge a parked reference.
       "#omnigent-pr-1234",
@@ -450,6 +456,8 @@ describe("linkedPullRequestUrl", () => {
       prs: [
         linked("https://github.com/acme/app/pull/4242"),
         linked("https://github.com/other/lib/pull/14971", "created"),
+        // A managed user's repository.
+        linked("https://github.com/name_corp/app/pull/12"),
       ],
     });
     expect(pullRequestRefUrl({ repo: null, number: "4242" }, session)).toBe(
@@ -459,10 +467,6 @@ describe("linkedPullRequestUrl", () => {
     expect(pullRequestRefUrl({ repo: null, number: "14971" }, session)).toBe(
       "https://github.com/other/lib/pull/14971",
     );
-  });
-
-  it("links a bare number to a linked PR in a managed user's repository", () => {
-    const session = info({ prs: [linked("https://github.com/name_corp/app/pull/12")] });
     expect(pullRequestRefUrl({ repo: null, number: "12" }, session)).toBe(
       "https://github.com/name_corp/app/pull/12",
     );
