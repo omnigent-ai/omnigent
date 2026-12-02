@@ -2226,6 +2226,7 @@ def create_scheduled_tasks_router(
         task = _require_owned(scheduled_task_id, owner_id)
         _refuse_timer(task)
         await require_automation_scope(request, task.session_id)
+        authorized_session = task.session_id if agent_scope_enabled(request) else None
         if getattr(request.app.state, "scheduled_task_dispatch_enabled", False):
             scheduler = _scheduler(request)
             if scheduler is None:
@@ -2233,7 +2234,11 @@ def create_scheduled_tasks_router(
                     "scheduled task scheduler is not running",
                     code=ErrorCode.RUNNER_UNAVAILABLE,
                 )
-            run = await scheduler.run_now(task)
+            run = (
+                await scheduler.run_now(task, authorized_session_id=authorized_session)
+                if authorized_session
+                else await scheduler.run_now(task)
+            )
             if run is None:
                 raise OmnigentError("Scheduled task not found", code=ErrorCode.NOT_FOUND)
             return {"triggered": True, "id": task.id, "run_id": run.id}
@@ -2243,7 +2248,11 @@ def create_scheduled_tasks_router(
                 "scheduled task scheduler is not running",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             )
-        started = await run_now(task.workspace_id, task.id)
+        started = (
+            await run_now(task.workspace_id, task.id, authorized_session_id=authorized_session)
+            if authorized_session
+            else await run_now(task.workspace_id, task.id)
+        )
         if not started:
             # The row exists (we just loaded it) and paused is allowed, so the
             # only skip reason is an already-in-flight fire for this task.
