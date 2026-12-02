@@ -67,6 +67,9 @@ _COLUMNS: dict[str, list[tuple[str, str, bool]]] = {
         ("next_event_position", "INTEGER", False),
         ("created_at", "BIGINT", False),
         ("updated_at", "BIGINT", False),
+        ("owner_id", "VARCHAR(256)", True),
+        ("assignee_id", "BINARY(16)", True),
+        ("kind", "VARCHAR(64)", True),
     ],
     "project_ticket_events": [
         ("workspace_id", "BIGINT", False),
@@ -123,6 +126,30 @@ _INDEXES = {
     "project_tickets": {
         "ix_project_tickets_created": ["workspace_id", "project_id", "created_at", "id"],
         "ix_project_tickets_stage": ["workspace_id", "project_id", "stage_id", "created_at", "id"],
+        "ix_project_tickets_owner": [
+            "workspace_id",
+            "project_id",
+            "owner_id",
+            "stage_id",
+            "created_at",
+            "id",
+        ],
+        "ix_project_tickets_assignee": [
+            "workspace_id",
+            "project_id",
+            "assignee_id",
+            "stage_id",
+            "created_at",
+            "id",
+        ],
+        "ix_project_tickets_kind": [
+            "workspace_id",
+            "project_id",
+            "kind",
+            "stage_id",
+            "created_at",
+            "id",
+        ],
     },
     "project_ticket_events": {
         "ix_project_ticket_events_position": [
@@ -274,6 +301,8 @@ def test_ticket_rows_are_unique_and_bounded(db_engine: Engine) -> None:
         conn.execute(_ticket(tickets))
     oversized_values: list[dict[str, object]] = [
         {"stage_id": "s" * 257},
+        {"owner_id": "😀" * 257},
+        {"kind": "😀" * 65},
         {"comment_count": "not-a-number"},
     ]
     if db_engine.dialect.name not in ("postgresql", "cockroachdb"):
@@ -282,6 +311,7 @@ def test_ticket_rows_are_unique_and_bounded(db_engine: Engine) -> None:
             {"description": b"x" * 16_384},
             {"related_ids": b"x" * 1_025},
             {"id": b"x" * 17},
+            {"assignee_id": b"x" * 17},
         ]
     for oversized in oversized_values:
         with pytest.raises(DBAPIError), db_engine.begin() as conn:
