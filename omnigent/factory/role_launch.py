@@ -17,6 +17,8 @@ from omnigent.stores.conversation_store import (
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
 )
 
+ROLE_CONTINUATION_SOURCE_LABEL_KEY = "omnigent.role_continuation_source"
+
 # User pass-through flags need an explicit policy before roles can accept them.
 ROLE_LAUNCH_FLAGS: frozenset[str] = frozenset()
 _DEFAULT_MODES = {"claude-native": "default", "codex-native": "ask-for-approval"}

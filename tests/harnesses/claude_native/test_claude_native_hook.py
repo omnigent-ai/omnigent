@@ -325,7 +325,12 @@ def test_clear_session_start_hook_rotates_before_printing_conversation_url(
                     "id": "conv_old",
                     "agent_id": "ag_claude",
                     "runner_id": "runner_one",
-                    "labels": {"omnigent.claude_native.bridge_id": "bridge_shared"},
+                    "labels": {
+                        "omnigent.claude_native.bridge_id": "bridge_shared",
+                        "omnigent.project_identity_id": "identity_role",
+                        "omnigent.role_approval_required": "1",
+                        "omnigent.role_continuation_source": "conv_old",
+                    },
                     "title": "Fix login flow",
                     "project_id": "proj_alpha",
                 },
@@ -407,7 +412,12 @@ def test_clear_session_start_hook_rotates_before_printing_conversation_url(
             "http://127.0.0.1:8787/v1/sessions",
             {
                 "agent_id": "ag_claude",
-                "labels": {"omnigent.claude_native.bridge_id": "bridge_shared"},
+                "labels": {
+                    "omnigent.claude_native.bridge_id": "bridge_shared",
+                    "omnigent.project_identity_id": "identity_role",
+                    "omnigent.role_approval_required": "1",
+                    "omnigent.role_continuation_source": "conv_old",
+                },
                 "title": "Fix login flow",
                 "project_id": "proj_alpha",
                 "workspace": None,

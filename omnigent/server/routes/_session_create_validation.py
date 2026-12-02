@@ -28,6 +28,7 @@ from omnigent.stores.project_store import ProjectStore
 from omnigent.util.reasoning_effort import EFFORT_VALUES, validate_effort
 
 if TYPE_CHECKING:
+    from omnigent.entities import Conversation
     from omnigent.factory.runtime import FactoryRuntime
 
 _logger = logging.getLogger(__name__)
@@ -192,6 +193,82 @@ async def resolve_project_session_create(
         project_identity_id=identity_id,
         project_identity_active_session_id=identity_active,
     )
+
+
+async def authorize_role_continuation(
+    request: Any,
+    body: Any,
+    *,
+    user_id: str | None,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+) -> Conversation | None:
+    """Resolve a copied native snapshot against its owned, stored predecessor."""
+    from omnigent.factory.role_launch import (
+        ROLE_CONTINUATION_SOURCE_LABEL_KEY,
+        role_requires_approval,
+    )
+    from omnigent.runner.identity import (
+        ORCHESTRATION_SOURCE_HEADER,
+        RUNNER_TUNNEL_TOKEN_HEADER,
+        token_bound_runner_id,
+    )
+    from omnigent.server.session_orchestration import require_owned_session
+    from omnigent.stores.conversation_store import (
+        CREATED_BY_SESSION_LABEL_KEY,
+        PROJECT_IDENTITY_LABEL_KEY,
+        PROJECT_IDENTITY_PENDING_LABEL_KEY,
+        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    )
+
+    source_id = body.labels.pop(ROLE_CONTINUATION_SOURCE_LABEL_KEY, None)
+    if source_id is None:
+        return None
+    if permission_store is not None and user_id is not None:
+        source = await asyncio.to_thread(
+            require_owned_session, source_id, user_id, conversation_store, permission_store
+        )
+    else:
+        source = await asyncio.to_thread(conversation_store.get_conversation, source_id)
+    if source is None or not role_requires_approval(source.labels):
+        raise OmnigentError("Role continuation source is unavailable", code=ErrorCode.NOT_FOUND)
+    token = request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
+    if ORCHESTRATION_SOURCE_HEADER in request.headers or (
+        token is not None
+        and (not source.runner_id or token_bound_runner_id(token) != source.runner_id)
+    ):
+        raise OmnigentError(
+            "Role continuation requires its bound runner", code=ErrorCode.FORBIDDEN
+        )
+    # The legacy native create has only these fields; placement is transferred later.
+    if body.model_fields_set - {"agent_id", "labels", "title", "project_id", "workspace", "git"}:
+        raise OmnigentError(
+            "Role continuation cannot change launch settings", code=ErrorCode.INVALID_INPUT
+        )
+    if (
+        body.agent_id != source.agent_id
+        or body.project_id not in (None, source.project_id)
+        or body.workspace is not None
+        or body.git is not None
+        or PROJECT_IDENTITY_PENDING_LABEL_KEY in source.labels
+    ):
+        raise OmnigentError(
+            "Role continuation must retain its source", code=ErrorCode.INVALID_INPUT
+        )
+    for key in (
+        PROJECT_IDENTITY_LABEL_KEY,
+        PROJECT_IDENTITY_PENDING_LABEL_KEY,
+        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+        CREATED_BY_SESSION_LABEL_KEY,
+    ):
+        if key in body.labels:
+            if body.labels[key] != source.labels.get(key):
+                raise OmnigentError(
+                    "Role continuation labels do not match its source",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            del body.labels[key]
+    return source
 
 
 def _saved_managed_repository(config: dict[str, Any]) -> str | None:

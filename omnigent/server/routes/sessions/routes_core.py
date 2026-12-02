@@ -2958,6 +2958,14 @@ def register_core_routes(
             request=request,
         )
         snapshot.side_chat_allowed = side_chat_ok
+        from omnigent.factory.role_launch import (
+            ROLE_CONTINUATION_SOURCE_LABEL_KEY,
+            role_requires_approval,
+        )
+
+        if role_requires_approval(conv.labels):
+            # Installed native clients copy snapshot labels when rotating on /clear.
+            snapshot.labels[ROLE_CONTINUATION_SOURCE_LABEL_KEY] = conv.id
         # The session list also reads the stored pending count, which stays stale
         # when a prompt is resolved on a replica that never recorded it.
         tunnel_registry = getattr(request.app.state, "tunnel_registry", None)

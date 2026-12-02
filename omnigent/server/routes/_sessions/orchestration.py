@@ -13268,6 +13268,7 @@ async def _create_session_from_existing_agent(
     """
     from omnigent.server.routes._session_create_validation import (
         IdentitySessionTaken,
+        authorize_role_continuation,
         resolve_project_session_create,
         server_sandbox_providers,
     )
@@ -13285,6 +13286,27 @@ async def _create_session_from_existing_agent(
             permission_store=getattr(request.app.state, "permission_store", None),
         )
 
+    continuation = await authorize_role_continuation(
+        request,
+        body,
+        user_id=user_id,
+        conversation_store=conversation_store,
+        permission_store=permission_store,
+    )
+    if continuation is not None:
+        continuation_harness = await asyncio.to_thread(
+            _resolve_harness, continuation, agent_store=agent_store, agent_cache=agent_cache
+        )
+        if continuation_harness not in ("claude-native", "codex-native"):
+            raise OmnigentError(
+                "Only native role sessions can continue this way", code=ErrorCode.INVALID_INPUT
+            )
+        body = body.model_copy(
+            update={
+                "sub_agent_name": continuation.sub_agent_name,
+                "harness_override": continuation.harness_override,
+            }
+        )
     factory = getattr(request.app.state, "factory", None)
     project_resolution = await resolve_project_session_create(
         body=body,
@@ -13299,6 +13321,18 @@ async def _create_session_from_existing_agent(
     body = project_resolution.body
     project_id = project_resolution.project_id
     project_identity_id = project_resolution.project_identity_id
+    identity_expected = project_resolution.project_identity_active_session_id
+    if continuation is not None and project_id is not None and factory is not None:
+        project_identity_id = continuation.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+        identity_expected = continuation.id
+        if project_identity_id is not None:
+            identity = await asyncio.to_thread(
+                factory.identities.get_identity, project_id, project_identity_id
+            )
+            if identity is None or identity.active_session_id != continuation.id:
+                raise OmnigentError(
+                    "Role continuation source is no longer active", code=ErrorCode.CONFLICT
+                )
     # Set when another start of the same identity bound its session first.
     taken_by: str | None = None
     if (
@@ -13439,7 +13473,7 @@ async def _create_session_from_existing_agent(
     )
     approval_required = project_identity_id is not None or any(
         session is not None and role_requires_approval(session.labels)
-        for session in (_parent_for_routing, created_by)
+        for session in (_parent_for_routing, created_by, continuation)
     )
     inherits_modes = not approval_required
     if approval_required:
@@ -14038,8 +14072,12 @@ async def _create_session_from_existing_agent(
 
         validated_launch_args = role_relaunch_args(
             selected_harness,
-            {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"},
-            validated_launch_args,
+            continuation.labels
+            if continuation is not None
+            else {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"},
+            continuation.terminal_launch_args
+            if continuation is not None
+            else validated_launch_args,
         )
 
     if reasoning_effort is None:
@@ -14065,6 +14103,10 @@ async def _create_session_from_existing_agent(
     if project_identity_id is not None:
         initial_labels[PROJECT_IDENTITY_LABEL_KEY] = project_identity_id
         initial_labels[PROJECT_IDENTITY_PENDING_LABEL_KEY] = "1"
+    if continuation is not None and CREATED_BY_SESSION_LABEL_KEY in continuation.labels:
+        initial_labels[CREATED_BY_SESSION_LABEL_KEY] = continuation.labels[
+            CREATED_BY_SESSION_LABEL_KEY
+        ]
     if created_by_session_id is not None:
         initial_labels[CREATED_BY_SESSION_LABEL_KEY] = created_by_session_id
     if launched_by_scheduled_task_id is not None:
@@ -14213,9 +14255,13 @@ async def _create_session_from_existing_agent(
                     project_id,
                     project_identity_id,
                     conv.id,
-                    expected=project_resolution.project_identity_active_session_id,
+                    expected=identity_expected,
                 )
                 if not bound:
+                    if continuation is not None:
+                        raise OmnigentError(
+                            "Role continuation source is no longer active", code=ErrorCode.CONFLICT
+                        )
                     identity = await asyncio.to_thread(
                         factory.identities.get_identity, project_id, project_identity_id
                     )
