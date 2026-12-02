@@ -7,6 +7,7 @@ import pytest
 from omnigent.errors import OmnigentError
 from omnigent.factory.role_launch import (
     require_role_launch_flags,
+    role_codex_report_args,
     role_permission_args,
     role_relaunch_args,
 )
@@ -60,6 +61,13 @@ def test_sdk_has_no_native_flags() -> None:
     assert role_permission_args("claude-sdk", "acceptEdits") is None
 
 
+def test_custom_codex_profiles_are_not_assumed_safe() -> None:
+    with pytest.raises(OmnigentError, match="launch args"):
+        role_codex_report_args(
+            ROLE, ["-c", 'default_permissions="custom"', "-c", 'approval_policy="on-request"']
+        )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("harness", ["claude-native", "codex-native"])
 async def test_rejected_permission_reports_write_nothing(harness: str) -> None:
@@ -106,8 +114,21 @@ async def test_rejected_permission_reports_write_nothing(harness: str) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["ask-for-approval", "approve-for-me", "read-only", None])
-async def test_codex_reports_persist_explicit_role_permissions(mode: str | None) -> None:
+@pytest.mark.parametrize(
+    "mode,profile",
+    [
+        ("ask-for-approval", False),
+        ("approve-for-me", False),
+        ("read-only", False),
+        (None, False),
+        ("ask-for-approval", True),
+        ("approve-for-me", True),
+        (None, True),
+    ],
+)
+async def test_codex_reports_persist_explicit_role_permissions(
+    mode: str | None, profile: bool
+) -> None:
     from omnigent.entities.conversation import Conversation
     from omnigent.harnesses.codex_native.forwarder import _codex_terminal_launch_args_from_settings
     from omnigent.server.routes._sessions.helpers import (
@@ -121,6 +142,8 @@ async def test_codex_reports_persist_explicit_role_permissions(mode: str | None)
     }
     if mode in {"ask-for-approval", "approve-for-me"}:
         settings["approvalsReviewer"] = "user" if mode == "ask-for-approval" else "auto_review"
+    if profile:
+        settings["activePermissionProfile"] = {"id": ":workspace", "extends": None}
     report = _codex_terminal_launch_args_from_settings(settings)
     session = Conversation(
         id="role-session",
