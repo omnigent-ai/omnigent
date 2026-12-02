@@ -107,10 +107,12 @@ class SqlAlchemyFactorySettingsStore:
         Turning ``enabled`` on also creates the project's Lead when it has none, in the
         same transaction. Without a Lead, this first enable replaces the namespace
         with the supplied keys, discarding settings accepted by an older server.
+        Other settings writes require an existing Lead.
 
         :returns: The updated project, or ``None`` when it doesn't exist.
         :raises OmnigentError: ``FORBIDDEN`` for an owner-only setting changed by anyone
-            else; ``INVALID_INPUT`` for a non-boolean ``enabled`` or an oversized config.
+            else; ``INVALID_INPUT`` for a non-boolean ``enabled`` or an oversized config;
+            ``CONFLICT`` for a settings write before the first enable.
         """
         enabled = changes.get("enabled")
         if enabled is not None and not isinstance(enabled, bool):
@@ -135,14 +137,15 @@ class SqlAlchemyFactorySettingsStore:
                 )
             config = decode_config(row.config)
             settings = factory_settings(config)
-            if (
-                enabled is True
-                and session.get(
-                    SqlProjectIdentity,
-                    (current_workspace_id(), project_id, LEAD_IDENTITY_UUID),
-                )
-                is None
-            ):
+            lead = session.get(
+                SqlProjectIdentity, (current_workspace_id(), project_id, LEAD_IDENTITY_UUID)
+            )
+            if lead is None:
+                if enabled is not True:
+                    raise OmnigentError(
+                        "Turn Factory on for the project before changing its Factory settings.",
+                        code=ErrorCode.CONFLICT,
+                    )
                 # Discard keys an older server could have accepted before owner opt-in.
                 settings = {}
             for key, value in changes.items():

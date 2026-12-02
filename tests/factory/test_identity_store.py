@@ -30,7 +30,7 @@ PLACEMENT_AND_TOOL_OVERRIDES: dict[str, Any] = {
     "agent_id": "agent-1",
     "harness": "claude-native",
     "permission_mode": "plan",
-    "terminal_launch_args": ["--verbose"],
+    "terminal_launch_args": [],
     "host_id": "host-1",
     "workspace": "/srv/board",
     "base_branch": "release",
@@ -43,6 +43,51 @@ MANAGER_OVERRIDES: dict[str, Any] = {
     "cost_control": {"max_usd": 5},
     "subagent_routing": {"default": "m1"},
 }
+
+
+NONEMPTY_LAUNCH_ARGS = (
+    ["-a", "never"],
+    ["-a=never"],
+    ["-c", 'approval_policy="never"'],
+    ["--permission-mode", "bypassPermissions"],
+    ["--dangerously-skip-permissions"],
+    ["--permission-mode=bypassPermissions"],
+    ["--permission-mode", "dontAsk"],
+    ["--yolo"],
+    ["--ask-for-approval=never"],
+    ["--dangerously-bypass-approvals-and-sandbox"],
+    ["--permission-mode", "dangerous"],
+    ["--verbose"],
+)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"icon": "x"},
+        {"factory": {}},
+        {"model": ""},
+        {"use_worktree": "yes"},
+        {"terminal_launch_args": "--verbose"},
+        {"terminal_launch_args": None},
+        {"cost_control": None},
+        {"permission_mode": "bypassPermissions"},
+        {"mcp_services": "x" * 9_000},
+        *({"terminal_launch_args": args} for args in NONEMPTY_LAUNCH_ARGS),
+        *(
+            {"permission_mode": "plan", "terminal_launch_args": args}
+            for args in NONEMPTY_LAUNCH_ARGS
+        ),
+    ],
+)
+def test_override_validator_refuses_invalid_values(overrides: dict[str, Any]) -> None:
+    _refused(ErrorCode.INVALID_INPUT, identity_store._overrides, overrides)
+
+
+@pytest.mark.parametrize("overrides", [{}, {"terminal_launch_args": []}])
+def test_override_validator_accepts_no_launch_arguments(overrides: dict[str, Any]) -> None:
+    stored = identity_store._overrides(overrides)
+    assert identity_store._stored_overrides(stored) == overrides
 
 
 @pytest.fixture
@@ -169,68 +214,35 @@ def test_identities_have_unique_names_and_a_bounded_count(
 def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_owner(
     store: SqlAlchemyProjectIdentityStore, project: str
 ) -> None:
-    safe = {"permission_mode": "plan", "terminal_launch_args": ["--verbose"]}
+    safe = {"permission_mode": "plan", "terminal_launch_args": []}
     existing = store.create_identity(
-        project, actor_user_id=OWNER, name="Safe arguments", session_overrides=safe
+        project, actor_user_id=OWNER, name="Empty arguments", session_overrides=safe
     )
     assert existing.session_overrides == safe
-    for args in (
-        ["--permission-mode", "bypassPermissions"],
-        ["--dangerously-skip-permissions"],
-        ["--permission-mode=bypassPermissions"],
-        ["--permission-mode", "dontAsk"],
-        ["--yolo"],
-        ["--ask-for-approval=never"],
-        ["--dangerously-bypass-approvals-and-sandbox"],
-        ["--permission-mode", "dangerous"],
-    ):
-        for overrides in (
-            {"terminal_launch_args": args},
-            {"permission_mode": "plan", "terminal_launch_args": args},
-        ):
-            _refused(
-                ErrorCode.INVALID_INPUT,
-                store.create_identity,
-                project,
-                actor_user_id=OWNER,
-                name="Bypass arguments",
-                session_overrides=overrides,
-            )
-            _refused(
-                ErrorCode.INVALID_INPUT,
-                store.update_identity,
-                project,
-                existing.id,
-                actor_user_id=OWNER,
-                session_overrides=overrides,
-            )
-            assert store.get_identity(project, existing.id) == existing
-    replaced = store.update_identity(
-        project,
-        existing.id,
-        actor_user_id=OWNER,
-        session_overrides={**safe, "terminal_launch_args": ["--permission-mode=plan"]},
-    )
-    assert replaced is not None
-    assert replaced.session_overrides["terminal_launch_args"] == ["--permission-mode=plan"]
-    for overrides in (
-        {"icon": "x"},
-        {"factory": {}},
-        {"model": ""},
-        {"use_worktree": "yes"},
-        {"terminal_launch_args": "--verbose"},
-        {"cost_control": None},
-        {"permission_mode": "bypassPermissions"},
-        {"mcp_services": os.urandom(5_000).hex()},
-    ):
+    # Keep persistence checks here; the full invalid-value matrix is tested without a DB.
+    for args in NONEMPTY_LAUNCH_ARGS:
+        overrides = {"permission_mode": "plan", "terminal_launch_args": args}
         _refused(
             ErrorCode.INVALID_INPUT,
             store.create_identity,
             project,
             actor_user_id=OWNER,
-            name="Bad",
+            name="Nonempty arguments",
             session_overrides=overrides,
         )
+        _refused(
+            ErrorCode.INVALID_INPUT,
+            store.update_identity,
+            project,
+            existing.id,
+            actor_user_id=OWNER,
+            session_overrides=overrides,
+        )
+        assert store.get_identity(project, existing.id) == existing
+    replaced = store.update_identity(
+        project, existing.id, actor_user_id=OWNER, session_overrides={"terminal_launch_args": []}
+    )
+    assert replaced is not None and replaced.session_overrides == {"terminal_launch_args": []}
     # A manager may set model keys, never what runs as the owner.
     _refused(
         ErrorCode.FORBIDDEN,
@@ -315,7 +327,7 @@ def test_a_manager_cant_set_placement_or_tool_overrides(
         "mcp_services": ["other"],
     }[key]
     _refused(
-        ErrorCode.FORBIDDEN,
+        ErrorCode.INVALID_INPUT if key == "terminal_launch_args" else ErrorCode.FORBIDDEN,
         store.update_identity,
         project,
         placed.id,
@@ -447,8 +459,21 @@ def test_listing_pages_by_creation_and_deletes_run_in_batches(
     current = store.get_identity(project, worker.id)
     assert current is not None and current.active_session_id == session_id
     assert store.set_active_session(project, worker.id, None) is True
+    cleared = store.get_identity(project, worker.id)
+    assert cleared is not None and cleared.active_session_id is None
     assert store.set_active_session(project, uuid.uuid4().hex, session_id) is False
-    assert store.get_identity(project, "not-an-id") is None
+    for invalid_id in ("not-an-id", "ab" * 15 + "  ", " " * 32):
+        assert store.get_identity(project, invalid_id) is None
+        assert store.get_identity(invalid_id, worker.id) is None
+        assert store.list_identities(invalid_id).items == []
+        assert not store.set_active_session(project, worker.id, invalid_id)
+        assert not store.delete_identity(project, invalid_id, actor_user_id=OWNER)
+        _refused(
+            ErrorCode.INVALID_INPUT,
+            store.list_identities,
+            project,
+            after=f"{worker.created_at}:{invalid_id}",
+        )
 
     other = uuid.uuid4().hex
     SqlAlchemyProjectStore(db_uri).create(other, "Other", OWNER)

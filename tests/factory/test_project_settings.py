@@ -150,7 +150,8 @@ def test_concurrent_generic_config_save_keeps_the_owners_factory_setting(
         pytest.skip("SQLite's immediate transactions already serialize project writes")
     project_id = uuid.uuid4().hex
     projects.create(project_id, "Board", OWNER)
-    settings.update(project_id, actor_user_id=OWNER, changes={"enabled": not enabled})
+    if not enabled:
+        settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
 
     generic_read = threading.Event()
     owner_attempted = threading.Event()
@@ -260,6 +261,26 @@ def test_first_owner_enable_replaces_keys_left_by_an_older_server(
 ) -> None:
     project_id = uuid.uuid4().hex
     projects.create(project_id, "Board", OWNER, config={"model": "m1"})
+    before = projects.get(project_id, user_id=OWNER)
+    for changes in (
+        {"mandate": "Saved", "future_setting": {"keep": 1}},
+        {"enabled": False},
+        {},
+    ):
+        with pytest.raises(OmnigentError) as refused:
+            settings.update(project_id, actor_user_id=OWNER, changes=changes)
+        assert refused.value.code == ErrorCode.CONFLICT
+        assert str(refused.value) == (
+            "Turn Factory on for the project before changing its Factory settings."
+        )
+        assert projects.get(project_id, user_id=OWNER) == before
+        assert settings._identities.get_identity(project_id, LEAD_IDENTITY_UUID) is None
+    first = settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
+    assert first is not None and first.config == {"model": "m1", "factory": {"enabled": True}}
+
+    # A separate project still needs cleanup of a namespace accepted by an older server.
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Legacy", OWNER, config={"model": "m1"})
     with projects._engine.begin() as connection:
         connection.execute(
             sa.update(SqlProject)
@@ -286,9 +307,15 @@ def test_first_owner_enable_replaces_keys_left_by_an_older_server(
         "factory": {"enabled": True, "mandate": "Owner's choice"},
     }
     assert factory_turned_on(settings.snapshot(enabled))
-    updated = settings.update(project_id, actor_user_id=OWNER, changes={"mandate": "Later"})
+    updated = settings.update(
+        project_id, actor_user_id=OWNER, changes={"future_setting": {"keep": 1}}
+    )
     assert updated is not None
-    assert updated.config["factory"] == {"enabled": True, "mandate": "Later"}
+    assert updated.config["factory"] == {
+        "enabled": True,
+        "mandate": "Owner's choice",
+        "future_setting": {"keep": 1},
+    }
 
 
 @pytest.fixture(autouse=True)

@@ -129,45 +129,6 @@ def launch_args_contain(args: Sequence[str], needle: Sequence[str]) -> bool:
     return any(tuple(args[i : i + width]) == tuple(needle) for i in range(len(args) - width + 1))
 
 
-# Launch flags that start a native CLI without an approval gate, for sessions whose
-# live mode has no label; Codex's full bypass is what spec-derived args emit for ``yolo``.
-_APPROVAL_SKIPPING_LAUNCH_ARGS: tuple[tuple[str, ...], ...] = (
-    *(
-        tuple(args)
-        for modes in PERMISSION_LAUNCH_ARGS.values()
-        for mode, args in modes.items()
-        if mode in APPROVAL_SKIPPING_PERMISSION_MODES and args
-    ),
-    ("--dangerously-skip-permissions",),
-    ("--dangerously-bypass-approvals-and-sandbox",),
-    ("--ask-for-approval", "never"),
-)
-
-
-def launch_args_approval_skipping_mode(
-    args: Sequence[str], *, split_equals: bool = False
-) -> str | None:
-    """The approval-skipping launch option in *args*, or ``None``.
-
-    With *split_equals*, an ``--option=value`` argument is also checked as ``--option value``.
-    """
-    options = args
-    if split_equals:
-        options = [
-            part
-            for arg in args
-            for part in (arg.split("=", 1) if arg.startswith("--") and "=" in arg else [arg])
-        ]
-    return next(
-        (
-            " ".join(needle)
-            for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS
-            if launch_args_contain(options, needle)
-        ),
-        None,
-    )
-
-
 # Harnesses whose launch settings are read with the CLI's own parsing, so a session
 # they start can take their creator's mode.
 _INHERITED_MODE_HARNESSES = frozenset({"claude-native", "codex-native"})

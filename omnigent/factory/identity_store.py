@@ -35,9 +35,8 @@ from omnigent.db.utils import (
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.ticket_store import DELETE_BATCH, Page
+from omnigent.factory.ticket_store import parse_id as parse_id
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
-from omnigent.server.scheduled.harness_settings import launch_args_approval_skipping_mode
-from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 #: The Lead's reserved id. Its version digit is 0, so no generated (uuid4) id equals it.
 LEAD_IDENTITY_UUID = "00000000000000000000000000000001"
@@ -122,16 +121,6 @@ def _identity(row: SqlProjectIdentity) -> ProjectIdentity:
     )
 
 
-def parse_id(value: str | None) -> str | None:
-    """The bare hex form of a uuid in any accepted spelling, or ``None`` if *value* isn't one."""
-    if not value:
-        return None
-    try:
-        return uuid_to_bytes(value).hex()
-    except InvalidUuidError:
-        return None
-
-
 def _project_not_found() -> OmnigentError:
     return OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
 
@@ -167,19 +156,12 @@ def _overrides(overrides: Mapping[str, Any]) -> str | None:
                 raise _invalid(f"{key} must be a non-empty string")
         elif key == "use_worktree" and not isinstance(value, bool):
             raise _invalid("use_worktree must be true or false")
-        elif key == "terminal_launch_args" and not (
-            isinstance(value, list) and all(isinstance(arg, str) for arg in value)
-        ):
-            raise _invalid("terminal_launch_args must be a list of strings")
+        elif key == "terminal_launch_args":
+            if not isinstance(value, list) or value:
+                raise _invalid("identity terminal_launch_args must be an empty list")
         elif value is None:
             raise _invalid(f"omit {key} to inherit the project's setting")
-    if (
-        overrides.get("permission_mode") in APPROVAL_SKIPPING_PERMISSION_MODES
-        or launch_args_approval_skipping_mode(
-            overrides.get("terminal_launch_args", []), split_equals=True
-        )
-        is not None
-    ):
+    if overrides.get("permission_mode") in APPROVAL_SKIPPING_PERMISSION_MODES:
         raise _invalid("an identity's sessions can't use a mode that skips approval")
     if not overrides:
         return None
