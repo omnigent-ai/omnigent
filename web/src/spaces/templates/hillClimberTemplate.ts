@@ -177,6 +177,7 @@ export const HILL_CLIMBER_TASK_SCHEMA = {
       properties: {
         decision: oneOf("approve", "reject", "answer"),
         text: text(4000),
+        answer_id: id(100),
         at: time,
         by: text(200),
       },
@@ -1277,7 +1278,10 @@ const PAGE_SCRIPT = `
       };
       const go = async () => {
         const text = (drafts[fbId] || "").trim();
-        await act("go", "start_climb", text ? { note: text } : {}, undefined, () => addFeedback(c, text || "Go", "go", fbId));
+        const params = { climb_id: c.id };
+        if (v.plan && isNum(v.plan.revision)) params.plan_revision = v.plan.revision;
+        if (text) params.note = text;
+        await act("go", "start_climb", params, undefined, () => addFeedback(c, text || "Go", "go", fbId));
       };
       out.push(h("div", { class: "card" + (working ? "" : " attn-soft attn-target") },
         h("div", { class: "row", style: "justify-content:space-between" }, h("h3", {}, "Plan" + (v.plan && v.plan.revision ? " · revision " + v.plan.revision : "")), working || unresolved.size ? null : badge("Waiting for your go", "warn")),
@@ -1402,26 +1406,46 @@ const PAGE_SCRIPT = `
     const first = document.getElementById(v.status === "needs_approval" ? "approve-" + t.id : (v.options || []).length ? "opt-" + t.id + "-0" : "resp-" + t.id);
     if (first && !first.disabled) first.focus({ preventScroll: true });
   }
+  function newAnswerId() {
+    const bytes = new Uint8Array(16);
+    document.defaultView.crypto.getRandomValues(bytes);
+    return "answer-" + Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  }
+  function sameAnswer(existing, response) {
+    return existing.answer_id ? existing.answer_id === response.answer_id : existing.decision === response.decision && (existing.text || "") === response.text;
+  }
+  function adoptAnswer(t, question, response, doc) {
+    if (!doc.value.response && NEEDS.includes(doc.value.status)) return false;
+    const sent = sentAnswers.get(t.id);
+    if (sent && sent.question === question) sentAnswers.delete(t.id);
+    setLocal("tasks", doc);
+    if (doc.value.response && !sameAnswer(doc.value.response, response)) {
+      errs.set("resp:" + t.id, { question, message: "Someone already answered this." });
+      scheduleRender();
+    }
+    return true;
+  }
   async function respondTask(t, decision, text) {
     const key = "resp:" + t.id;
     const question = taskQuestion(t.value);
+    const response = { decision, text: text || "", answer_id: newAnswerId(), at: nowIso() };
+    const by = viewerName(); if (by) response.by = by;
     // Request first (the host accepts an action only right after the click), then record the answer.
-    await act(key + ":a", "respond_to_task", { task_id: t.id, decision, text: text || "", asked_at: t.value.asked_at || "" }, undefined, async () => {
+    await act(key + ":a", "respond_to_task", { task_id: t.id, decision, text: text || "", asked_at: t.value.asked_at || "", answer_id: response.answer_id }, undefined, async () => {
       const current = live.tasks.get(t.id);
+      if (current && adoptAnswer(t, question, response, current)) return;
       if (!current || taskQuestion(current.value) !== question) { questionChanged(t.id, question); return; }
-      const response = { decision, text: text || "", at: nowIso() };
-      const by = viewerName(); if (by) response.by = by;
       sentAnswers.set(t.id, { question, response });
       const draftKey = answerLock("resp-" + t.id, question);
       if ((drafts[draftKey] || "") === (text || "")) drafts[draftKey] = "";
       if (client.can("write")) await run(key, async () => {
         let shortened = false;
         await mutate("tasks", t.id, (v, doc) => {
+          if (adoptAnswer(t, question, response, doc)) return null;
           if (taskQuestion(v) !== question) {
             questionChanged(t.id, question, doc);
             throw Object.assign(new Error("The question changed. Review it before answering."), { code: "QUESTION_CHANGED" });
           }
-          if (v.response) return null; // the agent already recorded it
           v.response = Object.assign({}, response);
           v.updated_at = nowIso();
           fitResponse(v);
@@ -1749,7 +1773,7 @@ export const HILL_CLIMBER_GUIDE = [
   "",
   "## Waiting on the person",
   "",
-  'A task with status `needs_approval`, `needs_input`, or `blocked` and no `response` shows in the page\'s highlighted "Waiting on you" panel, and a `planned` climb shows "Plan waiting for your go". Fill `ask` (Markdown: exactly what you will do, the question, or what is blocked and how to unblock it). For `needs_input` and `blocked`, give up to 8 `options` such as nudging someone, proceeding another approved way, or skipping; the person can also type free text. Set `asked_at` to a new ISO 8601 UTC timestamp whenever writing a new `ask` or `options`, changing the title, kind or detail of a waiting question, moving a task into `needs_approval`, `needs_input` or `blocked`, or removing `response` to ask again; use a distinct timestamp for each question. When they answer, the page requests `respond_to_task` and then writes `response` (`{decision: approve|reject|answer, text, at, by}`). Act on the answer and move the task on (status `todo`, `running`, `skipped`, ...). To ask again on the same task, remove `response` first, or create a new task.',
+  'A task with status `needs_approval`, `needs_input`, or `blocked` and no `response` shows in the page\'s highlighted "Waiting on you" panel, and a `planned` climb shows "Plan waiting for your go". Fill `ask` (Markdown: exactly what you will do, the question, or what is blocked and how to unblock it). For `needs_input` and `blocked`, give up to 8 `options` such as nudging someone, proceeding another approved way, or skipping; the person can also type free text. Set `asked_at` to a new ISO 8601 UTC timestamp whenever writing a new `ask` or `options`, changing the title, kind or detail of a waiting question, moving a task into `needs_approval`, `needs_input` or `blocked`, or removing `response` to ask again; use a distinct timestamp for each question. When they answer, the page requests `respond_to_task` with a unique `answer_id`, then conditionally writes `response` (`{decision: approve|reject|answer, text, answer_id, at, by}`). Before forwarding or acting, read the task and, if it still waits and has no response, write this response via sys_space_records with `if_version` (SDK `ifVersion`); on conflict, re-read and check again. Act only when nonempty `response.answer_id` equals `params.answer_id`, or when a legacy response has no `answer_id` and its decision and text match. If another answer won, do not forward or act. Repeated delivery after the task moved on is a no-op. Move the task on once you act (status `todo`, `running`, `skipped`, ...). To ask again on the same task, remove `response` first, or create a new task.',
   "",
   "## Running the climb",
   "",
@@ -1781,7 +1805,7 @@ export const HILL_CLIMBER_GUIDE = [
   "- While evaluating or scanning, split the reading: code paths, dashboards and sessions can be looked at side by side.",
   "- Keep measurements fair: runs that share a machine or an environment disturb each other's numbers, so take those one at a time, or give each experiment its own environment. Say where each ran in the point's `env`.",
   "- Combine winners one at a time and measure again after each, since gains don't always add up.",
-  "- The approval rules still apply: a worker that needs approval asks through its own `needs_approval` task. The loop receives the task ID and answer from the space session and relays them with sys_session_send to the worker that owns the task; include the question's `asked_at` and check it again before acting. It continues the work itself if the worker has ended.",
+  "- The approval rules still apply: a worker that needs approval asks through its own `needs_approval` task. The loop receives the task ID and answer from the space session and relays them with sys_session_send to the worker that owns the task; include `asked_at` and `answer_id` and recheck the question and authoritative response before acting. It continues the work itself if the worker has ended.",
   "",
   "## Checking for stalls",
   "",
@@ -1935,7 +1959,13 @@ export const HILL_CLIMBER_REVISION: CreateSpaceRevisionRequest = {
     {
       name: "start_climb",
       description:
-        "The person said go; params.note is optional text sent with it. Set the climb's stage `climbing`. " +
+        "The person said go; params.note is optional. Read the climb and plan: if both params.climb_id and " +
+        "params.plan_revision are present and either does not match, do not start; leave the stage planned, " +
+        "append agent feedback that the plan changed, and report `done`: 'The plan changed before it was " +
+        "approved; review it and press Go again.' If either parameter is missing, behave as before. " +
+        "To start, read again, check stage `planned` and the same revision, and replace stage with " +
+        "`climbing` via sys_space_records using `if_version` (SDK `ifVersion`); on conflict re-read and " +
+        "recheck rather than starting a changed plan. " +
         "Start a child session (sys_session_create) to run the loop, give it this space's ID, the plan and " +
         "this space's guide, record it as this action's session, and report this action `done` once the " +
         "loop has started and the first tasks exist; do not keep it open for the whole climb. Then, in this " +
@@ -1952,7 +1982,11 @@ export const HILL_CLIMBER_REVISION: CreateSpaceRevisionRequest = {
       params: {
         type: "object",
         additionalProperties: false,
-        properties: { note: text(4000) },
+        properties: {
+          note: text(4000),
+          climb_id: id(100),
+          plan_revision: { type: "number", minimum: 1 },
+        },
       },
     },
     {
@@ -1962,10 +1996,15 @@ export const HILL_CLIMBER_REVISION: CreateSpaceRevisionRequest = {
         "params.asked_at and its current asked_at are set and differ, the answer was to an earlier " +
         "question. Leave the task waiting, add nothing to it and report `done`: 'That answer was to an " +
         "earlier question; the task asks again.' If either timestamp is absent, proceed as before. " +
-        "The page usually writes `response` after this request; write it yourself if missing. Send the " +
-        "task ID and answer to the loop session from the latest start_climb or control_climb action with " +
-        "sys_session_send, including asked_at; the loop relays it to the worker owning that task. " +
-        "The loop and worker must recheck asked_at against the task before acting. " +
+        "Before forwarding or acting, if the task still waits and has no response, write its decision and " +
+        "text plus answer_id when supplied via sys_space_records with `if_version` (SDK `ifVersion`); " +
+        "on conflict re-read and recheck. Act only if nonempty " +
+        "response.answer_id equals params.answer_id, or a legacy response has no answer_id and its " +
+        "decision and text match the params. Otherwise report `done`: 'That question was already answered.' " +
+        "A repeat after the task moved on is a no-op. Send the task ID and answer to the loop session " +
+        "from the latest start_climb or control_climb action with sys_session_send, including asked_at " +
+        "and answer_id; the loop relays it to the worker owning that task. The loop and worker must " +
+        "recheck the question and authoritative response before acting. " +
         "Do not send directly to the task's session from here: it may be a grandchild. If no loop session " +
         "is alive, carry the step out yourself or start a new loop session. Decision `approve`: continue with the step " +
         "(status `todo` or `running`). `reject`: set the task `skipped` with the reason in `result` and " +
@@ -1978,6 +2017,7 @@ export const HILL_CLIMBER_REVISION: CreateSpaceRevisionRequest = {
         properties: {
           task_id: id(100),
           asked_at: time,
+          answer_id: id(100),
           decision: oneOf("approve", "reject", "answer"),
           text: text(4000),
         },
