@@ -69,6 +69,11 @@ export interface ProjectConfig {
    * model's ladder. Unset = the harness's own configured effort.
    */
   effort?: string;
+  /**
+   * Factory's settings, written only by the server, which ignores a client's copy.
+   * `enabled` is the project's opt-in; it reaches only the owner.
+   */
+  factory?: { enabled?: boolean };
 }
 
 /** A first-class project. Mirrors the `ProjectObject` response shape. */
@@ -81,6 +86,10 @@ export interface Project {
   updated_at?: number | null;
   /** Stored default session settings; `{}` when the project has none. */
   config?: ProjectConfig;
+  /** A Factory project someone shared with the caller; listed only while it's on. */
+  shared?: boolean;
+  /** The caller's level on a shared project. */
+  permission_level?: number;
 }
 
 interface ProjectListResponse {
