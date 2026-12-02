@@ -733,6 +733,33 @@ def create_project_tickets_router(
                 code=ErrorCode.FORBIDDEN,
             )
 
+    async def check_approval_labels(
+        request: Request,
+        project_id: str,
+        who: TicketActor,
+        before_labels: list[dict[str, Any]] | None,
+        after_labels: list[dict[str, Any]],
+    ) -> tuple[PersonaMentionTargets, Any, Mention, bool] | None:
+        """Refuse an approval that only the Reviewer or the owner may give.
+
+        Creating a ticket goes through this too, with no labels before, so a ticket
+        can't start out approved by anyone else.
+
+        :returns: The review context when the approval changes, else ``None``.
+        """
+        approved_after = label_value(after_labels, APPROVED_LABEL)
+        approved_before = label_value(before_labels, APPROVED_LABEL)
+        if approved_after is None or approved_after == approved_before:
+            return None
+        context = await review_context(request, project_id, who)
+        check_approval_change(
+            approved_before,
+            approved_after,
+            author_session_id=who.session_id,
+            author_is_reviewer=context is not None and context[3],
+        )
+        return context
+
     async def review_context(
         request: Request, project_id: str, who: TicketActor
     ) -> tuple[PersonaMentionTargets, Any, Mention, bool] | None:
@@ -1167,13 +1194,9 @@ def create_project_tickets_router(
     ) -> dict[str, Any]:
         who = await actor(request, project_id, "Creating tickets")
         await check_owner_change(request, who, body.owner_id)
-        await refuse_owner_label_change(
-            request,
-            project_id,
-            [],
-            [label.model_dump() for label in body.labels],
-            who,
-        )
+        labels = [label.model_dump() for label in body.labels]
+        await refuse_owner_label_change(request, project_id, [], labels, who)
+        await check_approval_labels(request, project_id, who, [], labels)
         targets: PersonaMentionTargets | None = getattr(
             request.app.state, "persona_mention_targets", None
         )
@@ -1682,16 +1705,9 @@ def create_project_tickets_router(
                 who,
             )
         if proposed is not None:
-            approved_after = label_value(proposed, APPROVED_LABEL)
-            approved_before = label_value(before.get("labels"), APPROVED_LABEL)
-            if approved_after is not None and approved_after != approved_before:
-                context = await review_context(request, project_id, who)
-                check_approval_change(
-                    approved_before,
-                    approved_after,
-                    author_session_id=who.session_id,
-                    author_is_reviewer=context is not None and context[3],
-                )
+            context = await check_approval_labels(
+                request, project_id, who, before.get("labels"), proposed
+            )
         with _storage_errors():
             ticket = await asyncio.to_thread(store.update, project_id, ticket_id, body, who)
         ticket = await after_review_activity(

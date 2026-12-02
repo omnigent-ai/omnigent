@@ -2075,6 +2075,47 @@ async def test_the_owner_sees_a_one_click_sign_off_and_taking_it_answers_the_ask
     assert after["sign_offs"] == []
 
 
+@pytest.mark.parametrize(
+    "label",
+    [
+        {"key": "approved", "value": "a" * 40},
+        {"key": "approved", "value": "not-a-sha"},
+        {"key": "risk-ok"},
+        {"key": "product-ok"},
+        {"key": "owner-ok"},
+    ],
+)
+async def test_a_new_ticket_meets_the_same_label_rules_as_an_edit(project_client, db_uri, label):
+    """Whoever files a ticket can preset a gated label only if they could add it later."""
+    project = (await project_client.post("/v1/projects", json={"name": "Preset"})).json()
+    base = f"/v1/projects/{project['id']}/tickets"
+    identities = f"/v1/projects/{project['id']}/identities"
+    reviewer = (
+        await project_client.post(identities, json={"name": "Reviewer", "instructions": "x"})
+    ).json()
+    worker = SqlAlchemyConversationStore(db_uri).create_conversation(project_id=project["id"]).id
+    callers = {
+        "worker": {ORCHESTRATION_SOURCE_HEADER: worker},
+        "Reviewer": {ORCHESTRATION_SOURCE_HEADER: reviewer["active_session_id"]},
+        "owner": {},
+    }
+    for caller, headers in callers.items():
+        plain = (await project_client.post(base, json={"title": "Plain"})).json()
+        edited = await project_client.patch(
+            f"{base}/{plain['id']}", json={"add_labels": [label]}, headers=headers
+        )
+        filed = await project_client.post(
+            base, json={"title": "Preset", "labels": [label]}, headers=headers
+        )
+        assert (filed.status_code, edited.status_code) in (
+            (201, 200),
+            (400, 400),
+            (403, 403),
+        ), (caller, filed.text, edited.text)
+        if label == {"key": "approved", "value": "a" * 40}:
+            assert filed.status_code == (403 if caller == "worker" else 201), caller
+
+
 async def test_adding_and_removing_one_label_keeps_the_permission_rules(project_client, db_uri):
     project = (await project_client.post("/v1/projects", json={"name": "Label deltas"})).json()
     store = SqlAlchemyConversationStore(db_uri)
@@ -2088,10 +2129,28 @@ async def test_adding_and_removing_one_label_keeps_the_permission_rules(project_
         path, json={"add_labels": [{"key": "risk", "value": "auth"}]}, headers=as_worker
     )
     assert added.status_code == 200, added.text
-    # An agent still can't add a sign-off or an approval, one label at a time either.
-    for label in ({"key": "risk-ok"}, {"key": "approved", "value": "a" * 40}):
+    # An agent still can't add a sign-off or an approval, one label at a time either,
+    # nor file a ticket that starts out with one.
+    for label in (
+        {"key": "risk-ok"},
+        {"key": "approved", "value": "a" * 40},
+        {"key": "approved", "value": "not-a-sha"},
+    ):
         refused = await project_client.patch(path, json={"add_labels": [label]}, headers=as_worker)
         assert refused.status_code == 403, refused.text
+        filed = await project_client.post(
+            base, json={"title": "Preset", "labels": [label]}, headers=as_worker
+        )
+        assert filed.status_code == 403, filed.text
+    # The owner may file a ticket with a full-SHA approval, but not with a malformed one.
+    owner_filed = await project_client.post(
+        base, json={"title": "Owner preset", "labels": [{"key": "approved", "value": "a" * 40}]}
+    )
+    assert owner_filed.status_code == 201, owner_filed.text
+    malformed = await project_client.post(
+        base, json={"title": "Malformed", "labels": [{"key": "approved", "value": "nope"}]}
+    )
+    assert malformed.status_code == 400, malformed.text
     # The owner can, and a removal leaves the rest.
     signed = await project_client.patch(path, json={"add_labels": [{"key": "risk-ok"}]})
     assert signed.status_code == 200, signed.text
