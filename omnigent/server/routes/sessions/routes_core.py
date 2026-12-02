@@ -3181,6 +3181,7 @@ def register_core_routes(
             await _settle_orphaned_running_rows(
                 list_batch,
                 conversation_store=conversation_store,
+                request=request,
                 liveness_lookup=liveness_lookup,
                 host_store=getattr(request.app.state, "host_store", None),
                 host_session_recoverer=getattr(request.app.state, "host_session_recoverer", None),

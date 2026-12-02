@@ -189,12 +189,16 @@ def test_operation_table(policy, actor, target, expected, operation, index):
         ("person", None, 200),
         ("named", "peer", 200),
         ("named", "foreign", 404),
+        ("named_unfiled", "missing", 200),
+        ("named", "missing", 404),
+        ("unknown", "missing", 404),
     ],
 )
 def test_automation_targets_keep_the_callers_scope(policy, actor, target, status):
     scope, sessions, _, connection, _ = policy
     try:
-        scope.require_automation(connection(actor), sessions[target].id if target else None)
+        target_id = "f" * 32 if target == "missing" else sessions[target].id if target else None
+        scope.require_automation(connection(actor), target_id)
         actual = 200
     except OmnigentError as exc:
         actual = exc.http_status
