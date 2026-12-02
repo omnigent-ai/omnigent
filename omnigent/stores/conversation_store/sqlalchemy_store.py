@@ -124,7 +124,10 @@ from omnigent.stores.conversation_store import (
     MUTED_LABEL_KEY,
     PENDING_INPUT_RESPONSE_ID,
     PINNED_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_PENDING_LABEL_KEY,
     PROJECT_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
@@ -1299,6 +1302,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                             f"parent conversation {parent_conversation_id!r} does not exist"
                         )
                     root_id = parent_row.root_conversation_id
+                    role_labels = _fetch_labels(
+                        ap_sess,
+                        parent_conversation_id,
+                        keys=(PROJECT_IDENTITY_LABEL_KEY, ROLE_APPROVAL_REQUIRED_LABEL_KEY),
+                    )
+                    if role_labels:
+                        prepared_labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] = "1"
                 if inference_snapshot is None:
                     parent_meta = self._get_meta(parent_conversation_id)
                     encoded_inference_snapshot = (
@@ -6279,6 +6289,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         runner_id: str,
         *,
         limit: int | None = None,
+        after: str | None = None,
         label_keys: tuple[str, ...] | None = None,
     ) -> list[Conversation]:
         """
@@ -6288,6 +6299,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``"runner_token_a1b2c3d4..."``.
         :param limit: The maximum number of conversations to return, taking the first
             ones by id, in id order, e.g. ``51``. ``None`` returns all of them.
+        :param after: Exclusive session-id cursor for bounded recovery scans.
         :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
         :returns: List of :class:`Conversation` entities.
         """
@@ -6295,6 +6307,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             SqlConversationMetadata.workspace_id == current_workspace_id(),
             SqlConversationMetadata.runner_id == runner_id,
         )
+        if after is not None:
+            query = query.where(SqlConversationMetadata.id > after)
         if limit is not None:
             query = query.order_by(SqlConversationMetadata.id).limit(limit)
         with self._session("list_conversations_by_runner_id") as session:
@@ -6646,6 +6660,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                         f"parent conversation {parent_conversation_id!r} does not exist"
                     )
                 root_conversation_id = parent_row.root_conversation_id
+                role_labels = _fetch_labels(
+                    ap_sess,
+                    parent_conversation_id,
+                    keys=(PROJECT_IDENTITY_LABEL_KEY, ROLE_APPROVAL_REQUIRED_LABEL_KEY),
+                )
+                if role_labels:
+                    prepared_labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] = "1"
             if inference_snapshot is None:
                 parent_meta = self._get_meta(parent_conversation_id)
                 encoded_inference_snapshot = (
@@ -7402,6 +7423,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 key: value
                 for key, value in source_labels.items()
                 if not key.startswith(PROFILE_LABEL_PREFIX)
+                if key not in {PROJECT_IDENTITY_LABEL_KEY, PROJECT_IDENTITY_PENDING_LABEL_KEY}
                 if key
                 not in (
                     _INSTANCE_SCOPED_LABEL_KEYS

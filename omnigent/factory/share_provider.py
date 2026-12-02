@@ -76,6 +76,29 @@ def _granted(level: int | None, owner_id: str | None, user_id: str, turned_on: b
     return level if turned_on else None
 
 
+def delete_project_shares_batch(session: Session, project_id: str) -> int:
+    """Delete one indexed batch inside the caller's transaction."""
+    users = list(
+        session.scalars(
+            select(SqlProjectShare.user_id)
+            .where(
+                SqlProjectShare.workspace_id == current_workspace_id(),
+                SqlProjectShare.project_id == project_id,
+            )
+            .limit(DELETE_BATCH)
+        )
+    )
+    if users:
+        session.execute(
+            delete(SqlProjectShare).where(
+                SqlProjectShare.workspace_id == current_workspace_id(),
+                SqlProjectShare.project_id == project_id,
+                SqlProjectShare.user_id.in_(users),
+            )
+        )
+    return len(users)
+
+
 class SqlProjectShareProvider:
     """Per-user project grants, stored in ``project_shares``.
 

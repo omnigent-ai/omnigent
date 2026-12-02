@@ -421,6 +421,24 @@ def test_release_flags_have_lifecycle_metadata_and_expected_defaults() -> None:
     assert FeatureFlags().enabled_features == frozenset()
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_unknown_identity_flags_only_skip_provably_disabled_snapshots(enabled: bool) -> None:
+    snapshot = FeatureFlags(frozenset({Feature.FACTORY}) if enabled else frozenset())
+    assert snapshot.may_be_enabled(Feature.FACTORY) is enabled
+
+    class OwnerFlags(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return enabled and user_id == "owner@example.test"
+
+    class AmbientFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return enabled
+
+    assert OwnerFlags().may_be_enabled(Feature.FACTORY)
+    assert not OwnerFlags().enabled_for(Feature.FACTORY, None)
+    assert AmbientFlags().may_be_enabled(Feature.FACTORY)
+
+
 @pytest.mark.parametrize("master", [False, True, lambda: False, lambda: True])
 @pytest.mark.parametrize(
     "claude,codex", [(False, False), (True, False), (False, True), (True, True)]
