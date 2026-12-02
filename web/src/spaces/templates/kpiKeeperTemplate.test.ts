@@ -243,6 +243,9 @@ function startKeeper({
         }))
         .filter((action) => watchOptions.at(-1)?.actionIds?.includes(action.id)),
     });
+  /** Delivers raw action progress, so a test can finish only some requests. */
+  const deliverActions = (items: { id: string; action: string; status: string }[]) =>
+    actionListener?.({ status: "live", items } as never);
   return {
     load,
     writes,
@@ -256,6 +259,7 @@ function startKeeper({
     collection,
     watchOptions,
     finishActions,
+    deliverActions,
     ready: () => COLLECTIONS.every((name) => listeners[name] !== undefined),
   };
 }
@@ -578,7 +582,7 @@ describe("kpi keeper template", () => {
     const ignoreGate = new Promise<void>((resolve) => {
       releaseIgnore = resolve;
     });
-    const { load, writes, requests, ready } = startKeeper({
+    const { load, writes, requests, ready, deliverActions } = startKeeper({
       replaceHook: async (name, id, value, replace, options) => {
         if (
           name === "changes" &&
@@ -599,6 +603,39 @@ describe("kpi keeper template", () => {
       },
     });
     await waitFor(() => expect(button("Ignore")).toBeDefined());
+    // Two investigations requested in a row: each change stays guarded by its own
+    // pending action, including after the receipt but before completion.
+    button("Investigate")?.click();
+    await waitFor(() => expect(requests).toHaveLength(1));
+    // Let the receipt's render mark the first button busy, so the second click
+    // targets the other change's control.
+    await waitFor(() => expect(button("Investigate")?.textContent?.trim()).toBe("Investigate"));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 30);
+    });
+    button("Investigate")?.click();
+    await waitFor(() => expect(requests).toHaveLength(2));
+    await waitFor(() => expect(button("Ignore")?.disabled).toBe(true));
+    // Guards are per change: the first change's completion must not unlock the second.
+    const changeButton = (changeId: string, label: string) =>
+      [...document.querySelectorAll(`[data-omnigent-ref="changes/${changeId}"] button`)].find(
+        (candidate) => candidate.textContent?.trim() === label,
+      ) as HTMLButtonElement | undefined;
+    const expectDisabled = (changeId: string, label: string, disabled: boolean) =>
+      expect(changeButton(changeId, label)?.disabled, changeId + "/" + label).toBe(disabled);
+    await waitFor(() => expectDisabled("r2", "Ignore", true));
+    expectDisabled("r1", "Ignore", true);
+    expectDisabled("r1", "Dismiss", true);
+    expectDisabled("r2", "Dismiss", true);
+    deliverActions([{ id: "a1", action: "investigate_change", status: "done" }]);
+    await waitFor(() => expect(button("Ignore")?.disabled).toBe(false));
+    expect((requests[1].params as { change_id?: string }).change_id).toBe("r2");
+    expectDisabled("r1", "Dismiss", false);
+    expectDisabled("r2", "Ignore", true);
+    expectDisabled("r2", "Dismiss", true);
+    deliverActions([{ id: "a2", action: "investigate_change", status: "done" }]);
+    await waitFor(() => expectDisabled("r2", "Dismiss", false));
+    expectDisabled("r1", "Ignore", false);
     button("Ignore")?.click();
     await waitFor(() => expect(button("Dismiss")?.disabled).toBe(true));
     // The deferred dismissal does not write while the sibling triage write is in flight.
@@ -614,7 +651,7 @@ describe("kpi keeper template", () => {
       id: "r1",
       value: { status: "ignored" },
     });
-    expect(requests).toHaveLength(0);
+    expect(requests).toHaveLength(2); // only the two investigations were requested
     const dismiss = [...document.querySelectorAll("button")].find(
       (candidate) => candidate.textContent?.trim() === "Dismiss",
     ) as HTMLButtonElement;
@@ -627,10 +664,71 @@ describe("kpi keeper template", () => {
     });
   });
 
-  it("keeps triage off while an answer to the change's triage task is in flight", async () => {
-    const { load, writes, requests, ready } = startKeeper({
-      request: () => new Promise(() => {}),
+  it("keeps triage off while answers to the changes' triage tasks are in flight", async () => {
+    const { load, writes, requests, ready, deliverActions } = startKeeper();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      watches: { w1: WATCHING },
+      changes: { r1: NEW_CHANGE, r2: { ...NEW_CHANGE, title: "Error rate dipped below the band" } },
+      tasks: {
+        t1: {
+          watch_id: "w1",
+          change_id: "r1",
+          title: "How should the spike be triaged?",
+          kind: "investigate",
+          status: "needs_input",
+          ask: "Investigate the spike, a known cause, or ignore it?",
+          options: ["Investigate", "Ignore it"],
+        },
+        t2: {
+          watch_id: "w1",
+          change_id: "r2",
+          title: "How should the dip be triaged?",
+          kind: "investigate",
+          status: "needs_input",
+          ask: "Investigate the dip, a known cause, or ignore it?",
+          options: ["Investigate", "Ignore it"],
+        },
+      },
     });
+    const changeButton = (changeId: string, label: string) =>
+      [...document.querySelectorAll(`[data-omnigent-ref="changes/${changeId}"] button`)].find(
+        (candidate) => candidate.textContent?.trim() === label,
+      ) as HTMLButtonElement | undefined;
+    await waitFor(() => expect(button("Investigate")).toBeDefined());
+    // The needs-panel option comes before the change card's own Investigate button.
+    button("Investigate")?.click();
+    await waitFor(() => expect(requests).toHaveLength(1));
+    // The receipt arrived; the answer action is still open, so the first change's
+    // triage and its Investigate stay off.
+    await waitFor(() => expect(writes).toHaveLength(1));
+    // The answered task leaves Waiting on you once a render runs.
+    await waitFor(() => expect(document.body.textContent).not.toContain("Investigate the spike"));
+    await waitFor(() => expect(changeButton("r1", "Ignore")?.disabled).toBe(true));
+    expect(changeButton("r1", "Investigate")?.disabled).toBe(true);
+    // The second change is answered too; each stays guarded by its own action.
+    button("Investigate")?.click();
+    await waitFor(() => expect(requests).toHaveLength(2));
+    await waitFor(() => expect(changeButton("r2", "Ignore")?.disabled).toBe(true));
+    await waitFor(() => expect(changeButton("r2", "Investigate")?.disabled).toBe(true));
+    ignoreClicks();
+    // Completing the first answer unlocks only the first change.
+    deliverActions([{ id: "a1", action: "respond_to_task", status: "done" }]);
+    await waitFor(() => expect(changeButton("r1", "Ignore")?.disabled).toBe(false));
+    expect(changeButton("r2", "Ignore")?.disabled).toBe(true);
+    deliverActions([{ id: "a2", action: "respond_to_task", status: "done" }]);
+    await waitFor(() => expect(changeButton("r2", "Ignore")?.disabled).toBe(false));
+    function ignoreClicks() {
+      for (const changeId of ["r1", "r2"]) {
+        changeButton(changeId, "Ignore")?.click();
+        changeButton(changeId, "Dismiss")?.click();
+      }
+    }
+    expect(writes.slice(2)).toHaveLength(0);
+  });
+
+  it("refuses triage while the change still has a linked waiting task", async () => {
+    const { load, writes, requests, ready, collection, listeners } = startKeeper();
     await waitFor(() => expect(ready()).toBe(true));
     await load({
       watches: { w1: WATCHING },
@@ -639,28 +737,44 @@ describe("kpi keeper template", () => {
         t1: {
           watch_id: "w1",
           change_id: "r1",
-          title: "How should this change be triaged?",
-          kind: "investigate",
-          status: "needs_input",
-          ask: "Investigate this change, a known cause, or ignore it?",
-          options: ["Investigate", "Ignore it"],
+          title: "Roll back the checkout deploy",
+          kind: "rollback",
+          status: "needs_approval",
+          ask: "Roll back yesterday's deploy?",
         },
       },
     });
-    await waitFor(() => expect(button("Investigate")).toBeDefined());
-    // The needs-panel option comes before the change card's own Investigate button.
-    button("Investigate")?.click();
-    await waitFor(() => expect(requests).toHaveLength(1));
-    await waitFor(() => expect(button("Ignore")?.disabled).toBe(true));
-    const ignore = button("Ignore") as HTMLButtonElement;
-    const dismiss = button("Dismiss") as HTMLButtonElement;
-    expect(dismiss.disabled).toBe(true);
-    ignore.click();
-    dismiss.click();
+    await waitFor(() => expect(button("Ignore")).toBeDefined());
+    expect(button("Ignore")?.disabled).toBe(true);
+    expect(button("Dismiss")?.disabled).toBe(true);
+    expect(document.body.textContent).toContain("Answer or reject its open task first");
+    button("Ignore")?.click();
+    button("Dismiss")?.click();
     await new Promise((resolve) => {
       setTimeout(resolve, 50);
     });
     expect(writes).toHaveLength(0);
+    // The pending approval is retired first; then the dismissal goes through and
+    // retires the question: it leaves Waiting on you and cannot be answered.
+    const skipped = await collection("tasks").replace("t1", {
+      ...WAITING_TASK,
+      status: "skipped",
+    });
+    listeners.tasks?.({ status: "live", items: [skipped], nextCursor: null } as never);
+    await waitFor(() => expect(button("Dismiss")?.disabled).toBe(false));
+    writes.splice(0); // the test's own skip write is not the page's doing
+    button("Dismiss")?.click();
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]).toMatchObject({
+      collection: "changes",
+      id: "r1",
+      value: { status: "dismissed" },
+    });
+    await waitFor(() =>
+      expect(document.querySelector('section[aria-label="Waiting on you"]')).toBeNull(),
+    );
+    expect(button("Approve")).toBeUndefined();
+    expect(requests).toHaveLength(0);
   });
 
   it("offers no triage controls on an investigating change", async () => {
@@ -684,6 +798,10 @@ describe("kpi keeper template", () => {
     await waitFor(() => expect(button("Measure now")).toBeDefined());
     button("Measure now")?.click();
     expect(requests).toEqual([{ action: "measure_now", params: {}, writesBefore: 0 }]);
+    // A running watch shows no planning controls, so the page never sends these after Go.
+    expect(button("Check workability")).toBeUndefined();
+    expect(button("Revise plan with feedback")).toBeUndefined();
+    expect(button("Go: start watching")).toBeUndefined();
   });
 
   it("puts a discarded KPI's suggestion back on the list", async () => {
@@ -740,6 +858,89 @@ describe("kpi keeper template", () => {
       value: { status: "picked" },
     });
   });
+
+  it.each([
+    {
+      name: "Pause",
+      stage: "watching",
+      copied: false,
+      clicks: ["Pause"],
+      params: { command: "pause" },
+    },
+    {
+      name: "Pause on a copied watch",
+      stage: "watching",
+      copied: true,
+      clicks: ["Pause"],
+      params: { command: "pause" },
+    },
+    {
+      name: "Resume",
+      stage: "paused",
+      copied: false,
+      clicks: ["Resume"],
+      params: { command: "resume" },
+    },
+    {
+      name: "Resume a copied watch",
+      stage: "watching",
+      copied: true,
+      clicks: ["Resume"],
+      params: { command: "resume" },
+    },
+    {
+      name: "Stop after its confirmation",
+      stage: "watching",
+      copied: false,
+      clicks: ["Stop", "Stop"],
+      params: { command: "stop" },
+    },
+    {
+      name: "Watch again",
+      stage: "done",
+      copied: false,
+      clicks: ["Watch again"],
+      params: { command: "resume" },
+    },
+    {
+      name: "Check again",
+      stage: "not_feasible",
+      copied: false,
+      clicks: ["Check again"],
+      action: "evaluate_watch",
+      params: { watch_id: "w1", request_id: expect.any(String) },
+    },
+  ])(
+    "requests $name from the watch controls",
+    async ({ stage, copied, clicks, params, action }) => {
+      const { load, requests, ready } = startKeeper();
+      await waitFor(() => expect(ready()).toBe(true));
+      await load({
+        watches: {
+          w1: copied
+            ? { ...WATCHING, stage, owner_space_id: "source-space" }
+            : { ...WATCHING, stage },
+        },
+      });
+      await waitFor(() => expect(button(clicks[0])).toBeDefined());
+      button(clicks[0])?.click();
+      if (clicks.length > 1) {
+        // The first click only opened the confirmation.
+        await waitFor(() =>
+          expect(document.body.textContent).toContain("Stop the watch and wrap up?"),
+        );
+        button(clicks[1])?.click();
+      }
+      await waitFor(() => expect(requests).toHaveLength(1));
+      expect(requests).toEqual([
+        {
+          action: action ?? "control_watch",
+          params,
+          writesBefore: 0,
+        },
+      ]);
+    },
+  );
 
   it("shows an example watch in a template preview, with its controls off", async () => {
     const { load, writes, ready } = startKeeper({ preview: true });
@@ -902,6 +1103,14 @@ describe("kpi keeper revision", () => {
     expect(action?.description).toMatch(/plan changed[^.]*review it and press Go again/);
     expect(action?.description).toMatch(/ifVersion/);
     expect(action?.description).toMatch(/hourly stall check/);
+    for (const name of ["evaluate_watch", "revise_plan"]) {
+      const text =
+        KPI_KEEPER_REVISION.actions?.find((item) => item.name === name)?.description ?? "";
+      expect(text).toMatch(/pre-start stage \(`new`, `evaluating`, `planned` or `not_feasible`\)/);
+      expect(text).toMatch(/It is already running; pause or stop it first/);
+      expect(text).toMatch(/Re-check the stage after any conditional-write conflict/);
+    }
+    expect(KPI_KEEPER_REVISION.guide).toMatch(/pull a running watch back into planning/);
   });
 
   it("keeps the pass timer and stall timer in the owning space session", () => {
@@ -993,6 +1202,8 @@ describe("kpi keeper revision", () => {
     expect(action).toMatch(/no owner or loop is required/i);
     expect(action).toMatch(/task ID and answer to the loop session/);
     expect(action).toMatch(/loop relays it to the worker/);
+    expect(action).toMatch(/task's change is\s+`ignored` or `dismissed`[^.]*do no work/);
+    expect(action).toMatch(/already triaged/);
     expect(action).toMatch(/Do not send directly to the task's session/);
     expect(action).toMatch(/ifVersion/);
     expect(KPI_KEEPER_TASK_SCHEMA.properties.response.properties.answer_id).toEqual({
@@ -1005,5 +1216,7 @@ describe("kpi keeper revision", () => {
     expect(guide).toMatch(/owner_session_id[^.]*owner_space_id[^.]*using `if_version`/i);
     expect(guide).toMatch(/never message the source loop/i);
     expect(guide).toMatch(/not server-enforced/i);
+    expect(guide).toMatch(/stops the related `todo` or `running` work/);
+    expect(guide).toMatch(/answering it does no work/);
   });
 });
