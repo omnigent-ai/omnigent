@@ -12,13 +12,15 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 
-from omnigent.db.db_models import workspace_scope
+from omnigent.db import utils as db_utils
+from omnigent.db.db_models import SqlProjectTicketEvent, workspace_scope
 from omnigent.factory import ticket_store
 from omnigent.factory.ticket_store import (
     NOTIFICATION_PENDING,
     NOTIFICATION_QUEUED,
     NOTIFICATION_SKIPPED,
     NOTIFICATION_STATES,
+    DeleteProgress,
     EventActor,
     SqlAlchemyProjectTicketStore,
     TicketEventCapError,
@@ -118,19 +120,39 @@ def _link_from_two_threads(
 
 
 def test_a_new_ticket_starts_with_its_created_event(
-    store: SqlAlchemyProjectTicketStore, project: str
+    store: SqlAlchemyProjectTicketStore, project: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    ticket = store.create_ticket(
-        project,
-        title="Fix the login",
-        description="It times out.",
-        stage_id="open",
-        actor=PERSON,
-        labels=[{"key": "kind", "value": "bug"}],
-        related_ids=[uuid.uuid4().hex],
-        requested_by="owner@example.com",
-        payload={"source": "board"},
-    )
+    class SerializationFailure(Exception):
+        sqlstate = "40001"
+
+    commits = 0
+    commit = sa.orm.Session.commit
+
+    def fail_first_commit(session: sa.orm.Session) -> None:
+        nonlocal commits
+        commits += 1
+        if commits == 1:
+            # The store has flushed both inserts, but neither has committed.
+            assert not session.new
+            raise sa.exc.DBAPIError("COMMIT", {}, SerializationFailure(), False)
+        commit(session)
+
+    with monkeypatch.context() as retry:
+        retry.setattr(db_utils, "is_cockroachdb", lambda dialect: True)
+        retry.setattr(sa.orm.Session, "commit", fail_first_commit)
+        ticket = store.create_ticket(
+            project,
+            title="Fix the login",
+            description="It times out.",
+            stage_id="open",
+            actor=PERSON,
+            labels=[{"key": "kind", "value": "bug"}],
+            related_ids=[uuid.uuid4().hex],
+            requested_by="owner@example.com",
+            payload={"source": "board"},
+        )
+    assert commits == 2
+    assert [listed.id for listed in store.list_tickets(project).items] == [ticket.id]
     assert store.get_ticket(project, ticket.id) == ticket
     assert ticket.labels == [{"key": "kind", "value": "bug"}] and len(ticket.related_ids) == 1
     assert (ticket.comment_count, ticket.next_event_position) == (0, 1)
@@ -234,7 +256,10 @@ def test_oversized_values_are_refused(store: SqlAlchemyProjectTicketStore, proje
         store.create_ticket(
             project, title="x" * 2000, description="", stage_id="open", actor=PERSON
         )
-    ticket = _create(store, project, "Small")
+    related = [uuid.uuid4().hex]
+    ticket = store.create_ticket(
+        project, title="Small", description="", stage_id="open", actor=PERSON, related_ids=related
+    )
     with pytest.raises(TicketValueTooLargeError):
         store.append_event(
             project,
@@ -246,19 +271,21 @@ def test_oversized_values_are_refused(store: SqlAlchemyProjectTicketStore, proje
     with pytest.raises(TicketStoreError):
         store.update_ticket(project, ticket.id, actor=PERSON, related_ids=[uuid.uuid4().hex] * 33)
 
-    # A short id next to a valid one is refused, not packed into the valid id's bytes.
-    malformed = ["abcd", uuid.uuid4().hex]
-    with pytest.raises(TicketStoreError, match="related ticket is not an id"):
-        store.create_ticket(
-            project,
-            title="Bad",
-            description="",
-            stage_id="open",
-            actor=PERSON,
-            related_ids=malformed,
-        )
-    with pytest.raises(TicketStoreError, match="related ticket is not an id"):
-        store.update_ticket(project, ticket.id, actor=PERSON, related_ids=malformed)
+    # Whitespace can leave fewer than 16 decoded bytes despite a 32-character input.
+    for bad_id in ("abcd", "ab" * 15 + "  ", "  " + "ab" * 15, " " * 32):
+        malformed = [bad_id, uuid.uuid4().hex]
+        with pytest.raises(TicketStoreError, match="related ticket is not an id"):
+            store.create_ticket(
+                project,
+                title="Bad",
+                description="",
+                stage_id="open",
+                actor=PERSON,
+                related_ids=malformed,
+            )
+        with pytest.raises(TicketStoreError, match="related ticket is not an id"):
+            store.update_ticket(project, ticket.id, actor=PERSON, related_ids=malformed)
+        assert store.get_ticket(project, ticket.id) == ticket
     with pytest.raises(TicketStoreError, match="session is not an id"):
         store.link_session(project, ticket.id, "abcd")
     assert store.get_ticket(project, "abcd") is None
@@ -286,7 +313,7 @@ def test_tickets_are_scoped_to_their_workspace(
 
 
 def test_the_delivery_outbox_reads_states_across_workspaces_in_key_order(
-    store: SqlAlchemyProjectTicketStore,
+    store: SqlAlchemyProjectTicketStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     events = []
     for workspace in (2, 1):
@@ -326,6 +353,47 @@ def test_the_delivery_outbox_reads_states_across_workspaces_in_key_order(
     pages = _pages(lambda after: store.pending_notifications(wanted, after=after, limit=3))
     assert [len(page) for page in pages] == [3, 1]
     assert [event.id for page in pages for event in page] == [event.id for event in expected]
+
+    # Move a row between state scans so both result sets include its full key.
+    # Use the reader's transaction to exercise this on every isolation level.
+    session_maker = store._session
+
+    @contextlib.contextmanager
+    def move_between_scans(query_name: str) -> Iterator[sa.orm.Session]:
+        with session_maker(query_name) as session:
+            execute = session.execute
+            scans = 0
+
+            def execute_then_move(statement: Any, *args: Any, **kwargs: Any) -> Any:
+                nonlocal scans
+                scans += 1
+                if scans == 2:
+                    moved = expected[0]
+                    execute(
+                        sa.update(SqlProjectTicketEvent)
+                        .where(
+                            SqlProjectTicketEvent.workspace_id == moved.workspace_id,
+                            SqlProjectTicketEvent.project_id == moved.project_id,
+                            SqlProjectTicketEvent.ticket_id == moved.ticket_id,
+                            SqlProjectTicketEvent.id == moved.id,
+                        )
+                        .values(notification_state=NOTIFICATION_QUEUED)
+                    )
+                return execute(statement, *args, **kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(session, "execute", execute_then_move)
+                yield session
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_session", move_between_scans)
+        raced = store.pending_notifications(wanted, limit=3)
+    assert [event.id for event in raced.items] == [event.id for event in expected[:3]]
+    assert raced.next_cursor is not None
+    assert [
+        event.id for event in store.pending_notifications(wanted, after=raced.next_cursor).items
+    ] == [expected[3].id]
+    assert store.set_notification_state(expected[0], NOTIFICATION_PENDING)
 
     first = expected[0]
     assert first.notification_state == NOTIFICATION_PENDING
@@ -368,6 +436,67 @@ def test_the_delivery_outbox_reads_states_across_workspaces_in_key_order(
     with _statements(store) as statements:
         store.pending_notifications(tuple(NOTIFICATION_STATES) * 3, limit=1)
     assert len(_selects(statements)) == len(NOTIFICATION_STATES)
+
+
+def test_mysql_outbox_uses_notification_index_with_sparse_states(
+    store: SqlAlchemyProjectTicketStore, project: str
+) -> None:
+    if store._dialect != "mysql":
+        pytest.skip("This plan regression requires MySQL 8.")
+
+    ticket = _create(store, project, "Sparse outbox")
+    with store._engine.begin() as connection:
+        template = dict(
+            connection.execute(sa.select(SqlProjectTicketEvent.__table__).limit(1))
+            .mappings()
+            .one()
+        )
+        connection.execute(
+            sa.insert(SqlProjectTicketEvent.__table__),
+            [
+                dict(
+                    template,
+                    id=uuid.uuid4().hex,
+                    position=position,
+                    notification_state=(
+                        NOTIFICATION_PENDING if position >= 999 else NOTIFICATION_QUEUED
+                    ),
+                )
+                for position in range(1, 1001)
+            ],
+        )
+    plans: list[dict[str, Any]] = []
+
+    def explain(connection: Any, cursor: Any, statement: str, parameters: Any, *args: Any) -> None:
+        if (
+            statement.lstrip().upper().startswith("SELECT")
+            and "project_ticket_events" in statement
+        ):
+            with connection.connection.cursor() as probe:
+                # Do not refresh statistics: the hint must also hold with stale statistics.
+                probe.execute("EXPLAIN " + statement, parameters)
+                names = [column[0] for column in probe.description]
+                plans.extend(dict(zip(names, row, strict=True)) for row in probe.fetchall())
+
+    sa.event.listen(store._engine, "before_cursor_execute", explain)
+    try:
+        first = store.pending_notifications((NOTIFICATION_PENDING,), limit=1)
+        assert first.items[0].ticket_id == ticket.id and first.items[0].position == 0
+        assert first.next_cursor is not None
+        continued = store.pending_notifications(
+            (NOTIFICATION_PENDING,), after=first.next_cursor, limit=1
+        )
+        assert [event.position for event in continued.items] == [999]
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", explain)
+    assert len(plans) == 2
+    print(f"MySQL sparse outbox EXPLAIN: {plans!r}")
+    for plan in plans:
+        # Only this index may be considered, even when another plan looks cheaper.
+        assert plan["possible_keys"] == "ix_project_ticket_events_notification", plan
+        assert plan["key"] == "ix_project_ticket_events_notification", plan
+        assert plan["type"] in ("ref", "range"), plan
+        assert "filesort" not in (plan["Extra"] or "").lower(), plan
 
 
 def test_sessions_link_once_and_page_by_session_id(
@@ -448,8 +577,52 @@ def test_deletes_remove_activity_in_bounded_batches(
     assert store.ticket_sessions(project, ticket.id).items == []
     assert store.delete_ticket(project, ticket.id) is False
     assert store.get_ticket(project, other.id) is not None
-    assert store.delete_project_tickets(project) == 1
-    assert store.delete_project_tickets(project) == 0
+    monkeypatch.setattr(store, "_delete_children", sweep)
+    assert store.delete_project_tickets(project) == DeleteProgress(deleted=1, has_more=False)
+    assert store.delete_project_tickets(project) == DeleteProgress(deleted=0, has_more=False)
+
+    interrupted = _create(store, project, "Interrupted")
+    for _ in range(4):
+        store.append_event(project, interrupted.id, kind="comment", payload={}, actor=PERSON)
+    store.link_session(project, interrupted.id, uuid.uuid4().hex)
+
+    def sweep_then_fail(model: Any, order: Any, key: Any) -> None:
+        sweep(model, order, key)
+        raise RuntimeError("interrupted after the committed sweep")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_delete_children", sweep_then_fail)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            store.delete_project_tickets(project)
+    assert store.get_ticket(project, interrupted.id) is not None
+    assert store.list_events(project, interrupted.id).items == []
+    assert store.delete_project_tickets(project) == DeleteProgress(deleted=1, has_more=False)
+    assert store.ticket_sessions(project, interrupted.id).items == []
+    assert store.pending_notifications(tuple(NOTIFICATION_STATES)).items == []
+
+    for index in range(5):
+        _create(store, project, f"Concurrent cleanup {index}")
+    delete_ticket = store.delete_ticket
+    candidates = store.list_tickets(project, limit=2).items
+    raced_ids = {candidate.id for candidate in candidates}
+
+    def another_deleter_wins(project_id: str, ticket_id: str) -> bool:
+        if ticket_id in raced_ids:
+            assert delete_ticket(project_id, ticket_id)
+        return delete_ticket(project_id, ticket_id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "delete_ticket", another_deleter_wins)
+        progress = store.delete_project_tickets(project, max_tickets=2)
+    assert progress == DeleteProgress(deleted=0, has_more=True)
+    assert len(store.list_tickets(project).items) == 3
+    deleted = 0
+    while progress.has_more:
+        progress = store.delete_project_tickets(project, max_tickets=2)
+        deleted += progress.deleted
+    assert deleted == 3
+    assert store.list_tickets(project).items == []
+    assert store.pending_notifications(tuple(NOTIFICATION_STATES)).items == []
 
 
 def test_every_listing_query_is_limited(store: SqlAlchemyProjectTicketStore, project: str) -> None:

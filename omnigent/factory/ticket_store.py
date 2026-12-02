@@ -105,6 +105,14 @@ class Page(Generic[_ItemT]):
 
 
 @dataclass(frozen=True)
+class DeleteProgress:
+    """Tickets deleted by this call and whether project cleanup has another page."""
+
+    deleted: int
+    has_more: bool
+
+
+@dataclass(frozen=True)
 class EventActor:
     """Who caused an event: a person, an agent's session, or both."""
 
@@ -160,7 +168,8 @@ def parse_id(value: str | None) -> str | None:
     if not value:
         return None
     try:
-        return uuid_to_bytes(value).hex()
+        decoded = uuid_to_bytes(value)
+        return decoded.hex() if len(decoded) == 16 else None
     except InvalidUuidError:
         return None
 
@@ -305,24 +314,26 @@ class SqlAlchemyProjectTicketStore:
         project_id = _require_id(project_id, "project")
         ticket_id = uuid.uuid4().hex
         now = now_epoch()
-        row = SqlProjectTicket(
-            project_id=project_id,
-            id=ticket_id,
-            title=title,
-            description=description,
-            stage_id=stage_id,
-            labels=_labels(labels),
-            related_ids=_pack_related(related_ids),
-            latest_update="",
-            requested_by=requested_by,
-            comment_count=0,
-            next_event_position=1,
-            created_at=now,
-            updated_at=now,
-        )
-        created = self._event_row(row, 0, "created", payload or {}, actor, now)
+        checked_labels = _labels(labels)
+        packed_related = _pack_related(related_ids)
 
         def write(session: Session) -> Ticket:
+            row = SqlProjectTicket(
+                project_id=project_id,
+                id=ticket_id,
+                title=title,
+                description=description,
+                stage_id=stage_id,
+                labels=checked_labels,
+                related_ids=packed_related,
+                latest_update="",
+                requested_by=requested_by,
+                comment_count=0,
+                next_event_position=1,
+                created_at=now,
+                updated_at=now,
+            )
+            created = self._event_row(row, 0, "created", payload or {}, actor, now)
             session.add(row)
             session.add(created)
             session.flush()
@@ -566,7 +577,15 @@ class SqlAlchemyProjectTicketStore:
                 )
                 if cursor is not None:
                     stmt = stmt.where(keyset_after(self._dialect, order, cursor))
-                stmt = stmt.order_by(*order).limit(limit + 1)
+                stmt = (
+                    stmt.with_hint(
+                        SqlProjectTicketEvent,
+                        "FORCE INDEX (ix_project_ticket_events_notification)",
+                        "mysql",
+                    )
+                    .order_by(*order)
+                    .limit(limit + 1)
+                )
                 per_state.append(list(session.execute(stmt).scalars()))
         merged = list(
             heapq.merge(
@@ -580,6 +599,11 @@ class SqlAlchemyProjectTicketStore:
                 ),
             )
         )
+        unique = {
+            (row.workspace_id, row.project_id, row.ticket_id, row.position, row.id): row
+            for row in merged
+        }
+        merged = list(unique.values())
         page = merged[:limit]
         next_cursor = None
         if len(merged) > limit and page:
@@ -744,18 +768,21 @@ class SqlAlchemyProjectTicketStore:
             if existed is not None:
                 return existed
 
-    def delete_project_tickets(self, project_id: str, *, max_tickets: int = DELETE_BATCH) -> int:
+    def delete_project_tickets(
+        self, project_id: str, *, max_tickets: int = DELETE_BATCH
+    ) -> DeleteProgress:
         """Delete up to *max_tickets* of a project's tickets with their activity.
 
-        Bounded per call; callers loop until it returns 0.
+        Bounded per call; callers continue while ``has_more`` is true, even if
+        another deleter removed every candidate and ``deleted`` is zero.
 
-        :returns: The number of tickets deleted.
+        :returns: The number deleted by this call and whether another page remains.
         """
         page = self.list_tickets(project_id, limit=min(max_tickets, TICKET_PAGE_MAX))
         deleted = 0
         for ticket in page.items:
             deleted += self.delete_ticket(project_id, ticket.id)
-        return deleted
+        return DeleteProgress(deleted=deleted, has_more=page.next_cursor is not None)
 
     # ── Internals ───────────────────────────────────────────────────────────
 
