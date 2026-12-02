@@ -14,12 +14,11 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError, OperationalError
 
 from omnigent.db.beta_factory_models import SqlBetaFactoryEvent
-from omnigent.db.cockroachdb import _crdb_server_version, _prepare_crdb_schema_transaction
 from omnigent.db.utils import (
-    _build_alembic_config,
     _get_current_db_revision,
     get_or_create_engine,
 )
+from tests.db.test_migration_scheduled_tasks import _migrate_on_one_connection
 
 _PREVIOUS = "b6331f2646e7"
 _REVISION = "46dcd45ae38a"
@@ -41,13 +40,19 @@ def engine(db_uri: str) -> Iterator[Engine]:
 
 
 def _migrate(db_uri: str, engine: Engine, step: Step, target: str) -> None:
-    config = _build_alembic_config(db_uri)
-    with engine.connect() as connection:
-        if engine.dialect.name == "cockroachdb":
-            _prepare_crdb_schema_transaction(connection, _crdb_server_version(engine))
-        config.attributes["connection"] = connection
-        step(config, target)
-        connection.commit()
+    _migrate_on_one_connection(engine, target, downgrade=step is command.downgrade)
+
+
+def _hide_old_index(engine: Engine) -> None:
+    dialect = engine.dialect.name
+    if dialect not in {"mysql", "cockroachdb"}:
+        return
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            f"ALTER TABLE {_TABLE} ALTER INDEX {_OLD_INDEX} INVISIBLE"
+            if dialect == "mysql"
+            else f"ALTER INDEX {_TABLE}@{_OLD_INDEX} NOT VISIBLE"
+        )
 
 
 def _assert_schema(engine: Engine, *, upgraded: bool, visible: bool | None = None) -> None:
@@ -105,9 +110,11 @@ def test_upgrade_stages_the_index_and_downgrade_restores_visibility(
     with engine.begin() as connection:
         connection.execute(events.insert(), row)
 
+    _hide_old_index(engine)
     _migrate(db_uri, engine, command.downgrade, _PREVIOUS)
     _assert_schema(engine, upgraded=False)
     assert _get_current_db_revision(engine) == _PREVIOUS
+    _hide_old_index(engine)
     _migrate(db_uri, engine, command.upgrade, _REVISION)
     _assert_schema(engine, upgraded=True)
     assert _get_current_db_revision(engine) == _REVISION
@@ -125,6 +132,7 @@ def test_retry_after_version_stamp_failure(
     start, target = (_PREVIOUS, _REVISION) if upgrading else (_REVISION, _PREVIOUS)
     _migrate(db_uri, engine, command.downgrade, _PREVIOUS)
     _migrate(db_uri, engine, command.upgrade, start)
+    _hide_old_index(engine)
 
     def fail_stamp(*args: object, **kwargs: object) -> None:
         raise OperationalError("UPDATE alembic_version", {}, RuntimeError("connection lost"))
@@ -152,7 +160,9 @@ def test_retry_after_version_stamp_failure(
         _migrate(db_uri, engine, step, target)
         create.assert_not_called()
         if drop_rolled_back:
-            drop.assert_called_once_with(_NEW_INDEX, table_name=_TABLE)
+            drop.assert_called_once_with(
+                _NEW_INDEX, table_name=_TABLE, schema=engine.dialect.default_schema_name
+            )
         else:
             drop.assert_not_called()
         execute.assert_not_called()

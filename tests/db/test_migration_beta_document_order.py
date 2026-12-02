@@ -170,9 +170,10 @@ def test_retention_and_eviction_plans_use_ordered_indexes(engine: Engine, worklo
             else params
         )
         prefix = "EXPLAIN QUERY PLAN " if dialect == "sqlite" else "EXPLAIN "
-        plan = "\n".join(
-            str(tuple(row))
-            for row in connection.exec_driver_sql(prefix + str(compiled), parameters)
-        )
-    assert re.search(rf"\b{re.escape(expected)}\b", plan), plan
+        rows = connection.exec_driver_sql(prefix + str(compiled), parameters).all()
+        plan = "\n".join(str(tuple(row)) for row in rows)
+    if dialect == "mysql":
+        assert expected in {row._mapping["key"] for row in rows}, plan
+    else:
+        assert re.search(rf"\b{re.escape(expected)}\b", plan), plan
     assert not re.search(r"\bsort\b|filesort|temp b-tree", plan, re.IGNORECASE), plan
