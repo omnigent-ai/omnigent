@@ -426,8 +426,9 @@ the header menu), and each place is a separate entry point.
   is made in one click. Hill climber starts with a target chosen from scanned
   sessions or entered directly, evaluates feasibility and proposes a plan. The
   person can revise the plan or approve it with **Go**, then follow the climb,
-  hypotheses and metric series and approve or answer tasks waiting on them. A
-  separate **Conversation** card shows the latest three notes or all notes.
+  hypotheses and metric series and answer approvals, questions, or blocked tasks
+  in **Waiting on you**. A separate **Conversation** card shows the latest three
+  notes or all notes.
   **See an example climb** shows a read-only example; **Suggest more** and the
   hypothesis **Add** box propose further ideas. **Pause** stops after the current step; **Resume** continues, **Stop** wraps up
   with the best result, and **Climb further** continues a finished climb. With
@@ -1728,9 +1729,10 @@ its discoverability.
   work** (before a story exists) and **Refresh data**; `web/src/gadgets/templates/*.test.ts`
   drive them. Hill climber's preview shows an example with controls off; **Use
   template** creates a gadget where a person picks a target, reviews the plan,
-  starts the climb with **Go**, and responds to approvals or questions. Before
-  starting, **Pick a different target** → **Discard** removes the target and
-  its plan; a not-climbable target can take more context via **Re-evaluate**.
+  starts the climb with **Go**, and responds to approvals, questions or blocked
+  tasks with a suggested option or free text. Before starting, **Pick a different
+  target** → **Discard** removes the target and its plan; a not-climbable target
+  can take more context via **Re-evaluate**.
   **See an example climb** opens sample data; **Suggest more** requests hypotheses
   and the **Add** box adds the person's idea. **Pause**, **Resume**, **Stop**, and
   **Climb further** request state changes, including continuing a finished climb. Its template tests cover these

@@ -763,6 +763,190 @@ describe("hill climber template", () => {
     expect(button("Reject")?.disabled).toBe(false);
   });
 
+  it("offers a blocked task's options and free text to unblock it, and sends the answer", async () => {
+    const htmlOverride = HILL_CLIMBER_HTML.replace(
+      "(async () => {",
+      "window.scrollTo = function () { document.body.dataset.unblockScrolls = String(Number(document.body.dataset.unblockScrolls || 0) + 1); }; (async () => {",
+    );
+    const { load, requests, writes, ready } = startClimber({ htmlOverride });
+    const blocked = {
+      ...WAITING_TASK,
+      title: "Choose a path",
+      status: "blocked",
+      ask: "Pick **a path**",
+      options: ["Use default", "Skip"],
+    };
+    const input = { ...WAITING_TASK, title: "Input first", status: "needs_input", ask: "Which?" };
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: CLIMBING }, tasks: { t1: blocked, t2: input, t3: WAITING_TASK } });
+    await waitFor(() => expect(document.body.textContent).toContain("Waiting on you (3)"));
+    expect(byId("needs-top").textContent).toContain("3 waiting on you");
+    expect([...document.querySelectorAll(".needs-item")].map((item) => item.id)).toEqual([
+      "needs-t3",
+      "needs-t2",
+      "needs-t1",
+    ]);
+    const panelTask = byId("needs-t1");
+    expect(panelTask.textContent).toContain("Blocked");
+    expect(panelTask.querySelector("strong")?.textContent).toBe("a path");
+    expect(panelTask.querySelector("#resp-t1")).not.toBeNull();
+    const blockedLabel = [...document.querySelectorAll("button.badge-button")].find((item) =>
+      item.textContent?.includes("Blocked ↑"),
+    ) as HTMLButtonElement;
+    const previousScrolls = Number(document.body.dataset.unblockScrolls || 0);
+    blockedLabel.click();
+    expect(document.activeElement?.id).toBe("opt-t1-0");
+    expect(Number(document.body.dataset.unblockScrolls)).toBe(previousScrolls + 1);
+    button("Unblock")?.click();
+    expect(document.activeElement?.id).toBe("opt-t1-0");
+    expect(Number(document.body.dataset.unblockScrolls)).toBe(previousScrolls + 2);
+    button("Use default")?.click();
+    expect(requests).toEqual([
+      {
+        action: "respond_to_task",
+        params: { task_id: "t1", decision: "answer", text: "Use default" },
+        writesBefore: 0,
+      },
+    ]);
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]).toMatchObject({
+      collection: "tasks",
+      id: "t1",
+      value: { response: { decision: "answer", text: "Use default" } },
+    });
+    await waitFor(() => expect(document.body.textContent).toContain("Waiting on you (2)"));
+    expect(document.body.textContent).toContain("You answered: Use default");
+    const tasksCard = [...document.querySelectorAll(".card")].find(
+      (card) => card.querySelector("h3")?.textContent === "Tasks",
+    );
+    expect(tasksCard?.textContent).toContain("1 answered");
+    expect(tasksCard?.textContent).not.toContain("1 blocked");
+  });
+
+  it("uses blocked task detail as the prompt and sends a free-text unblock answer", async () => {
+    const { load, requests, writes, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      climbs: { c1: CLIMBING },
+      tasks: {
+        t1: {
+          climb_id: "c1",
+          title: "Blocked work",
+          status: "blocked",
+          detail: "Waiting on **review**",
+        },
+      },
+    });
+    await waitFor(() => expect(byId("needs-t1")).not.toBeNull());
+    expect(byId("needs-t1").querySelector("strong")?.textContent).toBe("review");
+    expect(byId("needs-t1").querySelector("details")).toBeNull();
+    const label = [...document.querySelectorAll("button.badge-button")].find((item) =>
+      item.textContent?.includes("Blocked ↑"),
+    ) as HTMLButtonElement;
+    label.click();
+    expect(document.activeElement?.id).toBe("resp-t1");
+    expect((document.querySelector("#resp-t1") as HTMLTextAreaElement).placeholder).toBe(
+      "Tell the agent how to unblock this",
+    );
+    typeInto("#resp-t1", "I will nudge the reviewer");
+    button("Send answer")?.click();
+    expect(requests).toEqual([
+      {
+        action: "respond_to_task",
+        params: { task_id: "t1", decision: "answer", text: "I will nudge the reviewer" },
+        writesBefore: 0,
+      },
+    ]);
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]).toMatchObject({
+      collection: "tasks",
+      id: "t1",
+      value: { response: { decision: "answer", text: "I will nudge the reviewer" } },
+    });
+  });
+
+  it("keeps blocked-task choices interlocked after an uncertain answer and retries the same operation", async () => {
+    const options: ({ idempotencyKey?: string } | undefined)[] = [];
+    const { load, requests, writes, ready } = startClimber({
+      request: (_action, option) => {
+        options.push(option);
+        return options.length === 1
+          ? Promise.reject(
+              Object.assign(new Error("timeout"), {
+                code: "DEADLINE_EXCEEDED",
+                operationId: "blocked-op",
+              }),
+            )
+          : Promise.resolve({ actionId: "a1" });
+      },
+    });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      climbs: { c1: CLIMBING },
+      tasks: { t1: { ...WAITING_TASK, status: "blocked", options: ["Try another path", "Skip"] } },
+    });
+    await waitFor(() => expect(button("Try another path")).toBeDefined());
+    button("Try another path")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    expect(button("Skip")?.disabled).toBe(true);
+    expect((document.querySelector("#resp-t1") as HTMLTextAreaElement).disabled).toBe(true);
+    button("Retry")?.click();
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(options).toEqual([undefined, { idempotencyKey: "blocked-op" }]);
+    expect(requests.map((r) => r.params)).toEqual([
+      { task_id: "t1", decision: "answer", text: "Try another path" },
+      { task_id: "t1", decision: "answer", text: "Try another path" },
+    ]);
+    expect(writes[0]).toMatchObject({
+      id: "t1",
+      value: { response: { decision: "answer", text: "Try another path" } },
+    });
+  });
+
+  it("shows a blocked task in the waiting panel before a climb starts", async () => {
+    const { load, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: PLANNED }, tasks: { t1: { ...WAITING_TASK, status: "blocked" } } });
+    await waitFor(() => expect(document.body.textContent).toContain("Waiting on you (1)"));
+    expect(byId("needs-top").textContent).toContain("2 waiting on you");
+  });
+
+  it("retries saving a blocked answer before the climb starts without resending it", async () => {
+    const { load, requests, writes, failing, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      climbs: { c1: PLANNED },
+      tasks: { t1: { ...WAITING_TASK, status: "blocked", options: ["Wait"] } },
+    });
+    await waitFor(() => expect(button("Wait")).toBeDefined());
+    failing.tasks = 1;
+    button("Wait")?.click();
+    await waitFor(() => expect(button("Retry")).toBeDefined());
+    expect(requests).toHaveLength(1);
+    button("Retry")?.click();
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]).toMatchObject({
+      collection: "tasks",
+      id: "t1",
+      value: { response: { decision: "answer", text: "Wait" } },
+    });
+    expect(requests).toHaveLength(1);
+  });
+
+  it("does not ask again for a blocked task with a recorded response", async () => {
+    const { load, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      climbs: { c1: CLIMBING },
+      tasks: {
+        t1: { ...WAITING_TASK, status: "blocked", response: { decision: "answer", text: "Wait" } },
+      },
+    });
+    await waitFor(() => expect(document.body.textContent).toContain("You answered: Wait"));
+    expect(document.querySelector('section[aria-label="Waiting on you"]')).toBeNull();
+    expect(button("Unblock")).toBeUndefined();
+  });
+
   it("answers a task waiting on the person, then records the answer on the task", async () => {
     const { load, writes, requests, ready } = startClimber();
     await waitFor(() => expect(ready()).toBe(true));
@@ -1241,7 +1425,11 @@ describe("hill climber template", () => {
     await load();
 
     await waitFor(() => expect(document.body.textContent).toContain("Example climb."));
-    expect(document.body.textContent).toContain("Waiting on you (2)");
+    expect(document.body.textContent).toContain("Waiting on you (3)");
+    expect(byId("needs-t7").textContent).toContain("Blocked");
+    const blockedButtons = [...byId("needs-t7").querySelectorAll("button")];
+    expect(blockedButtons.length).toBeGreaterThanOrEqual(3);
+    expect(blockedButtons.every((candidate) => candidate.disabled)).toBe(true);
     expect(button("Approve")?.disabled).toBe(true);
     expect(button("Pause")?.disabled).toBe(true);
     await waitFor(() => expect(button("Show all (5)")).toBeDefined());
@@ -1298,6 +1486,9 @@ describe("hill climber revision", () => {
     expect(action).toMatch(/task ID and answer to the loop session/);
     expect(action).toMatch(/loop relays it to the worker/);
     expect(action).toMatch(/Do not send directly to the task's session/);
+    expect(action).toMatch(/blocked task/);
+    expect(HILL_CLIMBER_REVISION.guide).toMatch(/`blocked`[^\n]*Waiting on you/);
+    expect(HILL_CLIMBER_REVISION.guide).toMatch(/`blocked`[^\n]*`options`/);
     expect(HILL_CLIMBER_REVISION.guide).toMatch(
       /loop receives the task ID and answer[^.]*relays them with sys_session_send to the worker/,
     );

@@ -147,7 +147,7 @@ export const HILL_CLIMBER_HYPOTHESIS_SCHEMA = {
   },
 };
 
-// A work item; `needs_approval` and `needs_input` ones wait on the person.
+// A work item; approval, input and blocked tasks can wait on the person.
 export const HILL_CLIMBER_TASK_SCHEMA = {
   type: "object",
   additionalProperties: false,
@@ -361,7 +361,7 @@ const PAGE_SCRIPT = `
 (async () => {
   "use strict";
   const OPEN = ["pending", "queued", "running", "needs_input"];
-  const NEEDS = ["needs_approval", "needs_input"];
+  const NEEDS = ["needs_approval", "needs_input", "blocked"];
   const COLLS = ["climbs", "suggestions", "hypotheses", "tasks", "series"];
   const ui = { demo: false, preview: false, confirm: null, open: {} };
   const pagination = (() => {
@@ -511,7 +511,7 @@ const PAGE_SCRIPT = `
     tasks: [
       ["t5", "Deploy the best build (549 ms) to staging", "deploy", "needs_approval", null, { ask: "Deploy branch " + TICK + "hc/listjobs-best" + TICK + " of **jobs-service** to staging and route 5% of staging traffic to it for 30 minutes?", detail: "Confirms the local gains with staging data before opening a PR. The deploy is rolled back afterwards." }],
       ["t6", "Pick the default page size for server-side pagination", "analysis", "needs_input", "h6", { ask: "Server-side pagination changes what API clients get back by default. Which default page size should the experiment use?", options: ["50", "100", "Keep unpaginated, test with an opt-in flag"] }],
-      ["t7", "Implement server-side pagination", "code_change", "blocked", "h6", { detail: "Waiting on the page size decision." }],
+      ["t7", "Implement server-side pagination", "code_change", "blocked", "h6", { detail: "Waiting on the page size decision.", ask: "How should the pagination experiment proceed while the default page size is undecided?", options: ["Use 50 for now", "Use 100 for now", "Skip pagination"] }],
       ["t4", "Stream the response body", "experiment", "running", "h5", { detail: "Third benchmark run in progress." }],
       ["t1", "Measure the baseline (3 runs)", "measure", "done", null, { result: "Median p95 842 ms." }],
       ["t2", "Batch the per-job run lookups", "experiment", "done", "h1", { result: "Kept: −187 ms." }],
@@ -811,7 +811,7 @@ const PAGE_SCRIPT = `
   const mine = (coll, c) => [...store[coll].values()].filter((d) => c && d.value.climb_id === c.id);
   const primaryOf = (c) => { const all = mine("series", c); return all.find((s) => s.value.role === "primary") || all[0] || null; };
   const waiting = (t) => NEEDS.includes(t.value.status) && !t.value.response && !sentAnswers.has(t.id);
-  const waitingTasks = (c) => mine("tasks", c).filter(waiting);
+  const waitingTasks = (c) => mine("tasks", c).filter(waiting).sort((a, b) => NEEDS.indexOf(a.value.status) - NEEDS.indexOf(b.value.status));
   function workingAction() {
     const e = openAction("evaluate_climb"); if (e) return [e, "Checking the metric and where it can be measured, then drafting a plan…"];
     const r = openAction("revise_plan"); if (r) return [r, "Revising the plan with your feedback…"];
@@ -1153,6 +1153,9 @@ const PAGE_SCRIPT = `
     else if (v.stage === "evaluating") out.push(h("div", { class: "card row sub" }, h("span", { class: "spinner" }), "The agent is evaluating this target…"));
     else if (last && last.status !== "done") out.push(h("div", { class: "card" }, actionStatus(last)));
     out.push(errLine("eval"), errLine("rev"), errLine("go"));
+    out.push(mine("tasks", c).filter((t) => !waiting(t)).map((t) => [errLine("resp:" + t.id), errLine("resp:" + t.id + ":a")]));
+    const needs = waitingTasks(c);
+    if (needs.length) out.push(needsPanel(needs));
 
     if (v.stage === "new" && !working) {
       const ctxId = "ctx-eval";
@@ -1270,16 +1273,17 @@ const PAGE_SCRIPT = `
         h("button", { type: "button", disabled: locked, "data-omnigent-requires": "action", onclick: () => respond("reject", drafts[draftId] || "") }, "Reject")));
     } else {
       if ((v.options || []).length) controls.push(h("div", { class: "row", style: "margin-bottom:6px" },
-        v.options.map((o, i) => h("button", { type: "button", id: "opt-" + t.id + "-" + i, disabled: locked, "data-omnigent-requires": "action", onclick: () => respond("answer", o) }, o))));
-      controls.push(field(draftId, { multiline: true, placeholder: (v.options || []).length ? "…or write your own answer" : "Your answer", rows: 2, disabled: locked, "data-omnigent-requires": "action" }));
+        v.options.slice(0, 8).map((o, i) => h("button", { type: "button", id: "opt-" + t.id + "-" + i, disabled: locked, "data-omnigent-requires": "action", onclick: () => respond("answer", o) }, o))));
+      controls.push(field(draftId, { multiline: true, placeholder: v.status === "blocked" ? "Tell the agent how to unblock this" : (v.options || []).length ? "…or write your own answer" : "Your answer", rows: 2, disabled: locked, "data-omnigent-requires": "action" }));
       controls.push(h("div", { class: "row", style: "margin-top:6px" },
         h("button", { type: "button", class: "primary", disabled: locked, "data-omnigent-requires": "action", onclick: () => { const txt = (drafts[draftId] || "").trim(); if (txt) respond("answer", txt); } }, sending ? "Sending…" : "Send answer")));
     }
     const flashing = ui.flash && ui.flash.id === t.id && ui.flash.until > Date.now();
+    const hasAsk = typeof v.ask === "string" && !!v.ask.trim();
     return h("div", Object.assign({ class: "needs-item" + (flashing ? " flash" : ""), id: "needs-" + t.id }, refAttrs("tasks", t, v.title)),
       h("div", { class: "row" }, badge(TASK[v.status][0], "warn"), h("span", { class: "t" }, v.title)),
-      v.ask ? md(v.ask) : null,
-      v.detail ? h("details", {}, h("summary", {}, "Details"), md(v.detail, "small-text")) : null,
+      hasAsk ? md(v.ask) : v.status === "blocked" && v.detail ? md(v.detail) : null,
+      v.detail && (hasAsk || v.status !== "blocked") ? h("details", {}, h("summary", {}, "Details"), md(v.detail, "small-text")) : null,
       h("div", { style: "margin-top:6px" }, controls),
       errLine(key), errLine(key + ":a"));
   }
@@ -1538,7 +1542,10 @@ const PAGE_SCRIPT = `
     const activeList = list.filter((t) => !["done", "skipped"].includes(t.value.status));
     const finished = list.filter((t) => ["done", "skipped"].includes(t.value.status));
     const counts = {};
-    for (const t of list) counts[t.value.status] = (counts[t.value.status] || 0) + 1;
+    for (const t of list) {
+      const status = NEEDS.includes(t.value.status) && (t.value.response || sentAnswers.has(t.id)) ? "answered" : t.value.status;
+      counts[status] = (counts[status] || 0) + 1;
+    }
     const row = (t) => {
       const v = t.value, sx = TASK[v.status] || [v.status, ""];
       const hy = v.hypothesis_id && store.hypotheses.get(v.hypothesis_id);
@@ -1555,7 +1562,7 @@ const PAGE_SCRIPT = `
         errLine("resp:" + t.id),
         waits
           ? h("div", { class: "row", style: "margin-top:6px" },
-            h("button", { type: "button", class: "primary small", onclick: () => goToAnswer(t) }, v.status === "needs_approval" ? "Review and approve" : "Answer"),
+            h("button", { type: "button", class: "primary small", onclick: () => goToAnswer(t) }, v.status === "needs_approval" ? "Review and approve" : v.status === "blocked" ? "Unblock" : "Answer"),
             openSessionBtn(v.session_id))
           : v.session_id ? h("div", { style: "margin-top:4px" }, openSessionBtn(v.session_id)) : null);
     };
@@ -1620,14 +1627,14 @@ export const HILL_CLIMBER_GUIDE = [
   "- `climbs`: at most one record (rule `one_climb`); this is the climb. `metric`, `feasibility` and `plan` as above; `feedback` (the conversation: kinds feedback, go and context from the person, agent from you; keep at most 50 and drop oldest entries or shorten the newest as needed to fit the entire serialized UTF-8 record within 26,624 bytes, leaving room in the 30,720-byte rule guard for operation metadata), `evidence` (sessions that motivated it), `status_note` (a one-line live status shown next to the controls), `stall_timer_id` (the stall check's timer; see Checking for stalls).",
   "- `suggestions`: candidate targets from `scan_sessions` (title, description, evidence, draft metric). The page sets `status`: `open`, `picked` (became the climb), `dismissed`, or `not_feasible` (picked, evaluated as not climbable, then discarded). Always set status explicitly. At most 30 may be open and at most 100 suggestions total are retained; before scanning, delete the oldest dismissed suggestions as needed to make room, retaining the rest for deduplication.",
   "- `hypotheses`: ideas to try. Status proposed, queued, testing, then won, lost, inconclusive or dropped. `delta` is the change in the primary metric's units caused by the change (negative is good when lower is better). Source `user` means the person added it on the page: try those early unless clearly worse, and say why if you drop one.",
-  "- `tasks`: concrete work items. Status todo, running, needs_approval, needs_input, blocked, done, failed or skipped. Link one to its hypothesis with `hypothesis_id` where it applies, and set `session_id` to the session doing the work so the person can open it. A task of kind `ship` carries one kept change from its pull request to a measured rollout (see Shipping a win).",
+  "- `tasks`: concrete work items. Status todo, running, needs_approval, needs_input, blocked, done, failed or skipped. A `blocked` task with no response asks the person how to unblock it (see Waiting on the person). Link one to its hypothesis with `hypothesis_id` where it applies, and set `session_id` to the session doing the work so the person can open it. A task of kind `ship` carries one kept change from its pull request to a measured rollout (see Shipping a win).",
   "- `series`: metric time series: exactly one with `role` `primary` (the climbed metric) and optional `guardrail` ones (metrics that must not regress). `points` are the runs in order: `{at, value, label, hypothesis_id, env, note}`, where `label` says what was tried and `env` where it ran (local, staging, prod). The page draws the primary series as a best-so-far line and guardrails as plain lines.",
   "",
   "In `hypotheses`, `tasks` and `series`, `climb_id` is always the ID of the one `climbs` record.",
   "",
   "## Waiting on the person",
   "",
-  'A task with status `needs_approval` or `needs_input` and no `response` shows in the page\'s highlighted "Waiting on you" panel, and a `planned` climb shows "Plan waiting for your go". Fill `ask` (Markdown: exactly what you will do, or the question) and, for `needs_input`, up to 8 `options`; the person can also type free text. When they answer, the page requests `respond_to_task` and then writes `response` (`{decision: approve|reject|answer, text, at, by}`). Move the task on once you act (status `todo`, `running`, `skipped`, ...). To ask again on the same task, remove `response` first, or create a new task.',
+  'A task with status `needs_approval`, `needs_input`, or `blocked` and no `response` shows in the page\'s highlighted "Waiting on you" panel, and a `planned` climb shows "Plan waiting for your go". Fill `ask` (Markdown: exactly what you will do, the question, or what is blocked and how to unblock it). For `needs_input` and `blocked`, give up to 8 `options` such as nudging someone, proceeding another approved way, or skipping; the person can also type free text. When they answer, the page requests `respond_to_task` and then writes `response` (`{decision: approve|reject|answer, text, at, by}`). Act on the answer and move the task on (status `todo`, `running`, `skipped`, ...). To ask again on the same task, remove `response` first, or create a new task.',
   "",
   "## Running the climb",
   "",
@@ -1649,7 +1656,7 @@ export const HILL_CLIMBER_GUIDE = [
   "5. Measure where the metric lives, over the window the plan names (logs, dashboards, queries): append points with `env` `staging` or `prod`, check the guardrails, and update the hypothesis's `result` and `delta` from this measurement. A local result is only an estimate until then. If a guardrail regresses, ask the person before rolling back, unless the plan already allows it.",
   "6. Only then set the ship task `done`.",
   "",
-  "While a ship task waits on checks, reviewers or a rollout, keep it `running`, or `blocked` when it waits on someone outside the climb, with `detail` saying what it waits for and since when. Never mark it `done` or `skipped` just to end a turn. The hourly stall check wakes this work up; each time it fires, check every waiting pull request and rollout and move it on. Keep the climb `climbing` until its kept changes are shipped and measured, or the person stops it.",
+  "While a ship task waits on checks, reviewers or a rollout, keep it `running`, or `blocked` when it waits on someone outside the climb, with `detail` saying what it waits for and since when. For a `blocked` ship task, fill `ask` and `options` with ways the person can unblock it, such as nudging the reviewer, proceeding another approved way, waiting, or skipping. Never mark it `done` or `skipped` just to end a turn. The hourly stall check wakes this work up; each time it fires, check every waiting pull request and rollout and move it on. Keep the climb `climbing` until its kept changes are shipped and measured, or the person stops it.",
   "",
   "## Working in parallel",
   "",
@@ -1843,7 +1850,8 @@ export const HILL_CLIMBER_REVISION: CreateGadgetRevisionRequest = {
         "Do not send directly to the task's session from here: it may be a grandchild. If no loop session " +
         "is alive, carry the step out yourself or start a new loop session. Decision `approve`: continue with the step " +
         "(status `todo` or `running`). `reject`: set the task `skipped` with the reason in `result` and " +
-        "choose another route. `answer`: use params.text and continue. Summary: what happens next.",
+        "choose another route. `answer`: for a blocked task, params.text says how to unblock it; act on " +
+        "the answer and move the task to `todo`, `running` or `skipped` as appropriate. Summary: what happens next.",
       params: {
         type: "object",
         additionalProperties: false,
