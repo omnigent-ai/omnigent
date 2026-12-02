@@ -235,10 +235,10 @@ import {
 import { useMessageDeepLinkChatView } from "@/hooks/useMessageDeepLink";
 import { useMarkConversationSeen } from "@/hooks/useUnseenConversations";
 import {
-  GADGET_FULL_SCREEN_PARAM,
-  gadgetCoversConversation,
-  useGadgetRailRequest,
-} from "@/lib/gadgetRailTabs";
+  SPACE_FULL_SCREEN_PARAM,
+  spaceCoversConversation,
+  useSpaceRailRequest,
+} from "@/lib/spaceRailTabs";
 import { useFileDropTarget } from "@/hooks/useFileDropTarget";
 import { useComposerAttachments } from "@/hooks/useComposerAttachments";
 import { useSlashCompletion } from "@/hooks/useSlashCompletion";
@@ -307,10 +307,10 @@ import { isSandboxLaunchStopped } from "@/lib/sandboxStatus";
 import { ReconnectSessionDialog } from "@/shell/ReconnectSessionDialog";
 import { useTerminalFirst } from "@/shell/TerminalFirstContext";
 import {
-  type GadgetComposerQuote,
-  retryGadgetComposerQuotes,
-  useGadgetComposerQuotes,
-} from "@/lib/gadgetComposerQuotes";
+  type SpaceComposerQuote,
+  retrySpaceComposerQuotes,
+  useSpaceComposerQuotes,
+} from "@/lib/spaceComposerQuotes";
 import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
 import { modelPickerKindForConv, type NativeModelPickerKind } from "@/lib/composerCapabilities";
 
@@ -500,20 +500,17 @@ export function ChatPage() {
 
   // Clear the "unseen messages" sidebar dot for the conversation the
   // user is currently viewing. Re-fires when conversations refresh
-  // (every 4 s) so messages arriving while viewing are marked seen. A gadget
+  // (every 4 s) so messages arriving while viewing are marked seen. A space
   // filling the screen hides the conversation, so its new messages stay new.
-  // That holds from the start: a URL naming the gadget hides the conversation until the side
-  // panel shows the gadget or finds it can't (then the conversation shows and is read).
+  // That holds from the start: a URL naming the space hides the conversation until the side
+  // panel shows the space or finds it can't (then the conversation shows and is read).
   const pageServerInfo = useServerInfo();
-  const gadgetsMaybeOn =
-    pageServerInfo === "loading" || isFeatureEnabled(pageServerInfo, "gadgets");
-  const urlGadget = gadgetsMaybeOn
-    ? new URLSearchParams(search).get(GADGET_FULL_SCREEN_PARAM)
-    : null;
-  const gadgetCoversChat = useGadgetRailRequest((state) =>
-    gadgetCoversConversation(state, sessionConvId, urlGadget),
+  const spacesMaybeOn = pageServerInfo === "loading" || isFeatureEnabled(pageServerInfo, "spaces");
+  const urlSpace = spacesMaybeOn ? new URLSearchParams(search).get(SPACE_FULL_SCREEN_PARAM) : null;
+  const spaceCoversChat = useSpaceRailRequest((state) =>
+    spaceCoversConversation(state, sessionConvId, urlSpace),
   );
-  useMarkConversationSeen(gadgetCoversChat ? undefined : sessionConvId, sessionRow?.updated_at);
+  useMarkConversationSeen(spaceCoversChat ? undefined : sessionConvId, sessionRow?.updated_at);
 
   // Sync the store's active conversation to the URL. Single source of
   // truth: URL is what's "current"; store mirrors it. The effect is
@@ -1886,10 +1883,10 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   });
 
   const composerReadOnly = isComposerReadOnly(permissionLevel, readOnlyReason, sendDisabledReason);
-  // A gadget's Reply and Ask in side chat land here like the transcript's own; the
+  // A space's Reply and Ask in side chat land here like the transcript's own; the
   // terminal view switches to chat first.
-  useGadgetComposerQuotes(conversationId ?? null, (quote) =>
-    takeGadgetComposerQuote(quote, {
+  useSpaceComposerQuotes(conversationId ?? null, (quote) =>
+    takeSpaceComposerQuote(quote, {
       permissionPending: !!permissionPending,
       composerReadOnly,
       showTerminal,
@@ -2064,11 +2061,11 @@ export function ConversationLoadError({
 }
 
 /**
- * Adds a quote a gadget queued for this session's composer, as Reply and Ask in side chat do
+ * Adds a quote a space queued for this session's composer, as Reply and Ask in side chat do
  * for a transcript selection. False keeps it queued, to be tried on a later render.
  */
-export function takeGadgetComposerQuote(
-  quote: GadgetComposerQuote,
+export function takeSpaceComposerQuote(
+  quote: SpaceComposerQuote,
   page: {
     /** The session's permissions are still loading; a loaded session without any isn't. */
     permissionPending: boolean;
@@ -4057,11 +4054,11 @@ function ComposerImpl(
   });
 
   const replyQuoteInsertedRef = useRef(false);
-  // A quote a gadget queued while this composer couldn't take one (its draft still
+  // A quote a space queued while this composer couldn't take one (its draft still
   // restoring, a Quick Answer open, the host unreachable) is tried again once it can.
   const canTakeQuoteNow = settledConversationId === conversationId && !inputDisabled;
   useEffect(() => {
-    if (canTakeQuoteNow) retryGadgetComposerQuotes();
+    if (canTakeQuoteNow) retrySpaceComposerQuotes();
   }, [canTakeQuoteNow]);
   useImperativeHandle(ref, () => ({
     focus() {

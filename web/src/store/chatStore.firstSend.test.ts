@@ -1542,7 +1542,7 @@ describe("chatStore — send (first-send ordering)", () => {
       status: "idle",
       sessionStatus: "idle",
     });
-    noteSessionCreatedHere("conv_existing", "gadget request");
+    noteSessionCreatedHere("conv_existing", "space request");
     const accepted: [string, string | null][] = [];
     const stop = onFirstInputAccepted((sessionId, text) => accepted.push([sessionId, text]));
     let reply: Record<string, unknown> = { queued: false, denied: true };
@@ -1553,7 +1553,7 @@ describe("chatStore — send (first-send ordering)", () => {
       return defaultFetchHandler(input, init);
     });
     try {
-      await useChatStore.getState().send("gadget request", "agent_xyz");
+      await useChatStore.getState().send("space request", "agent_xyz");
       expect(accepted).toEqual([]);
       reply = { queued: false };
       await useChatStore.getState().send("something else", "agent_xyz");
