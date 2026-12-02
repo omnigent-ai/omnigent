@@ -2,7 +2,7 @@ import asyncio
 import json
 import time
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -2228,7 +2228,10 @@ async def test_agent_files_someone_elses_work_under_their_name(multi_user_client
 
 
 async def test_a_linked_sessions_pending_approval_shows_on_its_ticket(multi_user_client, db_uri):
-    """A prompt shows in full on the ticket it names; other linked tickets list who is paused."""
+    """A prompt shows in full on its ticket; other linked tickets list who is paused.
+
+    A worker's prompt is its one ticket's; a role's is the ticket its tool call names.
+    """
     from omnigent.runtime import pending_elicitations
 
     client = multi_user_client
@@ -2238,12 +2241,18 @@ async def test_a_linked_sessions_pending_approval_shows_on_its_ticket(multi_user
     ).json()
     base = f"/v1/projects/{project['id']}/tickets"
     asking = (await client.post(base, json={"title": "Weekly task"}, headers=headers)).json()
-    other = (await client.post(base, json={"title": "Same worker"}, headers=headers)).json()
+    other = (await client.post(base, json={"title": "Same roles"}, headers=headers)).json()
+    solo = (await client.post(base, json={"title": "One worker"}, headers=headers)).json()
     quiet = (await client.post(base, json={"title": "Nothing to approve"}, headers=headers)).json()
     conversations = SqlAlchemyConversationStore(db_uri)
-    worker = conversations.create_conversation(project_id=project["id"])
+    role = conversations.create_conversation(project_id=project["id"])
     reviewer = conversations.create_conversation(project_id=project["id"])
-    for session, tickets in ((worker, (asking, other)), (reviewer, (other,))):
+    worker = conversations.create_conversation(project_id=project["id"])
+    for session, tickets in (
+        (role, (asking, other)),
+        (reviewer, (asking, other)),
+        (worker, (solo,)),
+    ):
         SqlAlchemyPermissionStore(db_uri).grant(ALICE, session.id, LEVEL_OWNER)
         for linked_ticket in tickets:
             linked = await client.post(
@@ -2269,25 +2278,29 @@ async def test_a_linked_sessions_pending_approval_shows_on_its_ticket(multi_user
             },
         }
 
-    # The worker's tool call names one ticket; the reviewer's names none.
+    # The role's tool call names one of its tickets, by the dashed form of its ID.
+    dashed = str(UUID(hex=asking["id"]))
     about = prompt(
         "elicit_about",
-        json.dumps({"name": "sys_ticket_update", "arguments": {"ticket_id": asking["id"]}}),
+        json.dumps({"name": "sys_ticket_update", "arguments": {"ticket_id": dashed}}),
     )
     unrelated = prompt("elicit_unrelated", '{"name": "sys_scheduled_task_update"}')
     background = prompt("elicit_background", "A question", is_blocking=False)
-    pending_elicitations.record_publish(worker.id, about)
+    push = prompt("elicit_push", 'Bash({"command": "git push"})')
+    pending_elicitations.record_publish(role.id, about)
     pending_elicitations.record_publish(reviewer.id, unrelated)
     pending_elicitations.record_publish(reviewer.id, background)
+    pending_elicitations.record_publish(worker.id, push)
     try:
         rows = {row["id"]: row for row in (await client.get(base, headers=headers)).json()["data"]}
-        assert rows[asking["id"]]["pending_approvals"] == [
-            {"session_id": worker.id, "event": about}
-        ]
-        assert rows[asking["id"]]["paused_sessions"] == []
-        # The other ticket both sessions work on lists each one once, with no prompt in full.
+        assert rows[asking["id"]]["pending_approvals"] == [{"session_id": role.id, "event": about}]
+        assert rows[asking["id"]]["paused_sessions"] == [reviewer.id]
+        # The other ticket both roles work on lists each one once, with no prompt in full.
         assert rows[other["id"]]["pending_approvals"] == []
-        assert sorted(rows[other["id"]]["paused_sessions"]) == sorted([worker.id, reviewer.id])
+        assert sorted(rows[other["id"]]["paused_sessions"]) == sorted([role.id, reviewer.id])
+        # A worker on one ticket needs no ID: its push is that ticket's.
+        assert rows[solo["id"]]["pending_approvals"] == [{"session_id": worker.id, "event": push}]
+        assert rows[solo["id"]]["paused_sessions"] == []
         assert rows[quiet["id"]]["pending_approvals"] == []
         assert rows[quiet["id"]]["paused_sessions"] == []
         one = (await client.get(f"{base}/{asking['id']}", headers=headers)).json()
@@ -2295,15 +2308,24 @@ async def test_a_linked_sessions_pending_approval_shows_on_its_ticket(multi_user
             "elicit_about"
         ]
         # Answered, it leaves the ticket; a question the agent works past never pauses it.
-        pending_elicitations.resolve(worker.id, "elicit_about")
-        pending_elicitations.resolve(reviewer.id, "elicit_unrelated")
+        for session, elicitation_id in (
+            (role, "elicit_about"),
+            (reviewer, "elicit_unrelated"),
+            (worker, "elicit_push"),
+        ):
+            pending_elicitations.resolve(session.id, elicitation_id)
         rows = {row["id"]: row for row in (await client.get(base, headers=headers)).json()["data"]}
         assert rows[asking["id"]]["pending_approvals"] == []
         assert rows[other["id"]]["paused_sessions"] == []
+        assert rows[solo["id"]]["pending_approvals"] == []
     finally:
-        pending_elicitations.resolve(worker.id, "elicit_about")
-        pending_elicitations.resolve(reviewer.id, "elicit_unrelated")
-        pending_elicitations.resolve(reviewer.id, "elicit_background")
+        for session, elicitation_id in (
+            (role, "elicit_about"),
+            (reviewer, "elicit_unrelated"),
+            (reviewer, "elicit_background"),
+            (worker, "elicit_push"),
+        ):
+            pending_elicitations.resolve(session.id, elicitation_id)
 
 
 async def test_a_member_sees_only_approvals_they_can_answer(multi_user_client, db_uri):

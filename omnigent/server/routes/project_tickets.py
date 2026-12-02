@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -331,19 +332,26 @@ def _ticket_prompts(
     ticket_id: str,
     session_ids: list[str],
     prompts: dict[str, list[tuple[dict[str, Any], str]]],
+    only_ticket: dict[str, str],
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Split the linked sessions' prompts into ones about the ticket and paused sessions.
 
-    A prompt is about the ticket when its tool call or message names the ticket's
+    Every prompt of a session working on just this ticket is about it, such as a
+    worker asking to push its branch. For a session on several tickets, like a role,
+    a prompt is about the ticket when its tool call or message names the ticket's
     ID, as every ticket tool acting on it does. The rest, such as a role editing its
     scheduled task, stay in that session's chat and the Inbox; the ticket only lists
     the sessions they keep paused.
+
+    :param only_ticket: The one ticket ID of each session linked to exactly one.
     """
+    names = (ticket_id, str(uuid.UUID(hex=ticket_id)))
     about: list[dict[str, Any]] = []
     paused: list[str] = []
     for session_id in dict.fromkeys(session_ids):
+        own = only_ticket.get(session_id) == ticket_id
         for event, text in prompts.get(session_id, ()):
-            if ticket_id in text:
+            if own or any(name in text for name in names):
                 about.append({"session_id": session_id, "event": event})
             elif _is_blocking(event) and session_id not in paused:
                 paused.append(session_id)
@@ -926,6 +934,15 @@ def create_project_tickets_router(
             sid: [(event, _prompt_text(event)) for event in events]
             for sid, events in approvals.items()
         }
+        # A worker on one ticket asks only about that ticket's work.
+        single = (
+            await asyncio.to_thread(
+                store.session_tickets, sorted(prompts)[:TICKET_PAGE_MAX], user_id=who.user_id
+            )
+            if prompts
+            else {}
+        )
+        only_ticket = {sid: link["ticket_id"] for sid, link in single.items()}
         for ticket in tickets:
             ticket.update(unseen.get(ticket["id"], {}))
             linked = links[ticket["id"]]
@@ -933,7 +950,7 @@ def create_project_tickets_router(
                 linked.session_ids, sessions, has_more=linked.has_more
             )
             ticket["pending_approvals"], ticket["paused_sessions"] = _ticket_prompts(
-                ticket["id"], linked.session_ids, prompts
+                ticket["id"], linked.session_ids, prompts, only_ticket
             )
             distinct = dict.fromkeys(
                 metadata[sid] for sid in linked.session_ids if sid in metadata
