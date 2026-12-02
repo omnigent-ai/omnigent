@@ -328,6 +328,61 @@ def _token_only(headers: dict[str, str]) -> dict[str, str]:
     return {key: value for key, value in headers.items() if key != ORCHESTRATION_SOURCE_HEADER}
 
 
+@pytest.mark.parametrize(
+    "caller,expected",
+    [
+        ("named", {"Own"}),
+        ("token_only", {"Own", "Other"}),
+        ("unverified", set()),
+        ("person", {"Own", "Other", "Empty", "Legacy"}),
+        ("factory_off", {"Own", "Other", "Empty", "Legacy"}),
+        ("unfiled", {"Own", "Other", "Empty", "Legacy"}),
+    ],
+)
+async def test_session_project_summaries_follow_the_callers_scope(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caller: str,
+    expected: set[str],
+) -> None:
+    _set_factory(multi_user_app, caller != "factory_off")
+    alice = await _alice_with_two_projects(multi_user_client, db_uri)
+    await _project_id(multi_user_client, "Empty")
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_labels(alice["unfiled"], {"omni_project": "Legacy"})
+    headers = alice["agent"]
+    if caller == "token_only":
+        _bind_runner(db_uri, alice["other_session"])
+        headers = _token_only(headers)
+    elif caller == "unverified":
+        headers = {**_as_user(ALICE), RUNNER_TUNNEL_TOKEN_HEADER: "not-a-bound-token"}
+    elif caller == "person":
+        headers = _as_user(ALICE)
+    elif caller == "unfiled":
+        headers = {
+            **headers,
+            **_bind_runner(db_uri, alice["unfiled"]),
+            ORCHESTRATION_SOURCE_HEADER: alice["unfiled"],
+        }
+
+    def unreachable(*_args: object, **_kwargs: object) -> Any:
+        raise AssertionError("The request read projects outside the caller's scope")
+
+    if caller in {"person", "factory_off"}:
+        monkeypatch.setattr(AgentSessionScope, "source", unreachable)
+    elif caller in {"named", "token_only", "unverified"}:
+        monkeypatch.setattr(SqlAlchemyConversationStore, "list_projects", unreachable)
+
+    response = await multi_user_client.get("/v1/sessions/projects", headers=headers)
+    assert response.status_code == 200, response.text
+    assert {project["name"] for project in response.json()} == expected
+    assert all(
+        project["id"] is not None for project in response.json() if project["name"] != "Legacy"
+    )
+
+
 async def test_with_factory_on_a_token_for_an_overflowing_runner_reaches_only_unfiled_sessions(
     multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str, monkeypatch
 ) -> None:
