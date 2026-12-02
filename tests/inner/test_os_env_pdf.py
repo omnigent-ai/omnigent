@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 from pathlib import Path
 
 import pytest
@@ -130,7 +131,22 @@ def test_read_pdf_pages_text_counts_toward_result_cap(
 ) -> None:
     monkeypatch.setattr(os_env_pdf, "PDF_MAX_RESULT_BYTES_PER_READ", 20_000)
     result = read_pdf_pages(make_pdf(tmp_path, ["word " * 2000, "word " * 2000]), None)
-    assert "smaller pages range" in result["error"]
+    assert "exceed" in result["error"]
+
+
+def test_read_pdf_pages_budget_uses_json_escaped_text_length(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = make_pdf(tmp_path, ["\xe9" * 1500, "\xe9" * 1500])
+    pages = read_pdf_pages(path, None)["pages"]
+    images = sum(len(page["image_base64"]) for page in pages)
+    raw = images + sum(len(page["text"]) for page in pages)
+    escaped = images + sum(len(json.dumps(page["text"])) for page in pages)
+    assert (
+        escaped > raw * 1.2
+    )  # non-ASCII text escapes to \\uXXXX, so counting characters undercounts
+    monkeypatch.setattr(os_env_pdf, "PDF_MAX_RESULT_BYTES_PER_READ", (raw + escaped) // 2)
+    assert "error" in read_pdf_pages(path, None)
 
 
 def test_read_pdf_pages_rejects_oversized_file(
@@ -152,8 +168,19 @@ def test_read_pdf_pages_heavy_page_falls_back_to_jpeg(
 def test_read_pdf_pages_total_result_cap_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(os_env_pdf, "PDF_MAX_RESULT_BYTES_PER_READ", 10)
-    result = read_pdf_pages(make_pdf(tmp_path, ["Alpha", "Beta"]), None)
+    path = make_pdf(tmp_path, ["Alpha", "Beta"])
+    page_bytes = max(len(page["image_base64"]) for page in read_pdf_pages(path, None)["pages"])
+    monkeypatch.setattr(os_env_pdf, "PDF_MAX_RESULT_BYTES_PER_READ", page_bytes * 3 // 2)
+    result = read_pdf_pages(path, None)
     assert result["total_pages"] == 2
     assert "smaller pages range" in result["error"]
     assert "about 1 of these pages fit" in result["error"]
+
+
+def test_read_pdf_pages_single_page_over_cap_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(os_env_pdf, "PDF_MAX_RESULT_BYTES_PER_READ", 10)
+    result = read_pdf_pages(make_pdf(tmp_path, ["Alpha", "Beta"]), None)
+    assert "Page 1 alone exceeds" in result["error"]
+    assert "smaller" not in result["error"]

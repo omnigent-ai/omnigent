@@ -95,16 +95,14 @@ def read_pdf_pages(path: Path, pages: str | None) -> JsonObject:
             # JSON-escaped text can be several times its length; budget it like the images.
             result_bytes += len(str(page["image_base64"])) + len(json.dumps(page["text"]))
             if result_bytes > PDF_MAX_RESULT_BYTES_PER_READ:
-                fit = max(len(rendered), 1)
-                return {
-                    "error": (
-                        f"Pages {selected[0]}-{number} exceed the "
-                        f"{PDF_MAX_RESULT_BYTES_PER_READ} byte result limit; "
-                        f"about {fit} of these pages fit in one read. "
-                        "Pass a smaller pages range."
-                    ),
-                    "total_pages": total_pages,
-                }
+                limit = f"{PDF_MAX_RESULT_BYTES_PER_READ} byte result limit"
+                error = (
+                    f"Page {number} alone exceeds the {limit}."
+                    if not rendered
+                    else f"Pages {selected[0]}-{number} exceed the {limit}; about "
+                    f"{len(rendered)} of these pages fit in one read. Pass a smaller pages range."
+                )
+                return {"error": error, "total_pages": total_pages}
             rendered.append(page)
     except pdfium.PdfiumError as exc:
         return {"error": f"Could not read PDF: {exc}"}
