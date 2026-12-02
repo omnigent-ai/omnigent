@@ -6,10 +6,11 @@ launch path's own env filter already passes; any other reference drops the entry
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import string
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 
 from omnigent.runner.identity import RUNNER_AUTH_SECRET_ENV_VARS, RUNNER_WORKSPACE_ENV_VAR
@@ -20,8 +21,9 @@ ENV_TEMPLATE_FIELD = "os_env.sandbox.env_template"
 
 SESSION_WORKSPACE_TEMPLATE_VAR = "OMNIGENT_SESSION_WORKSPACE"
 RUNNER_WORKSPACE_TEMPLATE_VAR = RUNNER_WORKSPACE_ENV_VAR
-# Names the runner resolved for a harness child, so the child's CLI filter admits them.
-RESOLVED_TEMPLATE_NAMES_ENV_VAR = "OMNIGENT_ENV_TEMPLATE_NAMES"
+# The unresolved template, exported to a harness child so each of its launch paths
+# resolves it with that path's own filter.
+ENV_TEMPLATE_ENV_VAR = "OMNIGENT_ENV_TEMPLATE"
 
 _RESERVED_TARGET_PREFIXES: tuple[str, ...] = ("OMNIGENT_", "HARNESS_")
 _RESERVED_TARGET_NAMES: frozenset[str] = frozenset({"PATH", "HOME"}) | RUNNER_AUTH_SECRET_ENV_VARS
@@ -107,7 +109,8 @@ def resolve_env_template(
     :param is_allowed: The launch path's own name filter.
     :param context: Values that always resolve, from :func:`workspace_template_context`.
     :returns: Resolved variables; entries with a disallowed, unset, or empty
-        reference are omitted and logged by name only.
+        reference, or one naming another template entry, are omitted and logged
+        by name only.
     """
     if not template:
         return {}
@@ -121,6 +124,8 @@ def resolve_env_template(
                 values[reference] = context[reference]
             elif (
                 reference not in RUNNER_AUTH_SECRET_ENV_VARS
+                # An inherited value under a template name may be an alias of a hidden one.
+                and reference not in template
                 and is_allowed(reference)
                 and source_env.get(reference)
             ):
@@ -132,6 +137,39 @@ def resolve_env_template(
             continue
         resolved[name] = value_template.substitute(values)
     return resolved
+
+
+def overlay_env_template(
+    env: dict[str, str],
+    template: Mapping[str, str] | None,
+    *,
+    source_env: Mapping[str, str],
+    is_allowed: Callable[[str], bool],
+    context: Mapping[str, str],
+    excluded_targets: Iterable[str] = (),
+) -> None:
+    """
+    Replace *env*'s template entries with values resolved for this launch path.
+
+    Inherited values under template names are discarded first: an upstream
+    process may have resolved them with a wider filter than *is_allowed*.
+
+    :param env: The filtered environment to update in place.
+    :param template: Validated template, or ``None`` to leave *env* unchanged.
+    :param source_env: Environment references are read from.
+    :param is_allowed: The launch path's own name filter for references.
+    :param context: Values that always resolve, from :func:`workspace_template_context`.
+    :param excluded_targets: Names this launch path denies outright, e.g. ``OPENAI_API_KEY``.
+    """
+    if not template:
+        return
+    for name in template:
+        env.pop(name, None)
+    resolved = resolve_env_template(
+        template, source_env=source_env, is_allowed=is_allowed, context=context
+    )
+    excluded = frozenset(excluded_targets)
+    env.update({name: value for name, value in resolved.items() if name not in excluded})
 
 
 def _report_drop(name: str, missing: list[str]) -> None:
@@ -154,7 +192,13 @@ def declared_env_template(os_env: object | None) -> dict[str, str] | None:
     return dict(template) if template else None
 
 
-def resolved_template_names(source: Mapping[str, str]) -> frozenset[str]:
-    """Names the runner resolved for this process, from ``OMNIGENT_ENV_TEMPLATE_NAMES``."""
-    names = source.get(RESOLVED_TEMPLATE_NAMES_ENV_VAR, "").split(",")
-    return frozenset(name for name in names if name)
+def inherited_env_template(source: Mapping[str, str]) -> dict[str, str] | None:
+    """Return the template the runner exported in ``OMNIGENT_ENV_TEMPLATE``, or ``None``."""
+    raw = source.get(ENV_TEMPLATE_ENV_VAR)
+    if not raw:
+        return None
+    try:
+        return validate_env_template(json.loads(raw))
+    except ValueError:
+        _logger.warning("Ignoring malformed %s", ENV_TEMPLATE_ENV_VAR)
+        return None

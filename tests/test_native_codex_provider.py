@@ -1069,6 +1069,31 @@ def test_malformed_profile_selector_defers_to_launch_arg_validation(
         )
 
 
+def test_app_server_env_resolves_env_template_with_codex_filter(
+    _isolated: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The app-server runs the session's commands, so it gets templates codex may see."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-fake-denied")
+
+    app_server = build_codex_native_server(
+        socket_path=_isolated / "codex.sock",
+        codex_home=_isolated / "private-codex-home",
+        cwd=_isolated,
+        model=None,
+        profile=None,
+        bridge_dir=_isolated / "bridge",
+        codex_path=sys.executable,
+        env_template={
+            "EDATA_OUTPUT_DIR": "${OMNIGENT_SESSION_WORKSPACE}/data",
+            "COPIED_AUTH": "${OPENAI_API_KEY}",
+        },
+    )
+
+    assert app_server.env["EDATA_OUTPUT_DIR"] == f"{_isolated}/data"
+    assert "COPIED_AUTH" not in app_server.env
+    assert "sk-fake-denied" not in app_server.env.values()
+
+
 def test_global_api_key_routes_without_model_or_cli_login(
     _isolated: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

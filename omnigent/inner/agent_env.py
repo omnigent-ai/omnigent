@@ -30,11 +30,12 @@ from pathlib import Path
 from omnigent._platform import WINDOWS_ENV_PASSTHROUGH
 from omnigent.databricks_ai_gateway import CI_CONTEXT_ENV, ci_request_tags
 from omnigent.inner.env_template import (
-    RESOLVED_TEMPLATE_NAMES_ENV_VAR,
+    ENV_TEMPLATE_ENV_VAR,
     SESSION_WORKSPACE_TEMPLATE_VAR,
     declared_env_template,
+    inherited_env_template,
+    overlay_env_template,
     resolve_env_template,
-    resolved_template_names,
     workspace_template_context,
 )
 from omnigent.runner.identity import (
@@ -130,7 +131,6 @@ def agent_env_name_filter(
         | extra
         | operator_names
         | forwarded_session_env_names(env_source)
-        | resolved_template_names(env_source)
     )
     denied = set(deny_exact) | RUNNER_AUTH_SECRET_ENV_VARS | (DESKTOP_SESSION_ENV_VARS - extra)
 
@@ -147,6 +147,8 @@ def clean_agent_env(
     deny_exact: Iterable[str] = (),
     extra_allowed: Iterable[str] = (),
     source: Mapping[str, str] | None = None,
+    env_template: Mapping[str, str] | None = None,
+    session_workspace: str | Path | None = None,
 ) -> dict[str, str]:
     """Filter an environment down to the base plus this harness's own families.
 
@@ -163,6 +165,10 @@ def clean_agent_env(
     :param source: Environment to filter. Defaults to ``os.environ``; injectable
         for tests. Its ``OMNIGENT_RUNNER_ENV_PASSTHROUGH`` names are also
         allowed, subject to the deny rules.
+    :param env_template: ``os_env.sandbox.env_template`` to resolve with this
+        filter; ``None`` uses the template the runner exported in *source*.
+    :param session_workspace: Fallback for ``${OMNIGENT_SESSION_WORKSPACE}`` when
+        *source* doesn't set it.
     :returns: A filtered copy without runner-auth secrets that also keeps the
         variables the launching CLI forwarded for this session; desktop-session
         variables require ``extra_allowed``.
@@ -177,6 +183,17 @@ def clean_agent_env(
         source=env_source,
     )
     filtered = {key: value for key, value in env_source.items() if is_allowed(key)}
+    overlay_env_template(
+        filtered,
+        env_template if env_template is not None else inherited_env_template(env_source),
+        source_env=env_source,
+        is_allowed=is_allowed,
+        context=workspace_template_context(
+            session_workspace=env_source.get(SESSION_WORKSPACE_TEMPLATE_VAR) or session_workspace,
+            runner_workspace=env_source.get(RUNNER_WORKSPACE_ENV_VAR),
+        ),
+        excluded_targets=denied | RUNNER_AUTH_SECRET_ENV_VARS | DESKTOP_SESSION_ENV_VARS,
+    )
     # The CI context is synthesized, not inherited, so only an explicit deny drops it.
     if CI_CONTEXT_ENV not in denied and (tags := ci_request_tags(env_source)):
         filtered[CI_CONTEXT_ENV] = json.dumps(tags, separators=(",", ":"))
@@ -228,21 +245,23 @@ def declared_passthrough(os_env: object | None) -> tuple[str, ...]:
     return tuple(name for name in names if name not in DESKTOP_SESSION_ENV_VARS)
 
 
-def resolve_agent_env_template(
+def harness_env_template_exports(
     os_env: object | None,
     *,
     session_workspace: str | Path | None,
-    for_harness_child: bool = False,
     source: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Resolve ``os_env.sandbox.env_template`` with the :func:`clean_agent_env` filter.
+    """Env-template variables for a harness process's spawn environment.
+
+    The harness process inherits the runner environment minus desktop-session
+    variables, so its own values resolve against that. The raw template is
+    exported too: :func:`clean_agent_env` re-resolves it with each CLI's own
+    filter, so a value one launch path may see never reaches another as an alias.
 
     :param os_env: The agent's ``OSEnvSpec``, or ``None``.
     :param session_workspace: The session's workspace; ``None`` uses the runner's.
-    :param for_harness_child: Also export the session workspace and the resolved
-        names, which the child's CLI filter and ``sys_os_*`` helper read.
     :param source: Environment to read. Defaults to ``os.environ``.
-    :returns: Resolved variables, or ``{}`` when the spec declares no template.
+    :returns: Variables to merge into the spawn env, or ``{}`` without a template.
     """
     template = declared_env_template(os_env)
     if template is None:
@@ -252,17 +271,13 @@ def resolve_agent_env_template(
         session_workspace=session_workspace,
         runner_workspace=env_source.get(RUNNER_WORKSPACE_ENV_VAR),
     )
-    resolved = resolve_env_template(
+    exports = resolve_env_template(
         template,
         source_env=env_source,
-        is_allowed=agent_env_name_filter(
-            extra_allowed=declared_passthrough(os_env), source=env_source
-        ),
+        is_allowed=lambda name: name not in DESKTOP_SESSION_ENV_VARS,
         context=context,
     )
-    if for_harness_child:
-        if resolved:
-            resolved[RESOLVED_TEMPLATE_NAMES_ENV_VAR] = ",".join(sorted(resolved))
-        if SESSION_WORKSPACE_TEMPLATE_VAR in context:
-            resolved[SESSION_WORKSPACE_TEMPLATE_VAR] = context[SESSION_WORKSPACE_TEMPLATE_VAR]
-    return resolved
+    exports[ENV_TEMPLATE_ENV_VAR] = json.dumps(template, separators=(",", ":"))
+    if SESSION_WORKSPACE_TEMPLATE_VAR in context:
+        exports[SESSION_WORKSPACE_TEMPLATE_VAR] = context[SESSION_WORKSPACE_TEMPLATE_VAR]
+    return exports

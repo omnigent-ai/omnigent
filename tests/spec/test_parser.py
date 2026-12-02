@@ -4755,8 +4755,12 @@ def _write_env_template_config(tmp_path: Path, env_template: object) -> None:
     (tmp_path / "config.yaml").write_text(yaml.dump(config))
 
 
-def test_parse_os_env_sandbox_env_template_kept_literal(tmp_path: Path) -> None:
+def test_parse_os_env_sandbox_env_template_kept_literal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Templates are stored unexpanded; the runner resolves them at launch."""
+    # A client-side expansion would substitute this value and fail the assertion.
+    monkeypatch.setenv("OMNIGENT_SESSION_WORKSPACE", "/client-side")
     template = {"EDATA_OUTPUT_DIR": "${OMNIGENT_SESSION_WORKSPACE}/data"}
     _write_env_template_config(tmp_path, template)
 
@@ -4766,14 +4770,9 @@ def test_parse_os_env_sandbox_env_template_kept_literal(tmp_path: Path) -> None:
     assert spec.os_env.sandbox.env_template == template
 
 
-@pytest.mark.parametrize(
-    "env_template",
-    [["EDATA_OUTPUT_DIR"], {"1BAD": "x"}, {"A": 1}, {"A": "${UNCLOSED"}, {"PATH": "/bin"}],
-)
-def test_parse_os_env_sandbox_env_template_rejects_invalid(
-    tmp_path: Path, env_template: object
-) -> None:
-    _write_env_template_config(tmp_path, env_template)
+def test_parse_os_env_sandbox_env_template_rejects_invalid(tmp_path: Path) -> None:
+    """Validator errors surface as parser input errors; the full matrix lives in its unit tests."""
+    _write_env_template_config(tmp_path, {"PATH": "/bin"})
 
     with pytest.raises(OmnigentError) as exc_info:
         parse(tmp_path)

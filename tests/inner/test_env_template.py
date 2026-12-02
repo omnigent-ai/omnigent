@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import logging
 
 import pytest
 
-from omnigent.inner.agent_env import clean_agent_env, resolve_agent_env_template
+from omnigent.inner.agent_env import clean_agent_env, harness_env_template_exports
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.env_template import (
-    RESOLVED_TEMPLATE_NAMES_ENV_VAR,
+    ENV_TEMPLATE_ENV_VAR,
     RUNNER_WORKSPACE_TEMPLATE_VAR,
     SESSION_WORKSPACE_TEMPLATE_VAR,
     resolve_env_template,
@@ -101,50 +102,71 @@ def test_validate_env_template_rejects_invalid(raw: object, message: str) -> Non
         validate_env_template(raw)
 
 
-def test_resolve_agent_env_template_uses_cli_filter(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Passthrough-listed names resolve; hidden names do not."""
-    os_env = OSEnvSpec(
-        sandbox=OSEnvSandboxSpec(
-            env_passthrough=["EDATA_ROOT"],
-            env_template={
-                "EDATA_OUTPUT_DIR": "${OMNIGENT_SESSION_WORKSPACE}/data",
-                "EDATA_SHARED": "${EDATA_ROOT}/shared",
-                "LEAK": "${AWS_SECRET_ACCESS_KEY}",
-            },
-        )
-    )
+def test_harness_env_template_exports_template_for_child_filters() -> None:
+    """The harness process gets values it can already see plus the raw template."""
+    template = {
+        "EDATA_OUTPUT_DIR": "${OMNIGENT_SESSION_WORKSPACE}/data",
+        "EDATA_SHARED": "${EDATA_ROOT}/shared",
+        "DESKTOP_COPY": "${DBUS_SESSION_BUS_ADDRESS}",
+    }
+    os_env = OSEnvSpec(sandbox=OSEnvSandboxSpec(env_template=template))
     source = {
         RUNNER_WORKSPACE_TEMPLATE_VAR: "/repo",
         "EDATA_ROOT": "/srv/edata",
-        "AWS_SECRET_ACCESS_KEY": "secret",
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/bus",
     }
 
-    resolved = resolve_agent_env_template(
-        os_env, session_workspace="/wt/a", for_harness_child=True, source=source
-    )
+    exports = harness_env_template_exports(os_env, session_workspace="/wt/a", source=source)
 
-    assert resolved == {
+    assert exports == {
         "EDATA_OUTPUT_DIR": "/wt/a/data",
         "EDATA_SHARED": "/srv/edata/shared",
-        RESOLVED_TEMPLATE_NAMES_ENV_VAR: "EDATA_OUTPUT_DIR,EDATA_SHARED",
+        ENV_TEMPLATE_ENV_VAR: json.dumps(template, separators=(",", ":")),
         SESSION_WORKSPACE_TEMPLATE_VAR: "/wt/a",
     }
-    assert resolve_agent_env_template(OSEnvSpec(), session_workspace="/wt/a", source=source) == {}
+    assert (
+        harness_env_template_exports(OSEnvSpec(), session_workspace="/wt/a", source=source) == {}
+    )
 
 
-def test_clean_agent_env_admits_only_names_the_runner_resolved() -> None:
-    """Resolved templates reach the CLI without ``env_passthrough``; others stay hidden."""
-    source = {
-        "EDATA_OUTPUT_DIR": "/wt/a/data",
-        "UNRESOLVED": "runner-value",
-        RESOLVED_TEMPLATE_NAMES_ENV_VAR: "EDATA_OUTPUT_DIR",
+def test_clean_agent_env_resolves_template_with_its_own_filter() -> None:
+    """A CLI's deny list and own families govern references, even via a runner alias."""
+    template = {
+        "EDATA_OUTPUT_DIR": "${OMNIGENT_SESSION_WORKSPACE}/data",
+        "VENDOR_HOME_COPY": "${VENDOR_HOME}",
+        "COPIED_AUTH": "${OPENAI_API_KEY}",
+        "OPENAI_COPY": "${OPENAI_API_KEY}",
+        "DENIED_TARGET": "literal",
     }
+    runner_env = {
+        RUNNER_WORKSPACE_TEMPLATE_VAR: "/repo",
+        "OPENAI_API_KEY": "sk-fake-denied",
+        "VENDOR_HOME": "/home/vendor",
+        "UNRELATED": "runner-value",
+    }
+    os_env = OSEnvSpec(
+        sandbox=OSEnvSandboxSpec(env_passthrough=["OPENAI_API_KEY"], env_template=template)
+    )
+    harness_env = {
+        **runner_env,
+        **harness_env_template_exports(os_env, session_workspace="/wt/a", source=runner_env),
+    }
+    # The harness process itself may see the alias; only the CLI's filter must hide it.
+    assert harness_env["OPENAI_COPY"] == "sk-fake-denied"
 
-    env = clean_agent_env(source=source)
+    env = clean_agent_env(
+        allow_prefixes=("OPENAI_", "VENDOR_"),
+        deny_exact=("OPENAI_API_KEY", "DENIED_TARGET"),
+        extra_allowed=("OPENAI_API_KEY",),
+        source=harness_env,
+    )
 
     assert env["EDATA_OUTPUT_DIR"] == "/wt/a/data"
-    assert "UNRESOLVED" not in env
-    assert RESOLVED_TEMPLATE_NAMES_ENV_VAR not in env
+    assert env["VENDOR_HOME_COPY"] == "/home/vendor"
+    for name in ("COPIED_AUTH", "OPENAI_COPY", "OPENAI_API_KEY", "DENIED_TARGET", "UNRELATED"):
+        assert name not in env
+    assert ENV_TEMPLATE_ENV_VAR not in env
+    assert "sk-fake-denied" not in env.values()
 
 
 def test_resolve_env_template_warns_once_per_dropped_entry(

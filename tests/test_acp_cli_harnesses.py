@@ -209,7 +209,7 @@ def test_runner_dispatch_routes_catalog_rows(monkeypatch: pytest.MonkeyPatch) ->
 def test_runner_dispatch_resolves_env_template(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Resolved templates reach the harness child without an ``env_passthrough`` entry."""
+    """The harness process gets resolved values and the template its CLIs re-resolve."""
     from omnigent.runner.app import _build_spawn_env_from_spec
 
     monkeypatch.setitem(ACP_CLI_HARNESSES, "fakecli", _FAKE_ROW)
@@ -227,7 +227,9 @@ def test_runner_dispatch_resolves_env_template(
     assert env is not None
     assert env["EDATA_OUTPUT_DIR"] == f"{session_workspace}/data"
     assert env["OMNIGENT_SESSION_WORKSPACE"] == str(session_workspace)
-    assert env["OMNIGENT_ENV_TEMPLATE_NAMES"] == "EDATA_OUTPUT_DIR"
+    assert json.loads(env["OMNIGENT_ENV_TEMPLATE"]) == {
+        "EDATA_OUTPUT_DIR": "${OMNIGENT_SESSION_WORKSPACE}/data"
+    }
 
 
 def test_fake_row_login_command() -> None:

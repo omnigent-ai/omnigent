@@ -720,7 +720,12 @@ async def _create_subprocess_exec(
     )
 
 
-def _clean_codex_env(extra_allow: Iterable[str] = ()) -> dict[str, str]:
+def _clean_codex_env(
+    extra_allow: Iterable[str] = (),
+    *,
+    env_template: Mapping[str, str] | None = None,
+    session_workspace: str | Path | None = None,
+) -> dict[str, str]:
     """
     Build a filtered copy of ``os.environ`` for the codex subprocess.
 
@@ -740,6 +745,9 @@ def _clean_codex_env(extra_allow: Iterable[str] = ()) -> dict[str, str]:
     with ``launch_mode=omni``. Exporter endpoints and credentials remain filtered;
     Codex's own telemetry configuration controls whether and where it exports.
 
+    :param env_template: Template to resolve with codex's filter; see
+        :func:`~omnigent.inner.agent_env.clean_agent_env`.
+    :param session_workspace: Fallback for ``${OMNIGENT_SESSION_WORKSPACE}``.
     :returns: Filtered environment dict.
     """
     env = clean_agent_env(
@@ -762,6 +770,8 @@ def _clean_codex_env(extra_allow: Iterable[str] = ()) -> dict[str, str]:
         ),
         deny_exact=_CODEX_ENV_DENY_EXACT,
         extra_allowed=extra_allow,
+        env_template=env_template,
+        session_workspace=session_workspace,
     )
     resource_attributes = [
         attribute

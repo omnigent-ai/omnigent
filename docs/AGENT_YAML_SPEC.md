@@ -1153,9 +1153,9 @@ os_env:
       CACHE_DIR: "${HOME}/.cache/edata"
 ```
 
-Values are substituted once, when the agent CLI, the native Claude terminal, a
-sandboxed terminal, or the `sys_os_*` helper starts, and reach that process
-without an `env_passthrough` entry. They are not live bindings. References use `${NAME}`
+Values are substituted once, when the agent CLI, a native agent's terminal or
+Codex app-server, a terminal, or the `sys_os_*` helper starts, and reach that
+process without an `env_passthrough` entry. They are not live bindings. References use `${NAME}`
 or `$NAME`; write `$$` for a literal dollar sign. Unlike connection settings,
 these references are not expanded on the client.
 
@@ -1165,9 +1165,11 @@ A reference resolves only when it is:
   the repository root), falling back to the runner workspace.
 - `OMNIGENT_RUNNER_WORKSPACE`: the directory the runner was launched from.
 - A variable that process could already see: its default allowlist plus
-  `env_passthrough` (agent CLIs also honor `OMNIGENT_RUNNER_ENV_PASSTHROUGH`).
-  Sandboxed terminals use the sandbox's allowlist. Runner auth secrets never
-  resolve.
+  `env_passthrough` (agent CLIs also honor `OMNIGENT_RUNNER_ENV_PASSTHROUGH`),
+  minus names that CLI always excludes, such as Codex's `OPENAI_API_KEY`.
+  Sandboxed terminals use the sandbox's allowlist; unsandboxed terminals see
+  the full environment. Runner auth secrets never resolve.
+- Not another template entry.
 
 A template therefore cannot reveal a variable hidden from the sandbox. If any
 reference is unset, empty, or not visible, the runner logs a warning naming the

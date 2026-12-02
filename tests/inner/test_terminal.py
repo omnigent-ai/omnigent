@@ -2870,6 +2870,29 @@ def test_create_terminal_instance_propagates_keep_alive_after_exit(
         shutil.rmtree(result.instance.private_dir, ignore_errors=True)
 
 
+def test_create_unsandboxed_terminal_instance_carries_env_template(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``type: none`` pane gets an inactive policy so its env template still applies."""
+    monkeypatch.setattr(terminal_mod, "_require_supported_tmux", lambda: None)
+    template = {"EDATA_OUTPUT_DIR": "${OMNIGENT_SESSION_WORKSPACE}/data"}
+    spec = TerminalEnvSpec(
+        command="bash",
+        os_env=OSEnvSpec(
+            type="caller_process",
+            cwd=str(tmp_path),
+            sandbox=OSEnvSandboxSpec(type="none", env_template=template),
+        ),
+    )
+    result = create_terminal_instance(name="bash", session_key="s1", spec=spec)
+    try:
+        policy = result.instance.sandbox_policy
+        assert policy is not None and not policy.active
+        assert policy.env_template == template
+    finally:
+        shutil.rmtree(result.instance.private_dir, ignore_errors=True)
+
+
 @pytest.mark.asyncio
 async def test_launch_keeps_server_alive_when_opted_in(
     tmp_path: Path,
