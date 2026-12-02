@@ -3,6 +3,7 @@ import { useId, useMemo, useState } from "react";
 import {
   ChartLineIcon,
   FilePlusIcon,
+  HeartPulseIcon,
   HistoryIcon,
   Loader2Icon,
   MountainIcon,
@@ -51,6 +52,7 @@ const TEMPLATE_ICONS: Record<SpaceTemplate["id"], LucideIcon> = {
   "where-was-i": HistoryIcon,
   "data-story": ChartLineIcon,
   "hill-climber": MountainIcon,
+  "ci-doctor": HeartPulseIcon,
   blank: FilePlusIcon,
 };
 

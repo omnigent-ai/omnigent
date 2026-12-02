@@ -432,7 +432,14 @@ the header menu), and each place is a separate entry point.
   **Conversation** card shows the latest three notes or all notes. **See an example climb** shows a read-only example;
   **Suggest more** and the hypothesis **Add** box propose further ideas. **Pause**
   stops after the current step; **Resume** continues, **Stop** wraps up with the
-  best result, and **Climb further** continues a finished climb. With spaces on,
+  best result, and **Climb further** continues a finished climb. CI doctor
+  starts with a repository's CI chosen from scanned sessions or entered
+  directly, checks that its runs, results and logs are readable and that it has
+  a quarantine path, and proposes a pass plan. After **Go**, each pass sorts the
+  failing and flaky tests into one record each (newly broken, pre-existing,
+  flaky or infra), opens fix or deflake pull requests, proposes quarantines and
+  reverts for approval, and records the flake rate per pass; **Check now** runs
+  a pass on demand. **See an example watch** shows a read-only example. With spaces on,
   sessions keep this side panel even when
   `workspace_sidebar_v2` is on, because space tabs and full screen live only in
   it. A space's toolbar renames it in place from its name, and has **Comments**
@@ -1738,6 +1745,12 @@ its discoverability.
   data; **Suggest more** requests hypotheses and the **Add** box adds the person's
   idea. **Pause**, **Resume**, **Stop**, and **Climb further** request state changes,
   including continuing a finished climb. Its template tests cover these actions.
+  CI doctor's preview shows an example watch with controls off; **Use template**
+  creates a space where a person picks a repository's CI, reviews the pass plan,
+  starts the watch with **Go**, answers approvals and questions in **Waiting on
+  you**, and adds or dismisses a tracked test in the **Tests** card; **Check
+  now**, **Pause**, **Resume**, **Stop** and **Watch again** request state
+  changes and on-demand passes. Its template tests cover these actions.
   Once a story is built, Data story drops its "How this works" guide. Neither Data
   story nor Where was I has a way back to an earlier look on the page; the space session restores one
   when asked or when a design fails to draw. Their scheduled refreshes (Data story weekly

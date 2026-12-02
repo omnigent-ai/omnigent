@@ -3,10 +3,11 @@
 
 import { DATA_STORY_REVISION } from "./dataStoryTemplate";
 import type { CreateSpaceRevisionRequest } from "../api/spaceApi";
+import { CI_DOCTOR_REVISION } from "./ciDoctorTemplate";
 import { HILL_CLIMBER_REVISION } from "./hillClimberTemplate";
 import { WHERE_WAS_I_REVISION } from "./whereWasITemplate";
 
-export type SpaceTemplateId = "where-was-i" | "data-story" | "hill-climber" | "blank";
+export type SpaceTemplateId = "where-was-i" | "data-story" | "hill-climber" | "ci-doctor" | "blank";
 
 export interface SpaceTemplate {
   id: SpaceTemplateId;
@@ -60,6 +61,20 @@ const messages = {
   climbSuggestScan: "Find targets in my sessions from the last 2 weeks",
   climbSuggestOwn: "Climb the wall time of our test suite",
   climbSuggestLocal: "Keep experiments local: nothing in staging or production",
+  doctorName: "CI doctor",
+  doctorDescription:
+    "Watches one repository's CI, sorts failing and flaky tests from pre-existing trouble, and drains the queue.",
+  doctorShowsTests:
+    "Failing and flaky tests as one record each: newly broken, pre-existing, flaky or infra, with culprit commits when found",
+  doctorShowsCheck:
+    "A check before any work: runs, results and logs readable through connected tools, a way to reproduce, and the repo's quarantine mechanism",
+  doctorShowsPlan:
+    "A pass plan to review: flake definition, lookback, cadence and when to fix versus propose a quarantine",
+  doctorShowsPasses:
+    "The queue as it drains: open tests by kind, what waits on your approval, and the flake rate per pass",
+  doctorSuggestScan: "Find CI in my sessions from the last 2 weeks",
+  doctorSuggestOwn: "Watch the default-branch CI of our web app",
+  doctorSuggestLocal: "Propose quarantines instead of applying them",
   blankName: "Blank",
   blankDescription: "An empty space. Describe what it should do in its session.",
   blankShows: "Nothing yet: its session builds it with you",
@@ -108,6 +123,23 @@ export const SPACE_TEMPLATES: readonly SpaceTemplate[] = [
     ],
     suggestions: [messages.climbSuggestScan, messages.climbSuggestOwn, messages.climbSuggestLocal],
     revision: HILL_CLIMBER_REVISION,
+  },
+  {
+    id: "ci-doctor",
+    name: messages.doctorName,
+    description: messages.doctorDescription,
+    shows: [
+      messages.doctorShowsTests,
+      messages.doctorShowsCheck,
+      messages.doctorShowsPlan,
+      messages.doctorShowsPasses,
+    ],
+    suggestions: [
+      messages.doctorSuggestScan,
+      messages.doctorSuggestOwn,
+      messages.doctorSuggestLocal,
+    ],
+    revision: CI_DOCTOR_REVISION,
   },
   {
     id: "blank",
