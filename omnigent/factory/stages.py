@@ -7,8 +7,7 @@ last is the completed stage; both are derived from the order, so stored copies o
 project without a document uses :func:`default_stages`. A later format must add a
 ``version`` key; a document without one is version 1.
 
-Everything here is pure, so the dogfood converge can check a document before copying
-it. Writes go through
+Pure validation lets callers check a document before storing it. Writes go through
 :meth:`~omnigent.factory.project_settings.SqlAlchemyFactorySettingsStore.update_stages`,
 which also moves the tickets of removed stages.
 """

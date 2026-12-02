@@ -187,32 +187,38 @@ def test_identities_have_unique_names_and_a_bounded_count(
     )
 
 
-def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_owner(
-    store: SqlAlchemyProjectIdentityStore, project: str, db_uri: str
-) -> None:
-    SqlAlchemyFactorySettingsStore(db_uri).update(
-        project, actor_user_id=OWNER, changes={"enabled": True}
-    )
-    for overrides in (
+@pytest.mark.parametrize(
+    "overrides",
+    [
         {"icon": "x"},
         {"agent_id": uuid.uuid4().hex},
         {"factory": {}},
         {"model": ""},
         {"use_worktree": "yes"},
         {"terminal_launch_args": "--verbose"},
+        {"terminal_launch_args": None},
         {"terminal_launch_args": ["--verbose"]},
         {"cost_control": None},
         {"permission_mode": "bypassPermissions"},
         {"mcp_services": os.urandom(5_000).hex()},
-    ):
-        _refused(
-            ErrorCode.INVALID_INPUT,
-            store.create_identity,
-            project,
-            actor_user_id=OWNER,
-            name="Bad",
-            session_overrides=overrides,
-        )
+    ],
+)
+def test_override_validator_refuses_invalid_values(overrides: dict[str, Any]) -> None:
+    _refused(ErrorCode.INVALID_INPUT, identity_store._overrides, overrides)
+
+
+@pytest.mark.parametrize("overrides", [{}, {"terminal_launch_args": []}])
+def test_override_validator_accepts_no_launch_arguments(overrides: dict[str, Any]) -> None:
+    stored = identity_store._overrides(overrides)
+    assert identity_store._stored_overrides(stored) == overrides
+
+
+def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_owner(
+    store: SqlAlchemyProjectIdentityStore, project: str, db_uri: str
+) -> None:
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project, actor_user_id=OWNER, changes={"enabled": True}
+    )
     safe = {"permission_mode": "plan", "terminal_launch_args": []}
     existing = store.create_identity(
         project, actor_user_id=OWNER, name="Empty arguments", session_overrides=safe

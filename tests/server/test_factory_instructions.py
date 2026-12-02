@@ -42,6 +42,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
+from tests.server.test_factory_feature_gate import _AllowlistFlags
 from tests.server.test_factory_lifecycle import FACTORY_TABLES, _app
 from tests.server.test_session_instructions import _initializer, _recording_runner
 
@@ -58,15 +59,17 @@ def _app_without_factory(db_uri: str, tmp_path: Path) -> FastAPI:
     )
 
 
-def _reviewer_session(db_uri: str) -> Conversation:
+def _reviewer_session(db_uri: str, *, owner_id: str | None = None) -> Conversation:
     """A Reviewer session in an opted-in project with a mandate."""
     project_id = uuid.uuid4().hex
-    SqlAlchemyProjectStore(db_uri).create(project_id, f"Board {project_id[:6]}", None)
+    SqlAlchemyProjectStore(db_uri).create(project_id, f"Board {project_id[:6]}", owner_id)
     SqlAlchemyFactorySettingsStore(db_uri).update(
-        project_id, actor_user_id=None, changes={"enabled": True, "mandate": "Ship weekly."}
+        project_id,
+        actor_user_id=owner_id,
+        changes={"enabled": True, "mandate": "Ship weekly."},
     )
     reviewer = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
-        project_id, actor_user_id=None, name="Reviewer", instructions="Review every PR."
+        project_id, actor_user_id=owner_id, name="Reviewer", instructions="Review every PR."
     )
     return Conversation(
         id="conv_factory_instr",
@@ -101,7 +104,7 @@ async def _launch_text(session_id: str) -> str:
 
 # Last in the file: locally, a server lifespan in a test can stall later thread hand-offs.
 @pytest.mark.asyncio
-@pytest.mark.parametrize("server", ["no-factory", "flag-off", "factory"])
+@pytest.mark.parametrize("server", ["no-factory", "flag-off", "factory", "allowlisted-owner"])
 async def test_the_server_registers_the_provider_for_its_lifetime(
     runtime_init: None,
     db_uri: str,
@@ -114,11 +117,15 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
 
     monkeypatch.setattr("omnigent.runner.native.orchestration.memory_startup_guidance", no_memory)
     monkeypatch.setattr(runner_instructions, "_latest", {})
-    conversation = _reviewer_session(db_uri)
+    owner_id = "pilot@example.com" if server == "allowlisted-owner" else None
+    conversation = _reviewer_session(db_uri, owner_id=owner_id)
     if server == "no-factory":
         app = _app_without_factory(db_uri, tmp_path)
     else:
         app = _app(db_uri, tmp_path, "factory" if server == "factory" else "")
+        if server == "allowlisted-owner":
+            app.state.feature_flags = _AllowlistFlags()
+            assert not app.state.factory_enabled_for(None)
     assert not session_instructions.has_session_instructions_providers()
     unregistered = await _init_body(conversation, monkeypatch)
 
@@ -145,7 +152,8 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
             TICKET_WORK_INSTRUCTIONS,
         )
     )
-    assert text == {"no-factory": None, "flag-off": "", "factory": expected}[server]
+    enabled = server in {"factory", "allowlisted-owner"}
+    assert text == (expected if enabled else None if server == "no-factory" else "")
     if server == "flag-off":
         # No Factory or project table is read, and no Factory store is even opened.
         tables = (*FACTORY_TABLES, "beta_factory", "projects")
@@ -161,4 +169,4 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
     runner_instructions.remember_session_instructions(conversation.id, parsed.session_instructions)
     launch = await _launch_text(conversation.id)
     provider_less = await _launch_text("conv_never_initialized")
-    assert launch == (f"{provider_less}\n\n{expected}" if server == "factory" else provider_less)
+    assert launch == (f"{provider_less}\n\n{expected}" if enabled else provider_less)
