@@ -127,7 +127,13 @@ def run_purge(
         while steps and not run.stopped:
             pending = []
             for step in steps:
-                if run.batch(step) >= beta_store.DELETE_BATCH:
+                try:
+                    count = run.batch(step)
+                except beta_store.BetaUnreadableCounterError:
+                    # The document step excludes this owner before the next batch.
+                    pending.append(step)
+                    continue
+                if count >= beta_store.DELETE_BATCH:
                     pending.append(step)
                 if run.stopped:
                     break

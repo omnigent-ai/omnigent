@@ -15,6 +15,7 @@ import pytest
 import sqlalchemy as sa
 
 from omnigent.db.beta_factory_models import (
+    SqlBetaFactoryDoc,
     SqlBetaFactoryEvent,
     SqlBetaFactoryQueue,
 )
@@ -160,6 +161,7 @@ def test_postgres_claim_skips_rows_before_the_first_claimer_commits(
         first_store.close()
 
 
+@pytest.mark.parametrize("counter_key", [DEAD_LETTER_KIND_CODE.to_bytes(2, "big"), b"total"])
 def test_failed_items_back_off_then_become_dead_letters(
     store: SqlAlchemyBetaFactoryStore,
     project: str,
@@ -167,6 +169,7 @@ def test_failed_items_back_off_then_become_dead_letters(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    counter_key: bytes,
 ) -> None:
     failing = store.enqueue("jobs", project, {"v": 1, "n": 1})
     for attempt, backoff in ((1, 10), (2, 20), (3, None)):
@@ -202,6 +205,42 @@ def test_failed_items_back_off_then_become_dead_letters(
     assert store.claim("jobs") == []
     assert f"901:{capped}".encode() not in _docs(db_uri, project, DEAD_LETTER_KIND_CODE)
     assert capped in caplog.text and "BetaCapError" in caplog.text
+
+    monkeypatch.setattr(beta_store, "_DEAD_LETTERS", replace(beta_store._DEAD_LETTERS, cap=1000))
+    stuck = store.enqueue("jobs", project, {"v": 1, "private": "queue payload"})
+    for _ in range(3):
+        [last_claim] = store.claim("jobs")
+        clock.now += 61
+    docs, queue = SqlBetaFactoryDoc, SqlBetaFactoryQueue
+    counter_scope = (docs.project_id == project, docs.kind == COUNTER_KIND_CODE)
+    raw = sa.type_coerce(docs.payload, sa.LargeBinary)
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(docs)
+            .where(*counter_scope, docs.doc_key == counter_key)
+            .values(payload=sa.type_coerce(b"private damaged counter", sa.LargeBinary))
+        )
+        counters = dict(
+            connection.execute(sa.select(docs.doc_key, raw).where(*counter_scope)).all()
+        )
+    for _ in range(3):
+        healthy = store.enqueue("jobs", uuid.uuid4().hex, {"v": 1})
+        [claimed] = store.claim("jobs")
+        assert claimed.id == healthy and claimed.attempts == 1
+        assert store.ack(claimed)
+        with store._engine.connect() as connection:
+            assert connection.execute(sa.select(queue.id).where(queue.id == stuck)).first() is None
+            assert (
+                dict(connection.execute(sa.select(docs.doc_key, raw).where(*counter_scope)).all())
+                == counters
+            )
+        assert f"901:{stuck}".encode() not in _docs(db_uri, project, DEAD_LETTER_KIND_CODE)
+        assert store.claim("jobs") == []
+        clock.now += 61
+    store.retry(last_claim)
+    assert "ValueError" in caplog.text and project in caplog.text
+    assert stuck in caplog.text and "BetaUnreadableCounterError" in caplog.text
+    assert "private damaged counter" not in caplog.text and "queue payload" not in caplog.text
 
 
 def test_claims_delete_unreadable_items_and_return_healthy_neighbors(
@@ -359,6 +398,7 @@ def test_the_sweep_recovers_invalid_saved_state(
 
 
 @pytest.mark.parametrize("workspace", [0, 3])
+@pytest.mark.parametrize("counter_key", [(902).to_bytes(2, "big"), b"total"])
 def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
     store: SqlAlchemyBetaFactoryStore,
     project: str,
@@ -367,6 +407,8 @@ def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     workspace: int,
+    counter_key: bytes,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     with workspace_scope(workspace):
         monkeypatch.setattr(beta_store, "DELETE_BATCH", 2)
@@ -393,6 +435,59 @@ def test_the_purge_deletes_in_bounded_batches_and_keeps_counters_exact(
             (902).to_bytes(2, "big"): 1,
             b"total": 2,
         }
+
+        damaged = uuid.uuid4().hex
+        for key in ("stuck-a", "stuck-b", "stuck-c"):
+            store.put_doc(damaged, "seen", key, {"v": 1})
+        docs = SqlBetaFactoryDoc
+        owner_scope = (docs.workspace_id == workspace, docs.project_id == damaged)
+        raw = sa.type_coerce(docs.payload, sa.LargeBinary)
+        with store._engine.begin() as connection:
+            connection.execute(
+                sa.update(docs)
+                .where(*owner_scope, docs.kind == COUNTER_KIND_CODE, docs.doc_key == counter_key)
+                .values(payload=sa.type_coerce(b"private damaged counter", sa.LargeBinary))
+            )
+            before = connection.execute(
+                sa.select(docs.kind, docs.doc_key, raw, docs.updated_at, docs.expires_day)
+                .where(*owner_scope)
+                .order_by(docs.kind, docs.doc_key)
+            ).all()
+        clock.now += 31 * 86_400
+        for expected_deleted in (8, 7):
+            for key in ("expired-a", "expired-b", "expired-c"):
+                store.put_doc(project, "seen", key, {"v": 1})
+            store.append_events(project, "usage", [{"v": 1}] * 3)
+            store.append_events(damaged, "usage", [{"v": 1}])
+            clock.now += 91 * 86_400
+            with store._engine.begin() as connection:
+                connection.execute(
+                    sa.update(SqlBetaFactoryEvent)
+                    .where(SqlBetaFactoryEvent.project_id == damaged)
+                    .values(stream=32000)
+                )
+            closed.update((project, damaged))
+            assert run_purge(store, holder="worker", sleep=_no_sleep) == expected_deleted
+            closed.clear()
+            assert _docs(db_uri, project, 902, workspace) == {}
+            assert _event_counts(db_uri, project) == _event_counts(db_uri, damaged) == {}
+            healthy_counters = _docs(db_uri, project, COUNTER_KIND_CODE, workspace)
+            assert {key: payload["n"] for key, (payload, _) in healthy_counters.items()} == {
+                (901).to_bytes(2, "big"): 1,
+                (902).to_bytes(2, "big"): 0,
+                b"total": 1,
+            }
+            with store._engine.connect() as connection:
+                assert (
+                    connection.execute(
+                        sa.select(docs.kind, docs.doc_key, raw, docs.updated_at, docs.expires_day)
+                        .where(*owner_scope)
+                        .order_by(docs.kind, docs.doc_key)
+                    ).all()
+                    == before
+                )
+        assert damaged in caplog.text and "ValueError" in caplog.text
+        assert "private damaged counter" not in caplog.text
 
 
 def test_purge_runs_stop_at_their_budget_and_after_a_slow_batch(
