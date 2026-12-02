@@ -34,8 +34,8 @@ class SqlBetaFactoryDoc(OmnigentBase):
     One small versioned document per ``(project, kind, key)``, such as a KPI
     definition or a project's memory entry.
 
-    :param project_id: The owning project, or a reserved all-zero ID for workspace
-        scope and ``...01`` for per-user scope.
+    :param project_id: The owning project or a reserved scope. User-scoped documents
+        currently share a scope and carry the user hash in their document keys.
     :param kind: Document kind code from the beta kind registry.
     :param doc_key: The document's key within its kind, as bytes.
     :param payload: ``{"v": n, ...}`` as one storage envelope.
@@ -70,6 +70,14 @@ class SqlBetaFactoryDoc(OmnigentBase):
             },
             uuids=("project_id",),
             integers=("workspace_id", "kind", "updated_at", "expires_day"),
+        ),
+        Index(
+            "ix_beta_factory_docs_oldest",
+            "workspace_id",
+            "project_id",
+            "kind",
+            "updated_at",
+            "doc_key",
         ),
         # The purge job's bounded batches of expired documents, oldest day first.
         Index(
@@ -120,13 +128,22 @@ class SqlBetaFactoryEvent(OmnigentBase):
             uuids=("project_id", "id"),
             integers=("workspace_id", "stream", "day", "created_at"),
         ),
-        # The purge job's bounded batches of old days, across projects.
+        # All-stream retention, including unknown and retired streams.
         Index(
             "ix_beta_factory_events_purge",
             "day",
             "workspace_id",
             "project_id",
             "stream",
+            "id",
+        ),
+        # The purge job's bounded batches of one stream's old days, across projects.
+        Index(
+            "ix_beta_factory_events_purge_by_stream",
+            "stream",
+            "day",
+            "workspace_id",
+            "project_id",
             "id",
         ),
     )

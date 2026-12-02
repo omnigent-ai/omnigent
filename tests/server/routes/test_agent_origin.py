@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from starlette.requests import HTTPConnection, Request
@@ -29,6 +30,7 @@ from omnigent.server.routes._agent_origin import (
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
 _ALICE = "alice@example.com"
 _BOB = "bob@example.com"
@@ -339,3 +341,49 @@ def test_a_persons_request_reads_no_store() -> None:
     )
 
     assert origin == AgentOrigin(is_agent=False)
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["named", "token_only"])
+def test_archived_owned_sessions_verify_only_token_only_origins(db_uri: str, named: bool) -> None:
+    connection, arguments, ids = arrange(Case("archived"), db_uri)
+    conversations = arguments["conversation_store"]
+    conversations.update_conversation(ids["source"], archived=True)
+    conversations.clear_runner_id(ids["bystander"])
+    if not named:
+        connection = _connection({RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN})
+
+    expected = (
+        AgentOrigin(is_agent=True, missing=_OWNED)
+        if named
+        else AgentOrigin(
+            is_agent=True, session_ids=frozenset({ids["source"]}), runner_id=_RUNNERS["token"]
+        )
+    )
+    assert resolve_agent_origin(connection, **arguments) == expected
+
+
+@pytest.mark.parametrize("required", [False, True], ids=["optional", "required"])
+def test_require_agent_origin_refuses_an_archived_named_source(
+    db_uri: str, required: bool
+) -> None:
+    connection, arguments, ids = arrange(Case("archived-named"), db_uri)
+    arguments["conversation_store"].update_conversation(ids["source"], archived=True)
+
+    with pytest.raises(OmnigentError) as refused:
+        require_agent_origin(connection, action="Inbox posts", required=required, **arguments)
+    assert (refused.value.message, refused.value.code) == (
+        "Inbox posts require an owned source session",
+        ErrorCode.FORBIDDEN,
+    )
+
+
+def test_a_shared_runner_verifies_the_callers_filed_session_without_overflow(db_uri: str) -> None:
+    connection, arguments, ids = arrange(Case("shared-runner", source=None), db_uri)
+    project = SqlAlchemyProjectStore(db_uri).create(
+        project_id=uuid4().hex, user_id=_ALICE, name="Own"
+    )
+    assert arguments["conversation_store"].set_conversation_project(ids["source"], project.id)
+
+    assert resolve_agent_origin(connection, **arguments) == AgentOrigin(
+        is_agent=True, session_ids=frozenset({ids["source"]}), runner_id=_RUNNERS["token"]
+    )

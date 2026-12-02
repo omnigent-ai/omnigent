@@ -17,6 +17,7 @@ import {
   forgetSpaceCreateSessionReviewShown,
   noteSpaceCreateSessionReviewShown,
   takeSpaceCreateSessionMenuRequest,
+  takeSpaceSessionMenuRequest,
   useSpaceRailRequest,
 } from "@/lib/spaceRailTabs";
 import { cn } from "@/lib/utils";
@@ -217,6 +218,17 @@ export function SpaceOpenSessionButton({
       focusInMenu(true);
     }
   }, [changeOpen, focusInMenu, requested, reviewing, sessionId]);
+  // A picker of the session's composer asked for this menu (its shortcut or command, while the
+  // composer shows over the space): open it and keep it open for the picker.
+  const sessionMenuRequested = useSpaceRailRequest(
+    (state) => sessionId !== null && state.sessionMenuRequested === sessionId,
+  );
+  useEffect(() => {
+    if (sessionId === null || !sessionMenuRequested || !takeSpaceSessionMenuRequest(sessionId))
+      return;
+    changeOpen(true);
+    pinned.current = true;
+  }, [changeOpen, sessionId, sessionMenuRequested]);
   // The session exists: what the space wrote has been sent.
   useEffect(() => {
     if (sessionId !== null) clearSpaceCreateSessionReview();

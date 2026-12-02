@@ -9,6 +9,7 @@ import { markConversationUnread } from "@/hooks/useUnseenConversations";
 
 import {
   requestSpaceCreateSessionMenu,
+  requestSpaceSessionMenu,
   resetSpaceRailRequests,
   useSpaceRailRequest,
 } from "@/lib/spaceRailTabs";
@@ -293,6 +294,21 @@ describe("SpaceOpenSessionButton", () => {
     expect(screen.getByTestId("space-open-session-popover")).toBeInTheDocument();
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
     expect(screen.queryByTestId("space-open-session-popover")).toBeNull();
+  });
+
+  it("opens for its session's composer when a picker there asks, and stays open", () => {
+    renderButton({ sessionId: "conv_1" });
+    expect(screen.queryByTestId("space-open-session-popover")).toBeNull();
+    act(() => requestSpaceSessionMenu("other"));
+    expect(screen.queryByTestId("space-open-session-popover")).toBeNull();
+
+    act(() => requestSpaceSessionMenu("conv_1"));
+    expect(screen.getByTestId("space-open-session-popover")).toBeInTheDocument();
+    fireEvent.pointerLeave(screen.getByTestId("space-open-session-popover"));
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(screen.getByTestId("space-open-session-popover")).toBeInTheDocument();
   });
 
   it("shows a message the space wrote, and where it came from, before Create session sends it", () => {

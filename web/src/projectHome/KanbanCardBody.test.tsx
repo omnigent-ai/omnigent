@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Conversation } from "@/hooks/useConversations";
 import type * as LastAssistantText from "@/lib/lastAssistantText";
 import { KanbanCardBody } from "./ProjectKanbanBoard";
@@ -29,13 +30,29 @@ function renderCard(...members: Conversation[]) {
   const card = [...kanbanColumns(members, columnOf).values()].flat()[0];
   render(
     <QueryClientProvider client={new QueryClient()}>
-      <KanbanCardBody card={card} />
+      <TooltipProvider>
+        <KanbanCardBody card={card} />
+      </TooltipProvider>
     </QueryClientProvider>,
   );
   return card;
 }
 
 describe("KanbanCardBody", () => {
+  it("shows timestamp, harness, and environment in the footer without sidebar metadata enabled", () => {
+    renderCard(
+      session("head", "Plan the work", {
+        status: "idle",
+        updated_at: 100,
+        agent_name: "assistant",
+      }),
+    );
+    const metadata = screen.getByTestId("kanban-card-metadata");
+    expect(within(metadata).getByTestId("kanban-card-updated")).not.toBeEmptyDOMElement();
+    expect(within(metadata).getByRole("img", { name: "assistant harness" })).toBeVisible();
+    expect(within(metadata).getByRole("img", { name: "Local machine environment" })).toBeVisible();
+  });
+
   it("names the nested session that put the card in Needs attention", () => {
     const card = renderCard(
       session("head", "Plan the rollout", { status: "idle", updated_at: 100 }),

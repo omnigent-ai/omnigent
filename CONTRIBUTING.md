@@ -481,8 +481,9 @@ blocking findings.
 Changes under `omnigent/db/migrations/`, to `omnigent/db/alembic.ini`, or to
 [`.github/CODEOWNERS`](.github/CODEOWNERS) require a GitHub approval from at
 least one of Edwin He (`@Edwinhe03`), Aravind Segu (`@aravind-segu`), Corey
-Zumar (`@dbczumar`), or Bryan Qiu (`@bbqiu`). The reviewer must be someone
-other than the PR author, including for maintainer-authored PRs.
+Zumar (`@dbczumar`), Bryan Qiu (`@bbqiu`), or Aaron Davidson (`@aarondav`). The
+reviewer must be someone other than the PR author, including for
+maintainer-authored PRs.
 
 GitHub requests these reviews automatically. The `main-no-force-push` ruleset
 requires code-owner approval and dismisses stale approvals after changes are

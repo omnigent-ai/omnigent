@@ -453,16 +453,20 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   along the bottom on a phone) with the quote added, and each later Reply moves
   it to the new selection and adds a quote card. It is the session page's
   composer shown through a portal, so draft, sending, queueing and recovery are
-  the session's; its host, permission and harness controls stay in the Open
-  session menu. Escape, a click elsewhere or going back into the space closes
-  it, a `Draft · N quotes` badge on the Open session button (in the space's header on a phone) reopens it, its exit
-  button leaves full screen with the same draft, and sending closes it. A parked
-  attachment failure shows "Couldn't send a message · Leave full screen to
-  retry" in it, and a "Couldn't send" badge on the Open session button while it
-  is closed. Reply on a space's own page opens the space full screen beside its
-  space session with that composer open; beside New session (no space session
-  yet), Reply keeps full screen and adds the quote to the message the **Create
-  session** menu shows.
+  the session's. Its host, permission and harness controls show in the Open
+  session menu (in the sheet itself on a phone); `/model`, `/permissions` and
+  Ctrl+Shift+M open that menu with the picker. A tall draft's quotes and
+  attachments scroll within the room the popover has, so Send stays in view.
+  Escape, a click elsewhere or going back into the space closes it, a `Draft ·
+  N quotes` badge on the Open session button (in the space's header on a
+  phone) reopens it, its exit button leaves full screen with the same draft,
+  and sending closes it. A parked attachment failure shows "Couldn't send a
+  message · Leave full screen to retry" in it, and a "Couldn't send" badge while
+  it is closed. Reply on a space's own page opens the space full screen beside
+  its space session with that composer open, once the space is linked there;
+  beside New session (no space session yet), Reply keeps full screen and adds
+  the quote to the message the **Create session** menu shows, after any text
+  the viewer already has there.
 
 ## How to get to it (user POV)
 

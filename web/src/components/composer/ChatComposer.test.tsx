@@ -271,10 +271,13 @@ describe("ChatComposer", () => {
       input,
       screen.getByText("Skills"),
     ]);
+    // Attachment rows sit in one region a host can cap as a whole.
+    const attachments = screen.getByText("Attachment").parentElement!;
+    expect(attachments).toHaveAttribute("data-composer-attachments");
     expect(Array.from(cardRef.current!.children)).toEqual([
       screen.getByText("Quote"),
       inputArea,
-      screen.getByText("Attachment"),
+      attachments,
       screen.getByText("Add").parentElement!.parentElement,
     ]);
     expect(input).toBeDisabled();
